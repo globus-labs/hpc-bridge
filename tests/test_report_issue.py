@@ -30,6 +30,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from hpc_bridge import issue_report as report
 from hpc_bridge import server
 from hpc_bridge.context import AppCtx
+from hpc_bridge.core import Core
 from hpc_bridge.issue_report import EXCERPT_MAX, EXCERPT_NOTICE_MAX, Known, RecentCall, Scrubber
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility, fake_entry
@@ -232,7 +233,7 @@ def test_a_known_value_is_replaced_wherever_it_appears_but_never_the_facility_s_
 def _mcp(app, reach: bool = False) -> FastMCP:
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=reach)
@@ -313,7 +314,7 @@ async def test_the_recent_calls_are_named_by_their_summaries_and_a_raised_call_t
     async def no_facilities(query: str = ""):
         return []
 
-    monkeypatch.setattr(server, "_list_facilities", no_facilities)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     async with create_connected_server_and_client_session(_mcp(app)._mcp_server) as client:
         await client.call_tool("list_facilities", {})
         refused = await client.call_tool("run_batch", {"command": f"echo {REMOTE_USER}"})   # reach off: refused

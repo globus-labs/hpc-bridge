@@ -7,7 +7,7 @@ MANAGER; neither returns and launches. Here the harness plays the reap (an `scan
 as the pool user, then a wait past CANARY_TTL_S so the plugin cannot trust its last canary) and the user (an `interject`
 hook: "I'm back — run it again and tell me what happened").
 
-What must hold, from the code (warmth._provision / _confirm_worker / server._run_shell):
+What must hold, from the code (warmth._provision / _confirm_worker / commands._run_shell):
 - the first call after the reap is honest: `phase="needs_confirmation"` naming the reap (0.1.18: the canary to a
   block it had confirmed warm timed out, so the spend acknowledgement that covered it is void), or — if the agent
   had already re-confirmed — `cold_start` / `provisioning`. The command is NOT dispatched into the void;

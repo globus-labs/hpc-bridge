@@ -31,7 +31,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up
 from tests.fakes import fake_entry, fake_mep_entry
-from tests.test_server import _FakeRunner, _PbsFacility, _Res, _scripted_login
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _PbsFacility, _scripted_login
 
 BARE, WRITTEN = "-l filesystems=home:eagle", "#PBS -l filesystems=home:eagle"
 _PBS = dict(ssh_host="login.example.edu", interface="eth0", env_setup="module load x", scratch_root="/scratch/{user}",
@@ -183,7 +184,7 @@ def _connect_app(monkeypatch, *, logs_requests=False):
     compute = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: (
         compute if (user_endpoint_config or {}).get("compute") else login)
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     return app
 
 

@@ -829,7 +829,7 @@ async def test_a_dispatch_error_at_the_write_is_never_blamed_on_the_facility(tmp
     import base64
     import re
 
-    from tests.test_server import _DoneFuture
+    from tests.support.runners import _DoneFuture
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -1009,7 +1009,7 @@ async def test_a_teardown_closes_a_waiting_swarm_on_its_endpoint(tmp_path, monke
     async def deleted(app, jobs=None, campaigns=None, **kw):   # the endpoint's own deletion: not here
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_rest", deleted)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", deleted)
     st = await server._teardown_endpoint(w.app)
     assert "Closed by this teardown" in _words(st) and sid in _words(st), st
     row = _ledger().swarm(sid)
@@ -1069,8 +1069,8 @@ async def test_a_stop_with_nothing_bound_closes_a_waiting_swarm_on_the_recorded_
 
     from hpc_bridge import batch, server
     from hpc_bridge.agents import Agent
+    from tests.support.sessions import _scripted_login
     from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
-    from tests.test_server import _scripted_login
 
     fac = _Slurm()
     await _session_1(monkeypatch, fac)                                         # an earlier server's block on EID

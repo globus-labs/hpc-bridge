@@ -29,9 +29,9 @@ from typing import Any, NamedTuple, assert_never
 
 from . import batch, governance, meter, node_install, row_engine, sched_channel, sched_jobs, session_shell
 from .agents import Agent
-from .context import AppCtx, facility_meta
+from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
-from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
+from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger, LedgerError
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
 from .sched_adapter import adapter_for
 
@@ -138,14 +138,22 @@ def _session_task(app: AppCtx, session: str) -> tuple[str, Any] | None:
 
 
 async def _login_shell(app: AppCtx, cmd: str, session: str) -> Any:
-    from . import server
+    from . import commands
 
-    return await server._run_shell(app, cmd, session_id=session, shape="login")
+    return await commands._run_shell(app, cmd, session_id=session, shape="login")
+
+
+def on_its_facility(app: AppCtx, row: dict[str, Any]) -> AppCtx:
+    """The session seen from swarm `row`'s own facility, where its tasks, its login shape and its scratch are — for the
+    loop, which is the session's one and looks after every swarm; as it was given when that one is not connected."""
+    return view_of(app, row.get("endpoint_id"), row.get("facility")) or app
 
 
 async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -> str:
-    """`cmd` on the login shape of the swarm's OWN endpoint (`row`'s): the bound one's channel when it is that one (the
-    swarm core's own session), else a login runner for it (a swarm is looked after whatever is bound now)."""
+    """`cmd` on the login shape of the swarm's OWN endpoint (`row`'s): its facility's channel while that is connected
+    (the swarm core's own session), else a login runner for it (a swarm is looked after whatever is connected now)."""
+    if row is not None:
+        app = on_its_facility(app, row)
     eid = str((row or {}).get("endpoint_id") or "")
     if not eid or eid == app.state.endpoint_id:
         return sched_channel._text(await _login_shell(app, cmd, SWARM_SESSION))
@@ -153,7 +161,7 @@ async def _login_run(app: AppCtx, cmd: str, row: dict[str, Any] | None = None) -
 
 
 def _elsewhere(app: AppCtx, eid: str) -> Any:
-    """A plain login-shape runner for endpoint `eid` (a swarm's, this process bound elsewhere): each command one
+    """A plain login-shape runner for endpoint `eid` (a swarm's, its facility not connected here): each command one
     task, its stdout and stderr the answer."""
     from .shapes import plain_login_config
 
@@ -224,7 +232,7 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     failure (the venv build): never retried. A task presumed lost is let go of (its handle dropped from `app.tasks`):
     the next call sends the install afresh — its flock keeps it from racing a lost one that still runs — and the
     session it held is free for the qsub (review round 1 of #413, C1: kept, it failed every later call the same way)."""
-    from . import server, warmth
+    from . import commands, warmth
 
     cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
     earlier = _session_task(app, session)
@@ -233,7 +241,7 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
         return "failed", (f"its install, task {earlier[0]}, has had no result past its ~{int(earlier[1].ceiling_s)} s "
                           f"ceiling and {int(warmth._LOST_TASK_GRACE_S)} s more: presumed lost (the next call sends "
                           "it again)")
-    out = await server._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
+    out = await commands._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
     if out.phase == "failed" and "HPCB_CP_" not in sched_channel._text(out):
         out = await _login_shell(app, cmd, session)
     if out.phase == "running":
@@ -704,7 +712,7 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
 
 SUBMITTING: set[str] = set()   # the swarms whose submit THIS process is making (its tick never settles their claim)
 # What this process's last try of each swarm's qdel said, while the scheduler has not taken it (`end_job`: cleared
-# as each try starts, so a try that raises leaves none): a stop's answer, `server._qdel_owed`, quotes it
+# as each try starts, so a try that raises leaves none): a stop's answer, `stopping._qdel_owed`, quotes it
 QDEL_SAID: dict[str, str] = {}
 
 
@@ -911,11 +919,12 @@ def _record_task_id(app: AppCtx, row: dict[str, Any]) -> dict[str, Any]:
     gid = getattr(getattr(h, "future", None), "task_id", None) if h is not None else None
     if not (isinstance(gid, str) and batch.is_task_uuid(gid)):
         return row
-    from . import server
+
+    from . import calls
 
     # the record first, never swallowed: a busy ledger (`LedgerBusy`) leaves both writes to the next look — a claim
     # naming its task id with no record of it could never be polled after this process (PR #416 review round 1, P1)
-    _led(app).record_itask(gid, endpoint_id=app.state.endpoint_id, shape="login", session_id=server._INTERNAL_SESSION,
+    _led(app).record_itask(gid, endpoint_id=app.state.endpoint_id, shape="login", session_id=calls._INTERNAL_SESSION,
                            result_key=None, state_dir=app.scratch_root, handle=str(t))
     _led(app).update_swarm(row["id"], submit_task=gid)
     return _led(app).swarm(row["id"]) or row
@@ -926,7 +935,8 @@ async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
     task's result) — still running, nothing is decided; done, its output decides (`_decide`). A claim with no task id
     (its claimant died before the task was known) is decided by the job's full name; one that never wrote its job (no
     envelope on the row) never reached the scheduler. Never this process's own submit in flight (SUBMITTING)."""
-    from . import server
+
+    from . import commands
 
     led = _led(app)
     sid = row["id"]
@@ -938,7 +948,7 @@ async def settle_claim(app: AppCtx, row: dict[str, Any]) -> None:
     raw = ""
     row = _record_task_id(app, row)
     if row.get("submit_task"):
-        out = await server._poll_task(app, str(row["submit_task"]), wait=0.0)
+        out = await commands._poll_task(app, str(row["submit_task"]), wait=0.0)
         if getattr(out, "phase", None) == "running":
             return
         raw = sched_channel._text(out)
@@ -1522,11 +1532,20 @@ async def end_mailboxes(app: AppCtx) -> None:
 
 # ---- the stop's question ---------------------------------------------------------------------------------------------
 
-def live(app: AppCtx) -> list[dict[str, Any]]:
+def billing(app: AppCtx) -> list[dict[str, Any]]:
     """The swarms whose job can still bill, on ANY facility. No ledger (none yet, or one that cannot live on this
-    state dir) means none: a single agent's stop never fails on a look for swarms."""
+    state dir) means none: a single agent's stop never fails on a look for swarms. Raises LedgerError where there is
+    one that could not be read now (another process holds it): a stop never takes that for no swarm."""
     led = batch.ledger_if_any(app)
     return [] if led is None else [r for r in led.swarms(states=("open", "closing")) if r.get("job_id")]
+
+
+def live(app: AppCtx) -> list[dict[str, Any]]:
+    """`billing`, for what an answer names beside its own work: none where the ledger could not be read now."""
+    try:
+        return billing(app)
+    except LedgerError:
+        return []
 
 
 def callers(agent: Agent, row: dict[str, Any]) -> bool:
@@ -1579,4 +1598,4 @@ def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:
     question says whose), and the caller's own (`callers`), whatever facility is bound now. Never another session's
     swarm elsewhere. With nothing bound: the caller's own alone."""
     eid = app.state.endpoint_id
-    return [r for r in live(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]
+    return [r for r in billing(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]

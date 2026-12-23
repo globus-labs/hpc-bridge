@@ -20,6 +20,7 @@ from hpc_bridge import binding, config, connect, preauth
 from hpc_bridge.endpoint import EndpointCLI
 from hpc_bridge.facility.local import LocalFacility
 from hpc_bridge.facility.remote import NeedsPreauth
+from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.notices.connect import _no_facility_notice
@@ -104,9 +105,10 @@ def _assert_nothing_started(app, cli, provisions):
 async def test_unpinned_server_holds_the_implicit_local_default(monkeypatch):
     for v in ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_FACILITY"):
         monkeypatch.delenv(v, raising=False)
-    fac = await binding.make_facility()
+    fac = await binding.make_facility(FacilityManager())
     assert isinstance(fac, LocalFacility) and fac.implicit is True
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.implicit is True and app.state.endpoint_id is None
 
 
@@ -114,13 +116,15 @@ async def test_a_failed_pin_boots_to_the_implicit_default_too(monkeypatch, capsy
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_MACHINE", raising=False)
     monkeypatch.setenv("HPC_BRIDGE_FACILITY", "anvil")  # removed variable -> make_facility raises -> boot fallback
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.implicit is True
     assert "starting unbound" in capsys.readouterr().err
 
 
 async def _assert_boots_unbound(capsys):
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         # "starting unbound" is true: no facility AND no endpoint — HPC_BRIDGE_ENDPOINT_ID is not dispatched to
         assert app.facility.implicit is True and app.state.endpoint_id is None
         assert (await _run_shell(app, "hostname")).notice == _no_facility_notice(app)
@@ -149,7 +153,7 @@ async def test_a_refused_mep_conflict_does_not_dispatch_to_the_refused_uuid(monk
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_ID", "11111111-2222-3333-4444-555555555555")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
     with pytest.raises(RuntimeError, match="conflicts"):
-        await binding.make_facility()
+        await binding.make_facility(FacilityManager())
     await _assert_boots_unbound(capsys)
 
 
@@ -159,9 +163,10 @@ async def test_endpoint_id_is_the_local_dev_opt_in(monkeypatch):
     for v in ("HPC_BRIDGE_MACHINE", "HPC_BRIDGE_FACILITY"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_ID", "byo-uuid")
-    fac = await binding.make_facility()
+    fac = await binding.make_facility(FacilityManager())
     assert isinstance(fac, LocalFacility) and fac.implicit is False
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.facility.implicit is False and app.state.endpoint_id == "byo-uuid"
 
 
@@ -309,7 +314,7 @@ async def _needs_preauth(app, monkeypatch, *, control_dir):
     monkeypatch.setattr(connect, "discover_facility_details", needs_code)
     monkeypatch.setattr(config, "_control_settings", lambda: (control_dir, 60))  # None = multiplexing off
     res = await _connect_facility(app, "mfa", ssh_host="login.mfa.edu")
-    assert res.phase == "needs_preauth" and app.pending_preauth is not None
+    assert res.phase == "needs_preauth" and len(app.pending_preauth) == 1
     return res
 
 
@@ -323,7 +328,8 @@ def _follow(notice: str):
 async def test_a_pending_one_time_login_points_at_complete_preauth(unbound, monkeypatch):
     app, cli, provisions = unbound
     await _needs_preauth(app, monkeypatch, control_dir="/tmp/cm")  # multiplexing on: a code handoff
-    command = app.pending_preauth[1].preauth_command()
+    (pending,) = app.pending_preauth.values()
+    command = pending.target.preauth_command()
     for out in (await _run_shell(app, "hostname"), await _reset_session(app), await _ensure_endpoint_up(app),
                 await _login_shell(app, "sinfo")):
         assert out.notice == _no_facility_notice(app)
@@ -375,7 +381,7 @@ async def test_finishing_the_proposal_binds_and_the_tools_work(unbound, monkeypa
     await _connect_facility(app, "newfac", ssh_host="login.newfac.edu")
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     res = await _connect_facility(app, "newfac", details=_DRAFT)
     assert res.phase == "needs_account"
@@ -391,7 +397,7 @@ async def test_a_catalog_connect_from_the_unbound_boot_is_unaffected(unbound, mo
     f = FakeFacility()
     f.workers = 1
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     assert (await _connect_facility(app, "anvil")).phase == "needs_account"
     assert (await _run_shell(app, "hostname", shape="login")).phase == "complete"

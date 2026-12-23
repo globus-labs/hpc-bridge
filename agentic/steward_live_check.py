@@ -776,17 +776,17 @@ class Check:
     # -- the steps
 
     async def connect(self) -> None:
-        from hpc_bridge import server
+        from hpc_bridge import core
 
         entry = self.plan.entry
         self.app.session_facilities[entry.id] = entry   # a session entry wins over the registry
         started = time.monotonic()
         self.connecting = True
-        res = await self.call(server._connect_facility(self.app, entry.id), "connect_facility", CONNECT_WAIT_S)
+        res = await self.call(core._connect_facility(self.app, entry.id), "connect_facility", CONNECT_WAIT_S)
         while res.phase == "provisioning" and time.monotonic() - started < CONNECT_WAIT_S:
             self.say(f"  +{self.t():.0f}s the login node is coming up …")
             await asyncio.sleep(20)
-            res = await self.call(server._connect_facility(self.app, entry.id), "connect_facility", CONNECT_WAIT_S)
+            res = await self.call(core._connect_facility(self.app, entry.id), "connect_facility", CONNECT_WAIT_S)
         self.step("connect", started, phase=res.phase, notice=res.notice)
         self.say(f"  +{self.t():.0f}s connect: {res.phase} — {_short(res.notice, 200)}")
         if res.phase != "needs_account":
@@ -841,7 +841,7 @@ class Check:
     async def submit(self, which: str, command: str) -> dict[str, Any]:
         """One job through submit_job: the terms checked against the plan before the first yes (an envelope that
         holds both jobs, at most the plan's SU and MAX_JOBS jobs); recorded the moment hpc-bridge names it."""
-        from hpc_bridge import batch, server
+        from hpc_bridge import batch, core
 
         p = self.plan
         if len(self.jobs) >= MAX_JOBS or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
@@ -854,13 +854,13 @@ class Check:
             "envelope": {"cap": round(p.su_total, 4), "max_jobs": p.jobs + (1 if p.block else 0), "deadline_hours": 2,
                          "accounts": [p.account], "partitions": [p.partition]}}
         started = time.monotonic()
-        st = await self.call(server._submit_job(self.app, **kw), "submit_job")
+        st = await self.call(core._submit_job(self.app, **kw), "submit_job")
         asked = None
         if st.phase == "needs_confirmation":
             asked = st.terms.model_dump(mode="json") if st.terms is not None else None
             if (why := self._terms_problem(st.terms)) is not None:
                 raise Refused(f"hpc-bridge's terms are not the planned job ({why}); nothing was submitted")
-            st = await self.call(server._submit_job(self.app, confirm_spend=True, **kw), "submit_job (yes)")
+            st = await self.call(core._submit_job(self.app, confirm_spend=True, **kw), "submit_job (yes)")
         rec: dict[str, Any] = {"which": which, "command": command, "statuses": [], "ended": False}
         if st.job is not None:
             rec.update(job_id=st.job.job_id, native_id=st.job.native_id)
@@ -879,10 +879,10 @@ class Check:
         return rec
 
     async def status(self, rec: dict[str, Any]) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import core
 
         started = time.monotonic()
-        st = await self.call(server._status(self.app, rec["job_id"]), "status")
+        st = await self.call(core._status(self.app, rec["job_id"]), "status")
         job = st.job
         said = steward_words(st.notice)
         row = {"t_s": round(started - self.t0, 1), "took_s": round(time.monotonic() - started, 1), "phase": st.phase,
@@ -926,10 +926,10 @@ class Check:
 
     async def cancel(self, rec: dict[str, Any], why: str) -> None:
         """cancel(<its job id>, 'abort'): the product's own cancel, by the job's own id."""
-        from hpc_bridge import server
+        from hpc_bridge import core
 
         started = time.monotonic()
-        r = await self.call(server._cancel(self.app, rec["job_id"], "abort"), "cancel")
+        r = await self.call(core._cancel(self.app, rec["job_id"], "abort"), "cancel")
         rec["cancel"] = {"t_s": round(started - self.t0, 1), "why": why, "status": r.status, "notice": r.notice}
         self.step(f"{rec['which']}.cancel", started, why=why, status=r.status, notice=r.notice)
         self.say(f"  +{self.t():.0f}s {rec['which']}: cancel('{rec['job_id']}', 'abort') ({why}): {r.status} — "
@@ -950,7 +950,7 @@ class Check:
     async def sacct(self, rec: dict[str, Any], *, end: bool = False) -> None:
         """The scheduler's own record of the job (sacct over the login shape, free), once it has left the queue.
         `end`: its End too, in epoch seconds (the block test's timing)."""
-        from hpc_bridge import server
+        from hpc_bridge import commands
 
         native = str(rec.get("native_id") or "")
         if not NATIVE.fullmatch(native):
@@ -960,7 +960,7 @@ class Check:
         rows: list[dict[str, str]] = []
         out: Any = None
         for _ in range(4):
-            out = await self.call(server._run_shell(self.app, cmd, session_id=SESSION, shape="login"), "sacct")
+            out = await self.call(commands._run_shell(self.app, cmd, session_id=SESSION, shape="login"), "sacct")
             rows = [dict(zip(cols, ln.split("|"), strict=False)) for ln in (out.stdout or "").splitlines()
                     if ln.count("|") >= len(cols) - 1]
             alloc = next((r for r in rows if r.get("JobID") == native), None)
@@ -1018,7 +1018,7 @@ class Check:
         before the one yes — then its steward's placement, the block warm (at most QUEUE_WAIT_S from the yes), one
         command on it, its steward's `started` read and a live status() answer, and stop_endpoint (`stop_block`). A
         block with no steward placed says why and is stopped at once."""
-        from hpc_bridge import batch, server, stewards
+        from hpc_bridge import batch, bring_up, commands, stewards
 
         p = self.plan
         if not p.block or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
@@ -1027,7 +1027,7 @@ class Check:
         rec: dict[str, Any] = {"which": "block", "statuses": []}
         self.block = rec
         started = time.monotonic()
-        st = await self.call(server._ensure_endpoint_up(self.app, **kw), "ensure_endpoint_up")
+        st = await self.call(bring_up._ensure_endpoint_up(self.app, **kw), "ensure_endpoint_up")
         self._block_status(rec, st, "terms")
         rec["terms"] = st.block.model_dump(mode="json") if st.block is not None else None
         rec["terms_problem"] = self._block_terms_problem(st.block) if st.status == "needs_confirmation" else (
@@ -1036,7 +1036,7 @@ class Check:
             raise Failed(f"block: hpc-bridge's terms are not the planned block ({rec['terms_problem']}); no yes was "
                          "given")
         rec["confirmed_at"] = time.time()   # from here a block may bill: a failure stops the endpoint (`cleanup`)
-        st = await self.call(server._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
+        st = await self.call(bring_up._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
         self._block_status(rec, st, "yes")
         self.step("block.yes", started, status=st.status, notice=st.notice, terms=rec["terms"])
         led = batch.ledger_of(self.app)
@@ -1059,11 +1059,11 @@ class Check:
                 raise Failed(f"block: not warm within {QUEUE_WAIT_S // 60} min of the yes (the scheduler's queue, or "
                              "its start: the endpoint is stopped)")
             await asyncio.sleep(POLL_S)
-            st = await self.call(server._ensure_endpoint_up(self.app, recheck=False, **kw), "ensure_endpoint_up")
+            st = await self.call(bring_up._ensure_endpoint_up(self.app, recheck=False, **kw), "ensure_endpoint_up")
             self._block_status(rec, st, "wait")
         rec["native_id"] = rec["job"] = st.block_job_id
         rec["warm_after_s"] = round(time.monotonic() - yes_at, 1)
-        out = await self.call(server._run_shell(self.app, BLOCK_CMD, session_id=BLOCK_SESSION, shape="compute"),
+        out = await self.call(commands._run_shell(self.app, BLOCK_CMD, session_id=BLOCK_SESSION, shape="compute"),
                               "run_shell on the block")
         lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
         up: Any = None
@@ -1105,16 +1105,16 @@ class Check:
         whether the scheduler still lists the block's job, and the record's mailbox (the stop's own sweep closes it
         once `down`; one more sweep is asked when it did not). Never a job's cancel: a job of the check's still listed
         is kept by this stop (jobs="keep") — its cancel is by its own id."""
-        from hpc_bridge import batch, exchange, server, stewards
+        from hpc_bridge import batch, commands, exchange, stewards, stopping
 
         log: list[dict[str, Any]] = []
         inner = exchange.exchange_of(self.app)
         self.app.exchange = EndRecorder(inner, log)
         started = time.monotonic()
         try:
-            st = await self.call(server._stop_endpoint(self.app), "stop_endpoint")
+            st = await self.call(stopping._stop_endpoint(self.app), "stop_endpoint")
             if st.status == "needs_confirmation":
-                st = await self.call(server._stop_endpoint(self.app, jobs="keep"), "stop_endpoint (jobs kept)")
+                st = await self.call(stopping._stop_endpoint(self.app, jobs="keep"), "stop_endpoint (jobs kept)")
         finally:
             self.app.exchange = inner
         rec["stop"] = {"t_s": round(started - self.t0, 1), "took_s": round(time.monotonic() - started, 1),
@@ -1130,7 +1130,7 @@ class Check:
                  f"end(): {said or 'not sent'} — {_short(st.notice, 200)}")
         job = str(rec.get("job") or "")
         if NATIVE.fullmatch(job):
-            out = await self.call(server._run_shell(self.app, f"squeue -h -j {job} -o %T", session_id=SESSION,
+            out = await self.call(commands._run_shell(self.app, f"squeue -h -j {job} -o %T", session_id=SESSION,
                                                     shape="login"), "squeue")
             rec["squeue_after_stop"] = (out.stdout or "").strip()
         ref = rec.get("ref")
@@ -1149,7 +1149,7 @@ class Check:
         """Every job submitted and not seen ended: cancelled by its own id through hpc-bridge, then followed (at most
         a minute) until the scheduler says it ended. A job the check's own ledger holds that it never got an answer
         for (a submit that timed out) is one of them: the state dir is the check's alone."""
-        from hpc_bridge import batch, server
+        from hpc_bridge import batch, core
         from hpc_bridge.ledger import JOB_LIVE
 
         b = self.block
@@ -1172,7 +1172,7 @@ class Check:
             if rec.get("ended"):
                 continue
             try:
-                r = await asyncio.wait_for(server._cancel(self.app, rec["job_id"], "abort"), CALL_S)
+                r = await asyncio.wait_for(core._cancel(self.app, rec["job_id"], "abort"), CALL_S)
                 rec["cleanup"] = {"status": r.status, "notice": r.notice}
                 self.say(f"  cleanup: cancel('{rec['job_id']}', 'abort'): {r.status} — {_short(r.notice, 200)}")
                 for _ in range(4):
@@ -1189,7 +1189,7 @@ class Check:
                 pass
 
     async def teardown(self) -> None:
-        from hpc_bridge import server
+        from hpc_bridge import stopping
 
         live = [r for r in self.jobs.values() if not r.get("ended")]
         if self.app is None or self.app.state.endpoint_id is None:
@@ -1209,7 +1209,7 @@ class Check:
         st = None
         for _ in range(6):
             try:
-                st = await asyncio.wait_for(server._teardown_endpoint(self.app), CALL_S)
+                st = await asyncio.wait_for(stopping._teardown_endpoint(self.app), CALL_S)
             except BaseException as exc:  # noqa: BLE001 - said below
                 self.step("teardown", started, error=type(exc).__name__)
                 break
@@ -1391,7 +1391,7 @@ class FacilityCheck(Check):
         """One session block through ensure_endpoint_up: its terms checked against the plan before the yes; its
         steward key and mailbox; warm; its lay-down task answered; its steward's `started` read (the first block on a
         facility home waits for the install); one command on it; a live status() answer; then the stop."""
-        from hpc_bridge import batch, earlier, server, stewards
+        from hpc_bridge import batch, bring_up, commands, earlier, stewards
 
         p = self.plan
         if len(self.blocks) >= p.blocks or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
@@ -1410,7 +1410,7 @@ class FacilityCheck(Check):
         self.blocks.append(rec)
         self.block = rec   # the stop's cleanup reads the block it is on
         started = time.monotonic()
-        st = await self.call(server._ensure_endpoint_up(self.app, **kw), "ensure_endpoint_up")
+        st = await self.call(bring_up._ensure_endpoint_up(self.app, **kw), "ensure_endpoint_up")
         self._block_status(rec, st, "terms")
         rec["terms"] = st.block.model_dump(mode="json") if st.block is not None else None
         rec["terms_problem"] = self._block_terms_problem(st.block) if st.status == "needs_confirmation" else (
@@ -1419,7 +1419,7 @@ class FacilityCheck(Check):
             raise Failed(f"{rec['which']}: hpc-bridge's terms are not the planned block ({rec['terms_problem']}); no "
                          "yes was given")
         rec["confirmed_at"] = time.time()   # from here a block may bill: a failure stops it (`cleanup`)
-        st = await self.call(server._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
+        st = await self.call(bring_up._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
         self._block_status(rec, st, "yes")
         self.step(f"{rec['which']}.yes", started, status=st.status, notice=st.notice, terms=rec["terms"])
         led = batch.ledger_of(self.app)
@@ -1446,7 +1446,7 @@ class FacilityCheck(Check):
             if time.monotonic() - yes_at > QUEUE_WAIT_S:
                 raise Failed(f"{rec['which']}: not warm within {QUEUE_WAIT_S // 60} min of the yes")
             await asyncio.sleep(POLL_S)
-            st = await self.call(server._ensure_endpoint_up(self.app, recheck=False, **kw), "ensure_endpoint_up")
+            st = await self.call(bring_up._ensure_endpoint_up(self.app, recheck=False, **kw), "ensure_endpoint_up")
             self._block_status(rec, st, "wait")
         rec["job"] = st.block_job_id
         rec["warm_after_s"] = round(time.monotonic() - yes_at, 1)
@@ -1463,7 +1463,7 @@ class FacilityCheck(Check):
                    for r in led.stewards_of("block", ref)) or time.monotonic() > heard_by:
                 break
             await asyncio.sleep(POLL_S)
-        out = await self.call(server._run_shell(self.app, BLOCK_CMD, session_id=BLOCK_SESSION, shape="compute"),
+        out = await self.call(commands._run_shell(self.app, BLOCK_CMD, session_id=BLOCK_SESSION, shape="compute"),
                               "run_shell on the block")
         lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
         up: Any = None
@@ -1492,7 +1492,7 @@ class FacilityCheck(Check):
         login shape): its state and End (`sacct_cmd`), again every POLL_S while it has no End, at most SACCT_WAIT_S —
         all within this block's own walltime (no block more, no walltime more). `end_at`: its steward's `end()` answer,
         which the End is held against (`sacct_verdict`)."""
-        from hpc_bridge import server
+        from hpc_bridge import commands
 
         reads: list[str | None] = []
         state: str | None = None
@@ -1500,7 +1500,7 @@ class FacilityCheck(Check):
         until = time.monotonic() + SACCT_WAIT_S
         while True:
             read_at = time.time()   # the last read's: taken before it is sent (`sacct_verdict`)
-            out = await self.call(server._run_shell(self.app, sacct_cmd(job), session_id=BLOCK_SESSION,
+            out = await self.call(commands._run_shell(self.app, sacct_cmd(job), session_id=BLOCK_SESSION,
                                                     shape="compute"), "run_shell (sacct of the earlier block)")
             state, end = sacct_read(out.stdout, job) if getattr(out, "phase", None) == "complete" else (None, None)
             reads.append(state)
@@ -1516,14 +1516,14 @@ class FacilityCheck(Check):
     async def stop_facility_block(self, rec: dict[str, Any]) -> None:
         """stop_endpoint, with the steward `end()` answers it gets recorded (`EndRecorder`): on a facility endpoint it
         drains, then sends `end()` to the block's current steward; its answer stays `draining`."""
-        from hpc_bridge import batch, exchange, server
+        from hpc_bridge import batch, exchange, stopping
 
         log: list[dict[str, Any]] = []
         inner = exchange.exchange_of(self.app)
         self.app.exchange = EndRecorder(inner, log)
         started = time.monotonic()
         try:
-            st = await self.call(server._stop_endpoint(self.app), "stop_endpoint")
+            st = await self.call(stopping._stop_endpoint(self.app), "stop_endpoint")
         finally:
             self.app.exchange = inner
         rec["stop"] = {"t_s": round(started - self.t0, 1), "took_s": round(time.monotonic() - started, 1),
@@ -1546,7 +1546,7 @@ class FacilityCheck(Check):
         """A campaign pool on the facility endpoint: its terms checked against the plan before the yes (an envelope
         whose cap is the plan's bound and whose max_jobs counts every block of the run), one row, its pool block's
         steward heard, then cancel(<it>, 'abort') through its stewards — again once drained."""
-        from hpc_bridge import batch, exchange, server, stewards
+        from hpc_bridge import batch, core, exchange, stewards
 
         p = self.plan
         spec = {"max_blocks": 1, "walltime": p.pool_walltime, "task_walltime_s": POOL_TASK_S, "partition": p.partition,
@@ -1556,7 +1556,7 @@ class FacilityCheck(Check):
         rec: dict[str, Any] = {"which": "pool", "spec": spec, "envelope": envelope}
         self.pool = rec
         started = time.monotonic()
-        res = await self.call(server._open_campaign(self.app, pool=spec, envelope=envelope), "open_campaign")
+        res = await self.call(core._open_campaign(self.app, pool=spec, envelope=envelope), "open_campaign")
         rec["terms"] = res.terms.model_dump(mode="json") if res.terms is not None else None
         worst = float(res.terms.worst_case) if res.terms is not None else None
         rec["terms_problem"] = (f"answered {res.phase} ({res.reason})" if res.phase != "needs_confirmation" else
@@ -1565,7 +1565,7 @@ class FacilityCheck(Check):
                                 if worst > p.su_pool + 1e-6 or res.terms.unit not in SU_UNITS else None)
         if rec["terms_problem"] is not None:
             raise Failed(f"pool: not the planned pool ({rec['terms_problem']}): {_short(res.notice, 300)}")
-        res = await self.call(server._open_campaign(self.app, pool=spec, envelope=envelope, confirm_spend=True),
+        res = await self.call(core._open_campaign(self.app, pool=spec, envelope=envelope, confirm_spend=True),
                               "open_campaign (yes)")
         self.step("pool.open", started, phase=res.phase, notice=res.notice)
         if res.phase != "open" or res.campaign is None:
@@ -1579,12 +1579,12 @@ class FacilityCheck(Check):
         earlier_job = str(self.blocks[0].get("job") or "") if self.blocks else ""
         rec["command"] = command = pool_cmd(earlier_job)
         row_sent_at = time.time()   # the row reads sacct after this: its read's lower bound (`sacct_verdict`)
-        b = await self.call(server._run_batch(self.app, command=command, rows=[{}], task_walltime_s=POOL_TASK_S,
+        b = await self.call(core._run_batch(self.app, command=command, rows=[{}], task_walltime_s=POOL_TASK_S,
                                               campaign_id=cid), "run_batch")
         rec["batch"] = {"phase": b.phase, "notice": b.notice, "id": b.batch_id}
         heard_by = time.monotonic() + QUEUE_WAIT_S
         while box.get("mailbox") and time.monotonic() < heard_by:
-            st = await self.call(server._status(self.app, cid), "status (campaign)")
+            st = await self.call(core._status(self.app, cid), "status (campaign)")
             await stewards.read(self.app, "campaign", cid, budget_s=stewards.READ_S)
             heard = [r for r in batch.ledger_of(self.app).stewards_of("campaign", cid) if r.get("started_at")]
             if heard and (st.counts is None or not (st.counts.in_flight or st.counts.backlog)):
@@ -1592,7 +1592,7 @@ class FacilityCheck(Check):
             await asyncio.sleep(POLL_S)
         rec["heard"] = batch.ledger_of(self.app).stewards_of("campaign", cid)
         if earlier_job and b.batch_id:   # the row's own read of block 1's job (its tail): the scheduler's truth
-            row = await self.call(server._status(self.app, b.batch_id), "status (the pool's row)")
+            row = await self.call(core._status(self.app, b.batch_id), "status (the pool's row)")
             tail = "\n".join(r.tail for r in getattr(row, "results", None) or [])
             state, end = sacct_read(tail, earlier_job)
             rec["earlier_sacct"] = {"job": earlier_job, "state": state, "end": end,
@@ -1608,7 +1608,7 @@ class FacilityCheck(Check):
             inner = exchange.exchange_of(self.app)
             self.app.exchange = EndRecorder(inner, log)
             try:
-                r = await self.call(server._cancel(self.app, cid, "abort"), "cancel (abort)")
+                r = await self.call(core._cancel(self.app, cid, "abort"), "cancel (abort)")
             finally:
                 self.app.exchange = inner
             aborts.append({"t_s": self.t(), "status": r.status, "notice": r.notice,
@@ -1621,7 +1621,7 @@ class FacilityCheck(Check):
 
     async def cleanup(self) -> None:
         """A block asked for and not stopped: stop_endpoint; a pool opened: cancel(<it>, 'abort')."""
-        from hpc_bridge import server
+        from hpc_bridge import core
 
         b = self.block
         if b is not None and b.get("confirmed_at") and not b.get("stopped"):
@@ -1632,7 +1632,7 @@ class FacilityCheck(Check):
         pl = self.pool
         if pl is not None and pl.get("campaign_id") and not pl.get("stopped"):
             try:
-                r = await asyncio.wait_for(server._cancel(self.app, pl["campaign_id"], "abort"), CALL_S)
+                r = await asyncio.wait_for(core._cancel(self.app, pl["campaign_id"], "abort"), CALL_S)
                 pl["cleanup"] = {"status": r.status, "notice": r.notice}
             except BaseException as exc:  # noqa: BLE001 - said; `left` names it
                 pl["cleanup"] = {"error": type(exc).__name__}

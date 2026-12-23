@@ -347,7 +347,7 @@ def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str
 def _logged_refusal_notice(app: AppCtx, rt: ShapeRuntime, answer: SubmitAnswer,
                            lost: Collection[tuple[SentCheck, str, str]]) -> str:
     """The words of a refusal only the block request's user endpoint log holds, voided on the stop's own evidence (#212:
-    server._void_logged_refusal) — ensure_endpoint_up's `down`, and run_shell's / reset_session's `failed` after
+    bring_up._void_logged_refusal) — ensure_endpoint_up's `down`, and run_shell's / reset_session's `failed` after
     "scheduler compute shape: ": the REJECTED answer with the reply read from that log (`answer`),
     then why it is final — the check it was sent for can never run nor start a block, in the words a stop uses for the
     same verdict (`lost`: (check, user endpoint, when its bad state was logged); stop._lost_checks_words)."""
@@ -371,7 +371,7 @@ def _no_account_notice(app: AppCtx | None, error: str | None, identity: str | No
 
 # How long a facility endpoint's block may allocate before the provisioning notice says what the client cannot see
 # there (a long queue, a rejection, a running block whose worker cannot answer) and asks the user to look: from then
-# on, waiting longer is no answer (server._finish_answer: no `wait_s` advice).
+# on, waiting longer is no answer (bring_up._finish_answer: no `wait_s` advice).
 MEP_UNSEEN_S = 300
 
 

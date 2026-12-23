@@ -61,7 +61,7 @@ async def test_connecting_twice_in_one_session_answers_reused_false_and_the_same
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     first = await server._connect_facility(app, "anvil")
     assert first.phase == "needs_account" and first.reused is False, first   # a fresh bring-up
@@ -260,7 +260,7 @@ async def _two_connects(monkeypatch, first, second):
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, MYBALANCE, ""))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
     which = {"f": first}
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: which["f"])
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: which["f"])
     a = await server._connect_facility(app, "anvil")
     which["f"] = second
     return app, a, await server._connect_facility(app, "anvil")

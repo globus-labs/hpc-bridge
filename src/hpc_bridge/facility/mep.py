@@ -281,7 +281,7 @@ class MEPFacility:
         the template uses a key, nor is the registry entry sending it). With no template read, the schema listing it
         (Anvil's) or the registry entry sending it itself (`defaults.extra`) lets the request through, and the terms
         claim no slice on it (`block_size`). Never a key it would drop: a request it does not take is refused, not
-        silently dropped (server._ensure_endpoint_up, terms.size_refusal)."""
+        silently dropped (bring_up._ensure_endpoint_up, terms.size_refusal)."""
         wire = self.key_map.get(key, key)
         sc = self.schema or {}
         raw = sc.get("properties")
@@ -398,7 +398,7 @@ class MEPFacility:
         except LoginNeededError:
             # no Globus login stored (require_stored_login): not "not readable" — unread, and read once one is stored.
             # Until then no call is refused on what the template would say: a call that names a size asks for the
-            # login instead (server._template_refusal), and the pass after it reads the template and checks the size
+            # login instead (bring_up._template_refusal), and the pass after it reads the template and checks the size
             self.unread_for_login = True
             return
         except Exception as exc:  # noqa: BLE001 - metadata is a courtesy; the canary still decides

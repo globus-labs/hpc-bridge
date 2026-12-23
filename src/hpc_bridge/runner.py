@@ -307,7 +307,7 @@ _CANARY_CMD = (
     f"python -c \"import importlib.metadata as m;print('{_CANARY_GCE}',m.version('globus-compute-endpoint'))\" "
     "2>/dev/null || true; "
     # The local account the worker runs as: on a facility endpoint, the identity mapping's — a stop names it for
-    # `squeue -u` (server._stop_mep, #178).
+    # `squeue -u` (stopping._stop_mep, #178).
     f'echo "{_CANARY_USER} $(id -un 2>/dev/null)"; '
     # The scheduler job the worker runs in (Slurm's or PBS's job id; empty on a LocalProvider block): which BLOCK
     # answered. After an idle presumption, the block that answers next is dated by it: the old block keeps its age, a
@@ -829,7 +829,7 @@ class GlobusRunner:
         # queued can make the endpoint start a block for it.
         self._sent: list[tuple[Any, float]] = []
         # The block request each of those was sent for (the `hpcb_block` of this runner's config AT ITS SEND, by future
-        # id): a stop matches a check to its own compute user endpoint by it (server._settle_by_evidence). Read at the
+        # id): a stop matches a check to its own compute user endpoint by it (stopping._settle_by_evidence). Read at the
         # send, never later — the shape's config can be the same dict and gets a new request's number after it.
         self._sent_blocks: dict[int, Any] = {}
         # When this process first SAW each one's task id (wall clock and monotonic, by future id): the service took the
@@ -1142,7 +1142,7 @@ class GlobusRunner:
     def pending_check(self) -> Any | None:
         """The check still out (the canary's future: sent, not answered — a future the SDK failed on the client's side
         included, while no look found its answer — and not yet past `_CANARY_MAX_WAIT_S`, after which the next `canary`
-        sends it again), or None. What a wait watches (server._wait_for_block): read only."""
+        sends it again), or None. What a wait watches (bring_up._wait_for_block): read only."""
         fut, sent = self._canary_fut, self._canary_submitted_at
         if fut is None or not self._unanswered(fut) or sent is None or time.monotonic() - sent > _CANARY_MAX_WAIT_S:
             return None
@@ -1161,8 +1161,8 @@ class GlobusRunner:
 
     async def look_check(self, check: Any) -> Look | None:
         """A look by task id (`look_up`) at `check`, this runner's current check, for a wait that watches it
-        (server._wait_for_block): what the service has for it when the result stream has not brought it — at most every
-        `LOOK_EVERY_S`; a future the SDK failed on the client's side renews the stream first, as `canary` does. A
+        (bring_up._wait_for_block): what the service has for it when the result stream has not brought it — at most
+        every `LOOK_EVERY_S`; a future the SDK failed on the client's side renews the stream first, as `canary` does. A
         success lands the check (`read_check` then reads it, dated by the service's completion time); a failure is kept
         for `read_check`. Never sends anything."""
         if check is None or check is not self._canary_fut or self.check_landed(check):

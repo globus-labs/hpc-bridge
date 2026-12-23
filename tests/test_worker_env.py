@@ -196,7 +196,7 @@ async def test_the_stale_note_reaches_the_connect_notice(monkeypatch):
     fac = MEPFacility.from_entry(entry, client_factory=lambda: _Client(UPGRADED))
     app = AppCtx(facility=fac, profile=Profile())
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     app.route_chosen["delta"] = "facility"   # Delta has two routes (2026-12-09): this session chose its endpoint's
     res = await server._connect_facility(app, "delta")
     assert "STALE ENTRY" in res.notice and f"v{UPGRADED}" in res.notice

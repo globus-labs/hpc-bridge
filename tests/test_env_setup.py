@@ -1114,7 +1114,7 @@ async def test_a_details_without_env_setup_takes_the_proposals(monkeypatch):
     assert "Leave env_setup OUT of details=" in (res.notice or "")
     built = {}
 
-    def fake_facility(entry, *, account):
+    def fake_facility(entry, *, account, **_):
         built["env_setup"] = entry.compute.env_setup
         raise RuntimeError("stop here")  # the entry is what this test is about
 

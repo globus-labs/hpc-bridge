@@ -33,8 +33,8 @@ import types
 import pytest
 
 from tests.fake_sched import FakeSched
+from tests.support.runners import _PendingFuture
 from tests.swarm_world import BASH, pbs_world, swarm_job
-from tests.test_server import _PendingFuture
 from tests.test_swarm_attempt3_r1 import _job_of
 from tests.test_swarm_laydown import INSTALL
 from tests.test_swarm_phase2 import COORD, W1, _fake_globus, _ledger, _user_confirms

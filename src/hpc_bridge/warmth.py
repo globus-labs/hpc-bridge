@@ -69,7 +69,10 @@ from .context import (
     _idle_release_s,
     _left_state,
     _supported_shapes,
+    ask_preauth,
+    call_words,
     facility_caps,
+    facility_key,
     facility_meta,
     facility_ssh,
     facility_uep,
@@ -177,7 +180,7 @@ def _shape_runtime(app: AppCtx, shape: str) -> ShapeRuntime:
 # another task), and a relaunching block still reads `running` (Parsl relaunches it). Every guard keeps treating it as
 # live, with ONE exception: on a facility multi-user endpoint nothing can cancel a task and its manager stays online
 # (it is never ORPHANED), so stop and the detach would wait on a lost one forever. There, a task pending past its
-# ceiling plus this grace is presumed lost and no longer holds them (server._block_work); everything else still waits.
+# ceiling plus this grace is presumed lost and no longer holds them (calls._block_work); everything else still waits.
 _LOST_TASK_GRACE_S = 600.0
 
 def _past_ceiling(h: TaskHandle, now: float | None = None) -> bool:
@@ -351,7 +354,7 @@ def _settle_left_behind(app: AppCtx) -> None:
     reads: once none of a block's earlier work is out (`_still_out`), it is banked into the session's spend
     (`AppCtx.released_spend`) to its idle window and the release margin after the latest that work can have run
     (`_work_ended_by`) — to that end, with no idle window known — beyond now when that is still ahead. Read by every
-    answer that carries the figure (server._fills_spend). Nothing here awaits."""
+    answer that carries the figure (calls._fills_spend). Nothing here awaits."""
     now, kept = time.monotonic(), []
     for b in app.left_behind:
         if any(_still_out(app, w) for w in b.work):
@@ -407,11 +410,11 @@ def _cancel_words(job: str | None, scheduler: str) -> str:
 
 def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None:
     """While D9's clock runs with its earlier work out — on the bound compute block, or on one let go of
-    (`AppCtx.left_behind`) — what every MCP answer carrying session_spend says (server._fills_spend, at the tool
+    (`AppCtx.left_behind`) — what every MCP answer carrying session_spend says (calls._fills_spend, at the tool
     boundary only): the block is counted from its confirmation though nothing has answered on it, because that work
     (named) is still out where its check went, and what ends it — a way that would (review round 4, N8: the figure
     grew on a block that read provisioning, and no answer said why; review round 5, F1). On an SSH endpoint a stop
-    releases the block, unless the stop could refuse (`stop_refused`: server._stop_would_refuse), when a teardown is
+    releases the block, unless the stop could refuse (`stop_refused`: calls._stop_would_refuse), when a teardown is
     the way; on a facility endpoint, or one torn down since, nothing here can end it, and the user can, with the
     block's cancel. None otherwise."""
     parts = []
@@ -459,13 +462,14 @@ def _drain_shape_tasks(app: AppCtx, shape: str) -> None:
     for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()]:
         app.tasks.pop(tid, None)
 
-# ---- a wait's look (ensure_endpoint_up's `wait_s`: server._wait_for_block) -------------------------------------------
+# ---- a wait's look (ensure_endpoint_up's `wait_s`: bring_up._wait_for_block)
+# -------------------------------------------
 
 @dataclasses.dataclass(frozen=True)
 class Watch:
     """What a wait watches: the check `check` still out on `runner`, the runner of the shape's runtime `rt`, on endpoint
     `eid`. While it is set (`WATCH`), the one look that reads that check once it has landed sends no check, rebuilds no
-    runner, bootstraps, repairs and submits nothing (`_confirm_worker`, `_provision`, server._ensure_up_steps)."""
+    runner, bootstraps, repairs and submits nothing (`_confirm_worker`, `_provision`, bring_up._ensure_up_steps)."""
 
     eid: str
     rt: ShapeRuntime
@@ -485,7 +489,7 @@ WATCH: contextvars.ContextVar[Watch | None] = contextvars.ContextVar("hpcb_watch
 class WatchMoved(Exception):   # a wait's own signal, not an error
     """The endpoint, runtime or runner a wait watched changed under it (a stop, a teardown, a connect, a rebuild) — or,
     with the argument "login", the stored Globus login left: nothing is looked at, and the wait says why
-    (server._wait_for_block)."""
+    (bring_up._wait_for_block)."""
 
 
 def check_out(app: AppCtx, shape: str) -> Any | None:
@@ -510,7 +514,7 @@ def watch_of(app: AppCtx, shape: str) -> Watch | None:
     """A wait's watch of the shape as it stands now, or None when there is no check to watch: one still out
     (`check_out`), or one that has landed with its answer unread (`landed_unread`: the SDK's thread answered it after
     the canary's wait gave up, before the answer was decided under the lock — the wait's one look reads it; review
-    round 1 of #377). Taken where the answer is decided (server._block_answer)."""
+    round 1 of #377). Taken where the answer is decided (bring_up._block_answer)."""
     rt = app.shapes.get(shape)
     eid = app.state.endpoint_id
     check = check_out(app, shape) or landed_unread(app, shape)
@@ -543,25 +547,41 @@ def sleep_counter() -> float:
 
 
 def note_wake(app: AppCtx) -> float | None:
-    """At each tool call's start (server._fills_spend): if this machine slept since the last call (`sleep_counter` grew
+    """At each tool call's start (calls._fills_spend): if this machine slept since the last call (`sleep_counter` grew
     by `SLEEP_GAP_S` or more), the Executors' result streams may be dead without a word — their AMQP connections do not
     survive a sleep reliably, while a submit (a fresh HTTPS request) still works, so checks and commands ran and their
-    results never came back (Polaris, 2026-12-15). Every shape's runner, and the env-build runner, renews its Executor
-    before its next send (`GlobusRunner.renew`: nothing re-sent, nothing cancelled that was sent); anything still out
-    on the old streams is looked up by task id when it is next waited on. The next tool answer says so once
-    (`take_wake_note`). Returns the seconds slept, or None. Synchronous: no other call interleaves. The work in flight
-    across the sleep itself is the known limit (the spend clock, decisions of 2026-12-06); this is recovery after it."""
+    results never came back (Polaris, 2026-12-15). On every facility of the session (the sleep was the machine's, not
+    the call's facility's) every shape's runner, and the env-build runner, renews its Executor before its next send
+    (`GlobusRunner.renew`: nothing re-sent, nothing cancelled that was sent); anything still out on the old streams is
+    looked up by task id when it is next waited on. The next tool answer says so once (`take_wake_note`). Returns the
+    seconds slept, or None. Synchronous: no other call interleaves. The work in flight across the sleep itself is the
+    known limit (the spend clock, decisions of 2026-12-06); this is recovery after it."""
     now = sleep_counter()
     last, app.sleep_mark = app.sleep_mark, now
     if last is None or now - last < SLEEP_GAP_S:
         return None
     slept = now - last
-    renewed = 0
+    # (lists: every facility's, never only up to the first; then the login runners of the swarms elsewhere)
+    if any([*[_wake(on) for on in app.views()], *[_renew_after_sleep(r) for r in app.swarm_logins.values()]]):
+        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
+                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
+                         "looks up by task id any result they missed, and checks each billed block again before its "
+                         "next command.")
+    return slept
+
+
+def _renew_after_sleep(runner: Any) -> bool:
+    renew = getattr(runner, "renew", None)
+    if callable(renew):
+        renew("this machine slept")
+    return callable(renew)
+
+
+def _wake(app: AppCtx) -> bool:
+    """`note_wake` on one facility: whether anything there was renewed or is to be checked again."""
+    renewed = False
     for runner in [getattr(rt, "runner", None) for rt in app.shapes.values()] + [app.env_runner]:
-        renew = getattr(runner, "renew", None)
-        if callable(renew):
-            renew("this machine slept")
-            renewed += 1
+        renewed = _renew_after_sleep(runner) or renewed
     # a login runner kept for a reconnect (#379): its worker may have idle-released in the sleep, which monotonic time
     # does not count — its proof of life carries over to none (review round 1 of #391, F2); the node's wait stands
     app.check_learning = {eid: replace(t, proof=None) for eid, t in app.check_learning.items()}
@@ -576,12 +596,7 @@ def note_wake(app: AppCtx) -> float | None:
     for name, rt in app.shapes.items():
         if _live_task_handles(app, name):
             rt.handles_unproven = True
-    if renewed or warm:
-        app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
-                         "renewed its result connections to Globus Compute (a sleep can end them without a word), "
-                         "looks up by task id any result they missed, and checks each billed block again before its "
-                         "next command.")
-    return slept
+    return renewed or bool(warm)
 
 
 async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
@@ -725,7 +740,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
     was_warm = rt.block.since is not None
     watch = WATCH.get()
     if watch is not None and not watch.holds(app, shape):
-        raise WatchMoved   # (server._ensure_up_steps checked it under this lock: defensive)
+        raise WatchMoved   # (bring_up._ensure_up_steps checked it under this lock: defensive)
     runner = _runner_for(app, shape)   # (under a watch, the runner it watched: never a rebuild)
     now = time.monotonic()
     # A task still running on this block IS liveness — the worker is demonstrably executing our work.
@@ -853,7 +868,7 @@ async def _confirm_worker(app: AppCtx, shape: str, *, force: bool) -> BlockState
 
 def _retain_inflight(app: AppCtx, rt: ShapeRuntime | None) -> None:
     """A compute runtime dropped while a dispatch is still inside its sync-wait on it: that command is on the endpoint,
-    so keep the runtime where a stop looks (`AppCtx.released_inflight`; server._block_work counts it while the endpoint
+    so keep the runtime where a stop looks (`AppCtx.released_inflight`; calls._block_work counts it while the endpoint
     it was sent to is the bound one — after a teardown or a re-bind elsewhere it is abandoned, as its tasks are).
     Runtimes whose calls have all returned are pruned here."""
     app.released_inflight = [r for r in app.released_inflight if r.inflight] + (
@@ -878,7 +893,8 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     app.shapes.clear()
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
-    app.ask_again_on.clear()  # and a fresh proposal owed after a re-bind (server._ensure_endpoint_up): this binding's
+    key = facility_key(app)   # and a fresh proposal owed here (bring_up._ensure_endpoint_up): this binding's
+    app.session.ask_again_on = {who: owed for who, owed in app.ask_again_on.items() if owed != key}
     # the session's env and what is known of its builds are the binding's too (block environments); a build still out
     # runs on to its end on the facility, and is found there by the next binding's own check (envs.ensure_built)
     app.env_spec = app.env_pending = app.env_note = None
@@ -1329,7 +1345,7 @@ async def _provision(
     # read again once the endpoint's template is known (below)
     asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None
     if app.state.endpoint_id is None and WATCH.get() is not None:
-        raise WatchMoved   # a wait's look never bootstraps (server._ensure_up_steps checked it under this lock)
+        raise WatchMoved   # a wait's look never bootstraps (bring_up._ensure_up_steps checked it under this lock)
     unbound = app.state.endpoint_id is None   # this call finds or starts the endpoint (below)
     stamped = False   # a bootstrap below stamps its own fresh start at once
     if app.state.endpoint_id is None:
@@ -1547,9 +1563,9 @@ async def _repair_broken_env(app: AppCtx, shape: str, rt: ShapeRuntime, block: B
         # ended, and a call cancelled meanwhile, or a re-bind that drops the task unread (`_abandon_env_repairs`), never
         # reaches the stamp after it (review round 2 of #391, C1) — a proof of life from before carries over to none
         _workers_started(app, eid)
-        task = asyncio.ensure_future(repair(app.profile, eid, wanted=_still_bound(app, eid)))
+        task = app.reconciler.start("endpoint repair", repair(app.profile, eid, wanted=_still_bound(app, eid)), key=eid,
+                                    awaited=True)
         app.env_repair_tasks[eid] = task
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())   # read, so an unread failure is not logged
     cause = cause or app.env_repair_causes.get(eid, "")
     app.env_repair_causes[eid] = cause
     try:
@@ -1638,7 +1654,7 @@ async def _settle_env_repairs(app: AppCtx, timeout: float = _SETTLE_REPAIR_S) ->
 def _released_waiting(app: AppCtx) -> list[ShapeRuntime]:
     """Runtimes a release or a re-bind retired while a call was still inside its sync-wait on them, sent to the bound
     endpoint (`AppCtx.released_inflight`): that command runs there still. After a teardown or a re-bind elsewhere it
-    is abandoned, as its tasks are. Counted by server._block_work and by the repair's busy check."""
+    is abandoned, as its tasks are. Counted by calls._block_work and by the repair's busy check."""
     eid = app.state.endpoint_id
     return [r for r in app.released_inflight
             if r.inflight and r.runner is not None and r.runner.endpoint_id == eid]
@@ -1670,10 +1686,8 @@ def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) ->
     if target is None or not getattr(target, "control_dir", None) or not (
             key_accepted_second_factor_pending(said) or is_interactive_auth_failure(255, said)):
         return False
-    facility = app.machine or "the facility"
-    resume = f"ensure_endpoint_up(shape={shape!r})"
-    app.pending_preauth = (facility, target)
-    app.preauth_resume = resume
+    resume = call_words(app, "ensure_endpoint_up", f"shape={shape!r}")
+    ask_preauth(app, facility_key(app), target, resume=resume)
     cmd = target.preauth_command()
     # the user's own terminal leads, as in every login handoff (`_needs_preauth_result`); the code in chat: a fallback
     code = (" (Only if they cannot run it and the facility takes a ONE-TIME CODE: the CURRENT code goes to "
@@ -1736,7 +1750,7 @@ def _job_may_exist(rt: ShapeRuntime) -> bool:
     rule), or timed out (parsl does not kill it): runner.may_have_queued — on a billed shape whose spend was confirmed
     (#212). Never voided as a rejection is: the confirmation, the block's identity and its durable record stand for
     that job; `_provision` holds the block (`Block.may_be_queued`), so no further check is sent on it, and the answers
-    stay `provisioning` (server._cold_verdict)."""
+    stay `provisioning` (bring_up._cold_verdict)."""
     c = rt.last_canary
     return (c is not None and not c.ok and _submit_rejected(c.error) and may_have_queued(c)
             and _billable(rt) and rt.spend_confirmed)
@@ -1778,11 +1792,11 @@ def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block:
     `_read_checks` read them: another process's, or this one's before a restart; one this process wrote and no longer
     holds has resolved, as `_our_checks` rules; only that block request's rows are read, through `_row_check`, and a row
     whose block request cannot be read may be its), not known resolved — where a log-read void can stand
-    (server._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend is not
-    confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of those
-    tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no id may
-    still be on its way to the service; one taken at a time the record does not hold readably has no age to judge — as
-    `server._settle_by_evidence` rules). Callers hold app.lock."""
+    (bring_up._void_logged_refusal, #212); None where it cannot: the runtime, endpoint or block moved on, the spend is
+    not confirmed (or a rejection or a hold already settled it), the block was ever up or its clock runs, or one of
+    those tasks is not a check with a task id and a time it was taken (a command runs the user's work; a check with no
+    id may still be on its way to the service; one taken at a time the record does not hold readably has no age to
+    judge — as `stopping._settle_by_evidence` rules). Callers hold app.lock."""
     if (app.state.endpoint_id != eid or app.shapes.get(shape) is not rt or not _same_block(rt, block)
             or not _billable(rt) or not rt.spend_confirmed or held_block(rt) or rt.rejection is not None
             or block.since is not None or block.warm_confirmed_at is not None or rt.warm_since is not None):
@@ -1811,7 +1825,7 @@ def _void_candidates(app: AppCtx, shape: str, rt: ShapeRuntime, eid: str, block:
 
 def _void_lost_refusal(app: AppCtx, rt: ShapeRuntime, eid: str, checks: list[SentCheck], answer: SubmitAnswer) -> None:
     """D1 (#212, the user's decision): a refusal only the block request's user endpoint log holds, read where the stop's
-    own evidence settles every check of that request `lost` (server._void_logged_refusal) — FINAL, like the stop's own
+    own evidence settles every check of that request `lost` (bring_up._void_logged_refusal) — FINAL, like the stop's own
     verdict. The checks' `lost` is recorded ONCE, as a stop records its own (`_settle_checks`: off the record, never
     asked or looked at again), so ensure_endpoint_up, the re-ask and stop_endpoint reuse that one verdict and nothing
     reads the log afterwards; the confirmation is voided as a rejection voids it (`_void_request`), the scheduler's
@@ -1887,10 +1901,10 @@ def _came_up(rt: ShapeRuntime) -> bool:
 
 def _ssh_left(rt: ShapeRuntime | None) -> SshLeft | None:
     """What a re-bind leaves of an SSH endpoint's compute shape, to say (connect._left_checks_note): nothing cancels a
-    block on a re-bind. The block, if it came up (it idle-releases after its last task), and the pilots the last probe
-    saw live other than that block's own job (a block's pilot leaves the record once a worker answers on it, and when
-    the block is found gone), and a held block's cause (#212: its submit may have queued a job). None: nothing of it
-    is known in the scheduler."""
+    block on a re-bind. A stop whose cancel was not confirmed leaves the same. The block, if it came up (it
+    idle-releases after its last task), and the pilots the last probe saw live other than that block's own job (a
+    block's pilot leaves the record once a worker answers on it, and when the block is found gone), and a held block's
+    cause (#212: its submit may have queued a job). None: nothing of it is known in the scheduler."""
     if rt is None or not _billable(rt):
         return None
     up = rt.spend_confirmed and _came_up(rt)
@@ -2052,18 +2066,19 @@ _STORE_POOL = _RecordThread("hpc-bridge-record")
 async def _on_record_thread(fn: Any, *args: Any) -> Any:
     return await asyncio.wrap_future(_STORE_POOL.submit(fn, *args))
 
+# The kinds of two of the reconciler's tasks, one of each per endpoint
+_FLUSH, _WATCH_IDS = "sent-check record write", "sent-check id watcher"
+
 def _schedule_flush(app: AppCtx, eid: str) -> None:
     """The file is written OFF the event loop (a thread), by one flusher per endpoint, latest state first: a lock
     service or a home directory that hangs (NFS) must never freeze the server. With no running loop (a synchronous
     caller), it is written here."""
+    if app.reconciler.running(_FLUSH, eid):
+        return
     try:
-        loop = asyncio.get_running_loop()
+        app.reconciler.start(_FLUSH, _flush_checks(app, eid), key=eid)
     except RuntimeError:
         _write_pending(app, eid)
-        return
-    task = app.check_flushers.get(eid)
-    if task is None or task.done():
-        app.check_flushers[eid] = loop.create_task(_flush_checks(app, eid))
 
 def _write_job(eid: str, job: _RecordJob, drop: frozenset[str]) -> bool:
     """One pending write, in the record's own directory as decided (`job.root`). Blocking."""
@@ -2138,8 +2153,7 @@ async def _flush_checks(app: AppCtx, eid: str) -> None:
 async def _flush_all(app: AppCtx, timeout: float = 10.0) -> None:
     """Wait — at most `timeout` — for every pending write of the record: at a teardown's end and the server's shutdown
     (and in tests)."""
-    tasks = [t for t in app.check_flushers.values() if not t.done()]
-    if tasks:
+    if tasks := app.reconciler.running(_FLUSH):
         await asyncio.wait(tasks, timeout=timeout)
 
 async def _read_checks(eid: str, timeout: float = 5.0) -> tuple[list[dict], str | None]:
@@ -2214,7 +2228,7 @@ def _note_command_sent(app: AppCtx, shape: str, rt: ShapeRuntime, fut: Any, clie
 def _unheld_commands(app: AppCtx, eid: str | None) -> list[SentCheck]:
     """The commands of ours on endpoint `eid` still on the record of commands sent (`AppCtx.commands_sent`) that no
     live poll handle holds (matched by future: a handle whose future is still pending is the busy refusal's,
-    server._block_work) and that are not known resolved (`_locally_resolved`, `AppCtx.resolved_checks`). One whose
+    calls._block_work) and that are not known resolved (`_locally_resolved`, `AppCtx.resolved_checks`). One whose
     result the client lost and that no poll has taken in yet (`_lives_on`; a poll keeps it in `AppCtx.sent_checks`,
     `_keep_lost_command`), its handle untouched so the poll answers as it would; one whose handle a poll dropped as
     orphaned while the task stayed queued at the service, the manager back since; one whose handle a re-bind dropped
@@ -2230,13 +2244,13 @@ def _commands_out(app: AppCtx, eid: str | None) -> list[SentCheck]:
     """THE commands of ours on endpoint `eid` that may still run though this process cannot fetch their result: kept
     (`AppCtx.sent_checks`: a lost one a poll took in, or a row read back from disk) or on the record of commands sent
     with no live handle (`_unheld_commands`), not known resolved. One list for the stop (its lookup:
-    server._lost_command_refusal), its note (server._stop_would_refuse) and the block's clock (`_lost_work`,
+    stopping._lost_command_refusal), its note (calls._stop_would_refuse) and the block's clock (`_lost_work`,
     `_lost_ceilings`), so none of them can disagree with another (review round 7, F1 and F2)."""
     return [c for c in [*app.sent_checks.get(eid or "", []), *_unheld_commands(app, eid)]
             if c.what == "command" and _check_key(c) not in app.resolved_checks]
 
 def _lost_commands(app: AppCtx, checks: list[SentCheck]) -> list[SentCheck]:
-    """The commands among `checks` that still hold a stop (server._lost_command_refusal, which looks each up and
+    """The commands among `checks` that still hold a stop (stopping._lost_command_refusal, which looks each up and
     refuses while the service says one runs): inside their ceiling (`SentCheck.ceiling_at`), not known resolved. Past
     its ceiling one no longer holds anything — something must let a stop release in the end — but a `down` still waits
     for it to resolve."""
@@ -2275,13 +2289,9 @@ def _note_command_done(app: AppCtx, fut: Any) -> None:
 def _watch_ids(app: AppCtx, eid: str) -> None:
     """Write a task's id to the record as soon as the SDK has it (it arrives from the Executor's submit thread, after
     the submit call returned): looked for every 50 ms, then less often, for two minutes at most."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = app.id_watchers.get(eid)
-    if task is None or task.done():
-        app.id_watchers[eid] = loop.create_task(_watch_ids_loop(app, eid))
+    if not app.reconciler.running(_WATCH_IDS, eid):
+        with contextlib.suppress(RuntimeError):   # no running loop (a synchronous caller)
+            app.reconciler.start(_WATCH_IDS, _watch_ids_loop(app, eid), key=eid)
 
 async def _watch_ids_loop(app: AppCtx, eid: str) -> None:
     delay, give_up = 0.05, time.monotonic() + 120.0
@@ -2397,8 +2407,8 @@ def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: An
 
 # `lost`: the service still says pending, but the check's own compute user endpoint is gone for good — it went into
 # bad state after the check was sent and shut down, and its report of the failure never reached the service (a
-# globus-compute-endpoint race): it can never run, nor start a block (server._settle_by_evidence). Set by a stop, or by
-# ensure_endpoint_up on the same evidence where that user endpoint's log holds the scheduler's refusal (#212:
+# globus-compute-endpoint race): it can never run, nor start a block (stopping._settle_by_evidence). Set by a stop, or
+# by ensure_endpoint_up on the same evidence where that user endpoint's log holds the scheduler's refusal (#212:
 # `_void_lost_refusal`); either way recorded once (`_settle_checks`) and never looked at again.
 CheckState = Literal["ok", "failed", "pending", "unknown", "unsent", "lost"]
 
@@ -3079,9 +3089,14 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
     that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
     after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
-    ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant)."""
+    ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant) — and
+    kept in `AppCtx.ssh_left`, for a re-bind, a stop of another facility and a refusal to name: one nothing was seen of
+    yet, too (it was asked for, and may come up)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
     if compute is not None and not released:
+        asked = SshLeft(up=False) if _billable(compute) and compute.spend_confirmed else None
+        if app.state.endpoint_id is not None and (left := _ssh_left(compute) or asked) is not None:
+            app.ssh_left[app.state.endpoint_id] = left
         _leave_block(app, DEFAULT_SHAPE, compute, how="stop", remember=False)
     until = _presumed_release_at(app, DEFAULT_SHAPE, compute) if compute is not None else None
     _drain_shape_tasks(app, DEFAULT_SHAPE)  # the released block's poll handles are now dead
@@ -3096,18 +3111,22 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     return compute.spend_accrued
 
 def _forget_identity_verdicts(app: AppCtx) -> None:
-    """A new Globus login may be a different identity: drop every sticky no-account verdict and make the
-    runners rebuild (their Executors were built on the old credential)."""
+    """A new Globus login may be a different identity, on every facility of the session: drop every sticky no-account
+    verdict and make the runners rebuild (their Executors were built on the old credential)."""
     from .login import reset_identity_label
 
     reset_identity_label()  # the cached "who am I" may name the previous identity
-    app.worker_user = None  # ...and so may the local account the facility mapped it to
-    for rt in app.shapes.values():
-        if rt.no_account:
-            rt.no_account = None
-            rt.last_canary = None
-        rt.runner_stale = True
-    envs.drop_runner(app)   # the build runner's Executor too (block environments: review S7)
+    for on in app.views():
+        on.worker_user = None  # ...and so may the local account the facility mapped it to
+        for rt in on.shapes.values():
+            if rt.no_account:
+                rt.no_account = None
+                rt.last_canary = None
+            rt.runner_stale = True
+        envs.drop_runner(on)   # the build runner's Executor too (block environments: review S7)
+    for runner in app.swarm_logins.values():   # …and the login runners of the swarms elsewhere: made again when needed
+        runner.close()
+    app.swarm_logins.clear()
 
 async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None:
     """Ensure a worker is live and the shape's runner is bound to it; returns the block state
@@ -3120,7 +3139,7 @@ def _busy_session(app: AppCtx, shape: str, session_id: str) -> str | None:
     """task_id of a task still running on this (shape, session_id), else None. A busy session can't
     take a second command: the two would concurrently mutate the same on-disk cwd/env on the worker.
     (A prior command that became a poll handle; one still inside its sync-wait has no handle yet, and is
-    `AppCtx.sessions_waiting`'s — server._ready_session checks both.)"""
+    `AppCtx.sessions_waiting`'s — commands._ready_session checks both.)"""
     for tid, h in _live_task_handles(app, shape):
         if h.session_id == session_id:
             return tid

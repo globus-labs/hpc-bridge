@@ -39,11 +39,14 @@ def main(argv: list[str]) -> int:
     os.environ["HPC_BRIDGE_STEWARDS"] = "0"
 
     from hpc_bridge import config
+    from hpc_bridge.commands import _run_shell
+    from hpc_bridge.core import _connect_facility
     from hpc_bridge.endpoint import EndpointCLI
     from hpc_bridge.facility.local import LocalFacility
     from hpc_bridge.login import LoginFlow, globus_identity_label
     from hpc_bridge.profile import Profile
-    from hpc_bridge.server import AppCtx, _connect_facility, _run_shell, _teardown_endpoint
+    from hpc_bridge.server import AppCtx
+    from hpc_bridge.stopping import _teardown_endpoint
 
     if LoginFlow().login_required():
         print(f"no Globus login in {fresh}: run scripts/fresh_user_session.sh first")

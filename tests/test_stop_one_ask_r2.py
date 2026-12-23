@@ -21,14 +21,14 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, config, sched_channel, sched_jobs, server, swarm_sched, warmth
+from hpc_bridge import batch, config, sched_channel, sched_jobs, server, stopping, swarm_sched, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, ShellOutcome
+from tests.support.sessions import _none
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_campaign_phase3b import _polaris
-from tests.test_server import _none
 from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _swarm_ends
 
 _BASH = shutil.which("bash")
@@ -46,7 +46,7 @@ def _claims(monkeypatch) -> list[str | None]:
         return EndpointStatus(status="down", block_state="cold", endpoint_id=a.state.endpoint_id, spend_stopped=True,
                               notice="endpoint fully torn down.")
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", claim)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", claim)
     return claimed
 
 
@@ -139,8 +139,8 @@ def _answers(monkeypatch, said: str) -> None:
         return await real(ap, cmd)
 
     monkeypatch.setattr(sched_channel, "_login", login)
-    monkeypatch.setattr(server, "JOBS_GONE_S", 1.0)
-    monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_S", 1.0)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_POLL_S", 0.2)
 
 
 async def test_red_n3_a_refusal_for_one_job_is_never_read_as_gone_for_both(world, monkeypatch):  # noqa: F811
@@ -251,12 +251,12 @@ async def test_red_n5_a_stale_teardown_never_tears_down_what_was_never_asked(wor
     app.teardown_task, app.teardown_eid = t, OTHER             # a finished teardown of another endpoint, never seen
     started: list[str] = []
 
-    async def run(ap, fac, machine, eid):
+    async def run(ap, fac, eid):
         started.append(eid)
         return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, notice="torn down")
 
-    monkeypatch.setattr(server, "_run_teardown", run)
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._run_teardown", run)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     st = await server._teardown_endpoint(app)
     assert started == [] and st.status == "needs_confirmation", (started, st)            # it asks first
     assert c.campaign_id in st.notice and Ledger.open().campaign(c.campaign_id)["state"] == "open", st.notice
@@ -268,11 +268,11 @@ async def test_red_n5b_a_teardown_that_asked_nothing_starts_none(world, monkeypa
     app.state.endpoint_id = None
     started: list[str] = []
 
-    async def run(ap, fac, machine, eid):
+    async def run(ap, fac, eid):
         started.append(eid)
         return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, notice="torn down")
 
-    monkeypatch.setattr(server, "_run_teardown", run)
+    monkeypatch.setattr("hpc_bridge.stopping._run_teardown", run)
     await app.lock.acquire()
     call = asyncio.create_task(server._teardown_endpoint(app))
     await asyncio.sleep(0.1)
@@ -287,14 +287,14 @@ async def test_red_n5b_a_teardown_that_asked_nothing_starts_none(world, monkeypa
 async def test_red_n8_a_rebind_at_the_lock_never_says_the_endpoint_went(world, monkeypatch):  # noqa: F811
     app = world.app
     native = _running(world)
-    real = server._teardown_admission
+    real = stopping._teardown_admission
 
     def admission_then_rebind(a):
         out = real(a)
         a.state.endpoint_id = OTHER                            # a connect that held the lock re-bound meanwhile
         return out
 
-    monkeypatch.setattr(server, "_teardown_admission", admission_then_rebind)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_admission", admission_then_rebind)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert _cancelled(world, native) and "TEARDOWN NOT DONE" in st.notice, st.notice
     assert "before the endpoint went" not in st.notice and native in st.notice, st.notice
@@ -308,7 +308,7 @@ async def test_red_n8b_a_teardown_that_failed_after_its_cancel_never_says_the_en
         return EndpointStatus(status="up", block_state="cold", endpoint_id=a.state.endpoint_id,
                               notice="TEARDOWN FAILED: the login node did not answer.")
 
-    monkeypatch.setattr(server, "_teardown_endpoint_blocks", failed)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", failed)
     st = await server._teardown_endpoint(app, jobs="cancel")
     assert _cancelled(world, native) and f"Jobs-mode job(s) cancelled first: {native}" in st.notice, st.notice
     assert "before the endpoint went" not in st.notice, st.notice
@@ -386,8 +386,8 @@ def test_red_budget_a_stop_fits_one_client_tool_call():
 
 async def test_red_budget_the_stops_ask_reads_within_its_one_budget(world, monkeypatch):  # noqa: F811
     _running(world)
-    monkeypatch.setattr(server, "STOP_PRE_S", 1.0, raising=False)
-    monkeypatch.setattr(server, "STOP_JOBS_S", 1.0, raising=False)   # round 3: the Jobs-mode step's own share, too
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_PRE_S", 1.0, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_JOBS_S", 1.0, raising=False)   # round 3: the Jobs-mode step's own share, too
 
     async def hung(app, **kw):
         await asyncio.sleep(60)
@@ -417,7 +417,7 @@ async def test_red_n2c_a_rebind_between_the_swarms_and_the_jobs_cancels_no_job(w
     native = _running(world)
     sid = _a_swarm(app, CAMP_EID)
     ended = _swarm_ends(monkeypatch)
-    _then(monkeypatch, server, "_swarms_for_stop", lambda a: setattr(a.state, "endpoint_id", OTHER))
+    _then(monkeypatch, stopping, "_swarms_for_stop", lambda a: setattr(a.state, "endpoint_id", OTHER))
     adopted: list[str | None] = []
     _then(monkeypatch, sched_jobs, "reconcile_pending", lambda a: adopted.append(a.state.endpoint_id))
     claimed = _claims(monkeypatch)

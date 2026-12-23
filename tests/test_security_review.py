@@ -415,7 +415,7 @@ async def test_silent_login_path_names_the_identity(monkeypatch):
     monkeypatch.setattr(login_gate, "_start_login_and_wait", landed)
     monkeypatch.setattr(login_gate, "_as_identity", ident)
     f = FakeFacility()
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: f)
 
     async def provision(app, shape, **kw):
         return "provisioning"
@@ -486,7 +486,8 @@ async def test_bootstrap_persists_the_seeded_flag_even_without_a_routable_pin(tm
 
 async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
     from hpc_bridge import server
-    from hpc_bridge.context import AppCtx, EndpointState, ShapeRuntime
+    from hpc_bridge.context import AppCtx, ShapeRuntime
+    from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.models import ShellOutcome
     from hpc_bridge.profile import Profile
     from tests.fakes import FakeFacility
@@ -494,7 +495,7 @@ async def test_teardown_tool_notice_reflects_the_report(monkeypatch):
     async def fake_run_shell(a, command, session_id="default", shape="compute"):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 1\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
 
     for report, expect in (({"deleted": True, "credentials_wiped": True}, ("deleted", "removed")),
                            ({"deleted": False, "credentials_wiped": False}, ("DELETE FAILED", "no token store of ours")),

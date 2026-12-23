@@ -21,8 +21,8 @@ from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.shapes import shape_config
 from tests.fakes import fake_entry
+from tests.support.sessions import _none, _queued_app, _scripted_login
 from tests.test_scheduler_directives import _PBS, _SLURM, EID, UEP_A, UEP_B, _no_login, _probe_of, _refusal, _uep_app
-from tests.test_server import _none, _queued_app, _scripted_login
 
 # parsl 2026.10.19's PBSProProvider, as it writes a block's select (parsl/providers/pbspro/{pbspro,template}.py):
 #   template:  #PBS -l select=${nodes_per_block}:ncpus=${ncpus}${select_options}
@@ -327,7 +327,6 @@ async def test_an_unconfirmed_stop_keeps_naming_the_held_pilot_and_a_confirmed_o
 
 
 async def test_a_teardown_forgets_what_a_re_bind_left(monkeypatch):
-    from hpc_bridge import server
     from hpc_bridge.server import _ensure_endpoint_up, _teardown_endpoint
 
     app, _runner = _queued_app(monkeypatch)
@@ -335,7 +334,7 @@ async def test_a_teardown_forgets_what_a_re_bind_left(monkeypatch):
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
     eid = app.state.endpoint_id
     app.ssh_left[eid] = _left()
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _scripted_login(monkeypatch)
     assert (await _teardown_endpoint(app)).status == "down" and eid not in app.ssh_left
 

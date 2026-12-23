@@ -62,7 +62,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 155 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 156 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -124,6 +124,8 @@ agentic/
                            batch phase 3b — campaigns on a facility endpoint, drain-only (scripted, `pbs_mep`; red on
                            main; proven live 2026-12-02, in batch_cells): mep_campaign_drain_only ·
                              mep_campaign_min_blocks_refused
+                           one session on two facilities at once — a facility endpoint and one over SSH (scripted,
+                           `mep`; in batch_cells): two_facilities
                            the stop's one ask — a campaign and a job live, one question, nothing ended until both
                            answers are in (scripted, `default`; red on edeab7a, finding D7; in batch_cells):
                              stop_asks_every_kind

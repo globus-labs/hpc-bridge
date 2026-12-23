@@ -112,7 +112,8 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     env["PYTHONPATH"] = str(Path(server.__file__).resolve().parents[1])
     code = ("import asyncio; from hpc_bridge import server\n"
             "async def main():\n"
-            "    async with server.lifespan(server.mcp) as app:\n"
+            "    async with server.lifespan(server.mcp) as session:\n"
+            "        app = session.app\n"
             "        print(server.TELEMETRY, app.telemetry)\n"
             "asyncio.run(main())")
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
@@ -495,9 +496,9 @@ async def test_no_prune_at_a_placement_or_at_the_bind(w, tflag):
 
 async def test_the_server_s_shutdown_ends_the_telemetry_loop_and_the_rotation(w, tflag):
     loc = stewards.local(w.app)
-    loc.telemetry = asyncio.ensure_future(asyncio.sleep(3600))
-    loc.rotation = asyncio.ensure_future(asyncio.sleep(3600))
-    await server._shutdown(w.app)
+    loc.telemetry = w.app.reconciler.start("telemetry reads", asyncio.sleep(3600))
+    loc.rotation = w.app.reconciler.start("steward rotation", asyncio.sleep(3600))
+    await server.Core(w.app).close()
     await asyncio.sleep(0)
     assert loc.telemetry.cancelled() and loc.rotation.cancelled()
 

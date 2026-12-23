@@ -18,6 +18,7 @@ import re
 from dataclasses import replace
 
 from . import config
+from .catalog.base import CatalogProvider
 from .catalog.entry import (
     TERMS_WORDS,
     Allocation,
@@ -38,49 +39,19 @@ from .config import _env_endpoint_id, _require_env
 from .endpoint import EndpointCLI
 from .facility.base import Facility, meta_of
 from .facility.local import LocalFacility
+from .facility_manager import FacilityManager, Pin
 from .models import DefaultSource, FacilityDetails, TermsOrigin, validate_host
 from .sched_adapter import adapter_for
 from .state import FacilityStore
 
 # The facility_key of an entry built from a user's own details (`_entry_from_details`): a bring-your-own facility.
 SESSION_KEY = "session"
-# What HPC_BRIDGE_MACHINE resolved to at the startup pin (its value -> the entry's subject): the pin resolves aliases
-# too, and the presets must follow the machine it named, however it was named (`_names_machine`).
-_PINNED: dict[str, str] = {}
-# Where the startup pin's default terms came from (its value -> TermsOrigin), for lifespan to bind with the facility.
-_PINNED_ORIGIN: dict[str, TermsOrigin] = {}
-# The catalog entry the startup pin's facility was built from (its value -> CatalogEntry): a billed block's record
-# carries it (hpc_bridge.earlier), so a later server with nothing bound can reach that endpoint again. The route's own
-# entry (`CatalogEntry.route`), never one with two routes.
-_PINNED_ENTRY: dict[str, CatalogEntry] = {}
-# The facility id whose personal route the startup pin's facility endpoint points at (its value -> the id; `offer_of`).
-_PINNED_OFFER: dict[str, str] = {}
-# The route a startup pin took of a facility with two routes (its value -> (the registry id, the route)): the session's
-# choice for that facility (`pinned_choice`, seeded into AppCtx.route_chosen by lifespan), and the one route the env
-# presets belong to (`_names_machine`).
-_PINNED_ROUTE: dict[str, tuple[str, str]] = {}
 
 
-def pinned_id() -> str | None:
-    """The catalog id the startup pin resolved to, whichever way HPC_BRIDGE_MACHINE named it (its id, its subject or an
-    alias) — its route's id (`anvil-personal` for a personal route); None unpinned, or a pin that failed. The facility
-    key of a pinned binding (context.facility_key)."""
-    entry = _PINNED_ENTRY.get(config.machine() or "")
-    return entry.id if entry is not None else None
-
-
-def pinned_offer() -> str | None:
-    """The facility id whose personal route a startup pin of its facility route points at (AppCtx.personal_route); None
-    unpinned, pinned to a personal route, or a facility that offers none."""
-    return _PINNED_OFFER.get(config.machine() or "")
-
-
-def pinned_choice() -> dict[str, str]:
-    """The route the startup pin took of a facility with two routes, as the session's choice for it ({registry id:
-    route}, for AppCtx.route_chosen): HPC_BRIDGE_ROUTE's, or the facility route it defaults to. A connect of that
-    facility naming no route then takes it rather than asking. Empty unpinned, or for a facility with one route."""
-    got = _PINNED_ROUTE.get(config.machine() or "")
-    return {got[0]: got[1]} if got is not None else {}
+def _current(pin: Pin | None) -> Pin | None:
+    """The session's startup pin (`FacilityManager.pin`) while HPC_BRIDGE_MACHINE still has the value it was made
+    from; None: unpinned, or a pin that failed."""
+    return pin if pin is not None and pin.machine == config.machine() else None
 
 
 def offer_of(entry: CatalogEntry, route: str) -> str | None:
@@ -89,35 +60,32 @@ def offer_of(entry: CatalogEntry, route: str) -> str | None:
     return entry.id if route == "facility" and "personal" in entry.routes() else None
 
 
-def _names_machine(entry) -> bool:
-    """Whether HPC_BRIDGE_MACHINE names `entry` — by id or subject, or by the alias the startup pin resolved to it: the
-    one facility the env presets apply to. A facility with two routes pinned to one: that route alone, never the other
-    — though its facility route's id is the machine's own (review round 1 of facility routes). No pin recorded (it
-    failed at boot, the registry down) and HPC_BRIDGE_ROUTE set: that route of the machine alone, by the facility its
-    entry belongs to (`CatalogEntry.facility_names`; review round 2). Otherwise a personal route's own id
-    (`<id>-personal`) is never the machine's, so the presets reach the facility route alone — the default route."""
-    machine = config.machine()
-    if machine is not None and machine in _PINNED_ROUTE:
-        return _PINNED.get(machine) == entry.subject
-    route = config.route()
-    if machine is not None and route is not None and machine not in _PINNED:
+def _names_machine(entry, pin: Pin | None = None) -> bool:
+    """Whether HPC_BRIDGE_MACHINE names `entry` — by id or subject, or by the alias the startup pin (`pin`) resolved to
+    it: the one facility the env presets apply to. A facility with two routes pinned to one: that route alone, never the
+    other — though its facility route's id is the machine's own (review round 1 of facility routes). No pin (it failed
+    at boot, the registry down) and HPC_BRIDGE_ROUTE set: that route of the machine alone, by the facility its entry
+    belongs to (`CatalogEntry.facility_names`; review round 2). Otherwise a personal route's own id (`<id>-personal`)
+    is never the machine's, so the presets reach the facility route alone — the default route."""
+    machine, route, pin = config.machine(), config.route(), _current(pin)
+    if machine is None:
+        return False
+    if pin is not None and (pin.choice is not None or pin.entry.subject == entry.subject):
+        return bool(pin.entry.subject == entry.subject)
+    if pin is None and route is not None:
         return entry.route_name() == route and config.names_machine(*entry.facility_names())
-    if config.names_machine(entry.id, entry.subject):
-        return True
-    return machine is not None and _PINNED.get(machine) == entry.subject
+    return config.names_machine(entry.id, entry.subject)
 
 
-def presets_route(entry) -> str | None:
+def presets_route(entry, pin: Pin | None = None) -> str | None:
     """The route of `entry`'s facility that the env presets belong to, when HPC_BRIDGE_MACHINE names that facility but
     not this route of it — so a connect of the other route is told whose they are (notices.spend
     `_unapplied_presets_note`): the pinned route, else HPC_BRIDGE_ROUTE's, else the facility route. None otherwise."""
-    machine = config.machine()
-    if machine is None or _names_machine(entry):
+    if config.machine() is None or _names_machine(entry, pin):
         return None
     fid, subject = entry.facility_names()
-    pinned = _PINNED_ROUTE.get(machine)
-    if pinned is not None:
-        return pinned[1] if pinned[0] == fid else None
+    if (pin := _current(pin)) is not None and pin.choice is not None:
+        return pin.choice[1] if pin.choice[0] == fid else None
     return (config.route() or "facility") if config.names_machine(fid, subject) else None
 
 
@@ -210,26 +178,26 @@ def _unsupported_entry_reason(entry) -> str | None:
         return f"scheduler {entry.compute.scheduler!r} not supported yet (slurm/pbs only)"
     return None
 
-def _partition_preset(entry) -> str | None:
+def _partition_preset(entry, pin: Pin | None = None) -> str | None:
     """HPC_BRIDGE_PARTITION, when it is this entry's default partition: an SSH facility from the registry that
     HPC_BRIDGE_MACHINE names. Never a facility endpoint (its defaults are the entry's) nor one you bring yourself
     (its details= give the partition)."""
-    if entry.compute_mep_uuid or entry.facility_key == SESSION_KEY or not _names_machine(entry):
+    if entry.compute_mep_uuid or entry.facility_key == SESSION_KEY or not _names_machine(entry, pin):
         return None
     return config.partition()
 
-def _terms_origin(entry, *, discovered: bool = False) -> TermsOrigin:
+def _terms_origin(entry, *, discovered: bool = False, pin: Pin | None = None) -> TermsOrigin:
     """Where the default terms of the facility built from `entry` come from (BlockTerms' sources): its partition from
     the registry, the HPC_BRIDGE_PARTITION preset, or — a facility you bring yourself — its details (`discovered`: the
     probe's proposal, kept); whether the registry says an account is needed (None for your own: nothing curated says);
     and the entry's account hint."""
     byo = entry.facility_key == SESSION_KEY
     partition: DefaultSource = (("discovered" if discovered else "byo_details") if byo
-                                else "env" if _partition_preset(entry) else "registry")
+                                else "env" if _partition_preset(entry, pin) else "registry")
     return TermsOrigin(partition=partition, account_needed=None if byo else bool(entry.account_required),
                        account_hint=getattr(entry, "account_hint", None))
 
-def _facility_from_entry(entry, *, account: str, pinned_host: str | None = None) -> Facility:
+def _facility_from_entry(entry, *, account: str, pinned_host: str | None = None, pin: Pin | None = None) -> Facility:
     """Build the facility for a catalog entry + per-user runtime values — shared by the startup
     path (make_facility) and the runtime path (connect_facility). `account` may be empty for the
     agentic flow; ensure_endpoint_up(account=…) overrides it per scheduler block.
@@ -263,12 +231,12 @@ def _facility_from_entry(entry, *, account: str, pinned_host: str | None = None)
         entry,
         user=user,
         account=account,
-        partition=_partition_preset(entry),
+        partition=_partition_preset(entry, pin),
         venv=config.remote_venv(),
     )
     return _slurm_facility(profile, alias=alias, user=user, auth_method=getattr(entry, "auth_method", "ssh-key"))
 
-async def _catalog_facility(machine: str) -> Facility:
+async def _catalog_facility(machine: str, manager: FacilityManager) -> Facility:
     """Build a facility from a catalog entry (HPC_BRIDGE_MACHINE), sourcing the machine config
     from `make_catalog()` (the live Globus Search index — HPC_BRIDGE_SEARCH_INDEX; no bundled
     fallback). v1 slice: SSH-bootstrap Slurm/PBS machines only.
@@ -285,7 +253,7 @@ async def _catalog_facility(machine: str) -> Facility:
     except ValueError as exc:
         raise RuntimeError(f"HPC_BRIDGE_MACHINE={machine!r} with HPC_BRIDGE_ROUTE={route!r}: {exc}") from None
     offer = offer_of(full, route)
-    choice = (full.id, route) if len(full.routes()) > 1 else None   # the session's choice for it (pinned_choice)
+    choice = (full.id, route) if len(full.routes()) > 1 else None   # the session's choice for it (Pin.choice)
     reason = _unsupported_entry_reason(entry)
     if reason:
         raise RuntimeError(f"{machine}: {reason}")
@@ -302,37 +270,17 @@ async def _catalog_facility(machine: str) -> Facility:
         account = (config.account() or "")
         if entry.account_required and not account:
             account = _require_env("HPC_BRIDGE_ACCOUNT")  # raises with the standard message
-        return _pinned_facility(machine, entry, account=account, offer=offer, choice=choice)
-    # Startup pin only: HPC_BRIDGE_SSH_HOST may override the catalog's canonical ssh_host (your own
-    # alias / a login node, or the FQDN the container needs). The agentic connect path does NOT (#35).
-    return _pinned_facility(machine, entry, account=_require_env("HPC_BRIDGE_ACCOUNT"), pinned_host=config.ssh_host(),
-                            offer=offer, choice=choice)
-
-
-def _pinned_facility(machine: str, entry, *, offer: str | None = None, choice: tuple[str, str] | None = None,
-                     **kw) -> Facility:
-    """The startup pin's facility, built from its route's entry. The alias it resolved is recorded while the facility
-    is built (its partition preset follows the machine named) and kept only if the build succeeds: a pin that fails — a
-    bad HPC_BRIDGE_SSH_HOST, say — names no machine for the presets. `offer`: the facility id whose personal route the
-    pinned facility endpoint points at (`offer_of`). `choice`: (registry id, route) for a facility with two routes —
-    the session's choice, and the one route the presets belong to (`pinned_choice`, `_names_machine`)."""
-    _PINNED[machine] = entry.subject
-    try:
-        fac = _facility_from_entry(entry, **kw)
-    except Exception:
-        _PINNED.pop(machine, None)
-        raise
-    _PINNED_ORIGIN[machine] = _terms_origin(entry)
-    _PINNED_ENTRY[machine] = entry
-    if offer is not None:
-        _PINNED_OFFER[machine] = offer
+        pinned_host = None
     else:
-        _PINNED_OFFER.pop(machine, None)
-    if choice is not None:
-        _PINNED_ROUTE[machine] = choice
-    else:
-        _PINNED_ROUTE.pop(machine, None)
+        # Startup pin only: HPC_BRIDGE_SSH_HOST may override the catalog's canonical ssh_host (your own alias / a login
+        # node, or the FQDN the container needs). The agentic connect path does NOT (#35).
+        account, pinned_host = _require_env("HPC_BRIDGE_ACCOUNT"), config.ssh_host()
+    pin = Pin(machine=machine, entry=entry, offer=offer, choice=choice)
+    pin = replace(pin, origin=_terms_origin(entry, pin=pin))
+    fac = _facility_from_entry(entry, account=account, pinned_host=pinned_host, pin=pin)
+    manager.pin = pin   # kept only once the facility is built: a pin that fails names no machine for the presets
     return fac
+
 
 def _default_local_facility(*, unbound: bool = False) -> LocalFacility:
     """The facility the server holds when no machine is pinned (or the pin failed at boot) — make_facility's and
@@ -345,11 +293,12 @@ def _default_local_facility(*, unbound: bool = False) -> LocalFacility:
     (Hermes on the fake cluster, live 2026-10-10)."""
     return LocalFacility(EndpointCLI(user_dir=config.user_dir()), implicit=unbound or not _env_endpoint_id())
 
-async def make_facility() -> Facility:
+async def make_facility(manager: FacilityManager) -> Facility:
     """Select the facility: a catalog-described machine (HPC_BRIDGE_MACHINE — sourced from the
     Globus Search index), or — none pinned — the no-facility default (_default_local_facility: unbound,
     or local dev when opted into). Machines are catalog *data*, never hardcoded; the agent binds one
-    at runtime via connect_facility. (lifespan boots resiliently if this raises.)"""
+    at runtime via connect_facility. (lifespan boots resiliently if this raises.) What a pin resolved to is recorded on
+    `manager` (`FacilityManager.pin`)."""
     machine = (config.machine() or "")
     if not machine and (config.env("HPC_BRIDGE_FACILITY") or ""):
         raise RuntimeError(
@@ -357,7 +306,7 @@ async def make_facility() -> Facility:
             "HPC_BRIDGE_MACHINE=<id> (e.g. anvil), or let the agent pick via connect_facility."
         )
     if machine:
-        return await _catalog_facility(machine)
+        return await _catalog_facility(machine, manager)
     return _default_local_facility()
 
 def _resolve_scratch_root(facility) -> str:
@@ -412,7 +361,7 @@ def registry_outage(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc).strip()[:240]}" if str(exc).strip() else type(exc).__name__
 
 
-def make_catalog():
+def make_catalog() -> CatalogProvider:
     """The runtime catalog is the PUBLIC REGISTRY — a Globus Search index, read anonymously. The
     plugin ships its id (`PUBLIC_REGISTRY_INDEX`), so `list_facilities()` works out of the box with no
     login and no configuration; HPC_BRIDGE_SEARCH_INDEX overrides it (a private/staging registry).

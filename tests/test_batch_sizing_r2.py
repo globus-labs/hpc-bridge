@@ -17,6 +17,8 @@ import time
 import pytest
 
 from hpc_bridge import row_engine
+from tests.support.runners import _Res
+from tests.support.sessions import _login_through
 from tests.test_batch_phase1 import _login_fake, _owner, _row_of
 from tests.test_batch_sizing import (
     _app_with,
@@ -34,7 +36,6 @@ from tests.test_batch_sizing import (
     _yes,
 )
 from tests.test_batch_sizing_r1 import _ensure
-from tests.test_server import _Res
 
 _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")
@@ -82,7 +83,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     from hpc_bridge import batch, server
 
     cmds: list[str] = []
-    monkeypatch.setattr(batch, "login_runner", _login_fake(cmds, sacct="CANCELLED"))
+    _login_through(monkeypatch, _login_fake(cmds, sacct="CANCELLED"))
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8)                                  # defaulted: 1 CPU, the block's share of memory
     bid = out.batch_id

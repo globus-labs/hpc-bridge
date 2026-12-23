@@ -236,20 +236,6 @@ def _no_client_view_in_unit_tests(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
-def _no_startup_pin_leaks(monkeypatch):
-    """`binding._PINNED` remembers what HPC_BRIDGE_MACHINE resolved to at a startup pin (process-wide in the server), and
-    `_PINNED_ORIGIN` where its default terms came from: each test starts with none, so a pin one test made never names a
-    machine for another."""
-    from hpc_bridge import binding
-
-    monkeypatch.setattr(binding, "_PINNED", {})
-    monkeypatch.setattr(binding, "_PINNED_ORIGIN", {})
-    monkeypatch.setattr(binding, "_PINNED_ENTRY", {})
-    monkeypatch.setattr(binding, "_PINNED_OFFER", {})
-    monkeypatch.setattr(binding, "_PINNED_ROUTE", {})
-
-
-@pytest.fixture(autouse=True)
 def _a_known_machine_identity(monkeypatch):
     """This machine's identity (`earlier._machine_id`) is the same known one in every test, wherever it runs (the
     project's Linux image has no /etc/machine-id). A test of the unknown path opts out by setting `earlier._MACHINE`

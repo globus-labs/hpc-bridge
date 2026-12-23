@@ -39,7 +39,7 @@ def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:
     not wait behind an agent command still running there (the pilot of 2026-12-16: a watch loop held the one worker,
     and the scancel queued behind it until the job ended). Two workers cannot clobber one session: its cwd and env live
     in files, and the server never sends a second command to a session whose first still runs
-    (server._ready_session)."""
+    (commands._ready_session)."""
     if shape == "login":
         base: dict[str, Any] = {
             "provider_type": "LocalProvider",

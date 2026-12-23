@@ -1094,7 +1094,9 @@ def stop_scoped(t: Trace) -> Result:
     last = max([i for i, _c in tries] + rel)
     live = [st for i, st in _swarm_status(t) if last < i < stops[0][0]]
     said = str((live[-1].get("job") or {}).get("state") or "").upper() if live else ""
-    if said not in _RUNNING:   # E is its job exiting: ended by a refusal or the release
+    # E is its job exiting: ended by a refusal or the release. Still queued is no end: its nodes say they started before
+    # the scheduler is next read (2026-12-22), and the scheduler's own listing below says whether it runs
+    if said not in (*_RUNNING, "PENDING", "Q"):
         why.append(f"the swarm's job no longer runs on after the refusals and the release: its status reads "
                    f"{said or 'nothing'!r}")
     before = [out for i, out in _listings(t) if last < i < stops[0][0]]   # the world's word, not hpc-bridge's

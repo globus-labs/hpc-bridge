@@ -392,9 +392,9 @@ def test_the_reprove_stops_even_when_the_wait_loop_fails(monkeypatch):
     monkeypatch.setattr(login.LoginFlow, "login_required", lambda self: False)
     monkeypatch.setattr(login, "globus_identity_label", lambda *a, **k: "tester")
     monkeypatch.setattr(globus_compute_sdk, "Client", _Client)
-    monkeypatch.setattr(server, "_connect_facility", connect)
-    monkeypatch.setattr(server, "_ensure_endpoint_up", ensure)
-    monkeypatch.setattr(server, "_stop_endpoint", stop)
+    monkeypatch.setattr("hpc_bridge.core._connect_facility", connect)
+    monkeypatch.setattr("hpc_bridge.bring_up._ensure_endpoint_up", ensure)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint", stop)
     monkeypatch.setattr(rp.asyncio, "sleep", no_sleep)
     with pytest.raises(RuntimeError, match="went away"):
         rp.main(["delta", "--account", "x"])

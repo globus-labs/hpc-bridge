@@ -14,8 +14,8 @@ from dataclasses import replace
 
 from hpc_bridge import earlier
 from hpc_bridge.server import _ensure_endpoint_up
+from tests.support.sessions import _scripted_login
 from tests.test_restart_block_record import EID, _answer, _connect, _listing, _server, _session_1, _Slurm
-from tests.test_server import _scripted_login
 
 LOCKED = "OperationalError: database is locked"
 

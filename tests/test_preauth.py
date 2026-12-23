@@ -8,6 +8,7 @@ import stat
 import pytest
 
 from hpc_bridge import preauth
+from hpc_bridge.context import PendingPreauth
 from hpc_bridge.facility.remote import NeedsPreauth, RemoteEndpointCLI, SshTarget, offers_one_time_code
 from hpc_bridge.notices.connect import _needs_preauth_result
 
@@ -105,17 +106,16 @@ async def test_complete_preauth_tool_flow(tmp_path, fake_ssh, monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     res = await server._complete_preauth(app, "123456")
     assert res.phase == "failed" and "connect_facility first" in res.notice  # nothing pending
-    app.pending_preauth = ("expanse", _target(tmp_path))
+    app.pending_preauth["", "expanse"] = PendingPreauth(_target(tmp_path), "connect_facility('expanse')")
     res = await server._complete_preauth(app, "not a code!")
     assert res.phase == "failed" and "never sends passwords" in res.notice and res.preauth_command
     res = await server._complete_preauth(app, "123456")
-    assert res.phase == "opened" and app.pending_preauth is None and "connect_facility('expanse')" in res.notice
+    assert res.phase == "opened" and not app.pending_preauth and "connect_facility('expanse')" in res.notice
     assert "123456" not in (res.notice or "")
     # the call to repeat is whichever asked for the code — teardown's gate names itself
-    app.pending_preauth = ("expanse", _target(tmp_path))
-    app.preauth_resume = "teardown_endpoint()"
+    app.pending_preauth["", "expanse"] = PendingPreauth(_target(tmp_path), "teardown_endpoint()")
     res = await server._complete_preauth(app, "123456")  # the fake ssh accepts exactly $FAKE_CODE
-    assert res.phase == "opened" and "Call teardown_endpoint() again" in res.notice and app.preauth_resume is None
+    assert res.phase == "opened" and "Call teardown_endpoint() again" in res.notice and not app.pending_preauth
 
 
 async def test_a_password_passed_as_the_code_is_refused_and_the_user_told_to_change_it_without_repeating_it(tmp_path):
@@ -128,10 +128,10 @@ async def test_a_password_passed_as_the_code_is_refused_and_the_user_told_to_cha
     from tests.fakes import FakeFacility
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.pending_preauth = ("expanse", _target(tmp_path))
+    app.pending_preauth["", "expanse"] = PendingPreauth(_target(tmp_path), "connect_facility('expanse')")
     pw = "-".join(("Granite", "Heron", "Velvet", "2026"))
     res = await server._complete_preauth(app, pw)
-    assert res.phase == "failed" and res.preauth_command and app.pending_preauth is not None
+    assert res.phase == "failed" and res.preauth_command and app.pending_preauth
     assert "transcript" in res.notice and "change it" in res.notice and "never repeat" in res.notice
     assert pw not in res.notice and "Granite" not in res.notice
 
@@ -177,7 +177,7 @@ async def _registry_connect(monkeypatch, denial: str, *, auth_method="ssh-key", 
             return entry if fid == "expanse" else None
 
     monkeypatch.setattr(binding, "make_catalog", lambda: _Cat())
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     monkeypatch.setattr(connect, "_master_alive", lambda target: master_alive)
 
     async def provision(app, shape, **kw):
@@ -200,12 +200,12 @@ async def _registry_connect(monkeypatch, denial: str, *, auth_method="ssh-key", 
 async def test_registry_entry_denied_with_keyboard_interactive_is_the_code_handoff(monkeypatch):
     res, app, _ = await _registry_connect(monkeypatch, "Permission denied (gssapi-with-mic,keyboard-interactive,hostbased).")
     assert res.phase == "needs_preauth" and res.preauth_code_ok and "complete_preauth" in res.notice
-    assert app.pending_preauth is not None and app.pending_preauth[0] == "expanse"
+    assert list(app.pending_preauth) == [("", "expanse")]
 
 
 async def test_registry_entry_denied_publickey_only_is_still_no_ssh_access(monkeypatch):
     res, app, _ = await _registry_connect(monkeypatch, "Permission denied (publickey).")
-    assert res.phase == "failed" and res.notice.startswith("NO SSH ACCESS") and app.pending_preauth is None
+    assert res.phase == "failed" and res.notice.startswith("NO SSH ACCESS") and not app.pending_preauth
 
 
 async def test_mfa_otp_entry_hands_off_before_any_ssh_when_no_master_is_open(monkeypatch):
@@ -236,7 +236,7 @@ async def test_mfa_otp_entry_reuses_an_online_endpoint_without_asking_for_a_code
     res, app, calls = await _registry_connect(monkeypatch, "irrelevant", auth_method="mfa-otp", master_alive=False,
                                               online="eid-online", provision_ok=True)
     assert calls == [("online", "hpc-bridge-login.expanse.sdsc.edu"), "login"]  # web check, then provision — no handoff
-    assert res.phase == "needs_account" and res.reused and app.pending_preauth is None
+    assert res.phase == "needs_account" and res.reused and not app.pending_preauth
     assert app.state.endpoint_id == "eid-online" and app.state.reused
 
 
@@ -244,8 +244,8 @@ async def test_mfa_otp_entry_hands_off_only_when_nothing_is_online(monkeypatch):
     res, app, calls = await _registry_connect(monkeypatch, "irrelevant", auth_method="mfa-otp", master_alive=False,
                                               online=None)
     assert calls == [("online", "hpc-bridge-login.expanse.sdsc.edu")]  # the web was asked; SSH was not attempted
-    assert res.phase == "needs_preauth" and res.preauth_code_ok and app.pending_preauth is not None
-    assert app.preauth_resume == "connect_facility('expanse')"
+    assert res.phase == "needs_preauth" and res.preauth_code_ok and app.pending_preauth
+    assert app.pending_preauth["", "expanse"].resume == "connect_facility('expanse')"
 
 
 async def test_mfa_otp_entry_proceeds_when_the_master_is_already_open(monkeypatch):
@@ -258,7 +258,7 @@ async def test_registry_stranger_on_a_2fa_site_is_no_ssh_access_not_a_handoff(mo
     # Anvil offers keyboard-interactive to everyone; a stranger's key is refused (publickey still listed)
     res, app, _ = await _registry_connect(
         monkeypatch, "Permission denied (publickey,gssapi-keyex,gssapi-with-mic,keyboard-interactive,hostbased).")
-    assert res.phase == "failed" and res.notice.startswith("NO SSH ACCESS") and app.pending_preauth is None
+    assert res.phase == "failed" and res.notice.startswith("NO SSH ACCESS") and not app.pending_preauth
 
 
 def test_preauth_argv_carries_the_host_key_alias_for_a_pinned_node():

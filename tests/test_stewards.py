@@ -341,7 +341,8 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, want):
     env["PYTHONPATH"] = str(Path(server.__file__).resolve().parents[1])
     code = ("import asyncio; from hpc_bridge import server\n"
             "async def main():\n"
-            "    async with server.lifespan(server.mcp) as app:\n"
+            "    async with server.lifespan(server.mcp) as session:\n"
+            "        app = session.app\n"
             "        print(server.STEWARDS, app.stewards)\n"
             "asyncio.run(main())")
     p = subprocess.run([sys_executable(), "-c", code], capture_output=True, text=True, env=env, timeout=120)
@@ -365,7 +366,8 @@ def test_stewards_and_telemetry_are_on_by_default_and_each_0_turns_them_off(set_
     env.update(set_, PYTHONPATH=str(Path(server.__file__).resolve().parents[1]))
     code = ("import asyncio; from hpc_bridge import exchange, login, server, telemetry\n"
             "async def main():\n"
-            "    async with server.lifespan(server.mcp) as app:\n"
+            "    async with server.lifespan(server.mcp) as session:\n"
+            "        app = session.app\n"
             "        asks = exchange.exchange_scope()[0] in login.required_scopes()\n"
             "        apart = app.exchange_flow.exchange and app.exchange_flow is not app.login_flow\n"
             "        print(server.STEWARDS, server.TELEMETRY, telemetry.on(app), asks, apart)\n"
@@ -590,7 +592,8 @@ async def test_the_whole_placement_is_bounded(on, monkeypatch):
     t0 = time.monotonic()
     got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     assert time.monotonic() - t0 < 2.0 and got.why_none == "installing"
-    stewards.local(on.app).install[1].cancel()
+    for task in stewards.local(on.app).install.values():
+        task.cancel()
 
 
 @pytest.mark.parametrize(("kw", "ok"), [
@@ -1453,7 +1456,7 @@ async def test_a_stop_spends_at_most_its_close_budget_on_stewards(on, monkeypatc
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(_ProcessClient, "end_mailbox", hang)
-    monkeypatch.setattr(server, "STEWARD_CLOSE_S", 1.0)
+    monkeypatch.setattr("hpc_bridge.calls.STEWARD_CLOSE_S", 1.0)
     calls = []
     real = stewards.close_ended
 

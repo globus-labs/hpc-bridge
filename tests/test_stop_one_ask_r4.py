@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, sched_jobs, scheduler_ops, server, swarm_sched, warmth
+from hpc_bridge import batch, commands, earlier, sched_jobs, scheduler_ops, server, swarm_sched, warmth
 from hpc_bridge import pool as poolmode
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
@@ -44,7 +44,7 @@ def _small_budget(monkeypatch) -> float:
     """The stop's one budget, scaled down: 8 s, of which the steps after the swarms and campaigns keep 5.5 s."""
     for name, value in (("STOP_BUDGET_S", 8.0), ("STOP_JOBS_SHARE_S", 2.5), ("STOP_RELEASE_SHARE_S", 2.0),
                         ("STOP_AFTER_SHARE_S", 1.0)):
-        monkeypatch.setattr(server, name, value, raising=False)
+        monkeypatch.setattr(f"hpc_bridge.stopping.{name}", value)
     return 8.0
 
 
@@ -60,7 +60,7 @@ def _session_block(w) -> tuple[str, object]:
 def _releases(monkeypatch, *, main: str = _FAILED, scoped: str | None = None) -> list[str]:
     """Every release over the login channel answers `main` — a scoped one of a single user endpoint (`only`) answers
     `scoped` when given. Returns the scoped ones sent."""
-    real = server._run_shell
+    real = commands._run_shell
     only: list[str] = []
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
 
@@ -73,7 +73,7 @@ def _releases(monkeypatch, *, main: str = _FAILED, scoped: str | None = None) ->
             return ShellOutcome(phase="complete", exit_code=0, stdout=main + "\n", block_state="warm")
         return await real(a, command, *args, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     return only
 
 
@@ -153,7 +153,7 @@ async def _cold(monkeypatch, *, setup_s: float, slow_s: float = 0.0):
     _a_job(s1, _an_envelope(s1, EID), "4242")
     s2 = _server(monkeypatch, fac, bound=False)
     sent = kinds_login(monkeypatch)
-    real_run, real_target = server._run_shell, earlier._target
+    real_run, real_target = commands._run_shell, earlier._target
 
     async def slow_run(*a, **k):
         await asyncio.sleep(slow_s)
@@ -163,7 +163,7 @@ async def _cold(monkeypatch, *, setup_s: float, slow_s: float = 0.0):
         await asyncio.sleep(setup_s)
         return await real_target(*a, **k)
 
-    monkeypatch.setattr(server, "_run_shell", slow_run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow_run)
     monkeypatch.setattr(earlier, "_target", slow_target)
     return s2, sent
 
@@ -171,7 +171,7 @@ async def _cold(monkeypatch, *, setup_s: float, slow_s: float = 0.0):
 @pytest.mark.slow
 async def test_red_c_a_cold_stops_budget_starts_after_its_setup(monkeypatch):
     budget = _small_budget(monkeypatch)
-    monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 6.0, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 6.0, raising=False)
     s2, sent = await _cold(monkeypatch, setup_s=5.5, slow_s=0.6)
     t0 = time.monotonic()
     st = await server._stop_endpoint(s2, jobs="cancel")
@@ -181,7 +181,7 @@ async def test_red_c_a_cold_stops_budget_starts_after_its_setup(monkeypatch):
 
 
 async def test_red_c_a_cold_stops_setup_is_bounded_and_what_it_did_not_reach_is_named(monkeypatch):
-    monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.0, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.0, raising=False)
     s2, sent = await _cold(monkeypatch, setup_s=30.0)
     t0 = time.monotonic()
     st = await server._stop_endpoint(s2, jobs="cancel")
@@ -193,7 +193,7 @@ async def test_red_c_a_cold_stops_setup_is_bounded_and_what_it_did_not_reach_is_
 
 
 async def test_red_c_a_cold_stop_waits_for_the_sessions_lock_only_within_its_setup(monkeypatch):
-    monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.0, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.0, raising=False)
     s2, sent = await _cold(monkeypatch, setup_s=0.0)
     held = asyncio.Event()
 
@@ -228,8 +228,8 @@ async def test_red_d_a_cancel_cut_short_names_the_jobs_no_cancel_here_reaches(wo
                                        cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
                                        owner=batch.owner_of(app), endpoint_id=OTHER)
     _a_job(app, other, "777", jid=JID2)
-    monkeypatch.setattr(server, "STOP_PRE_S", 2.0)
-    monkeypatch.setattr(server, "STOP_JOBS_S", 2.0)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_PRE_S", 2.0)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_JOBS_S", 2.0)
 
     async def hung(a, rows):
         await asyncio.sleep(12.0)
@@ -280,7 +280,7 @@ async def test_red_f_a_refused_stop_never_says_it_paused_a_campaign_already_abor
         return EndpointStatus(status="up", block_state="warm", endpoint_id=a.state.endpoint_id, spend_stopped=False,
                               notice="can't stop yet: a command of ours is running.")
 
-    monkeypatch.setattr(server, "_stop_endpoint_blocks", busy)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint_blocks", busy)
     st = await server._stop_endpoint(world.app, campaigns="keep")
     assert st.status == "up" and c.campaign_id in st.notice and "aborting" in st.notice, st.notice
     assert "Paused first" not in st.notice, st.notice

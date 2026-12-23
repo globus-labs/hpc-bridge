@@ -3,11 +3,12 @@
 # _ensure_endpoint_up / _run_shell / _stop_endpoint / _teardown_endpoint paths.
 from hpc_bridge import binding, scheduler_ops, server
 from hpc_bridge.facility.mep import MEPFacility
+from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint, _teardown_endpoint
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 # The admin-verified globus1 UEC (+ the entry's pinned interface/worker_init): what the compute
 # shape must submit, and NOTHING login-shaped may ever be submitted.
@@ -45,7 +46,7 @@ def _app(fac=None) -> AppCtx:
 
 async def _connect(app, monkeypatch, entry=None):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry or fake_mep_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     return await server._connect_facility(app, "globus1")
 
 
@@ -235,7 +236,7 @@ async def test_offline_mep_reads_offline_not_allocating(monkeypatch):
     # with the manager OFFLINE, probe short-circuits before any canary; the generic "allocating nodes…"
     # told the agent to wait on a queue that doesn't exist (no login shape -> no #32 pilot query).
     app = _app(_mep(status="offline"))
-    app.state = server.EndpointState(endpoint_id=MEP_UUID, reused=True)  # startup-pinned: no connect ran
+    app.state = EndpointState(endpoint_id=MEP_UUID, reused=True)  # startup-pinned: no connect ran
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "provisioning"
     assert "OFFLINE" in res.notice and "facility" in res.notice and "allocating nodes" not in res.notice
@@ -571,7 +572,8 @@ async def test_account_is_applied_on_a_strict_schema_mep(monkeypatch):
     """The live miss: with `compute` filtered out of the runtime dict, ensure_endpoint_up(account=…) never
     applied the account and Anvil charged the default association."""
     from hpc_bridge import warmth
-    from hpc_bridge.context import AppCtx, EndpointState
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.lifecycle import EndpointState
     from hpc_bridge.profile import Profile
 
     fac = MEPFacility.from_entry(fake_mep_entry(account_required=True), client_factory=lambda: _Meta(ANVIL_SCHEMA))

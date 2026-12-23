@@ -25,7 +25,7 @@
 > The env is diffed per-variable via base64 fingerprints and re-emitted with `printf %q`, so a multi-line value can't leave an orphan line that breaks the next `. .env` (which would silently drop the whole session env).
 
 > [!note] `<scratch>` follows the bound facility
-> The session root is the *facility's* remote scratch (e.g. Anvil `$SCRATCH`) — set at startup and **re-set by `connect_facility`** when a machine is bound at runtime. Without that, the shim runs at the local `~/.hpc-bridge` path on the remote node ([[Facility catalog]]). A root written as `$HOME/…` (or `${HOME}/…`, `~/…`) is expanded **on the worker** by `Session.quoted_state_dir` (`"$HOME"'/rest'`), which is what lets a [[facility-mep|multi-user endpoint]] — whose local username we can't know client-side — use a home-relative scratch; `~` is expanded client-side only for a `LocalFacility` (`_resolve_scratch_root`, [[server]]).
+> The session root is the *facility's* remote scratch (e.g. Anvil `$SCRATCH`) — each connected facility keeps its own (`FacilityContext.scratch_root`), set by `connect_facility` or the startup pin. One `session_id` on two facilities is two sessions ([[Several facilities at once]]). Without that, the shim runs at the local `~/.hpc-bridge` path on the remote node ([[Facility catalog]]). A root written as `$HOME/…` (or `${HOME}/…`, `~/…`) is expanded **on the worker** by `Session.quoted_state_dir` (`"$HOME"'/rest'`), which is what lets a [[facility-mep|multi-user endpoint]] — whose local username we can't know client-side — use a home-relative scratch; `~` is expanded client-side only for a `LocalFacility` (`_resolve_scratch_root`, [[binding]]).
 
 ## See also
 [[session_shell]] · [[server]] · [[The MCP tools]]

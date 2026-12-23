@@ -276,7 +276,7 @@ async def test_a_bring_your_own_proposal_carries_its_partitions_into_the_bound_f
     app.proposed_drafts["anvil-byo"] = draft
     seen = {}
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         seen["entry"] = entry
         return FakeFacility()
 

@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+from hpc_bridge import stopping
 from tests.test_batch_phase2a import (
     _BASH,
     _confirmed,
@@ -40,7 +41,7 @@ def _others(world, first):
 
 def _defer_agent_commands(world):
     """The agent's command (session `default`) outlives the sync-wait: it is held back until `run()`."""
-    from tests.test_server import _PendingFuture
+    from tests.support.runners import _PendingFuture
 
     runner = world.app.test_runner
     real = runner.submit
@@ -277,14 +278,14 @@ async def test_r3_4_a_stop_with_an_admission_past_move_job_rereads_before_answer
         await entered.wait()
         deny = world.sched.bin / "scancel"                   # the scheduler refuses every cancel now
         deny.write_text("#!/bin/sh\necho 'scancel: error: Access/permission denied' >&2\nexit 1\n")
-        real_blocks = server._stop_endpoint_blocks
+        real_blocks = stopping._stop_endpoint_blocks
 
         async def blocks_after_the_submit(app, **kw):
             gate.set()
             await sub                                        # the job reaches the scheduler while the stop runs
             return await real_blocks(app, **kw)
 
-        monkeypatch.setattr(server, "_stop_endpoint_blocks", blocks_after_the_submit)
+        monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint_blocks", blocks_after_the_submit)
         st = await server._stop_endpoint(world.app, jobs="cancel")
         out = await sub
         native = out.job.native_id if out.job else None
@@ -301,7 +302,7 @@ async def test_r3_5_a_stop_is_bounded_and_says_what_it_could_not_confirm(world, 
 
     async def body():
         await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
-        monkeypatch.setattr(server, "STOP_BUDGET_S", 3.0)
+        monkeypatch.setattr("hpc_bridge.stopping.STOP_BUDGET_S", 3.0)
         real = sched_jobs.billing_jobs
         calls = []
 

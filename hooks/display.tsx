@@ -12,8 +12,8 @@
 // - ToolGroup on the terminal (the folded "Called plugin:hpc-bridge:endpoint 3 times"): the latest call's summary
 //   and the count of hpc-bridge's calls, for a run of them alone or with Claude Code's own loaders (ToolSearch,
 //   WaitForMcpServers) in it; ctrl+o unfolds it as before.
-// - The band above the prompt: one dim row of the mod's own, the bound facility, the compute block while it is up or
-//   coming up, the session's spend; no row while there is nothing to say.
+// - The band above the prompt: one dim row of the mod's own, the facility connected last, each connected facility's
+//   compute block while it is up or coming up, the session's spend; no row while there is nothing to say.
 //
 // HPC_BRIDGE_DISPLAY_DEBUG=1 adds a diagnostic: each folded run the ToolGroup hook hears, and whether it drew the run
 // or left it to the engine, written to the debug log alone (`claude --debug-file <path>`): tool names and flags,

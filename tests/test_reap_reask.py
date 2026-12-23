@@ -32,9 +32,9 @@ from hpc_bridge.warmth import (
     _release_bound,
 )
 from tests.fakes import FakeFacility
+from tests.support.runners import _DoneFuture, _FakeRunner, _Res
 from tests.test_remote_facility import _pbs_profile, _render
 from tests.test_remote_facility import _profile as _slurm_profile
-from tests.test_server import _DoneFuture, _FakeRunner, _Res
 
 _OK = CanaryResult(ok=True, worker_host="b002", worker_python="3.11.7", worker_dill="0.3.9")
 _TIMEOUT = CanaryResult(ok=False, error="timeout")

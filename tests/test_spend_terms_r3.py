@@ -49,7 +49,7 @@ async def test_a_refusal_is_all_or_nothing(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     schema = {"additionalProperties": False, "properties": {"partition": {}, "walltime": {}}}
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: MEPFacility.from_entry(e, account=account or None,
+                        lambda e, *, account, **_: MEPFacility.from_entry(e, account=account or None,
                                                                      client_factory=lambda: _Meta(schema)))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app)
@@ -198,7 +198,7 @@ async def test_with_nothing_to_choose_the_user_still_says_yes(monkeypatch):
     entry = fake_mep_entry(id="bare", account_required=False)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: MEPFacility.from_entry(e, account=account or None,
+                        lambda e, *, account, **_: MEPFacility.from_entry(e, account=account or None,
                                                                      client_factory=lambda: _Meta(schema)))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app)

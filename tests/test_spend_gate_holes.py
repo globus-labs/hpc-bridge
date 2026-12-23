@@ -21,6 +21,7 @@ from hpc_bridge import binding, connect, scheduler_ops, server, warmth
 from hpc_bridge.context import LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
+from hpc_bridge.facility_manager import FacilityManager
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import FacilityDetails, ShellOutcome
 from hpc_bridge.notices.block import _allocating_notice
@@ -30,8 +31,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell, _shape_runtime, _stop_endpoint
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
-from tests.test_server import _FakeRunner, _Res
 
 
 def _ok(job: str | None = None) -> CanaryResult:
@@ -135,7 +136,7 @@ async def _connect_mep_capturing(monkeypatch, entry=None):
     entry = entry or fake_mep_entry()
     seen = []
 
-    def build(e, *, account):
+    def build(e, *, account, **_):
         seen.append(account)
         return MEPFacility.from_entry(e, account=account or None, client_factory=_Status)
 
@@ -184,7 +185,7 @@ async def test_an_ssh_connect_says_the_partition_preset_was_not_used(monkeypatch
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_ssh_entry()]))
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: f)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: f)
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
 
@@ -230,19 +231,18 @@ def test_details_win_over_the_partition_preset_of_the_machine_they_define(monkey
 async def test_an_alias_the_pin_resolved_names_its_machine_for_the_presets(monkeypatch):
     from hpc_bridge.catalog.bundled import BundledCatalog
 
-    monkeypatch.setattr(binding, "_PINNED", {}, raising=False)
     monkeypatch.setattr(binding, "make_catalog", lambda: BundledCatalog(_ANVIL_SSH_SEED))
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
     monkeypatch.delenv("HPC_BRIDGE_SSH_HOST", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_PARTITION", raising=False)
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil.rcac.purdue.edu")
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "ACC")
-    await binding.make_facility()                                      # the startup pin resolves the alias
+    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    await binding.make_facility(app.facility_manager)                  # the startup pin resolves the alias
     seen = []
     f = FakeFacility()
     f.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: seen.append(account) or f)
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: seen.append(account) or f)
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
 
     async def run_login(cmd):
@@ -289,11 +289,11 @@ async def test_the_startup_pin_still_applies_both_presets(monkeypatch, machine):
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", machine)
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "ACC")
     monkeypatch.setenv("HPC_BRIDGE_PARTITION", "wholenode")
-    fac = await binding.make_facility()
+    fac = await binding.make_facility(FacilityManager())
     assert fac.profile.account == "ACC" and fac.profile.partition == "wholenode"
     monkeypatch.delenv("HPC_BRIDGE_ACCOUNT")
     with pytest.raises(RuntimeError, match="HPC_BRIDGE_ACCOUNT"):     # ...and the pin still demands the account
-        await binding.make_facility()
+        await binding.make_facility(FacilityManager())
 
 
 # --- a partition or account switch asks for spend again -------------------------------------------------------------
@@ -503,7 +503,7 @@ async def test_a_new_connect_forgets_them(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
     f2 = FakeFacility()
     f2.workers = 1
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: f2)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: f2)
 
     async def run_login(cmd):
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="")
@@ -620,7 +620,7 @@ async def test_a_switch_from_a_block_seen_up_leaves_no_check_queued(monkeypatch)
         slept.append(s)
 
     monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setattr(server, "_sleep", sleep, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and stop.spend_stopped is True and slept == []
 
@@ -638,7 +638,7 @@ async def test_a_voided_confirmation_of_a_block_seen_up_does_not_make_the_stop_w
         slept.append(s)
 
     monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setattr(server, "_sleep", sleep, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and slept == []
 
@@ -941,9 +941,10 @@ async def test_a_pin_that_fails_names_no_machine(monkeypatch):
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry(account_required=True)]))
     monkeypatch.delenv("HPC_BRIDGE_ACCOUNT", raising=False)
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_ID", raising=False)
+    manager = FacilityManager()
     with pytest.raises(RuntimeError, match="HPC_BRIDGE_ACCOUNT"):
-        await binding._catalog_facility("globus:globus1")
-    assert binding._PINNED == {}
+        await binding._catalog_facility("globus:globus1", manager)
+    assert manager.pin is None
 
 
 def test_the_jobs_remembered_are_bounded_and_never_moved_later():
@@ -1092,7 +1093,7 @@ async def test_a_reconnect_to_the_same_endpoint_keeps_the_jobs_ages(monkeypatch,
     clock[0] = t0 + 3010
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     assert app.shapes["compute"].block.since == t0                    # job 100 keeps its age across the reconnect
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: FakeFacility())
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: FakeFacility())
     monkeypatch.setattr(warmth, "_provision", _no_provision)
     await server._connect_facility(app, "globus1")                     # a bind elsewhere drops them
     assert app.job_seen_since == {}
@@ -1139,9 +1140,10 @@ async def test_a_pin_with_a_bad_ssh_host_names_no_machine(monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     monkeypatch.setenv("HPC_BRIDGE_SSH_HOST", "-oProxyCommand=evil")
+    manager = FacilityManager()
     with pytest.raises(ValueError):
-        await binding._catalog_facility("expanse")
-    assert binding._PINNED == {}
+        await binding._catalog_facility("expanse", manager)
+    assert manager.pin is None
 
 
 @pytest.mark.parametrize("kind", ["ssh", "mep"])

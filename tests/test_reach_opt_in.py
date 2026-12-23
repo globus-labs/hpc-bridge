@@ -24,13 +24,14 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from hpc_bridge import config, server, swarm
+from hpc_bridge import batch, config, server, swarm
 from hpc_bridge.agents import Agent
+from hpc_bridge.core import Core
 from hpc_bridge.ledger import Owner
 from hpc_bridge.models import ShellOutcome
+from tests.support.sessions import _Ctx
 from tests.test_batch_phase2a import _confirmed, _new_session, world  # noqa: F401 - `world` is a fixture
 from tests.test_restart_block_record import _connect, _server, _Slurm
-from tests.test_server import _Ctx
 
 REPL = {"ensure_endpoint_up", "authenticate", "complete_login", "complete_preauth", "list_facilities",
         "connect_facility", "stop_endpoint", "teardown_endpoint", "login_shell", "run_shell", "poll_task",
@@ -52,7 +53,7 @@ def _mcp(app, reach: bool) -> FastMCP:
     """A server as `hpc-bridge` starts one, bound to `app`: an agent's calls go through the MCP layer."""
     @asynccontextmanager
     async def life(_s):
-        yield app
+        yield Core(app)
 
     srv = FastMCP("endpoint", lifespan=life)
     server._register_tools(srv, reach=reach)
@@ -145,7 +146,7 @@ def test_the_server_reads_the_flag_once_when_it_starts(value, count, said):
 async def test_reach_off_run_shell_refuses_node_and_confirm_spend_and_runs_nothing(monkeypatch, world, args):  # noqa: F811
     ran = []
 
-    async def fake(command, ctx, session_id="default", shape="compute", confirm_spend=False, node=None):
+    async def fake(command, ctx, session_id="default", shape="compute", confirm_spend=False, node=None, facility=None):
         ran.append(command)
         return ShellOutcome(phase="complete", block_state="warm", exit_code=0)
 
@@ -171,7 +172,7 @@ async def test_reach_off_a_starting_tool_called_anyway_is_refused_naming_the_fla
 
 def _stale_pbs_job_elsewhere(app) -> str:
     """An earlier session's Jobs-mode job on ANOTHER facility, which no reach-off server reads again."""
-    led = server.batch.ledger_of(app)
+    led = batch.ledger_of(app)
     led.add_envelope("env-0000000000bb", facility="polaris", account=None, unit="node-hours", cap=10.0,
                      deadline=time.time() + 3600, approved_by="an-earlier-session", owner=Owner.here())
     led.reserve_job("env-0000000000bb", "job-0000000000bb", session="an-earlier-session", worst_case=1.0,
@@ -238,7 +239,7 @@ async def test_reach_off_teardown_names_open_reach_work_too(world, monkeypatch):
     async def torn(app, *a, **k):
         return server.EndpointStatus(status="down", block_state="cold", notice="Torn down.")
 
-    monkeypatch.setattr(server, "_teardown_endpoint", torn)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint", torn)
     st = await server.teardown_endpoint(_Ctx(later))
     assert st.notice.startswith("Torn down.") and "job-" in st.notice and "status()" in st.notice, st.notice
 
@@ -280,7 +281,7 @@ async def test_reach_off_connect_with_no_reach_work_says_nothing_of_reach(monkey
 
 
 def _open_swarm_of(app, coordinator: str) -> str:
-    led = server.batch.ledger_of(app)
+    led = batch.ledger_of(app)
     sid = "swm-0000000000aa"
     led.ask_swarm(sid, facility="polaris", endpoint_id=None, root_id=None, coordinator=coordinator, identity="me",
                   terms={"coordinator": coordinator}, digest="d", owner=Owner.here())

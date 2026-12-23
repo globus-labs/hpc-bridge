@@ -9,7 +9,7 @@ import re
 
 from .. import config
 from ..catalog.entry import CatalogEntry
-from ..context import AppCtx, SeenPilots, SshLeft
+from ..context import AppCtx, SeenPilots, SshLeft, preauths
 from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, meta_of, said_lines, ssh_of
 from ..login import LoginStart, login_expired
 from ..models import ConnectFacilityResult
@@ -376,9 +376,9 @@ def _no_facility_notice(app: AppCtx) -> str:
         return (f"No facility connected yet: connect_facility({proposed!r}) only PROPOSED a config "
                 "(proposed_facility_details) — nothing is bound until you finish it. Review the draft WITH THE USER, "
                 f"then call connect_facility({proposed!r}, details=…) with the confirmed config. Nothing was started.")
-    if app.pending_preauth is not None:
-        facility, target = app.pending_preauth
-        resume = app.preauth_resume or f"connect_facility({facility!r})"
+    if (waiting := preauths(app)):
+        facility, pending = list(waiting.items())[-1]   # the last one asked for
+        target, resume = pending.target, pending.resume
         head = (f"No facility connected yet: connect_facility({facility!r}) is waiting on a one-time login to its host "
                 "(needs_preauth). ")
         if not getattr(target, "control_dir", None):  # multiplexing off: no master to share — no code, no command

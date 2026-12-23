@@ -5,8 +5,8 @@ scheduler submission in the agent's OWN login-shape command (`_scheduler_submiss
 never sees.
 
 The login-shape channel is INJECTED (`run_login`: a coroutine taking the command) rather than imported
-from `server`, so this module has no upward import; `server._login_runner(app)` builds it at call time,
-which is also why tests that patch `server._run_shell` still reach these paths. Tests that patch the
+from `server`, so this module has no upward import; `commands._login_runner(app)` builds it at call time,
+which is also why tests that patch `commands._run_shell` still reach these paths. Tests that patch the
 release call patch `scheduler_ops._release_blocks_over_login`.
 """
 from __future__ import annotations
@@ -155,7 +155,7 @@ async def _release_blocks_over_login(app: AppCtx, eid: str, run_login: LoginRunn
 
     A confirmed release says only what the scheduler holds NOW: a block still to land (the stop-during-provisioning
     race) or one the endpoint starts after the cancel, for a check of ours still queued, is what the stop's own wait
-    on that check covers (server._release_until_settled) — this no longer polls for a pilot to appear."""
+    on that check covers (stopping._release_until_settled) — this no longer polls for a pilot to appear."""
     cmd = _release_cmd_for(app, eid)
     attempts = config.release_attempts()
     backoff = config.release_backoff_s()
@@ -379,7 +379,7 @@ def _logged_refusal(stdout: str) -> SubmitAnswer | None:
     """The logged answer (`_refused_answer`) when it is a refusal of these terms: a non-zero exit of the submit
     command's own with no job receipt (runner._scheduler_refused), with the scheduler's words or nothing printed at all
     — the likely-REJECTED verdict's quote, and the only answer a log-read void stands on (#212:
-    server._void_logged_refusal). Never an exit 0, a receipt (the job may exist), a shell that could not run it (126,
+    bring_up._void_logged_refusal). Never an exit 0, a receipt (the job may exist), a shell that could not run it (126,
     127) or a block error with no answer (a timeout: the job may exist too) — else None."""
     answer = _refused_answer(stdout)
     if answer is None or not _scheduler_refused(None, answer) or (answer.printed and not answer.words):
@@ -545,7 +545,7 @@ def _summarize_pilot(stdout: str, provisioning_elapsed_s: float, *, own_config: 
     it quotes the submit command's answer when the block's user endpoint logged one in its current life
     (`_refused_answer`) — as the facility's report, and as not yet conclusive: the failure has not reached the service,
     and that user endpoint may start again, so nothing is voided on this read (only on the stop's own evidence, read
-    again: server._void_logged_refusal) — else names where it would be (`logs`: `_user_endpoint_logs`). An answer that
+    again: bring_up._void_logged_refusal) — else names where it would be (`logs`: `_user_endpoint_logs`). An answer that
     is no refusal of its own (a job receipt, an exit status of 0) is not quoted.
     `own_config`: the facility's
     configuration is the user's own (a bring-your-own facility, changed with connect_facility(details=…)); a registry
@@ -865,9 +865,9 @@ class PilotProbe(NamedTuple):
     job listed (live or finished), each that FINISHED with an exit status of its own as (job, exit status) in the
     listing's order, and the scheduler queries that FAILED (`HPCB_FAIL`) — so the server can record the
     pilot a FINISHED verdict names, and a stop can tell a pilot the endpoint submitted since from one it already knew
-    (server._stop_endpoint). A failed live listing reads `unknown`: it says nothing about the pilot. `live`: each pilot
-    the listing shows queued, held or running, as (job, state, reason, word), oldest first (`_live_pilots`) — empty
-    when the live listing failed."""
+    (stopping._stop_endpoint). A failed live listing reads `unknown`: it says nothing about the pilot. `live`: each
+    pilot the listing shows queued, held or running, as (job, state, reason, word), oldest first (`_live_pilots`) —
+    empty when the live listing failed."""
 
     category: str
     suffix: str
@@ -881,7 +881,7 @@ class PilotProbe(NamedTuple):
     # pilot where the probe cannot tell them apart: only then is it this block's for certain (review round 2, B1)
     exact: bool = False
     # the `rejected` verdict quoted a refusal of these terms its user endpoint logged (`_logged_refusal`): where
-    # server._void_logged_refusal may look again with the stop's evidence (#212)
+    # bring_up._void_logged_refusal may look again with the stop's evidence (#212)
     refused: bool = False
 
     @property
@@ -1108,7 +1108,7 @@ def _uep_evidence_cmd(eid: str, blocks: Collection[int], *, gap_s: float | None 
     manager. `refusal` (one of `blocks`): between the two samples it also reads that block request's user endpoint log
     for the refusal its current life logged (`_refusal_cmd`: `HPCB_LIFE`, `HPCB_REFUSED` rows) — the samples agree on
     that log, its line count included, only if it did not change around the read, so the refusal is of the life they
-    judged (`_life_refusal`; #212, server._void_logged_refusal). Per sample (`<S>` = 1 or 2):
+    judged (`_life_refusal`; #212, bring_up._void_logged_refusal). Per sample (`<S>` = 1 or 2):
     - `HPCB_NOW <S> <epoch> <nanoseconds|N>` (one `date` call);
     - `HPCB_FAIL <S> ps|read <id>|grep|manager <count>`: the process list, a user endpoint's log (with that one's
       `HPCB_PS`/`HPCB_PID`/`HPCB_MGR` rows, to tell a stopped one from a live twin), a read error grep met, or the
@@ -1463,7 +1463,7 @@ class Unanalysable(Exception):
     """The reading could not finish, and the rest of the command starts no job: a part of it is nested past
     `_MAX_DEPTH`, or a shell, `source` or `eval` reads commands from a pipe. It is not known whether the command submits
     one. A swarm's doors refuse such a command (`swarm_nodes.hand_submit`), telling the agent `advice`; elsewhere it
-    reads as no submit, as it always has (`server._detect_submission`)."""
+    reads as no submit, as it always has (`commands._detect_submission`)."""
 
     def __init__(self, why: str) -> None:
         super().__init__(why)

@@ -17,7 +17,7 @@ from concurrent.futures import Future
 
 import pytest
 
-from hpc_bridge import server, warmth
+from hpc_bridge import warmth
 from hpc_bridge.cost import _block_nodes, _total_session_spend
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import SNIPPET_LINES, CanaryResult
@@ -31,7 +31,7 @@ from hpc_bridge.server import (
 )
 from hpc_bridge.session_shell import WRONG_BLOCK_MARKER
 from tests.fakes import FakeFacility, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 _PBS_OLD = "4242.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
 _PBS_NEW = "4243.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
@@ -522,11 +522,6 @@ async def test_the_reap_banks_the_old_block_once_and_the_replacement_bills_from_
     assert rt.spend_accrued == banked and rt.warm_since is None   # once: no clock for the unconfirmed block
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     assert rt.warm_since is not None and rt.warm_since > time.monotonic() - 1 and rt.spend_accrued == banked
-
-
-async def test_the_server_reexports_stay_importable():
-    # server re-exports warmth's names; the guard's are reached through the module
-    assert server.warmth._wrong_block_outcome is warmth._wrong_block_outcome
 
 
 async def test_a_refusal_found_long_after_banks_the_old_block_to_its_release_bound(tmp_path):

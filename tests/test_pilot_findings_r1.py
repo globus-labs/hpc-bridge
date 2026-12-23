@@ -203,7 +203,7 @@ def _server():
 
     from hpc_bridge import server
     from tests import test_login_stop_on_cancel as stops
-    from tests.test_server import _Res
+    from tests.support.runners import _Res
     return SimpleNamespace(server=server, stops=stops, Res=_Res)
 
 
@@ -240,7 +240,7 @@ if pytest is not None:
 
     async def test_a_stop_that_never_answers_holds_the_claim_no_longer_than_its_own_bound(monkeypatch):
         s = _server()
-        monkeypatch.setattr(s.server, "STOP_WAIT_S", 1.5)
+        monkeypatch.setattr("hpc_bridge.commands.STOP_WAIT_S", 1.5)
         app, runner, tid = await _cancelled_login_call(s, "sleep 600")
         try:
             runner.futures[0].set_result(s.Res(-9, "", ""))

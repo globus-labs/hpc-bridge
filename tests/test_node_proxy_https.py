@@ -23,8 +23,8 @@ from hpc_bridge.catalog.entry import CatalogEntry, Compute
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import FacilityDetails, validate_node_proxy
 from tests import test_restart_block_record as rb
+from tests.support.sessions import _scripted_login
 from tests.test_failed_details import GOOD, HOST, World, _app
-from tests.test_server import _scripted_login
 
 PROXY = "https://proxy.example.invalid:3128"
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +105,7 @@ async def test_the_facility_is_built_from_such_a_record_and_it_counts_as_the_ses
     raw = _with_proxy(rb._open(rb.EID)[0]["entry"])
     sentinel = object()
     app = rb._server(monkeypatch, fac, bound=False)
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: sentinel)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: sentinel)
     got, _entry, why = await earlier._facility(app, [{"entry": raw, "facility": "mine"}])
     assert got is sentinel and why is None
     app.bound_entry = CatalogEntry.model_validate_json(rb._open(rb.EID)[0]["entry"])   # bound again, no proxy named

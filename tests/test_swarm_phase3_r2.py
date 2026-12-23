@@ -66,7 +66,7 @@ async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_befo
         at_delete.append(_ledger().swarm(sid)["state"])
         return EndpointStatus(status="down", block_state="cold", endpoint_id=None)
 
-    monkeypatch.setattr(server, "_teardown_endpoint_rest", delete)
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
     await server._teardown_endpoint(w.app, swarms="cancel")
     assert at_delete == ["closed"], at_delete                                  # gone before the endpoint was deleted
     assert swarm_sched.live(w.app) == []

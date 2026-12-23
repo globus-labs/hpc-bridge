@@ -71,13 +71,12 @@ async def refused(*a, **kw):
 
 
 def main() -> None:
-    from hpc_bridge import server
+    from hpc_bridge import bring_up, commands, core, stopping
 
-    server._connect_facility = connect
-    server._teardown_endpoint = teardown
-    for name in ("_run_shell", "_ensure_endpoint_up", "_stop_endpoint", "_run_batch", "_submit_job",
-                 "_open_campaign"):
-        setattr(server, name, refused)
+    core._connect_facility = connect
+    stopping._teardown_endpoint = teardown
+    commands._run_shell = bring_up._ensure_endpoint_up = stopping._stop_endpoint = refused
+    core._run_batch = core._submit_job = core._open_campaign = refused
     mode = os.environ.get("HPCB_FAKE_MODE", "")
     if mode.startswith("crash:"):
         job = pickle.loads(Path(sys.argv[1]).read_bytes())

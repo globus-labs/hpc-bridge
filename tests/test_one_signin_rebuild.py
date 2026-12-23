@@ -40,7 +40,7 @@ async def test_the_teardown_gate_keeps_the_pinned_connection_it_rides(monkeypatc
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     fac = SimpleNamespace(cli=SimpleNamespace(target=_pinned_target()), auth_method="mfa-otp")
     monkeypatch.setattr(connect, "_master_alive", lambda target: target == _pinned_target())
-    assert await server._login_gate(app, fac, "polaris") is None        # open: the teardown rides it
+    assert await server._login_gate(app, fac) is None        # open: the teardown rides it
     assert app.pinned_masters == {_ALIAS: _pinned_target()}
 
 
@@ -48,7 +48,7 @@ async def test_the_teardown_gate_keeps_nothing_for_an_unpinned_alias(monkeypatch
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     fac = SimpleNamespace(cli=SimpleNamespace(target=_alias_target()), auth_method="mfa-otp")
     monkeypatch.setattr(connect, "_master_alive", lambda target: True)
-    assert await server._login_gate(app, fac, "polaris") is None
+    assert await server._login_gate(app, fac) is None
     assert app.pinned_masters == {}
 
 
@@ -76,7 +76,7 @@ async def _bring_up(monkeypatch, app, *, alive):
             return entry if fid == "polaris" else None
 
     monkeypatch.setattr(binding, "make_catalog", lambda: _Cat())
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     monkeypatch.setattr(connect, "_master_alive", lambda target: alive(target))
     provisioned = []
 
@@ -98,7 +98,7 @@ async def test_a_bring_up_after_the_teardown_rides_the_pinned_connection_without
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.pinned_masters[_ALIAS] = _pinned_target()
     res, _fac, provisioned = await _bring_up(monkeypatch, app, alive=lambda t: t == _pinned_target())
-    assert res.phase != "needs_preauth" and app.pending_preauth is None, res
+    assert res.phase != "needs_preauth" and not app.pending_preauth, res
     assert provisioned == [("login", _pinned_target())]                  # the bring-up went over it
 
 

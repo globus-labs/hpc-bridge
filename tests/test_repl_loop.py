@@ -31,8 +31,8 @@ from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_batch_phase2a import _app as _batch_app
-from tests.test_server import _FakeRunner, _Res
 
 # ---- #20: nothing the server prints goes to stdout (the MCP protocol stream) -----------------------------------------
 
@@ -107,7 +107,7 @@ async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_sch
     assert "REJECTED" not in again.notice and "not because the scheduler refused these terms" in again.notice, (
         again.notice)
     assert "repeats a request the scheduler refuses" not in again.notice, again.notice
-    monkeypatch.setattr(server, "_run_shell", _released_none)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released_none)
     stop = await server._stop_endpoint(app)
     assert stop.status == "down", stop
     assert stop.notice.startswith("nothing to cancel: the block's submission failed ("), stop.notice
@@ -387,7 +387,7 @@ async def test_18_the_session_is_free_again_once_the_call_returns():
     first = asyncio.create_task(_run_shell(app, "true", "default", agent_call=True))
     while not runners or not runners[0].futures:
         await asyncio.sleep(0.01)
-    from tests.test_server import _Res as Done
+    from tests.support.runners import _Res as Done
 
     runners[0].futures[0].set_result(Done(0, "", ""))
     assert (await first).phase == "complete"

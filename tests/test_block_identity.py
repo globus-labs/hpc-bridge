@@ -29,10 +29,12 @@ import pytest
 
 from hpc_bridge import scheduler_ops, server, warmth
 from hpc_bridge.context import Block, Reap
+from hpc_bridge.core import Core
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _login_through
 from tests.test_cancel_stop_honesty import _app, _Ctx, _until, released  # noqa: F401  (a fixture: a stop's release)
-from tests.test_server import _FakeRunner, _Res
 from tests.test_spend_gate_holes import _ok, _warm
 
 _TIMEOUT = CanaryResult(ok=False, error="timeout")
@@ -41,10 +43,10 @@ _REJECTED = CanaryResult(ok=False, error="Failed to start block 0: sbatch: error
 
 
 class _ToolCtx(_Ctx):
-    """An MCP Context as the tools themselves get one (the boundary, `server._fills_spend`): its session's AppCtx."""
+    """An MCP Context as the tools themselves get one (the boundary): its session."""
 
     def __init__(self, app):
-        self.request_context = SimpleNamespace(lifespan_context=app)
+        self.request_context = SimpleNamespace(lifespan_context=Core(app))
 
 
 def _past_their_ceilings(app) -> None:
@@ -824,7 +826,7 @@ async def test_a_block_left_behind_earlier_work_ends_with_its_endpoints_blocks(e
     from hpc_bridge import connect, cost
     from hpc_bridge.lifecycle import EndpointState
     from tests.fakes import FakeFacility, fake_entry
-    from tests.test_server import _sdk_get_task
+    from tests.support.runners import _sdk_get_task
 
     app, _rt, runner, out = await _left_task_world("reap")
     try:
@@ -847,6 +849,27 @@ async def test_a_block_left_behind_earlier_work_ends_with_its_endpoints_blocks(e
         first = cost._total_session_spend(app)
         await asyncio.sleep(0.05)
         assert cost._total_session_spend(app) == first
+    finally:
+        runner.settle()
+
+
+@pytest.mark.usefixtures("released")
+async def test_a_block_that_came_up_during_the_stop_leaves_the_ones_left_behind_counted(monkeypatch):
+    # The release was confirmed, but a worker answered after its last cancel: a block is up there still, so nothing says
+    # the one left behind earlier work ended — the answer is `draining`, and its clock had stopped all the same.
+    from hpc_bridge import stopping
+    from hpc_bridge.context import LeftBehind, TaskHandle
+    from tests.support.runners import _PendingFuture
+
+    app, rt, runner = _app()
+    try:
+        rt.block.warm_confirmed_at = time.monotonic()
+        handle = TaskHandle(future=_PendingFuture(), shape="compute", session_id="default", command="sleep 60",
+                            submitted_at=time.monotonic(), ceiling_s=60)
+        app.left_behind.append(LeftBehind(since=time.monotonic(), nodes=1, work=[handle], endpoint_id="fake-eid"))
+        monkeypatch.setattr(stopping, "_answered_since", lambda *_a: True)
+        st = await server._stop_endpoint(app)
+        assert st.status == "draining" and len(app.left_behind) == 1, st
     finally:
         runner.settle()
 
@@ -895,7 +918,7 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
             return SimpleNamespace(stdout="")
         return run
 
-    monkeypatch.setattr(batch, "login_runner", runner_for)
+    _login_through(monkeypatch, runner_for)
     app, rt, runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
@@ -930,7 +953,7 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
             return SimpleNamespace(stdout="")
         return run
 
-    monkeypatch.setattr(batch, "login_runner", runner_for)
+    _login_through(monkeypatch, runner_for)
     app, rt, _runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     assert rt.block.job == "101"
@@ -1013,7 +1036,7 @@ async def test_where_a_stop_refuses_on_a_lost_command_the_note_never_says_the_st
     # N1 (R6G): the earlier task's future failed on the client's side alone, and a poll kept it as a command whose
     # result was lost: a stop looks it up and refuses while the service says it still runs (`_lost_command_refusal`).
     # The note read the busy refusal alone, and said a stop ends it. Both read one predicate now (`_lost_commands`).
-    from tests.test_server import _sdk_get_task
+    from tests.support.runners import _sdk_get_task
 
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, _rt, runner, out = await _left_task_world("reap")
@@ -1055,7 +1078,7 @@ async def test_a_lost_command_never_polled_holds_the_stop_and_its_poll_is_unchan
     # A command whose result the client lost and that nobody polled was invisible to the stop: it released the block
     # while the command may still run, and the endpoint can start a block for it — billing on after the stop. The stop
     # refuses on it as on a polled one, the note says so, and the poll after says what it says today.
-    from tests.test_server import _sdk_get_task
+    from tests.support.runners import _sdk_get_task
 
     app, runner, out, h = await _lost_never_polled(monkeypatch)
     ctx = _ToolCtx(app)
@@ -1206,7 +1229,8 @@ async def _command_out(monkeypatch, *, lost: bool = False, task_id: str | None =
     sent (`AppCtx.commands_sent`) and on disk. `lost`: its future then failed on the client's side alone (the SDK's
     result watcher quit), never polled — the task lives on. `task_id` None: the SDK has no id for it yet. The service
     says it is still pending. Returns (app, runner, the call's answer)."""
-    from tests.test_server import _job_answer, _sdk_get_task, _ssh_app
+    from tests.support.runners import _sdk_get_task
+    from tests.support.sessions import _job_answer, _ssh_app
 
     monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app = _ssh_app()
@@ -1231,7 +1255,7 @@ async def test_a_command_whose_handle_a_poll_orphaned_holds_the_stop_while_it_ru
     # skips the rows this process wrote there, and read only the lost futures from the record: it released the block
     # and said `down`, spend stopped, while the endpoint could start a block to run it. It refuses while the service
     # says the command runs; past its ceiling it holds nothing, and the stop releases (never a hold for good).
-    from tests.test_server import _scripted_login
+    from tests.support.sessions import _scripted_login
 
     app, _runner, out = await _command_out(monkeypatch)
     app.facility.manager_up = False
@@ -1257,7 +1281,7 @@ async def test_a_command_a_rebind_dropped_holds_the_stop_once_the_endpoint_is_bo
     # command, and the stop said `down`, spend stopped.
     from hpc_bridge import connect
     from tests.fakes import FakeFacility, fake_entry
-    from tests.test_server import _scripted_login
+    from tests.support.sessions import _scripted_login
 
     app, _runner, out = await _command_out(monkeypatch)
     eid = app.state.endpoint_id
@@ -1305,7 +1329,7 @@ async def test_a_lost_command_holds_off_the_idle_presumption_until_its_ceiling(m
     # off the presumption as a running one does. Past it, it holds nothing — the block is presumed gone after its idle
     # window — and its ceiling is the last the block may have been busy: the bill never falls back to before it.
     from hpc_bridge import cost
-    from tests.test_server import _skew
+    from tests.support.sessions import _skew
 
     skew = _skew(monkeypatch)
     app, _runner, _out = await _command_out(monkeypatch, lost=True)
@@ -1334,7 +1358,8 @@ async def test_a_lost_command_a_stops_lookup_found_ended_is_counted_nowhere_afte
     # N1 (R7A): the stop's lookup found the command ran (`AppCtx.resolved_checks`) and the stop said `down`; yet the
     # count of what the endpoint may still hold said 1, and a later poll kept the command again as lost. A poll after
     # the stop answers as one without it.
-    from tests.test_server import _scripted_login, _sdk_get_task
+    from tests.support.runners import _sdk_get_task
+    from tests.support.sessions import _scripted_login
 
     app, runner, out = await _command_out(monkeypatch, lost=True)
     eid = app.state.endpoint_id
@@ -1365,7 +1390,8 @@ async def test_on_an_offline_endpoint_a_stop_never_waits_out_a_lost_commands_cei
     # which queue there and run once it is back, maybe under the command. Nothing is released, and the shape and its
     # clock stay as a refusal leaves them. Where the endpoint may still be up (its status cannot be read), it refuses.
     # Once the service says the command ended, the stop goes on as it does with nothing of ours out.
-    from tests.test_server import _scripted_login, _sdk_get_task
+    from tests.support.runners import _sdk_get_task
+    from tests.support.sessions import _scripted_login
 
     app, runner, _out = await _command_out(monkeypatch, lost=True)
     rt = app.shapes["compute"]
@@ -1398,7 +1424,7 @@ async def test_one_offline_read_never_lets_a_stop_release_under_a_command_that_r
     # stop stepped aside for the command the service says still runs, sent a release that confirmed, dropped the shape
     # as released and banked its clock to now, not to the walltime's end: a block the endpoint relaunches for the
     # command is then counted nowhere. One offline read releases nothing; the shape and its clock stay.
-    from tests.test_server import _scripted_login
+    from tests.support.sessions import _scripted_login
 
     app, _runner, _out = await _command_out(monkeypatch, lost=True)
     rt = app.shapes["compute"]
@@ -1423,7 +1449,7 @@ async def test_a_lost_command_with_no_task_id_yet_is_named_by_when_it_was_sent(m
     # the stop's refusal, and not at all by its `draining`. It is named from what is known: when it was sent to the
     # compute block, and that its task id is not known yet — never an id it does not have.
     from hpc_bridge.notices.phrases import _wall_clock
-    from tests.test_server import _scripted_login
+    from tests.support.sessions import _scripted_login
 
     app, _runner, out = await _command_out(monkeypatch, task_id=None)
     (c,) = app.commands_sent[app.state.endpoint_id]

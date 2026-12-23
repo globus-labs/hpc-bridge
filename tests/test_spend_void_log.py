@@ -28,7 +28,7 @@ import time
 
 import pytest
 
-from hpc_bridge import scheduler_ops, server, warmth
+from hpc_bridge import bring_up, commands, scheduler_ops, server, warmth
 from hpc_bridge.context import Block
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.lifecycle import EndpointState
@@ -36,6 +36,8 @@ from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, ShapeRuntime, _ensure_endpoint_up, _reset_session, _run_shell, _stop_endpoint
 from hpc_bridge.state import SentCheckStore
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _settle_clock, _skew
 from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
     _LIKELY,
     _QUOTED,
@@ -44,7 +46,6 @@ from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse 
     _short_gap,
     _stub_path,
 )
-from tests.test_server import _FakeRunner, _Res, _settle_clock, _skew
 from tests.test_uep_evidence import (
     REJECTED,
     _fixture,
@@ -91,7 +92,7 @@ def _login(monkeypatch, root, tmp_path, *, before_evidence=None, mangle=None):
             await adopt(a.state.endpoint_id)
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     return log
 
 
@@ -386,7 +387,7 @@ def test_a_time_on_the_record_is_a_finite_number_or_unknown_and_reading_it_never
 def _restarted_on(monkeypatch, row: dict, client=None):
     """A server restarted onto endpoint "fake-eid" of this plugin (fresh user endpoints), whose record holds `row` alone
     (with the fields a row carries); `client`: what the service answers a lookup with."""
-    from tests.test_server import _restarted_app, _scripted_login
+    from tests.support.sessions import _restarted_app, _scripted_login
 
     _settle_clock(monkeypatch, _skew(monkeypatch))
     full = {"partition": None, "account": None, "what": "check", "ceiling_at": None, "block": 7, "taken_at": None,
@@ -733,7 +734,7 @@ async def test_a_look_is_skipped_while_the_login_shape_is_busy_as_it_would_start
     out = await _poll(app)                                       # nothing recent to reuse: no probe, no look
     assert out.phase == "cold_start" and log == [], (out.phase, out.notice)
     login.inflight = 0
-    inner = server._run_shell
+    inner = commands._run_shell
 
     async def busy_after_the_probe(a, command, **kw):
         out = await inner(a, command, **kw)
@@ -741,7 +742,7 @@ async def test_a_look_is_skipped_while_the_login_shape_is_busy_as_it_would_start
             login.inflight = 1                                   # the agent's login command, started meanwhile
         return out
 
-    monkeypatch.setattr(server, "_run_shell", busy_after_the_probe)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", busy_after_the_probe)
     out = await _poll(app)
     assert out.phase == "cold_start" and _LIKELY in out.notice and _kinds(log) == ["probe"], (out.phase, out.notice)
     out = await _poll(app)                                       # still busy: its words reused, and no look
@@ -776,7 +777,7 @@ async def test_a_poll_cancelled_mid_look_leaves_the_look_owed(monkeypatch, tmp_p
     # sent again
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path)
-    inner = server._run_shell
+    inner = commands._run_shell
     arrived = asyncio.Event()
 
     async def slow_once(a, command, **kw):
@@ -785,7 +786,7 @@ async def test_a_poll_cancelled_mid_look_leaves_the_look_owed(monkeypatch, tmp_p
             await asyncio.sleep(30)
         return await inner(a, command, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", slow_once)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow_once)
     task = asyncio.ensure_future(_poll(app))
     await asyncio.wait_for(arrived.wait(), 10)
     task.cancel()
@@ -813,17 +814,17 @@ async def test_a_look_cut_off_behind_a_login_command_is_spent_and_the_next_probe
         login.inflight = 1                                       # the agent's login command starts meanwhile
         return await real_read(eid, timeout)
 
-    inner = server._run_shell
+    inner = commands._run_shell
 
     async def behind_the_command(a, command, **kw):
         if "HPCB_UEP" in command and login.inflight:
             await asyncio.sleep(30)                              # the login worker's one slot is taken
         return await inner(a, command, **kw)
 
-    timeout = server._EVIDENCE_TIMEOUT_S
+    timeout = bring_up._EVIDENCE_TIMEOUT_S
     monkeypatch.setattr(warmth, "_read_checks", read)
-    monkeypatch.setattr(server, "_run_shell", behind_the_command)
-    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", behind_the_command)
+    monkeypatch.setattr("hpc_bridge.bring_up._EVIDENCE_TIMEOUT_S", 0.2)
     out = await _poll(app)
     assert out.phase == "cold_start" and _LIKELY in out.notice and _kinds(log) == ["probe"], (out.phase, out.notice)
     rt = app.shapes["compute"]
@@ -831,7 +832,7 @@ async def test_a_look_cut_off_behind_a_login_command_is_spent_and_the_next_probe
     _yes_kept(app)
     login.inflight = 0
     monkeypatch.setattr(warmth, "_read_checks", real_read)
-    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", timeout)
+    monkeypatch.setattr("hpc_bridge.bring_up._EVIDENCE_TIMEOUT_S", timeout)
     out = await _poll(app)                                       # the worker free, inside the window: nothing sent
     assert out.phase == "cold_start" and _kinds(log) == ["probe"], (out.phase, out.notice)
     block, at, words, owed = rt.probe_said
@@ -848,7 +849,7 @@ async def test_polls_on_a_login_worker_that_never_answers_send_one_look_per_prob
     # it. Cut off, the look is spent: one evidence command per probe, the next only with the next window's probe
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path)
-    fake = server._run_shell
+    fake = commands._run_shell
     login = app.shapes["login"]
     login.runner.pending = True                                  # the evidence command never comes back in time...
     login.runner.timeout = 120.0                                 # ...and the login runner's sync-wait is the real one
@@ -860,8 +861,8 @@ async def test_polls_on_a_login_worker_that_never_answers_send_one_look_per_prob
             return await _run_shell(a, command, **kw)            # the real internal dispatch on the login shape
         return await fake(a, command, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", route)
-    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", 0.3)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", route)
+    monkeypatch.setattr("hpc_bridge.bring_up._EVIDENCE_TIMEOUT_S", 0.3)
     for _ in range(4):
         out = await _poll(app)
         assert out.phase == "cold_start" and _LIKELY in out.notice, (out.phase, out.notice)
@@ -885,7 +886,7 @@ async def test_ensure_endpoint_up_looks_on_its_own_refused_probe_whatever_a_conc
     # probe quoted a refusal of these terms (as on adc9bff); concurrent calls may each look
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path, mangle=_Samples(disagree=True))
-    inner = server._run_shell
+    inner = commands._run_shell
     held, both = [], asyncio.Event()
 
     async def hold_probes(a, command, **kw):
@@ -897,7 +898,7 @@ async def test_ensure_endpoint_up_looks_on_its_own_refused_probe_whatever_a_conc
             await ev.wait()
         return await inner(a, command, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", hold_probes)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", hold_probes)
     poll = asyncio.ensure_future(_poll(app))
     await asyncio.sleep(0.05)                                    # the poll's probe goes out first
     ensure = asyncio.ensure_future(_ensure_endpoint_up(app))
@@ -943,15 +944,15 @@ async def test_a_slow_look_is_cut_off_and_the_poll_answers_the_cold_start(monkey
     # nothing behind, and nothing is voided
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     _login(monkeypatch, root, tmp_path)
-    inner = server._run_shell
+    inner = commands._run_shell
 
     async def slow(a, command, **kw):
         if "HPCB_UEP" in command:
             await asyncio.sleep(30)
         return await inner(a, command, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", slow)
-    monkeypatch.setattr(server, "_EVIDENCE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow)
+    monkeypatch.setattr("hpc_bridge.bring_up._EVIDENCE_TIMEOUT_S", 0.2)
     t0 = time.monotonic()
     out = await _poll(app)
     assert time.monotonic() - t0 < 5
@@ -968,7 +969,7 @@ async def test_ensure_endpoint_up_and_a_poll_racing_void_once(monkeypatch, tmp_p
     # evidence command per probe: test_a_probe_gets_one_look_and_a_probe_after_the_window_gets_its_own.)
     app, _runner, _block, root, _ud = await _refused(monkeypatch, tmp_path)
     log = _login(monkeypatch, root, tmp_path)
-    inner = server._run_shell
+    inner = commands._run_shell
     probes, looks = [], []
     both_probing, first_looked, both_looking = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -987,7 +988,7 @@ async def test_ensure_endpoint_up_and_a_poll_racing_void_once(monkeypatch, tmp_p
             await asyncio.wait_for(both_looking.wait(), 10)
         return await inner(a, command, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", meet)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", meet)
     voids = []
     real = warmth._void_lost_refusal
 

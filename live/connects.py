@@ -117,19 +117,19 @@ class HpcBridge:
                       telemetry=config.telemetry())
 
     async def connect(self, app: Any, facility: str, *, ssh_host: str | None = None, details: Any = None) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import core
 
-        return await server._connect_facility(app, facility, ssh_host=ssh_host, details=details)
+        return await core._connect_facility(app, facility, ssh_host=ssh_host, details=details)
 
     async def run_shell(self, app: Any, command: str) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import commands
 
-        return await server._run_shell(app, command, shape="login")
+        return await commands._run_shell(app, command, shape="login")
 
     async def teardown(self, app: Any) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import stopping
 
-        return await server._teardown_endpoint(app)
+        return await stopping._teardown_endpoint(app)
 
     def canary(self, app: Any) -> Any:
         rt = getattr(app, "shapes", {}).get("login")

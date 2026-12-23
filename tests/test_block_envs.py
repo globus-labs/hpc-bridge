@@ -71,7 +71,7 @@ from tests.support.facility_world import (
     _Runner,
     _Runners,
 )
-from tests.test_server import _PendingFuture, _Res
+from tests.support.runners import _PendingFuture, _Res
 
 _BASH = shutil.which("bash")
 _FLOCK = shutil.which("flock")
@@ -875,7 +875,7 @@ async def test_ssh_a_build_never_takes_the_login_shapes_worker_and_never_holds_t
     """Ruling 7 (a): the login shape's user endpoint has ONE worker (shapes.shape_config) — a build there would take it,
     and run_shell(shape="login") and a stop's scancel would wait behind it. A build goes to the login node's own user
     endpoint for builds (the login shape's config plus BUILD_UEC_KEY: a worker of its own), with a build's walltime."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs
 
     app = await _ssh(tmp_path)
     assert (await server._ensure_endpoint_up(app, "login")).status == "up"   # the login shape, its one worker
@@ -889,7 +889,7 @@ async def test_ssh_a_build_never_takes_the_login_shapes_worker_and_never_holds_t
     assert envs.BUILD_UEC_KEY not in login_uec and not any(envs.BUILD_TAG in c
                                                            for c in app.shapes["login"].runner.commands)
     assert server._busy_session(app, "login", server._INTERNAL_SESSION) is None
-    assert (await batch.login_runner(app)("echo internal")).phase == "complete"   # the scheduler ops still run
+    assert (await app.login_channel.runner(app)("echo internal")).phase == "complete"   # the scheduler ops still run
     # the env is pending while it builds (review S4): the session's own (none here) serves, on the login shape's free
     # worker
     mine = await server._run_shell(app, "echo LOGIN", shape="login", session_id="other", agent_call=True)
@@ -905,7 +905,7 @@ async def test_ssh_a_build_never_takes_the_login_shapes_worker_and_never_holds_t
     st = await server._ensure_endpoint_up(app, "compute")
     assert st.env.state == "ready" and st.env.key == _key()
     out = await server._run_shell(app, "true", agent_call=True)
-    internal = await batch.login_runner(app)("true")
+    internal = await app.login_channel.runner(app)("true")
     assert out.phase == internal.phase == "complete"
     assert envs.REFUSED in app.shapes["compute"].runner.commands[-1]          # the agent's command: activated
     assert envs.REFUSED not in app.shapes["login"].runner.commands[-1]        # hpc-bridge's own: never

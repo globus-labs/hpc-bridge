@@ -149,7 +149,7 @@ async def test_p2_a_connect_without_ssh_host_reads_the_cached_config_for_HPC_BRI
     monkeypatch.setattr(connect, "_probe_through_endpoint", no_probe)
     seen = []
 
-    def stop(entry, *, account):
+    def stop(entry, *, account, **_):
         seen.append(entry)
         raise RuntimeError("stop here")
     monkeypatch.setattr(binding, "_facility_from_entry", stop)
@@ -217,7 +217,7 @@ async def test_p2_the_probe_through_an_earlier_plugins_endpoint_proposes_hpc_bri
     """Red on 80057b6, end to end (connect._probe_through_endpoint, as hermes's connect ran it): the endpoint 0.1.23
     started runs from the unkeyed venv, and the draft proposed `source /home/{user}/hpc-bridge/gce-venv/bin/activate`."""
     from hpc_bridge.discovery import _UV_ENV_SETUP
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
 
     async def online(app, facility, host):
         return "hpc-bridge-login", "eid-1", ""

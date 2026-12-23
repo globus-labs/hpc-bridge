@@ -183,8 +183,9 @@ def _earlier_cold_leads(where: list[tuple[list[EarlierBlock], str | None, str]])
 
 
 def _earlier_teardown_unbound(blocks: list[EarlierBlock]) -> str:
-    """A teardown with nothing bound reaches no endpoint: the blocks hpc-bridge's record names, which may still bill,
-    and the stop that reaches them (review round 1: it had answered `down`)."""
+    """A teardown with nothing bound reaches no endpoint: the blocks of servers that are gone, by hpc-bridge's record,
+    which may still bill, and the stop that reaches them (review round 1: it had answered `down`). What a running
+    server holds, no stop of this session's releases: `_earlier_live_stop` says whose it is."""
     by: dict[str, list[EarlierBlock]] = {}
     for b in blocks:
         by.setdefault(b.endpoint_id, []).append(b)
@@ -219,20 +220,20 @@ def _earlier_unreachable(blocks: list[EarlierBlock], facility: str | None, eid: 
             + _earlier_user_cancel(blocks, sched, host))
 
 
-def _earlier_live_stop(blocks: list[EarlierBlock], *, here: bool = True) -> str:
-    """A recorded block a cold stop leaves alone: another server of this machine that still runs holds it (`here`), or
-    a server of another machine (or another pid namespace sharing the state directory) whose state cannot be read
-    here — and whose block the scheduler still lists, or could not be read."""
+def _earlier_live_stop(blocks: list[EarlierBlock], *, here: bool = True, op: str = "stop") -> str:
+    """A recorded block a cold stop (or teardown: `op`) leaves alone: another server of this machine that still runs
+    holds it (`here`), or a server of another machine (or another pid namespace sharing the state directory) whose
+    state cannot be read here — and whose block the scheduler still lists, or could not be read."""
     jobs = [b.job for b in blocks if b.job]
     what = (f"block job {', '.join(jobs)}" if jobs else "a block request") + f" on endpoint {blocks[0].endpoint_id}"
     if here:
-        whose = (f"belongs to another hpc-bridge session that is still running ({blocks[0].owner}); this stop leaves "
+        whose = (f"belongs to another hpc-bridge session that is still running ({blocks[0].owner}); this {op} leaves "
                  "another session's work alone — that session's stop_endpoint releases it (or end that session, then "
                  "call stop_endpoint here)")
     else:
         whose = (f"was started by an hpc-bridge server on another machine ({blocks[0].owner_host or 'unknown'}), or in "
                  "another process namespace sharing this state directory: whether it still runs cannot be told from "
-                 "here, so this stop leaves it alone — that session's stop_endpoint releases it")
+                 f"here, so this {op} leaves it alone — that session's stop_endpoint releases it")
     return f"Spend is NOT confirmed stopped: {what} {whose}."
 
 

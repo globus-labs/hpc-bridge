@@ -163,15 +163,17 @@ def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float:
     return _priced(app, _held(rt, app))
 
 def _total_session_spend(app: AppCtx) -> float:
-    """The session's spend, in `spend_unit`: every shape's blocks, plus the blocks this session has released — on any
-    binding, so a re-bind (a connect, a teardown, a facility detach) never drops what an earlier binding billed (the
-    user's decision of 2026-12-06; `AppCtx.released_spend`). The cost the agent sees on every outcome and status. Once
-    a billed block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the factor is 0. A block let go of
-    while D9's clock ran on it, its earlier work still out, is counted to now on its own record
-    (`AppCtx.left_behind`)."""
+    """The session's spend, in `spend_unit`: the blocks of every facility it is connected to, plus the blocks this
+    session has released — on any binding, so a re-bind (a connect, a teardown, a facility detach) never drops what an
+    earlier binding billed (the user's decision of 2026-12-06; `AppCtx.released_spend`). The cost the agent sees on
+    every outcome and status. Once a billed block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the
+    factor is 0. A block let go of while D9's clock ran on it, its earlier work still out, is counted to now on its own
+    record (`AppCtx.left_behind`)."""
     now = time.monotonic()
-    held = sum(_held(rt, app) for rt in app.shapes.values()) + app.released_spend + sum(
-        node_hours(max(0.0, now - b.since), b.nodes) for b in app.left_behind)
+    held = app.released_spend
+    for on in app.views():
+        held += sum(_held(rt, on) for rt in on.shapes.values())
+        held += sum(node_hours(max(0.0, now - b.since), b.nodes) for b in on.left_behind)
     if app.billed_block_seen:
         held = max(held, node_hours(_MIN_BILLED_S, 1))
     return _priced(app, held)
@@ -187,7 +189,7 @@ def spend_words(spent: float, unit: str) -> str:
 
 def with_session_spend(app: AppCtx, out: Answer) -> Answer:
     """THE place an answer's `session_spend` and `session_spend_unit` are set, at the tool boundary
-    (server._fills_spend): the session's spend (`_total_session_spend`) and what it counts (`spend_unit`), together.
+    (calls._fills_spend): the session's spend (`_total_session_spend`) and what it counts (`spend_unit`), together.
     Answers do not carry them by hand: 69 of 111 had relied on the model's default, 0.0, which read as free beside a
     billed block (the modelling review of 2026-12, M2 C1); the default is now None, "not known", with no unit claimed.
     Nothing needs a figure of its own any more: a teardown's or a detach's binding reset keeps the session's total

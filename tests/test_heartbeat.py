@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import server
+from hpc_bridge.core import Core
+from hpc_bridge.warmth import _shape_runtime
+from tests.support.sessions import _facilities, _unbound_app, _warm_app
 
 
 class _Ctx:
@@ -92,14 +95,13 @@ async def test_run_shell_goes_through_the_heartbeat(monkeypatch):
         return server.ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=command)
 
     class _Req:
-        # what the swarm roles read at a billed call's door (the Aurora pilot, 2026-12-08): no swarm, no ledger
-        lifespan_context = SimpleNamespace(swarms={}, ledger=None)
+        lifespan_context = Core(_unbound_app())
 
     class _C:
         request_context = _Req()
 
     monkeypatch.setattr(server, "_heartbeat", fake_heartbeat)
-    monkeypatch.setattr(server, "_run_shell", fake_run_shell)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
     out = await server.run_shell("hostname", _C())
     assert out.stdout == "hostname" and seen == ["run_shell"]
 
@@ -137,7 +139,6 @@ async def test_a_state_with_nothing_to_say_or_that_fails_is_the_plain_words(stat
 
 
 def _warm(shape="compute"):
-    from tests.test_server import _warm_app
 
     app = _warm_app("ok")
     app.state.endpoint_id = "eid"
@@ -164,6 +165,20 @@ def test_block_words_name_the_login_node_the_endpoint_set_up_and_a_browser_sign_
     assert server._block_words(app, "login", 30.0) == "setting up the endpoint — 30 s"
     app.login_flow = SimpleNamespace(status=lambda: "waiting")
     assert server._block_words(app, "login", 30.0) == "waiting for the Globus sign-in in the browser — 30 s"
+
+
+def test_a_second_connects_words_are_never_the_first_facilitys():
+    session, bound = _facilities("anvil", "delta")
+    bound["anvil"].state.endpoint_id = None
+    app = session.call().app.on(bound["anvil"])                          # where the session is as the connect starts
+    assert server._connect_words(app, 30.0) is None                      # not yet binding: "still working"
+    app.call.bound = bound["delta"]                                      # its own, from here on
+    _shape_runtime(app.on(bound["delta"]), "login").block.warm_confirmed_at = None
+    assert server._connect_words(app, 30.0) == "bringing up the login node — 30 s"
+    first = _unbound_app().for_call()
+    assert server._connect_words(first, 30.0) == "setting up the endpoint — 30 s"
+    first.login_flow = SimpleNamespace(status=lambda: "waiting")
+    assert server._connect_words(first, 30.0) == "waiting for the Globus sign-in in the browser — 30 s"
 
 
 def test_a_facility_endpoint_has_no_login_node_to_name(monkeypatch):
@@ -208,7 +223,7 @@ async def test_the_journal_records_each_call_and_redacts_codes(tmp_path, monkeyp
     async def no_facilities(query=""):
         return []
 
-    monkeypatch.setattr(server, "_list_facilities", no_facilities)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     await server.mcp.call_tool("list_facilities", {"query": "delta"})
     with pytest.raises(Exception):  # noqa: B017 - no request context here; the point is what was recorded
         await server.mcp.call_tool("complete_preauth", {"code": "123456"})
@@ -226,6 +241,6 @@ async def test_no_journal_unless_asked(tmp_path, monkeypatch):
     async def no_facilities(query=""):
         return []
 
-    monkeypatch.setattr(server, "_list_facilities", no_facilities)
+    monkeypatch.setattr("hpc_bridge.core._list_facilities", no_facilities)
     assert await server.mcp.call_tool("list_facilities", {}) is not None
     assert list(tmp_path.iterdir()) == []

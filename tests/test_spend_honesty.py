@@ -32,6 +32,7 @@ from hpc_bridge.models import EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support.sessions import _login_through
 from tests.test_batch_phase2a import WORKQ, _app, _confirmed, _new_session
 
 _BASH = shutil.which("bash")
@@ -610,7 +611,7 @@ async def test_r2_5_past_its_window_a_cut_command_ends_with_its_cause(tmp_path, 
     d.mkdir(parents=True)
     (d / "tail").write_text("step 1\nstep 2\n")
     (d / "until").write_text(f"{int(time.time()) - 5}\n")             # it can no longer be running
-    monkeypatch.setattr(batch, "login_runner", _local_login(tmp_path))
+    _login_through(monkeypatch, _local_login(tmp_path))
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
     batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
@@ -684,7 +685,8 @@ async def test_r3_1_a_polled_cut_reaches_the_agent_as_a_cut(monkeypatch):
     """The review's probe: the only way a cut reaches the agent in production is a poll (the sync wait is shorter
     than any ceiling); the result carries the worker's marker."""
     from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
-    from tests.test_server import _FakeRunner, _job_answer, _PendingFuture, _Res, _skew, _ssh_app
+    from tests.support.runners import _FakeRunner, _PendingFuture, _Res
+    from tests.support.sessions import _job_answer, _skew, _ssh_app
 
     class _R(_FakeRunner):
         def submit(self, command):

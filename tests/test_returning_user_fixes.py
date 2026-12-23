@@ -21,7 +21,7 @@ from hpc_bridge.runner import CanaryResult, broken_endpoint_env
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
 from hpc_bridge.state import FacilityStore
 from tests.fakes import FakeFacility
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 NAME = "hpc-bridge-fake-1793372043-16534"
 EID = "85f323be-159c-4e62-a40a-aa74681fb602"
@@ -373,7 +373,8 @@ async def test_a_repair_that_needs_the_users_login_hands_it_to_their_terminal_th
     assert res.status == "provisioning" and res.preauth_command and "ssh" in res.preauth_command
     assert "OWN terminal" in res.notice and res.preauth_command in res.notice and "REJECTED" not in res.notice
     assert "call ensure_endpoint_up(shape='compute') again" in res.notice
-    assert app.pending_preauth is not None and "ensure_endpoint_up" in str(app.preauth_resume)
+    (pending,) = app.pending_preauth.values()
+    assert "ensure_endpoint_up" in pending.resume
     fac.repair_fails = None   # the user opened the connection
     # …and the next check meets something else (c08: a TRANSIENT conflict): the waiting repair is tried all the same
     transient = CanaryResult(ok=False, error="ComputeAPIError[RESOURCE_CONFLICT]: Endpoint x is already in use")
@@ -423,7 +424,7 @@ async def test_a_repair_waits_while_work_runs_on_the_endpoint_it_would_restart()
 async def test_conflicts_while_a_repaired_endpoint_starts_its_user_endpoints_are_not_a_streak():
     # c08 live (2026-10-31): right after the repair, the service answered RESOURCE_CONFLICT while the user endpoints
     # started again — counted with one from before the repair, three read "NO LONGER transient" and the block went down
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
     busy = CanaryResult(ok=False, error="ComputeAPIError[RESOURCE_CONFLICT]: Endpoint x is already in use: possibly due "
                                         "to concurrent requests -- please try again")
     fac = _VenvGoneFacility()
@@ -480,7 +481,7 @@ async def test_a_cancelled_call_does_not_leave_the_repair_half_done():
 async def test_a_repair_whose_note_meets_a_refused_block_is_still_said():
     # review round 1: the note was marked said before the `down` answers (a refused submit, no account, an expired
     # login, the conflict limit) that then dropped it — the repair went unsaid
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
     rej = ("parsl.providers.errors.SubmitException: Cannot launch job hpcb: Could not read job ID from submit command "
            "standard output; recode=1, stdout='', stderr='sbatch: error: Invalid qos specification'")
     fac = _VenvGoneFacility()
@@ -809,7 +810,7 @@ async def test_a_web_lookup_that_fails_says_so_and_a_ghost_is_not_adopted_again(
             self.ghosts = set()
     built = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         built.append(_Ssh())
         return built[-1]
 
@@ -920,7 +921,7 @@ async def test_a_connect_that_replaces_the_endpoint_settles_its_repair_first(mon
             events.append("cancelled")
             raise
         return "restarted", "old-eid"
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app = AppCtx(facility=FakeFacility(), profile=Profile(), machine="f-new")
     app.state = EndpointState(endpoint_id="old-eid")
     app.env_repair_tasks["old-eid"] = asyncio.ensure_future(repair())
     app.env_repair_tries["old-eid"] = 1
@@ -929,7 +930,7 @@ async def test_a_connect_that_replaces_the_endpoint_settles_its_repair_first(mon
     async def provision(app_, shape, **kw):
         assert events == ["cancelled"], events   # settled before the new binding brings anything up
         return "warm"
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: FakeFacility())
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: FakeFacility())
     monkeypatch.setattr(warmth, "_provision", provision)
     monkeypatch.setattr(_config, "_control_settings", lambda: (None, 60))
     await server._connect_facility(app, "f-new", ssh_host="login", details=FacilityDetails(

@@ -38,10 +38,11 @@ from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx, facility_key
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
+from hpc_bridge.facility_manager import FacilityManager, Pin
 from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
-from tests.test_server import _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
 
 SEED_DIR = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
 ANVIL_SSH = Path(__file__).resolve().parent / "catalog_fixtures" / "anvil-ssh.yaml"
@@ -331,7 +332,7 @@ class _Status:
 def _builder(seen: list):
     """_facility_from_entry as the routes need it: the entry it got recorded, a facility endpoint for a facility
     route (no network: a fake status client), an SSH stand-in for a personal one."""
-    def build(e, *, account):
+    def build(e, *, account, **_):
         seen.append(e)
         if e.compute_mep_uuid:
             return MEPFacility.from_entry(e, client_factory=_Status)
@@ -509,11 +510,6 @@ async def test_the_server_tool_takes_a_route(monkeypatch):
 # ================================================================================================================
 
 def _pin(monkeypatch, *, machine="anvil", route=None, entries=None):
-    monkeypatch.setattr(binding, "_PINNED", {})
-    monkeypatch.setattr(binding, "_PINNED_ORIGIN", {})
-    monkeypatch.setattr(binding, "_PINNED_ENTRY", {})
-    monkeypatch.setattr(binding, "_PINNED_OFFER", {}, raising=False)
-    monkeypatch.setattr(binding, "_PINNED_ROUTE", {}, raising=False)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog(entries if entries is not None else [_two()]))
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", machine)
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "x-u")
@@ -528,18 +524,20 @@ def _pin(monkeypatch, *, machine="anvil", route=None, entries=None):
 
 async def test_a_pin_takes_the_facility_route_by_default(monkeypatch):
     _pin(monkeypatch)
-    fac = await binding.make_facility()
+    manager = FacilityManager()
+    fac = await binding.make_facility(manager)
     assert isinstance(fac, MEPFacility)
-    assert binding.pinned_id() == "anvil" and binding.pinned_offer() == "anvil"
-    assert binding._PINNED_ENTRY["anvil"].personal is None
+    assert manager.pin.entry.id == "anvil" and manager.pin.offer == "anvil"
+    assert manager.pin.entry.personal is None
 
 
 async def test_hpc_bridge_route_pins_the_personal_route(monkeypatch):
     _pin(monkeypatch, route="personal")
-    fac = await binding.make_facility()
+    manager = FacilityManager()
+    fac = await binding.make_facility(manager)
     assert isinstance(fac, SlurmFacility) and fac.profile.endpoint_name == "hpc-bridge-anvil-personal"
     assert fac.profile.account == "abc123456"
-    assert binding.pinned_id() == "anvil-personal" and binding.pinned_offer() is None
+    assert manager.pin.entry.id == "anvil-personal" and manager.pin.offer is None
 
 
 @pytest.mark.parametrize(("entries", "machine", "route"), [
@@ -548,26 +546,30 @@ async def test_hpc_bridge_route_pins_the_personal_route(monkeypatch):
 ], ids=["not-offered", "no-such-route"])
 async def test_a_pinned_route_that_is_not_there_fails_the_pin_naming_the_routes(monkeypatch, entries, machine, route):
     _pin(monkeypatch, machine=machine, route=route, entries=entries())
+    manager = FacilityManager()
     with pytest.raises(RuntimeError, match="route"):
-        await binding.make_facility()
-    assert binding.pinned_id() is None
+        await binding.make_facility(manager)
+    assert manager.pin is None
 
 
 async def test_the_pinned_facility_routes_offer_reaches_the_session(monkeypatch):
     from hpc_bridge.server import lifespan, mcp
 
     _pin(monkeypatch)
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.personal_route == "anvil" and app.pinned_machine == "anvil"
     _pin(monkeypatch, route="personal")
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.personal_route is None and app.pinned_machine == "anvil-personal"
 
 
 async def test_a_pin_of_a_one_route_facility_is_as_before(monkeypatch):
     _pin(monkeypatch, machine="expanse", entries=[fake_entry(id="expanse", facility_key="sdsc")])
-    fac = await binding.make_facility()
-    assert isinstance(fac, SlurmFacility) and binding.pinned_id() == "expanse" and binding.pinned_offer() is None
+    manager = FacilityManager()
+    fac = await binding.make_facility(manager)
+    assert isinstance(fac, SlurmFacility) and (manager.pin.entry.id, manager.pin.offer) == ("expanse", None)
 
 
 @pytest.mark.parametrize(("name", "cls"), [("facility", MEPFacility), ("personal", SlurmFacility)])
@@ -590,9 +592,8 @@ def test_a_session_on_one_route_never_claims_the_other_routes_records(monkeypatc
     # the facility route's id is the machine's, so by name alone a personal pin would have claimed it too
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil")
     for name, own, theirs in (("personal", other, mine), ("facility", mine, other)):
-        monkeypatch.setitem(binding._PINNED_ENTRY, "anvil", e.route(name))
-        monkeypatch.setitem(binding._PINNED, "anvil", e.route(name).subject)
         pinned = AppCtx(facility=FakeFacility(), profile=Profile())
+        pinned.facility_manager.pin = Pin(machine="anvil", entry=e.route(name), choice=("anvil", name))
         assert earlier._of_session(pinned, own) and not earlier._of_session(pinned, theirs), name
 
 
@@ -694,7 +695,7 @@ async def _routes_mep_world(tmp, monkeypatch):
     app.runners = _Runners(_Block(tmp, MEP_UUID, scheduler="pbs", job=JOB, pin="0", workers=4))
     app.runner_factory = app.runners
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     res = await server._connect_facility(app, "polaris", route="facility")
     assert app.state.endpoint_id == MEP_UUID and app.personal_route == "polaris", res
     app.batch_autoloop = False
@@ -1136,7 +1137,8 @@ async def test_a_pinned_route_is_the_sessions_choice(monkeypatch, route):
     from hpc_bridge.server import lifespan, mcp
 
     _pin(monkeypatch, route=route)
-    async with lifespan(mcp) as app:
+    async with lifespan(mcp) as session:
+        app = session.app
         assert app.route_chosen == {"anvil": route or "facility"}
         step = await connect._route_step(app, "anvil", None, None)
         assert not hasattr(step, "phase") and step.route == (route or "facility"), step
@@ -1223,18 +1225,19 @@ async def test_the_presets_belong_to_the_pinned_route_alone(monkeypatch):
     """Under HPC_BRIDGE_ROUTE=personal, HPC_BRIDGE_ACCOUNT never reaches a connect of the facility route (whose id is
     the machine's), and the connect says the preset was not used, naming the route it belongs to."""
     _pin(monkeypatch, route="personal")
-    await binding.make_facility()
-    e = _two()
-    assert binding._names_machine(e.route("personal")) is True
-    assert binding._names_machine(e.route("facility")) is False
+    app = _routes_app()
+    await binding.make_facility(app.facility_manager)
+    e, pin = _two(), app.facility_manager.pin
+    assert binding._names_machine(e.route("personal"), pin) is True
+    assert binding._names_machine(e.route("facility"), pin) is False
     accounts: list = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         accounts.append(account)
         return _builder([])(entry, account=account)
 
     monkeypatch.setattr(binding, "_facility_from_entry", build)
-    res = await connect._connect_facility(_routes_app(), "anvil", route="facility", run_login=_run_login)
+    res = await connect._connect_facility(app, "anvil", route="facility", run_login=_run_login)
     assert res.phase == "needs_account" and accounts == [""], res
     assert ("HPC_BRIDGE_ACCOUNT applies only to the personal route of HPC_BRIDGE_MACHINE=anvil, so it was not used here"
             in (res.notice or "")), res.notice
@@ -1247,8 +1250,10 @@ async def test_the_presets_never_reach_a_personal_route_that_is_not_pinned(monke
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "anvil")
     assert binding._names_machine(e.route("facility")) is True and binding._names_machine(e.route("personal")) is False
     _pin(monkeypatch)
-    await binding.make_facility()
-    assert binding._names_machine(e.route("facility")) is True and binding._names_machine(e.route("personal")) is False
+    manager = FacilityManager()
+    await binding.make_facility(manager)
+    assert binding._names_machine(e.route("facility"), manager.pin) is True
+    assert binding._names_machine(e.route("personal"), manager.pin) is False
 
 
 # --- N4: a personal route asked of a facility that has none ---------------------------------------------------------
@@ -1359,11 +1364,12 @@ def test_the_personal_routes_display_name_is_its_endpoints_and_it_carries_no_ver
 async def test_a_later_pin_of_the_personal_route_carries_no_offer(monkeypatch):
     """Guard (kills M48): the same process pinning again, now the personal route, drops the facility route's offer."""
     _pin(monkeypatch)
-    await binding.make_facility()
-    assert binding.pinned_offer() == "anvil"
+    manager = FacilityManager()
+    await binding.make_facility(manager)
+    assert manager.pin.offer == "anvil"
     monkeypatch.setenv("HPC_BRIDGE_ROUTE", "personal")
-    await binding.make_facility()
-    assert binding.pinned_offer() is None
+    await binding.make_facility(manager)
+    assert manager.pin.offer is None
 
 
 def test_the_personal_block_gets_the_ssh_raw_checks():
@@ -1393,17 +1399,17 @@ async def test_a_failed_pin_under_hpc_bridge_route_keeps_the_presets_on_that_rou
     _pin(monkeypatch, route="personal")
     cat = _CountingCatalog([_two()], fail=1)            # the boot read fails; every later read answers
     monkeypatch.setattr(binding, "make_catalog", lambda: cat)
+    app = _routes_app()
     with pytest.raises(RuntimeError):
-        await binding.make_facility()
-    assert binding.pinned_id() is None and binding.pinned_choice() == {}
+        await binding.make_facility(app.facility_manager)
+    assert app.facility_manager.pin is None
     accounts: list = []
 
-    def build(entry, *, account):
+    def build(entry, *, account, **_):
         accounts.append((entry.id, account))
         return _builder([])(entry, account=account)
 
     monkeypatch.setattr(binding, "_facility_from_entry", build)
-    app = _routes_app()
     res = await connect._connect_facility(app, "anvil", route="personal", run_login=_run_login)
     assert accounts == [("anvil-personal", "abc123456")] and "HPC_BRIDGE_ACCOUNT" not in (res.notice or ""), res
     res = await connect._connect_facility(app, "anvil", route="facility", run_login=_run_login)
@@ -1416,8 +1422,9 @@ async def test_a_default_pin_says_its_presets_are_the_facility_routes(monkeypatc
     """Nit 3: HPC_BRIDGE_MACHINE=anvil pins its facility route by default; a connect of the personal route says the
     presets were the facility route's, not merely the machine's (which it also is)."""
     _pin(monkeypatch)
-    await binding.make_facility()
-    res, _ = await _connect(_routes_app(), monkeypatch, route="personal")
+    app = _routes_app()
+    await binding.make_facility(app.facility_manager)
+    res, _ = await _connect(app, monkeypatch, route="personal")
     assert ("HPC_BRIDGE_ACCOUNT applies only to the facility route of HPC_BRIDGE_MACHINE=anvil, so it was not used here"
             in (res.notice or "")), res.notice
 
@@ -1477,10 +1484,12 @@ async def test_a_pin_by_subject_or_alias_is_the_facilitys_choice(monkeypatch, ma
     """Guard (kills P8): the session's choice is keyed by the registry id, whichever name HPC_BRIDGE_MACHINE gave."""
     _pin(monkeypatch, machine=machine, route="personal")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_two()], aliases=aliases))
-    await binding.make_facility()
-    assert binding.pinned_choice() == {"anvil": "personal"}
+    manager = FacilityManager()
+    await binding.make_facility(manager)
+    assert manager.pin.choice == ("anvil", "personal")
     e = _two()
-    assert binding._names_machine(e.route("personal")) and not binding._names_machine(e.route("facility"))
+    assert binding._names_machine(e.route("personal"), manager.pin)
+    assert not binding._names_machine(e.route("facility"), manager.pin)
 
 
 async def test_a_refused_facility_route_says_nothing_of_bringing_your_own(monkeypatch):

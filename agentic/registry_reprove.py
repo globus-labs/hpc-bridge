@@ -69,19 +69,16 @@ def main(argv: list[str]) -> int:
     import yaml
 
     from hpc_bridge import config
+    from hpc_bridge.bring_up import _ensure_endpoint_up
     from hpc_bridge.catalog.entry import CatalogEntry, facility_fingerprint
+    from hpc_bridge.commands import _run_shell
+    from hpc_bridge.core import _connect_facility
     from hpc_bridge.endpoint import EndpointCLI
     from hpc_bridge.facility.local import LocalFacility
     from hpc_bridge.login import LoginFlow, globus_identity_label
     from hpc_bridge.profile import Profile
-    from hpc_bridge.server import (
-        AppCtx,
-        _connect_facility,
-        _ensure_endpoint_up,
-        _run_shell,
-        _shape_runtime,
-        _stop_endpoint,
-    )
+    from hpc_bridge.server import AppCtx, _shape_runtime
+    from hpc_bridge.stopping import _stop_endpoint
 
     seed = seed_file_for(a.entry_id)
     rows = yaml.safe_load(seed.read_text())

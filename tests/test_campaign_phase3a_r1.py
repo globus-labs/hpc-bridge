@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.runners import _PendingFuture, _Res
 from tests.test_campaign_phase3a import (
     EID,
     POOL,
@@ -44,7 +45,6 @@ from tests.test_campaign_phase3a import (
     _uep,
     _world,
 )
-from tests.test_server import _PendingFuture, _Res
 
 _BASH = shutil.which("bash")
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]

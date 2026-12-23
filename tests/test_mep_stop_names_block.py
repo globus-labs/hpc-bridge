@@ -33,8 +33,8 @@ from hpc_bridge.server import (
 )
 from hpc_bridge.warmth import _IDLE_GRACE_S, _RELEASE_BOUND_S, _last_activity
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
-from tests.test_server import _FakeRunner, _Res
 
 IDLE = 600
 
@@ -97,7 +97,7 @@ async def _attached(monkeypatch, canary=None, **entry_kw):
 
     app.runner_factory = factory
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_entry(**entry_kw)]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     res = await server._connect_facility(app, "globus1")
     assert res.phase == "needs_account" and res.reused is True
     return app, runner
@@ -398,8 +398,8 @@ async def test_a_bind_to_another_endpoint_forgets_the_left_blocks(monkeypatch):
     await _stop_endpoint(app)
     assert app.left_blocks and app.worker_user == "hpcbmep"
     other = FakeFacility()
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: other)
-    monkeypatch.setattr(server.warmth, "_provision", _no_provision)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: other)
+    monkeypatch.setattr("hpc_bridge.warmth._provision", _no_provision)
     await server._connect_facility(app, "globus1")
     assert app.left_blocks == [] and app.worker_user is None
 
@@ -639,7 +639,7 @@ async def test_a_check_that_answered_after_its_wait_names_its_block(monkeypatch)
     queued = _CanaryFuture(pending=True)
     app.runner_factory = lambda eid, **kw: GlobusRunner(eid, executor_factory=lambda: _QueueExecutor(queued))
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: app.facility)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
     monkeypatch.setattr(warmth, "canary_timeout_s", lambda: 0.05)
     await server._connect_facility(app, "globus1")
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
@@ -871,8 +871,8 @@ async def test_a_bind_elsewhere_drops_the_marks(monkeypatch, clock):
     assert list(app.billed_to) == [(MEP_UUID, "100")]
     await _reconnect(app)
     assert list(app.billed_to) == [(MEP_UUID, "100")]  # the same endpoint: kept
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: FakeFacility())
-    monkeypatch.setattr(server.warmth, "_provision", _no_provision)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: FakeFacility())
+    monkeypatch.setattr("hpc_bridge.warmth._provision", _no_provision)
     await server._connect_facility(app, "globus1")
     assert app.billed_to == {}
 
@@ -1017,18 +1017,17 @@ async def test_a_job_met_again_is_not_counted_again_from_its_start(monkeypatch, 
     assert _billed_s(app) == pytest.approx(banked, abs=0.01)
 
 
-async def test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_its_start(monkeypatch, clock):
-    """Review round 1, red on 77fe423: A, then B, then A again, its same job still up. The bind elsewhere banks A's
-    block to its latest end and drops A's dates (`job_seen_since`, `billed_to`), so the job read as new and its clock
-    restarted at its job's start, counting that span again. That job started before the yes that confirms it again
-    (`warmth._started_since_the_yes`): it is dated from its new answer, as before the job's start was read."""
+async def test_a_job_met_again_after_a_connect_elsewhere_is_not_counted_again(monkeypatch, clock):
+    """Review round 1, red on 77fe423: A, then B, then A again, its same job still up — its span had been counted again
+    from its start. A connect to B leaves A as it is: its block's clock runs on in the session's spend. The connect back
+    to A renews it: its block is banked to its latest end, and the same job answering again adds nothing within that."""
     other = "11111111-2222-4333-8444-555555555555"
     a = fake_mep_entry(id="globus1")
     b = fake_mep_entry(id="globus2", facility_key="globus2", compute_mep_uuid=other,
                        display_name="HPC-Bridge other (MEP)")
     facs: dict = {}
 
-    def fac_for(e, *, account):
+    def fac_for(e, *, account, **_):
         if e.id not in facs:
             facs[e.id] = MEPFacility.from_entry(e, client_factory=lambda: _Status("online"))
             facs[e.id].max_idletime_s = IDLE
@@ -1045,15 +1044,15 @@ async def test_a_job_met_again_after_a_bind_elsewhere_is_not_counted_again_from_
     start = t0 - 40                                         # the job's start, as the scheduler reports it
     assert rt.block.scheduler_start is not None                # the first meeting: from its job's start
     clock[0] = t0 + 10
-    await server._connect_facility(app, "globus2")           # A's block banked to its latest end
+    await server._connect_facility(app, "globus2")
     left = _billed_s(app)
     clock[0] = t0 + 300
+    assert _billed_s(app) == pytest.approx(left + 290, abs=0.01)   # A's block still counts, on B
     await server._connect_facility(app, "globus1")           # back to A: the same job still runs
+    banked = _billed_s(app)
     runner._canary = _read_end(clock, start + 7200 - clock[0])
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    assert rt.block.scheduler_start is None and rt.warm_since == t0 + 300, rt.warm_since - t0   # from its new answer
-    assert _billed_s(app) == pytest.approx(left, abs=0.01)
+    assert _billed_s(app) == pytest.approx(banked, abs=0.01)
 
 
 async def test_a_block_up_before_the_yes_is_not_dated_from_its_jobs_start(monkeypatch, clock):

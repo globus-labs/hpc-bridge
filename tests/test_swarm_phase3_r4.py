@@ -25,8 +25,8 @@ import concurrent.futures
 import re
 import subprocess
 
+from tests.support.runners import _Res
 from tests.swarm_world import BASH, pbs_world, swarm_job
-from tests.test_server import _Res
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks

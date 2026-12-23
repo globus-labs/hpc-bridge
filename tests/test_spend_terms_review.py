@@ -55,7 +55,7 @@ async def _nesi(monkeypatch, schema=NESI_SCHEMA):
     entry = _nesi_entry()
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: MEPFacility.from_entry(e, account=account or None,
+                        lambda e, *, account, **_: MEPFacility.from_entry(e, account=account or None,
                                                                      client_factory=lambda: _Meta(schema)))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app, _ok())
@@ -272,7 +272,7 @@ async def test_a_cluster_you_bring_asks_whether_it_charges_an_account(monkeypatc
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
     from tests.test_spend_terms import _REAL_FROM_ENTRY, _SshLike
     monkeypatch.setattr(binding, "_facility_from_entry",
-                        lambda e, *, account: _SshLike(_REAL_FROM_ENTRY(e, account=account)))
+                        lambda e, *, account, **_: _SshLike(_REAL_FROM_ENTRY(e, account=account)))
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     _runners(app)
 

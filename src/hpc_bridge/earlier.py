@@ -222,7 +222,7 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
     # the entry the binding was built from: connect's, else a startup pin's (review round 1: a pinned session's records
     # carried none, so a later cold stop could not reach them)
     bound = app.bound_entry if app.bound_entry is not None else (
-        binding._PINNED_ENTRY.get(pin) if app.machine is None else None)
+        _pinned_entry(app) if app.machine is None else None)
     entry = bound.model_dump_json() if bound is not None else None
     me, request = _me(), _request(app, uec)
     # the facility by its catalog id, as the envelopes, hand submits and jobs key it — never the spelling typed (review
@@ -524,10 +524,15 @@ def _of_session(app: AppCtx, r: dict) -> bool:
         return entry.subject == app.bound_entry.subject
     if app.machine is not None:
         return False
-    pinned = binding._PINNED_ENTRY.get(config.machine() or "")
-    if pinned is not None:
+    if (pinned := _pinned_entry(app)) is not None:
         return entry.subject == pinned.subject
     return binding._names_machine(entry)
+
+
+def _pinned_entry(app: AppCtx) -> CatalogEntry | None:
+    """The entry the startup pin's facility was built from (`FacilityManager.pin`)."""
+    pin = binding._current(app.facility_manager.pin)
+    return pin.entry if pin is not None else None
 
 
 def _unbound_key(app: AppCtx) -> str:
@@ -862,11 +867,28 @@ class _Target:
 
 def _to_stop(app: AppCtx) -> tuple[list[dict], dict, str | None]:
     """The open records a stop with nothing bound goes to, and whose each is (`_whose`) — this server's own
-    facility-endpoint blocks aside: they are its `left_blocks` (a detach keeps them; their walltime prunes them).
+    facility-endpoint blocks aside: they are its `left_blocks` (a detach keeps them; their walltime prunes them) —, and
+    those on an endpoint the session is connected to as another facility: a stop there ends them, and this one's answer
+    names them (hpc_bridge.elsewhere). A running server's there stay: no stop of this session's ends them, so this one
+    names them. A call that names its facility goes to that one's records alone.
     (rows, whose, why the record could not be read)."""
     rows, problem = _records(app)
-    whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows}
+    connected = {c.state.endpoint_id for c in app.facility_manager.contexts if c is not app.here}
+    whose = {(r["endpoint_id"], r["request"]): _whose(app, r) for r in rows
+             if app.call.named is None or r.get("facility") == app.call.named}
+    rows = [r for r in rows if (w := whose.get((r["endpoint_id"], r["request"]))) is not None
+            and (w == "live" or r["endpoint_id"] not in connected)]
     return [r for r in rows if not (r.get("mep") and whose[(r["endpoint_id"], r["request"])] == "mine")], whose, problem
+
+
+def left_here(app: AppCtx) -> list[str]:
+    """The blocks other servers left on the SSH endpoint `app` is on that may still bill, by the record: each by its
+    scheduler job, or its block request where no job is known. Not a running server's of this machine (its own stop
+    releases it), nor a facility endpoint's (a connect puts those with its `left_blocks`: `mep_left`)."""
+    if (eid := app.state.endpoint_id) is None:
+        return []
+    return [str(r["job"] or r["request"]) for r in _records(app, eid)[0]
+            if not r.get("mep") and _whose(app, r) in ("earlier", "elsewhere")]
 
 
 def stop_endpoints(app: AppCtx) -> set[str]:
@@ -880,11 +902,19 @@ def stop_endpoints(app: AppCtx) -> set[str]:
     return {r["endpoint_id"] for r in rows} - held
 
 
-def on_record(app: AppCtx) -> tuple[list[EarlierBlock], str | None]:
+def on_record(app: AppCtx) -> tuple[list[EarlierBlock], list[EndpointStatus], str | None]:
     """Every block the record names that may still bill, any endpoint's and any session's, unverified — for a teardown
-    with nothing bound, which reaches none of them and names them. (blocks, why the record could not be read)."""
-    rows, _, problem = _to_stop(app)
-    return [_block(r, verified=False) for r in rows], problem
+    with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here goes to; what is
+    said of each endpoint it leaves alone, where another server that runs holds one; why the record could not be
+    read.)"""
+    rows, whose, problem = _to_stop(app)
+    held: dict[str, list[dict]] = {}
+    for r in rows:
+        if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere"):
+            held.setdefault(r["endpoint_id"], []).append(r)
+    kept = [_held_part(eid, [r for r in rows if r["endpoint_id"] == eid], its, whose, op="teardown")
+            for eid, its in held.items()]
+    return [_block(r, verified=False) for r in rows if r["endpoint_id"] not in held], kept, problem
 
 
 async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
@@ -893,10 +923,10 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     """stop_endpoint with no endpoint bound (a fresh server's first call, a startup pin before its first block): the
     blocks the record names — this server's, and earlier servers' that are gone — are reached again, each endpoint on a
     scratch context bound to it for this call alone (nothing stays bound here), and get the WHOLE stop a bound endpoint
-    gets (`stop`: server._stop_endpoint_rest with every answer the call carries — jobs=, campaigns= — its campaigns
+    gets (`stop`: stopping._stop_endpoint_rest with every answer the call carries — jobs=, campaigns= — its campaigns
     and their release scope, its Jobs-mode keep/cancel, its busy refusal; review round 1's blocker: the block release
     alone had cancelled a pool unasked). What any of them would ASK
-    (`ask`: server._stop_question, read only, with the same answers: every kind of each in one question) is asked
+    (`ask`: stopping._stop_question, read only, with the same answers: every kind of each in one question) is asked
     first, for all of them, as ONE question (`questions`), and then nothing is changed anywhere; an ask that fails still
     lets that endpoint's stop run (review round 2), and that stop's own reads decide, as a bound stop's do: `down` only
     when they read nothing of ours billing, what they find kept and named, never ended unasked (the branch's review
@@ -906,7 +936,7 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
     new block released under them. None: nothing on record, or an endpoint got bound meanwhile (the caller's bound
     stop). `down` with spend_stopped true only when every endpoint's stop said so.
 
-    `also`: a question the caller asks itself, outside any one endpoint (its swarms: server._cold_swarms), asked with
+    `also`: a question the caller asks itself, outside any one endpoint (its swarms: stopping._cold_swarms), asked with
     theirs — even when none can be reached — before anything is changed anywhere.
 
     `stop` and `ask` get the scratch and when this stop's budget starts: once its setup is done — the session's lock,
@@ -996,14 +1026,14 @@ def _not_reached(eid: str, recs: list[dict], whose: dict, why: str) -> EndpointS
     return _unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid, _host(recs), why)
 
 
-def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict,
-               problem: str | None = None) -> EndpointStatus:
+def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict, problem: str | None = None, *,
+               op: str = "stop") -> EndpointStatus:
     """An endpoint's records that another server holds (`held`, of its records `recs`), named and left alone: one of
     this machine that still runs — its own stop releases them; another machine's — the user can end them by their id.
     `problem`: why the record could not be read again."""
     here = all(whose[(eid, r["request"])] == "live" for r in held)
     blocks = [_block(r, verified=False) for r in held]
-    notice = _earlier_live_stop(blocks, here=here)
+    notice = _earlier_live_stop(blocks, here=here, op=op)
     if not here:   # another machine's: the user can still end it by its id
         notice += _earlier_user_cancel(blocks, recs[-1].get("scheduler"), _host(recs))
     if problem is not None:
@@ -1099,7 +1129,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     an answer `draining` for the work it kept (a job, a campaign) never says otherwise of the block (review
     round 1: it had added "NOT confirmed stopped for the block on record" right after "released 40"). Its
     `spend_stopped` is then unknown (None), unless the stop said false: a task of ours still pending there (an offline
-    endpoint's `draining`, server._orphaned_stop) keeps it false."""
+    endpoint's `draining`, stopping._orphaned_stop) keeps it false."""
     if st is None or t.failed:
         return t.part
     blocks = [_block(r, verified=False) for r in t.recs]
@@ -1128,10 +1158,10 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
 
 
 def questions(qs: list[EndpointStatus]) -> EndpointStatus:
-    """Several stop questions as ONE, asked before anything is changed anywhere — several kinds' (server._stop_question)
-    or several recorded endpoints' (`stop_cold`): every one's words, its jobs and swarms, and the answers each
-    asks for (server._whole_call then names the one call that carries them all), and the endpoint and block job each
-    names when they all name the same one. One question is returned as it is."""
+    """Several stop questions as ONE, asked before anything is changed anywhere — several kinds'
+    (stopping._stop_question) or several recorded endpoints' (`stop_cold`): every one's words, its jobs and swarms,
+    and the answers each asks for (stopping._whole_call then names the one call that carries them all), and the
+    endpoint and block job each names when they all name the same one. One question is returned as it is."""
     if len(qs) == 1:
         return qs[0]
     notices_ = list(dict.fromkeys((q.notice or "").strip() for q in qs))
@@ -1147,7 +1177,7 @@ def questions(qs: list[EndpointStatus]) -> EndpointStatus:
 
 
 def _asked(parts: list[EndpointStatus]) -> tuple[str, ...]:
-    """The answers every part asks for, each once (the whole call is named from them: server._whole_call)."""
+    """The answers every part asks for, each once (the whole call is named from them: stopping._whole_call)."""
     return tuple(dict.fromkeys(k for p in parts for k in p._asks))
 
 
@@ -1199,6 +1229,7 @@ def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw:
                   scratch_root=binding._resolve_scratch_root(fac), charge_factor=app.charge_factor,
                   runner_factory=app.runner_factory, login_flow=app.login_flow, ledger=app.ledger,
                   session_token=app.session_token, batch_autoloop=False, stewards=app.stewards,
+                  reconciler=app.reconciler,   # (a loop it starts ends with the server)
                   telemetry=app.telemetry, **kw)
 
 

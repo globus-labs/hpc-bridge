@@ -253,7 +253,7 @@ async def test_connect_gates_on_login_before_any_ssh(monkeypatch):
     app.login_flow = _StubFlow(required=True)
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
     built = []
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: built.append(1))
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: built.append(1))
     res = await server._connect_facility(app, "anvil")
     assert res.phase == "needs_login" and res.login_mode == "browser"
     assert res.login_url.startswith("https://auth.globus.org/")
@@ -264,7 +264,7 @@ async def test_connect_gates_on_login_before_any_ssh(monkeypatch):
 
 async def test_connect_proceeds_when_logged_in_and_when_ungated(monkeypatch):
     from hpc_bridge import server
-    from tests.test_server import _FakeRunner, _Res
+    from tests.support.runners import _FakeRunner, _Res
 
     for flow in (_StubFlow(required=False), None):
         f = FakeFacility()
@@ -275,7 +275,7 @@ async def test_connect_proceeds_when_logged_in_and_when_ungated(monkeypatch):
         entry = fake_entry(id="anvil", facility_key="purdue")
         entry.allocation = None
         monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([entry]))  # noqa: B023 - bound per iteration by the immediate call
-        monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: f)  # noqa: B023 - bound per iteration by the immediate call
+        monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: f)  # noqa: B023 - bound per iteration by the immediate call
         res = await server._connect_facility(app, "anvil")
         assert res.phase == "needs_account", (flow, res.notice)
 
@@ -393,7 +393,7 @@ async def test_connect_continues_in_the_same_call_when_the_login_lands(monkeypat
     flow = app.login_flow = _StubFlow(required=True, wait_result="done")
     monkeypatch.setenv("HPC_BRIDGE_LOGIN_WAIT_S", "42")
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, account="": (_ for _ in ()).throw(RuntimeError("past the gate")))
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, **_: (_ for _ in ()).throw(RuntimeError("past the gate")))
     res = await server._connect_facility(app, "anvil")
     assert res.phase != "needs_login" and "past the gate" in (res.notice or "")
     assert flow.waited == [42.0] and flow.started == 1

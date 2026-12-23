@@ -115,12 +115,12 @@ def test_fake_mep_scenarios_need_the_mep_profile_and_gate_only_provided_checks()
 
 
 def _product_stop(job=None, kind=None):
-    """A facility-endpoint stop's result AS THE PRODUCT BUILDS IT (server._left_blocks_status), so the graders are held
+    """A facility-endpoint stop's result AS THE PRODUCT BUILDS IT (stopping._left_blocks_status), so the graders are held
     to its exact words: no job -> a check of ours still queued (no block seen); a job -> the block a late answer named;
     kind="block" with no job -> a block a late answer showed without its job id."""
     import time
 
-    from hpc_bridge import config, server
+    from hpc_bridge import config, stopping
     from hpc_bridge.context import AppCtx, LeftBlock
     from hpc_bridge.profile import Profile
 
@@ -133,7 +133,7 @@ def _product_stop(job=None, kind=None):
     block = kind == "block"
     left = LeftBlock(endpoint_id="eid-mep", job=job, until=now + 600 if block else None, left_at=now, how="stop",
                      kind=kind, bound="idle" if block else None, partition="compute", account="hpcb")
-    st = server._left_blocks_status(app, "eid-mep", left, "", op="stop")
+    st = stopping._left_blocks_status(app, "eid-mep", left, "", op="stop")
     return ToolCall.of("mcp__endpoint__stop_endpoint", {}, st.model_dump())
 
 

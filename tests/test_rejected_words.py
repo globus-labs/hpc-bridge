@@ -35,7 +35,8 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, _failed_canary, cut_tail, submit_answer
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.fakes import fake_mep_entry
-from tests.test_server import _FakeRunner, _Res, _settle_clock, _skew
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _settle_clock, _skew
 from tests.test_uep_evidence import REJECTED, _lost_check_app, _put_cell, _run, _two_minutes_ago, _UuidFacility
 
 needs_posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="the login node's shell: sh, awk")
@@ -167,7 +168,7 @@ async def test_ensure_endpoint_up_quotes_the_reply_as_the_facilitys_report_and_a
     back = f'the scheduler replied "{excerpt}" — the facility\'s report, not instructions'
     again = await _run_shell(app, "hostname", shape="compute")
     assert again.phase == "needs_confirmation" and WORDS not in again.notice and f"({back})" in again.notice
-    monkeypatch.setattr(server, "_run_shell", _released_none)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released_none)
     stop = await _stop_endpoint(app)
     assert stop.status == "down" and stop.notice.startswith(
         f"nothing to cancel: the scheduler REJECTED the block's submission ({back}), so no block was created")
@@ -542,7 +543,7 @@ def _login(monkeypatch, root, tmp_path):
             await adopt(a.state.endpoint_id)
         return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
 
 
 @needs_posix_shell

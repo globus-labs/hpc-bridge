@@ -500,8 +500,8 @@ async def test_r1_a1_the_teardowns_wait_reads_the_listing_again_and_ends_a_job_i
     base = native.split(".")[0]
     pbs.sched.set(base, state="RUNNING", elapsed=60, start_time=time.time() - 60)
     pbs.sched.knob(cancel_lag=2, no_history=True)          # exiting for two reads after the qdel, then gone
-    monkeypatch.setattr(server, "JOBS_GONE_S", 5.0)
-    monkeypatch.setattr(server, "JOBS_GONE_POLL_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_S", 5.0)
+    monkeypatch.setattr("hpc_bridge.stopping.JOBS_GONE_POLL_S", 0.2)
     act = server._Act(eid=pbs.app.state.endpoint_id, facility=pbs.app.facility, deadline=time.monotonic() + 60)
     out = await server._teardown_cancel_jobs(pbs.app, act)
     row = governance._ledger(pbs.app).job(job)
@@ -936,9 +936,9 @@ def test_r3_3_a_rebind_or_a_teardown_drops_an_owed_proposal(tmp_path):
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    app.ask_again_on["agent-x"] = "otherhpc"
+    app.ask_again_on.update({"agent-x": app.here.key, "agent-y": "another facility"})
     warmth._drop_all_shapes(app, bank=True)   # connect_facility's re-bind and a teardown both pass here
-    assert app.ask_again_on == {}
+    assert app.ask_again_on == {"agent-y": "another facility"}   # each facility's own
 
 
 @_NEEDS_BASH
@@ -1016,7 +1016,7 @@ async def test_r3_1_a_stop_binds_where_it_starts_and_a_rebind_after_its_question
             rebind()                     # connect_facility(B) lands after the stop's question
         return out
 
-    monkeypatch.setattr(server, "_stop_question", question)
+    monkeypatch.setattr("hpc_bridge.stopping._stop_question", question)
     st = await server._stop_endpoint(app, jobs="cancel")
     words = st.notice or ""
     assert fired and sched_b.calls("scancel") == [] and slurm.sched.calls("scancel") == [], words

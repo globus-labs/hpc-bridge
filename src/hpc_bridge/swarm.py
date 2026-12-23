@@ -47,7 +47,7 @@ from typing import Any, assert_never
 from . import batch, governance, resources, sched_channel, sched_jobs
 from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
-from .context import AppCtx, _no_facility_bound, facility_caps, facility_key, scheduler_of
+from .context import AppCtx, _no_facility_bound, facility_caps, facility_key, scheduler_of, view_of
 from .ledger import SWARM_MAX_HOURS, Ledger
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
 from .notices.phrases import personal_route_pointer
@@ -638,12 +638,14 @@ def _bound_elsewhere(app: AppCtx, row: dict[str, Any], terms: SwarmTerms) -> str
     here, eid = facility_key(app), app.state.endpoint_id
     if terms.facility == here and row.get("endpoint_id") == eid:
         return None
-    sid = row["id"]
+    sid, own = row["id"], view_of(app, row.get("endpoint_id"), terms.facility)
+    held = own is not None and (facility_key(own), own.state.endpoint_id) == (terms.facility, row.get("endpoint_id"))
+    collect = ("Collect" if held else
+               f"Connect to {terms.facility} through that endpoint again (connect_facility), then collect")
     return (f"Not opened, nothing was submitted here or there: swarm {sid} was asked for on {terms.facility} "
-            f"(endpoint {row.get('endpoint_id')}), and the user confirmed it there; this server is bound to {here} "
-            f"(endpoint {eid}). Connect to {terms.facility} through that endpoint again (connect_facility), then "
-            f"collect it with open_swarm(swarm_id=\"{sid}\"); or ask for a new swarm here (the user confirms it "
-            f"afresh). {_ends(sid)}")
+            f"(endpoint {row.get('endpoint_id')}), and the user confirmed it there; this call is for {here} "
+            f"(endpoint {eid}). {collect} it with open_swarm(swarm_id=\"{sid}\") and no facility; or ask for a new "
+            f"swarm here (the user confirms it afresh). {_ends(sid)}")
 
 
 def _closed(led: Ledger, row: dict[str, Any], why: str) -> SwarmResult:

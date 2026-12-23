@@ -17,7 +17,7 @@ the agent proposes, the user decides — hpc-bridge never switches a block's que
   (`ESTIMATE_TIMEOUT_S`) and never fail the answer they would join.
 
 The quick-start half is pure; the estimate half reads through an injected login runner that never provisions
-(server._login_reader).
+(commands._login_reader).
 """
 from __future__ import annotations
 
@@ -283,7 +283,7 @@ async def _read(run_login: LoginRunner, cmd: str, *, queued: bool) -> Estimate |
 def _reachable(app: Any) -> bool:
     """A cheap first look, with no lock: a route hpc-bridge has a login shell on, its endpoint known, its login shape
     bound to a worker that has answered. The read itself goes through a runner that never provisions
-    (server._login_reader), which checks again — the same endpoint still bound, its login shape up and idle — in the
+    (commands._login_reader), which checks again — the same endpoint still bound, its login shape up and idle — in the
     dispatch's own locked step, so a teardown or a re-bind meanwhile sends nothing: an estimate never warms, starts or
     bootstraps anything (no SSH), and never reads another facility's login node."""
     from .context import facility_caps

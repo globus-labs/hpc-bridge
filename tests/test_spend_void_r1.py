@@ -17,6 +17,7 @@ import pytest
 from hpc_bridge import server
 from hpc_bridge.runner import CanaryResult, _failed_canary
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
     RECEIPT,
     TIMED_OUT,
@@ -24,7 +25,6 @@ from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse 
     _ssh_app,
 )
 from tests.test_restart_block_record import EID, _answer, _connect, _listing, _open, _server, _Slurm
-from tests.test_server import _FakeRunner, _Res
 from tests.test_spend_void import _HELD, _checks, _compute_runners
 
 

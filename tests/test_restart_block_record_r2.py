@@ -27,6 +27,7 @@ from hpc_bridge.models import EndpointStatus, JobInfo
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import FakeCatalog, fake_entry, fake_mep_entry
+from tests.support.sessions import _scripted_login
 from tests.test_mep_server import _Status
 from tests.test_restart_block_record import (
     EID,
@@ -37,7 +38,6 @@ from tests.test_restart_block_record import (
     _session_1,
     _Slurm,
 )
-from tests.test_server import _scripted_login
 
 
 def _set(**cols) -> None:
@@ -289,13 +289,13 @@ async def test_7_a_facility_endpoints_record_is_named_as_possibly_ended(monkeypa
         app.ledger = Ledger.open()
         if dead:
             app.ledger.pid_alive = lambda pid: False
+        from tests.support.runners import _FakeRunner, _Res
         from tests.test_restart_block_record import _answer
-        from tests.test_server import _FakeRunner, _Res
 
         runner = _FakeRunner("x", _Res(0, "ok", ""), canary_result=_answer("100"))
         app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
         monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
-        monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+        monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
         return app
 
     s1 = mep_server(dead=False)

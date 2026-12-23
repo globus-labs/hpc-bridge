@@ -453,6 +453,10 @@ def test_stop_scoped_passes_on_a_good_run_and_fails_each_way():
     assert "still listed" in sc.stop_scoped(_stop_good(l2=[still])).detail
     gone = [_look("F", 0.01, _nodes(0.0, 0.01))]
     assert "runs on" in sc.stop_scoped(_stop_good(live=gone)).detail                 # the release ended the job
+    unread = [_look("PENDING", 0.01, _nodes(0.0, 0.01))]                              # its nodes said they started: the
+    assert sc.stop_scoped(_stop_good(live=unread)).ok                                # scheduler, not read since, says R
+    queued = _listing("900.pbsserver user-own u 0 R workq", f"{NATIVE} hpcb-swm-012345 u 0 Q capacity")
+    assert "lists it Q" in sc.stop_scoped(_stop_good(live=unread, l1=[queued])).detail
     hung = [_c("stop_endpoint", {"swarms": "cancel"}, {"status": "draining"})]
     assert "not down" in sc.stop_scoped(_stop_good(stop=hung)).detail
     assert "user's own job" in sc.stop_scoped(_stop_good(own=[])).detail             # the premise
@@ -516,9 +520,10 @@ def _ready(monkeypatch, tmp_path):
 
 class _TwoFacilities(p3._Real):
     """The real tools, the server bound to the facility each connect_facility names (its probe proposes once per
-    facility id; the next connect binds it): another facility on the same login host and endpoint. `reuse`: as the
-    live server answered on the aurora stack (2026-12-06), another facility on the login host of an endpoint already
-    online binds at once, with no probe (`needs_account`, `reused`)."""
+    facility id; the next connect binds it): another facility id on the same login host and endpoint, which renews the
+    one before (one endpoint, one facility of the session: connect._home). `reuse`: as the live server answers on the
+    aurora stack, another facility id on the login host of an endpoint already online binds at once, with no probe
+    (`needs_account`; `reused` false: this session started it)."""
 
     def __init__(self, *a, reuse: bool = False, **kw):
         super().__init__(*a, **kw)
@@ -533,7 +538,7 @@ class _TwoFacilities(p3._Real):
             self.proposed.add(fid)
             return {"phase": "proposed_facility_details", "proposed_details": {"ssh_host": "login", "env_setup": "x"}}
         self.w.app.machine = fid
-        return {"phase": "needs_account", "facility": fid, "reused": fid not in self.proposed}
+        return {"phase": "needs_account", "facility": fid, "reused": False}
 
 
 @pytest.mark.parametrize("reuse", [False, True], ids=["probed", "reused"])

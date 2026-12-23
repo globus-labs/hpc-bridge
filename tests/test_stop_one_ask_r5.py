@@ -22,7 +22,7 @@ import time
 
 import pytest
 
-from hpc_bridge import earlier, scheduler_ops, server
+from hpc_bridge import commands, earlier, scheduler_ops, server
 from hpc_bridge.ledger import Ledger
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
@@ -47,7 +47,7 @@ def _whose(app) -> set[str]:
 # ---- A. one endpoint's slow setup never takes another's time --------------------------------------------------------
 
 async def test_red_a_one_slow_endpoints_setup_never_leaves_anothers_block_billing(monkeypatch):
-    monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.5, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.5, raising=False)
     fac = _Slurm()
     await _session_1(monkeypatch, fac)                # an earlier server of this machine: block 40 on EID, billing
     led = Ledger.open()
@@ -58,14 +58,14 @@ async def test_red_a_one_slow_endpoints_setup_never_leaves_anothers_block_billin
     led.block_up(ELSE, "991", "77")
     s2 = _server(monkeypatch, fac, bound=False)
     sent = kinds_login(monkeypatch)
-    real = server._run_shell
+    real = commands._run_shell
 
     async def run(a, command, *args, **kw):
         if ELSE in command:                           # the other machine's login node is slow
             await asyncio.sleep(5.0)
         return await real(a, command, *args, **kw)
 
-    monkeypatch.setattr(server, "_run_shell", run)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     t0 = time.monotonic()
     st = await server._stop_endpoint(s2)
     took = time.monotonic() - t0
@@ -131,7 +131,7 @@ def _named_as_held(st, kind: str) -> None:
 
 @pytest.mark.parametrize("kind", ["live", "elsewhere"])
 async def test_red_b_the_lock_held_past_the_setup_names_another_servers_block_as_that_servers(monkeypatch, kind):
-    monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.0, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.0, raising=False)
     s2, sent = await _held_world(monkeypatch, kind)
     held = asyncio.Event()
 
@@ -155,7 +155,7 @@ async def test_red_b_the_lock_held_past_the_setup_names_another_servers_block_as
 
 @pytest.mark.parametrize("kind", ["live", "elsewhere"])
 async def test_red_b_a_slow_setup_names_another_servers_block_as_that_servers(monkeypatch, kind):
-    monkeypatch.setattr(server, "STOP_COLD_SETUP_S", 1.5, raising=False)
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.5, raising=False)
     s2, sent = await _held_world(monkeypatch, kind)
     if kind == "live":                                # its facility is slow to build
         real_facility = earlier._facility
@@ -166,14 +166,14 @@ async def test_red_b_a_slow_setup_names_another_servers_block_as_that_servers(mo
 
         monkeypatch.setattr(earlier, "_facility", slow_facility)
     else:                                             # the read of another machine's record is slow
-        real = server._run_shell
+        real = commands._run_shell
 
         async def run(a, command, *args, **kw):
             if "HPCB_ERR" in command:
                 await asyncio.sleep(5.0)
             return await real(a, command, *args, **kw)
 
-        monkeypatch.setattr(server, "_run_shell", run)
+        monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
     t0 = time.monotonic()
     st = await server._stop_endpoint(s2)
     took = time.monotonic() - t0
@@ -201,7 +201,7 @@ async def test_pin_c_a_cold_stops_swarms_keep_the_budget_after_its_setup(monkeyp
         seen.append(kw["deadline"])
         return await real(*a, **kw)
 
-    monkeypatch.setattr(server, "_swarms_for_stop", spy)
+    monkeypatch.setattr("hpc_bridge.stopping._swarms_for_stop", spy)
     t0 = time.monotonic()
     st = await server._stop_endpoint(s2, jobs="cancel")
     assert st.status != "needs_confirmation" and seen, (st.status, st.notice)

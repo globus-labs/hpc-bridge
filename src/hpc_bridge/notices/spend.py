@@ -384,7 +384,7 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
     return clause[:1].upper() + clause[1:] + "; stop_endpoint names it. "
 
 def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
-    """For the call that switched and confirmed at once (server._ensure_endpoint_up): the old terms' block is not what
+    """For the call that switched and confirmed at once (bring_up._ensure_endpoint_up): the old terms' block is not what
     this confirmation covers, and what became of it — no needs_confirmation answer told it. Empty when there was no
     confirmed block to move from, or the terms are back to the ones it covered."""
     terms = rt.switch.terms

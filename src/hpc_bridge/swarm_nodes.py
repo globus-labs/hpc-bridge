@@ -28,7 +28,7 @@ from . import batch, governance, meter, sched_channel, sched_jobs, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
-from .ledger import JOB_LIVE, Ledger
+from .ledger import JOB_LIVE, Ledger, LedgerError
 from .models import (
     BatchStatus,
     BlockLeft,
@@ -61,10 +61,11 @@ from .swarm_sched import (
     _terms,
     _unconfirmed,
     _undecided_at_deadline,
+    billing,
     deadline_of,
     end_job,
     end_mailboxes,
-    live,
+    on_its_facility,
     reset_sessions,
     run_stops,
     settle_claim,
@@ -320,11 +321,11 @@ class CommandUnread(Exception):
 async def hand_submit(command: str, *, inside_job: bool) -> str | None:
     """The scheduler submit a command runs by hand, read as the node guard reads it (`_node_submit`): one reading for
     a node's command (`inside_job`) and for a login-node command at a billed call's door while a swarm is open
-    (run_shell's login shape, login_shell: `server._swarm_door`). Off the event loop. Only a swarm's doors read it, so
+    (run_shell's login shape, login_shell: `calls._swarm_door`). Off the event loop. Only a swarm's doors read it, so
     a reading that fails — the executor shutting down, a lexer surprise — or cannot finish (`scheduler_ops.
     Unanalysable`: nested too deep to read, or commands a shell reads from a pipe) fails closed: it raises
     `CommandUnread`, and the door refuses the command, saying it could not be read (review round 2). Outside a swarm
-    run_shell's own reading stands (`server._detect_submission`, #176), where either reads as no submit."""
+    run_shell's own reading stands (`commands._detect_submission`, #176), where either reads as no submit."""
     try:
         return await asyncio.to_thread(_node_submit, command or "", inside_job=inside_job)
     except scheduler_ops.Unanalysable as exc:   # sent again it reads the same: the agent writes it more simply
@@ -954,14 +955,15 @@ async def tick(app: AppCtx) -> None:
         if not led.take_swarm(row["id"], me, now=now, stale_s=STALE_S):
             continue
         row = led.swarm(row["id"]) or row
+        its = on_its_facility(app, row)
         try:
             if row["job_id"] == "submitting":
-                row = _record_task_id(app, row)
-                if not _submitting_here(app, row["id"]):
-                    await settle_claim(app, row)
+                row = _record_task_id(its, row)
+                if not _submitting_here(its, row["id"]):
+                    await settle_claim(its, row)
                 _undecided_at_deadline(led, row["id"], now)
                 continue
-            await _tick_one(app, row, now)
+            await _tick_one(its, row, now)
         except Exception:  # noqa: BLE001 - one swarm's failed look never skips the others'; its next tick tries again
             pass
     await sweep(app)
@@ -1236,9 +1238,10 @@ async def reconcile(app: AppCtx) -> None:
         if not row.get("job_id") or not led.take_swarm(row["id"], me, now=now, stale_s=STALE_S):
             continue
         row = led.swarm(row["id"]) or row
+        its = on_its_facility(app, row)
         if row["job_id"] == "submitting":
-            if not _submitting_here(app, row["id"]):   # never this process's own submit in flight (live, Aurora)
-                await settle_claim(app, row)
+            if not _submitting_here(its, row["id"]):   # never this process's own submit in flight (live, Aurora)
+                await settle_claim(its, row)
             _undecided_at_deadline(led, row["id"], now)
             continue
         dl = deadline_of(led, row)
@@ -1246,11 +1249,20 @@ async def reconcile(app: AppCtx) -> None:
             led.close_swarm(row["id"], reason="its deadline passed while no hpc-bridge was there (reconcile)",
                             drain_at=dl)
             continue
-        await _renew(app, row, now)
+        await _renew(its, row, now)
     await sweep(app)
     await run_stops(app)
     await reset_sessions(app)
     await end_mailboxes(app)
+
+
+def _looping(app: AppCtx) -> bool:
+    """Whether the loop has a swarm left to look after. A ledger that could not be read now ends nothing: it looks
+    again."""
+    try:
+        return bool(billing(app)) or _sweeping(app)
+    except LedgerError:
+        return True
 
 
 def ensure_loop(app: AppCtx) -> None:
@@ -1270,7 +1282,7 @@ def ensure_loop(app: AppCtx) -> None:
             await reconcile(app)
         except Exception:  # noqa: BLE001 - a failed look is the next one's
             pass
-        while live(app) or _sweeping(app):
+        while _looping(app):
             try:
                 await tick(app)
             except Exception:  # noqa: BLE001 - a failed tick is the next one's; the dead-man switch is the backstop
@@ -1278,7 +1290,5 @@ def ensure_loop(app: AppCtx) -> None:
             app.swarm_ticks += 1
             await asyncio.sleep(LOOP_S)
 
-    try:
-        app.swarm_loop = asyncio.get_running_loop().create_task(run(), context=sched_channel.detached_context())
-    except RuntimeError:   # no running loop (a synchronous caller): the next async call starts it
-        app.swarm_loop = None
+    # (None from a synchronous caller: the next async call starts it)
+    app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context())

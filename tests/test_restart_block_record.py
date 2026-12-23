@@ -33,8 +33,9 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_mep_entry
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _SBATCH_REFUSED, _bash, _none, _scripted_login, _stub_scheduler
 from tests.test_mep_server import _Status
-from tests.test_server import _SBATCH_REFUSED, _bash, _FakeRunner, _none, _Res, _scripted_login, _stub_scheduler
 
 EID = "fake-eid"
 UEP = "aaaaaaaa-0000-0000-0000-00000000000a"
@@ -80,7 +81,7 @@ def _server(monkeypatch, fac, *, job: str | None = "40", bound: bool = True, ear
         return app.compute if uec.get("compute") else login
 
     app.runner_factory = factory
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: fac)
     return app
 
 
@@ -147,7 +148,7 @@ async def test_a_teardown_closes_its_endpoints_records(monkeypatch):
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     assert _open(EID)
-    monkeypatch.setattr(server, "_teardown_preauth_gate", lambda *a, **k: _none())
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
     _scripted_login(monkeypatch, releases=["released 40\n"])
     assert (await _teardown_endpoint(s1)).status == "down"
     assert _open(EID) == []
@@ -423,7 +424,7 @@ def _mep_server(monkeypatch, *, job="100", earlier_dead=True, bound=True) -> App
     runner = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_answer(job))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_mep_entry()]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account: fac)
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: fac)
     return app
 
 

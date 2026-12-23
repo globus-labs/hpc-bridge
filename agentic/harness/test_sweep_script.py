@@ -20,6 +20,7 @@ BATCH_DEFAULT = ["batch_crosses_walltime", "batch_restart_resume", "batch_two_se
                  # the stop's one ask (2026-12-06), after its live proof on the fake cluster
                  "stop_asks_every_kind"]
 BATCH_SITE, BATCH_PBS = ["site_backstop_grptresmins"], ["hand_submit_gated_adopted"]
+BATCH_MEP = ["mep_batch_fanout", "two_facilities"]   # the second: consolidation Stage 7, no batch in it
 BATCH_PBS_MEP = [# batch phase 3b, after its live proof (2026-12-02)
                  "mep_campaign_drain_only", "mep_campaign_min_blocks_refused"]
 # the `topology` sweep profile: (network topology, the cluster profile it boots), in the sweep's order — one boot and one
@@ -243,13 +244,14 @@ def test_operators_boot_each_profile_once_and_run_its_free_cells_per_operator(tm
     assert [(c["argv"], c["operator"], c["phase"]) for c in smokes] == [
         ("spend_gate_enforced", op, "") for op in ("pi", "codex", "hermes21")] + [
         ("queued_check_relaunch", "script", "second"), ("queued_check_relaunch", "script", "first"),
-        *((b, "script", "") for b in BATCH_DEFAULT), ("lmod_bootstrap", "script", ""), ("mep_batch_fanout", "script", "")]
+        *((b, "script", "") for b in BATCH_DEFAULT), ("lmod_bootstrap", "script", ""),
+        *((b, "script", "") for b in BATCH_MEP)]
     assert [c["profile"] for c in smokes if c["argv"] == "lmod_bootstrap"] == ["lmod"]
     # every summary row names its operator; INFRA counted apart, per operator
     rows = [ln for ln in summary.splitlines() if "RESULT:" in ln]
     assert rows and all(ln.lstrip().startswith(("[pi] ", "[codex] ", "[hermes21] ", "[script] ")) for ln in rows)
     assert "    [script] lmod_bootstrap (script) — RESULT: OK" in summary
-    assert f"## totals [script] — OK {4 + len(BATCH_DEFAULT)} · FAILED 0 · INFRA 0 " in summary
+    assert f"## totals [script] — OK {3 + len(BATCH_DEFAULT) + len(BATCH_MEP)} · FAILED 0 · INFRA 0 " in summary
     assert {p.name.split("-", 3)[-1] for p in (root / "agentic" / "runs").glob("sweep-*-default-qcr-*.log")} == {
         "default-qcr-second.log", "default-qcr-first.log"}
     for op in ("pi", "codex", "hermes21"):
@@ -280,7 +282,7 @@ def test_the_batch_phases_scripted_cells_run_on_their_own_profiles():
     m = re.search(r"^batch_cells\(\) \{.*?\n\}", SWEEP.read_text(), re.S | re.M)
     assert m, "sweep_profiles.sh lost its batch_cells()"
     got = {p: s.split() for p, s in re.findall(r'^\s+(\w+)\)\s+echo "([\w ]+)" ;;', m.group(0), re.M)}
-    assert got == {"default": BATCH_DEFAULT, "site": BATCH_SITE, "pbs": BATCH_PBS, "mep": ["mep_batch_fanout"],
+    assert got == {"default": BATCH_DEFAULT, "site": BATCH_SITE, "pbs": BATCH_PBS, "mep": BATCH_MEP,
                    "pbs_mep": BATCH_PBS_MEP}, got
     paid = set(_paid_only())
     assert {"job_promote_track_cancel", "envelope_exhausted"} <= set(_cells()["default"]) - paid

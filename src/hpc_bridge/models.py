@@ -27,7 +27,7 @@ from pydantic import (
 # tier; cost._MIN_BILLED_S); one still starting is not counted yet, so a 0 is never "nothing billed" (review round 1:
 # a pilot of ours RUNNING, its worker still starting, read 0 beside those words). It is the SESSION's, on every
 # facility it was bound to: a re-bind, a teardown or a detach keeps it (it had started a new binding at 0). Set in ONE
-# place, at the tool boundary (server._fills_spend → cost.with_session_spend), never by the answer's builder; the
+# place, at the tool boundary (calls._fills_spend → cost.with_session_spend), never by the answer's builder; the
 # default None is what an answer the boundary missed would say: not known, never free (the modelling review of
 # 2026-12, M2 C1: 69 of 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks
 # (the REPL's: run_shell, run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job,
@@ -681,13 +681,16 @@ class _OmitsNullReason(ToolAnswer):
     def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
         if isinstance(out, dict):   # (and the login footprint, where an answer has one: `_OmitsNullFootprint`)
-            out = {k: v for k, v in out.items() if not (k in _OMITTED_WHEN_NULL and v is None)}
+            out = {k: v for k, v in out.items()
+                   if not ((k in _OMITTED_WHEN_NULL and v is None) or (k in _OMITTED_WHEN_EMPTY and not v))}
         return cast("dict[str, Any]", out)
 
 
 # The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason) and the login-node
 # footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16), so an answer that has neither carries neither.
 _OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint"})
+# …when it is empty: what the session has up on its other facilities (EndpointStatus.elsewhere)
+_OMITTED_WHEN_EMPTY = frozenset({"elsewhere"})
 # …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
 _CONSENT_FIELDS = frozenset({"consent", "consent_stands", "oauth_error"})
 
@@ -715,8 +718,9 @@ class JobStatus(_OmitsNullReason):
     would fit once the jobs it could not read just now are read as ended — their worst case is all that refuses it;
     endpoint_changed: the session's endpoint changed while the envelope was read (re-bound, torn down or rebuilt), so
     nothing was reserved or sent; the same call again shortly, no new yes; call_in_flight: a connect_facility or a
-    teardown_endpoint is under way or waiting, so nothing was sent — the notice says where it takes the session: once it
-    has run, check where the session is bound before repeating, the yes was for the facility the call was for) |
+    teardown_endpoint of this facility is under way or waiting, so nothing was sent — make the call again once it has
+    run, without confirm_spend first if that changed the route or the details: a yes given before was for the old
+    terms) |
     queued | running |
     done | failed | cancelled (the job, submitted)."""
 
@@ -868,6 +872,26 @@ class SizingProposal(BaseModel):
     evidence: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class Elsewhere(BaseModel):
+    """Another facility of this session that still has something of ours up or running, on a stop's or a teardown's
+    answer, which is for its own facility alone (`EndpointStatus.elsewhere`). As this process last knew it: nothing was
+    asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `earlier_blocks`: blocks
+    another hpc-bridge server left there that may still bill, each by its scheduler job (its block request where no job
+    is known). `commands`: commands of ours still running on it. `batches`, `campaigns`, `swarms`: the ids of those
+    still at work. `stop`: the call that stops it, or the user's own cancel where none of ours can."""
+
+    facility: str
+    endpoint_id: str | None = None
+    block_state: Literal["warm", "cold", "provisioning"]
+    block_job_id: str | None = None
+    commands: int = 0
+    earlier_blocks: list[str] = Field(default_factory=list)
+    batches: list[str] = Field(default_factory=list)
+    campaigns: list[str] = Field(default_factory=list)
+    swarms: list[str] = Field(default_factory=list)
+    stop: str
+
+
 class EndpointStatus(_OmitsNullReason):
     # needs_confirmation: a scheduler compute block was requested without an explicit spend
     # acknowledgement — nothing was provisioned; re-call with confirm_spend=True to proceed. (reason
@@ -897,9 +921,9 @@ class EndpointStatus(_OmitsNullReason):
     # open envelope bills in another unit than it).
     # busy: nothing was done — `reason` call_in_flight: teardown_endpoint while another counted tool call is still
     # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
-    # while a connect_facility or a teardown is under way or waiting, a stop while one is under way (where it takes the
-    # session named: once it has run, check where the session is bound before repeating — a block's yes then states the
-    # terms of a facility it moved to first; a stop after a teardown answers down) (sched_channel.rebind_guard).
+    # while a connect_facility or a teardown of its facility is under way or waiting, a stop while one is under way
+    # (made again once it has run, the call states the block's terms as they are then; a stop after a teardown answers
+    # down) (sched_channel.rebind_guard).
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -947,6 +971,10 @@ class EndpointStatus(_OmitsNullReason):
     # stop's `status`, `spend_stopped` and `jobs` speak for its own facility alone: `down` with this list non-empty
     # means nothing of ours bills THERE, never that all spending stopped.
     jobs_elsewhere: list[JobInfo] = Field(default_factory=list)
+    # stop_endpoint / teardown_endpoint: this session's OTHER connected facilities with a block that may still bill, or
+    # commands, batches or campaigns of ours still at work — each with the call that stops it. Not touched by this call:
+    # `status`, `block_state` and `spend_stopped` speak for its own facility alone. Left out when there is none.
+    elsewhere: list[Elsewhere] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while a swarm's job can still bill (swarm phase 3): each swarm.
     # needs_confirmation asks swarms="cancel"|"keep"; a stop that kept one names it (draining, never down).
     swarms: list[SwarmInfo] = Field(default_factory=list)
@@ -968,20 +996,20 @@ class EndpointStatus(_OmitsNullReason):
     _nothing_set: bool = PrivateAttr(default=False)
     # (not on the wire) a stop's or teardown's needs_confirmation: the answers it asks for (`jobs`, `campaigns`,
     # `swarms`; several, from the one ask's merge, earlier.questions), so the whole call can be named
-    # (server._whole_call) — never read from the notice's words
+    # (stopping._whole_call) — never read from the notice's words
     _asks: tuple[str, ...] = PrivateAttr(default=())
     # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out (or landed, its
     # answer unread) when the answer was decided under the session's lock (`_watch`), no verdict that ends the polling
-    # (server._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
+    # (bring_up._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
     # past its five-minute notice, and no pilot the probe read as held, likely rejected or finished: what
-    # ensure_endpoint_up's `wait_s` watches (server._wait_for_block). Never read from the notice's words
+    # ensure_endpoint_up's `wait_s` watches (bring_up._wait_for_block). Never read from the notice's words
     _waits: bool = PrivateAttr(default=False)
     # (not on the wire) with `_waits`: the check this call's own pass left out (warmth.Watch), taken under the lock —
     # never looked up again after it, when another call may have read it meanwhile (the answer would lose its wait) or
     # sent another
     _watch: Any = PrivateAttr(default=None)
     # (not on the wire) a stop's release the scheduler confirmed: its own `released …` line — nothing of the
-    # endpoint's blocks is listed but what its keep scope spared (server._stop_endpoint_blocks). What a kept pool's
+    # endpoint's blocks is listed but what its keep scope spared (stopping._stop_endpoint_blocks). What a kept pool's
     # words rest on (the branch's review round 4: they said "spared by the release" of a release that never went) —
     # never read from the notice's words
     _released: str | None = PrivateAttr(default=None)
@@ -1294,8 +1322,8 @@ class CampaignResult(_OmitsNullReason):
     (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
     and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
     deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
-    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint is under way or waiting, and
-    the notice says where it takes the session: check where it is bound before repeating) | open (`campaign`: opened
+    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is under
+    way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
     — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
@@ -1626,6 +1654,8 @@ class PreauthStatus(ToolAnswer):
     phase: Literal["opened", "failed", "needs_terminal"]
     preauth_command: str | None = None  # needs_terminal: the user opens it themselves (a password was asked)
     notice: str | None = None
+    # nothing was sent, since the call did not say which facility the code is for: those waiting for one
+    waiting: list[str] | None = None
 
 
 # ---- swarm phase 2 (hpc_bridge.swarm; vault `Planned/Agent swarms.md` §7, §13 "Phase 2") ----------------------------

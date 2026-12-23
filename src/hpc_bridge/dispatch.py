@@ -36,7 +36,7 @@ async def execute(command: str, runner: Runner, *, block_state: BlockState = "wa
 
 def complete_outcome(res: ShellLike, block_state: BlockState) -> ShellOutcome:
     """Shape a successful runner result into a `complete` outcome. Shared by execute() and the
-    submit/poll path (server._run_shell / poll_task) so the completion mapping lives in one place.
+    submit/poll path (commands._run_shell / poll_task) so the completion mapping lives in one place.
     The streams are the worker's, uncut: hpc-bridge's own consumers (the pilot probe, the allocation
     parsers) read them whole, and `for_agent` cuts what a tool hands the agent."""
     out = ShellOutcome(

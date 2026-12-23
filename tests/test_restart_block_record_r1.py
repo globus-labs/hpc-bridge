@@ -36,12 +36,14 @@ from types import SimpleNamespace
 
 from hpc_bridge import binding, earlier, server
 from hpc_bridge.context import AppCtx
+from hpc_bridge.facility_manager import Pin
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import fake_entry
+from tests.support.sessions import _scripted_login
 from tests.test_restart_block_record import (
     EID,
     _answer,
@@ -52,7 +54,6 @@ from tests.test_restart_block_record import (
     _session_1,
     _Slurm,
 )
-from tests.test_server import _scripted_login
 
 HERE = Path(__file__).resolve().parent
 
@@ -165,9 +166,9 @@ async def test_2_a_pinned_sessions_record_carries_its_entry_so_a_later_cold_stop
     fac = _Slurm()
     entry = fake_entry(id="pinned", facility_key="pinned")
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "pinned")
-    monkeypatch.setitem(binding._PINNED_ENTRY, "pinned", entry)
     s1 = _server(monkeypatch, fac, earlier_dead=False)
-    s1.pinned_machine = binding.pinned_id()   # as lifespan records a pin: the record keys it by its catalog id
+    s1.facility_manager.pin = Pin(machine="pinned", entry=entry)
+    s1.pinned_machine = entry.id   # as lifespan records a pin: the record keys it by its catalog id
     s1.state.endpoint_id = EID
     assert (await _ensure_endpoint_up(s1, confirm_spend=True)).status == "up"
     (row,) = _open(EID)
@@ -289,8 +290,8 @@ def test_5_an_invalid_job_id_or_an_empty_listing_is_gone_and_a_listed_job_is_not
 async def test_6_the_resume_on_the_dead_servers_own_block_admits_once_its_rows_cannot_still_run():
     from hpc_bridge import batch
     from hpc_bridge.ledger import Owner
+    from tests.support.runners import _FakeRunner, _Res
     from tests.test_batch_phase1 import _batch_app, _ok_report, _owner, _start
-    from tests.test_server import _FakeRunner, _Res
 
     app, _rt, runner = await _batch_app()                              # capacity 2
     out = await _start(app, n=6)

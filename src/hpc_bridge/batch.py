@@ -48,6 +48,7 @@ from .context import (
     Block,
     LetGoRow,
     ShapeRuntime,
+    _no_facility_bound,
     facility_caps,
     facility_key,
     facility_meta,
@@ -112,20 +113,6 @@ SLOT_BUSY_PAUSE = 3                    # consecutive busy rows on the block: the
 _ID = re.compile(r"^batch-[0-9a-f]{12}$")
 _LOST =re.compile(r"ManagerLost|WorkerLost|lost its worker|worker died|manager .*lost", re.I)
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-
-# Set by the server at import (no import cycle): the free login-shape channel (`server._login_runner`), for the
-# CANCELLED marker and the block's job state on an SSH endpoint.
-login_runner: Callable[[AppCtx], Callable[[str], Awaitable[ShellOutcome]]] | None = None
-# ...and a read on that channel that never provisions (`server._login_reader`: bound to the endpoint given, else the
-# one bound when it is made; only on a login shape already up and idle), which a queued Job's estimated start rides.
-login_reader: Callable[[AppCtx, str | None], Callable[[str], Awaitable[ShellOutcome]]] | None = None
-# ...and the task id of a scheduler command of hpc-bridge's own still running on that channel (its internal login
-# session: the next one would fail at once as busy), else None — what Jobs mode's admission reads wait for.
-login_busy: Callable[[AppCtx], str | None] | None = None
-# ...and whether the bound endpoint's login shape is up with its one worker running nothing (`server._login_idle`): what
-# a catch-up on connect waits for before its read (governance.catch_up), so the read goes out at once, queued
-# behind nothing.
-login_idle: Callable[[AppCtx], bool] | None = None
 
 
 def _now() -> float:
@@ -500,6 +487,20 @@ def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", pause
     return "; ".join(parts) or None
 
 
+def at_work(app: AppCtx) -> list[str]:
+    """The batches on this facility's block that admit rows or have some out."""
+    if (led := ledger_if_any(app)) is None:
+        return []
+    out = []
+    for bid in _ledger_batch_ids(app):
+        try:
+            if led.batch(bid)["state"] == "admitting" or _counts(led, bid).get("in_flight", 0):
+                out.append(bid)
+        except LedgerError:
+            continue
+    return out
+
+
 def _ledger_batch_ids(app: AppCtx) -> list[str]:
     ids = list(app.batches)
     if app.state.endpoint_id is not None:
@@ -548,7 +549,7 @@ def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
 
 # ---- the run_batch / status / cancel seams ---------------------------------------------------------------------------
 
-# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (server._batch_ensure_up); `size` a block
+# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (core._batch_ensure_up); `size` a block
 # derived from a batch's rows (sizing.DerivedBlock), asked for in the same call
 EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
@@ -1078,6 +1079,8 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         return await pool.resume_batch(app, bid, confirm_spend=confirm_spend)
     owner = owner_of(app)
     if bid not in app.batches:
+        if (why := _elsewhere(app, bid)) is not None:
+            return refused(why, bid=bid)
         # a batch this process does not run: taken over as a restart's is (`_adopt`) — one that was admitting is paused
         # first, so only the user's yes (confirm_spend) resumes it (rule 4: its spend lived in the dead process)
         if _adopt(app, bid) is None:
@@ -1303,7 +1306,10 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
         if busy:
             out.notice = (out.notice or "") + _BUSY_NOTE
         return out
-    return _status_of(app, bid, detail=detail, offset=offset, limit=limit)
+    out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
+    if led.batch(bid)["state"] in ACTIVE_STATES and (why := _elsewhere(app, bid)) is not None:
+        out.notice = f"{out.notice or ''} This is its record; nothing was collected: {why}.".strip()
+    return out
 
 
 def change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
@@ -1352,9 +1358,36 @@ async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
     return False
 
 
+def _elsewhere(app: AppCtx, bid: str) -> str | None:
+    """Why the batch is not for `app`'s facility to run, or None: another facility of the session runs it — this process
+    holds its lease already, so a second run would get it too —, or its record names another facility and endpoint. With
+    nothing connected yet it may be taken up, to collect what came back (`let_go_elsewhere` once something is)."""
+    b = ledger_of(app).batch(bid)
+    here, fac, eid = facility_key(app), b.get("facility"), b.get("endpoint_id")
+    if (runs := next((facility_key(v) for v in app.views() if v.here is not app.here and bid in v.batches),
+                     None)) is not None:
+        return f"{bid} runs on {runs}, not on {here}: make the call again with facility={runs!r}"
+    if fac in (None, here) or _no_facility_bound(app) or (eid is not None and eid == app.state.endpoint_id):
+        return None
+    return f"{bid} is on {fac}, not on {here}: connect_facility({fac!r}) first"
+
+
+def let_go_elsewhere(app: AppCtx) -> None:
+    """The batches taken up while nothing was connected (`_elsewhere`) that are not of the facility just connected in
+    that place: no longer run here — a pass would ask this one's scheduler about their jobs. Their own takes them up."""
+    for bid, run in list(app.batches.items()):
+        if _elsewhere(app, bid) is not None:
+            if run.loop is not None:
+                run.loop.cancel()
+            _let_go(app, bid)
+
+
 def _adopt(app: AppCtx, bid: str) -> _Run | None:
     """A batch this process does not run: take its lease when the holder is gone (a stale heartbeat, a dead pid on
-    this host) — to collect, never to admit: a batch that was admitting asks again (spend lived in that process)."""
+    this host) — to collect, never to admit: a batch that was admitting asks again (spend lived in that process). None:
+    another server holds it, or it is another facility's to run (`_elsewhere`)."""
+    if _elsewhere(app, bid) is not None:
+        return None
     led = ledger_of(app)
     lease = led.take_lease(bid, owner_of(app), now=_now())
     if not lease.ok:
@@ -1387,6 +1420,9 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
         return await pool.cancel_batch(app, bid, mode)
     run = app.batches.get(bid) or _adopt(app, bid)
     b = led.batch(bid)
+    if run is None and (why := _elsewhere(app, bid)) is not None and not _runs_in_another_server(app, b):
+        return CancelResult(id=bid, status="refused", mode=mode,  # type: ignore[arg-type]
+                            notice=f"Refused, nothing was changed: {why}.")
     if run is None:   # another live server holds it: ask it (any process may — a cancel only lowers spend)
         led.update_batch(bid, cancel_requested=mode)
         c = _counts(led, bid)
@@ -1426,6 +1462,12 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
     return CancelResult(id=bid, status="draining" if out else "down", mode=mode,  # type: ignore[arg-type]
                         backlog_dropped=dropped, in_flight=out, blocks_left=left,
                         notice=f"{bid} {word}.{tail}" + (_BUSY_NOTE if busy else ""))
+
+
+def _runs_in_another_server(app: AppCtx, b: dict[str, Any]) -> bool:
+    """Whether the batch's lease is a live server's other than this one."""
+    host, pid, started = str(b.get("owner_host") or ""), int(b.get("owner_pid") or 0), b.get("owner_start")
+    return not owner_of(app).same_as(host, pid, started) and ledger_of(app).holder_alive(Owner(host, pid, started))
 
 
 async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | None = None) -> tuple[int, str | None]:
@@ -1483,8 +1525,8 @@ async def write_cancel_marker(app: AppCtx, run: _Run, results_dir: str, *,
     cmd = (f"mkdir -p {row_engine.quoted_dir(results_dir)} && touch {row_engine.quoted_dir(results_dir)}/"
            f"{row_engine.CANCEL_MARKER} && echo HPCB_MARKED")
     try:
-        if facility_caps(app).has_login_channel and login_runner is not None:
-            out = await login_runner(app)(cmd)
+        if facility_caps(app).has_login_channel:
+            out = await app.login_channel.runner(app)(cmd)
             if "HPCB_MARKED" in (out.stdout or ""):
                 return True, ""
             return False, "the login shape did not answer for it"
@@ -1586,7 +1628,8 @@ def _start_loop(app: AppCtx, run: _Run) -> None:
 
     # never the starting call's ride list: what the loop reads later is said by no answer
     # (sched_channel.SSH_RIDES, r2 S4)
-    run.loop = asyncio.get_running_loop().create_task(_loop(app, run.batch_id), context=detached_context())
+    run.loop = app.reconciler.start_or_none("batch", _loop(app, run.batch_id), key=run.batch_id,
+                                            context=detached_context())
 
 
 async def _loop(app: AppCtx, bid: str) -> None:
@@ -2683,7 +2726,7 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     endpoint's config is retired and nothing of ours runs there any more (the batch and the interactive shape wait for
     the user's yes, which asks for a fresh one), so its pilots are cancelled, by its own `uep.<eid>.<uep id>` marker —
     never the endpoint-wide one, which would take the new block too."""
-    if (not run.old_uep or _now() > run.old_uep_until or login_runner is None
+    if (not run.old_uep or _now() > run.old_uep_until
             or not facility_caps(app).can_cancel_blocks
             or _now() - run.last_release < RELEASE_EVERY_S):
         return
@@ -2698,7 +2741,7 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
     cmd = (f"ids=$(squeue -h -u \"$USER\" -o '%i|%o' 2>/dev/null | awk -F'|' -v m={mark} 'index($2,m){{print $1}}'); "
            '[ -n "$ids" ] && scancel $ids 2>/dev/null; echo "HPCB_RELEASED $ids"')
     try:
-        res = await login_runner(app)(cmd)
+        res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - try again next pass
         return
     m = re.search(r"HPCB_RELEASED ?(.*)", res.stdout or "")
@@ -2717,7 +2760,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
     left pending at the service does not start a user endpoint again; only a new submit with its config would (spike
     S5). Counted from the failure (`unknown_since`), never the admission: the POST is long over by then. The row stays
     what it was in the ledger (its fate is still unknown), with that evidence (`unheld`)."""
-    if not facility_caps(app).can_meter_scheduler or login_runner is None or app.state.endpoint_id is None:
+    if not facility_caps(app).can_meter_scheduler or app.state.endpoint_id is None:
         return
     now = _now()
     if now - run.last_unknown_look < EVIDENCE_EVERY_S:
@@ -2744,7 +2787,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
                "echo \"HPCB_UEPX $u $(printf '%s\\n' \"$a\" | grep -cF \"$u\") "
                "$(printf '%s\\n' \"$b\" | grep -cF \"$u\") $q ${#a} ${#b}\"; fi")
         try:
-            res = await login_runner(app)(cmd)
+            res = await app.login_channel.runner(app)(cmd)
         except Exception:  # noqa: BLE001 - no evidence this pass
             continue
         m = re.search(r"HPCB_UEPX (uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}) (\d+) (\d+) (\d+) (\d+) (\d+)", res.stdout or "")
@@ -2767,7 +2810,7 @@ async def _evidence(app: AppCtx, run: _Run) -> None:
     the scheduler says has ended settles the tasks out on it `lost`, on that evidence (a reaped block: sacct says
     CANCELLED). The rows are the ledger's — a dead server's too — and each one's job is the one it was sent to (this
     process's record, else the ledger's `sent_job`, else the last block the batch saw)."""
-    if not facility_caps(app).can_meter_scheduler or login_runner is None:
+    if not facility_caps(app).can_meter_scheduler:
         return
     now = _now()
     led = ledger_of(app)
@@ -2799,9 +2842,8 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
            f"u=$(sacct -X -n -P -j {q} -o SubmitLine%800 2>/dev/null | grep -o 'uep\\.[0-9a-f.-]*' | head -n 1); "
            f"p=$(qstat -x -f {q} 2>/dev/null | sed -n 's/^ *job_state = //p' | head -n 1); "
            'echo "HPCB_JOB_STATE squeue=$s sacct=$a pbs=$p uep=$u"')
-    assert login_runner is not None
     try:
-        res = await login_runner(app)(cmd)
+        res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - no evidence this pass
         return
     m = re.search(r"HPCB_JOB_STATE squeue=(\S*) sacct=(\S*) pbs=(\S*) uep=(\S*)", res.stdout or "")
@@ -3054,7 +3096,7 @@ def _preview(text: Any) -> str | None:
 def _batch_stale(app: AppCtx, led: Ledger, b: dict[str, Any], now: float) -> str | None:
     """Why an active batch looks abandoned, from the ledger alone: its server is gone (the lease's pid dead, its
     heartbeat stale), or its block's config was retired (a stop or a reap). Never acted on here."""
-    if b["id"] in app.batches:
+    if any(b["id"] in view.batches for view in app.views()):
         return None   # this server runs it
     why = []
     beat = float(b.get("heartbeat") or 0.0)
@@ -3259,7 +3301,7 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
     """An interactive task's rc and output tail from its session dir, read over the free login shape (an SSH
     endpoint's; a facility MEP has no free channel to read it): None when there is none, or no channel."""
     key, root, sid = it.get("result_key"), it.get("state_dir"), it.get("session_id") or "default"
-    if not key or not root or login_runner is None or not facility_caps(app).has_login_channel:
+    if not key or not root or not facility_caps(app).has_login_channel:
         return None
     try:
         d = f"{session_shell.Session(str(sid), str(root)).quoted_state_dir()}/results/{shlex.quote(str(key))}"
@@ -3269,7 +3311,7 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
            f'if [ -f {d}/until ]; then echo "HPCB_UNTIL $(cat {d}/until) $(date +%s)"; fi; '
            f'if [ -f {d}/tail ]; then echo "HPCB_TAIL $(base64 < {d}/tail 2>/dev/null | tr -d \'\\n\')"; fi')
     try:
-        res = await login_runner(app)(cmd)
+        res = await app.login_channel.runner(app)(cmd)
     except Exception:  # noqa: BLE001 - no answer from the files either
         return None
     text = res.stdout or ""

@@ -457,14 +457,14 @@ class StewardApi(runs.Billed):
             app.exchange = inner
 
     async def job_status(self, app: Any, job_id: str) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import core
 
-        return await server._status(app, job_id)
+        return await core._status(app, job_id)
 
     async def cancel_job(self, app: Any, job_id: str) -> Any:
-        from hpc_bridge import server
+        from hpc_bridge import core
 
-        return await server._cancel(app, job_id, "abort")
+        return await core._cancel(app, job_id, "abort")
 
     async def close_ended(self, app: Any) -> None:
         from hpc_bridge import stewards

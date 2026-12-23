@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import cost, server, warmth
+from hpc_bridge import core, cost, server, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -39,7 +39,8 @@ from hpc_bridge.server import (
     _teardown_endpoint,
 )
 from tests.fakes import FakeFacility
-from tests.test_server import _Ctx, _FakeRunner, _Res
+from tests.support.runners import _FakeRunner, _Res
+from tests.support.sessions import _Ctx
 
 
 def _app(runner=None, *, factor: float | None = None, billed: float = 0.0, **facility) -> AppCtx:
@@ -77,7 +78,7 @@ def _read_at_the_boundary(mp) -> list[tuple[object, float]]:
             reads.append((out, cost._total_session_spend(app)))
         return fill(app, out)
 
-    mp.setattr(server, "with_session_spend", reading)
+    mp.setattr("hpc_bridge.calls.with_session_spend", reading)
     return reads
 
 
@@ -181,7 +182,7 @@ async def _tool_error(app, mp):
     async def boom(*_a, **_k):
         raise RuntimeError("boom")
 
-    mp.setattr(server, "_ready_session", boom)
+    mp.setattr("hpc_bridge.commands._ready_session", boom)
     out = await server.run_shell("true", _Ctx(app))       # the tool itself: its own error answer
     assert out.phase == "failed" and "boom" in (out.notice or "")
     return out
@@ -371,7 +372,7 @@ async def _noop() -> None:
 
 def test_every_tool_whose_answer_carries_the_figure_fills_it_at_the_boundary():
     """Every registered tool (reach off and on) that answers with a ShellOutcome, an EndpointStatus or a BatchStatus is
-    the `_fills_spend` boundary itself — so a new tool cannot answer without the figure."""
+    a call (core.ToolCall) behind the `_fills_spend` boundary — so a new tool cannot answer without the figure."""
     from mcp.server.fastmcp import FastMCP
 
     boundary = server._fills_spend(_noop).__code__          # every wrapper shares its code
@@ -383,7 +384,7 @@ def test_every_tool_whose_answer_carries_the_figure_fills_it_at_the_boundary():
             ret = inspect.unwrap(tool.fn).__annotations__.get("return")
             if getattr(ret, "__name__", ret) in ("ShellOutcome", "EndpointStatus", "BatchStatus"):
                 carrying.add(tool.name)
-                if tool.fn.__code__ is not boundary:
+                if getattr(core.ToolCall, tool.name).__code__ is not boundary:
                     missing.append(f"{tool.name} (reach {reach})")
     assert not missing
     assert carrying == {"ensure_endpoint_up", "run_shell", "poll_task", "reset_session", "stop_endpoint",

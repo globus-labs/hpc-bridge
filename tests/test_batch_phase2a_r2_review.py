@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+from hpc_bridge import commands
 from tests.test_batch_phase2a import (
     _BASH,
     _confirmed,
@@ -36,19 +37,19 @@ def _w(coro):
 
 # ---- item 1 (P5): a submit_job admitted while a stop that found nothing live is releasing the blocks ------------------
 async def test_stop_not_down_while_an_admission_during_it_submits(world, monkeypatch):
-    from hpc_bridge import server
+    from hpc_bridge import server, stopping
 
     async def body():
         first = await _confirmed(world.app, command="sleep 30", envelope={"cap": 20})
         world.sched.set(first.job.native_id, state="COMPLETED", elapsed=30)   # nothing of ours bills at the stop's start
         go = asyncio.Event()
-        real_blocks = server._stop_endpoint_blocks
+        real_blocks = stopping._stop_endpoint_blocks
 
         async def slow_blocks(app, **kw):
             await go.wait()          # the release of the blocks takes a while (up to STOP_CALL_BUDGET_S)
             return await real_blocks(app, **kw)
 
-        monkeypatch.setattr(server, "_stop_endpoint_blocks", slow_blocks)
+        monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint_blocks", slow_blocks)
         stop = asyncio.create_task(server._stop_endpoint(world.app))
         await asyncio.sleep(0.05)
         out = await _submit(world.app, command="sleep 61")    # fits the open envelope: admitted without asking
@@ -218,17 +219,17 @@ async def test_a_cancelled_hand_that_never_ran_does_not_sweep_in_later_jobs(worl
     async def body():
         first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
         script = _hand_script(world)
-        real = server._ready_session
+        real = commands._ready_session
 
         async def cancelled(app, shape, session_id, *a, **k):
             if session_id == "default":          # the agent's command only; the login channel works
                 raise asyncio.CancelledError()
             return await real(app, shape, session_id, *a, **k)
 
-        monkeypatch.setattr(server, "_ready_session", cancelled)
+        monkeypatch.setattr("hpc_bridge.commands._ready_session", cancelled)
         with pytest.raises(asyncio.CancelledError):
             await server._run_shell(world.app, f"sbatch {script}", shape="login", agent_call=True, confirm_spend=True)
-        monkeypatch.setattr(server, "_ready_session", real)
+        monkeypatch.setattr("hpc_bridge.commands._ready_session", real)
         assert world.sched.calls("sbatch") and len(world.sched.calls("sbatch")) == 1   # the command never ran
         later = world.sched.add_job(name="mine-from-my-terminal", state="RUNNING", elapsed=0, timelimit_min=60,
                                     billing=4)

@@ -753,7 +753,7 @@ PILOT_ENDING_POLL_S = 5.0
 PILOT_LIST_RETRIES = 2
 
 # The jobs a stop_endpoint answer says it cancelled — its release's own detail, quoted in the notice
-# (scheduler_ops._release_cmd / server._release_until_settled): `compute block released over AMQP (released 4 5)` (a
+# (scheduler_ops._release_cmd / stopping._release_until_settled): `compute block released over AMQP (released 4 5)` (a
 # `down`, or a `draining` that names what it did cancel), `released 4. Spend is NOT confirmed…` (a stop that leads with
 # the detail), and a release the scheduler partly refused, `'release failed: qdel refused 3; cancelled: 4'` — the
 # refused ids are NOT cancelled and are never read. Only these anchors, and only job-id-shaped words after them

@@ -45,7 +45,7 @@ This module, for Jobs-mode jobs on SSH routes:
   credential; placed only where the template renders it as an added line (else `not_rendered`).
 - `lay_down_soon`: the credential and the install by ONE function task the user's yes covers, on the block itself,
   once its first worker answered, sent only at an idle moment decided under app.lock at the send; it returns at once.
-- `end_facility`: a facility stop's `end()` (server._stop_mep, once drained) to each record's newest steward only; a
+- `end_facility`: a facility stop's `end()` (stopping._stop_mep, once drained) to each record's newest steward only; a
   facility pool's stop is `pool.StewardChannel`.
 
 …and step 6 (vault `Planned/Stewards.md` §15):
@@ -173,7 +173,7 @@ class Local:
     (`landed`: the credential's expiry, and the install's answer), and the stewards whose `end()` was accepted
     (`ended`: never called again)."""
 
-    install: tuple[str, asyncio.Future[Any]] | None = None
+    install: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
@@ -276,7 +276,8 @@ async def _token(app: AppCtx, cover_s: float, *, wait_s: float) -> tuple[str | N
         got = _stand_in() if stand_in else None
         if not stand_in:
             if loc.refreshing is None or loc.refreshing.done():
-                loc.refreshing = asyncio.ensure_future(asyncio.to_thread(login.exchange_token))
+                loc.refreshing = app.reconciler.start("steward token refresh", asyncio.to_thread(login.exchange_token),
+                                                      awaited=True)
                 loc.refreshing.add_done_callback(lambda f: _keep_refreshed(loc, f))
             try:
                 got = await asyncio.wait_for(asyncio.shield(loc.refreshing), max(0.1, wait_s))
@@ -503,7 +504,8 @@ async def _place(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: boo
         # placement the budget cuts short does not cut the ask short; its words then ride a later answer.
         from . import login_gate
 
-        await asyncio.shield(asyncio.ensure_future(login_gate.ask_exchange_consent(app)))
+        await asyncio.shield(app.reconciler.start("ask for the stewards' consent", login_gate.ask_exchange_consent(app),
+                                                  awaited=True))
     if why is not None:
         return Placement(None, why)
     if facility:
@@ -531,14 +533,15 @@ async def _install(app: AppCtx, deadline: float) -> str | None:
     loc = local(app)
     if eid in loc.ready:
         return None
-    if loc.install is None or loc.install[0] != eid:
-        call = asyncio.ensure_future(swarm_sched.install(app, exchange.exchange_of(app).url, STEWARD_SESSION))
-        loc.install = (eid, call)
-    task = loc.install[1]
+    task = loc.install.get(eid)
+    if task is None:
+        task = loc.install[eid] = app.reconciler.start(
+            "steward install", swarm_sched.install(app, exchange.exchange_of(app).url, STEWARD_SESSION),
+            key=eid, awaited=True)
     done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
     if not done:
         return "installing"
-    loc.install = None
+    loc.install.pop(eid, None)
     try:
         laid = task.result()
     except Exception:  # noqa: BLE001 - the install call itself failed: nothing installed
@@ -578,7 +581,7 @@ async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
 #   (`ensure_rotation`: every ROTATE_TICK_S while a record is open), only while the login shape is up (it never brings
 #   it up);
 # - a facility endpoint (no login shape): a function task to the session's block, riding at most ROTATE_RIDE_S behind
-#   the block's own answer to a command of ours (`rotate_soon`, from server._dispatch_counted): the block is up then
+#   the block's own answer to a command of ours (`rotate_soon`, from commands._dispatch_counted): the block is up then
 #   (it starts none), the task returns at once (it holds none), and the block's idle release moves by those seconds at
 #   most, once a day. A facility POOL sends no task of its own: nothing rotates for it (its `token_short`, `_cover`).
 
@@ -607,7 +610,7 @@ def _needs_token() -> bool:
 
 
 def _login_up(app: AppCtx, eid: str) -> bool:
-    """The free login shape is up on endpoint `eid` (as server._not_up_for_read reads it): a rotation never brings it
+    """The free login shape is up on endpoint `eid` (as commands._not_up_for_read reads it): a rotation never brings it
     up."""
     rt = app.shapes.get("login")
     return (app.state.endpoint_id == eid and rt is not None and rt.runner is not None and not rt.runner_stale
@@ -655,10 +658,11 @@ def cancel_requested() -> bool:
 
 def ensure_rotation(app: AppCtx) -> None:
     """This process's SSH rotation loop — started by a placement that made a mailbox, and at bind (server
-    connect_facility): `rotate` every ROTATE_TICK_S (scaled by the test knob) until it answers `none` (nothing open to
-    rotate for; the next placement starts it again). Stewards off, or `batch_autoloop` off (tests drive `rotate`
-    themselves): never started. Its callers start the telemetry's reads too (`telemetry.ensure_reads`: with telemetry
-    on, every live record's mailbox read once a minute), on the same occasions."""
+    connect_facility): `rotate` on every facility of the session, every ROTATE_TICK_S (scaled by the test knob),
+    until each answers `none` (nothing open to rotate for; the next placement starts it again). Stewards off, or
+    `batch_autoloop` off (tests drive `rotate` themselves): never started. Its callers start the telemetry's reads too
+    (`telemetry.ensure_reads`: with telemetry on, every live record's mailbox read once a minute), on the same
+    occasions."""
     telemetry.ensure_reads(app)
     if not app.stewards or not app.batch_autoloop:
         return
@@ -668,22 +672,22 @@ def ensure_rotation(app: AppCtx) -> None:
 
     async def run() -> None:
         while True:
-            try:
-                how = await rotate(app)
-            except Exception:  # noqa: BLE001 - a failed look is the next one's
-                how = "failed"
-            if how == "none" or cancel_requested():
+            looks = []
+            for on in app.views():
+                try:
+                    looks.append(await rotate(on))
+                except Exception:  # noqa: BLE001 - a failed look is the next one's
+                    looks.append("failed")
+            if all(how == "none" for how in looks) or cancel_requested():
                 return
             await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
 
-    try:
-        loc.rotation = asyncio.get_running_loop().create_task(run())
-    except RuntimeError:   # no running loop (a synchronous caller): the next placement or bind starts it
-        loc.rotation = None
+    # (None from a synchronous caller: the next placement or bind starts it)
+    loc.rotation = app.reconciler.start_or_none("steward rotation", run())
 
 
 def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
-    """A facility endpoint's block just answered a command of ours (server._dispatch_counted, under app.lock): with
+    """A facility endpoint's block just answered a command of ours (commands._dispatch_counted, under app.lock): with
     stewards on, a steward key in its config, its lay-down answered (`lay_down_done`: nothing of ours queued there) and
     the home's credential due (`rotation_due`), a fresh token goes to the block as ONE function task
     (counterpart.write_secret: the credential and its expiry), sent only if the block is idle within ROTATE_RIDE_S of
@@ -702,7 +706,11 @@ def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
     loc = local(app)
     loc.rotating.add(eid)
     until = time.monotonic() + ROTATE_RIDE_S   # from the block's answer: the ride never goes later than this
-    fut = asyncio.ensure_future(_rotate_facility(app, shape, rt, eid, str(job), until))
+    fut = app.reconciler.start_or_none("steward credential write",
+                                       _rotate_facility(app, shape, rt, eid, str(job), until), key=eid)
+    if fut is None:   # the server is closing
+        loc.rotating.discard(eid)
+        return
     fut.add_done_callback(lambda _f: loc.rotating.discard(eid))
 
 
@@ -1249,7 +1257,7 @@ ENDING_GRACE_S = 60.0   # after a steward accepted end(): its block's cancel run
 
 
 def mark_ending(app: AppCtx, refs: Iterable[str]) -> None:
-    """A facility stop is about to send `end()` to the stewards of these block records (server._stop_mep, under
+    """A facility stop is about to send `end()` to the stewards of these block records (stopping._stop_mep, under
     app.lock, before it lets go of the lock): until it knows the answer, no new block request takes their key
     (`facility_reattach`), so a confirmation meanwhile goes to another user endpoint, never to the block being ended."""
     for r in refs:
@@ -1369,7 +1377,7 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     ahead of the command a run_shell's own provisioning step is about to submit — that one is counted (`inflight`)
     before the lock is let go, and the lay-down waits for the next idle moment. It returns at once (the install runs on
     in the background, counterpart.lay_down). A stop sends no `end()` while it is out (`lay_down_done`,
-    server._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
+    stopping._facility_drained): a task still queued would make the user endpoint start another block (A4). A block with
     no key because it was too small to build the venv (`small_install`) gets a check-only task instead
     (`_check_home_soon`)."""
     if not app.stewards or shape == "login" or facility_caps(app).has_login_channel:
@@ -1385,7 +1393,8 @@ def lay_down_soon(app: AppCtx, shape: str, rt: Any) -> None:
     if f"{eid}/{job}" in loc.laid:
         return
     walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    loc.laid[f"{eid}/{job}"] = asyncio.ensure_future(_lay_down(app, shape, rt, eid, str(job), walltime_s))
+    loc.laid[f"{eid}/{job}"] = app.reconciler.start(
+        "steward lay-down", _lay_down(app, shape, rt, eid, str(job), walltime_s), key=f"{eid}/{job}")
 
 
 LAY_DOWN_SEND_S = 30.0     # the lay-down function's registration with the service, at most (off the lock)
@@ -1505,7 +1514,8 @@ def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -
     if row is None or row.get("why_none") != "small_install":
         return
     walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    loc.checked[f"{eid}/{job}"] = asyncio.ensure_future(_check_home(app, shape, rt, str(eid), str(job), walltime_s))
+    loc.checked[f"{eid}/{job}"] = app.reconciler.start(
+        "steward home check", _check_home(app, shape, rt, str(eid), str(job), walltime_s), key=f"{eid}/{job}")
 
 
 async def _check_home(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
@@ -1566,7 +1576,7 @@ def facility_box(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> str | None:
 
 async def end_facility(app: AppCtx, refs: Iterable[str], *,
                        budget_s: float = STOP_READ_S + STOP_END_S) -> dict[str, tuple[str, float]]:
-    """A facility stop's `end()` (server._stop_mep, off app.lock, once drained: server._facility_drained): each
+    """A facility stop's `end()` (stopping._stop_mep, off app.lock, once drained: stopping._facility_drained): each
     record's mailbox read, then `end()` to its CURRENT steward only — the newest one heard to start, if it is current
     (`current`): one mailbox serves a session's successive blocks on the same terms, and an earlier block's steward is
     never called (its block ended, or is not the one this stop leaves). Returns, for each `end()` accepted, the job it

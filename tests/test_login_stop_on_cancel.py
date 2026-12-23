@@ -37,8 +37,8 @@ from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _poll_task, _run_shell, _shape_runtime
 from tests.fakes import FakeFacility
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_cancel_stop_honesty import _BlockingRunner, _Ctx, _until
-from tests.test_server import _FakeRunner, _Res
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the login node is a POSIX shell")
 
@@ -795,7 +795,7 @@ async def test_a_stop_that_outlives_its_sync_wait_is_waited_for(monkeypatch):
     # bound, never lost as "unknown" while it still runs. The ratios are the product's (review round 3 of #386, item
     # 1): the login runner's sync-wait (120 s) is LONGER than the stop's bound (60 s) — round 2's test had it shorter,
     # and its poll never ran with the defaults. Here 6 s and 3 s; the stop's own sync-wait is a third of its bound
-    monkeypatch.setattr(server, "STOP_WAIT_S", 3.0)
+    monkeypatch.setattr("hpc_bridge.commands.STOP_WAIT_S", 3.0)
     app, runner = _blocking_app(timeout=6.0)
     try:
         login = _shape_runtime(app, "login")
@@ -813,7 +813,7 @@ async def test_a_stop_that_outlives_its_sync_wait_is_waited_for(monkeypatch):
 
 
 async def test_a_stop_with_no_verdict_within_its_bound_is_said_unknown(monkeypatch):
-    monkeypatch.setattr(server, "STOP_WAIT_S", 1.5)
+    monkeypatch.setattr("hpc_bridge.commands.STOP_WAIT_S", 1.5)
     app, runner = _blocking_app(timeout=6.0)
     try:
         login = _shape_runtime(app, "login")

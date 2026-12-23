@@ -103,7 +103,7 @@ async def _lost_refusal(monkeypatch, tmp_path):
         out = _probe(command, root, tmp_path) if "HPCB_ERR" in command else ""
         return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", login)              # the login channel the scheduler ops ride
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", login)              # the login channel the scheduler ops ride
     server._shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
     return app, await _ensure_endpoint_up(app, shape="compute")
 
@@ -141,7 +141,7 @@ async def test_6_run_shell_alone_reads_the_refusal_past_the_grace_and_reuses_it_
                                 block_state="warm")
         return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
 
-    monkeypatch.setattr(server, "_run_shell", login)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", login)
     rt = server._shape_runtime(app, "compute")
     out = await _run_shell(app, "hostname", shape="compute")          # inside the grace: the plain cold start
     assert out.phase == "cold_start" and "REJECTED" not in (out.notice or "") and probes == []
@@ -553,8 +553,8 @@ async def test_6_run_shell_never_waits_on_a_busy_or_slow_login_worker_for_its_pr
         calls.append(command)
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(server, "_run_shell", stuck)
-    monkeypatch.setattr(server, "_COLD_PROBE_WAIT_S", 0.2)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", stuck)
+    monkeypatch.setattr("hpc_bridge.commands._COLD_PROBE_WAIT_S", 0.2)
     rt.block.cold_since = time.monotonic() - 600
     login = server._shape_runtime(app, "login")
     login.inflight = 1                                                # the agent's command on the login shape

@@ -52,7 +52,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
-from tests.test_server import _DoneFuture, _FakeRunner, _Res
+from tests.support.runners import _DoneFuture, _FakeRunner, _Res
 
 BASH = shutil.which("bash")
 EID = "5a1e7c2d-3b4f-4a6e-9c8d-7e6f5a4b3c2d"

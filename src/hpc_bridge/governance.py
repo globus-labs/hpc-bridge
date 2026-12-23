@@ -31,7 +31,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from . import batch, earlier, meter, resources, sched_channel
 from . import envs as env_mod
@@ -591,7 +591,7 @@ def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
 
 def drop_block_reservation(app: AppCtx, rid: str, why: str) -> None:
     """A block reservation (`pool_block`) whose confirmation was not recorded, so no block stands behind it: refused,
-    `why` said, so its envelope holds no worst case for a block never asked for (server._ensure_up_pass: the
+    `why` said, so its envelope holds no worst case for a block never asked for (bring_up._ensure_up_pass: the
     confirmation met no stored Globus login; a pass made again reserves once more)."""
     try:
         _ledger(app).update_job(rid, state="refused", reason=why)
@@ -704,8 +704,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         why = (_unanswered_words(out) if _no_answer(out) else (
             getattr(out, "notice", None) or raw.strip()[-200:] or "the login shape did not answer"))
         # its own read still running past the sync-wait, or the channel taken again meanwhile: the next call reads it
-        busy = getattr(out, "phase", None) == "running" or (batch.login_busy is not None
-                                                             and batch.login_busy(app) is not None)
+        busy = getattr(out, "phase", None) == "running" or app.login_channel.busy(app) is not None
         # no Globus login works: `login` (how to sign in) — set even when an SSH ride below reads, so its one reader,
         # `first_reading`, refuses `no_login` before anything is reserved, as `_held_now` does; status and cancel keep
         # the ride's reading (train review F1: a ride that read had dropped it, and a job that did not fit was asked a
@@ -853,7 +852,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
 # CATCH_UP_EVERY_S, the stalest first, at most CATCH_UP_MAX_ENVELOPES of them (the rest named in the journal: unread,
 # their last view and its age stand). It never blocks anything: it starts after the bind's answer, holds no lock and
 # counts as no call in flight (`detached_context`), and sends its read only while no tool call is in flight — a cancel
-# or a stop first of all — and the login shape is up with its worker idle (`batch.login_idle`): the read goes out at
+# or a stop first of all — and the login shape is up with its worker idle (`LoginChannel.idle`): the read goes out at
 # once and its every scheduler command is bounded by the meter's own timeout. All of it within CATCH_UP_TIMEOUT_S.
 # One per facility at a time in this process, none within CATCH_UP_EVERY_S of the last read; across servers, an
 # envelope another server read within that time is not read again (its `metered_at`, in the shared ledger). Limits: a
@@ -893,7 +892,7 @@ def _stale_envelopes(led: Ledger, fac: str, now: float) -> list[dict[str, Any]]:
 
 
 def ensure_catch_up(app: AppCtx) -> CatchUp | None:
-    """At a bind (server._connect_facility): the bound facility's catch-up started in the background, or None — none
+    """At a bind (core._connect_facility): the bound facility's catch-up started in the background, or None — none
     due (one running or read within CATCH_UP_EVERY_S here, or nothing stale), no endpoint, no ledger, the loops off
     (`batch_autoloop`: tests drive `catch_up`), or a facility endpoint. Synchronous and local: the bind's answer and its
     latency are what they were."""
@@ -918,7 +917,7 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     ids = [e["id"] for e in stale]
     c = CatchUp(fac, eid, ids[:CATCH_UP_MAX_ENVELOPES], ids[CATCH_UP_MAX_ENVELOPES:])
     try:
-        c.task = asyncio.get_running_loop().create_task(catch_up(app, c), context=detached_context())
+        c.task = app.reconciler.start("catch-up", catch_up(app, c), key=fac, context=detached_context())
     except RuntimeError:   # no running loop (a synchronous caller): the next bind starts it
         return None
     app.catch_ups[fac] = c
@@ -931,8 +930,7 @@ def _quiet(app: AppCtx) -> bool:
     now = time.monotonic()
     if any(_still_blocks(c, now) for c in app.calls_in_flight.values()):
         return False
-    idle = batch.login_idle
-    return idle is not None and idle(app)
+    return app.login_channel.idle(app)
 
 
 async def catch_up(app: AppCtx, c: CatchUp) -> None:
@@ -1983,7 +1981,7 @@ def _changed_block(app: AppCtx, exc: EndpointChanged) -> EndpointStatus:
     """A block's admission whose reading met a changed endpoint: nothing reserved or started. On the same facility (a
     rebuild or repair) the same call again is the same request; on another — the yes this call carried was for the
     facility it started on — the facility bound now gets a fresh proposal first: its terms, stated to the agent before
-    a yes of theirs counts there (server._ensure_endpoint_up, `AppCtx.ask_again_on`; review rounds 2–3, item 5)."""
+    a yes of theirs counts there (bring_up._ensure_endpoint_up, `AppCtx.ask_again_on`; review rounds 2–3, item 5)."""
     if exc.same_facility:
         again = " Call ensure_endpoint_up again with the same arguments."
     else:
@@ -2039,8 +2037,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
                               notice=(f"Envelope {e['id']} is open, and this block's cost cannot be bounded (its "
                                       "partition's node size or the walltime is not known), so it cannot be admitted "
                                       "against the envelope: name cores=/nodes= and walltime=. Nothing was started."))
-    # (`binds_call_endpoint` is typed loosely — its refusals answer in each tool's own model — so its result is Any)
-    return cast("EndpointStatus | None", await _admit_block(app, shape, e, uec, p, wall))
+    return await _admit_block(app, shape, e, uec, p, wall)
 
 
 @binds_call_endpoint(lambda exc, app, *_a, **_kw: _changed_block(app, exc), tool="ensure_endpoint_up",
@@ -2096,7 +2093,7 @@ async def _admit_block(app: AppCtx, shape: str, e: dict[str, Any], uec: dict[str
         return EndpointStatus(status="needs_confirmation", reason="envelope_limit", block_state="cold",
                               endpoint_id=app.state.endpoint_id,
                               notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
-    app.block_reserved[shape] = rid   # bound to the block this confirmation stands for (server._ensure_up_once)
+    app.block_reserved[shape] = rid   # bound to the block this confirmation stands for (bring_up._ensure_up_once)
     return None
 
 
