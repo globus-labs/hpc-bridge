@@ -2678,12 +2678,15 @@ def lock_credential(path: str, wait_s: float = 10.0) -> int | None:
 
 
 def unlock_credential(path: str, lock: int | None) -> None:
-    """Lets go of what `lock_credential` returned for `path`. Self-contained: it is sent with `write_secret`."""
+    """Lets go of what `lock_credential` returned for `path`. It never fails what was done under the lock: a lock file
+    that is already gone, or cannot be removed, is left at that. Self-contained: it is sent with `write_secret`."""
     import os
 
     if lock is not None:
         try:
             os.unlink(path + ".lock")   # (while it is still held: whoever waits for it opens it again)
+        except OSError:
+            pass
         finally:
             os.close(lock)
 
@@ -2790,15 +2793,21 @@ def mark_refused(path: str, rejected: str | None) -> None:
     """The exchange refused the credential at `path`, sent as the header `rejected`: said beside it (`<path>.for`), so
     that the next one written takes its place whatever the two expiries (`write_secret`). Nothing is done where another
     has been written since."""
+    import tempfile
+
     if rejected is None or f"Bearer {read_credential(path)}" != rejected:
         return
     lock = lock_credential(path)
     try:
         if f"Bearer {read_credential(path)}" == rejected:   # (still, now that no one else writes)
-            tmp = f"{path}{CRED_FOR}.{os.getpid()}.new"
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-                fh.write("refused\n")
-            os.replace(tmp, path + CRED_FOR)
+            fd, tmp = tempfile.mkstemp(prefix="new.", dir=os.path.dirname(path))   # (0600, and new: no one's file)
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    fh.write("refused\n")
+                os.replace(tmp, path + CRED_FOR)
+            except BaseException:
+                os.unlink(tmp)
+                raise
     finally:
         unlock_credential(path, lock)
 

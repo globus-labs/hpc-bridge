@@ -1,7 +1,7 @@
 # reconciler
 
 > [!abstract] Role
-> The server's background work, owned in one place. Some work goes on after a tool call has answered: the batches' and swarms' loops, the stewards' credential rotation, the telemetry reads, a catch-up at a connect, the writes of the sent-check record, an env repair, a teardown on a slow login node. Every one of those tasks is started here. A leaf module (strict mypy).
+> The server's background work, owned in one place. Some work goes on after a tool call has answered: the batches' and swarms' loops, the rotation of the nodes' exchange credential, the telemetry reads, a catch-up at a connect, the writes of the sent-check record, an env repair, a teardown on a slow login node. Every one of those tasks is started here. A leaf module (strict mypy).
 
 - **`Reconciler.start(kind, work, key=…)`** — runs `work` until it ends or the server does. `kind` says what it does in plain words, `key` for what (an endpoint id, a batch id). `awaited=True`: a caller waits for the result and says its failure; any other failure is logged to stderr with its kind and key, never lost. `context=` takes `sched_channel.detached_context()` for work that outlives the call starting it.
 - **`start_or_none(…)`** — the same for work a call does without: `None` where nothing can be started (the server is closing), so a call that ends with the server still gives its own answer.

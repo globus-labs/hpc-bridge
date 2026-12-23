@@ -24,6 +24,8 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import subprocess
 import time
@@ -309,8 +311,12 @@ async def test_a_swarm_whose_nodes_have_no_venv_closes_with_both_architectures_n
                        env={**w.login.env(), "PBS_JOBID": f"{job['id']}.pbsserver", "PBS_NODEFILE": str(nodefile)})
     assert p.returncode == node_install.NO_VENV_EXIT, (p.returncode, p.stderr[-400:])   # the job ends: nothing bills on
     assert not (w.home / "counterparts.started").exists()                      # no other venv's python was tried
-    said = [json.loads(f.read_text()) for f in script.parent.glob("refused.*.json")]
-    assert said and all((r["refused"], r["machine"], r["built"]) == ("no_venv", node_home.ARCH, node_home.OTHER)
+    till = time.monotonic() + 20                                               # (node 0 ends the job; the others are nohup'd)
+    while len(left := list(script.parent.glob(swarm_nodes.REFUSED))) < len(HOSTS) and time.monotonic() < till:
+        time.sleep(0.05)
+    said = [json.loads(f.read_text()) for f in left]
+    assert sorted(r["node"] for r in said) == list(range(len(HOSTS)))          # (here all of them run on one host)
+    assert all((r["refused"], r["machine"], r["built"]) == ("no_venv", node_home.ARCH, node_home.OTHER)
                         for r in said), said
     w.sched.set(str(job["id"]), state="FAILED", start_time=w.clock.t, end_time=w.clock.t + 2)
     w.clock.advance(60)
@@ -324,7 +330,7 @@ def _refused(w, node: int) -> None:
     """The record `node-python` leaves in the job's directory where the home has no venv for the node (what it writes:
     tests/test_node_roles.py)."""
     said = {"refused": "no_venv", "host": HOSTS[node], "machine": node_home.ARCH, "built": node_home.OTHER, "node": node}
-    (Path(swarm_job(w)["script_path"]).parent / f"refused.{HOSTS[node]}.json").write_text(json.dumps(said) + "\n")
+    (Path(swarm_job(w)["script_path"]).parent / f"refused.{HOSTS[node]}.{node}.json").write_text(json.dumps(said) + "\n")
 
 
 async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_billed_with_its_job(tmp_path,
@@ -449,15 +455,17 @@ async def test_a_swarms_submit_keeps_a_credential_in_the_home_that_expires_later
     assert stewards.local(w.app).written[w.app.state.endpoint_id][1] == later
 
 
-async def test_a_running_swarm_alone_keeps_the_rotation_going_until_it_is_closed(tmp_path, monkeypatch):
-    from hpc_bridge import stewards, warmth
+@pytest.mark.parametrize("on", [True, False])
+async def test_a_running_swarm_alone_keeps_the_rotation_going_until_it_is_closed(tmp_path, monkeypatch, on):
+    """Whatever the stewards' flag: its token is the login's, and nothing is asked for it."""
+    from hpc_bridge import login, stewards, warmth
 
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("a-fresh-one", 4_000_000_000.0))
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
-    w.app.stewards = True
+    w.app.stewards = on
     sid = (await _open(w, g)).swarm.swarm_id
     eid = w.app.state.endpoint_id
-    stewards.hand_token(w.app, "a-fresh-one", 4_000_000_000.0)
     warmth._runner_for(w.app, "login")
     monkeypatch.setattr(stewards, "_login_up", lambda app, eid: True)
     assert _ledger().open_steward_records(eid) == []                 # no steward: the swarm alone
@@ -466,6 +474,43 @@ async def test_a_running_swarm_alone_keeps_the_rotation_going_until_it_is_closed
     assert await stewards.rotate(w.app) == "rotated"
     assert (counterpart_dir(w) / "credential").read_text() == "a-fresh-one\n"
     assert stewards.local(w.app).written[eid][1] == 4_000_000_000.0
+    assert not w.app.exchange_asked and w.app.exchange_note == ""
     _ledger().update_swarm(sid, state="closed")
     stewards.local(w.app).written[eid] = (0.0, 0.0)
     assert await stewards.rotate(w.app) == "none"                      # nothing left to rotate for
+
+
+async def test_with_stewards_off_a_swarms_submit_and_a_later_bind_start_the_rotation(tmp_path, monkeypatch):
+    """The loop itself: it runs while the swarm does, and with the swarm closed nothing starts."""
+    from hpc_bridge import stewards
+
+    real = stewards.ensure_rotation
+
+    def ensure(app):   # the tests' switch for background loops, on for this one alone
+        app.batch_autoloop = True
+        try:
+            real(app)
+        finally:
+            app.batch_autoloop = False
+
+    monkeypatch.setattr(stewards, "ensure_rotation", ensure)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.stewards = False
+    stewards.ensure_rotation(w.app)
+    assert stewards.local(w.app).rotation is None                       # no swarm yet
+    sid = (await _open(w, g)).swarm.swarm_id
+    for again in (False, True):
+        if again:   # a restarted server's bind, the swarm still running
+            stewards.ensure_rotation(w.app)
+        loop = stewards.local(w.app).rotation
+        assert loop is not None
+        await asyncio.sleep(0.1)
+        assert not loop.done()                                          # its look found the swarm
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        stewards.local(w.app).rotation = None
+    _ledger().update_swarm(sid, state="closed")
+    stewards.ensure_rotation(w.app)
+    assert stewards.local(w.app).rotation is None

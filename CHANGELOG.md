@@ -48,17 +48,18 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   launch goes through `node-python` there, which picks the venv of the machine it runs on. A home shared by x86_64 and
   arm64 nodes holds both; before, whichever was built first was used on both. On a node whose architecture has none
   (`no_venv`), or where the Python its venv was built with is missing (`no_python`), nothing starts: the reason and what
-  to do are in the job's `steward.log` or output and in `refused.<host>.json`. In a swarm, such a node's state is
-  `refused`, with the `reason`, in `status("swm-…")`: no worker is given it, a command on it is refused
-  (`node_refused`), and it is billed with its job, counted as `lost` hours. Where it is the lead node the job ends, and
-  the swarm's close says why. A `uv` that does not run on the machine is no longer picked. A facility block too small to
-  build a venv in (under 4 GB) builds none where its nodes are of an architecture the home has no venv for: it has no
-  steward. A first install's steps in one call (command, upload, command) share one sync-wait; past it the call says
-  that the install is still running, and the next call goes on from there. **On upgrade:** stop, or let idle out, a
-  block that an older version started, before you upgrade. This version does not pick it up again (the text its steward
-  starts from changed), and it bills until it ends. The first install on each facility home builds its venv once more,
-  in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in `~/.hpc-bridge/counterpart/` are not used or
-  removed (an older hpc-bridge on that home may still run from them): delete them by hand once none does.
+  to do are in the job's `steward.log` or output and in `refused.<host>.json` (a swarm's node:
+  `refused.<host>.<node>.json`). In a swarm, such a node's state is `refused`, with the `reason`, in `status("swm-…")`:
+  no worker is given it, a command on it is refused (`node_refused`), and it is billed with its job, counted as `lost`
+  hours. Where it is the lead node the job ends, and the swarm's close says why. A `uv` that does not run on the machine
+  is no longer picked. A facility block too small to build a venv in (under 4 GB) builds none where its nodes are of an
+  architecture the home has no venv for: it has no steward. A first install's steps in one call (command, upload,
+  command) share one sync-wait; past it the call says that the install is still running, and the next call goes on from
+  there. **On upgrade:** stop, or let idle out, a block that an older version started, before you upgrade. This version
+  does not pick it up again (the text its steward starts from changed), and it bills until it ends. The first install on
+  each facility home builds its venv once more, in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in
+  `~/.hpc-bridge/counterpart/` are not used or removed (an older hpc-bridge on that home may still run from them):
+  delete them by hand once none does.
 - **A swarm's node outlives an exchange credential that is refused** (consolidation Stage 10b, PR 2.2b, Gate B; vault
   `Modules/counterpart.md`). When the exchange refused its credential (a token revoked, or replaced by one that lapsed),
   a swarm node's program ended, and its command with it. Now it waits for a newer credential in the facility home and
@@ -66,8 +67,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   no renewal while it waits, so the swarm's dead-man time and its deadline bound the wait as they bound any silence.
   Renewals sent meanwhile count from when it runs again, so a swarm let go of during the wait can last up to one more
   dead-man time, within its deadline. A swarm's nodes also read a rewritten credential without a restart, and Academy's
-  heartbeat is started again after an outage ended it. While a swarm's job runs, the stewards' rotation keeps the
-  facility home's credential fresh for it (stewards on, an SSH route, the login shape up).
+  heartbeat is started again after an outage ended it. While a swarm's job runs, hpc-bridge keeps the facility
+  home's credential fresh for it as it does for stewards, with `HPC_BRIDGE_STEWARDS=0` too: on an SSH route, while the
+  login shape is up, where you gave the exchange consent that stewards ask for. Without that consent a swarm runs on
+  its own sign-in's token, which lasts longer than the swarm.
 - **An exchange credential on a facility home is never replaced by one that expires sooner** (same stage). A facility
   home has one credential file for all of a user's work there, and a swarm submitted by one server could overwrite a
   later-expiring token another server's stewards were using. Every writer now compares the two on the facility, under a
