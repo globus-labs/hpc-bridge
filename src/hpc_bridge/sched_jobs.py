@@ -1181,7 +1181,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
             return JobStatus(phase="needs_confirmation", reason="envelope_exhausted", terms=terms, envelope=info,
                              notice=f"{unreadable_hold(e)} Nothing was submitted.")
         ended_hold = sum(job_hold(j) - float(j.get("charged") or 0.0) for j in led.jobs(envelope_id=e["id"])
-                         if j.get("state") == "ended" or j.get("released_at") is not None)   # (a block let go of)
+                         if j.get("state") == "ended"   # …and a block let go of that nothing has been read of yet
+                         or (j.get("state") == "reserved" and j.get("released_at") is not None))
         ask = ("Ask the user: raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True)) or wait for jobs to "
                "end — never split the work to fit.")
         if ended_hold > 0 and exc.held - ended_hold + exc.need <= exc.cap + 1e-9:

@@ -864,6 +864,24 @@ async def test_a_newer_block_whose_check_is_still_queued_keeps_a_stop_from_down(
     assert (st.status, st.spend_stopped) == ("draining", False), st
 
 
+async def test_a_running_block_let_go_of_is_not_called_an_ended_job(world):  # noqa: F811
+    """A switch without a yes leaves the block running in the session's jobs budget. What it may still bill is no hold
+    that a reading frees, so the refusal of a job there does not say so."""
+    from hpc_bridge.ledger import envelope_hold
+    from tests.test_spend_view import _pilot, _up_on
+
+    app = world.app
+    eid = (await _confirmed(app, envelope={"cap": 9})).envelope.envelope_id
+    await _up_on(world, _pilot(world, ran_s=360))
+    assert (await _block(app, partition="shared", yes=False)).status == "needs_confirmation"
+    await governance.tick(app)
+    for n in range(4):
+        if (out := await _submit(app, command=f"echo {n}")).reason == "envelope_exhausted":
+            break
+    assert [r["state"] for r in _rows(app)] == ["running"] and envelope_hold(batch.ledger_of(app)._con, eid)[0] > 4
+    assert out.reason == "envelope_exhausted" and "ended jobs" not in out.notice, out.notice
+
+
 async def test_a_yes_that_started_nothing_does_not_keep_a_stop_from_down(world, monkeypatch):  # noqa: F811
     """The stop is in its last read; the scheduler refuses the block another call's yes asks for. No block came of it."""
     app = world.app
