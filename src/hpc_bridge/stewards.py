@@ -182,7 +182,8 @@ class Local:
     landed: dict[str, tuple[float | None, str]] = field(default_factory=dict)
     ended: set[str] = field(default_factory=set)
     ending: dict[str, float] = field(default_factory=dict)   # block records a stop is ending → until (monotonic)
-    # rotation (step 6): by endpoint, this process's last write of its facility home's credential (when, its expiry)
+    # rotation (step 6): by endpoint, when this process last wrote its facility home's credential, and until when the
+    # one in place after that is good (`wrote`)
     written: dict[str, tuple[float, float | None]] = field(default_factory=dict)
     rotation: Any = None                                      # the SSH rotation loop's task
     rotating: set[str] = field(default_factory=set)          # facility endpoints with a rotation on its way
@@ -553,39 +554,44 @@ async def _install(app: AppCtx, deadline: float) -> str | None:
 
 
 async def _credential(app: AppCtx, tok: str, *, wait_s: float) -> None:
-    """The token into the facility home's 0600 credential file (node_install.write_credential). Written by every
+    """The token into the facility home's 0600 credential file (node_install.write_credential). Sent by every
     placement, never skipped on this process's memory of an earlier write: the file is ONE per facility home, and a
-    swarm's submit — of this process or of another server on the same facility — writes its own, shorter-lived token
-    into it (swarm_sched.lay_down), which no memory here can see. It costs one function task on the free login shape,
-    and running stewards read a rewritten file again, so each placement refreshes them too. Its expiry goes beside it
-    (credential.exp: a steward never uses one past it). Raises when it was not written. Kept as this process's last
-    write on that home (`Local.written`): what the rotation's clock counts from."""
-    loc = local(app)
-    held = loc.token
+    swarm's submit (swarm_sched.lay_down) or another server on the same facility writes its own token into it. The
+    write keeps one in place that expires later (counterpart.write_secret). It costs one function task on the free
+    login shape, and what runs on the nodes reads a rewritten file again, so each placement refreshes them too. Its
+    expiry goes beside it (credential.exp: no node uses one past it). Raises when it was not written. Until when the
+    home's credential is now good is what the rotation's clock counts from (`wrote`)."""
+    held = local(app).token
     exp = held[1] if held is not None and held[0] == tok else None
-    await asyncio.wait_for(node_install.write_credential(app, tok, exp), wait_s)
+    wrote(app, await asyncio.wait_for(node_install.write_credential(app, tok, exp), wait_s) or exp)
+
+
+def wrote(app: AppCtx, until: float | None) -> None:
+    """This process just wrote the bound endpoint's facility home's credential, or found one there good for longer:
+    the one in place now is good until `until` (None: not known). Kept in `Local.written`, for `rotation_due`."""
     if app.state.endpoint_id:
-        loc.written[app.state.endpoint_id] = (_now(), exp)
+        local(app).written[app.state.endpoint_id] = (_now(), until)
 
 
 # ---- rotation: the facility home's credential rewritten within every 24 h (step 6) ---------------------------------
 #
-# A steward's credential is ONE access token for the exchange, 48 h, with no refresh token on the node. While a record
-# that carries a steward is open (a job, a block, a campaign: its mailbox open), hpc-bridge rewrites the facility home's
-# 0600 credential and its `credential.exp` once the one it last wrote there has less than ROTATE_LEFT_S left — with a
-# fresh 48 h token, every ~20 h — and the running stewards read the rewritten file (counterpart.CredentialWatch); one
-# whose token lapsed meanwhile (a laptop asleep past its life) is refused by the exchange, waits, and goes on as the
-# same agent once the new one is in place (counterpart.serve_steward): silent in between, never `down`. Never a block
-# started, held or extended to rotate:
+# The nodes' credential is ONE access token for the exchange, 48 h, with no refresh token on the node. While a record
+# that carries a steward is open (a job, a block, a campaign: its mailbox open), or a swarm's job is submitted and the
+# swarm not closed, hpc-bridge rewrites the facility home's 0600 credential and its `credential.exp` once the one it
+# last saw there has less than ROTATE_LEFT_S left — with a fresh 48 h token, every ~20 h — and what runs on the nodes
+# reads the rewritten file (counterpart.CredentialWatch); an agent whose token lapsed meanwhile (a laptop asleep past
+# its life) is refused by the exchange, waits, and goes on as the same agent once the new one is in place
+# (counterpart.serve_steward, run_swarm): silent in between, never `down`. Never a block started, held or extended to
+# rotate:
 # - an SSH route: a function task on the free login shape (node_install.write_credential), by this process's loop
-#   (`ensure_rotation`: every ROTATE_TICK_S while a record is open), only while the login shape is up (it never brings
-#   it up);
+#   (`ensure_rotation`: every ROTATE_TICK_S while one of them is open), only while the login shape is up (it never
+#   brings it up);
 # - a facility endpoint (no login shape): a function task to the session's block, riding at most ROTATE_RIDE_S behind
 #   the block's own answer to a command of ours (`rotate_soon`, from commands._dispatch_counted): the block is up then
 #   (it starts none), the task returns at once (it holds none), and the block's idle release moves by those seconds at
 #   most, once a day. A facility POOL sends no task of its own: nothing rotates for it (its `token_short`, `_cover`).
 
-ROTATE_LEFT_S = 28 * 3600.0    # the home's credential is rewritten once the last one written has less than this left
+ROTATE_LEFT_S = 28 * 3600.0    # the home's credential is rewritten once the one last seen there has less than this left
 ROTATE_EVERY_S = 20 * 3600.0   # …or, its expiry unknown, once it is this old: within every 24 h either way
 ROTATE_TICK_S = 900.0          # the SSH rotation loop looks this often
 ROTATE_RIDE_S = 10.0           # a facility rotation goes at most this long after the block answered a command of ours
@@ -594,8 +600,8 @@ ROTATE_SEND_S = 120.0          # the rotation's write, at most
 
 def rotation_due(app: AppCtx, eid: str, now: float | None = None) -> bool:
     """Is endpoint `eid`'s facility home due a new credential: this process wrote none there yet (a restarted server
-    writes at once), or the one it wrote has less than ROTATE_LEFT_S left (its expiry unknown: it is ROTATE_EVERY_S
-    old). The test knob scales both."""
+    writes at once), or the one in place after its last write has less than ROTATE_LEFT_S left (its expiry unknown: it
+    is ROTATE_EVERY_S old). The test knob scales both."""
     got = local(app).written.get(eid)
     if got is None:
         return True
@@ -617,18 +623,26 @@ def _login_up(app: AppCtx, eid: str) -> bool:
             and rt.block.warm_confirmed_at is not None)
 
 
+def _swarm_up(led: Any, eid: str) -> bool:
+    """A swarm of endpoint `eid` has its job submitted and is not closed: its nodes reach the exchange with the facility
+    home's credential too."""
+    return any(r["endpoint_id"] == eid and r["job_id"] not in (None, "submitting")
+               for r in led.swarms(states=("open", "closing")))
+
+
 async def rotate(app: AppCtx) -> str:
     """One look of the SSH rotation (`ensure_rotation`): `none` — nothing to rotate for (stewards off, no endpoint
-    bound, a facility endpoint, no token applies, no record of the bound endpoint with an open mailbox: the loop ends);
-    `fresh` — the credential last written is not due (`rotation_due`); `rotated` — a fresh token written; or why not
-    now (`down`: the login shape is not up; `no_exchange_consent`, `token_short`: no token to write; `failed`): tried
-    again at the next look. Never under app.lock; never raises."""
+    bound, a facility endpoint, no token applies, and on the bound endpoint neither a record with an open mailbox nor a
+    swarm's job: the loop ends); `fresh` — the credential in the home is not due (`rotation_due`); `rotated` — a fresh
+    token sent (one in place good for longer is kept); or why not now (`down`: the login shape is not up;
+    `no_exchange_consent`, `token_short`: no token to write; `failed`): tried again at the next look. Never under
+    app.lock; never raises."""
     eid = app.state.endpoint_id
     if not app.stewards or not eid or not facility_caps(app).has_login_channel or not _needs_token():
         return "none"
     try:
         led = batch.ledger_if_any(app)
-        if led is None or not led.open_steward_records(eid):
+        if led is None or not (led.open_steward_records(eid) or _swarm_up(led, eid)):
             return "none"
     except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing known to rotate for
         return "none"
@@ -657,12 +671,12 @@ def cancel_requested() -> bool:
 
 
 def ensure_rotation(app: AppCtx) -> None:
-    """This process's SSH rotation loop — started by a placement that made a mailbox, and at bind (server
-    connect_facility): `rotate` on every facility of the session, every ROTATE_TICK_S (scaled by the test knob),
-    until each answers `none` (nothing open to rotate for; the next placement starts it again). Stewards off, or
-    `batch_autoloop` off (tests drive `rotate` themselves): never started. Its callers start the telemetry's reads too
-    (`telemetry.ensure_reads`: with telemetry on, every live record's mailbox read once a minute), on the same
-    occasions."""
+    """This process's SSH rotation loop — started by a placement that made a mailbox, by a swarm's submit
+    (swarm_sched), and at bind (server connect_facility): `rotate` on every facility of the session, every
+    ROTATE_TICK_S (scaled by the test knob), until each answers `none` (nothing open to rotate for; the next placement
+    or swarm starts it again). Stewards off, or `batch_autoloop` off (tests drive `rotate` themselves): never started.
+    Its callers start the telemetry's reads too (`telemetry.ensure_reads`: with telemetry on, every live record's
+    mailbox read once a minute), on the same occasions."""
     telemetry.ensure_reads(app)
     if not app.stewards or not app.batch_autoloop:
         return
@@ -730,21 +744,22 @@ async def _rotate_facility(app: AppCtx, shape: str, rt: Any, eid: str, job: str,
         held = local(app).token
         exp = held[1] if held is not None and held[0] == tok else None
         fut = await _send_when_idle(app, shape, rt, job, counterpart.write_secret,
-                                    (f"{node_install.COUNTERPART_DIR}/credential", tok, exp), until,
-                                    keep=f"{eid}/{job}")
+                                    (f"{node_install.COUNTERPART_DIR}/credential", tok, exp,
+                                     await exchange.token_owner(app)), until, keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out
         return "failed"
     if fut is None:
         return "not_sent"
     try:
-        await asyncio.wait_for(asyncio.to_thread(fut.result, ROTATE_SEND_S), ROTATE_SEND_S + 5.0)
+        got = await asyncio.wait_for(asyncio.to_thread(fut.result, ROTATE_SEND_S), ROTATE_SEND_S + 5.0)
     except (TimeoutError, concurrent.futures.TimeoutError):
         return "pending"
     except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
         return "failed"
-    local(app).written[eid] = (_now(), exp)
+    until_t = node_install.good_until(got, exp)
+    local(app).written[eid] = (_now(), until_t)
     if eid in local(app).landed:
-        local(app).landed[eid] = (exp, local(app).landed[eid][1])
+        local(app).landed[eid] = (until_t, local(app).landed[eid][1])
     return "rotated"
 
 
@@ -1474,9 +1489,10 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
             return why
         exp = loc.token[1] if tok is not None and loc.token is not None else None
         cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
+        whose = await exchange.token_owner(app)   # ("" where the login cannot be read: `lay_down`'s own default)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
                                     (node_install.COUNTERPART_DIR, node_install.shipped_files(), tok or "", exp, cmd,
-                                     shipped_sha(), LAID, node_install.venv_tag()),
+                                     shipped_sha(), LAID, node_install.venv_tag(), *([whose] if whose else [])),
                                     time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)
@@ -1490,8 +1506,9 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
     except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
         return "install_failed"
     if isinstance(got, dict) and got.get("install") in ("ready", "started"):
-        loc.landed[eid] = (exp, str(got["install"]))
-        loc.written[eid] = (_now(), exp)   # the rotation counts from it (`rotation_due`)
+        until = node_install.good_until(got, exp)   # (one already there good for longer was kept)
+        loc.landed[eid] = (until, str(got["install"]))
+        loc.written[eid] = (_now(), until)   # the rotation counts from it (`rotation_due`)
         if got["install"] == "ready":
             _mark_home_ready(app, eid)
         return str(got["install"])

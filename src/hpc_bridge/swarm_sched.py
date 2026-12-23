@@ -210,8 +210,11 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     install runs in the swarm's own login session, so another swarm's never holds it up."""
     if (laid := await install(app, ex.url, _submit_session(sid))) is not None:
         return laid
-    if tok:   # written once: the swarm's token outlives the swarm (`_token_for`)
-        await node_install.write_credential(app, tok)
+    if tok:   # it outlives the swarm (`_token_for`), and so does one kept in its place, which expires later
+        from . import stewards
+
+        _, exp = _led(app).swarm_exchange_token(sid) or (None, None)
+        stewards.wrote(app, await node_install.write_credential(app, tok, exp))
     return None
 
 
@@ -912,6 +915,9 @@ async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, en
         return SubmitResult(_job_info(led, led.swarm(sid) or now_row), "closed", (
             f"Swarm {sid} closed while its job {native} was being submitted ({now_row.get('close_reason') or 'closed'})"
             f": {line or f'`{w2} {native}` could not be sent yet (hpc-bridge sends it on its next look)'}."))
+    from . import stewards
+
+    stewards.ensure_rotation(app)   # its nodes' credential rewritten while it runs
     return SubmitResult(_job_info(led, now_row))
 
 

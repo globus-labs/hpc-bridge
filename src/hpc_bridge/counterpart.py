@@ -103,6 +103,7 @@ EXIT_EMPTY_S = 2.0         # an exit_code file still empty this long is unreadab
 CRED_POLL_S = 2.0          # how often it looks at the credential file (A7), and at Academy's heartbeat task (#343)
 CRED_MIN_LEFT_S = 60.0     # a credential whose stated expiry (credential.exp) is nearer than this is not usable
 CRED_EXP = ".exp"          # beside the credential: its expiry (epoch seconds), when the writer knew it; never secret
+CRED_FOR = ".for"          # …and whose it is, or `refused` (`write_secret`, `mark_refused`): a writer's to read
 END_DELAY_S = 0.2         # end(): its answer first, then its own job's cancel this much later
 WALLTIME_SLACK_S = 5.0     # a SIGTERM at or after its end time less this is the walltime's
 RESEND_S = 10.0            # a `started` or `exit` that did not go is sent again for this long
@@ -2275,16 +2276,24 @@ def usable_credential(path: str, now: float | None = None, *, need_exp: bool = F
     """`read_credential`'s token, unless the expiry its writer stated beside it (`<path>.exp`, epoch seconds) is past or
     nearer than CRED_MIN_LEFT_S: a stale one left on a facility home by an earlier session is not used (it would only be
     refused by the exchange). No expiry stated, or one that cannot be read: usable (try) — unless `need_exp` (a facility
-    block's steward, `--cred-wait-s`): then a credential of unknown age is not usable, and is waited past."""
+    block's steward, `--cred-wait-s`): then a credential of unknown age is not usable, and is waited past. The token is
+    read again after its expiry: one rewritten in between is read anew, never taken with another's expiry."""
     tok = read_credential(path)
-    if tok is None:
-        return None
-    try:
-        with open(path + CRED_EXP) as fh:
-            exp = float(fh.read().strip())
-    except (OSError, ValueError):
-        return None if need_exp else tok
-    return tok if exp - (time.time() if now is None else now) >= CRED_MIN_LEFT_S else None
+    while tok is not None:
+        exp: float | None = None
+        try:
+            with open(path + CRED_EXP) as fh:
+                exp = float(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+        again = read_credential(path)
+        if again != tok:
+            tok = again
+            continue
+        if exp is None:
+            return None if need_exp else tok
+        return tok if exp - (time.time() if now is None else now) >= CRED_MIN_LEFT_S else None
+    return None
 
 
 # ---- the logs never hold a secret ----------------------------------------------------------------------------------
@@ -2356,52 +2365,165 @@ def redact_logs() -> None:
             h.addFilter(Redact())
 
 
-def write_secret(rel: str, text: str, expires_at: float | None = None) -> dict[str, str]:
-    """Write `text` to ~/`rel`: its directory 0700, the file 0600 (sent to the login node as a function task, so the
-    text is in no shell's command line). Returns where, never the text. Self-contained — its import inside — because
-    it is sent as its SOURCE (hpc_bridge.runner.GlobusRunner.submit_function), the text as its argument: the endpoint
-    has no hpc_bridge to import it from. Written whole beside it, then put in its place (os.replace): a steward reading
-    it every 2 s never finds it empty or half written. Then its expiry beside it, `<rel>.exp` (epoch seconds, when
-    `expires_at` is known; else an earlier one removed): written after the secret, so a reader never takes an old
-    secret for a new expiry (counterpart.usable_credential)."""
+def lock_credential(path: str, wait_s: float = 10.0) -> int | None:
+    """The credential file at `path` taken for one writer: an exclusive `flock` on `<path>.lock` beside it, a file that
+    is there only while one holds it (so one just locked is taken only if it is still the one in the directory).
+    Returns its descriptor, for `unlock_credential`. None: a lock that another writer still holds after `wait_s`, or
+    that the filesystem refuses, is gone on without; the write is as whole, and only two writers at the very same
+    moment may then each compare with what the other is about to replace. Self-contained: it is sent with
+    `write_secret`."""
+    import errno
+    import fcntl
+    import os
+    import time
+
+    lock, until = path + ".lock", time.monotonic() + wait_s
+    while True:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.path.samestat(os.fstat(fd), os.stat(lock)):
+                return fd
+        except (BlockingIOError, FileNotFoundError):   # another writer's; or let go of since it was opened
+            pass
+        except OSError as exc:
+            if exc.errno != errno.ESTALE:              # (NFS: let go of since) else: no locks on this filesystem
+                until = 0.0
+        os.close(fd)
+        if time.monotonic() >= until:
+            return None
+        time.sleep(0.05)
+
+
+def unlock_credential(path: str, lock: int | None) -> None:
+    """Lets go of what `lock_credential` returned for `path`. Self-contained: it is sent with `write_secret`."""
     import os
 
+    if lock is not None:
+        try:
+            os.unlink(path + ".lock")   # (while it is still held: whoever waits for it opens it again)
+        finally:
+            os.close(lock)
+
+
+def write_secret(rel: str, text: str, expires_at: float | None = None, whose: str = "") -> dict[str, str]:
+    """The facility home's exchange credential, `text`, into ~/`rel` (0600, its directory 0700) — unless the one there
+    is the same user's and expires later. The file is ONE per facility home and has several writers (a swarm's submit,
+    a steward's placement, the rotation, other hpc-bridge processes), so each compares and writes under one lock
+    (`lock_credential`), and a token never takes the place of one that outlives it.
+
+    Beside it: `<rel>.exp`, its expiry (`expires_at`, epoch seconds; none when it is not known), and `<rel>.for`, whose
+    it is (`whose`: the Globus identity and the exchange, hpc_bridge.exchange.token_owner; `refused`: `mark_refused`).
+
+    The one in place is KEPT when its stated expiry is later than the new one's, and:
+    - it can be used: private, not blank, not within a minute of its expiry (`usable_credential`). One with no expiry
+      stated, or none that can be read, is written over;
+    - it is for the same identity on the same exchange, as far as both are known: another's says nothing about this
+      one, however long it lives;
+    - the exchange has not refused it.
+    A new one whose expiry is not known is taken as good for an hour: written unless the one in place has longer, so a
+    home is never left with a credential that is about to lapse.
+
+    Each file is written whole and renamed into place, the expiry taken away first and written last: a token never
+    stands beside another's expiry, and a write cut short leaves one with no expiry, which the next writes over.
+    Returns where, and for one kept `kept` ("newer") and `expires` (its expiry); never a token.
+
+    A function task: it is sent as its SOURCE, after the lock's two (hpc_bridge.runner.function_source), the token
+    as its argument: in no shell's command line, and the endpoint has no hpc_bridge to import it from. So its imports
+    and its constants are inside."""
+    import os
+    import tempfile
+    import time
+
+    USABLE_S, UNKNOWN_S = 60.0, 3600.0   # (CRED_MIN_LEFT_S; what an expiry not known is taken as)
     path = os.path.join(os.path.expanduser("~"), rel)
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
-    exp = None if expires_at is None else repr(float(expires_at))
-    for target, body in ((path, text.strip()), (path + ".exp", exp)):
-        if body is None:
-            try:
-                os.remove(target)
-            except FileNotFoundError:
-                pass
-            continue
-        tmp = f"{target}.{os.getpid()}.new"   # in the same 0700 directory: no one else can put anything there
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    staged = os.path.join(d, "staged")   # where there is one, what a killed task leaves is pruned (node_install)
+    beside = staged if os.path.isdir(staged) else d
+
+    def read(suffix: str) -> str:
         try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, (body + "\n").encode())
-        finally:
-            os.close(fd)
-        os.replace(tmp, target)
+            with open(path + suffix) as fh:
+                return fh.read().strip()
+        except (OSError, ValueError):
+            return ""
+
+    def put(suffix: str, body: str) -> None:
+        if not body:
+            if os.path.lexists(path + suffix):
+                os.remove(path + suffix)
+            return
+        fd, tmp = tempfile.mkstemp(prefix="new.", dir=beside)   # (0600)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(body + "\n")
+            os.replace(tmp, path + suffix)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+
+    def in_place_until() -> float:
+        """The expiry of the one in place, where a reader would use it and this one may be compared with it; else 0."""
+        try:
+            st = os.stat(path)
+            until = float(read(".exp"))
+        except (OSError, ValueError):
+            return 0.0
+        was = read(".for")
+        same = was != "refused" and (not was or not whose or was == whose)
+        private = st.st_uid == os.getuid() and not st.st_mode & 0o077
+        return until if same and private and read("") and until - time.time() >= USABLE_S else 0.0
+
+    lock = lock_credential(path)
+    try:
+        there = in_place_until()
+        if there > (time.time() + UNKNOWN_S if expires_at is None else float(expires_at)):
+            return {"path": path, "mode": "0600", "kept": "newer", "expires": repr(there)}
+        put(".exp", "")
+        put(".for", whose)
+        put("", text.strip())
+        put(".exp", "" if expires_at is None else repr(float(expires_at)))
+    finally:
+        unlock_credential(path, lock)
     return {"path": path, "mode": "0600"}
 
 
+# what goes before it when it is sent (hpc_bridge.runner.function_source)
+write_secret.sent_with = (lock_credential, unlock_credential)   # type: ignore[attr-defined]
+
+
+def mark_refused(path: str, rejected: str | None) -> None:
+    """The exchange refused the credential at `path`, sent as the header `rejected`: said beside it (`<path>.for`), so
+    that the next one written takes its place whatever the two expiries (`write_secret`). Nothing is done where another
+    has been written since."""
+    if rejected is None or f"Bearer {read_credential(path)}" != rejected:
+        return
+    lock = lock_credential(path)
+    try:
+        if f"Bearer {read_credential(path)}" == rejected:   # (still, now that no one else writes)
+            tmp = f"{path}{CRED_FOR}.{os.getpid()}.new"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                fh.write("refused\n")
+            os.replace(tmp, path + CRED_FOR)
+    finally:
+        unlock_credential(path, lock)
+
+
 def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: float | None = None, cmd: str = "",
-             sha: str = "", laid: str = "", tag: str = "") -> dict[str, str]:
-    """What the node program needs on the facility home, by ONE function task, sent as its SOURCE
-    (runner.submit_function): `files` and the token are its arguments, never in a shell's text, an environment variable
-    or the config. The login shape sends it the files alone (hpc_bridge.node_install.upload, before the install's own
-    command); a facility endpoint's block, which has no login shape, sends the whole of it, by the one task the user's
-    yes covers (hpc_bridge.stewards.lay_down_soon):
+             sha: str = "", laid: str = "", tag: str = "", whose: str = "") -> dict[str, str]:
+    """What the node program needs on the facility home, by ONE function task, sent as its SOURCE, with
+    `write_secret`'s (runner.function_source): `files` and the token are its arguments, never in a shell's text, an
+    environment variable or the config. The login shape sends it the files alone (hpc_bridge.node_install.upload,
+    before the install's own command); a facility endpoint's block, which has no login shape, sends the whole of it, by
+    the one task the user's yes covers (hpc_bridge.stewards.lay_down_soon):
     - `files` ({"<sha256>-<name>": the file, gzip-compressed}: hpc_bridge.node_install.shipped_files) staged in
       ~/`rel`/staged for the install to put in place, each under the sha256 of what it holds, so two hpc-bridge
       versions never cross files. One already there and whole is only marked used (its time: the install prunes what
       is not); one that did not arrive whole raises, and nothing is staged under its name;
-    - the exchange token (`text`) into ~/`rel`/credential, its expiry beside it (credential.exp; `write_secret`'s
-      rules, written out here: the function goes alone). "": no token (an exchange of the user's own with no auth);
+    - the exchange token (`text`; `expires_at`, `whose`) into ~/`rel`/credential, by `write_secret`: one there that
+      expires later is kept. "": no token (an exchange of the user's own with no auth);
     - the node program's install (`cmd`: hpc_bridge.node_install.install_cmd, python=True; "": none, and the task ends
       here) STARTED in the background, its output in install.log, and not waited for: the task returns at once, so it
       holds a worker for a moment only. The install runs as a child of this worker, so it ends with the block at the
@@ -2413,7 +2535,8 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
       a facility pool block's steward waits for (a pool sends no task of its own). Nothing here costs the payload a
       worker. A job directory the worker cannot name (neither variable set), or not there, gets none: no steward.
     Every file is 0600 in a 0700 directory, written whole beside its place and then renamed into it: a reader never
-    finds one empty or half written. Returns what it did (`install`: "ready" — this node's architecture's venv was
+    finds one empty or half written. Returns what it did (`credential`: its mode; `kept` and `expires` where the one in
+    place was kept, as `write_secret` says; `install`: "ready" — this node's architecture's venv was
     there already, its `.ready` marker saying it was built for `tag`, the server's node_install.venv_tag(); any other
     is built again by the install — or "started"; `laid`: the marker's job, or "" when none will be written), never
     the token."""
@@ -2459,13 +2582,9 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
         put(path, body)
     out = {"dir": d}
     if text:
-        path = os.path.join(d, "credential")
-        put(path, (text.strip() + "\n").encode())
-        if expires_at is not None:
-            put(path + ".exp", f"{float(expires_at)!r}\n".encode())
-        elif os.path.lexists(path + ".exp"):
-            os.remove(path + ".exp")
-        out["credential"] = "0600"
+        wrote = write_secret(f"{rel}/credential", text, expires_at, whose)
+        out["credential"] = wrote["mode"]
+        out.update({k: wrote[k] for k in ("kept", "expires") if k in wrote})
     if not cmd:
         return out
     venv = os.path.join(d, os.uname().machine, "venv")
@@ -2495,6 +2614,9 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
     out["laid"] = job if named else ""
     out["install"] = "ready" if ready else "started"
     return out
+
+
+lay_down.sent_with = (lock_credential, unlock_credential, write_secret)   # type: ignore[attr-defined]
 
 
 # ---- the exchange's listen stream, guarded against a cut or a stall (both ends: here and hpc_bridge.exchange) -------

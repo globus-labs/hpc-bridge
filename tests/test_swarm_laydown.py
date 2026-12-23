@@ -18,6 +18,8 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 (e) the files the install puts in place go by a function task of their own, only when it answers that they are not on
     the facility home (HPCB_CP_NEEDS_FILES): a first install is the command, the upload, the command; a ready home is
     one command. An upload that fails, or is still running, or lands in another home, leaves the swarm open.
+(f) the credential the submit writes goes with its expiry, never in place of one that expires later, and the submit
+    starts the rotation of the home's credential, which counts a running swarm like an open steward.
 (a)-(d) are about the command alone: their facility home has the files already (`_confirmed`).
 """
 from __future__ import annotations
@@ -262,3 +264,61 @@ async def test_a_swarm_whose_nodes_have_no_venv_closes_with_both_architectures_n
     row = _ledger().swarm(sid)
     assert row["state"] == "closed", row
     assert f"is {node_home.ARCH}" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row
+
+
+# ---- (f): the credential, and its rotation while the swarm runs ----------------------------------------------------------
+
+async def test_a_swarms_submit_writes_its_credential_with_its_expiry_and_starts_the_rotation(tmp_path, monkeypatch):
+    from hpc_bridge import node_install, stewards
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.stewards = True
+    started: list[str] = []
+    monkeypatch.setattr(stewards, "ensure_rotation", lambda app: started.append(app.state.endpoint_id))
+    sid = (await _open(w, g)).swarm.swarm_id
+    tok, exp = _ledger().swarm_exchange_token(sid)
+    (args,) = [a for name, a, _kw in w.login.functions if name == "write_secret"]
+    assert args[:3] == (f"{node_install.COUNTERPART_DIR}/credential", tok, exp) and exp is not None
+    assert (counterpart_dir(w) / "credential.exp").read_text().strip() == repr(exp)
+    eid = w.app.state.endpoint_id
+    assert stewards.local(w.app).written[eid][1] == exp and not stewards.rotation_due(w.app, eid)
+    assert started == [eid]
+
+
+async def test_a_swarms_submit_keeps_a_credential_in_the_home_that_expires_later(tmp_path, monkeypatch):
+    """Its own token outlives it, and so does the later one kept: the nodes run on either."""
+    import time
+
+    from hpc_bridge import node_install, stewards
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    later = time.time() + 400 * 3600.0
+    await node_install.write_credential(w.app, "a-later-one", later)
+    out = await _open(w, g)
+    assert out.job is not None, out
+    assert (counterpart_dir(w) / "credential").read_text() == "a-later-one\n"
+    assert stewards.local(w.app).written[w.app.state.endpoint_id][1] == later
+
+
+async def test_a_running_swarm_alone_keeps_the_rotation_going_until_it_is_closed(tmp_path, monkeypatch):
+    from hpc_bridge import stewards, warmth
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.stewards = True
+    sid = (await _open(w, g)).swarm.swarm_id
+    eid = w.app.state.endpoint_id
+    stewards.hand_token(w.app, "a-fresh-one", 4_000_000_000.0)
+    warmth._runner_for(w.app, "login")
+    monkeypatch.setattr(stewards, "_login_up", lambda app, eid: True)
+    assert _ledger().open_steward_records(eid) == []                 # no steward: the swarm alone
+    assert await stewards.rotate(w.app) == "fresh"
+    stewards.local(w.app).written[eid] = (0.0, 0.0)                    # due
+    assert await stewards.rotate(w.app) == "rotated"
+    assert (counterpart_dir(w) / "credential").read_text() == "a-fresh-one\n"
+    assert stewards.local(w.app).written[eid][1] == 4_000_000_000.0
+    _ledger().update_swarm(sid, state="closed")
+    stewards.local(w.app).written[eid] = (0.0, 0.0)
+    assert await stewards.rotate(w.app) == "none"                      # nothing left to rotate for

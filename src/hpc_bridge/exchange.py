@@ -174,6 +174,16 @@ class Exchange(Protocol):
         ...
 
 
+async def token_owner(app: AppCtx) -> str:
+    """Whose exchange token hpc-bridge writes on a facility home, as the file beside it says (`credential.for`:
+    counterpart.write_secret): the Globus identity of its login — the only one whose tokens it uses, a swarm's checked
+    against it at the sign-in — and the exchange. "" when the identity cannot be read."""
+    from . import login
+
+    who = await asyncio.to_thread(login.login_identity)
+    return f"{who} {exchange_of(app).url}" if who else ""
+
+
 TOKEN_MARGIN_S = 3600.0   # a token that expires within this is replaced by a longer one, where this process has one
 
 

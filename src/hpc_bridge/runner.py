@@ -774,6 +774,16 @@ def _int_or_none(v: str | None) -> int | None:
         return None
 
 
+def function_source(fn: Any) -> str:
+    """`fn` as it is sent (`GlobusRunner.submit_function`): its source, after that of each function it calls that is
+    not its own — the ones it names itself, `fn.sent_with` (counterpart.write_secret). The endpoint execs the whole in
+    one namespace, then calls `fn`."""
+    import inspect
+    import textwrap
+
+    return "\n\n".join(textwrap.dedent(inspect.getsource(f)) for f in (*getattr(fn, "sent_with", ()), fn))
+
+
 class GlobusRunner:
     """Dispatches shell commands to a Globus Compute endpoint via a long-lived Executor.
 
@@ -1105,7 +1115,8 @@ class GlobusRunner:
         endpoint reads the strategy from the payload's header and execs the source) — never as pickled code: dill
         cannot pickle a function's code on Python 3.14 (PR #266's CI), a module's function would go by reference (the
         endpoint has no hpc_bridge), and source survives a laptop and an endpoint on different Python versions. So `fn`
-        must be self-contained: its imports in its body, no module globals. Its arguments go as data, as any task's."""
+        must be self-contained: its imports in its body, no module globals but the functions it says it is sent with
+        (`function_source`). Its arguments go as data, as any task's."""
         fid = self.prepare_function(fn)
         return self._tag(self.executor().submit_to_registered_function(fid, args=args))
 
@@ -1113,10 +1124,7 @@ class GlobusRunner:
         """`fn`'s source registered with the service, once per runner (kept): the web call `submit_function` would
         otherwise make first. Done off app.lock by a caller that then submits under it (stewards._send_when_idle), so
         the submit itself is only the SDK's enqueue."""
-        import inspect
-        import textwrap
-
-        source = textwrap.dedent(inspect.getsource(fn))
+        source = function_source(fn)
         ex = self.executor(swap=False)   # off the loop: a swap is the loop's alone (review round 1, #7)
         if (fid := self._source_ids.get(source)) is None:
             fid = self._source_ids[source] = ex.register_source_code(source, fn.__name__)
@@ -1124,10 +1132,7 @@ class GlobusRunner:
 
     def prepared(self, fn: Any) -> bool:
         """`fn`'s source is registered already (`prepare_function`): its submit makes no web call."""
-        import inspect
-        import textwrap
-
-        return self._ex is not None and textwrap.dedent(inspect.getsource(fn)) in self._source_ids
+        return self._ex is not None and function_source(fn) in self._source_ids
 
     async def run(self, command: str):
         return await wait_result(self.submit(command), self.timeout)

@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import inspect
 import json
 import re
 import subprocess
@@ -43,6 +42,7 @@ import uuid
 from types import SimpleNamespace
 
 from hpc_bridge import counterpart, node_install, sched_jobs
+from hpc_bridge.runner import function_source
 
 USER = "hpcbridge-test-07"
 HOME = f"/home/{USER}"
@@ -121,7 +121,7 @@ def log(msg: str) -> None:
 def upload_program() -> str:
     """The install's upload as a Python program: the product's own writer, as its source, called with the shipped files.
     Run from stdin, as a function task's arguments are data: no argument limit bounds the node program's size."""
-    return (f"from __future__ import annotations\n{inspect.getsource(counterpart.lay_down)}\n"
+    return (f"from __future__ import annotations\n{function_source(counterpart.lay_down)}\n"
             f"lay_down({node_install.COUNTERPART_DIR!r}, {node_install.shipped_files()!r})\n")
 
 
