@@ -476,7 +476,7 @@ async def _batch_reaped_by_a_refusal():
     assert rt.block.job == "101"
     out = await _start(app, n=2)
     assert len(runner.futures) == 2 and rt.batch_inflight == 2
-    guard = app.batches[out.batch_id].guards[(0, 1)]
+    guard = app.batches[out.batch_id].sent["0.1"].note.guard
     runner.futures[0].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 102\n"))
     await batch.tick(app, out.batch_id)
     assert rt.reap.why is not None and rt.batch_inflight == 1    # its last check, still job 101's, refreshed by no one
@@ -556,7 +556,7 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
 
 async def _let_go_world(monkeypatch):
     """A confirmed batch block runs two rows, and another server takes the batch's lease: this one lets the run go
-    (batch._let_go) with both rows still running on the endpoint. Returns (app, rt, runner)."""
+    (`live_work.let_go`) with both rows still running on the endpoint. Returns (app, rt, runner)."""
     from hpc_bridge import batch, ledger_session
     from tests.test_batch_phase1 import _batch_app, _start
 
@@ -884,7 +884,7 @@ async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_
     app, rt, runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
-    guard = app.batches[out.batch_id].guards[(0, 1)]
+    guard = app.batches[out.batch_id].sent["0.1"].note.guard
     async with app.lock:
         warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
     ok, runner._canary = runner._canary, _TIMEOUT
@@ -959,10 +959,9 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
     assert rt.block.job == "101"
     out = await _start(app, n=6)   # (a backlog stays: the batch pauses rather than ends)
     run = app.batches[out.batch_id]
-    run.sent_block.clear()   # as a dead server's rows: no block record of theirs in this process…
-    run.sent_job.clear()     # …and their job read from the ledger's record
+    run.sent.clear()   # as a dead server's rows: nothing of theirs in this process, their job read from the ledger's
     if stale:
-        run.block_job = "099"
+        run.backend.block_job = "099"
     app.ledger._con.execute("update task set sent_job = '101', admitted_at = admitted_at - 600 where batch_id = ? "
                             "and state = 'in_flight'", (out.batch_id,))
     await batch.tick(app, out.batch_id)

@@ -114,7 +114,7 @@ class Block:
 
 @dataclass
 class LetGoRow:
-    """A batch row of ours still out on the endpoint when another server took its batch's lease (batch._let_go): the
+    """A batch row of ours still out on the endpoint when another server took its batch's lease (live_work.let_go): the
     lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
     block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
     (warmth._no_idle_block) until it ends: its own future resolves, or the ledger's row for its attempt is settled
@@ -122,7 +122,7 @@ class LetGoRow:
     (review round 4 of the spend clock, N8)."""
 
     block: Block = field(repr=False, compare=False)
-    future: Future[Any] = field(repr=False, compare=False)
+    future: Any = field(repr=False, compare=False)   # its handle (`pool_backend.Handle`)
     endpoint_id: str | None = None
     batch_id: str = ""
     index: int = 0
@@ -621,7 +621,7 @@ class SentCheck:
     what: Literal["check", "command", "row"] = "check"
     # a command's: past this (wall clock: its ceiling — it is killed at its walltime once running — plus the grace a
     # queued one gets) it can no longer make a stop refuse; a batch row's: past this a stop no longer waits for it
-    # (batch.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
+    # (session_block.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
     ceiling_at: float | None = None
     # the key of its row on disk when it has no task id (read back from a record: the submit's row, written before the
     # service answered with an id)

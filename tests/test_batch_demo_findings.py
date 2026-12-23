@@ -19,8 +19,9 @@ import time
 
 import pytest
 
-from hpc_bridge import pool_backend, row_engine
+from hpc_bridge import pool_backend, row_engine, session_block
 from hpc_bridge.ledger import HOLDING
+from tests.support.clocks import batch_clock
 from tests.support.runners import _Res
 from tests.test_batch_phase1 import _add, _batch_app, _ledger, _ok_report, _owner, _start
 from tests.test_batch_phase2a import _BASH, _confirmed, _hand_script, _submit, world
@@ -269,9 +270,9 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     from hpc_bridge import batch, ledger_session, server
 
     async def no_marker(*_a, **_k):
-        return True, ""
+        return None
 
-    monkeypatch.setattr(batch, "write_cancel_marker", no_marker)
+    monkeypatch.setattr(session_block.SessionBlock, "stop_rows", no_marker)
     app, rt, runner = await _batch_app(workers=2, mep=True)              # a window of 1
     runner.fail_submit_of = {0}
     first = await _start(app, n=1)
@@ -294,7 +295,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     assert "1 of them of unknown fate" in said and "frees only when its result arrives" in said, said
     assert "cancel('<id>', 'abort')" not in said, said
     later = time.time() + 60 + batch.HOLD_MARGIN_S + 1                   # task_walltime_s 60 past its submit
-    monkeypatch.setattr(batch, "_now", lambda: later)
+    batch_clock(monkeypatch, lambda: later)
     await batch.tick(app2, second.batch_id)
     led = ledger_session.ledger_of(app2)
     assert led.counts(second.batch_id)["in_flight"] == 0                  # no evidence yet: still held, still named
@@ -548,9 +549,9 @@ async def test_r1_4_wait_s_ends_once_a_cancelled_batch_has_nothing_left_out(monk
     from hpc_bridge import batch, server
 
     async def marker_written(*_a, **_k):
-        return True, ""
+        return None
 
-    monkeypatch.setattr(batch, "write_cancel_marker", marker_written)
+    monkeypatch.setattr(session_block.SessionBlock, "stop_rows", marker_written)
     app, _rt, runner = await _batch_app(workers=3)                       # a window of 2
     out = await _start(app, n=6)
     c = await server._cancel(app, out.batch_id, mode)

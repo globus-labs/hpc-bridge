@@ -138,7 +138,7 @@ class FacilityContext:
     # them: the dispatch's command is on the endpoint, so a stop must still see it — while that endpoint is the bound
     # one (warmth._retain_inflight; calls._block_work).
     released_inflight: list[ShapeRuntime] = field(default_factory=list)
-    # Rows of batches another server took over, still out (batch._let_go; pruned once ended: warmth._let_go_out).
+    # Rows of batches another server took over, still out (live_work.let_go; pruned once ended: warmth._let_go_out).
     let_go_rows: list[LetGoRow] = field(default_factory=list)
     # Blocks let go of while D9's clock ran on them, still counted (warmth._leave_block, _settle_left_behind): in the
     # session's spend (cost._total_session_spend) until their earlier work ends and their idle bound after it passes.
@@ -229,9 +229,10 @@ class FacilityContext:
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # every block derived from a batch's rows whose terms an answer of THIS process quoted (`batch._quote_key`: the
-    # facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a new
-    # sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had shown.
+    # every block derived from a batch's rows whose terms an answer of THIS process quoted (`session_block.quote_key`:
+    # the facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a
+    # new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had
+    # shown.
     # Cleared by a re-bind or a teardown (`warmth._drop_all_shapes`) and by any switch of the terms (`warmth._repoint`):
     # a quote is for the terms it showed (round 3); a stop keeps them, as it keeps `compute_choice`
     batch_quoted: set[Any] = field(default_factory=set)

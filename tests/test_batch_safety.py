@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import row_engine
+from tests.support.clocks import batch_clock
 from tests.test_batch_phase1 import _BASH, _batch_app, _BatchRunner, _ok_report, _owner, _row_of, _start
 
 # ---- #15 (C1): the template lint --------------------------------------------------------------------------------------
@@ -334,7 +335,7 @@ async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime()
     sent_before = len(runner.futures)
     await batch.tick(app, out.batch_id)
     run = app.batches[out.batch_id]
-    assert run.remaining() is not None and run.remaining() < 60, run.remaining()
+    assert run.backend.remaining() is not None and run.backend.remaining() < 60, run.backend.remaining()
     assert len(runner.futures) == sent_before, "a row was admitted into a block that is ending"
 
 
@@ -353,7 +354,7 @@ async def test_c2_a_fresh_result_still_admits_and_a_worker_clock_ahead_adds_no_t
     runner.futures[0].finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
     sent_before = len(runner.futures)
     await batch.tick(app, out.batch_id)
-    left = app.batches[out.batch_id].remaining()
+    left = app.batches[out.batch_id].backend.remaining()
     assert left is not None and 890 <= left <= 900, left
     assert len(runner.futures) == sent_before + 1                    # the next row went out
 
@@ -391,7 +392,7 @@ async def test_c4_a_non_idempotent_row_in_an_unrecorded_group_never_runs_twice()
     await batch.tick(app, out.batch_id)                               # G1 on the record
     r2 = _BatchRunner(canary=None)                                    # the rebuilt runner: group G2
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
-    app.batches[out.batch_id].runner = None                           # as _runner_broken leaves it
+    app.batches[out.batch_id].backend.runner = None                           # as _runner_broken leaves it
     r1.futures[0].finish(_ok_report(0))
     await batch.tick(app, out.batch_id)                               # row 0 settles; row 2 goes out on runner 2
     assert len(r2.futures) == 1, len(r2.futures)
@@ -429,7 +430,7 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
     await batch.tick(app, out.batch_id)
     r2 = _BatchRunner(canary=None)                                     # a rebuilt runner: a group no record names
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
-    app.batches[out.batch_id].runner = None
+    app.batches[out.batch_id].backend.runner = None
     r1.futures[0].finish(_ok_report(0))
     await batch.tick(app, out.batch_id)
     tid1 = r1.futures[1].task_id
@@ -452,7 +453,7 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
                 f.finish(_ok_report(3))
         await batch.tick(app2, out.batch_id)
     real = batch._now
-    monkeypatch.setattr(batch, "_now", lambda: real() + 3600)          # an hour on: presumed, had it stayed in flight
+    batch_clock(monkeypatch, lambda: real() + 3600)          # an hour on: presumed, had it stayed in flight
     for _ in range(3):
         await batch.tick(app2, out.batch_id)
     st = await server._status(app2, out.batch_id, detail="page")

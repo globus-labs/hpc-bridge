@@ -142,8 +142,8 @@ class Answer:
     """What came back of one task. `reports`: the rows that ran. `unstarted`: the rows it never started, which go back
     to the backlog unrun. `refused`: it reached a block it was not sent to and ran nothing. `error`: the service's own
     word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a task that is one
-    row's command gave, as (exit code, stdout, stderr), for an answer that carries no report. `pause`: what the answer
-    means for admission, once its rows are settled."""
+    row's command gave, as (exit code, stdout, stderr). `pause`: what the answer means for admission, once its rows
+    are settled."""
 
     reports: list[TaskReport] = field(default_factory=list)
     unstarted: list[int] = field(default_factory=list)

@@ -45,7 +45,7 @@ async def test_1_a_running_batch_never_sends_a_row_to_a_block_that_became_held()
     assert len(runner.commands) == sent and runner.canaries == checks, "a row or a check went to the held block"
     assert "Paused: the compute block is held" in (st.notice or ""), (st.phase, st.notice)
     # the cancel marker is a task to the block too: refused while it is held
-    assert "held" in (batch._marker_block_why_not(app, run) or "")
+    assert "held" in (run.backend._marker_block_why_not(app) or "")
 
 
 async def test_2_a_later_server_on_a_facility_endpoint_names_a_held_request_and_asks_first(monkeypatch):

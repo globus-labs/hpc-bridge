@@ -275,8 +275,9 @@ async def test_a_batchs_confirmed_block_bills_until_its_end_and_the_allowance():
     app, _rt, _runner = await _batch_app()
     out = await _start(app, n=2)
     run = app.batches[out.batch_id]
-    run.block_end_at = end = batch._now() + 600
-    mine = next(b for b in batch._blocks_left(app, run) if "stop_endpoint() releases it" in b.how_to_end)
+    run.backend.block_end_at = end = batch._now() + 600
+    left = run.backend.blocks_left(app, run, app.ledger.batch(out.batch_id))
+    mine = next(b for b in left if "stop_endpoint() releases it" in b.how_to_end)
     assert abs(_epoch(mine.bill_until) - (end + resources.CHARGE_ALLOWANCE_S)) <= 1.0, mine
 
 
@@ -289,7 +290,7 @@ async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_al
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
     before = batch._now()
     await batch.tick(app, out.batch_id)
-    (_job, end), = run.switched_left
+    (_job, end), = run.backend.switched_left
     assert end >= before + 60 + 180 - 1, (end - before)      # its ~70 s left and the 3 min, as the bank counts it
 
 

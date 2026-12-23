@@ -1,13 +1,9 @@
 """Batch phase 1 (vault `Planned/Batch and swarm execution.md` §10): many independent tasks fanned out and collected
 through the session's ONE confirmed compute block, instead of an agent looping run_shell.
 
-- **The window.** At most `capacity` tasks are out at once: the block's workers less one kept for interactive work
-  (`max(1, workers - 1)`; an unknown count is 1 until a result reports PARSL_WORKER_COUNT). Nothing is retried or
-  refilled on a mere presumption of loss, so the window never overfills the interchange.
-- **The admission gate.** A task is admitted only while the block's remaining walltime, read from INSIDE the block (the
-  canary and every result: SLURM_JOB_END_TIME, `squeue %L`, PBS stime + walltime), is at least task_walltime_s + the
-  margin; unknown admits nothing. Past it the batch pauses at needs_confirmation: a task admitted as the block ends
-  waits at the interchange, and parsl starts a block nobody confirmed (#204's pattern).
+- **The block** the rows ride is a backend's (`session_block`, behind `pool_backend.RowBackend`): what may go out now,
+  how a row is sent and read, what became of one with no answer. It answers; every settlement and every pause is made
+  here. Nothing is retried or refilled on a mere presumption of loss, so the window never overfills the interchange.
 - **No new spend semantics.** The batch rides the block the user confirmed (ensure_endpoint_up's floor, or
   run_batch(confirm_spend=True), the same floor). A block that ends, a reap, a stop or a server restart pauses the
   batch at needs_confirmation; only run_batch(batch_id=…, confirm_spend=True) resumes it. A plain status never does.
@@ -16,43 +12,31 @@ through the session's ONE confirmed compute block, instead of an agent looping r
 - **One row** — its template, the wrapper it runs on its worker and its one result line — is `row_engine`'s, shared
   with campaign pools (`pool`).
 - **Settling.** A result wins whenever it arrives. On an SSH endpoint `lost` needs evidence (a ManagerLost/WorkerLost
-  result, or sacct saying the block's job ended); on a MEP `presumed_lost` is a clock that starts at evidence a block
-  started, keeps its window slot and is never retried. Retries only for idempotent batches, and only on evidence. Any
-  submit error leaves its row `submit_unknown`: reconciled against the batch's own task group before an idempotent
-  row is sent again; a non-idempotent one never is.
+  result, or the scheduler saying the block's job ended); on a MEP `presumed_lost` is a clock that starts at evidence
+  a block started, keeps its window slot and is never retried. Retries only for idempotent batches, and only on
+  evidence. Any submit error leaves its row `submit_unknown`: reconciled against the batch's own task group before an
+  idempotent row is sent again; a non-idempotent one never is.
 """
 from __future__ import annotations
 
 import asyncio
-import copy
 import dataclasses
 import hashlib
 import json
 import re
 import secrets
-import shlex
 import sys
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from typing import Any
 
-from . import cost, ledger_session, live_work, resources, row_engine, runner, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
+from . import ledger_session, live_work, resources, row_engine, runner, session_block, session_shell, warmth
 from . import sizing as sz
-from .config import _parse_hhmmss, _task_ceiling_s
+from .config import _parse_hhmmss
 from .context import (
     AppCtx,
-    Block,
-    LetGoRow,
-    SentCheck,
-    ShapeRuntime,
-    _no_facility_bound,
     facility_caps,
     facility_key,
-    facility_meta,
-    facility_ssh,
-    facility_uep,
     fixed_workers,
 )
 from .ledger import (
@@ -64,7 +48,6 @@ from .ledger import (
     NotLeaseHolder,
     Owner,
     RetiredConfig,
-    window_for,
 )
 from .models import (
     BatchCounts,
@@ -72,12 +55,11 @@ from .models import (
     BatchStatus,
     BatchTaskResult,
     BlockFacts,
-    BlockLeft,
     CancelResult,
     EndpointStatus,
     SizingProposal,
 )
-from .pool_backend import uec_hash
+from .pool_backend import Pause, Queue, RowRef, Sent, SliceFacts, Verdict, Wait, uec_hash
 from .sched_channel import detached_context
 
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
@@ -91,13 +73,8 @@ DELIVERY_S = 60.0
 HOLD_MARGIN_S = row_engine.WRAPPER_TAIL_S + DELIVERY_S
 TICK_S = 2.0
 IDLE_TICK_S = 10.0
-EVIDENCE_EVERY_S = 30.0                # how often the block's job is looked up while tasks are out (SSH)
-EVIDENCE_AFTER_S = 20.0                # …once the oldest task out is older than this
 REST_EVERY_S = 10.0                    # after a restart: how often in-flight rows are pulled by REST
-UNKNOWN_SETTLE_S = 120.0              # an unknown submit's POST is long over this far past its failure
 CALL_BUDGET_S = 100.0                  # one status / cancel call's passes, past its wait_s (under every client timeout)
-MARKER_WAIT_S = 30.0                   # how long a MEP cancel waits for its marker task to answer
-MARKER_MIN_REMAINING_S = 60.0          # a MEP block with less walltime left gets no marker task (it may be ending)
 # The states a batch is in when a reap of its block pauses it at needs_confirmation, naming the reap
 PAUSABLE_STATES = ("admitting", "needs_confirmation", "needs_sizing")
 SLOT_BUSY_BACKOFF_S = 15.0             # a row a busy slot sent back waits this long × the block's busy streak
@@ -121,206 +98,7 @@ def presumed_lost(*, admitted_at: float, block_seen_at: float | None, task_wallt
     return now - max(admitted_at, block_seen_at) > task_walltime_s + grace_s
 
 
-def workers_of(rt: ShapeRuntime) -> int | None:
-    w = rt.user_endpoint_config.get("max_workers_per_node")
-    try:
-        return int(w) if w is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def capacity_for(workers: int | None) -> int:
-    """The window: the block's workers less one kept for interactive work; 1 when the count is unknown or 1."""
-    return window_for(workers)
-
-
 # ---- this process's part of a batch ----------------------------------------------------------------------------------
-
-@dataclass
-class _Run:
-    batch_id: str
-    rt: ShapeRuntime | None
-    runner: Any = None
-    runner_hash: str | None = None     # the block config `runner` sends with (uec_hash at its build)
-    old_runners: list[Any] = field(default_factory=list)   # earlier configs' runners, closed once nothing is out
-    futures: dict[tuple[int, int], Any] = field(default_factory=dict)
-    guards: dict[tuple[int, int], Any] = field(default_factory=dict)
-    sent_on: dict[tuple[int, int], ShapeRuntime] = field(default_factory=dict)
-    # the `Block` each row went out on: its result is proof of life for that block only (warmth._same_block)
-    sent_block: dict[tuple[int, int], Block] = field(default_factory=dict)
-    block_end_at: float | None = None
-    block_job: str | None = None
-    block_seen_at: float | None = None
-    workers_seen: int | None = None
-    waiting: str | None = None
-    wake: asyncio.Event = field(default_factory=asyncio.Event)
-    loop: asyncio.Task[None] | None = None
-    last_evidence: float = 0.0
-    last_rest: float = 0.0
-    last_unsent: float = 0.0
-    last_unknown_look: float = 0.0
-    adopted: bool = False
-    # The user's yes (a resume with confirm_spend) covers the NEXT block while the one in front cannot take a row: on an
-    # endpoint hpc-bridge stood up, once nothing of ours runs on it, the batch asks for a fresh block (`_maybe_switch`)
-    next_block: bool = False
-    ensure_up: Any = None
-    last_warm: float = 0.0
-    # what the block knowledge above is about: the confirmation it was learnt under (a new one forgets it)
-    confirmed_at: float | None = None
-    sent_job: dict[tuple[int, int], str | None] = field(default_factory=dict)
-    # after a reap on SSH: the reaped block's user endpoint (`uep.<eid>.<uep id>`), whose relaunched pilots — parsl's,
-    # for the task that was out on the dead block — this batch cancels for a while (no one confirmed them)
-    old_uep: str | None = None
-    old_uep_until: float = 0.0
-    last_release: float = 0.0
-    # one pass at a time (the background loop's and a status call's), and no admission while the next block is
-    # being confirmed (`_maybe_switch` drops the shape, then awaits the new block's start)
-    passing: asyncio.Lock = field(default_factory=asyncio.Lock)
-    switching: bool = False
-    # the config hash of the reaped block's user endpoint (`old_uep`): a block confirmed with the SAME config after the
-    # reap goes to that same user endpoint, and is the user's, never released
-    old_uep_hash: str | None = None
-    # blocks of ours that can still bill though no shape holds them: one the next-block switch left to run out its
-    # last minutes (job, the wall-clock end), and a block the facility started for a task of ours that reached it
-    # after the confirmed one went (the wrong-block guard's job)
-    switched_left: list[tuple[str | None, float | None]] = field(default_factory=list)
-    relaunched: list[str] = field(default_factory=list)
-    marker_future: Any = None          # a MEP abort's marker task, while it is out: never a second one
-    marker_written: bool = False       # …and once it wrote the marker, none again
-    groups_recorded: set[str] = field(default_factory=set)
-    # the other batches holding the block's shared window while this one is refused slots (`_held_by_note`)
-    held_by: str | None = None
-    # batch row sizing: the block as its check measured it from inside (forgotten with the block), and how many rows in
-    # a row found no free slot on its node (`slot_busy`)
-    measure: sz.BlockMeasure | None = None
-    busy_streak: int = 0
-
-    def remaining(self) -> float | None:
-        return None if self.block_end_at is None else self.block_end_at - _now()
-
-
-def _note_block_from_canary(app: AppCtx, run: _Run, rt: ShapeRuntime) -> None:
-    """What the shape's last check said of the block, from inside it: its job, its remaining walltime (aged by when
-    it answered), its worker count — a first evidence a block started."""
-    c = rt.last_canary
-    if c is None or not c.ok:
-        return
-    if rt.block.job is not None and c.worker_job is not None and c.worker_job != rt.block.job:
-        return
-    if rt.confirmed_at is not None and c.answered_at is not None and c.answered_at < rt.confirmed_at:
-        return   # an answer from before this block's confirmation: another block's
-    age = max(0.0, time.monotonic() - c.answered_at) if c.answered_at else 0.0
-    if c.worker_remaining_s is not None:
-        run.block_end_at = _now() - age + c.worker_remaining_s
-    if c.worker_job:
-        run.block_job = c.worker_job
-        if run.block_seen_at is None:
-            run.block_seen_at = _now() - age
-        try:   # a block the batch runs on (or was confirmed for): on the record, as a result naming it would put it
-            ledger_session.ledger_of(app).add_block_seen(run.batch_id, c.worker_job)
-        except LedgerError:
-            pass
-    if c.worker_count:
-        run.workers_seen = c.worker_count
-        _learn_workers(app, run, c.worker_job, c.worker_count, uec=uec_hash(rt))
-    if c.block_measure is not None:   # batch row sizing: what the block is, from inside — the block's, on the ledger
-        m = c.block_measure
-        if m.workers is None and c.worker_count:
-            m = dataclasses.replace(m, workers=c.worker_count)
-        run.measure = m
-        try:
-            ledger_session.ledger_of(app).learn_measure(app.state.endpoint_id, uec_hash(rt), c.worker_job, m.to_dict(),
-                                                        now=_now())
-        except LedgerError:
-            pass
-
-
-def measure_of(app: AppCtx, rt: ShapeRuntime | None, run: _Run | None = None) -> sz.BlockMeasure | None:
-    """The block `rt` as measured from inside: this batch's note of it, else its check's, else the ledger's. A measure
-    that names no worker count (no PARSL_WORKER_COUNT where it ran) takes the one PR 1's window used: a check's or a
-    result's, else the config's `max_workers_per_node` — every row of a batch waits for this measure now (review G3),
-    so its slots are never more than the block's workers less the interactive one."""
-    m = _measured(app, rt, run)
-    if m is None or m.workers is not None or rt is None:
-        return m
-    w = (run.workers_seen if run is not None else None) or workers_of(rt)
-    return dataclasses.replace(m, workers=w) if w else m
-
-
-def _measured(app: AppCtx, rt: ShapeRuntime | None, run: _Run | None) -> sz.BlockMeasure | None:
-    if run is not None and run.measure is not None:
-        return run.measure
-    if rt is None:
-        return None
-    c = rt.last_canary
-    if c is not None and c.ok and c.block_measure is not None and (
-            rt.confirmed_at is None or c.answered_at is None or c.answered_at >= rt.confirmed_at):
-        m = c.block_measure
-        return dataclasses.replace(m, workers=c.worker_count) if m.workers is None and c.worker_count else m
-    try:
-        d = ledger_session.ledger_of(app).block_measure(app.state.endpoint_id, uec_hash(rt), rt.block.job)
-    except LedgerError:
-        return None
-    return sz.BlockMeasure.from_dict(d)
-
-
-def _learn_workers(app: AppCtx, run: _Run, job: str | None, workers: int, *, uec: str | None = None) -> None:
-    """The block's worker count, as a check or a task on it reported it: on the ledger, the block's for every batch on
-    it — the window is the smallest of it and each batch's (review round 2: a count one batch had learnt was lost with
-    that batch's admission, and a second batch overfilled the block)."""
-    uec = uec or run.runner_hash or (uec_hash(run.rt) if run.rt is not None else None)
-    if not uec:
-        return
-    try:
-        ledger_session.ledger_of(app).learn_workers(app.state.endpoint_id, uec, job, int(workers), now=_now())
-    except (LedgerError, ValueError, TypeError):
-        pass
-
-
-def _sync_block(app: AppCtx, run: _Run, rt: ShapeRuntime) -> None:
-    """A new confirmation (a resume after a reap, a switch) is a new block: forget what was known of the old one."""
-    if rt.confirmed_at == run.confirmed_at:
-        return
-    if run.confirmed_at is not None or run.block_job is not None:
-        run.block_end_at = run.block_job = run.block_seen_at = None
-        run.workers_seen = None
-        run.measure, run.busy_streak = None, 0
-    run.confirmed_at = rt.confirmed_at
-    _note_block_from_canary(app, run, rt)
-
-
-def _batch_runner(app: AppCtx, rt: ShapeRuntime) -> Any:
-    """The batch's own runner: the compute shape's config (the same user endpoint, so the same confirmed block) on an
-    Executor of its own, whose task group the service mints at its first submit and whose results nobody else
-    consumes (S1). A COPY of the config: the shape's own changes with the next confirmation (a fresh `hpcb_block`)."""
-    eid = app.state.endpoint_id
-    ceiling = _task_ceiling_s(rt.user_endpoint_config)
-    uec = copy.deepcopy(facility_uep(app).dispatch_uec(rt.user_endpoint_config))
-    return app.runner_factory(eid, user_endpoint_config=uec, walltime=ceiling, timeout=5.0)
-
-
-def _runner_for_block(app: AppCtx, run: _Run, rt: ShapeRuntime) -> Any:
-    """The batch's runner for the block the shape is confirmed for NOW: a new one when the shape's config changed (a
-    new confirmation's fresh `hpcb_block` is a new user endpoint — tasks sent with the old config would go to the
-    reaped block's user endpoint, live 2026-10-31). The old one is kept until its tasks out have settled."""
-    h = uec_hash(rt)
-    if run.runner is None or run.runner_hash != h:
-        if run.runner is not None:
-            run.old_runners.append(run.runner)
-        run.runner, run.runner_hash = _batch_runner(app, rt), h
-    return run.runner
-
-
-def _close_old_runners(run: _Run) -> None:
-    if run.futures or not run.old_runners:
-        return
-    for r in run.old_runners:
-        try:
-            r.close()
-        except Exception:  # noqa: BLE001
-            pass
-    run.old_runners.clear()
-
 
 def _counts(led: Ledger, bid: str) -> dict[str, int]:
     return led.counts(bid)
@@ -365,10 +143,10 @@ def pause(app: AppCtx, bid: str, reason: str) -> None:
         led.update_batch(bid, state="needs_confirmation", pause_reason=reason)
         led.event(bid, "batch.pause", {"reason": reason})
         ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
-    run = app.batches.get(bid)
-    if run is not None:
-        run.next_block = False   # any pause withdraws the user's yes for the next block: it is asked for again
-        run.wake.set()
+    q = app.batches.get(bid)
+    if q is not None:
+        q.next_block = False   # any pause withdraws the user's yes for the next block: it is asked for again
+        q.wake.set()
 
 
 def pause_all(app: AppCtx, reason: str) -> list[str]:
@@ -387,22 +165,7 @@ def pause_all(app: AppCtx, reason: str) -> list[str]:
     return out
 
 
-def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
-    """A one-worker block that a batch task holds: an interactive command waits behind it — named."""
-    if rt is None:
-        return None
-    for bid, run in app.batches.items():
-        if run.rt is rt and run.futures and (run.workers_seen or workers_of(rt) or 1) <= 1:
-            return (f"The block has one worker and {bid}'s task holds it: this command waits behind the batch's "
-                    f"current task (cancel('{bid}', 'drain') stops further batch tasks).")
-    return None
-
-
 # ---- the run_batch / status / cancel seams ---------------------------------------------------------------------------
-
-# ensure_up(app, confirm_spend, size=None): the compute block's spend floor (core._batch_ensure_up); `size` a block
-# derived from a batch's rows (sizing.DerivedBlock), asked for in the same call
-EnsureUp = Callable[..., Awaitable[EndpointStatus]]
 
 
 def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -> BatchStatus:
@@ -411,16 +174,6 @@ def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -
 
 
 # ---- batch row sizing: the arguments, the facts, the size ------------------------------------------------------------
-
-
-def _partition_shape(app: AppCtx) -> Any:
-    """What discovery or the registry says of the session's compute partition (models.PartitionShape), or None."""
-    from . import resources
-
-    rt = app.shapes.get("compute")
-    uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    parts = facility_meta(app).partitions or facility_ssh(app).profile_partitions
-    return resources.shape_of(parts, uec.get("partition"))
 
 
 _HOW_TO_SIZE = ("Size the rows the sbatch way: cores= (CPUs per row, as -c counts them), memory_gb= (per row; a row is "
@@ -437,24 +190,6 @@ def _needs_sizing(*, rows: int, missing: list[str], reason: str, facts: BlockFac
     lead = "" if recorded else "Nothing was recorded or started. "
     return BatchStatus(batch_id=bid, phase="needs_sizing", tasks=rows, reason=reason, facts=facts,
                        sizing=sz.model_of(sizing, missing=missing), notice=f"{lead}{reason}. {_HOW_TO_SIZE}")
-
-
-def _multi_node(rt: ShapeRuntime, measure: sz.BlockMeasure | None) -> str | None:
-    nodes = rt.user_endpoint_config.get("nodes_per_block")
-    try:
-        n = int(nodes) if nodes is not None else 1
-    except (TypeError, ValueError):
-        n = 1
-    if measure is not None and (measure.nodes or 1) > n:
-        n = int(measure.nodes or 1)
-    if n > 1:
-        return (f"this block has {n} nodes, and a batch runs only on its first node (one worker pool there): its "
-                "other nodes would bill and run nothing")
-    return None
-
-
-_MULTI_NODE_NOTE = ("A batch over several nodes is phase 3's campaign pools (not built yet): for now ask for a 1-node "
-                    "block (ensure_endpoint_up(nodes=1)), or run the rows with srun from one shell on this block.")
 
 
 def new_id() -> str:
@@ -493,11 +228,12 @@ async def batch_env(app: AppCtx, env: Any) -> tuple[dict[str, Any] | None, str, 
     return record, env_said, None
 
 
-async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = None, rows: list[Any] | None = None,
-                    task_walltime_s: float | None = None, results_dir: str | None = None, session_id: str = "default",
-                    shape: str = "compute", idempotent: bool = False, confirm_spend: bool = False,
-                    batch_id: str | None = None, cores: int | None = None, memory_gb: float | None = None,
-                    gpus: int | None = None, concurrency: int | None = None, pin: bool | None = None,
+async def run_batch(app: AppCtx, *, ensure_up: session_block.EnsureUp, command: str | None = None,
+                    rows: list[Any] | None = None, task_walltime_s: float | None = None,
+                    results_dir: str | None = None, session_id: str = "default", shape: str = "compute",
+                    idempotent: bool = False, confirm_spend: bool = False, batch_id: str | None = None,
+                    cores: int | None = None, memory_gb: float | None = None, gpus: int | None = None,
+                    concurrency: int | None = None, pin: bool | None = None,
                     pilot: int = 0, env: Any = None, campaign_id: str | None = None,
                     agent_id: str = "") -> BatchStatus:
     if shape != "compute":
@@ -542,7 +278,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     derived: sz.DerivedBlock | None = None
     if not approved and not pilot:
         # SIZE FIRST, the sbatch way: with no block, its size comes from the rows, before any spend question
-        shape_ = _partition_shape(app)
+        shape_ = session_block.partition_shape(app)
         fixed = fixed_workers(app)
         if asked is None:
             return _needs_sizing(rows=len(rows), missing=["cores", "memory_gb", "concurrency"],
@@ -560,8 +296,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     # a yes starts a block derived from the rows only when an answer of this process quoted exactly it (review round
     # 2: an agent's FIRST call, with the yes the user gave to the session's default terms, had started a derived block
     # no answer named — smaller there; 8 cores × 8 at once is 65 CPUs): otherwise this call quotes it, starting nothing.
-    # Exactly it: on this facility, endpoint, partition and account too (`_quote_key`, review round 3)
-    unseen = derived is not None and confirm_spend and _quote_key(app, derived) not in app.batch_quoted
+    # Exactly it: on this facility, endpoint, partition and account too (`session_block.quote_key`, review round 3)
+    unseen = derived is not None and confirm_spend and session_block.quote_key(app, derived) not in app.batch_quoted
     st = await ensure_up(app, confirm_spend and not unseen, size=derived)
     if (derived is not None and st.status in ("needs_confirmation", "needs_account")
             and not sz.is_derived(st.block, derived)):
@@ -578,7 +314,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
             words = derived.words(asked)
             if out.block is not None:
                 out.block.derived_from = words
-                app.batch_quoted.add(_quote_key(app, derived))   # these terms are now shown: the next yes starts them
+                # these terms are now shown: the next yes starts them
+                app.batch_quoted.add(session_block.quote_key(app, derived))
             fixed = fixed_workers(app)
             out.sizing = sz.model_of(asked, derived=True)
             out.sizing.slots = asked.concurrency
@@ -619,9 +356,9 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                         f"a task needs task_walltime_s + {row_engine.MARGIN_S:g} s of it left to be admitted, so this "
                         f"batch would never start a row. Ask the user for a longer block (ensure_endpoint_up's "
                         f"walltime=), or rows of at most {fits} s.")
-    measure = measure_of(app, rt)
-    if (why := _multi_node(rt, measure)) is not None:
-        return refused(why, notice=_MULTI_NODE_NOTE)
+    measure = session_block.measure_of(app, rt)
+    if (why := session_block.multi_node(rt, measure)) is not None:
+        return refused(why, notice=session_block.MULTI_NODE_NOTE)
     # the rows' size on an approved block: what the call gave, checked against what the block MEASURED; none given
     # on a CPU-only block: 1 CPU each, pinned, the block's share of memory, as many as fit (said so); a GPU block asks
     defaulted: list[str] = []
@@ -673,22 +410,20 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                                       "the user's yes — the same call with confirm_spend=True. Nothing was recorded.")
         led.unretire(app.state.endpoint_id, uec_hash(rt))
     owner = ledger_session.owner_of(app)
-    run = _Run(bid, rt, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt), ensure_up=ensure_up)
-    _note_block_from_canary(app, run, rt)
-    cap = capacity_for(run.workers_seen or workers_of(rt))
-    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=cap, results_dir=rd,
+    block = session_block.for_batch(app, bid, rt, ensure_up)
+    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=block.window(), results_dir=rd,
                   idempotent=idempotent, endpoint_id=app.state.endpoint_id, uec_hash=uec_hash(rt),
                   session_id=session_id, owner=owner, facility=facility_key(app),   # (the envelopes' key)
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,
                   env=env_record)
-    if run.block_job:   # the block its first check saw, on the record (a restart's presumption counts from it)
-        led.add_block_seen(bid, run.block_job)
-    app.batches[bid] = run
+    if job := block.facts().job:   # what its first check saw, on the record (a restart's presumption counts from it)
+        led.add_block_seen(bid, job)
+    q = app.batches[bid] = Queue(bid, block)
     async with app.lock:
-        admitted = _admit_locked(app, run)
-    _start_loop(app, run)
+        admitted = _admit_locked(app, q)
+    _start_loop(app, q)
     out = _status_of(app, bid, detail="summary", offset=0, limit=50)
     out.admitted = admitted
     out.block = st.block
@@ -738,30 +473,6 @@ def _merged(b: dict[str, Any], named: dict[str, Any]) -> sz.Sizing:
                      pin=bool(named.get("pin", b.get("pin", 1))))
 
 
-def _rederive(app: AppCtx, b: dict[str, Any], pre: ShapeRuntime | None) -> tuple[sz.DerivedBlock, sz.Sizing] | None:
-    """A batch resumed with no block confirmed in this session (a server restart, a stop): when the user sized its rows
-    with a concurrency, the block derived from them again (`sizing.derive_block`, as size first derives it) and that
-    size — review G2: the yes had confirmed the new session's DEFAULT block, and the batch lost its own. None: the
-    session's confirmed block serves (a reaped one keeps the batch's own config), or nothing to derive from (an unsized
-    batch, a pilot, no concurrency)."""
-    if pre is not None and pre.spend_confirmed:
-        return None
-    if not b.get("sized") or b.get("cores") is None:
-        return None
-    base = json.loads(b.get("pilot_saved") or "null") or b
-    if not base.get("concurrency") or (b.get("pilot") and not b.get("pilot_saved")):
-        return None
-    defaulted = json.loads(b.get("sizing_defaulted") or "[]")
-    s = sz.Sizing(cores=int(base.get("cores") or 1),
-                  memory_mb=None if "memory_gb" in defaulted else base.get("memory_mb"),
-                  gpus=int(base.get("gpus") or 0), concurrency=int(base["concurrency"]), pin=bool(b.get("pin", 1)))
-    try:
-        return sz.derive_block(s, shape=_partition_shape(app), workers_fixed=fixed_workers(app),
-                               whole_gb=facility_caps(app).whole_gb_memory), s
-    except sz.SizingRefusal:
-        return None
-
-
 def _pilot_then(pilot: int, rows: int) -> str:
     """What a pilot's batch does once its pilot rows ran (review round 2's addendum: a pilot of every row had been said
     to stop for a size, and ran to `done` with no proposal)."""
@@ -771,16 +482,16 @@ def _pilot_then(pilot: int, rows: int) -> str:
     return "it stops at needs_sizing with a size proposed from what they used"
 
 
-def _pilot_done_proposal(app: AppCtx, run: _Run, b: dict[str, Any]) -> None:
+def _pilot_done_proposal(app: AppCtx, q: Queue, b: dict[str, Any]) -> None:
     """A pilot batch that ran to its end with its pilot never closed (the pilot was every row): the user's own size
     restored, and the size its rows' use suggests recorded as its `proposal` — the done answer carries it, as a pilot's
     pause does (sizing.pilot_proposal)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     saved = json.loads(b.get("pilot_saved") or "null")
     if saved:
         led.update_batch(bid, **sz.restored(saved))
-    measure = measure_of(app, run.rt, run)
+    measure = q.backend.measure(app)
     ran = [t for t in led.tasks(bid, states=TERMINAL) if int(t.get("attempt") or 0) > 0]
     if measure is None or not ran:
         return
@@ -789,23 +500,7 @@ def _pilot_done_proposal(app: AppCtx, run: _Run, b: dict[str, Any]) -> None:
                                                "concurrency": p.concurrency, "evidence": p.evidence}, default=str))
 
 
-def _derived_key(d: sz.DerivedBlock) -> tuple[Any, ...]:
-    """A derived block's size, comparable (`_quote_key`)."""
-    return (d.cores, d.memory_gb, d.gpus, d.workers, d.nodes, d.whole_node)
-
-
-def _quote_key(app: AppCtx, d: sz.DerivedBlock) -> tuple[Any, ...]:
-    """The terms a yes to a derived block would start it on, comparable: the facility and the endpoint bound, the
-    partition and account the block goes out with, and its size — what an answer quoted is what a yes starts
-    (`AppCtx.batch_quoted`). Review round 3: keyed by the size alone, a quote outlived its facility, account and
-    partition (a yes after a re-bind started 65 CPUs on another account that no answer of that binding had named)."""
-    rt = app.shapes.get("compute")
-    uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
-    return (app.machine or facility_meta(app).name, app.state.endpoint_id, uec.get("partition"),
-            uec.get("account"), *_derived_key(d))
-
-
-async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: bool,
+async def _resume(app: AppCtx, bid: str, *, ensure_up: session_block.EnsureUp, confirm_spend: bool,
                   resize: dict[str, Any] | None = None) -> BatchStatus:
     if not _ID.match(bid):
         return refused(f"{bid!r} is not a batch id (batch-<12 hex>)", bid=bid)
@@ -818,7 +513,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         return await pool.resume_batch(app, bid, confirm_spend=confirm_spend)
     owner = ledger_session.owner_of(app)
     if bid not in app.batches:
-        if (why := _elsewhere(app, bid)) is not None:
+        if (why := live_work.runs_elsewhere(app, bid)) is not None:
             return refused(why, bid=bid)
         # a batch this process does not run: taken over as a restart's is (`_adopt`) — one that was admitting is paused
         # first, so only the user's yes (confirm_spend) resumes it (rule 4: its spend lived in the dead process)
@@ -828,7 +523,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
                             f"{int(_now() - lease.heartbeat)} s ago): only that server admits for it. "
                             f"status('{bid}') reads it from here.", bid=bid)
     elif not led.take_lease(bid, owner, now=_now()).ok:
-        _let_go(app, bid)
+        live_work.let_go(app, bid)
         return refused(f"{bid} is held by another hpc-bridge server now: status('{bid}') reads it from here.", bid=bid)
     b = led.batch(bid)
     if b["state"] in ("done", "cancelled"):
@@ -852,10 +547,11 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         # against the block as measured, and recorded BEFORE any spend question: it changes no block (review F8: an
         # unconfirmed block's question had dropped it)
         merged = _merged(b, resize)
-        m = measure_of(app, pre, app.batches.get(bid))
+        old = app.batches.get(bid)
+        m = session_block.measure_of(app, pre, old.backend if old is not None else None)
         if m is not None and pre is not None:
-            if (why := _multi_node(pre, m)) is not None:
-                return refused(why, bid=bid, notice=_MULTI_NODE_NOTE)
+            if (why := session_block.multi_node(pre, m)) is not None:
+                return refused(why, bid=bid, notice=session_block.MULTI_NODE_NOTE)
             f = sz.fit(m, merged)
             if f.why_not:
                 return refused(f.why_not, bid=bid, notice=sz.would_need(merged))
@@ -896,9 +592,9 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         return out
     # its block gone (no block confirmed in this session: a server restart, a stop), a batch whose rows the user sized
     # asks for the block derived from them again, as size first did — never the session's default (review G2)
-    again = _rederive(app, b, pre)
+    again = session_block.rederive(app, b, pre)
     derived, sized_as = again if again is not None else (None, None)
-    quoted = derived is not None and _quote_key(app, derived) in app.batch_quoted
+    quoted = derived is not None and session_block.quote_key(app, derived) in app.batch_quoted
     asked_yes = not confirm_spend and b["state"] == "needs_confirmation" and not resumes
     if derived is not None and sized_as is not None and (asked_yes or (confirm_spend and not quoted)):
         # the yes is asked for THAT block: its terms first, and a yes starts only a block an answer of this process
@@ -908,7 +604,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         if st0.block is None or not sz.is_derived(st0.block, derived):
             return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
                             notice=st0.notice)
-        app.batch_quoted.add(_quote_key(app, derived))
+        app.batch_quoted.add(session_block.quote_key(app, derived))
         out = _status_of(app, bid)
         out.phase, out.block = "needs_confirmation", st0.block
         out.block.derived_from = derived.words(sized_as)
@@ -969,36 +665,32 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
     h = uec_hash(rt)
     if confirm_spend:
         led.unretire(app.state.endpoint_id, h)   # the user's yes is consent to this block's config again
-    run = app.batches.get(bid)
-    if run is None or run.rt is not rt:
-        old = run
-        run = _Run(bid, rt, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt))
+    old = app.batches.get(bid)
+    block = session_block.for_batch(app, bid, rt, ensure_up, old.backend if old is not None else None)
+    if old is not None and old.backend is block:
+        q = old
+    else:
+        q = Queue(bid, block)
         if old is not None:   # results of tasks sent on the old block still settle through their own futures
-            run.futures, run.guards, run.sent_on = old.futures, old.guards, old.sent_on
-            run.sent_block = old.sent_block
-            run.sent_job, run.old_runners = old.sent_job, old.old_runners + ([old.runner] if old.runner else [])
-            run.adopted = old.adopted   # rows a dead server queued are still reconciled after the resume
-            run.old_uep, run.old_uep_until, run.old_uep_hash = old.old_uep, old.old_uep_until, old.old_uep_hash
-            run.switched_left, run.relaunched = old.switched_left, old.relaunched
+            q.sent = old.sent
+            q.adopted = old.adopted   # rows a dead server queued are still reconciled after the resume
             if old.loop is not None and not old.loop.done():
                 old.loop.cancel()
-        app.batches[bid] = run
-    run.ensure_up = ensure_up
-    if run.block_end_at is None:   # never over what a result said since: a check can be older than that
-        _note_block_from_canary(app, run, rt)
+        app.batches[bid] = q
     led.update_batch(bid, state="admitting", pause_reason=None, uec_hash=h, endpoint_id=app.state.endpoint_id,
                      cancel_requested=None, needs_yes=None)
     led.event(bid, "batch.resume", {"by": str(owner)})
     ledger_session.journal({"event": "batch.resume", "batch_id": bid})
     wall = float(led.batch(bid)["task_walltime_s"])
-    if confirm_spend and run.remaining() is not None and not row_engine.admit_ok(run.remaining(), wall):
-        run.next_block = True   # the block in front cannot take a row: the yes is for the next one
-        receipt = await _maybe_switch(app, run)
+    left = q.backend.facts().left_s
+    if confirm_spend and left is not None and not row_engine.admit_ok(left, wall):
+        q.next_block = True   # the block in front cannot take a row: the yes is for the next one
+        receipt = await _maybe_switch(app, q)
         if receipt is not None:
             st = receipt
     async with app.lock:
-        admitted = _admit_locked(app, run)
-    _start_loop(app, run)
+        admitted = _admit_locked(app, q)
+    _start_loop(app, q)
     out = _status_of(app, bid)
     out.admitted, out.block = admitted, st.block
     out.notice = f"{bid} resumed: {admitted} admitted now. " + (out.notice or "")
@@ -1023,10 +715,10 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
         from . import pool
 
         return await pool.status_batch(app, bid, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
-    run = app.batches.get(bid)
-    if run is None:
-        run = _adopt(app, bid)
-    if run is not None:
+    q = app.batches.get(bid)
+    if q is None:
+        q = _adopt(app, bid)
+    if q is not None:
         wait = max(0.0, min(float(wait_s or 0.0), MAX_WAIT_S))
         deadline = time.monotonic() + wait + CALL_BUDGET_S
         busy = False
@@ -1037,16 +729,17 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
             await tick(app, bid, deadline=deadline, lock_wait_s=min(CALL_BUDGET_S, LOCK_WAIT_S))
         except PassBusy:
             busy = True
-        if app.batches.get(bid) is run and isinstance(run, _Run):
-            _start_loop(app, run)   # the steps a tool call leaves (a switch, a block check) are the loop's
+        ours = app.batches.get(bid) is q
+        if ours:
+            _start_loop(app, q)   # the steps a tool call leaves (a switch, a block check) are the loop's
             if wait > 0 and not busy:
-                busy = await _wait_for_change(app, run, wait, deadline, before)
+                busy = await _wait_for_change(app, q, wait, deadline, before)
         out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
         if busy:
             out.notice = (out.notice or "") + _BUSY_NOTE
         return out
     out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
-    if led.batch(bid)["state"] in live_work.ACTIVE_STATES and (why := _elsewhere(app, bid)) is not None:
+    if led.batch(bid)["state"] in live_work.ACTIVE_STATES and (why := live_work.runs_elsewhere(app, bid)) is not None:
         out.notice = f"{out.notice or ''} This is its record; nothing was collected: {why}.".strip()
     return out
 
@@ -1059,32 +752,32 @@ def change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
     return (led.batch(bid)["state"], *(c.get(k, 0) for k in ("failed", "lost", "presumed_lost", "submit_unknown")))
 
 
-def _settled(led: Ledger, run: _Run) -> bool:
+def _settled(led: Ledger, q: Queue) -> bool:
     """Nothing more can happen without the user: the batch admits nothing (done, cancelled, paused or drained) and
     nothing of it is out (review round 1: a drained or aborted batch's last rows settle `done` / `cancelled`, which
     `change_key` does not watch, so its wait slept to the end)."""
-    bid = run.batch_id
-    return led.batch(bid)["state"] != "admitting" and not _out_now(led.counts(bid)) and not run.futures
+    bid = q.id
+    return led.batch(bid)["state"] != "admitting" and not _out_now(led.counts(bid)) and not q.sent
 
 
-async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
+async def _wait_for_change(app: AppCtx, q: Queue, wait: float, deadline: float,
                            before: tuple[Any, ...] | None = None) -> bool:
     """Until the phase changes or a row needs the agent (`change_key`, against `before`: the batch as the call found
     it), or nothing more can happen (`_settled`), or `wait` is up — rows that complete cleanly are reported, never
     waited on. The background loop does the passes when it runs; otherwise this call does, as the loop would. Returns
     whether a pass was found busy (the answer says so)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     if before is None:
         before = change_key(led, bid)
-    if change_key(led, bid) != before or _settled(led, run):
+    if change_key(led, bid) != before or _settled(led, q):
         return False
     end = time.monotonic() + wait
-    while (left := end - time.monotonic()) > 0 and app.batches.get(bid) is run:
-        looping = run.loop is not None and not run.loop.done()
-        run.wake.clear()
+    while (left := end - time.monotonic()) > 0 and app.batches.get(bid) is q:
+        looping = q.loop is not None and not q.loop.done()
+        q.wake.clear()
         try:
-            await asyncio.wait_for(run.wake.wait(), timeout=min(left, 0.5 if looping else TICK_S))
+            await asyncio.wait_for(q.wake.wait(), timeout=min(left, 0.5 if looping else TICK_S))
         except TimeoutError:
             pass
         if not looping:
@@ -1092,55 +785,30 @@ async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
                 await tick(app, bid, deadline=deadline)
             except PassBusy:
                 return True
-        if change_key(led, bid) != before or _settled(led, run):
+        if change_key(led, bid) != before or _settled(led, q):
             return False
     return False
 
 
-def _elsewhere(app: AppCtx, bid: str) -> str | None:
-    """Why the batch is not for `app`'s facility to run, or None: another facility of the session runs it — this process
-    holds its lease already, so a second run would get it too —, or its record names another facility and endpoint. With
-    nothing connected yet it may be taken up, to collect what came back (`let_go_elsewhere` once something is)."""
-    b = ledger_session.ledger_of(app).batch(bid)
-    here, fac, eid = facility_key(app), b.get("facility"), b.get("endpoint_id")
-    if (runs := next((facility_key(v) for v in app.views() if v.here is not app.here and bid in v.batches),
-                     None)) is not None:
-        return f"{bid} runs on {runs}, not on {here}: make the call again with facility={runs!r}"
-    if fac in (None, here) or _no_facility_bound(app) or (eid is not None and eid == app.state.endpoint_id):
-        return None
-    return f"{bid} is on {fac}, not on {here}: connect_facility({fac!r}) first"
-
-
-def let_go_elsewhere(app: AppCtx) -> None:
-    """The batches taken up while nothing was connected (`_elsewhere`) that are not of the facility just connected in
-    that place: no longer run here — a pass would ask this one's scheduler about their jobs. Their own takes them up."""
-    for bid, run in list(app.batches.items()):
-        if _elsewhere(app, bid) is not None:
-            if run.loop is not None:
-                run.loop.cancel()
-            _let_go(app, bid)
-
-
-def _adopt(app: AppCtx, bid: str) -> _Run | None:
+def _adopt(app: AppCtx, bid: str) -> Queue | None:
     """A batch this process does not run: take its lease when the holder is gone (a stale heartbeat, a dead pid on
     this host) — to collect, never to admit: a batch that was admitting asks again (spend lived in that process). None:
-    another server holds it, or it is another facility's to run (`_elsewhere`)."""
-    if _elsewhere(app, bid) is not None:
+    another server holds it, or it is another facility's to run (`live_work.runs_elsewhere`)."""
+    if live_work.runs_elsewhere(app, bid) is not None:
         return None
     led = ledger_session.ledger_of(app)
     lease = led.take_lease(bid, ledger_session.owner_of(app), now=_now())
     if not lease.ok:
         return None
     b = led.batch(bid)
-    run = _Run(bid, None, adopted=True)
-    app.batches[bid] = run
+    q = app.batches[bid] = Queue(bid, session_block.SessionBlock(bid, None), adopted=True)
     if b["state"] in ("admitting", "needs_sizing"):
         # one waiting for its size owes the yes as well (`pause` keeps it at needs_sizing): a resize alone never
         # resumes it on whatever block this process has confirmed for other work (review R2-I)
         pause(app, bid, f"the hpc-bridge server that ran {bid} stopped (a restart): its spend confirmation lived in "
                         "that process, so admission resumes only on the user's yes")
-    _start_loop(app, run)   # what the dead server sent is collected (or presumed) without a tool call
-    return run
+    _start_loop(app, q)   # what the dead server sent is collected (or presumed) without a tool call
+    return q
 
 
 async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
@@ -1157,12 +825,12 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
         from . import pool
 
         return await pool.cancel_batch(app, bid, mode)
-    run = app.batches.get(bid) or _adopt(app, bid)
+    q = app.batches.get(bid) or _adopt(app, bid)
     b = led.batch(bid)
-    if run is None and (why := _elsewhere(app, bid)) is not None and not _runs_in_another_server(app, b):
+    if q is None and (why := live_work.runs_elsewhere(app, bid)) is not None and not _runs_in_another_server(app, b):
         return CancelResult(id=bid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"Refused, nothing was changed: {why}.")
-    if run is None:   # another live server holds it: ask it (any process may — a cancel only lowers spend)
+    if q is None:   # another live server holds it: ask it (any process may — a cancel only lowers spend)
         led.update_batch(bid, cancel_requested=mode)
         c = _counts(led, bid)
         return CancelResult(id=bid, status="draining" if _out_now(c) else "down", mode=mode,  # type: ignore[arg-type]
@@ -1171,16 +839,16 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
                                    f"{b['owner_pid']}); the {mode} was recorded in the ledger and that server applies "
                                    "it at its next pass.")
     deadline = time.monotonic() + CALL_BUDGET_S
-    dropped, marker = await _apply_cancel(app, run, mode, deadline=deadline)
+    dropped, marker = await _apply_cancel(app, q, mode, deadline=deadline)
     busy = False
     try:
         await tick(app, bid, deadline=deadline, lock_wait_s=min(CALL_BUDGET_S, LOCK_WAIT_S))
     except PassBusy:
         busy = True
-    _start_loop(app, run)
+    _start_loop(app, q)
     c = _counts(led, bid)
     out = _out_now(c)
-    left = _blocks_left(app, run)
+    left = q.backend.blocks_left(app, q, led.batch(bid))
     wall = int(float(b["task_walltime_s"]))
     if mode == "abort" and out and marker is None:
         how = (f"each one's wrapper sees the {row_engine.CANCEL_MARKER} marker within ~2 s and kills its command "
@@ -1210,14 +878,14 @@ def _runs_in_another_server(app: AppCtx, b: dict[str, Any]) -> bool:
             and ledger_session.ledger_of(app).holder_alive(Owner(host, pid, started)))
 
 
-async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | None = None) -> tuple[int, str | None]:
+async def _apply_cancel(app: AppCtx, q: Queue, mode: str, *, deadline: float | None = None) -> tuple[int, str | None]:
     """Apply a drain or an abort. Returns (backlog rows dropped, why the CANCELLED marker was not written — None when
     it was, or when nothing was out to need it)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     b = led.batch(bid)
     led.update_batch(bid, cancel_requested=None)
-    run.next_block = False   # a cancel never asks for another block
+    q.next_block = False   # a cancel never asks for another block
     if mode == "drain":
         if b["state"] not in ("done", "cancelled"):
             pause(app, bid, f"drained by cancel('{bid}', 'drain'): the backlog is kept")
@@ -1226,155 +894,25 @@ async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | 
     led.update_batch(bid, state="cancelled", pause_reason="aborted by cancel")
     led.event(bid, "batch.abort", {"backlog_dropped": dropped})
     ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": "abort"})
-    if _out_now(_counts(led, bid)) or run.futures:
-        ok, why = await write_cancel_marker(app, run, row_engine.batch_dir(str(b["results_dir"]), bid),
-                                            deadline=deadline)
-        return dropped, None if ok else why
+    if _out_now(_counts(led, bid)) or q.sent:
+        return dropped, await q.backend.stop_rows(app, q, row_engine.batch_dir(str(b["results_dir"]), bid), deadline)
     return dropped, None
-
-
-def _marker_block_why_not(app: AppCtx, run: _Run) -> str | None:
-    """Why a MEP marker task may NOT be sent now, or None when it may. It is a submit: it may only go to the block the
-    batch's tasks run on, while that block is confirmed, live and not ending, its config not retired, with a worker the
-    batch keeps free — else it would revive the user endpoint and start a block nobody confirmed (#204's pattern), or
-    wait behind the very row it is meant to end."""
-    rt = app.shapes.get("compute")
-    if run.runner is None or rt is None or run.rt is not rt:
-        return "no confirmed block of this batch's is bound here (a restart, a stop or a switch)"
-    if not rt.spend_confirmed or rt.reap.why:
-        return "the block's spend is no longer confirmed" + (f" (reaped: {rt.reap.why})" if rt.reap.why else "")
-    if hold := warmth.held_block(rt):   # #212
-        return hold
-    if run.runner_hash != uec_hash(rt) or (
-            app.state.endpoint_id is not None
-            and ledger_session.ledger_of(app).retired(app.state.endpoint_id, uec_hash(rt))):
-        return "the block's config was retired"
-    rem = run.remaining()
-    if rem is None or rem < MARKER_MIN_REMAINING_S:
-        return "the block's remaining walltime is unknown or nearly gone"
-    if (run.workers_seen or workers_of(rt) or 1) <= 1:
-        return ("the block has one worker, which the batch's task holds: a marker task would wait behind the very row "
-                "it is meant to end")
-    return None
-
-
-async def write_cancel_marker(app: AppCtx, run: _Run, results_dir: str, *,
-                              deadline: float | None = None) -> tuple[bool, str]:
-    """The CANCELLED marker in the batch's own directory, which each running wrapper watches: over the free login shape
-    on an SSH endpoint; on a facility MEP as ONE small task on the batch's confirmed, live block
-    (`_marker_block_why_not`) — never a second while one is out. Returns (written, why not)."""
-    cmd = (f"mkdir -p {row_engine.quoted_dir(results_dir)} && touch {row_engine.quoted_dir(results_dir)}/"
-           f"{row_engine.CANCEL_MARKER} && echo HPCB_MARKED")
-    try:
-        if facility_caps(app).has_login_channel:
-            out = await app.login_channel.runner(app)(cmd)
-            if "HPCB_MARKED" in (out.stdout or ""):
-                return True, ""
-            return False, "the login shape did not answer for it"
-        if run.marker_written:   # a marker is never taken back: no second task for it
-            return True, ""
-        fut = run.marker_future
-        if fut is None:
-            if (why := _marker_block_why_not(app, run)) is not None:
-                return False, why
-            rt = app.shapes.get("compute")
-            guard = warmth._new_guard(rt) if rt is not None else None
-            fut = run.marker_future = run.runner.submit(session_shell.guard_prefix(guard) + cmd)
-        budget = MARKER_WAIT_S if deadline is None else max(0.0, min(MARKER_WAIT_S, deadline - time.monotonic()))
-        try:
-            res = await asyncio.to_thread(fut.result, budget)
-        except TimeoutError:
-            return False, (f"its task was sent to the block but has not run within {int(budget)} s — no other is "
-                           "sent; it lands once a worker frees")
-        run.marker_future = None
-        if "HPCB_MARKED" in row_engine.shell_fields(res)[1]:
-            run.marker_written = True
-            return True, ""
-        return False, "its task ran but did not write it (another block answered, or the results dir is unwritable)"
-    except Exception as exc:  # noqa: BLE001 - the marker is best effort; the answer says the tasks are still out
-        run.marker_future = None
-        print(f"hpc-bridge: the cancel marker could not be written ({type(exc).__name__}: {exc})", file=sys.stderr)
-        return False, f"{type(exc).__name__}: {exc}"
-
-
-def _iso(wall: float | None) -> str | None:
-    return None if wall is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall))
-
-
-def _bill_end(wall: float | None) -> float | None:
-    """The latest a block whose run ends at `wall` (wall clock) can bill to: that end and the charge allowance a
-    facility may bill past it (resources.CHARGE_ALLOWANCE_S) — every BlockLeft.bill_until here reads it."""
-    return None if wall is None else wall + resources.CHARGE_ALLOWANCE_S
-
-
-def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
-    """Every block of ours that can still bill: the session's confirmed block; the ones a stop, detach, reconnect or
-    switch left draining on this endpoint (`app.left_blocks`, a facility endpoint's); the one the batch's next-block
-    switch left to run out its last minutes; a block the facility started for a task of ours after the confirmed one
-    went; and, for a while after a reap, the reaped block's user endpoint, which may start a pilot for the task that
-    was out on it. Each `bill_until` is the latest it can bill to: its end and the charge allowance (`_bill_end`; a
-    left block's `until` carries it already, warmth._bill_end)."""
-    out: list[BlockLeft] = []
-    named: set[str] = set()
-    ssh = facility_caps(app).can_cancel_blocks
-    rt = app.shapes.get("compute")
-    if rt is not None and rt.spend_confirmed:
-        job = rt.block.job or run.block_job
-        how = ("stop_endpoint() releases it" if ssh else
-               "the facility idle-releases it once no work is sent (nothing here can cancel it); the user's own "
-               f"scancel {job} ends it now" if job else "the facility idle-releases it once no work is sent")
-        out.append(BlockLeft(job_id=job, bill_until=_iso(_bill_end(run.block_end_at)), how_to_end=how))
-        if job:
-            named.add(str(job))
-    now_m, now_w = time.monotonic(), _now()
-    for left in warmth._prune_left(app):
-        if left.endpoint_id not in (None, app.state.endpoint_id) or (left.job and left.job in named):
-            continue
-        until = None if left.until is None else now_w + (left.until - now_m)
-        what = ("a check of ours still queued there" if left.kind == "check" else
-                f"a job that may be queued there ({left.held}, no job id read)" if left.kind == "held" else
-                f"left draining by a {left.how}")
-        out.append(BlockLeft(job_id=left.job, bill_until=_iso(until), how_to_end=(
-            f"{what}: the facility idle-releases it once no work is sent (nothing here can cancel it)"
-            + (f"; the user's own scancel {left.job} ends it now" if left.job else ""))))
-        if left.job:
-            named.add(str(left.job))
-    for job, end in run.switched_left:   # a job unknown here is never taken for another block: always listed
-        if (end is None or end > now_w) and not (job and str(job) in named):
-            out.append(BlockLeft(job_id=job, bill_until=_iso(end), how_to_end=(
-                "the block in front when the batch moved to the next one: it runs out its last minutes with nothing of "
-                "ours on it" + ("; stop_endpoint() cancels it" if ssh else f"; the user's own scancel {job} ends it"))))
-            if job:
-                named.add(str(job))
-    for job in run.relaunched:
-        if job not in named:
-            out.append(BlockLeft(job_id=job, how_to_end=(
-                "the facility started it for a task of ours that reached it after the confirmed block went; it "
-                "idle-releases once no work is sent" + ("; stop_endpoint() cancels it" if ssh else
-                                                        f"; the user's own scancel {job} ends it now"))))
-            named.add(job)
-    if run.old_uep and now_w < run.old_uep_until:
-        out.append(BlockLeft(job_id=None, bill_until=_iso(_bill_end(run.old_uep_until)), how_to_end=(
-            f"the reaped block's user endpoint ({run.old_uep}) may start a pilot for the task that was out on it: "
-            f"hpc-bridge cancels its pilots by that marker until {_iso(run.old_uep_until)}")))
-    return out
 
 
 # ---- one pass: collect, settle, admit -------------------------------------------------------------------------------
 
-def _start_loop(app: AppCtx, run: _Run) -> None:
-    if not app.batch_autoloop or (run.loop is not None and not run.loop.done()):
+def _start_loop(app: AppCtx, q: Queue) -> None:
+    if not app.batch_autoloop or (q.loop is not None and not q.loop.done()):
         return
     # never the starting call's ride list: what the loop reads later is said by no answer
     # (sched_channel.SSH_RIDES, r2 S4)
-    run.loop = app.reconciler.start_or_none("batch", _loop(app, run.batch_id), key=run.batch_id,
-                                            context=detached_context())
+    q.loop = app.reconciler.start_or_none("batch", _loop(app, q.id), key=q.id, context=detached_context())
 
 
 async def _loop(app: AppCtx, bid: str) -> None:
     while True:
-        run = app.batches.get(bid)
-        if run is None:
+        q = app.batches.get(bid)
+        if q is None:
             return
         try:
             await tick(app, bid)
@@ -1384,30 +922,27 @@ async def _loop(app: AppCtx, bid: str) -> None:
         except Exception as exc:  # noqa: BLE001 - a pass that fails is logged; the next one tries again
             print(f"hpc-bridge: batch {bid} pass failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             b = {"state": "admitting"}
-        idle = not run.futures and b["state"] != "admitting" and not _still_settling(app, run)
+        idle = not q.sent and b["state"] != "admitting" and not _still_settling(app, q)
         if idle and b["state"] in ("done", "cancelled", "needs_confirmation", "needs_sizing"):
-            if run.runner is not None and b["state"] in ("done", "cancelled"):
-                try:
-                    run.runner.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            if b["state"] in ("done", "cancelled"):
+                q.backend.close()
             return
-        run.wake.clear()
+        q.wake.clear()
         try:
-            await asyncio.wait_for(run.wake.wait(), timeout=TICK_S if run.futures else IDLE_TICK_S)
+            await asyncio.wait_for(q.wake.wait(), timeout=TICK_S if q.sent else IDLE_TICK_S)
         except TimeoutError:
             pass
 
 
-def _still_settling(app: AppCtx, run: _Run) -> bool:
+def _still_settling(app: AppCtx, q: Queue) -> bool:
     """Something of the batch may still settle without this process's futures — a row in flight it did not send (a
     restart), a submit of unknown fate — or the reaped block's user endpoint is still watched: the loop keeps going."""
-    if run.old_uep and _now() < run.old_uep_until:
+    if q.backend.facts().watching:
         return True
     try:
         led = ledger_session.ledger_of(app)
-        c = _counts(led, run.batch_id)
-        holding = bool(facility_caps(app).personal_route and led.unknown_holding(run.batch_id))
+        c = _counts(led, q.id)
+        holding = bool(facility_caps(app).personal_route and led.unknown_holding(q.id))
     except LedgerError:
         return False
     return bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
@@ -1427,21 +962,21 @@ async def tick(app: AppCtx, bid: str, *, deadline: float | None = None, lock_wai
     (monotonic): a TOOL CALL's pass — it waits for a running pass at most until then (PassBusy), never starts a
     next-block switch or a block check (the background loop's, which has no budget to keep), and skips the lookups
     that could outlast it."""
-    run = app.batches.get(bid)
-    if run is None:
+    q = app.batches.get(bid)
+    if q is None:
         return 0
     if deadline is None:
-        async with run.passing:
-            return await _tick(app, bid, run, None)
+        async with q.passing:
+            return await _tick(app, bid, q, None)
     try:
-        await asyncio.wait_for(run.passing.acquire(),
+        await asyncio.wait_for(q.passing.acquire(),
                                timeout=max(0.0, min(lock_wait_s, deadline - time.monotonic())))
     except TimeoutError:
         raise PassBusy(bid) from None
     try:
-        return await _tick(app, bid, run, deadline)
+        return await _tick(app, bid, q, deadline)
     finally:
-        run.passing.release()
+        q.passing.release()
 
 
 _BUSY_NOTE = (" A pass of this batch's background loop is still running (a block being confirmed, or a slow lookup), "
@@ -1457,24 +992,22 @@ async def _no_login(app: AppCtx) -> bool:
     return app.login_flow is not None and await asyncio.to_thread(app.login_flow.login_required)
 
 
-async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None) -> int:
+async def _tick(app: AppCtx, bid: str, q: Queue, deadline: float | None = None) -> int:
     led = ledger_session.ledger_of(app)
     if not led.heartbeat(bid, ledger_session.owner_of(app)):
-        _let_go(app, bid)   # another process took the lease: this one reads, never admits
+        live_work.let_go(app, bid)   # another process took the lease: this one reads, never admits
         return 0
     b = led.batch(bid)
     if b.get("cancel_requested"):
-        await _apply_cancel(app, run, str(b["cancel_requested"]), deadline=deadline)
-    _collect(app, run)
+        await _apply_cancel(app, q, str(b["cancel_requested"]), deadline=deadline)
+    _collect(app, q)
     if _room(deadline, 20):
-        await _rest_pull(app, run)
-        await _reconcile_unsent(app, run)
-        await _reconcile(app, run)
-    _presume(app, run)
+        await _rest_pull(app, q)
+        await _reconcile_unsent(app, q)
+        await _reconcile(app, q)
+    _presume(app, q)
     if _room(deadline, 40):
-        await _evidence(app, run)
-        await _release_old_uep(app, run)
-        await _unknown_evidence(app, run)
+        await _look(app, q)
     if deadline is None and await _no_login(app):
         # the background loop's, with no Globus login stored (it left while the batch ran): its next block and its
         # block check would reach Globus, and a login armed from here would open a browser with nobody asking — the
@@ -1483,122 +1016,56 @@ async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None)
             pause(app, bid, "no Globus login is stored on this machine (it left while the batch ran): call "
                             "authenticate() and give the user its link, then resume the batch")
     elif deadline is None:   # the background loop's alone: a switch confirms a block and may take minutes
-        await _maybe_switch(app, run)
-        await _maybe_warm(app, run)
+        await _maybe_switch(app, q)
+        if (why := await q.backend.ready(app, q, led.batch(bid))) is not None:
+            pause(app, bid, why.why)
     async with app.lock:
-        n = _admit_locked(app, run)
-    _maybe_done(app, run)
-    _close_old_runners(run)
-    run.wake.set()
+        n = _admit_locked(app, q)
+    _maybe_done(app, q)
+    q.backend.passed(app, q)
+    q.wake.set()
     return n
 
 
-def _admit_locked(app: AppCtx, run: _Run) -> int:
+def _admit_locked(app: AppCtx, q: Queue) -> int:
     """Admit what may go now (callers hold app.lock: a stop, a switch, a teardown cannot interleave)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     b = led.batch(bid)
-    if b["state"] != "admitting" or run.switching:
+    if b["state"] != "admitting":
         return 0
-    rt = app.shapes.get("compute")
-    if rt is None or (run.rt is not None and rt is not run.rt):
-        pause(app, bid, "the compute block this batch ran on was released (stop_endpoint, a switch or a teardown)")
+    room = q.backend.room(app, q, b)
+    if room.record:
+        led.update_batch(bid, **room.record)
+        b = led.batch(bid)   # the rows sent below carry the record as it stands now: its env's arch included (SS3)
+    q.waiting = room.why if isinstance(room, Wait) else None
+    if isinstance(room, Pause):
+        if room.sizing:
+            pause_sizing(app, bid, room.why, proposal=room.proposal)
+        else:
+            pause(app, bid, room.why)
         return 0
-    if run.rt is None:
-        run.rt = rt
-    if rt.reap.why:
-        pause(app, bid, f"the block is gone (reaped): {rt.reap.why}")
+    if isinstance(room, Wait):
         return 0
-    if not rt.spend_confirmed:
-        pause(app, bid, "the block's spend is no longer confirmed")
-        return 0
-    if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
-        pause(app, bid, hold)
-        return 0
-    _runner_for_block(app, run, rt)
-    _sync_block(app, run, rt)
-    if run.block_end_at is None:
-        _note_block_from_canary(app, run, rt)
-    if not led.counts(bid).get("backlog", 0):
-        return 0   # nothing left to admit: the gate has nothing to hold back, and asks for no block
-    if (rec := env_mod.record_of(b)) is not None:   # block environments: rows go only once their env is there
-        if rec.get("unbuildable"):
-            pause(app, bid, f"the batch's env {rec.get('key')} cannot be used: {rec['unbuildable']}")
-            return 0
-        state = env_mod.record_state(app, rec)
-        if state == "building":
-            run.waiting = (f"the batch's env {rec.get('key')} is being built on the login node (free): nothing is "
-                           "admitted until it is ready")
-            return 0
-        if state == "failed":
-            why = env_mod.record_error(app, rec)
-            if rec.get("retried"):   # the user's one retry failed too: final, said as such (review S1)
-                _env_unusable(app, bid, rec, f"its rebuild on the login node failed again — {why}")
-            else:
-                pause(app, bid, f"the batch's env {rec.get('key')} could not be rebuilt on the login node — {why} The "
-                                "user's yes tries the build once more; if it fails again, only another env mends it")
-            return 0
-        if (now := env_mod.current_record(app, rec)) != rec:
-            led.update_batch(bid, env=json.dumps(now))
-            b = led.batch(bid)   # the rows sent below carry the record as it stands now: its arch included (SS3)
-    remaining = run.remaining()
-    need = float(b["task_walltime_s"]) + row_engine.MARGIN_S
-    if remaining is None:
-        run.waiting = ("the block's remaining walltime is not known yet (its first check has not answered from inside "
-                       "it): nothing is admitted until it is")
-        return 0
-    run.waiting = None
-    if not row_engine.admit_ok(remaining, float(b["task_walltime_s"])) and run.next_block:
-        run.waiting = (f"the block in front (job {run.block_job or '?'}) has ~{max(0, int(remaining))} s of walltime "
-                       "left, too little for a row; the next block, which the user confirmed, is asked for once the "
-                       "tasks on this one finish" + ("" if _fresh_ok(app) else " and this one ends"))
-        return 0
-    if not row_engine.admit_ok(remaining, float(b["task_walltime_s"])):
-        job = f" (job {run.block_job})" if run.block_job else ""
-        pause(app, bid, f"the block{job} has ~{max(0, int(remaining))} s of walltime left, under task_walltime_s + "
-                        f"the {row_engine.MARGIN_S:g} s margin ({int(need)} s): the rest needs a new block, which "
-                        f"needs the user's yes — run_batch(batch_id='{bid}', confirm_spend=True)")
-        return 0
-    slot: row_engine.Slot | None = None
-    measure = measure_of(app, rt, run) if b.get("cores") is not None else None
-    if b.get("cores") is not None and measure is None:
-        # sized or not (review G3: an unsized row admitted before the measure ran with no slot and no memory watch):
-        # every row of a batch recorded with a size waits for the block's own measure
-        run.waiting = ("the block's size is not measured yet (its first check has not answered from inside it): "
-                       "nothing is admitted until it is — each row then runs in a slot of its own, watched at its "
-                       "memory")
-        return 0
-    if measure is not None:   # batch row sizing: the rows' slots on the block as it measured
-        sized = _sized_now(app, run, rt, b, measure)
-        if sized is None:
-            return 0
-        b = led.batch(bid)
-        f = sz.fit(measure, sized)
-        cap = f.slots
-        # the node lock directory's name carries the block's token: every row of every batch on it the same one
-        slot = row_engine.Slot(cores=sized.cores, cpu_ids=measure.cpu_ids, gpus=sized.gpus, gpu_ids=measure.gpu_ids,
-                               gpu_kind=measure.gpu_kind, memory_mb=sized.memory_mb, pin=sized.pin,
-                               token=led.slot_token(app.state.endpoint_id, uec_hash(rt), now=_now()))
-    else:
-        cap = capacity_for(run.workers_seen or workers_of(rt))
-    if cap != int(b["capacity"] or 0):
-        led.update_batch(bid, capacity=cap)
+    if room.window != int(b["capacity"] or 0):
+        led.update_batch(bid, capacity=room.window)
     row_engine.wrapper_code()   # read before a row is reserved: a missing file raises with nothing changed
+    facts = q.backend.facts()
     try:
         # on a facility endpoint a gone server's row can still be delivered late and run: it holds its slot there
-        rows = led.reserve(bid, ledger_session.owner_of(app), cap, uec_hash=uec_hash(rt), now=_now(),
-                           block_job=run.block_job, margin_s=HOLD_MARGIN_S,
+        rows = led.reserve(bid, ledger_session.owner_of(app), room.window, uec_hash=q.backend.config_hash(),
+                           now=_now(), block_job=facts.job, margin_s=HOLD_MARGIN_S,
                            by_sender=facility_caps(app).personal_route)
     except RetiredConfig as exc:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
     except NotLeaseHolder:
-        _let_go(app, bid)
+        live_work.let_go(app, bid)
         return 0
     # refused slots its own window had room for: name the batches holding the block's, and the remedy
-    run.held_by = _held_by_note(led, rows.holders, ssh=facility_caps(app).personal_route)
-    if run.held_by and not _held(led.counts(bid)):
-        run.waiting = run.held_by
+    q.held_by = _held_by_note(led, rows.holders, ssh=facility_caps(app).personal_route)
+    if q.held_by and not _held(led.counts(bid)):
+        q.waiting = q.held_by
     names = {"index"}
     for row in led.tasks(bid):
         r = json.loads(row["row_json"])
@@ -1606,73 +1073,9 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
     session = session_shell.Session(str(b["session_id"] or "default"), app.scratch_root)
     sent = 0
     for t in rows:
-        if _send(app, run, rt, b, t.index, t.attempt, t.row, names, session, remaining, need, slot=slot):
+        if _send(app, q, b, t.index, t.attempt, t.row, names, session, facts, slot=room.slot):
             sent += 1
     return sent
-
-
-def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
-               measure: sz.BlockMeasure) -> sz.Sizing | None:
-    """The batch's row size on this measured block, as admission uses it — or None after pausing it: a block of several
-    nodes (refused), a row that cannot fit (needs_sizing, with the numbers), a defaulted size on a block with GPUs
-    (asks), a pilot whose rows have all run (needs_sizing, with the proposal). A pilot's rows run with the whole block;
-    a default memory is the block's share, resolved here once."""
-    led = ledger_session.ledger_of(app)
-    bid = run.batch_id
-    if (why := _multi_node(rt, measure)) is not None:
-        pause_sizing(app, bid, f"{why}. {_MULTI_NODE_NOTE}")
-        return None
-    defaulted = json.loads(b.get("sizing_defaulted") or "[]")
-    if "cores" in defaulted and measure.gpu_ids:
-        pause_sizing(app, bid, f"this block has {len(measure.gpu_ids)} GPU(s): say how many each row takes "
-                               "(gpus=0 for none), and its cores and memory")
-        return None
-    pilot = int(b.get("pilot") or 0)
-    if pilot and not b.get("proposal"):
-        saved = json.loads(b.get("pilot_saved") or "null") or {
-            "cores": b.get("cores"), "memory_mb": b.get("memory_mb"), "gpus": b.get("gpus"),
-            "concurrency": b.get("concurrency")}
-        user = sz.Sizing(cores=int(saved.get("cores") or 1), memory_mb=saved.get("memory_mb"),
-                         gpus=int(saved.get("gpus") or 0), pin=bool(b.get("pin", 1)))
-        if (f := sz.fit(measure, user)).why_not:   # the rows the pilot sizes cannot fit this block at all
-            led.update_batch(bid, **sz.restored(saved))
-            pause_sizing(app, bid, f"{f.why_not}: {sz.would_need(user)}")
-            return None
-        tasks = led.tasks(bid)
-        # run = out or settled; a row sent back (a busy slot, a reap's requeue) runs again (review F5a)
-        ran = [t for t in tasks if int(t.get("attempt") or 0) > 0 and t["state"] in (*HOLDING, *TERMINAL)]
-        settled = [t for t in ran if t["state"] in TERMINAL]
-        if len(settled) >= min(pilot, len(tasks)):
-            led.update_batch(bid, **sz.restored(saved))
-            p = sz.pilot_proposal([sz.use_of(t) for t in settled], measure, gpus=user.gpus)
-            cores = (f"{p.cores} CPU(s)" if p.cores is not None else
-                     "no CPU count (their CPU-seconds could not be read, or they were killed before their end: "
-                     "ask the user for cores=)")
-            pause_sizing(app, bid, f"the pilot's {len(settled)} row(s) ran: their use suggests {cores} and "
-                                   f"{p.memory_gb:g} GB per row, {p.concurrency} at once on this block — confirm or "
-                                   f"change it with the user, then {sz.resize_call(bid, user.gpus)}", proposal=p)
-            return None
-        # the pilot's rows hold the whole block — its CPUs, its memory, its GPUs — the user's own size kept aside
-        whole = (measure.cpus, measure.avail_mb, len(measure.gpu_ids))
-        if not b.get("pilot_saved"):
-            led.update_batch(bid, pilot_saved=json.dumps(saved))
-        if (b.get("cores"), b.get("memory_mb"), b.get("gpus"), b.get("concurrency")) != (*whole, pilot):
-            led.update_batch(bid, cores=whole[0], memory_mb=whole[1], gpus=whole[2], concurrency=pilot)
-        if pilot - len(ran) <= 0:
-            return None   # the pilot's rows are out: nothing else of the batch runs beside them
-        return sz.Sizing(cores=whole[0], memory_mb=whole[1], gpus=whole[2], concurrency=pilot,
-                         pin=bool(b.get("pin", 1)))
-    sized = sz.Sizing(cores=int(b["cores"]), memory_mb=b.get("memory_mb"), gpus=int(b.get("gpus") or 0),
-                      concurrency=b.get("concurrency"), pin=bool(b.get("pin", 1)))
-    f = sz.fit(measure, sized)
-    if f.why_not:
-        pause_sizing(app, bid, f"{f.why_not}: {sz.would_need(sized)}; or size the rows to fit it: "
-                               f"{sz.resize_call(bid, sized.gpus)}")
-        return None
-    if sized.memory_mb is None and f.memory_mb:
-        led.update_batch(bid, memory_mb=f.memory_mb)
-        sized = dataclasses.replace(sized, memory_mb=f.memory_mb)
-    return sized
 
 
 def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | None = None) -> None:
@@ -1696,17 +1099,17 @@ def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | 
         led.update_batch(bid, **fields)
         led.event(bid, "batch.pause", {"reason": reason, "sizing": True})
         ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
-    run = app.batches.get(bid)
-    if run is not None:
-        run.next_block = False
-        run.wake.set()
+    q = app.batches.get(bid)
+    if q is not None:
+        q.next_block = False
+        q.wake.set()
 
 
 def _held_by_note(led: Ledger, holders: dict[str, int], *, ssh: bool) -> str | None:
     """Which other batches hold the block's shared window while this batch is refused slots (`reserve`'s own count,
     `Reserved.holders`), and what frees them — never silently. A row in flight frees its slot as it settles, and
     cancel(abort) ends it; a row of unknown fate holds until evidence, which no cancel gives: on SSH, a stop or reap
-    that retires its config once its user endpoint has exited (`_unknown_evidence`); on a facility endpoint only its
+    that retires its config once its user endpoint has exited (`SessionBlock.look`); on a facility endpoint only its
     result arriving (nothing here can tell when it no longer can run)."""
     if not holders:
         return None
@@ -1727,54 +1130,43 @@ def _held_by_note(led: Ledger, holders: dict[str, int], *, ssh: bool) -> str | N
     return text
 
 
-def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: int, attempt: int, row: Any,
-          names: set[str], session: session_shell.Session, remaining: float, need: float, *,
-          slot: row_engine.Slot | None = None) -> bool:
+def _send(app: AppCtx, q: Queue, b: dict[str, Any], index: int, attempt: int, row: Any, names: set[str],
+          session: session_shell.Session, facts: SliceFacts, *, slot: row_engine.Slot | None = None) -> bool:
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
-    guard = warmth._new_guard(rt)
+    bid = q.id
     env_sh = None
     nonce = None
     if (rec := env_mod.record_of(b)) is not None:   # block environments: the batch's own env, activated in the row
         nonce = _env_nonce(bid, rec, index, attempt)
         env_sh = env_mod.activation_sh(env_mod.activation_of(rec), nonce)
+    wall = float(b["task_walltime_s"])
     script = row_engine.task_script(row_engine.substitute(str(b["command"]), row, index, names),
                                     results_dir=row_engine.batch_dir(str(b["results_dir"]), bid), index=index,
-                                    attempt=attempt, task_walltime_s=float(b["task_walltime_s"]), session=session,
-                                    guard=guard, fields=row_engine.row_values(row, index, names), slot=slot,
+                                    attempt=attempt, task_walltime_s=wall, session=session,
+                                    fields=row_engine.row_values(row, index, names), slot=slot,
                                     env_sh=env_sh, env_nonce=nonce)
     try:
-        fut = run.runner.submit(script)
-    except Exception as exc:  # noqa: BLE001 - the Executor refused before sending (shut down): never sent
+        sent = q.backend.send(app, q, (RowRef(bid, index, attempt),), script, _key(index, attempt))
+    except Exception as exc:  # noqa: BLE001 - it was never sent (`RowBackend.send`)
         led.settle(bid, index, attempt, "backlog", only_from=("in_flight",))
-        rt.runner_stale = True
-        run.runner = None
         print(f"hpc-bridge: batch {bid} row {index} was not sent ({type(exc).__name__}: {exc})", file=sys.stderr)
         return False
-    key = (index, attempt)
-    run.futures[key] = fut
-    run.guards[key] = guard
-    run.sent_on[key] = rt
-    run.sent_block[key] = rt.block
-    run.sent_job[key] = run.block_job
-    rt.batch_inflight += 1
-    rt.block.rows += 1   # our work on THIS block: it vouches for no other (warmth._confirm_worker)
-    tid = getattr(fut, "task_id", None)
-    if tid:
-        led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=run.block_job,
-                   sent_uec=run.runner_hash, task_id=str(tid))
-    else:
-        led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=run.block_job,
-                   sent_uec=run.runner_hash)
+    q.sent[sent.key] = sent
+    tid = getattr(sent.handle, "task_id", None)
+    known: dict[str, Any] = {"task_id": str(tid)} if tid else {}
+    led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=facts.job,
+               sent_uec=q.backend.config_hash(), **known)
     try:
-        loop = asyncio.get_running_loop()
-        fut.add_done_callback(lambda _f, ev=run.wake: loop.call_soon_threadsafe(ev.set))
+        loop, wake = asyncio.get_running_loop(), q.wake
+        sent.handle.add_done_callback(lambda _f: loop.call_soon_threadsafe(wake.set))
     except RuntimeError:
         pass
     c = _counts(led, bid)
+    left, need = facts.left_s, wall + row_engine.MARGIN_S
     ledger_session.journal({"event": "batch.admit", "batch_id": bid, "index": index, "attempt": attempt, "task_id": tid,
                             "in_flight": _held(c), "capacity": int(led.batch(bid)["capacity"] or 1),
-                            "remaining_s": round(remaining, 1), "need_s": round(need, 1), "job_id": run.block_job,
+                            "remaining_s": None if left is None else round(left, 1), "need_s": round(need, 1),
+                            "job_id": facts.job,
                             # batch row sizing: what the row holds of the block's pool (None: an unsized row, a worker)
                             "cores": slot.cores if slot else None, "memory_mb": slot.memory_mb if slot else None,
                             "gpus": slot.gpus if slot else None})
@@ -1788,180 +1180,83 @@ def _env_nonce(bid: str, rec: dict[str, Any], index: int, attempt: int) -> str:
     return env_mod.nonce_for(rec, bid, int(index), int(attempt))
 
 
-def _fresh_ok(app: AppCtx) -> bool:
-    """A new block can be asked for beside the one in front: an endpoint hpc-bridge stood up, whose each confirmation
-    gets its own compute user endpoint (`fresh_ueps`); a facility MEP keeps one user endpoint, max_blocks 1."""
-    return facility_caps(app).owns_template and facility_uep(app).fresh_ueps
-
-
-async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
-    """The confirmed next block, once nothing of ours runs on the one in front: drop that shape (its block runs out its
-    last minutes on its own — no task of ours left on it) and confirm a fresh one (a new user endpoint, a new block).
-    Returns the confirming answer (its receipt), or None when nothing was switched."""
-    rt = app.shapes.get("compute")
+async def _maybe_switch(app: AppCtx, q: Queue) -> EndpointStatus | None:
+    """The next block the user's yes covers (`RowBackend.next_block`), and what asking for it means for the batch.
+    Returns the confirming answer (its receipt), or None when nothing was asked for."""
     led = ledger_session.ledger_of(app)
-    b = led.batch(run.batch_id)
-    rem = run.remaining()
-    c = led.counts(run.batch_id)
-    if not c.get("backlog", 0) or b["state"] != "admitting":
-        run.next_block = False   # nothing left for a next block to run, or the batch was paused, drained or stopped
+    nxt = await q.backend.next_block(app, q, led.batch(q.id))
+    if nxt is None:
         return None
-    if (not run.next_block or run.ensure_up is None or rt is None or rt is not run.rt or not _fresh_ok(app)
-            or rem is None or row_engine.admit_ok(rem, float(b["task_walltime_s"])) or run.futures or rt.inflight
-            or rt.batch_inflight or c.get("submit_unknown", 0) or c.get("in_flight", 0)
-            or warmth._live_task_handles(app, "compute")):
-        return None
-    old_job = run.block_job
-    async with app.lock:
-        if app.shapes.get("compute") is not rt or led.batch(run.batch_id)["state"] != "admitting":
-            return None
-        # the block in front runs out its last minutes on its own: banked to its end and the charge allowance a facility
-        # may bill past it (resources.bill_bound_s), and named until then — while it can bill
-        warmth._bank_warm_interval(rt, app)
-        billed = resources.bill_bound_s(rem)
-        if billed > 0:
-            cost.accrue(rt, app, cost.node_hours(billed, cost._block_nodes(rt, app)))
-        cost.end_block(rt, app, "left")   # it runs out its last minutes on its own
-        run.switched_left.append((old_job, _now() + max(0.0, billed)))
-        warmth._drop_compute_shape_locked(app)
-        run.switching = True
-    try:
-        st: EndpointStatus = await run.ensure_up(app, True)
-    finally:
-        run.switching = False
-    if st.status not in ("up", "provisioning"):   # a question, a refusal (the operator's ceiling), a call in flight…
-        pause(app, run.batch_id, f"the next block could not be confirmed ({st.status}): {st.notice or ''}".strip())
-        return st
-    new = app.shapes.get("compute")
-    run.rt = new
-    if new is not None:
-        _runner_for_block(app, run, new)
-    run.block_end_at = run.block_job = run.block_seen_at = None
-    run.workers_seen, run.next_block = None, False
-    run.measure, run.busy_streak = None, 0
-    if new is not None:
-        _note_block_from_canary(app, run, new)
-        led.update_batch(run.batch_id, uec_hash=uec_hash(new))
-    led.event(run.batch_id, "batch.next_block", {"after": old_job})
-    ledger_session.journal({"event": "batch.resume", "batch_id": run.batch_id,
-                            "reason": f"the next block, after job {old_job}"})
-    return st
+    if nxt.pause is not None:
+        pause(app, q.id, nxt.pause.why)
+        return nxt.receipt
+    if nxt.record:
+        led.update_batch(q.id, **nxt.record)
+    led.event(q.id, "batch.next_block", {"after": nxt.after})
+    ledger_session.journal({"event": "batch.resume", "batch_id": q.id,
+                            "reason": f"the next block, after job {nxt.after}"})
+    return nxt.receipt
 
 
-async def _maybe_warm(app: AppCtx, run: _Run) -> None:
-    """Nothing known of the block yet (it is still starting, or a new one was just asked for) and nothing of the batch
-    out: check it, as a run_shell would, at most every 10 s, so the batch learns when it answers."""
-    if run.futures or run.remaining() is not None or _now() - run.last_warm < 10.0:
-        return
-    rt = app.shapes.get("compute")
-    if (rt is None or not rt.spend_confirmed
-            or ledger_session.ledger_of(app).batch(run.batch_id)["state"] != "admitting"):
-        return
-    run.last_warm = _now()
-    async with app.lock:
-        if app.shapes.get("compute") is rt:
-            await warmth._ensure_warm_runner(app, "compute")
-    if app.shapes.get("compute") is rt:
-        _note_block_from_canary(app, run, rt)
+def _key(index: int, attempt: int) -> str:
+    """`Queue.sent`'s key for the task of one row's attempt."""
+    return f"{index}.{attempt}"
 
 
-def _drop(run: _Run, key: tuple[int, int]) -> None:
-    run.futures.pop(key, None)
-    run.guards.pop(key, None)
-    run.sent_job.pop(key, None)
-    block = run.sent_block.pop(key, None)
-    if block is not None and block.rows > 0:
-        block.rows -= 1
-    rt = run.sent_on.pop(key, None)
-    if rt is not None and rt.batch_inflight > 0:
-        rt.batch_inflight -= 1
+def _out(q: Queue) -> set[tuple[int, int]]:
+    """The rows' attempts this process holds a handle for."""
+    return {(r.idx, r.attempt) for sent in q.sent.values() for r in sent.rows}
 
 
-def _let_go(app: AppCtx, bid: str) -> None:
-    """Another server holds `bid`'s lease now: this one stops running it, and reads it only (status). Its rows still
-    out are the ledger's, which the lease holder collects; their counts come off this server's runtime and block too
-    (`_drop`) — nothing here ticks the run again, so left up they would read as work on the block for good, and as an
-    earlier block's after a reap (review round 2 of the spend clock, N2: D9's clock never ended). Still running on
-    the block they went out on, they are kept as `AppCtx.let_go_rows` until they end — their own future, or the
-    ledger's row for their attempt settled by the lease holder (warmth._let_go_ended): work on that block, an earlier
-    block's after a reap, and no idle presumption while they run (review round 3, N7: they were counted nowhere). No
-    time bound ends them (review round 4, N8: one queued behind a relaunched block ran past it)."""
-    run = app.batches.pop(bid, None)
-    if run is None:
-        return
-    kept = [r for r in app.let_go_rows if not warmth._let_go_ended(app, r)]
-    for key in {*run.futures, *run.sent_on, *run.sent_block}:
-        fut, block = run.futures.get(key), run.sent_block.get(key)
-        if fut is not None and block is not None and not fut.done():
-            kept.append(LetGoRow(block=block, future=fut, endpoint_id=app.state.endpoint_id, batch_id=bid,
-                                 index=key[0], attempt=key[1]))
-        _drop(run, key)
-    app.let_go_rows = kept
+def _drop(app: AppCtx, q: Queue, sent: Sent) -> None:
+    q.sent.pop(sent.key, None)
+    q.backend.dropped(app, sent)
 
 
-def _collect(app: AppCtx, run: _Run) -> None:
+def _collect(app: AppCtx, q: Queue) -> None:
     led = ledger_session.ledger_of(app)
-    for r in [run.runner, *run.old_runners]:
-        tg = getattr(r, "task_group_id", None) if r is not None else None
-        if tg and str(tg) not in run.groups_recorded:
+    for tg in q.backend.facts().groups:
+        if tg not in q.groups:
             # on the record as soon as the service minted it: every runner's (reconciliation reads them all, and a
             # server that restarts too)
-            led.add_task_group(run.batch_id, str(tg))
-            run.groups_recorded.add(str(tg))
-    for key, fut in list(run.futures.items()):
-        index, attempt = key
-        tid = getattr(fut, "task_id", None)
+            led.add_task_group(q.id, tg)
+            q.groups.add(tg)
+    for sent in list(q.sent.values()):
+        _bid, index, attempt = sent.rows[0]
+        tid = getattr(sent.handle, "task_id", None)
         if tid:
-            t = led.task(run.batch_id, index)
+            t = led.task(q.id, index)
             if t is not None and t.get("attempt") == attempt and not t.get("task_id"):
-                led.set_task_id(run.batch_id, index, attempt, str(tid))
-        if not fut.done():
+                led.set_task_id(q.id, index, attempt, str(tid))
+        if not sent.handle.done():
             continue
-        guard, sent_block = run.guards.get(key), run.sent_block.get(key)
-        _drop(run, key)
-        if fut.cancelled():
-            led.settle(run.batch_id, index, attempt, "backlog", only_from=("in_flight",))
+        _drop(app, q, sent)
+        if sent.handle.cancelled():
+            led.settle(q.id, index, attempt, "backlog", only_from=("in_flight",))
             continue
-        exc = fut.exception()
-        if exc is not None and tid and _client_side(exc):
-            # the SDK's own machinery failed (its result watcher quit: a laptop asleep, a network down) — not the task,
-            # which runs on in the block. It keeps its slot (nothing is refilled on it), the runner is rebuilt, and its
-            # result is pulled by REST (`_rest_pull`: a row out with a task id and no future here)
-            _runner_broken(run, exc)
+        exc = sent.handle.exception()
+        if exc is None:
+            _settle_result(app, q, index, attempt, sent.handle.result(), sent)
             continue
-        if exc is not None:
-            _settle_failure(app, run, index, attempt, exc, sent=bool(tid))
+        if not tid:   # the submit itself failed: the POST may still have reached the service (S4)
+            led.settle(q.id, index, attempt, "submit_unknown", only_from=("in_flight",),
+                       evidence=f"the submit failed: {f'{type(exc).__name__}: {exc}'[:300]}", unknown_since=_now(),
+                       unheld=None)
+            ledger_session.event(q.id, "batch.settle", index, attempt, "submit_unknown")
             continue
-        _settle_result(app, run, index, attempt, fut.result(), guard, sent_block)
+        failed = q.backend.failure(exc)
+        if failed is None:   # the channel's failure, not the task's: `_rest_pull` finds its result, now
+            q.last_recover = 0.0
+            continue
+        _settle_failure(app, q, index, attempt, failed.error or "", lost=failed.lost)
 
 
-def _client_side(exc: BaseException) -> bool:
-    """A future's exception that is the SDK's own (its AMQP result watcher gave up and failed every open future: "SDK
-    thread quit unexpectedly.", a connection it could not reopen, a channel it could not keep) — not the task's result,
-    which a TaskExecutionFailed is (a ManagerLost / WorkerLost included)."""
-    return not (type(exc).__name__ == "TaskExecutionFailed" or runner.LOST_WORKER.search(str(exc)))
-
-
-def _runner_broken(run: _Run, exc: BaseException) -> None:
-    if run.runner is not None:
-        print(f"hpc-bridge: batch {run.batch_id}: the SDK's result channel failed ({type(exc).__name__}: {exc}); "
-              "rebuilding its runner, results by REST", file=sys.stderr)
-        run.old_runners.append(run.runner)
-        run.runner, run.runner_hash = None, None
-    run.last_rest = 0.0
-
-
-def _settle_failure(app: AppCtx, run: _Run, index: int, attempt: int, exc: BaseException | str, *, sent: bool) -> None:
+def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, *, lost: bool) -> None:
+    """The service said the task failed. `lost`: its word names a worker or a manager that died."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
-    text = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
-    if not sent:   # the submit itself failed: the POST may still have reached the service (S4)
-        led.settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",),
-                   evidence=f"the submit failed: {text[:300]}", unknown_since=_now(), unheld=None)
-        ledger_session.event(bid, "batch.settle", index, attempt, "submit_unknown")
-        return
+    bid = q.id
     holding = list(HOLDING)
-    if runner.LOST_WORKER.search(text):
+    if lost:
         if led.batch(bid)["idempotent"]:
             led.settle(bid, index, attempt, "backlog", only_from=holding,
                        evidence=f"retry on evidence: {text[:300]}")
@@ -1976,54 +1271,35 @@ def _settle_failure(app: AppCtx, run: _Run, index: int, attempt: int, exc: BaseE
     ledger_session.event(bid, "batch.settle", index, attempt, "failed")
 
 
-def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any,
-                   sent_block: Block | None = None) -> None:
-    """A row's result. `sent_block`: the `Block` it went out on, from its future (None: pulled by REST, or after a
-    restart — which block it ran on is not known here, so it vouches for none)."""
+def _settle_result(app: AppCtx, q: Queue, index: int, attempt: int, res: Any, sent: Sent | None = None) -> None:
+    """A row's result. `sent`: the task it answers, as this process sent it (None: pulled by REST, or after a restart —
+    which block it ran on is not known here, so it vouches for none)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
-    rc, out, err = row_engine.shell_fields(res)
+    bid = q.id
     holding = list(HOLDING)
-    wrong_block = None
-    if guard is not None and rc is not None:
-        wrong_block = session_shell.refusal(rc, err, guard)
-    elif rc == session_shell.WRONG_BLOCK_EXIT and session_shell.WRONG_BLOCK_MARKER in err:
-        wrong_block = session_shell.Refusal(None)
-    if wrong_block is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
-        led.settle(bid, index, attempt, "backlog", only_from=holding, evidence="refused on a replacement block")
-        rt = app.shapes.get("compute")
-        if wrong_block.job and wrong_block.job not in run.relaunched and wrong_block.job != run.block_job:
-            run.relaunched.append(wrong_block.job)
-            led.add_block_seen(bid, wrong_block.job)
-        if not warmth._same_block(rt, sent_block):
-            # it went out on an earlier block — one a reap, a rejection or a switch has replaced since — or on one not
-            # known here (pulled by REST after a restart): that block's end is known already, or is not this block's
-            # to say. The block confirmed now is not the one it was sent to: it is left alone (review round 4 of the
-            # spend clock, N10: it was reaped, the user's yes withdrawn and D9's clock banked)
+    answer = q.backend.read(app, q, sent, res)
+    if answer.refused is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
+        led.settle(bid, index, attempt, "backlog", only_from=holding, evidence=answer.refused)
+        if answer.pause is not None:
+            pause(app, bid, answer.pause.why)
+        else:
             ledger_session.event(bid, "batch.settle", index, attempt, "backlog",
                                  reason="refused on a block it was not sent to")
-            return
-        job = "job " + wrong_block.job if wrong_block.job else "a job hpc-bridge cannot read"
-        why = (f"the confirmed block (job {run.block_job or '?'}) is gone: a task of {bid} reached another block "
-               f"({job}) and refused to run there")
-        if rt is run.rt and rt.reap.why is None:
-            warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
-        live_work.retire_all(app, run.rt, why)
-        pause(app, bid, f"the block was reaped — {why}")
         return
-    rep = row_engine.parse_result(out)
-    if rep is None:
+    rc, out, err = answer.shell or (None, "", "")
+    if not answer.reports:
         led.settle(bid, index, attempt, "failed", only_from=holding, rc=rc, settled_by="result",
                    tail=(out or "")[-row_engine.TAIL_BYTES:], stderr_tail=(err or "")[-row_engine.STDERR_TAIL_BYTES:],
                    evidence="the task's wrapper printed no result line")
         ledger_session.event(bid, "batch.settle", index, attempt, "failed")
         return
-    _learn_block(app, run, rep, sent_block)
+    rep = answer.reports[0]
+    q.backend.learn(app, q, sent, answer)
     if rep.rc == env_mod.ENV_RC and (rec := env_mod.record_of(led.batch(bid))) is not None:
         nonce = _env_nonce(bid, rec, index, attempt)
         ref = env_mod.refusal(rep.rc, rep.stderr_tail or err, nonce) or env_mod.refusal_mark(rep.env_refused, nonce)
         if ref is not None:   # its env refused it on its node, before its command: it ran nothing
-            _env_refused(app, run, index, attempt, rec, ref)
+            _env_refused(app, q, index, attempt, rec, ref)
             return
     if rep.duplicate:   # this task was a second copy of an attempt that already ran: its own result is elsewhere
         led.settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",),
@@ -2031,12 +1307,12 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
                    unknown_since=_now(), unheld=None)
         return
     if rep.slot_busy:
-        _slot_busy(app, run, index, attempt)
+        _slot_busy(app, q, index, attempt)
         return
     if rep.why in ("lock_dir", "tmpdir") and rep.ran is not True:
-        _lock_dir_refused(app, run, index, attempt, rep)
+        _lock_dir_refused(app, q, index, attempt, rep)
         return
-    run.busy_streak = 0
+    q.busy_streak = 0
     fields: dict[str, Any] = {"rc": rep.rc, "tail": rep.tail, "stderr_tail": rep.stderr_tail,
                               "stdout_path": rep.stdout_path, "stdout_bytes": rep.stdout_bytes,
                               "truncated": int(rep.truncated), "job_id": rep.job, "host": rep.host,
@@ -2074,33 +1350,34 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
     ledger_session.event(bid, "batch.settle", index, attempt, state, rc=rep.rc, job_id=rep.job,
                          remaining_s=rep.remaining_s)
     if pilot_kill:
-        _pilot_killed(app, run, index, b, rep)
+        _pilot_killed(app, q, index, b, rep)
     elif default_kill and "memory_gb" in json.loads(b.get("sizing_defaulted") or "[]"):
-        _default_memory_killed(app, run, index, b, rep)   # the batch's memory is still a default: ask for a size
+        _default_memory_killed(app, q, index, b, rep)   # the batch's memory is still a default: ask for a size
 
 
-def _slot_busy(app: AppCtx, run: _Run, index: int, attempt: int) -> None:
+def _slot_busy(app: AppCtx, q: Queue, index: int, attempt: int) -> None:
     """The row found no free slot on its node and ran nothing: back to the backlog, after a backoff that grows with the
     block's busy streak (never a spin); the third in a row pauses the batch, saying why — a slot the server does not
     know of is held (a row an earlier server left, a process left running)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
-    run.busy_streak += 1
+    bid = q.id
+    q.busy_streak += 1
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence="no free slot on its node within the claim wait: it ran nothing",
-               not_before=_now() + SLOT_BUSY_BACKOFF_S * run.busy_streak)
+               not_before=_now() + SLOT_BUSY_BACKOFF_S * q.busy_streak)
     ledger_session.event(bid, "batch.settle", index, attempt, "slot_busy")
-    if run.busy_streak >= SLOT_BUSY_PAUSE:
-        job = f" (job {run.block_job})" if run.block_job else ""
-        pause(app, bid, f"{run.busy_streak} rows in a row found no free slot on the block's node{job}, though the "
+    if q.busy_streak >= SLOT_BUSY_PAUSE:
+        on_job = q.backend.facts().job
+        job = f" (job {on_job})" if on_job else ""
+        pause(app, bid, f"{q.busy_streak} rows in a row found no free slot on the block's node{job}, though the "
                         "ledger has room: something hpc-bridge does not know of holds its CPUs or GPUs — a row an "
                         "earlier server sent, or a process a row left running. Find it (run_shell: ps -eo "
                         "pid,pgid,etime,args), end it, then resume with "
                         f"run_batch(batch_id='{bid}', confirm_spend=True)")
-        run.busy_streak = 0
+        q.busy_streak = 0
 
 
-def _env_refused(app: AppCtx, run: _Run, index: int, attempt: int, rec: dict[str, Any],
+def _env_refused(app: AppCtx, q: Queue, index: int, attempt: int, rec: dict[str, Any],
                  ref: env_mod.Refused) -> None:
     """The row's env refused it on its node (block environments): it ran nothing, so it goes back to the backlog, never
     failed. A built env gone from its root (a scratch purge) is rebuilt on the login node (free) and admission waits
@@ -2109,7 +1386,7 @@ def _env_refused(app: AppCtx, run: _Run, index: int, attempt: int, rec: dict[str
     user's alone, a record whose text this server does not hold — pauses the batch for good, saying the env must change
     (`_env_unusable`)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence=f"its env {ref.key} refused it on its node ({ref.why}): it ran nothing")
     ledger_session.event(bid, "batch.settle", index, attempt, "env_refused")
@@ -2149,20 +1426,21 @@ def _env_unusable(app: AppCtx, bid: str, rec: dict[str, Any], why: str) -> None:
     pause(app, bid, words)
 
 
-def _lock_dir_refused(app: AppCtx, run: _Run, index: int, attempt: int, rep: row_engine.TaskReport) -> None:
+def _lock_dir_refused(app: AppCtx, q: Queue, index: int, attempt: int, rep: row_engine.TaskReport) -> None:
     """The row's node refused its slot lock directory (`why: lock_dir`: it could not be made — a full or read-only
     /tmp — or it is not this user's private one): it ran nothing, so it goes back to the backlog, never failed; and the
     batch pauses naming the directory and the cause, as a busy slot's pause does — every row sent to that node would be
     refused the same way until someone fixes it (review R2-C). The same for a node whose TMPDIR cannot hold the row's
     output pipes (`why: tmpdir`: a `mktemp -d` or `mkfifo` that failed — review round 2)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     what = "its output pipes in the node's TMPDIR" if rep.why == "tmpdir" else "its node's slot lock directory"
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence=f"refused by {what}, it ran nothing: {rep.error or 'no reason given'}")
     ledger_session.event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
     on = f" on {rep.host}" if rep.host else ""
-    job = f" (job {rep.job or run.block_job})" if (rep.job or run.block_job) else ""
+    on_job = rep.job or q.backend.facts().job
+    job = f" (job {on_job})" if on_job else ""
     act = "make its output pipes" if rep.why == "tmpdir" else "claim its slot"
     pause(app, bid, f"a row could not {act}{on}{job}: {rep.error or 'its slot lock directory is unusable'}. "
                     "Look at it there (run_shell: ls -ld it; df -h the node's TMPDIR), fix it, then resume with "
@@ -2179,19 +1457,19 @@ def _use_of_report(index: int, rep: row_engine.TaskReport) -> dict[str, Any]:
             "nproc": rep.nproc, "rc": rep.rc, "why": rep.why}
 
 
-def _pilot_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any], rep: row_engine.TaskReport) -> None:
-    """A pilot row killed at its memory — the WHOLE block's: the pilot is over, as a pilot ends (`_sized_now`): the
-    user's own size restored (a resize merges over it), the batch at needs_sizing with a proposal from that row
+def _pilot_killed(app: AppCtx, q: Queue, index: int, b: dict[str, Any], rep: row_engine.TaskReport) -> None:
+    """A pilot row killed at its memory — the WHOLE block's: the pilot is over, as a pilot ends (`SessionBlock.room`):
+    the user's own size restored (a resize merges over it), the batch at needs_sizing with a proposal from that row
     (review R2-A2)."""
     led = ledger_session.ledger_of(app)
-    bid = run.batch_id
+    bid = q.id
     saved = json.loads(b.get("pilot_saved") or "null") or {}
     led.update_batch(bid, **sz.restored(saved))
     gpus = int(saved.get("gpus") or 0)
     whole = f"{int(b['memory_mb']) / 1024:.2f} GB" if b.get("memory_mb") else "all of it"
     again = ("it runs again at the size the user picks" if b.get("idempotent") else
              "it is not run again (not idempotent: run it again yourself if it is safe to)")
-    measure = measure_of(app, run.rt, run)
+    measure = q.backend.measure(app)
     if measure is None:
         pause_sizing(app, bid, f"pilot row {index} was killed at its memory, the block's whole ({whole}); {again}. "
                                f"Size the rows with the user: {sz.resize_call(bid, gpus)}")
@@ -2205,11 +1483,11 @@ def _pilot_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any], rep: ro
                            f"user, then {sz.resize_call(bid, gpus)}", proposal=p)
 
 
-def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any],
+def _default_memory_killed(app: AppCtx, q: Queue, index: int, b: dict[str, Any],
                            rep: row_engine.TaskReport) -> None:
     """A row killed at a DEFAULT memory (the block's share, which the user did not choose): the batch stops at
     needs_sizing with a size measured from that row — never killing row after row on a default."""
-    measure = measure_of(app, run.rt, run)
+    measure = q.backend.measure(app)
     if measure is None:
         return
     gpus = int(b.get("gpus") or 0)
@@ -2218,90 +1496,70 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
     again = ("it runs again at the size the user picks" if b.get("idempotent") else
              "it is not run again (not idempotent: run it again yourself if it is safe to)")
     cores = f"{p.cores} CPU(s)" if p.cores is not None else _NO_CPU
-    pause_sizing(app, run.batch_id, f"row {index} was killed at the default memory ({limit}, the block's share — not "
+    pause_sizing(app, q.id, f"row {index} was killed at the default memory ({limit}, the block's share — not "
                                     f"a size the user chose); {again}. Its own use suggests {cores} and "
                                     f"{p.memory_gb:g} GB per row, {p.concurrency} at once on this block — confirm or "
-                                    f"change it with the user, then {sz.resize_call(run.batch_id, gpus)}",
+                                    f"change it with the user, then {sz.resize_call(q.id, gpus)}",
                  proposal=p)
 
 
-def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport, sent_block: Block | None = None) -> None:
+def _maybe_done(app: AppCtx, q: Queue) -> None:
     led = ledger_session.ledger_of(app)
-    if rep.remaining_s is not None:
-        # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the laptop
-        # slept, a restart) never reads as fresh, and a worker clock ahead of ours adds no time (code review C2)
-        run.block_end_at = (_now() if rep.ended is None else min(_now(), rep.ended)) + rep.remaining_s
-    if rep.job:
-        if run.block_job != rep.job:
-            run.block_job = rep.job
-        if run.block_seen_at is None:
-            run.block_seen_at = _now()
-        led.add_block_seen(run.batch_id, rep.job)
-    if rep.workers:
-        run.workers_seen = rep.workers
-        _learn_workers(app, run, rep.job, rep.workers)
-    rt = app.shapes.get("compute")
-    if warmth._same_block(rt, sent_block):   # a worker of the block it went out on answered: liveness, as a task's is
-        rt.block.warm_confirmed_at = time.monotonic()
-
-
-def _maybe_done(app: AppCtx, run: _Run) -> None:
-    led = ledger_session.ledger_of(app)
-    c = _counts(led, run.batch_id)
-    if c.get("backlog", 0) == 0 and _held(c) == 0 and not run.futures:
-        b = led.batch(run.batch_id)
+    c = _counts(led, q.id)
+    if c.get("backlog", 0) == 0 and _held(c) == 0 and not q.sent:
+        b = led.batch(q.id)
         if b["state"] not in ("done", "cancelled"):
             if b.get("pilot") and not b.get("proposal"):   # a pilot of every row: its size, on the done answer
-                _pilot_done_proposal(app, run, b)
-            led.update_batch(run.batch_id, state="done", pause_reason=None)
-            led.event(run.batch_id, "batch.done", c)
+                _pilot_done_proposal(app, q, b)
+            led.update_batch(q.id, state="done", pause_reason=None)
+            led.event(q.id, "batch.done", c)
 
 
-def lookup_client(app: AppCtx, run: _Run | None = None) -> Any:
-    candidates = [run.runner] if run is not None and run.runner is not None else []
-    candidates += [getattr(app.shapes.get(n), "runner", None) for n in ("login", "compute")]
-    for r in candidates:
+def lookup_client(app: AppCtx, q: Queue | None = None) -> Any:
+    own = getattr(q.backend, "runner", None) if q is not None else None
+    for r in (own, *(getattr(app.shapes.get(n), "runner", None) for n in ("login", "compute"))):
         client = getattr(r, "task_client", lambda: None)() if r is not None else None
         if client is not None:
             return client
     return None
 
 
-async def _rest_pull(app: AppCtx, run: _Run) -> None:
+async def _rest_pull(app: AppCtx, q: Queue) -> None:
     """Rows in flight whose future this process does not hold (a restart): pulled by REST, results first."""
     led = ledger_session.ledger_of(app)
-    held = {t for (t, _a) in run.futures}
-    rows = [t for t in led.tasks(run.batch_id, states=HOLDING) if t.get("task_id") and t["idx"] not in held]
-    if not rows or (run.last_rest and _now() - run.last_rest < REST_EVERY_S):
+    held = {i for i, _a in _out(q)}
+    rows = [t for t in led.tasks(q.id, states=HOLDING) if t.get("task_id") and t["idx"] not in held]
+    if not rows or (q.last_recover and _now() - q.last_recover < REST_EVERY_S):
         return
-    client = lookup_client(app, run)
+    client = lookup_client(app, q)
     if client is None:
         return
-    run.last_rest = _now()
+    q.last_recover = _now()
     try:
         got = await asyncio.to_thread(row_engine.collect_rest, client, [str(t["task_id"]) for t in rows])
     except Exception as exc:  # noqa: BLE001 - the service unreachable: try again next pass
-        print(f"hpc-bridge: batch {run.batch_id}: REST pull failed ({exc})", file=sys.stderr)
+        print(f"hpc-bridge: batch {q.id}: REST pull failed ({exc})", file=sys.stderr)
         return
     for t in rows:
         r = got.get(str(t["task_id"]))
         if r is None or r.state == "pending":
             continue
         if r.state == "failed":
-            _settle_failure(app, run, int(t["idx"]), int(t["attempt"]), r.error, sent=True)
+            _settle_failure(app, q, int(t["idx"]), int(t["attempt"]), r.error,
+                            lost=bool(runner.LOST_WORKER.search(r.error)))
         else:
-            _settle_result(app, run, int(t["idx"]), int(t["attempt"]), r.result, None)
+            _settle_result(app, q, int(t["idx"]), int(t["attempt"]), r.result)
 
 
 async def collect_now(app: AppCtx, bid: str) -> None:
     """What came back of a batch this process runs, into the ledger (`task_polls.Collect`: poll_task by a row's id)."""
-    run = app.batches.get(bid)
-    if run is not None:
-        _collect(app, run)
-        await _rest_pull(app, run)
+    q = app.batches.get(bid)
+    if q is not None:
+        _collect(app, q)
+        await _rest_pull(app, q)
 
 
-async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
+async def _reconcile_unsent(app: AppCtx, q: Queue) -> None:
     """After a restart: a row the dead server admitted whose task id it never recorded (it died between its queueing and
     the service's answer). The batch's task group says what was sent: a task in it the ledger does not know, once it
     answers, settles the row its HPCB_RESULT names; while one is still pending nothing is decided; once every task of
@@ -2310,23 +1568,23 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
     server died mints a group at its first submit, recorded only at its next pass, so the row's task may be in a group
     no record names. Its fate cannot be learnt — no task id to pull, no group naming it — so it is settled lost, saying
     so: kept in flight it was presumed lost, held its slot, and the batch never finished (code review, round 2)."""
-    if not run.adopted:
+    if not q.adopted:
         return
     led = ledger_session.ledger_of(app)
-    mine = set(run.futures)   # this process's own sends: their ids come with the service's answer
-    unsent = [t for t in led.tasks(run.batch_id, states=("in_flight",))
+    mine = _out(q)   # this process's own sends: their ids come with the service's answer
+    unsent = [t for t in led.tasks(q.id, states=("in_flight",))
               if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine]
-    groups = led.task_groups(run.batch_id)
-    client = lookup_client(app, run)
+    groups = led.task_groups(q.id)
+    client = lookup_client(app, q)
     # no group on the record (the server died before the service's first answer): nothing can be reconciled — those
     # rows are presumed in time instead (`_presume`)
-    if not unsent or not groups or client is None or (run.last_unsent and _now() - run.last_unsent < REST_EVERY_S):
+    if not unsent or not groups or client is None or (q.last_unsent and _now() - q.last_unsent < REST_EVERY_S):
         return
-    run.last_unsent = _now()
-    ids = await row_engine.group_tasks(client, run.batch_id, groups)
+    q.last_unsent = _now()
+    ids = await row_engine.group_tasks(client, q.id, groups)
     if ids is None:
         return
-    known = {str(t["task_id"]) for t in led.tasks(run.batch_id) if t.get("task_id")}
+    known = {str(t["task_id"]) for t in led.tasks(q.id) if t.get("task_id")}
     strays = [i for i in ids if i not in known]
     got = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
     pending = False
@@ -2337,47 +1595,47 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
         rep = row_engine.parse_result(row_engine.shell_fields(res.result)[1]) if res.state == "success" else None
         if rep is None or rep.duplicate:
             continue
-        row = led.task(run.batch_id, rep.index)
+        row = led.task(q.id, rep.index)
         if row is not None and row["state"] == "in_flight" and int(row["attempt"]) == rep.attempt:
-            led.set_task_id(run.batch_id, rep.index, rep.attempt, tid)
-            _settle_result(app, run, rep.index, rep.attempt, res.result, None)
+            led.set_task_id(q.id, rep.index, rep.attempt, tid)
+            _settle_result(app, q, rep.index, rep.attempt, res.result)
     if pending:
         return
-    idempotent = bool(led.batch(run.batch_id)["idempotent"])
-    for t in led.tasks(run.batch_id, states=("in_flight",)):
+    idempotent = bool(led.batch(q.id)["idempotent"])
+    for t in led.tasks(q.id, states=("in_flight",)):
         if t.get("task_id") or (int(t["idx"]), int(t["attempt"])) in mine:
             continue
         if idempotent:
-            led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
+            led.settle(q.id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
                        evidence="never sent, as far as the record can tell: the server that queued it died first, and "
                                 "its recorded task groups list nothing for it; sent again (idempotent)")
-            ledger_session.event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
+            ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
             continue
         why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
                "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
                "not idempotent")
-        led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
+        led.settle(q.id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
                    settled_by=f"evidence: {why}", evidence=why)
-        ledger_session.event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
+        ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
 
 
-async def _reconcile(app: AppCtx, run: _Run) -> None:
+async def _reconcile(app: AppCtx, q: Queue) -> None:
     """submit_unknown rows: the batch's task group, asked for every task in it. A task the ledger does not know is
     pulled and, once it has a result, settles the row its HPCB_RESULT names; while one is still pending, nothing is
     sent again. With none left, an idempotent row goes back to the backlog (a new attempt); a non-idempotent one
     never does — it keeps its slot until the user cancels."""
     led = ledger_session.ledger_of(app)
-    unknown = led.tasks(run.batch_id, states=("submit_unknown",))
+    unknown = led.tasks(q.id, states=("submit_unknown",))
     if not unknown:
         return
-    groups = led.task_groups(run.batch_id)
-    client = lookup_client(app, run)
+    groups = led.task_groups(q.id)
+    client = lookup_client(app, q)
     if not groups or client is None:
         return
-    ids = await row_engine.group_tasks(client, run.batch_id, groups)
+    ids = await row_engine.group_tasks(client, q.id, groups)
     if ids is None:
         return
-    known = {str(t["task_id"]) for t in led.tasks(run.batch_id) if t.get("task_id")}
+    known = {str(t["task_id"]) for t in led.tasks(q.id) if t.get("task_id")}
     strays = [i for i in ids if i not in known]
     pending = False
     if strays:
@@ -2391,27 +1649,27 @@ async def _reconcile(app: AppCtx, run: _Run) -> None:
             rep = row_engine.parse_result(row_engine.shell_fields(res.result)[1])
             if rep is None or rep.duplicate:
                 continue
-            row = led.task(run.batch_id, rep.index)
+            row = led.task(q.id, rep.index)
             if row is not None and row["state"] == "submit_unknown" and int(row["attempt"]) == rep.attempt:
-                led.settle(run.batch_id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
+                led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
                            unheld="its copy's result came back (the batch's task group)")
-                _settle_result(app, run, rep.index, rep.attempt, res.result, None)
-    if pending or not led.batch(run.batch_id)["idempotent"]:
+                _settle_result(app, q, rep.index, rep.attempt, res.result)
+    if pending or not led.batch(q.id)["idempotent"]:
         return   # a non-idempotent row is never sent again, nor called lost on absence: the failed POST may have
         # queued its task in a group of its own, which no runner ever learnt
-    for t in led.tasks(run.batch_id, states=("submit_unknown",)):
+    for t in led.tasks(q.id, states=("submit_unknown",)):
         # idempotent: sent again. Its first copy may still be queued in a group we never learnt, so the row keeps
         # holding the stop (`unknown_since`) until evidence clears it
-        led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("submit_unknown",),
+        led.settle(q.id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("submit_unknown",),
                    evidence="reconciled: no task of ours in the batch's known task groups answers for it; sent again "
                             "(idempotent)")
 
 
-def _presume(app: AppCtx, run: _Run) -> None:
+def _presume(app: AppCtx, q: Queue) -> None:
     """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried, it
     only unblocks a stop or a cancel; a later result still wins. On a MEP every row out (no evidence channel exists
     there); on SSH only a row this process holds no future for (a dead server sent it: its evidence may never come).
-    Never a submit of unknown fate: its task may be queued where no clock of ours can see it (`_unknown_evidence`). The
+    Never a submit of unknown fate: its task may be queued where no clock of ours can see it (`Verdict.unheld`). The
     block evidence is this process's, else the ledger's (a block seen before the restart: any admission needed one).
 
     Its slot (Ledger.reserve): on SSH it follows the server that SENT it — held while that sender runs and the row was
@@ -2419,12 +1677,12 @@ def _presume(app: AppCtx, run: _Run) -> None:
     nothing (its wrapper has ended), whoever holds the lease now. On a facility endpoint it holds its slot for the
     batch's own window whoever sent it, as before the sender was recorded: a late delivery there can still run."""
     led = ledger_session.ledger_of(app)
-    wall = float(led.batch(run.batch_id)["task_walltime_s"])
-    seen = run.block_seen_at
-    held = set(run.futures)
+    wall = float(led.batch(q.id)["task_walltime_s"])
+    seen = q.backend.facts().seen_at
+    held = _out(q)
     ssh = facility_caps(app).can_meter_scheduler
-    any_seen = bool(json.loads(led.batch(run.batch_id).get("blocks_seen") or "[]"))
-    for t in led.tasks(run.batch_id, states=("in_flight",)):
+    any_seen = bool(json.loads(led.batch(q.id).get("blocks_seen") or "[]"))
+    for t in led.tasks(q.id, states=("in_flight",)):
         key = (int(t["idx"]), int(t["attempt"]))
         if ssh and key in held:
             continue
@@ -2433,205 +1691,40 @@ def _presume(app: AppCtx, run: _Run) -> None:
         evidence = seen if seen is not None else (float(t["admitted_at"]) if any_seen else None)
         if presumed_lost(admitted_at=float(t["admitted_at"]), block_seen_at=evidence, task_walltime_s=wall,
                          now=_now()):
-            led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "presumed_lost", only_from=("in_flight",),
+            led.settle(q.id, int(t["idx"]), int(t["attempt"]), "presumed_lost", only_from=("in_flight",),
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
                                                           "was seen; it keeps its slot and is never retried")
-            ledger_session.event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
+            ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
 
 
-# how long the reaped block's user endpoint is watched for a relaunched pilot, and its rows hold a stop
-# (`_keep_counted`)
-RELEASE_OLD_UEP_S = 300.0
-RELEASE_EVERY_S = 15.0
+async def _look(app: AppCtx, q: Queue) -> None:
+    """What the slice's own evidence says of the rows out, each verdict settled as it comes."""
+    async for v in q.backend.look(app, q, ledger_session.ledger_of(app).batch(q.id)):
+        _settle_verdict(app, q, v)
 
 
-async def _release_old_uep(app: AppCtx, run: _Run) -> None:
-    """After a reap on SSH: parsl starts a block for the task that was out on the dead one (it stays outstanding until
-    the interchange declares its manager lost, ~105 s: S8) — a block nobody confirmed (#204's pattern). That user
-    endpoint's config is retired and nothing of ours runs there any more (the batch and the interactive shape wait for
-    the user's yes, which asks for a fresh one), so its pilots are cancelled, by its own `uep.<eid>.<uep id>` marker —
-    never the endpoint-wide one, which would take the new block too."""
-    if (not run.old_uep or _now() > run.old_uep_until
-            or not facility_caps(app).can_cancel_blocks
-            or _now() - run.last_release < RELEASE_EVERY_S):
-        return
-    cur = app.shapes.get("compute")
-    if cur is not None and cur.spend_confirmed and run.old_uep_hash is not None and uec_hash(cur) == run.old_uep_hash:
-        # the block the user confirmed after the reap went to the SAME user endpoint (the same config: no fresh one per
-        # confirmation here): its pilot carries that marker and is the user's block — never released
-        run.old_uep = None
-        return
-    run.last_release = _now()
-    mark = shlex.quote(run.old_uep)
-    cmd = (f"ids=$(squeue -h -u \"$USER\" -o '%i|%o' 2>/dev/null | awk -F'|' -v m={mark} 'index($2,m){{print $1}}'); "
-           '[ -n "$ids" ] && scancel $ids 2>/dev/null; echo "HPCB_RELEASED $ids"')
-    try:
-        res = await app.login_channel.runner(app)(cmd)
-    except Exception:  # noqa: BLE001 - try again next pass
-        return
-    _, _, ids = (res.stdout or "").partition("HPCB_RELEASED")   # (squeue's lines: an id on each)
-    jobs = [j for j in ids.split() if session_shell._JOB_ID.fullmatch(j)]
+def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
+    """Rows with no result that never will have one: sent again where the batch is idempotent, else lost. Rows of
+    unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
     led = ledger_session.ledger_of(app)
-    cost.offer_cancelled(app, str(app.state.endpoint_id), jobs)   # a block ran there: the session's spend counts it
-    for j in jobs:
-        led.add_block_seen(run.batch_id, j)
-        led.event(run.batch_id, "batch.release", {"job": j, "uep": run.old_uep})
-        ledger_session.journal({"event": "batch.release", "batch_id": run.batch_id, "job_id": j, "uep": run.old_uep})
-
-
-async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
-    """SSH only: an unknown submit stops holding the stop once evidence says its task can never run nor start a block
-    — the config it went out with is retired (a stop or a reap: nothing of ours submits with it again), and the user
-    endpoint that config targets has exited, with no pilot of it queued, in two looks a few seconds apart. A task
-    left pending at the service does not start a user endpoint again; only a new submit with its config would (spike
-    S5). Counted from the failure (`unknown_since`), never the admission: the POST is long over by then. The row stays
-    what it was in the ledger (its fate is still unknown), with that evidence (`unheld`)."""
-    if not facility_caps(app).can_meter_scheduler or app.state.endpoint_id is None:
-        return
-    now = _now()
-    if now - run.last_unknown_look < EVIDENCE_EVERY_S:
-        return
-    led = ledger_session.ledger_of(app)
-    rows = [r for r in led.unknown_holding(run.batch_id)
-            if r.get("unknown_since") and now - float(r["unknown_since"]) >= UNKNOWN_SETTLE_S
-            and r.get("sent_uec") and led.retired(app.state.endpoint_id, str(r["sent_uec"]))]
-    if not rows:
-        return
-    run.last_unknown_look = now
-    seen = json.loads(led.batch(run.batch_id).get("blocks_seen") or "[]")
-    by_job: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        job = str(r.get("sent_job") or (seen[-1] if seen else ""))
-        if session_shell._JOB_ID.fullmatch(job):
-            by_job.setdefault(job, []).append(r)
-    for job, group in by_job.items():
-        q = shlex.quote(job)
-        cmd = (f"u=$(sacct -X -n -P -j {q} -o SubmitLine%800 2>/dev/null | grep -o 'uep\\.[0-9a-f.-]*' | head -n 1); "
-               'if [ -z "$u" ]; then echo "HPCB_UEPX none"; else '
-               'a=$(ps -eo args 2>/dev/null); sleep 3; b=$(ps -eo args 2>/dev/null); '
-               'q=$(squeue -h -u "$USER" -o %o 2>/dev/null | grep -cF "$u"); '
-               "echo \"HPCB_UEPX $u $(printf '%s\\n' \"$a\" | grep -cF \"$u\") "
-               "$(printf '%s\\n' \"$b\" | grep -cF \"$u\") $q ${#a} ${#b}\"; fi")
-        try:
-            res = await app.login_channel.runner(app)(cmd)
-        except Exception:  # noqa: BLE001 - no evidence this pass
+    idempotent = bool(led.batch(q.id)["idempotent"])
+    for row in v.rows:
+        if v.unheld:
+            state = str((led.task(q.id, row.idx) or {}).get("state") or "submit_unknown")
+            led.settle(q.id, row.idx, row.attempt, state, unheld=v.why)
+            ledger_session.event(q.id, "batch.unheld", row.idx, row.attempt, state, reason=v.why)
             continue
-        m = re.search(r"HPCB_UEPX (uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}) (\d+) (\d+) (\d+) (\d+) (\d+)", res.stdout or "")
-        if not m or m.group(2) != "0" or m.group(3) != "0" or m.group(4) != "0" or "0" in (m.group(5), m.group(6)):
-            continue
-        why = (f"its user endpoint ({m.group(1)}) has exited with no pilot of it queued, and the config it went out "
-               "with is retired: a task left pending at the service does not start it again (only a new submit with "
-               "that config would), so this submit can neither run nor start a block")
-        for r in group:
-            led.settle(run.batch_id, int(r["idx"]), int(r["attempt"]), str(r["state"]), unheld=why)
-            ledger_session.event(run.batch_id, "batch.unheld", int(r["idx"]), int(r["attempt"]), str(r["state"]),
-                                 reason=why)
-
-
-_ENDED = ("CANCELLED", "TIMEOUT", "FAILED", "COMPLETED", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY", "BOOT_FAIL",
-          "DEADLINE", "F")
-
-
-async def _evidence(app: AppCtx, run: _Run) -> None:
-    """SSH only: while tasks are out, look up the job(s) they were sent to on the free login shape now and then; a job
-    the scheduler says has ended settles the tasks out on it `lost`, on that evidence (a reaped block: sacct says
-    CANCELLED). The rows are the ledger's — a dead server's too — and each one's job is the one it was sent to (this
-    process's record, else the ledger's `sent_job`, else the last block the batch saw)."""
-    if not facility_caps(app).can_meter_scheduler:
-        return
-    now = _now()
-    led = ledger_session.ledger_of(app)
-    out_rows = led.tasks(run.batch_id, states=("in_flight",))
-    if not out_rows:
-        return
-    oldest = min((float(t["admitted_at"]) for t in out_rows if t.get("admitted_at")), default=None)
-    if oldest is None or now - oldest < EVIDENCE_AFTER_S or now - run.last_evidence < EVIDENCE_EVERY_S:
-        return
-    run.last_evidence = now
-    seen = json.loads(led.batch(run.batch_id).get("blocks_seen") or "[]")
-    fallback = run.block_job or (str(seen[-1]) if seen else None)
-    by_job: dict[str, list[tuple[int, int]]] = {}
-    for t in out_rows:
-        key = (int(t["idx"]), int(t["attempt"]))
-        job = run.sent_job.get(key) if key in run.sent_job else (t.get("sent_job") or None)
-        job = job or fallback
-        if job and session_shell._JOB_ID.fullmatch(str(job)):
-            by_job.setdefault(str(job), []).append(key)
-    for job, keys in by_job.items():
-        await _evidence_for(app, run, job, keys, now)
-
-
-def _keep_counted(app: AppCtx, run: _Run, keys: list[tuple[int, int]], now: float) -> None:
-    """The tasks of rows about to be settled on their block's end go on the endpoint's evidence (`AppCtx.sent_checks`):
-    parsl counts a task out on a dead block until it gives the block's manager up (~105 s: S8), and each 60 s poll until
-    then can start a block for it — so a stop waits for the service's word on them, never for the rows' alone (fake
-    cluster 2026-12-22: `down`, and a block for them 10 s later). Nothing is awaited between this and the settling, so
-    no stop finds the rows settled and their tasks not kept."""
-    if app.state.endpoint_id is None or not facility_caps(app).can_cancel_blocks:
-        return
-    led, client = ledger_session.ledger_of(app), lookup_client(app, run)
-    kept = []
-    for key in keys:
-        fut, row = run.futures.get(key), led.task(run.batch_id, key[0]) or {}
-        tid = getattr(fut, "task_id", None) or row.get("task_id")
-        if fut is not None or tid:
-            kept.append(SentCheck(future=fut, client=client, task_id=str(tid) if tid else None, what="row",
-                                  sent_at=float(row.get("admitted_at") or now), ceiling_at=now + RELEASE_OLD_UEP_S))
-    warmth._keep_checks(app, app.state.endpoint_id, kept)
-
-
-async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, int]], now: float) -> None:
-    led = ledger_session.ledger_of(app)
-    q = shlex.quote(job)
-    cmd = (f"s=$(squeue -h -j {q} -o %T 2>/dev/null | head -n 1); "
-           f"a=$(sacct -X -n -P -j {q} -o State 2>/dev/null | head -n 1 | awk '{{print $1}}'); "
-           f"u=$(sacct -X -n -P -j {q} -o SubmitLine%800 2>/dev/null | grep -o 'uep\\.[0-9a-f.-]*' | head -n 1); "
-           f"p=$(qstat -x -f {q} 2>/dev/null | sed -n 's/^ *job_state = //p' | head -n 1); "
-           'echo "HPCB_JOB_STATE squeue=$s sacct=$a pbs=$p uep=$u"')
-    try:
-        res = await app.login_channel.runner(app)(cmd)
-    except Exception:  # noqa: BLE001 - no evidence this pass
-        return
-    m = re.search(r"HPCB_JOB_STATE squeue=(\S*) sacct=(\S*) pbs=(\S*) uep=(\S*)", res.stdout or "")
-    if not m:
-        return
-    sq, sa, pb = m.group(1), m.group(2), m.group(3)
-    if sq in ("RUNNING", "COMPLETING", "PENDING", "CONFIGURING", "SUSPENDED") or pb in ("R", "Q", "E", "H"):
-        return
-    state = sa if sa in _ENDED else ("F" if pb == "F" else "")
-    if not state:
-        return
-    why = f"sacct says the block's job {job} is {state}" if state != "F" else f"PBS says the block's job {job} finished"
-    rt = run.rt
-    # the block confirmed now is the one that ended only if these rows went out on it, or the job is its own (a dead
-    # server's rows, which this process never sent): rows of an earlier block (a check found it gone, and the user
-    # confirmed the next) say nothing of it (review round 4 of the spend clock, N10). `run.block_job` is no ground: it
-    # still names the earlier block until the pass after a confirmation (`_sync_block` runs after this one)
-    on_bound = rt is not None and (any(warmth._same_block(rt, run.sent_block.get(k)) for k in keys)
-                                   or (rt.block.job is not None and job == rt.block.job))
-    if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == run.block_job:
-        run.old_uep, run.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
-        run.old_uep_hash = run.runner_hash or (uec_hash(rt) if rt is not None else None)
-    _keep_counted(app, run, keys, now)
-    for key in keys:
-        index, attempt = key
-        _drop(run, key)
-        if led.batch(run.batch_id)["idempotent"]:
-            led.settle(run.batch_id, index, attempt, "backlog", only_from=list(HOLDING),
-                       evidence=f"retry on evidence: {why}")
+        for sent in [x for x in q.sent.values() if row in x.rows]:
+            _drop(app, q, sent)
+        if idempotent:
+            led.settle(q.id, row.idx, row.attempt, "backlog", only_from=list(HOLDING),
+                       evidence=f"retry on evidence: {v.why}")
         else:
-            led.settle(run.batch_id, index, attempt, "lost", only_from=list(HOLDING), settled_by=f"evidence: {why}",
-                       evidence=why)
-        ledger_session.event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
-    full = f"the block (job {job}) ended under the batch — {why}"
-    if not on_bound:
-        return
-    if rt is not None and job in (run.block_job, rt.block.job):   # (`run.block_job` may still name the earlier block)
-        if app.shapes.get("compute") is rt and rt.reap.why is None:
-            warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
-        live_work.retire_all(app, rt, full)
-    if led.batch(run.batch_id)["state"] in PAUSABLE_STATES:
-        pause(app, run.batch_id, f"the block was reaped — {full}; its tasks out were settled lost, the backlog is kept")
+            led.settle(q.id, row.idx, row.attempt, "lost", only_from=list(HOLDING), settled_by=f"evidence: {v.why}",
+                       evidence=v.why)
+        ledger_session.event(q.id, "batch.settle", row.idx, row.attempt, "lost", reason=v.why)
+    if v.pause is not None and led.batch(q.id)["state"] in PAUSABLE_STATES:
+        pause(app, q.id, v.pause.why)
 
 
 # ---- the answer ------------------------------------------------------------------------------------------------------
@@ -2666,12 +1759,17 @@ def task_result(t: dict[str, Any], b: dict[str, Any] | None = None) -> BatchTask
         srun_steps=None if t.get("srun") is None else bool(t["srun"]))
 
 
-def gpu_note(app: AppCtx, run: _Run | None, b: dict[str, Any]) -> str:
+def _measure(app: AppCtx, q: Queue | None) -> sz.BlockMeasure | None:
+    """The block as measured, for an answer: the batch's own, else (another server runs it) the session's."""
+    return q.backend.measure(app) if q is not None else session_block.measure_of(app, app.shapes.get("compute"))
+
+
+def gpu_note(app: AppCtx, q: Queue | None, b: dict[str, Any]) -> str:
     """A batch of 0-GPU rows on a GPU block whose kind documents no value that hides every device (all but CUDA's
     empty CUDA_VISIBLE_DEVICES): its rows are NOT kept off the GPUs, and the answer says so (review W7)."""
     if b.get("cores") is None or int(b.get("gpus") or 0) > 0:
         return ""
-    m = measure_of(app, run.rt if run is not None else app.shapes.get("compute"), run)
+    m = _measure(app, q)
     if m is None or not m.gpu_ids or m.gpu_kind in row_engine.GPU_HIDE_KINDS:
         return ""
     return (f" GPU visibility is not restricted for this batch's rows: the block's {len(m.gpu_ids)} GPU(s) are of "
@@ -2687,13 +1785,13 @@ def _proposal_of(b: dict[str, Any]) -> SizingProposal | None:
     return SizingProposal(**d) if isinstance(d, dict) else None
 
 
-def _sizing_of(app: AppCtx, run: _Run | None, b: dict[str, Any]) -> BatchSizing | None:
+def _sizing_of(app: AppCtx, q: Queue | None, b: dict[str, Any]) -> BatchSizing | None:
     """A sized batch's rows and what the block (as measured) gives them."""
     if b.get("cores") is None:
         return None
     s = sz.Sizing(cores=int(b["cores"]), memory_mb=b.get("memory_mb"), gpus=int(b.get("gpus") or 0),
                   concurrency=b.get("concurrency"), pin=bool(b.get("pin", 1)))
-    m = measure_of(app, run.rt if run is not None else app.shapes.get("compute"), run)
+    m = _measure(app, q)
     f = sz.fit(m, s) if m is not None else None
     return sz.model_of(s, f=f if f is not None and not f.why_not else None,
                          defaulted=json.loads(b.get("sizing_defaulted") or "[]"))
@@ -2735,7 +1833,7 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
     led = ledger_session.ledger_of(app)
     b = led.batch(bid)
     c = led.counts(bid)
-    run = app.batches.get(bid)
+    q = app.batches.get(bid)
     total = sum(c.values())
     limit = max(1, min(int(limit or 50), 500))
     offset = max(0, int(offset or 0))
@@ -2751,13 +1849,13 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
     phase: Any
     if state in ("done", "cancelled", "needs_confirmation", "needs_sizing"):
         phase = state
-    elif _held(c) == 0 and c.get("done", 0) + c.get("failed", 0) == 0 and run is not None and run.waiting:
+    elif _held(c) == 0 and c.get("done", 0) + c.get("failed", 0) == 0 and q is not None and q.waiting:
         phase = "waiting"
     else:
         phase = "admitting"
     owner = None
     gone = None
-    if run is None and state not in ("done", "cancelled"):
+    if q is None and state not in ("done", "cancelled"):
         beat = int(_now() - float(b["heartbeat"] or 0))
         owner = f"pid {b['owner_pid']} on {b['owner_host']} (heartbeat {beat} s ago)"
         holder = led.holder(bid).holder
@@ -2770,7 +1868,7 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
                     f"its heartbeat is {int(led.lease_stale_s)} s old, collects what finished, and sends nothing more "
                     "before the user's yes")
     reason = gone or (b.get("pause_reason") if phase in ("needs_confirmation", "needs_sizing", "cancelled") else (
-        run.waiting if run is not None and phase == "waiting" else None))
+        q.waiting if q is not None and phase == "waiting" else None))
     parts = [f"{bid}: {c.get('done', 0)} done, {c.get('failed', 0)} failed, {_held(c)} out "
              f"({c.get('in_flight', 0)} in flight), {c.get('backlog', 0)} in the backlog of {total}"]
     for k in ("lost", "presumed_lost", "submit_unknown", "cancelled"):
@@ -2797,7 +1895,7 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
     elif phase == "needs_sizing":
         text += (f" Paused for its size: {reason}. Resume with run_batch(batch_id='{bid}', cores=…, memory_gb=…, "
                  "gpus=…, concurrency=…) once the user has said it; a size that fits this block needs no new yes.")
-    text += _over_note(led, bid, b) + gpu_note(app, run, b)
+    text += _over_note(led, bid, b) + gpu_note(app, q, b)
     if phase == "done" and b.get("pilot") and (p := _proposal_of(b)) is not None:
         cores = f"{p.cores} CPU(s)" if p.cores is not None else "no CPU count (no row's CPU-seconds could be read)"
         text += (f" Its rows' use suggests {cores} and {p.memory_gb:g} GB per row (`proposal`; {p.concurrency} at once "
@@ -2806,16 +1904,16 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         text += f" Another hpc-bridge server holds this batch ({owner}): this is a read of the ledger."
     if c.get("failed") and detail == "summary":
         text += f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
-    if run is not None and run.held_by and state == "admitting" and c.get("backlog", 0):
-        text += run.held_by
-    if run is not None and run.waiting and phase == "admitting" and c.get("backlog", 0) and not run.held_by:
-        text += f" Not admitting now: {run.waiting}."
+    if q is not None and q.held_by and state == "admitting" and c.get("backlog", 0):
+        text += q.held_by
+    if q is not None and q.waiting and phase == "admitting" and c.get("backlog", 0) and not q.held_by:
+        text += f" Not admitting now: {q.waiting}."
     text += _home_warning(b.get("results_dir"))
     return BatchStatus(
         batch_id=bid, phase=phase, tasks=total, chunk=int(b.get("chunk") or 1), capacity=int(b["capacity"] or 1),
         counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
         results=[task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
-        sizing=_sizing_of(app, run, b), proposal=_proposal_of(b),
+        sizing=_sizing_of(app, q, b), proposal=_proposal_of(b),
         results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), owner=owner, reason=reason, notice=text,
         env=env_mod.info_of_record(app, rec))

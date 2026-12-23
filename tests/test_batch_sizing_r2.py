@@ -94,9 +94,9 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     assert app.ledger.batch(bid)["state"] == "needs_sizing"
     # the block is reaped under rows 1-3 (sacct: CANCELLED), found by the batch's own evidence pass
     run = app.batches[bid]
-    for key in list(run.futures):
-        run.sent_job[key] = "13"
-    run.block_job = "13"
+    for s in run.sent.values():
+        s.note.job = "13"
+    run.backend.block_job = "13"
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (bid,))
     await batch.tick(app, bid)
     b = app.ledger.batch(bid)
@@ -105,7 +105,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     sent = len(runner.commands)
     res = await server._run_batch(app, batch_id=bid, confirm_spend=True)
     for _ in range(3):                                          # the new block's first check
-        app.batches[bid].last_warm = 0.0
+        app.batches[bid].backend.last_warm = 0.0
         await batch.tick(app, bid)
     again = [t for t in app.ledger.tasks(bid) if t["state"] == "in_flight" and t.get("req_mem_default")]
     assert len(runner.commands) == sent and not again, (

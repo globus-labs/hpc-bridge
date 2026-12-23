@@ -29,11 +29,11 @@ import time
 from dataclasses import dataclass
 
 from . import (
-    batch,
     binding,
     config,
     earlier,
     elsewhere,
+    live_work,
     login_gate,
     reach,
     sched_channel,
@@ -687,7 +687,7 @@ async def _connect(
         context.facility, context.machine, context.bound_entry = fac, facility, entry
     view = app.on(context)
     if placeholder is not None:
-        batch.let_go_elsewhere(view)
+        live_work.let_go_elsewhere(view)
     try:
         with sched_channel.rebind_guard(view, "connect_facility", facility) as other:
             if other is not None:

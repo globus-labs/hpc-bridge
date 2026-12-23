@@ -1301,7 +1301,7 @@ class Ledger:
         - `in_flight`: while the server that SENT it runs (it settles or presumes it; a row recorded before its sender
           was: its batch's lease holder); a gone server's only until task_walltime_s + `margin_s` past its admission
           (`HOLD_MARGIN_S`: the wrapper's own end, and delivery) — also once another server took the batch over;
-        - `submit_unknown`: until EVIDENCE says its task can no longer run (`unheld`, `batch._unknown_evidence`), or
+        - `submit_unknown`: until EVIDENCE says its task can no longer run (`unheld`, `SessionBlock.look`), or
           reconciliation settles it — whatever its batch's state or server (review round 2: a failed POST may have
           queued it, and on a MEP the next submit with that config delivers it). Never silently: a batch it holds is
           told which batch holds it (`Reserved.holders`);

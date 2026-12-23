@@ -10,7 +10,6 @@ from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 from . import (
-    batch,
     bring_up,
     calls,
     dispatch,
@@ -18,6 +17,7 @@ from . import (
     envs,
     footprint,
     ledger_session,
+    live_work,
     login_gate,
     sched_channel,
     sched_jobs,
@@ -779,7 +779,7 @@ async def _run_shell(
         key = secrets.token_hex(8) if agent_call else None
         nonce = secrets.token_hex(8)
         env_sh = envs.activation_sh(use.act, nonce) if use.act is not None else None
-        shared = batch.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
+        shared = live_work.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
         # a billed shape's ceiling kills the command (runner._under_ceiling): the session dir says by when it is over
         kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
         # an agent's login-node command stops with its call (Esc): it can be found and stopped by its key alone

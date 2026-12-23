@@ -32,12 +32,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import pool_backend, row_engine
+from hpc_bridge import pool_backend, row_engine, session_block
 from hpc_bridge.core import Core
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
 from tests.fakes import FakeFacility
+from tests.support.clocks import batch_clock
 from tests.support.runners import _FakeRunner, _PendingFuture, _Res
 from tests.support.sessions import _login_through
 
@@ -512,7 +513,7 @@ async def test_presumed_keeps_slot_never_retried(monkeypatch):
     from hpc_bridge import batch, server
 
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(mep=True, workers=3)          # capacity 2
     out = await _start(app, n=6, idempotent=True)
     assert len(runner.futures) == 2
@@ -959,7 +960,7 @@ async def test_a_reap_the_batch_reported_is_answered_by_one_yes():
     app, _rt, runner = await _batch_app()
     out = await _start(app, n=4)
     run = app.batches[out.batch_id]
-    guard = run.guards[(0, 1)]
+    guard = run.sent["0.1"].note.guard
     runner.futures[0].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 999\n"))
     await batch.tick(app, out.batch_id)
     st = await server._status(app, out.batch_id, detail="page")
@@ -971,7 +972,7 @@ async def test_a_reap_the_batch_reported_is_answered_by_one_yes():
     for _ in range(3):                                                  # the new block's first check, if not yet in
         if len(runner.futures) > sent:
             break
-        app.batches[out.batch_id].last_warm = 0.0
+        app.batches[out.batch_id].backend.last_warm = 0.0
         await batch.tick(app, out.batch_id)
     assert len(runner.futures) > sent, (res.phase, res.notice)
     assert (await server._status(app, out.batch_id)).phase == "admitting"
@@ -1001,15 +1002,17 @@ async def test_reap_evidence_settles_only_the_reaped_blocks_tasks_and_releases_i
     app, _rt, _runner = await _batch_app(workers=4)                   # capacity 3
     out = await _start(app, n=6)
     run = app.batches[out.batch_id]
-    keys = list(run.futures)
-    run.sent_job[keys[0]], run.sent_job[keys[1]], run.sent_job[keys[2]] = "13", "13", "15"
-    run.block_job = "13"
+    sent = list(run.sent.values())
+    keys = [(s.rows[0].idx, s.rows[0].attempt) for s in sent]
+    for s, job in zip(sent, ("13", "13", "15"), strict=True):
+        s.note.job = job
+    run.backend.block_job = "13"
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
     await batch.tick(app, out.batch_id)
     st = await batch.status(app, out.batch_id, detail="page")
     states = {r.index: r.state for r in st.results}
     assert states[keys[0][0]] == "lost" and states[keys[1][0]] == "lost" and states[keys[2][0]] == "in_flight"
-    assert run.old_uep == uep
+    assert run.backend.old_uep == uep
     await batch.tick(app, out.batch_id)                                # the reaped user endpoint's relaunch, released
     released = [c for c in cmds if "scancel" in c]
     assert released and all(f"-v m={uep} " in c and "scancel -u" not in c for c in released), released
@@ -1034,14 +1037,15 @@ async def test_a_new_confirmations_config_gets_a_batch_runner_of_its_own():
     app.runner_factory = factory
     rt.runner = None
     out = await _start(app, n=4)
-    first = app.batches[out.batch_id].runner
+    first = app.batches[out.batch_id].backend.runner
     rt.user_endpoint_config["hpcb_block"] = 42                        # a new confirmation's fresh token
     assert first.uec.get("hpcb_block") != 42                           # the runner's config is a copy
     for i, f in enumerate(list(first.futures)):
         f.finish(_ok_report(i))
     await batch.tick(app, out.batch_id)
     run = app.batches[out.batch_id]
-    assert run.runner is not first and run.runner.uec.get("hpcb_block") == 42 and run.runner.futures
+    now = run.backend.runner
+    assert now is not first and now.uec.get("hpcb_block") == 42 and now.futures
 
 
 async def test_the_gate_asks_for_no_block_when_nothing_is_left_to_admit():
@@ -1080,13 +1084,13 @@ def _login_fake(cmds: list[str], *, sacct: str = "CANCELLED", uep: str = _UEP, r
 
 def _count_switches(run):
     calls: list[bool] = []
-    real = run.ensure_up
+    real = run.backend.ensure_up
 
     async def spy(app_, confirm):
         calls.append(confirm)
         return await real(app_, confirm)
 
-    run.ensure_up = spy
+    run.backend.ensure_up = spy
     return calls
 
 
@@ -1096,7 +1100,7 @@ async def _at_next_block(app):
 
     app.facility.fresh_ueps = True
     out = await _start(app, n=6)
-    runner = app.batches[out.batch_id].runner
+    runner = app.batches[out.batch_id].backend.runner
     runner.futures[0].finish(_ok_report(0, remaining_s=80.0))
     await batch.tick(app, out.batch_id)
     res = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
@@ -1243,14 +1247,14 @@ async def test_a_non_idempotent_unknown_submit_is_never_resent_nor_called_lost_o
     from hpc_bridge import batch, live_work
 
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=2)
     runner.futures[1].finish(_ok_report(1))
     await batch.tick(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "submit_unknown"
-    clock[0] += batch.UNKNOWN_SETTLE_S + 1
+    clock[0] += session_block.UNKNOWN_SETTLE_S + 1
     await batch.tick(app, out.batch_id)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown" and t["unheld"] is None, t
@@ -1267,7 +1271,7 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, released="20"))
     clock = [10_000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, rt, _runner = await _batch_app(workers=3)
     app.facility.fresh_ueps = False
     out = await _start(app, n=4)
@@ -1275,7 +1279,7 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
     run = app.batches[out.batch_id]
     clock[0] += 60
     await batch.tick(app, out.batch_id)                      # sacct: CANCELLED -> reap, old_uep recorded
-    assert run.old_uep == _UEP
+    assert run.backend.old_uep == _UEP
     res = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
     assert pool_backend.uec_hash(app.shapes["compute"]) == h0       # the same config: the same user endpoint
     cmds.clear()
@@ -1296,7 +1300,7 @@ async def test_the_reaped_user_endpoint_is_released_without_a_status_call(monkey
     _login_through(monkeypatch, _login_fake(cmds))
     monkeypatch.setattr(batch, "TICK_S", 0.01)
     monkeypatch.setattr(batch, "IDLE_TICK_S", 0.01)
-    monkeypatch.setattr(batch, "RELEASE_EVERY_S", 0.0)
+    monkeypatch.setattr(session_block, "RELEASE_EVERY_S", 0.0)
     app, _rt, _runner = await _batch_app(workers=3)
     out = await _start(app, n=4)
     run = app.batches[out.batch_id]
@@ -1308,8 +1312,8 @@ async def test_the_reaped_user_endpoint_is_released_without_a_status_call(monkey
             await asyncio.sleep(0.02)
             if run.loop.done():
                 break
-        assert run.old_uep == _UEP
-        assert not (run.loop.done() and batch._now() < run.old_uep_until), (
+        assert run.backend.old_uep == _UEP
+        assert not (run.loop.done() and batch._now() < run.backend.old_uep_until), (
             "the loop exited at the reap pause: the old user endpoint's relaunched pilot is released only if someone "
             "happens to call status/cancel")
         assert sum("scancel" in c and _UEP in c for c in cmds) >= 2
@@ -1398,7 +1402,7 @@ async def test_a_restarted_server_still_sees_the_lost_rows_and_they_stop_countin
     """The rows are on the endpoint's record on disk — one this process held no future for too (the review of #430) —
     so a new server's stop waits for them as well, for RELEASE_OLD_UEP_S at most: a user endpoint that died with its
     block never says that they ended."""
-    from hpc_bridge import batch, elsewhere, server, warmth
+    from hpc_bridge import elsewhere, server, warmth
 
     app, _runner, _out, tids = await _reaped_batch(monkeypatch, futures_lost=futures_lost)
     await warmth._flush_all(app)
@@ -1410,7 +1414,7 @@ async def test_a_restarted_server_still_sees_the_lost_rows_and_they_stop_countin
     st = await server._stop_endpoint(app2)
     assert st.status == "draining" and all(t in st.notice for t in tids), st
     real = time.time
-    monkeypatch.setattr(warmth.time, "time", lambda: real() + batch.RELEASE_OLD_UEP_S + 1)
+    monkeypatch.setattr(warmth.time, "time", lambda: real() + session_block.RELEASE_OLD_UEP_S + 1)
     assert not elsewhere._may_start_one(app2, "fake-eid") and warmth._unresolved_count(app2, "fake-eid", disk) == 0
     st = await server._stop_endpoint(app2)
     assert st.status == "down" and st.spend_stopped is True, st
@@ -1419,7 +1423,7 @@ async def test_a_restarted_server_still_sees_the_lost_rows_and_they_stop_countin
 async def test_a_stop_on_an_offline_endpoint_says_when_the_lost_rows_stop_counting(monkeypatch):
     """The endpoint reads OFFLINE while the lost rows still count: they end by themselves, so the stop says from when
     another one can say `down`, and advises no teardown (the review of #430)."""
-    from hpc_bridge import batch, server, stopping, warmth
+    from hpc_bridge import server, stopping, warmth
     from hpc_bridge.models import ShellOutcome
 
     async def cold(a, command, session_id="default", shape="compute", **_kw):
@@ -1438,7 +1442,7 @@ async def test_a_stop_on_an_offline_endpoint_says_when_the_lost_rows_stop_counti
     assert all(t in st.notice for t in tids) and "Call stop_endpoint again after" in st.notice, st.notice
     assert "teardown_endpoint" not in st.notice and "Do not call" not in st.notice, st.notice
     real = time.time
-    monkeypatch.setattr(warmth.time, "time", lambda: real() + batch.RELEASE_OLD_UEP_S + 1)
+    monkeypatch.setattr(warmth.time, "time", lambda: real() + session_block.RELEASE_OLD_UEP_S + 1)
     assert (await server._stop_endpoint(app)).status == "down"
 
 
@@ -1675,7 +1679,7 @@ async def test_the_sdk_result_watcher_quitting_keeps_the_rows_in_flight(monkeypa
     from hpc_bridge import batch
 
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(workers=3)                     # capacity 2
     out = await _start(app, n=6)
     first = list(runner.futures)
@@ -1735,7 +1739,7 @@ async def test_mep_restart_presumption_still_runs_so_stop_is_not_refused_forever
     from hpc_bridge import batch, live_work, server
 
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, _runner = await _batch_app(mep=True, workers=3)          # capacity 2, block 101 seen by the canary
     out = await _start(app, n=4)
     app2, _rt2, _runner2 = await _restart(app, mep=True)               # the service still lists both as pending
@@ -1765,12 +1769,12 @@ class _NoIdYet(_BatchRunner):
 async def test_ssh_restart_before_the_first_answer_does_not_wedge_rows_in_flight(monkeypatch):
     """L4. The server died before the service's first answer: no task id, no task group. Those rows still have a path —
     presumed lost once task_walltime_s + the grace have passed since a block was seen."""
-    from hpc_bridge import batch, live_work, server
+    from hpc_bridge import live_work, server
 
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, sacct="RUNNING"))
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, _ = await _batch_app(workers=3, runner=_NoIdYet(canary=_canary()))
     out = await _start(app, n=4)                                         # the server dies within its first 2 s
     app2, _rt2, _runner2 = await _restart(app)
@@ -1792,7 +1796,7 @@ async def test_ssh_evidence_after_a_restart_settles_rows_this_process_never_sent
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, sacct="CANCELLED"))
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, _runner = await _batch_app(workers=3)
     out = await _start(app, n=4)
     app2, _rt2, _runner2 = await _restart(app)
@@ -1819,7 +1823,7 @@ async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pe
 
     app.runner_factory = factory
     out = await _start(app, n=6, idempotent=True)
-    first = app.batches[out.batch_id].runner
+    first = app.batches[out.batch_id].backend.runner
     f0 = first.futures[0]
     f0.task_id = None                                                   # the POST's answer was lost: S4
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 0", (out.batch_id,))
@@ -1830,7 +1834,7 @@ async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pe
     first.futures[1].finish(_ok_report(1))
     for _ in range(3):
         await batch.tick(app, out.batch_id)
-    second = app.batches[out.batch_id].runner
+    second = app.batches[out.batch_id].backend.runner
     assert second is not first
     assert any(_row_of(c) for c in second.commands), second.commands   # it sent rows, and their headers read
     assert _sends(second.commands, 0, attempt=2) == 0, "row 0 resent while its first copy may run"
@@ -2110,7 +2114,7 @@ async def test_an_unknown_submit_queued_in_the_group_its_own_post_minted_is_not_
     from hpc_bridge import batch, live_work
 
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     runner = _MintsOnFirstPost(canary=_canary())
     app, _rt, _ = await _batch_app(workers=3, runner=runner)
     runner.fail_submit_of = {0}
@@ -2119,7 +2123,7 @@ async def test_an_unknown_submit_queued_in_the_group_its_own_post_minted_is_not_
     await batch.tick(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "submit_unknown"
     for _ in range(3):
-        clock[0] += batch.UNKNOWN_SETTLE_S + batch.PRESUME_GRACE_S + 3600
+        clock[0] += session_block.UNKNOWN_SETTLE_S + batch.PRESUME_GRACE_S + 3600
         await batch.tick(app, out.batch_id)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown", f"settled {t['state']} while its task is queued at the service"
@@ -2142,7 +2146,7 @@ async def _ssh_unknown_after_a_stop(monkeypatch, *, ps: str = "0 0", queued: str
 
     _login_through(monkeypatch, runner_for)
     clock = [10_000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
@@ -2166,7 +2170,7 @@ async def test_an_ssh_unknown_submit_stops_holding_once_its_user_endpoint_is_gon
     app, out, clock, cmds = await _ssh_unknown_after_a_stop(monkeypatch)
     await batch.tick(app, out.batch_id)
     assert not any("HPCB_UEPX" in c for c in cmds), "looked before the failure was UNKNOWN_SETTLE_S old"
-    clock[0] += batch.UNKNOWN_SETTLE_S + 1
+    clock[0] += session_block.UNKNOWN_SETTLE_S + 1
     await batch.tick(app, out.batch_id)
     assert any("HPCB_UEPX" in c and "-j 101" in c for c in cmds)
     t = app.ledger.task(out.batch_id, 0)
@@ -2180,7 +2184,7 @@ async def test_an_ssh_unknown_submit_whose_user_endpoint_still_runs_keeps_holdin
     from hpc_bridge import batch, live_work
 
     app, out, clock, _cmds = await _ssh_unknown_after_a_stop(monkeypatch, ps="1 1")
-    clock[0] += batch.UNKNOWN_SETTLE_S + 1
+    clock[0] += session_block.UNKNOWN_SETTLE_S + 1
     await batch.tick(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["unheld"] is None and live_work.unknown_note(app) is not None
 
@@ -2190,7 +2194,7 @@ async def test_an_unknown_submit_is_never_presumed_away(monkeypatch):
     from hpc_bridge import batch, server
 
     clock = [1000.0]
-    monkeypatch.setattr(batch, "_now", lambda: clock[0])
+    batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(mep=True, workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
@@ -2348,9 +2352,9 @@ async def test_a_switched_left_block_of_unknown_job_is_still_named_in_blocks_lef
     out = await _start(app, n=2)
     run = app.batches[out.batch_id]
     rt.block.job = None
-    run.block_job = None
-    run.switched_left.append((None, batch._now() + 300))
-    left = batch._blocks_left(app, run)
+    run.backend.block_job = None
+    run.backend.switched_left.append((None, batch._now() + 300))
+    left = run.backend.blocks_left(app, run, app.ledger.batch(out.batch_id))
     assert len(left) == 2, [b.how_to_end[:60] for b in left]
 
 

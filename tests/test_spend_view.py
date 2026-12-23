@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import (
-    batch,
     commands,
     cost,
     display,
@@ -36,6 +35,7 @@ from hpc_bridge import (
 from hpc_bridge.context import FacilityContext, SeenPilots
 from hpc_bridge.ledger import Ledger, LedgerBusy, LedgerError, Owner, envelope_hold, job_hold
 from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
+from hpc_bridge.session_block import SessionBlock
 from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
     _app,
@@ -596,9 +596,8 @@ async def _up_on(world, job: str) -> None:  # noqa: F811
 
 async def _a_paused_batchs_release(app) -> None:
     """A batch paused with its block gone cancels what its old user endpoint may still start, as it is resumed."""
-    await batch._release_old_uep(app, SimpleNamespace(
-        batch_id="b-1", old_uep=f"uep.{app.state.endpoint_id}.0123", old_uep_until=sched_channel._now() + 300,
-        old_uep_hash=None, last_release=0.0))
+    await SessionBlock("b-1", None, old_uep=f"uep.{app.state.endpoint_id}.0123",
+                       old_uep_until=sched_channel._now() + 300)._release_old_uep(app)
 
 
 async def test_every_block_that_ran_on_the_sessions_yeses_is_in_its_spend(world):  # noqa: F811

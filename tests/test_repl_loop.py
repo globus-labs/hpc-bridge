@@ -423,7 +423,7 @@ async def test_18_a_raise_between_the_count_and_the_dispatch_never_wedges_the_se
     """Review round 2 (probe test_p2): the session was marked in _ready_session and cleared only in _dispatch_counted's
     finally, so anything raising in between left it "still waiting for its result" for good, with no task to poll; and
     the shape's in-flight count leaked."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, live_work
     from hpc_bridge.server import _reset_session, _run_shell
 
     app, _runners = _slow_app(timeout=0.05)
@@ -431,7 +431,7 @@ async def test_18_a_raise_between_the_count_and_the_dispatch_never_wedges_the_se
     def boom(*a, **kw):
         raise RuntimeError("a one-off failure in the window")
     if where == "shared_worker_note":
-        monkeypatch.setattr(batch, "shared_worker_note", boom)
+        monkeypatch.setattr(live_work, "shared_worker_note", boom)
     else:
         monkeypatch.setattr(envs, "for_command", lambda app: envs.ForCommand(act=object()))
         monkeypatch.setattr(envs, "activation_sh", boom)

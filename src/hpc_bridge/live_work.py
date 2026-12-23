@@ -13,8 +13,10 @@ caller narrows it to what its answer is about (`LiveWork.campaigns_on`, `swarm_s
 
 A batch has no reservation: it rides the session's compute block, and may hold it against a stop. What of the batches
 does is said here too, from `app.batches` and the ledger: `in_flight_note` (rows out), `unknown_note` (submits of
-unknown fate) and `at_work` (their ids, for an answer to show). `retire_all` is the one write: a block that was
-released or found gone has its config retired here, by whoever released or found it.
+unknown fate), `shared_worker_note` (a one-worker block a row holds) and `at_work` (their ids, for an answer to
+show). So is which batches are this process's to run: `runs_elsewhere`, and `let_go` for the ones that no longer
+are. `retire_all` is the one write to the ledger: a block that was released or found gone has its config retired
+here, by whoever released or found it.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import ledger_session
-from .context import AppCtx, ShapeRuntime, facility_caps
+from .context import AppCtx, ShapeRuntime, _no_facility_bound, facility_caps, facility_key
 from .ledger import JOB_LIVE, LedgerBusy, LedgerError, _busy
 from .pool_backend import uec_hash
 
@@ -141,7 +143,7 @@ def _ledger_batch_ids(app: AppCtx) -> list[str]:
 def unknown_note(app: AppCtx) -> str | None:
     """The batches with a submit of unknown fate: its POST may have reached the service — in a task group the client
     never learnt — so the task may be queued, and the endpoint can start a block to run it. A row holds the stop from
-    its failure until evidence says where the task could run (`batch._unknown_evidence`: on SSH, its config retired and
+    its failure until evidence says where the task could run (`SessionBlock.look`: on SSH, its config retired and
     its user endpoint gone with nothing queued) or its copy's result came back; absence from the groups we know is no
     evidence. A stop is never `down` while one holds it — this names them. None when there is none."""
     parts = []
@@ -160,6 +162,52 @@ def unknown_note(app: AppCtx) -> str | None:
                     f"with nothing queued, they can no longer run: status('{bid}', wait_s=60) looks"
                     if ssh else "On a facility endpoint nothing here can tell when they can no longer run"))
     return "; ".join(parts) or None
+
+
+def shared_worker_note(app: AppCtx, rt: ShapeRuntime | None) -> str | None:
+    """A one-worker block that a batch task holds: an interactive command waits behind it — named."""
+    if rt is None:
+        return None
+    for bid, q in app.batches.items():
+        if q.sent and q.backend.shares_worker(rt):
+            return (f"The block has one worker and {bid}'s task holds it: this command waits behind the batch's "
+                    f"current task (cancel('{bid}', 'drain') stops further batch tasks).")
+    return None
+
+
+def runs_elsewhere(app: AppCtx, bid: str) -> str | None:
+    """Why the batch is not for `app`'s facility to run, or None: another facility of the session runs it — this process
+    holds its lease already, so a second run would get it too —, or its record names another facility and endpoint. With
+    nothing connected yet it may be taken up, to collect what came back (`let_go_elsewhere` once something is)."""
+    b = ledger_session.ledger_of(app).batch(bid)
+    here, fac, eid = facility_key(app), b.get("facility"), b.get("endpoint_id")
+    if (runs := next((facility_key(v) for v in app.views() if v.here is not app.here and bid in v.batches),
+                     None)) is not None:
+        return f"{bid} runs on {runs}, not on {here}: make the call again with facility={runs!r}"
+    if fac in (None, here) or _no_facility_bound(app) or (eid is not None and eid == app.state.endpoint_id):
+        return None
+    return f"{bid} is on {fac}, not on {here}: connect_facility({fac!r}) first"
+
+
+def let_go_elsewhere(app: AppCtx) -> None:
+    """The batches taken up while nothing was connected (`runs_elsewhere`) that are not of the facility just connected
+    in that place: no longer run here — a pass would ask this one's scheduler about their jobs. Their own takes them
+    up."""
+    for bid, q in list(app.batches.items()):
+        if runs_elsewhere(app, bid) is not None:
+            if q.loop is not None:
+                q.loop.cancel()
+            let_go(app, bid)
+
+
+def let_go(app: AppCtx, bid: str) -> None:
+    """This process stops running `bid`, and reads it only (status): another server holds its lease now, or its facility
+    is another's. What its rows still out hold of the block is the backend's to say (`RowBackend.let_go`)."""
+    q = app.batches.pop(bid, None)
+    if q is None:
+        return
+    q.backend.let_go(app, q)
+    q.sent.clear()
 
 
 def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
