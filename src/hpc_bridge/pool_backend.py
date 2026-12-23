@@ -1,0 +1,376 @@
+"""What the work queue (`hpc_bridge.work_queue`) asks of the place its rows run: the seam between the one engine and
+each kind of slice (vault `Modules/pool_backend.md`).
+
+What it is: the queue owns the record (the ledger's rows, the lease, the campaign's states), the pass, chunking, and
+every settlement and pause. A backend owns the slice: what may go out now, how a task is sent and read, what became of
+one no answer came for, and how the slice ends. There are two sizes of backend:
+
+- `RowBackend`: runs rows on a slice somebody else opened and ends. The session's own compute block is one
+  (`hpc_bridge.session_block`): `stop_endpoint` ends it, never the queue.
+- `PoolBackend`: a `RowBackend` that also plans, opens, reads and ends a pool of blocks of its own, for a campaign:
+  `hpc_bridge.parsl_pool` (an endpoint hpc-bridge stood up over SSH) and `hpc_bridge.mep_pool` (a facility's).
+
+How it works:
+
+- **The backend answers, the queue acts.** `room` returns `Room`, `Wait` or `Pause`; `read` and `recover` return
+  `Answer`s; `look` returns `Verdict`s. A backend may write what it learns of its own slice (a block's workers, its
+  measure, its steward's words), never a row's state and never a batch's or a campaign's. So no backend imports the
+  queue, and `hpc_bridge.backends` alone chooses one.
+- **`send` only enqueues.** It is called under `app.lock`, so no stop can come between a row's reservation and its send.
+  A backend that must wait on a network hands the task to a sender of its own and returns a `Handle` at once.
+- **A task is found again by its `key`**, which its output or its result file names, after a restart that lost its
+  handle, whether or not the service's own id for it was ever recorded.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
+
+from .context import AppCtx
+from .models import BlockLeft, CampaignTerms, CancelResult
+from .row_engine import Slot, TaskReport
+from .sizing import Proposal
+
+if TYPE_CHECKING:
+    from .stewards import Prepared
+
+Record = dict[str, Any]   # a ledger row: a batch's, or a campaign's
+
+
+# ---- what is out -----------------------------------------------------------------------------------------------------
+
+class RowRef(NamedTuple):
+    """One attempt of one row."""
+
+    batch_id: str
+    idx: int
+    attempt: int
+
+
+class Handle(Protocol):
+    """A task out, as this process holds it: a Globus Compute future is one. The service's id for it (`task_id`) may
+    come later than the send, so it is read with getattr, at each pass."""
+
+    def done(self) -> bool: ...
+    def cancelled(self) -> bool: ...
+    def exception(self) -> BaseException | None: ...
+    def result(self) -> Any: ...
+    def add_done_callback(self, fn: Callable[[Any], object], /) -> object: ...
+
+
+@dataclass
+class Sent:
+    """One task out: its rows, its handle, and what its backend keeps of it (`note`: the block it went out on, …)."""
+
+    key: str
+    rows: tuple[RowRef, ...]
+    handle: Handle
+    note: Any = None
+
+
+@dataclass
+class Queue:
+    """This process's live part of one queue: a batch on the session's block, or a campaign and all its batches. The
+    record is the ledger's; what is here is lost with the process, and `recover` makes up for it."""
+
+    id: str
+    backend: RowBackend
+    sent: dict[str, Sent] = field(default_factory=dict)
+    names: dict[str, set[str]] = field(default_factory=dict)   # batch id -> its rows' placeholder names
+    groups: set[str] = field(default_factory=set)              # task groups on the record
+    adopted: bool = False                                      # taken over from a server that is gone
+    waiting: str | None = None                                 # why nothing is admitted now, for the answer
+    last_recover: float = 0.0
+    last_end: float = 0.0
+    # one pass at a time: the background loop's and a tool call's
+    passing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    loop: asyncio.Task[None] | None = None
+
+
+# ---- what a backend answers ------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Room:
+    """Rows may go out: at most `window` tasks at once. `slot`: what each row holds of its node (None: a whole worker).
+    `need_left_s`: each row starts only while its block has that much walltime left (0: the slice sees to it itself)."""
+
+    window: int
+    slot: Slot | None = None
+    need_left_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class Wait:
+    """Nothing goes out now, and nothing is asked of the user: the next pass looks again."""
+
+    why: str | None = None
+
+
+@dataclass(frozen=True)
+class Pause:
+    """Admission stops until the user acts: their yes, or a size for the rows (`sizing`, with what a pilot proposes)."""
+
+    why: str
+    sizing: bool = False
+    proposal: Proposal | None = None
+
+
+@dataclass
+class Answer:
+    """What came back of one task. `reports`: the rows that ran. `unstarted`: the rows it never started, which go back
+    to the backlog unrun. `refused`: it reached a block it was not sent to and ran nothing. `error`: the service's own
+    word that the task failed; `lost`: that word names a worker or manager that died. `pause`: what the answer means for
+    admission, once its rows are settled."""
+
+    reports: list[TaskReport] = field(default_factory=list)
+    unstarted: list[int] = field(default_factory=list)
+    refused: str | None = None
+    error: str | None = None
+    lost: bool = False
+    pause: Pause | None = None
+
+
+@dataclass
+class Recovered:
+    """What `recover` found of tasks this process holds no handle for. `answers`: by key. `strays`: answers of tasks the
+    record names nowhere, each with the service's id for it; its rows are the ones its reports name. `failed`: failures
+    of such tasks, which name no row. `pending`: one of them has not answered, so absence proves nothing yet.
+    `complete`: every task the service could know of was accounted for, so a row still without one was never sent as
+    far as the record can tell."""
+
+    answers: dict[str, Answer] = field(default_factory=dict)
+    strays: list[tuple[str, Answer]] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    pending: bool = False
+    complete: bool = False
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The slice's own evidence about rows out (the scheduler says their block ended): settled `lost`, or sent again
+    where the batch is idempotent. `pause`: what it means for admission."""
+
+    rows: tuple[RowRef, ...]
+    why: str
+    pause: Pause | None = None
+
+
+# ---- a pool: what it would be, and how it ends -----------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PoolSpec:
+    """open_campaign's `pool`, checked (`work_queue.parse_pool`)."""
+
+    max_blocks: int
+    walltime: str
+    walltime_s: float
+    task_walltime_s: float
+    drain_period_s: int
+    partition: str | None = None
+    account: str | None = None
+    nodes: int = 1
+    cores: int | None = None
+    memory_gb: float | None = None
+    gpus: int | None = None
+    whole_node: bool | None = None
+    workers_per_node: int | None = None
+    max_idletime: float | None = None
+
+    def asked(self) -> dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if v is not None}
+
+
+class PoolRefusal(Exception):
+    """A pool that cannot be opened: `reason` (invalid, unbounded, …) and the text."""
+
+    def __init__(self, msg: str, reason: str = "invalid") -> None:
+        super().__init__(msg)
+        self.reason = reason
+
+
+class PoolBusy(Exception):
+    """A pool that cannot be opened just now, nothing wrong with it: the user's yes is kept (`reason`, and the text)."""
+
+    def __init__(self, reason: str, msg: str) -> None:
+        super().__init__(msg)
+        self.reason = reason
+
+
+@dataclass
+class PoolPlan:
+    """What a pool would be: its config, its terms (the worst case among them), and how the answers say it. `config` is
+    the backend's own and opaque to the queue."""
+
+    spec: PoolSpec
+    config: Any
+    terms: CampaignTerms
+    rate: float
+    min_h: float | None
+    idle_s: float
+    workers: int | None
+    account: str | None
+    partition: str | None
+    deadline: float
+    unit: str
+    shown: dict[str, Any] = field(default_factory=dict)   # what it would send, as the ask shows it
+    life: str = ""                                        # how each block lives and ends
+    binds: str = ""                                       # what the envelope binds
+
+
+@dataclass
+class OpenPool:
+    """A pool ready to be recorded: its config as sent, its block request (`token`: what makes it its own), and its
+    steward's placement."""
+
+    wire: dict[str, Any]
+    token: int
+    steward: Prepared | None = None
+
+
+@dataclass
+class Ended:
+    """What `end` said: its own words, the pool's user endpoint when it found one, and whether a pid file named a
+    process that was not it. `cancelled`: each job a steward's `end()` was accepted for -> (the agent, when it
+    answered). `went`: "sent", "maybe" (no answer came back, so it may have run) or "none" (it was never sent).
+    `changed`: not sent, since the session's endpoint is not the one the call started on: the refusal."""
+
+    said: str
+    uep_id: str | None = None
+    stale: bool = False
+    cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
+    changed: Exception | None = None
+    went: Literal["sent", "maybe", "none"] = "none"
+
+
+@dataclass
+class Listing:
+    """What of the pool can still bill, as the slice reads it. `ok`: it was read. `jobs`: its blocks still listed.
+    `quiet`: nothing is left that could start another block (never True where nothing here can tell); `unproven`: why
+    not, where its jobs are gone. `busy`: what of it is still there beside its jobs (its user endpoint's process).
+    `said`: why it was not read."""
+
+    ok: bool
+    jobs: list[str] = field(default_factory=list)
+    quiet: bool = False
+    unproven: str = ""
+    busy: str = ""
+    said: str = ""
+
+
+# ---- the protocols ---------------------------------------------------------------------------------------------------
+
+class RowBackend(Protocol):
+    """A slice that runs rows. One instance per `Queue`, with what this process knows of the slice."""
+
+    name: ClassVar[str]
+    chunks: ClassVar[bool]   # a task may carry several rows (`row_engine.chunk_script`); else one row a task
+
+    # -- admission (sync, under app.lock) --
+    def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
+        """What may go out now, of the batch or campaign `rec`: the slice is up, confirmed and not retired, has
+        walltime left for a row, and is measured where the rows are sized."""
+        ...
+
+    def config_hash(self) -> str:
+        """The identity of the block request tasks go out on: what a stop retires, and the reservation checks."""
+        ...
+
+    def send(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...], script: str, key: str) -> Sent:
+        """Enqueue one task. Raises where it was certainly not sent: its rows go back."""
+        ...
+
+    def dropped(self, app: AppCtx, sent: Sent) -> None:
+        """A task is no longer out here, however it ended: what was counted for it is given back."""
+        ...
+
+    def let_go(self, app: AppCtx, q: Queue) -> None:
+        """Another server runs this queue from now on, and collects what is out. A slice that counts its work here goes
+        on counting what is still out on it, until it ends."""
+        ...
+
+    # -- what came back --
+    def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
+        """A task's result. `sent` None: pulled after a restart, so which block it went out on is not known."""
+        ...
+
+    def failure(self, exc: BaseException) -> Answer | None:
+        """A handle's exception. None: the channel failed here, not the task, which may still run: its rows keep their
+        slots and `recover` finds them."""
+        ...
+
+    def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
+        """What a task's answer says of the slice: its job, its workers, its walltime left."""
+        ...
+
+    async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
+                      recorded: frozenset[str]) -> Recovered | None:
+        """Tasks this process holds no handle for: by the service's ids (`known`: id -> key), then those in the queue's
+        task `groups` whose id is not `recorded`. Only reads. None: it could not look now."""
+        ...
+
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> list[Verdict]:
+        """The slice's own evidence about what is out, and its housekeeping, at its own pace: what the scheduler says of
+        a block that ended, its stewards' mailbox. Never called where the caller's time is short."""
+        ...
+
+    async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
+        """The background loop's alone, since it may take minutes: bring the slice to where rows can run (confirm the
+        next block the user said yes to, check one that is starting)."""
+        ...
+
+    async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
+        """Tell a cancelled batch's rows that are out to stop (its CANCELLED marker). None: told; else why not."""
+        ...
+
+    def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
+        """Every block of the slice that can still bill, until when, and what ends it."""
+        ...
+
+    def close(self) -> None:
+        """This process is done with the queue. A task not handed to the service yet is never sent."""
+        ...
+
+
+class PoolBackend(RowBackend, Protocol):
+    """A slice of blocks of a campaign's own, from its terms to its end."""
+
+    # whether an empty, quiet listing proves the pool is gone. False (a facility endpoint: nothing there reads the
+    # scheduler): the campaign is `draining` until its deadline, never `down`
+    proves_end: ClassVar[bool]
+
+    async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
+        """Whether a pool can run here at all (the endpoint's template was read and carries a pool's keys)."""
+        ...
+
+    def plan(self, app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> PoolPlan:
+        """The pool's config and terms, its worst case to `deadline`. Runs off the event loop. Raises PoolRefusal."""
+        ...
+
+    async def prepare(self, app: AppCtx, plan: PoolPlan, campaign_id: str, taken: frozenset[int]) -> OpenPool:
+        """The pool as it will be sent, none of the tokens `taken`. Starts no block. Raises PoolRefusal, or PoolBusy."""
+        ...
+
+    def why_no_end(self, app: AppCtx, rec: Record) -> str | None:
+        """Why nothing here can end or read this pool now, or None when `end` and `listing` can."""
+        ...
+
+    async def end(self, app: AppCtx, rec: Record) -> Ended:
+        """End the pool's blocks and whatever would start more, its own only."""
+        ...
+
+    async def listing(self, app: AppCtx, rec: Record) -> Listing:
+        """What of the pool can still bill: the evidence a `down` needs."""
+        ...
+
+    def spared(self, rec: Record) -> tuple[str | None, int | None]:
+        """What the release of the session's own block must leave alone for this pool: its user endpoint's id and its
+        block request. (None, None): that release cannot reach it."""
+        ...
+
+    def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
+                      ended: Ended) -> CancelResult | None:
+        """The answer to a cancel where the slice's own differs from the queue's. None: the queue's."""
+        ...
