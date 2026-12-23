@@ -2343,7 +2343,9 @@ def _reserve_block(app: AppCtx, e: dict[str, Any] | None, uec: dict[str, Any], b
                          opened_for="block")
     else:
         eid, deadline = str(e["id"]), float(e["deadline"])
-    fields = own_columns(app, p.unit, uec.get("partition")) | ({"cap_added": p.worst} if opened else {})
+    fields = own_columns(app, p.unit, uec.get("partition"))
+    if opened:
+        fields["cap_added"] = p.worst
     try:
         led.reserve_job(eid, rid, session=app.session_token, worst_case=p.worst, nodes=p.size.nodes, account=account,
                         partition=uec.get("partition"), source="pool_block", walltime_s=b.wall, rate=p.rate,
