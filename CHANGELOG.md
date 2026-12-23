@@ -37,6 +37,17 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Changed
 
+- **One work queue for batches and campaigns** (consolidation Stage 9, PR 2.1; vault `Modules/work_queue.md`).
+  `hpc_bridge.batch` and `hpc_bridge.pool` are gone. `work_queue` owns the record (rows, lease, campaign states,
+  settling, pausing) for `run_batch`, `open_campaign`, `status` and `cancel`; what holds the slice is a backend
+  (`session_block`, `parsl_pool`, `mep_pool`, chosen by `backends`, over `pool_backend`'s protocols, sharing
+  `pool_tasks` and `pool_terms`); `block_terms` says what a block is, `globus_tasks` holds the service reads and
+  `task_polls` `poll_task`'s. The tools and their answers keep their shape; the three differences follow.
+- **A campaign's task whose result channel failed on this machine keeps its slot,** and its result is read from the
+  service. Before, its rows were settled lost or sent again.
+- **A campaign's row says why it ended** (`settled_by`: timeout, memory, full directory, error, cancel), as a batch's
+  row does.
+- **`status("batch-…", wait_s=…)` for a batch inside a campaign ends as soon as nothing more can happen to it.**
 - **Every compute block is in the session's budget** (consolidation Stage 8, PR 1d: step 4 of vault `Planned/One spend
   system.md`; the user's D1–D4). A block's `confirm_spend=True` opens the session's envelope on that facility and
   account at that block's worst case, when none is open; a later block that does not fit adds its own worst case to it.
