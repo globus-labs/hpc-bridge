@@ -18,7 +18,7 @@ import itertools
 import subprocess
 import sys
 
-from hpc_bridge import batch, earlier
+from hpc_bridge import earlier, work_queue
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx
 from hpc_bridge.facility.mep import MEPFacility
@@ -298,5 +298,5 @@ def test_d_a_facility_endpoint_batch_held_by_presumed_lost_rows_says_what_unbloc
                   idempotent=False, endpoint_id="mep", uec_hash="h", session_id="s", owner=_owner())
     assert len(led.reserve("b1", _owner(), 1, uec_hash="h", by_sender=False)) == 1
     led._con.execute("update task set state = 'presumed_lost' where state = 'in_flight'")
-    text = batch._status_of(app, "b1").notice or ""
+    text = work_queue._status_of(app, "b1").notice or ""
     assert "presumed lost" in text and "keeps its slot" in text and "cancel('b1')" in text

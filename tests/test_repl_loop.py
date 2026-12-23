@@ -2,7 +2,7 @@
 
 Each test is one of the review's hermetic probes (`_live/code-review-2026-12/slice-2.md`, `slice-1.md`, `slice-4.md`,
 `slice-5.md`, `slice-6.md`), made a test:
-- #20 (slice 6 C4): four of pool.py's diagnostics printed to stdout, which is the MCP JSON-RPC stream; the pass failure
+- #20 (slice 6 C4): four of a campaign's diagnostics printed to stdout, which is the MCP JSON-RPC stream; the pass failure
   repeats every few seconds while Compute is unreachable.
 - #24 (slice 4 C3): any parsl "Failed to start block" read as "the scheduler REJECTED these terms", a submit script
   parsl could not write to a full home included; the re-ask and the stop repeated it.
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import pool, scheduler_ops
+from hpc_bridge import scheduler_ops, work_queue
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
@@ -43,8 +43,8 @@ async def test_20_a_failed_campaign_pass_is_reported_on_stderr_never_stdout(tmp_
     async def unreachable(app, cid):
         raise RuntimeError("service unreachable")
 
-    monkeypatch.setattr(pool, "tick", unreachable)
-    await asyncio.wait_for(pool._loop(app, "camp-0123456789ab"), 10)   # one failed pass; the campaign is not recorded
+    monkeypatch.setattr(work_queue, "tick_campaign", unreachable)
+    await asyncio.wait_for(work_queue._campaign_loop(app, "camp-0123456789ab"), 10)   # one failed pass; the campaign is not recorded
     out, err = capsys.readouterr()
     assert out == "", out
     assert "campaign camp-0123456789ab pass failed (RuntimeError: service unreachable)" in err, err

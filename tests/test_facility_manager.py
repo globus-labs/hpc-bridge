@@ -17,7 +17,6 @@ from globus_compute_sdk.errors import TaskExecutionFailed
 from mcp.server.fastmcp import FastMCP
 
 from hpc_bridge import (
-    batch,
     binding,
     config,
     connect,
@@ -28,11 +27,11 @@ from hpc_bridge import (
     ledger_listing,
     ledger_session,
     login_gate,
-    pool,
     sched_channel,
     server,
     swarm_nodes,
     warmth,
+    work_queue,
 )
 from hpc_bridge.agents import Agent
 from hpc_bridge.catalog.entry import CatalogEntry
@@ -785,7 +784,7 @@ async def test_a_batch_whose_endpoint_was_torn_down_keeps_its_one_run():
     bound["anvil"].machine = "anvil-by-another-name"
     await session.call().status(bid)
     assert bound["anvil"].batches[bid] is run and not bound["delta"].batches
-    assert batch._adopt(session.app.on(bound["delta"]), bid) is None
+    assert work_queue._adopt(session.app.on(bound["delta"]), bid) is None
 
 
 async def test_a_batch_taken_up_with_nothing_connected_goes_to_its_facility_once_it_is(monkeypatch):
@@ -807,13 +806,13 @@ async def test_a_campaign_has_one_live_record_on_its_own_facility():
     cid = _campaign(session.app, "anvil")
     anvil, delta = (session.app.on(c) for c in bound.values())
     # asked on another facility: refused before anything is made there
-    out = await pool._resume(delta, cid, confirm_spend=True)
+    out = await work_queue._resume_campaign(delta, cid, confirm_spend=True)
     assert (out.phase, out.reason) == ("refused", "elsewhere") and not delta.campaigns, out
     # read there while its own was not connected: it moves home, and is one record still
     camp = ledger_session.ledger_of(session.app).campaign(cid)
-    read = pool._live(delta, camp)
-    assert pool._live(anvil, camp) is read and cid in anvil.campaigns and not delta.campaigns
-    assert pool._live(delta, camp) is read and not delta.campaigns
+    read = work_queue._live(delta, camp)
+    assert work_queue._live(anvil, camp) is read and cid in anvil.campaigns and not delta.campaigns
+    assert work_queue._live(delta, camp) is read and not delta.campaigns
 
 
 async def test_a_swarm_node_s_handle_takes_its_calls_to_the_swarm_s_facility(tmp_path, monkeypatch):
@@ -887,7 +886,7 @@ async def test_a_batch_this_server_runs_on_another_facility_never_looks_abandone
     led.retire("ep-anvil", "h", why="stopped")
     (listed,) = ledger_listing.listing(session.app).entries
     assert "retired" in listed.stale                                          # no server runs it
-    batch._adopt(anvil, bid)
+    work_queue._adopt(anvil, bid)
     (listed,) = ledger_listing.listing(session.app).entries
     assert listed.stale is None, listed
 

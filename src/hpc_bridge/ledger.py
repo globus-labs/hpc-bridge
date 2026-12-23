@@ -52,8 +52,8 @@ BUSY_TIMEOUT_MS = 10_000
 # walltime gate shut, its server gone) holds nothing back for longer than this.
 WANT_FRESH_S = 30.0
 # How long past its admission a row a gone server left in flight can still hold a worker of the block: task_walltime_s
-# plus this — `batch.HOLD_MARGIN_S`, derived from the wrapper's own arithmetic plus a delivery allowance (batch passes
-# it; a test ties the two).
+# plus this — `work_queue.HOLD_MARGIN_S`, derived from the wrapper's own arithmetic plus a delivery allowance (the queue
+# passes it; a test ties the two).
 HOLD_MARGIN_S = 75.0
 
 # Network and shared filesystems SQLite's WAL cannot run on (its shared-memory index needs one host's mmap and POSIX
@@ -2141,7 +2141,7 @@ class Ledger:
                                                  json.dumps(detail, default=str)))
 
     # -- events ----------------------------------------------------------------------------------------------------
-    # -- campaigns (batch phase 3a: hpc_bridge.pool) ----------------------------------------------------------------
+    # -- campaigns (batch phase 3a: hpc_bridge.work_queue) -------------------------------------------------------------
     def add_campaign(self, campaign_id: str, *, facility: str | None, endpoint_id: str | None, scheduler: str,
                      session: str, owner: Owner, uec: dict[str, Any], uec_hash: str, pool: dict[str, Any],
                      terms: dict[str, Any], task_walltime_s: float, walltime_s: float, max_blocks: int, nodes: int,

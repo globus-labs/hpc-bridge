@@ -124,11 +124,11 @@ async def test_red_2_a_failed_ask_read_never_says_nothing_was_changed_after_an_a
 
 
 async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, monkeypatch):  # noqa: F811
-    from hpc_bridge import pool as poolmode
+    from hpc_bridge import work_queue
 
     c, _b = await _with_rows(world, 4)
     env = Ledger.open().campaign(c.campaign_id)["envelope_id"]
-    real = poolmode.stop_cancel
+    real = work_queue.stop_cancel
     landed: list[str] = []
 
     async def cancel_then_a_job_lands(app, camps, **kw):
@@ -137,7 +137,7 @@ async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, mo
         _a_job(app, env, landed[0])
         return out
 
-    monkeypatch.setattr(poolmode, "stop_cancel", cancel_then_a_job_lands)
+    monkeypatch.setattr(work_queue, "stop_cancel", cancel_then_a_job_lands)
     st = await server._stop_endpoint(world.app, campaigns="cancel")
     assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [JID], st
     assert "Nothing was" not in st.notice and not _cancelled(world, landed[0]), st.notice

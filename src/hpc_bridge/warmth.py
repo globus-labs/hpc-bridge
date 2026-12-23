@@ -1774,7 +1774,7 @@ HELD_BLOCK = ("the compute block is held: its last submit may have queued a job,
 def held_block(rt: ShapeRuntime | None) -> str | None:
     """THE rule of a hold (#212): nothing is sent to a held block request, and only a stop or a teardown ends a hold (a
     switch moves to another block request). Every send to the shape's block reads it: a check (`_confirm_worker`), a
-    batch's row and its cancel marker (batch._admit_locked, SessionBlock.stop_rows, run_batch); run_shell sends a
+    batch's row and its cancel marker (work_queue._admit_batch, SessionBlock.stop_rows, run_batch); run_shell sends a
     command only to a block a check found warm, which a held one never is. Why nothing may be sent, or None."""
     return HELD_BLOCK if rt is not None and rt.block.may_be_queued is not None else None
 

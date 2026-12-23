@@ -12,7 +12,7 @@
 5. a new confirmation upserting a config-keyed record kept its stale `held` mark, so a later server called a legitimate
    block (job 40) held: a new confirmation's request clears the mark.
 """
-from hpc_bridge import batch, server
+from hpc_bridge import server, work_queue
 from hpc_bridge.runner import CanaryResult, _failed_canary
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import MEP_UUID
@@ -35,13 +35,13 @@ async def test_1_a_running_batch_never_sends_a_row_to_a_block_that_became_held()
     run = app.batches[bid]
     assert len(runner.commands) == 1
     runner.futures[0].finish(_ok_report(0))
-    batch._collect(app, run)                       # row 0 settled: nothing of ours on the block now
+    work_queue._collect_batch(app, run)                       # row 0 settled: nothing of ours on the block now
     runner._canary = _failed_canary(RECEIPT)       # the next check meets a submit that may have queued its job
     held = await _ensure_endpoint_up(app, recheck=True)
     assert held.status == "provisioning" and rt.block.may_be_queued is not None
     sent, checks = len(runner.commands), runner.canaries
-    await batch.tick(app, bid)
-    st = batch._status_of(app, bid)
+    await work_queue.tick_batch(app, bid)
+    st = work_queue._status_of(app, bid)
     assert len(runner.commands) == sent and runner.canaries == checks, "a row or a check went to the held block"
     assert "Paused: the compute block is held" in (st.notice or ""), (st.phase, st.notice)
     # the cancel marker is a task to the block too: refused while it is held

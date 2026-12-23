@@ -1027,7 +1027,7 @@ async def test_run_batch_takes_its_own_env_without_a_new_block_records_and_shows
 async def test_a_batch_row_whose_env_is_gone_ran_nothing_goes_back_and_the_env_is_rebuilt(tmp_path):
     """The batch engine's own world (rows in flight until the test settles them): a row refused by its env's check is
     no failure — it ran nothing — so it goes back to the backlog while the env is rebuilt on the login node."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
     from tests.test_batch_sizing import _app_with, _measure, _report
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -1051,17 +1051,17 @@ async def test_a_batch_row_whose_env_is_gone_ran_nothing_goes_back_and_the_env_i
     gone = f"{envs.REFUSED} {nonce} gone {_key()} {ARCH}\n"
     runner.futures[i0].finish(_report(0, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
     runner.futures[runner.commands.index(rows[1])].finish(_report(1))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id, detail="page")
     by = {r.index: r for r in st.results}
     assert by[0].state == "backlog" and by[1].state == "done" and st.counts.failed == 0, st
     assert st.phase in ("admitting", "waiting") and "env" in f"{st.reason or ''} {st.notice or ''}", st
     assert sum(envs.BUILD_TAG in c for c in runner.commands) == 2          # rebuilt (SSH: the login node, free)
     n = len(runner.commands)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.commands) == n                                      # nothing admitted while it rebuilds
     finish_builds()
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     again = [c for c in runner.commands[n:] if row_engine.RESULT_MARK in c]
     assert len(again) == 1 and envs.REFUSED in again[0]                   # row 0 again, once the env is back
 

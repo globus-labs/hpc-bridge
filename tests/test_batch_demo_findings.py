@@ -33,10 +33,10 @@ pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
 
 async def _looping(app, out):
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app.batch_autoloop = True
-    batch._start_loop(app, app.batches[out.batch_id])
+    work_queue._start_batch_loop(app, app.batches[out.batch_id])
     await asyncio.sleep(0.05)
 
 
@@ -242,12 +242,12 @@ async def test_a_holder_of_unknown_fate_on_ssh_is_named_with_what_frees_it():
     """On an endpoint hpc-bridge stood up: a batch whose one row's submit is of unknown fate holds the block's window
     of 1. The batch it refuses is told the row is of unknown fate and that a stop (or the reap) retiring its config
     frees it once its user endpoint has exited — not that cancelling the holder does."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app(workers=2)                       # SSH (a login shape); a window of 1
     runner.fail_submit_of = {0}
     first = await _start(app, n=1)
-    await batch.tick(app, first.batch_id)
+    await work_queue.tick_batch(app, first.batch_id)
     second = await _start(app, n=2)
     st = await server._status(app, second.batch_id)
     said = " ".join(x or "" for x in (second.notice, st.notice))
@@ -257,9 +257,9 @@ async def test_a_holder_of_unknown_fate_on_ssh_is_named_with_what_frees_it():
 
 
 def test_r1_1_hold_margin_is_one_value():
-    from hpc_bridge import batch, ledger
+    from hpc_bridge import ledger, work_queue
 
-    assert ledger.HOLD_MARGIN_S == batch.HOLD_MARGIN_S == row_engine.WRAPPER_TAIL_S + batch.DELIVERY_S
+    assert ledger.HOLD_MARGIN_S == work_queue.HOLD_MARGIN_S == row_engine.WRAPPER_TAIL_S + work_queue.DELIVERY_S
 
 
 async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evidence_and_says_so(monkeypatch):
@@ -267,7 +267,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     session's batch on the same endpoint and config is told which batch holds the block's window (status / cancel).
     The row holds until evidence says its task can no longer run (round 2's ruling; round 1 had let it expire after
     task_walltime_s + a margin) — then the later batch admits."""
-    from hpc_bridge import batch, ledger_session, server
+    from hpc_bridge import ledger_session, server, work_queue
 
     async def no_marker(*_a, **_k):
         return None
@@ -276,7 +276,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     app, rt, runner = await _batch_app(workers=2, mep=True)              # a window of 1
     runner.fail_submit_of = {0}
     first = await _start(app, n=1)
-    await batch.tick(app, first.batch_id)
+    await work_queue.tick_batch(app, first.batch_id)
     assert (await server._status(app, first.batch_id)).counts.submit_unknown == 1
     await server._cancel(app, first.batch_id, "abort")
     assert (await server._status(app, first.batch_id)).phase == "cancelled"
@@ -285,7 +285,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     assert pool_backend.uec_hash(rt2) == pool_backend.uec_hash(rt)
     second = await _start(app2, n=4)
     for _ in range(3):
-        await batch.tick(app2, second.batch_id)
+        await work_queue.tick_batch(app2, second.batch_id)
     st = await server._status(app2, second.batch_id)
     said = " ".join(x or "" for x in (second.notice, st.notice, st.reason))
     assert st.counts.in_flight >= 1 or first.batch_id in said, (
@@ -294,16 +294,16 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     # a MEP: no evidence can come but the row's result, and cancelling its batch frees nothing — said so, plainly
     assert "1 of them of unknown fate" in said and "frees only when its result arrives" in said, said
     assert "cancel('<id>', 'abort')" not in said, said
-    later = time.time() + 60 + batch.HOLD_MARGIN_S + 1                   # task_walltime_s 60 past its submit
+    later = time.time() + 60 + work_queue.HOLD_MARGIN_S + 1                   # task_walltime_s 60 past its submit
     batch_clock(monkeypatch, lambda: later)
-    await batch.tick(app2, second.batch_id)
+    await work_queue.tick_batch(app2, second.batch_id)
     led = ledger_session.ledger_of(app2)
     assert led.counts(second.batch_id)["in_flight"] == 0                  # no evidence yet: still held, still named
     assert first.batch_id in ((await server._status(app2, second.batch_id)).notice or "")
     [row] = led.tasks(first.batch_id)
     assert led.settle(first.batch_id, int(row["idx"]), int(row["attempt"]), "submit_unknown",
                       unheld="evidence: its copy cannot run")
-    await batch.tick(app2, second.batch_id)
+    await work_queue.tick_batch(app2, second.batch_id)
     assert led.counts(second.batch_id)["in_flight"] == 1
 
 
@@ -345,13 +345,13 @@ def test_r1_2_a_batch_refused_by_its_own_window_does_not_ask(tmp_path):
 async def test_r1_3_a_second_batch_overfills_the_window_the_first_learned():
     """Two batches on ONE block: the first learnt from its results that the block has 3 workers (a window of 2); a
     second batch started now reads the config's 8 — the block's window is the smaller."""
-    from hpc_bridge import batch, ledger_session
+    from hpc_bridge import ledger_session, work_queue
 
     app, _rt, runner = await _batch_app(workers=8)       # the config says 8 workers; the canary names no count
     first = await _start(app, n=20)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))                          # each result: workers 3 (PARSL_WORKER_COUNT on the node)
-    await batch.tick(app, first.batch_id)
+    await work_queue.tick_batch(app, first.batch_id)
     led = ledger_session.ledger_of(app)
     assert int(led.batch(first.batch_id)["capacity"]) == 2, led.batch(first.batch_id)["capacity"]
     second = await _start(app, n=20)
@@ -365,13 +365,13 @@ async def test_r2_a_drained_batch_with_rows_out_still_bounds_the_window_it_learn
     """r1_3's case, one step on: the first batch learnt from its results that the block has 3 workers (a window of 2)
     and has 2 rows out; the user drains it. A second batch reads the config's 8 workers (a window of 7): the learnt
     count is the BLOCK's (on the ledger), and a batch with rows on the block bounds the window, admitting or not."""
-    from hpc_bridge import batch, ledger_session, server
+    from hpc_bridge import ledger_session, server, work_queue
 
     app, _rt, runner = await _batch_app(workers=8)       # the config says 8 workers; the canary names no count
     first = await _start(app, n=20)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))                          # each result: workers 3 (PARSL_WORKER_COUNT on the node)
-    await batch.tick(app, first.batch_id)
+    await work_queue.tick_batch(app, first.batch_id)
     led = ledger_session.ledger_of(app)
     assert int(led.batch(first.batch_id)["capacity"]) == 2
     assert led.counts(first.batch_id).get("in_flight", 0) == 2
@@ -386,13 +386,13 @@ async def test_r2_a_drained_batch_with_rows_out_still_bounds_the_window_it_learn
 async def test_r2_the_learnt_count_outlives_the_batch_that_learnt_it():
     """The first batch finished (done: no rows out, not admitting); the block's 3 workers it learnt still bound the
     next batch, which reads the config's 8."""
-    from hpc_bridge import batch, ledger_session
+    from hpc_bridge import ledger_session, work_queue
 
     app, _rt, runner = await _batch_app(workers=8)
     first = await _start(app, n=2)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))
-    await batch.tick(app, first.batch_id)
+    await work_queue.tick_batch(app, first.batch_id)
     led = ledger_session.ledger_of(app)
     assert led.batch(first.batch_id)["state"] == "done"
     second = await _start(app, n=20)
@@ -486,7 +486,7 @@ def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(
     import signal
     from collections import Counter
 
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _run_wrapper
 
     rd = tmp_path / "rd"
@@ -531,7 +531,7 @@ def test_r2_the_wrapper_holds_its_worker_no_longer_than_its_own_arithmetic_says(
     # On the wall: freed well inside twice its arithmetic (the 300 s child never held it). Twice, since a loaded
     # machine stretches the wrapper's own work between its waits (20.3 s at a load of 83 against 16).
     assert held < 2 * (wall + row_engine.WRAPPER_TAIL_S), f"the worker was held {held:.1f} s past the task's start"
-    assert batch.HOLD_MARGIN_S >= row_engine.WRAPPER_TAIL_S + batch.DELIVERY_S
+    assert work_queue.HOLD_MARGIN_S >= row_engine.WRAPPER_TAIL_S + work_queue.DELIVERY_S
 
 
 def _cancelled_report(index: int, attempt: int = 1):
@@ -546,7 +546,7 @@ def _cancelled_report(index: int, attempt: int = 1):
 async def test_r1_4_wait_s_ends_once_a_cancelled_batch_has_nothing_left_out(monkeypatch, mode):
     """After cancel(drain) (or a stop's refusal: "wait for them (status(id, wait_s=60))") or cancel(abort), the rows
     still out settle done / cancelled; once nothing is out and the batch admits nothing, the wait ends."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     async def marker_written(*_a, **_k):
         return None
@@ -557,7 +557,7 @@ async def test_r1_4_wait_s_ends_once_a_cancelled_batch_has_nothing_left_out(monk
     c = await server._cancel(app, out.batch_id, mode)
     assert c.in_flight == 2, c
     app.batch_autoloop = True
-    batch._start_loop(app, app.batches[out.batch_id])
+    work_queue._start_batch_loop(app, app.batches[out.batch_id])
     rep = _ok_report if mode == "drain" else _cancelled_report
     loop = asyncio.get_running_loop()
     loop.call_later(0.3, lambda: [runner.futures[i].finish(rep(i)) for i in (0, 1)])

@@ -182,7 +182,7 @@ async def test_a_missing_wrapper_refuses_run_batch_with_nothing_recorded_or_sent
 
 
 async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reserved(tmp_path, monkeypatch):
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _ok_report, _start
 
     app, _rt, runner = await _batch_app(workers=3)                       # capacity 2: four rows wait
@@ -193,7 +193,7 @@ async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reser
         runner.futures[0].finish(_ok_report(0))                         # a slot frees: the next pass would admit
         before = len(runner.commands)
         with pytest.raises(RuntimeError, match=r"no-such\.sh"):
-            await batch.tick(app, out.batch_id)
+            await work_queue.tick_batch(app, out.batch_id)
         assert len(runner.commands) == before
         assert app.ledger.counts(out.batch_id).get("backlog") == 4, app.ledger.counts(out.batch_id)
     finally:

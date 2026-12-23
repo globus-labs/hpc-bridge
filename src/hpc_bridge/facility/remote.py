@@ -2512,7 +2512,7 @@ class SlurmFacility:
         self.logs_block_requests = True  # …and it names each block request in its compute user endpoint's log
         self.compute_init_blocks = compute_init_blocks(uep)  # …and starts this many blocks per new life
         self.takes_resources = takes_resources(uep)  # …and renders a block's size (hpc_bridge.resources)
-        self.takes_pools = takes_pools(uep)  # …and what a campaign pool needs (hpc_bridge.pool)
+        self.takes_pools = takes_pools(uep)  # …and what a campaign pool needs (hpc_bridge.work_queue)
         # the node's FQDN, else the address this connection reached — each only if the client reaches it on the
         # alias's own path (its port; never an address through a proxy) — else the alias
         target = getattr(self.cli, "target", None)

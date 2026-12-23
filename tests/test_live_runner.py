@@ -1359,7 +1359,7 @@ def sweep_world(tmp_path, monkeypatch):
     """The runner's world: a manifest and local file of its own, the maintainer's login names, ssh answered by a fake,
     hpc-bridge's functions answered by `_Hpcb` behind runtime guards, every billed entry point a recorded violation,
     a HOME of its own (nothing may be written there), and no real waiting."""
-    from hpc_bridge import pool, server, swarm
+    from hpc_bridge import server, swarm, work_queue
 
     (tmp_path / "facilities.yaml").write_text(MANIFEST_TEXT)
     (tmp_path / "facilities.local.yaml").write_text(LOCAL_TEXT)
@@ -1394,7 +1394,7 @@ def sweep_world(tmp_path, monkeypatch):
         fn = getattr(server, name)   # patched in the module that defines it, where its callers look it up
         monkeypatch.setattr(f"{fn.__module__}.{name}", _guard(violations, name, fn))
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
-    monkeypatch.setattr(pool, "open_campaign", _guard(violations, "open_campaign", pool.open_campaign))
+    monkeypatch.setattr(work_queue, "open_campaign", _guard(violations, "open_campaign", work_queue.open_campaign))
     monkeypatch.setattr(run, "globus_state", lambda: {"login": ("works", None)})   # never the real token store
     monkeypatch.setattr(run, "keep_awake", lambda: False)   # no real caffeinate from a test
     # each facility's worker runs here, where the fakes are (a worker process would reach the real hpc-bridge);

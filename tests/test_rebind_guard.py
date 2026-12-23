@@ -26,12 +26,12 @@ from hpc_bridge import (
     earlier,
     governance,
     meter,
-    pool,
     sched_channel,
     sched_jobs,
     server,
     stewards,
     swarm_nodes,
+    work_queue,
 )
 from hpc_bridge.agents import Agent
 from hpc_bridge.models import ConnectFacilityResult, EndpointStatus
@@ -422,7 +422,7 @@ async def test_open_campaign_cancel_campaign_and_a_blocks_admission_answer_busy(
     oc = await server._open_campaign(app, pool={"max_blocks": 1}, confirm_spend=True)
     assert oc.phase == "busy" and oc.reason == "call_in_flight", oc
     assert (oc.notice or "").startswith("Not opened, and not refused: a connect_facility to fakehpc"), oc
-    cc = await pool.cancel_campaign(app, "camp-000000000000", "abort")
+    cc = await work_queue.cancel_campaign(app, "camp-000000000000", "abort")
     assert cc.status == "refused" and cc.mode == "abort", cc
     assert (cc.notice or "").startswith("camp-000000000000: nothing was cancelled — a connect_facility"), cc
     ba = await governance.block_admission(app, "compute", partition="main",

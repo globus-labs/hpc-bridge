@@ -550,8 +550,8 @@ def wrapper_code() -> str:
     """The code every row sends after its header: the wrapper's file less its comment lines. Read on first use and
     kept, so every row this process sends runs the same text, never a file changed under it (an edit takes effect
     with the server's restart). Not at import: a missing file must not take the server's other tools down with it.
-    It raises read_wrapper's RuntimeError, naming the cause, before any row is reserved (`batch.run_batch` refuses with
-    it; the admits read it first)."""
+    It raises read_wrapper's RuntimeError, naming the cause, before any row is reserved (`work_queue.run_batch` refuses
+    with it; the admits read it first)."""
     return without_comment_lines(read_wrapper(name=WRAPPER_FILE))
 
 

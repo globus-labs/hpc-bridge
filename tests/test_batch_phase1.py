@@ -10,9 +10,9 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `Ledger.add_batch(...)`, `take_lease(batch_id, owner)`, `reserve(batch_id, owner, n, uec_hash=…)` (the ONE admission
   choke point: lease holder, retired configs and the window are checked in one BEGIN IMMEDIATE transaction),
   `retire(endpoint_id, uec_hash, why)`, `counts(batch_id)`, `tasks(batch_id)`.
-- `row_engine.admit_ok(remaining_s, task_walltime_s, margin_s)`, `batch.presumed_lost(...)`,
+- `row_engine.admit_ok(remaining_s, task_walltime_s, margin_s)`, `work_queue.presumed_lost(...)`,
   `row_engine.task_script(...)` (the wrapper), `row_engine.parse_result(stdout)`,
-  `row_engine.collect_rest(client, task_ids)`, `batch.tick(app, batch_id)` (one admission + collection pass;
+  `row_engine.collect_rest(client, task_ids)`, `work_queue.tick_batch(app, batch_id)` (one admission + collection pass;
   `app.batch_autoloop = False` keeps the background loop off in tests).
 - `server._run_batch / _status / _cancel` — the tools' orchestration seams, like `_run_shell`.
 """
@@ -277,7 +277,7 @@ def test_retired_token_refused_everywhere(tmp_path):
 async def test_retired_token_pauses_every_engine_path(monkeypatch):
     """The engine side of the same rule: the tick, an idempotent retry on evidence and a resume all meet the
     retirement — nothing is submitted with the retired config, and the batch asks again."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import RetiredConfig  # noqa: F401 - the type the engine catches
 
     app, rt, runner = await _batch_app()
@@ -288,7 +288,7 @@ async def test_retired_token_pauses_every_engine_path(monkeypatch):
     from globus_compute_sdk.errors import TaskExecutionFailed
 
     runner.futures[0].fail(TaskExecutionFailed("parsl.executors.high_throughput.errors.ManagerLost: lost", "0"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id)
     assert len(runner.futures) == sent
     assert st.phase == "needs_confirmation" and "reaped" in (st.reason or "")
@@ -414,14 +414,14 @@ async def test_admission_gate_remaining_walltime():
     """A task is admitted only while the block's remaining walltime (from inside it: the canary and every result) is at
     least task_walltime_s + the margin. Past that the batch pauses at needs_confirmation naming the walltime — a task
     admitted as the block ends would wait at the interchange, and parsl would start a block nobody confirmed (#204)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app(remaining_s=150.0, workers=3)       # capacity 2 (one worker kept for interactive)
     out = await _start(app, n=6, walltime=60.0)
     assert out.capacity == 2 and out.admitted == 2 and len(runner.futures) == 2
     # the first result: the block now has 80 s left, under 60 + the margin
     runner.futures[0].finish(_ok_report(0, remaining_s=80.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.futures) == 2                                 # nothing more admitted
     st = await server._status(app, out.batch_id)
     assert st.phase == "needs_confirmation" and "walltime" in (st.reason or "")
@@ -431,25 +431,25 @@ async def test_admission_gate_remaining_walltime():
 async def test_stop_pauses_admission_under_lock(monkeypatch):
     """stop_endpoint pauses every batch's admission under app.lock BEFORE anything is released: the in-flight tasks hold
     the block (the stop refuses, as for a live task), and once they finish nothing more is admitted."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app()
     out = await _start(app, n=6)
     seen: list[bool] = []
-    real = batch.pause_all
+    real = work_queue.pause_all
 
     def spy(app_, reason):
         seen.append(app_.lock.locked())
         return real(app_, reason)
 
-    monkeypatch.setattr(batch, "pause_all", spy)
+    monkeypatch.setattr(work_queue, "pause_all", spy)
     st = await server._stop_endpoint(app)
     assert seen and all(seen), "admission must be paused while app.lock is held"
     assert st.status == "up" and "batch-" in (st.notice or "")      # refused: its tasks hold the block
     assert f"cancel('{out.batch_id}', 'abort')" in st.notice and "wait" in st.notice   # and it says how to end them
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.futures) == out.admitted                      # nothing admitted after the stop
     s = await server._status(app, out.batch_id)
     assert s.phase == "needs_confirmation" and "stop" in (s.reason or "")
@@ -459,7 +459,7 @@ async def test_submit_unknown_never_resubmitted():
     """Any submit error marks its rows submit_unknown (the SDK's transport retries the batch_run POST with no
     idempotency key: S4 ran a batch twice). A non-idempotent row is never resubmitted automatically; an idempotent one
     only after get_task_group shows no stray task of ours."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app(workers=4)                   # capacity 3
     runner.fail_submit_of = {0}
@@ -467,7 +467,7 @@ async def test_submit_unknown_never_resubmitted():
     for i in (1, 2):
         runner.futures[i].finish(_ok_report(i))
     for _ in range(3):
-        await batch.tick(app, out.batch_id)
+        await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id, detail="page")
     row0 = next(r for r in st.results if r.index == 0)
     assert row0.state == "submit_unknown" and st.counts.submit_unknown == 1
@@ -483,10 +483,10 @@ async def test_submit_unknown_never_resubmitted():
     runner2.group_tasks.append(stray)                               # a task in our group the ledger does not know
     for i in (1, 2):
         runner2.futures[i].finish(_ok_report(i))
-    await batch.tick(app2, out2.batch_id)
+    await work_queue.tick_batch(app2, out2.batch_id)
     assert _sends(runner2.commands, 0) == 1   # not while a stray task may be it
     runner2.group_tasks.remove(stray)
-    await batch.tick(app2, out2.batch_id)
+    await work_queue.tick_batch(app2, out2.batch_id)
     assert _sends(runner2.commands, 0, attempt=2) == 1  # reconciled: attempt 2, once
 
 
@@ -494,14 +494,14 @@ def test_mep_clock_starts_at_block_evidence():
     """On a MEP `presumed_lost` is a clock that starts at evidence a block started (a sibling result naming its job, the
     canary's answer) — never at submit: a task may only be queued behind a block still pending (Polaris prod queues
     wait hours)."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
-    g = batch.PRESUME_GRACE_S
-    assert not batch.presumed_lost(admitted_at=0.0, block_seen_at=None, task_walltime_s=60, now=1e6)
-    assert not batch.presumed_lost(admitted_at=0.0, block_seen_at=5000.0, task_walltime_s=60, now=5000 + 60 + g - 1)
-    assert batch.presumed_lost(admitted_at=0.0, block_seen_at=5000.0, task_walltime_s=60, now=5000 + 60 + g + 1)
+    g = work_queue.PRESUME_GRACE_S
+    assert not work_queue.presumed_lost(admitted_at=0.0, block_seen_at=None, task_walltime_s=60, now=1e6)
+    assert not work_queue.presumed_lost(admitted_at=0.0, block_seen_at=5000.0, task_walltime_s=60, now=5000 + 60 + g - 1)
+    assert work_queue.presumed_lost(admitted_at=0.0, block_seen_at=5000.0, task_walltime_s=60, now=5000 + 60 + g + 1)
     # admitted after the evidence: its own admission starts the clock
-    assert not batch.presumed_lost(admitted_at=9000.0, block_seen_at=5000.0, task_walltime_s=60, now=9000 + 60 + g - 1)
+    assert not work_queue.presumed_lost(admitted_at=9000.0, block_seen_at=5000.0, task_walltime_s=60, now=9000 + 60 + g - 1)
 
 
 async def test_presumed_keeps_slot_never_retried(monkeypatch):
@@ -510,20 +510,20 @@ async def test_presumed_keeps_slot_never_retried(monkeypatch):
     retries an idempotent row."""
     from globus_compute_sdk.errors import TaskExecutionFailed
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     clock = [1000.0]
     batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(mep=True, workers=3)          # capacity 2
     out = await _start(app, n=6, idempotent=True)
     assert len(runner.futures) == 2
-    clock[0] += 60 + batch.PRESUME_GRACE_S + 10                       # past the clock, from the canary's block evidence
-    await batch.tick(app, out.batch_id)
+    clock[0] += 60 + work_queue.PRESUME_GRACE_S + 10                       # past the clock, from the canary's block evidence
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id)
     assert st.counts.presumed_lost == 2 and st.counts.in_flight == 0
     assert len(runner.futures) == 2                                   # slots held: no refill, no retry
     runner.futures[0].fail(TaskExecutionFailed("parsl.executors.high_throughput.errors.ManagerLost: gone", "0"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.futures) == 3 and _row_of(runner.commands[-1])[1] == 2   # retried on evidence, attempt 2
 
 
@@ -589,13 +589,13 @@ def test_task_group_service_minted_per_executor(monkeypatch):
 async def test_restart_resumes_only_with_confirm_spend(tmp_path):
     """A new server finds the batch in the ledger: `status` returns every row and never resumes admission (spend was
     confirmed in the old process's memory); `run_batch(batch_id=…, confirm_spend=True)` does."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app()                             # capacity 2
     out = await _start(app, n=6)
     for f in list(runner.futures):                                     # rows 0, 1 done, then 2, 3 admitted
         f.finish(_ok_report(runner.futures.index(f)))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.futures) == 4
     runner.futures[2].finish(_ok_report(2))    # row 2 finished, and the server dies before its ledger commit
     app.ledger.close()
@@ -622,7 +622,7 @@ async def test_restart_resumes_only_with_confirm_spend(tmp_path):
     assert st.phase == "needs_confirmation" and "restart" in (st.reason or "")
     assert len(runner2.futures) == 0
     nocf = await server._run_batch(app2, batch_id=out.batch_id)       # a resume without the user's yes
-    await batch.tick(app2, out.batch_id)
+    await work_queue.tick_batch(app2, out.batch_id)
     assert nocf.phase == "needs_confirmation" and len(runner2.futures) == 0, nocf
     res = await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)
     assert res.phase in ("admitting", "waiting") and len(runner2.futures) == 1   # row 3 still holds its slot
@@ -632,13 +632,13 @@ async def test_restart_resumes_only_with_confirm_spend(tmp_path):
 async def test_poll_task_resolves_a_globus_uuid_from_the_ledger():
     """`poll_task` accepts a Globus task UUID: a task the ledger knows (a batch row, or an interactive task recorded
     when sent) is answered after a restart, when the handle (`compute-3`) means nothing to the new process."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app()
     await _start(app, n=1)
     tid = runner.futures[0].task_id
     runner.futures[0].finish(_ok_report(0, rc=3))
-    got = await server._poll_task(app, tid, collect=batch.collect_now)
+    got = await server._poll_task(app, tid, collect=work_queue.collect_now)
     assert got.phase == "complete" and got.exit_code == 3
 
 
@@ -853,20 +853,20 @@ async def test_a_resume_at_the_walltime_gate_asks_for_the_next_block_once_the_ta
     block in front, which had too little left for another — and the batch asked again at once, over and over. The yes
     covers the NEXT block: the batch waits for its tasks out on this one, then confirms a fresh block (a new user
     endpoint) and admits there."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, runner = await _batch_app(remaining_s=150.0, workers=3)   # capacity 2
     app.facility.fresh_ueps = True
     out = await _start(app, n=6)
     runner.futures[0].finish(_ok_report(0, remaining_s=80.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert (await server._status(app, out.batch_id)).phase == "needs_confirmation"
     res = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
     assert res.phase in ("admitting", "waiting") and len(runner.futures) == 2   # no re-ask; row 1 still out
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert (await server._status(app, out.batch_id)).phase != "needs_confirmation"
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.shapes["compute"] is not rt and app.shapes["compute"].spend_confirmed   # the next block, confirmed
     assert len(runner.futures) > 2                                                     # admitted on it
 
@@ -877,13 +877,13 @@ async def test_after_a_restart_a_row_sent_without_its_id_is_found_in_the_task_gr
     service minted it) says what was sent: a task in it the ledger does not know settles the row its result names; a row
     with no task in the group goes back to the backlog — in an idempotent batch (code review 2026-12, #25: a
     non-idempotent one is never sent again on absence alone; tests/test_batch_safety.py)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 
     app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
     out = await _start(app, n=6, idempotent=True)
     runner.futures[0].finish(_ok_report(0))
-    await batch.tick(app, out.batch_id)                                # the group id is on the record now
+    await work_queue.tick_batch(app, out.batch_id)                                # the group id is on the record now
     hidden = runner.futures[1].task_id                                 # row 1 was sent; its id never reached the ledger
     for i in (1, 2):
         app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = ?", (out.batch_id, i))
@@ -907,13 +907,13 @@ async def test_after_a_restart_a_non_idempotent_row_absent_from_the_task_group_i
     """The same live case (batch_restart_resume) with the batch as it was there — not idempotent, the default: row 2 is
     absent from the recorded group, so its fate is unknown. It is never sent again (code review 2026-12, #25), and it is
     settled lost at once: kept in flight, it was presumed lost, held its slot, and the batch never finished (round 2)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 
     app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
     out = await _start(app, n=6)
     runner.futures[0].finish(_ok_report(0))
-    await batch.tick(app, out.batch_id)                                # the group id is on the record now
+    await work_queue.tick_batch(app, out.batch_id)                                # the group id is on the record now
     hidden = runner.futures[1].task_id
     for i in (1, 2):
         app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = ?", (out.batch_id, i))
@@ -955,14 +955,14 @@ async def test_a_reap_the_batch_reported_is_answered_by_one_yes():
     """A batch task that reached another block than the confirmed one refused to run (the wrong-block guard): the block
     was reaped. The batch's own pause names the reap, so the user's yes on the resume is for the new block — it is not
     met with a second question."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app()
     out = await _start(app, n=4)
     run = app.batches[out.batch_id]
     guard = run.sent["0.1"].note.guard
     runner.futures[0].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 999\n"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id, detail="page")
     assert st.phase == "needs_confirmation" and "reaped" in (st.reason or "")
     assert {r.index: r.state for r in st.results}[0] == "backlog"          # it ran nothing: back in the backlog
@@ -973,7 +973,7 @@ async def test_a_reap_the_batch_reported_is_answered_by_one_yes():
         if len(runner.futures) > sent:
             break
         app.batches[out.batch_id].backend.last_warm = 0.0
-        await batch.tick(app, out.batch_id)
+        await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.futures) > sent, (res.phase, res.notice)
     assert (await server._status(app, out.batch_id)).phase == "admitting"
 
@@ -983,7 +983,7 @@ async def test_reap_evidence_settles_only_the_reaped_blocks_tasks_and_releases_i
     settled lost on the OLD block's evidence (sacct: job 13 CANCELLED), and the reaped block's user endpoint had parsl
     start a pilot for the task that was out on it, which nobody confirmed. Evidence about a job settles only the tasks
     sent to it; that user endpoint's pilots are cancelled by its own marker, never the endpoint-wide one."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     uep = "uep." + "1" * 8 + "-1111-1111-1111-" + "1" * 12 + "." + "2" * 8 + "-2222-2222-2222-" + "2" * 12
     cmds: list[str] = []
@@ -1008,12 +1008,12 @@ async def test_reap_evidence_settles_only_the_reaped_blocks_tasks_and_releases_i
         s.note.job = job
     run.backend.block_job = "13"
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id, detail="page")
+    await work_queue.tick_batch(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id, detail="page")
     states = {r.index: r.state for r in st.results}
     assert states[keys[0][0]] == "lost" and states[keys[1][0]] == "lost" and states[keys[2][0]] == "in_flight"
     assert run.backend.old_uep == uep
-    await batch.tick(app, out.batch_id)                                # the reaped user endpoint's relaunch, released
+    await work_queue.tick_batch(app, out.batch_id)                                # the reaped user endpoint's relaunch, released
     released = [c for c in cmds if "scancel" in c]
     assert released and all(f"-v m={uep} " in c and "scancel -u" not in c for c in released), released
     assert "14" in app.ledger.batch(out.batch_id)["blocks_seen"]
@@ -1023,7 +1023,7 @@ async def test_a_new_confirmations_config_gets_a_batch_runner_of_its_own():
     """Live 2026-10-31 (batch_block_reaped_midrun): after the reap and the yes, the shape's config had a fresh
     `hpcb_block` (a new user endpoint), but the batch kept sending with its first runner's config — to the reaped block's
     user endpoint. A changed config gets a new runner; the old one's config is a copy, never the shape's own dict."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, rt, runner = await _batch_app()                               # capacity 2
     made: list[_BatchRunner] = []
@@ -1042,7 +1042,7 @@ async def test_a_new_confirmations_config_gets_a_batch_runner_of_its_own():
     assert first.uec.get("hpcb_block") != 42                           # the runner's config is a copy
     for i, f in enumerate(list(first.futures)):
         f.finish(_ok_report(i))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     run = app.batches[out.batch_id]
     now = run.backend.runner
     assert now is not first and now.uec.get("hpcb_block") == 42 and now.futures
@@ -1051,12 +1051,12 @@ async def test_a_new_confirmations_config_gets_a_batch_runner_of_its_own():
 async def test_the_gate_asks_for_no_block_when_nothing_is_left_to_admit():
     """Live 2026-10-31 (batch_crosses_walltime): the gate closed while the LAST row ran, the batch asked again, and the
     yes started a block nothing ran on. With the backlog empty the gate holds nothing back and asks for nothing."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app(remaining_s=150.0, workers=3)   # capacity 2
     out = await _start(app, n=2)
     runner.futures[0].finish(_ok_report(0, remaining_s=80.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id)
     assert st.phase == "admitting" and st.counts.in_flight == 1 and st.counts.backlog == 0
 
@@ -1096,13 +1096,13 @@ def _count_switches(run):
 
 async def _at_next_block(app):
     """A batch resumed at the walltime gate (the user's yes covers the NEXT block) while row 1 still runs."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app.facility.fresh_ueps = True
     out = await _start(app, n=6)
     runner = app.batches[out.batch_id].backend.runner
     runner.futures[0].finish(_ok_report(0, remaining_s=80.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     res = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
     assert res.phase in ("admitting", "waiting")
     run = app.batches[out.batch_id]
@@ -1129,7 +1129,7 @@ async def test_a_next_block_the_ceiling_refuses_pauses_the_batch_saying_so(monke
     """The yes was given, and HPC_BRIDGE_ENVELOPE_MAX has no room for a second block while the first one's hold stands:
     the batch waits, naming the ceiling. It had carried on as if the block were asked for, and then said its block "was
     released" and asked for the same yes again."""
-    from hpc_bridge import batch, ledger_session, server
+    from hpc_bridge import ledger_session, server, work_queue
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     rt.spend_confirmed = False
@@ -1139,7 +1139,7 @@ async def test_a_next_block_the_ceiling_refuses_pauses_the_batch_saying_so(monke
     out, _run, runner = await _at_next_block(app)
     for f in runner.futures[1:]:
         f.finish(_ok_report(1, remaining_s=70.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._status(app, out.batch_id)
     assert st.phase == "needs_confirmation" and "HPC_BRIDGE_ENVELOPE_MAX" in str(st), st
     assert ledger_session.ledger_of(app).batch(out.batch_id)["state"] == "needs_confirmation"
@@ -1147,7 +1147,7 @@ async def test_a_next_block_the_ceiling_refuses_pauses_the_batch_saying_so(monke
 
 async def test_a_drain_withdraws_the_next_block():
     """S1. cancel(drain) admits nothing more: a drained batch must not go on to confirm (and start) the next block."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     out, run, runner = await _at_next_block(app)
@@ -1155,7 +1155,7 @@ async def test_a_drain_withdraws_the_next_block():
     c = await server._cancel(app, out.batch_id, "drain")
     assert c.status == "draining" and not run.next_block
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))      # the last row out on the old block finishes
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert calls == [], "a drained batch asked for (and started) a new billed block"
     assert app.shapes["compute"] is rt
 
@@ -1163,7 +1163,7 @@ async def test_a_drain_withdraws_the_next_block():
 async def test_a_refused_stop_withdraws_the_next_block():
     """S1. stop_endpoint refused (a row holds the block): the user asked to STOP spending. When that row finishes, the
     batch must not drop the shape and confirm a fresh block by itself."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     out, run, runner = await _at_next_block(app)
@@ -1171,7 +1171,7 @@ async def test_a_refused_stop_withdraws_the_next_block():
     st = await server._stop_endpoint(app)
     assert st.status == "up" and out.batch_id in (st.notice or "")   # refused: the row holds the block
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert calls == [] and app.shapes["compute"] is rt, "after a stop the batch confirmed a new billed block by itself"
 
 
@@ -1179,12 +1179,12 @@ async def test_a_mep_abort_marker_is_never_a_submit_to_an_unconfirmed_block():
     """S2. On a MEP the CANCELLED marker is a TASK. Once the block's spend is no longer confirmed (it idled out, was
     reaped), that task would revive the user endpoint and start a block nobody confirmed (#204's pattern): it is never
     sent, and the answer says the tasks out were not reached."""
-    from hpc_bridge import batch, server, warmth
+    from hpc_bridge import server, warmth, work_queue
 
     app, rt, runner = await _batch_app(mep=True, workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.counts(out.batch_id)["submit_unknown"] == 1
     warmth._mark_reaped(app, rt, "the facility idle-released the block", None)
     sent = len(runner.commands)
@@ -1210,13 +1210,13 @@ async def test_a_stop_with_an_unknown_submit_is_draining_and_names_it(monkeypatc
     """S3. A submit error leaves the row submit_unknown: the POST may have reached the service (S4), so the task may be
     queued, and the endpoint can start a block for it. The stop is never `down` while one exists: `draining`, naming
     the batch and what settles it."""
-    from hpc_bridge import batch, live_work, server
+    from hpc_bridge import live_work, server, work_queue
     from hpc_bridge.models import ShellOutcome
 
     app, _rt, runner = await _batch_app(workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.counts(out.batch_id)["submit_unknown"] == 1
     note = live_work.unknown_note(app)
     assert note is not None and out.batch_id in note
@@ -1230,12 +1230,12 @@ async def test_a_stop_with_an_unknown_submit_is_draining_and_names_it(monkeypatc
 
 
 async def test_a_mep_stop_names_an_unknown_submit():
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app(mep=True, workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and out.batch_id in (st.notice or "") and "unknown" in (st.notice or ""), st
 
@@ -1244,7 +1244,7 @@ async def test_a_non_idempotent_unknown_submit_is_never_resent_nor_called_lost_o
     """S3, as corrected in review round 2: the groups the client learnt listing no task for a failed submit is NO
     evidence (its POST may have minted a group of its own). The row stays submit_unknown, is never sent again, and
     keeps holding the stop."""
-    from hpc_bridge import batch, live_work
+    from hpc_bridge import live_work, work_queue
 
     clock = [1000.0]
     batch_clock(monkeypatch, lambda: clock[0])
@@ -1252,10 +1252,10 @@ async def test_a_non_idempotent_unknown_submit_is_never_resent_nor_called_lost_o
     runner.fail_submit_of = {0}
     out = await _start(app, n=2)
     runner.futures[1].finish(_ok_report(1))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "submit_unknown"
     clock[0] += session_block.UNKNOWN_SETTLE_S + 1
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown" and t["unheld"] is None, t
     assert _sends(runner.commands, 0) == 1
@@ -1266,7 +1266,7 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
     """S4. On an SSH endpoint without fresh user endpoints, the block confirmed after a reap goes to the SAME user
     endpoint (the same config): its pilot carries the same uep.<eid>.<uep id> marker. The release must not scancel the
     block the user just confirmed."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, released="20"))
@@ -1278,13 +1278,13 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
     h0 = pool_backend.uec_hash(rt)
     run = app.batches[out.batch_id]
     clock[0] += 60
-    await batch.tick(app, out.batch_id)                      # sacct: CANCELLED -> reap, old_uep recorded
+    await work_queue.tick_batch(app, out.batch_id)                      # sacct: CANCELLED -> reap, old_uep recorded
     assert run.backend.old_uep == _UEP
     res = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
     assert pool_backend.uec_hash(app.shapes["compute"]) == h0       # the same config: the same user endpoint
     cmds.clear()
     clock[0] += 20
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert not any("scancel" in c and _UEP in c for c in cmds), (
         f"the release scancels the user endpoint the user's yes just asked a block of ({res.phase})")
 
@@ -1294,26 +1294,26 @@ async def test_the_reaped_user_endpoint_is_released_without_a_status_call(monkey
     keeps releasing the reaped user endpoint's pilots for its window — no status or cancel call needed."""
     import asyncio
 
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds))
-    monkeypatch.setattr(batch, "TICK_S", 0.01)
-    monkeypatch.setattr(batch, "IDLE_TICK_S", 0.01)
+    monkeypatch.setattr(work_queue, "TICK_S", 0.01)
+    monkeypatch.setattr(work_queue, "IDLE_TICK_S", 0.01)
     monkeypatch.setattr(session_block, "RELEASE_EVERY_S", 0.0)
     app, _rt, _runner = await _batch_app(workers=3)
     out = await _start(app, n=4)
     run = app.batches[out.batch_id]
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
     app.batch_autoloop = True
-    batch._start_loop(app, run)
+    work_queue._start_batch_loop(app, run)
     try:
         for _ in range(100):
             await asyncio.sleep(0.02)
             if run.loop.done():
                 break
         assert run.backend.old_uep == _UEP
-        assert not (run.loop.done() and batch._now() < run.backend.old_uep_until), (
+        assert not (run.loop.done() and work_queue._now() < run.backend.old_uep_until), (
             "the loop exited at the reap pause: the old user endpoint's relaunched pilot is released only if someone "
             "happens to call status/cancel")
         assert sum("scancel" in c and _UEP in c for c in cmds) >= 2
@@ -1346,7 +1346,7 @@ def _releases(monkeypatch, *found: str) -> list[str]:
 async def _reaped_batch(monkeypatch, *, idempotent: bool = False, futures_lost: bool = False):
     """Two rows out on job 101 when sacct says it was cancelled: the evidence settles them and the batch asks again.
     `futures_lost`: the SDK's result watcher quit before that, so this process holds no future for them."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     _login_through(monkeypatch, _login_fake([]))
     app, _rt, runner = await _batch_app(workers=3)
@@ -1354,7 +1354,7 @@ async def _reaped_batch(monkeypatch, *, idempotent: bool = False, futures_lost: 
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
     for f in runner.futures[:2] if futures_lost else []:
         f.fail(RuntimeError("SDK thread quit unexpectedly."))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     c = app.ledger.counts(out.batch_id)
     assert c["in_flight"] == 0 and (c["backlog"] == 4 if idempotent else c["lost"] == 2), c
     return app, runner, out, [f.task_id for f in runner.futures[:2]]
@@ -1475,14 +1475,14 @@ async def test_a_one_worker_mep_block_gets_no_marker_task_and_says_so():
 async def test_restart_does_not_resume_without_confirm_spend():
     """S7 (rule 4). A batch whose server died while admitting: run_batch(batch_id=…) WITHOUT confirm_spend must not
     resume it, even when the new session has a confirmed block for interactive work."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, first = await _batch_app()
     out = await _start(app, n=6)
     app2, _rt2, runner2 = await _restart(app)
     runner2.rest = {f.task_id: ("success", _ok_report(i)) for i, f in enumerate(first.futures)}  # rows 0, 1 finished
     res = await server._run_batch(app2, batch_id=out.batch_id)   # no confirm_spend
-    await batch.tick(app2, out.batch_id)
+    await work_queue.tick_batch(app2, out.batch_id)
     assert not runner2.futures, f"resumed after a restart without the user's yes ({res.phase}: {res.notice})"
     assert res.phase == "needs_confirmation" and "restart" in (res.reason or ""), res
 
@@ -1490,14 +1490,14 @@ async def test_restart_does_not_resume_without_confirm_spend():
 async def test_mep_cancel_after_a_stop_still_names_the_draining_block():
     """S8. On a MEP the stop leaves the block draining (no cancel channel): a cancel after it must still name it in
     blocks_left — never `down` with nothing left billing."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app(mep=True, workers=3)
     out = await _start(app, n=6)
     await server._cancel(app, out.batch_id, "drain")
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     st = await server._stop_endpoint(app)
     assert st.status == "draining", st
     c = await server._cancel(app, out.batch_id, "drain")
@@ -1507,14 +1507,14 @@ async def test_mep_cancel_after_a_stop_still_names_the_draining_block():
 async def test_a_block_a_switch_left_is_named_in_blocks_left_and_banked_to_its_end():
     """S8. The next-block switch drops the old block's shape; that block runs out its last minutes on its own. A cancel
     names it in blocks_left, and its spend is banked to its end, not only to the switch."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     app.charge_factor = 1.0
     out, _run, runner = await _at_next_block(app)
     before = app.released_spend
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.shapes["compute"] is not rt                             # switched
     # banked to its end: its ~70 s left (a node-hour each 3600 s) on top of whatever ran to now
     assert app.released_spend - before >= 60 / 3600, (before, app.released_spend)
@@ -1527,7 +1527,7 @@ async def test_cancel_runs_under_the_heartbeat_and_status_and_cancel_are_bounded
     its budget however long a pass's steps could take: the long ones are left to the background loop."""
     import asyncio
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     used: list[str] = []
 
@@ -1545,8 +1545,8 @@ async def test_cancel_runs_under_the_heartbeat_and_status_and_cancel_are_bounded
     async def slow_switch(app_, run):
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(batch, "CALL_BUDGET_S", 1.0)
-    monkeypatch.setattr(batch, "_maybe_switch", slow_switch)
+    monkeypatch.setattr(work_queue, "CALL_BUDGET_S", 1.0)
+    monkeypatch.setattr(work_queue, "_maybe_switch", slow_switch)
     app2, _rt2, _runner2 = await _batch_app()
     out2 = await _start(app2, n=4)
     t0 = time.monotonic()
@@ -1597,7 +1597,7 @@ def _bash(script, tmp, timeout=60):
 async def test_a_second_batch_into_the_same_results_dir_runs_its_rows(tmp_path):
     """L1. The attempt claim is scoped by the batch id: a second batch in the same results_dir runs its rows (it was
     wedged in submit_unknown, every claim read as a duplicate)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     runner = _BashRunner(tmp_path, canary=_canary())
     app, _rt, _ = await _batch_app(runner=runner)
@@ -1605,12 +1605,12 @@ async def test_a_second_batch_into_the_same_results_dir_runs_its_rows(tmp_path):
     a = await server._run_batch(app, command="echo one {x}", rows=[{"x": 0}, {"x": 1}], task_walltime_s=60,
                                 results_dir=rd)
     for _ in range(3):
-        await batch.tick(app, a.batch_id)
+        await work_queue.tick_batch(app, a.batch_id)
     assert app.ledger.counts(a.batch_id)["done"] == 2
     b = await server._run_batch(app, command="echo two {x}", rows=[{"x": 0}, {"x": 1}], task_walltime_s=60,
                                 results_dir=rd)
     for _ in range(3):
-        await batch.tick(app, b.batch_id)
+        await work_queue.tick_batch(app, b.batch_id)
     c = app.ledger.counts(b.batch_id)
     assert c["done"] == 2, c
     assert b.results_dir == f"{rd}/{b.batch_id}"
@@ -1619,7 +1619,7 @@ async def test_a_second_batch_into_the_same_results_dir_runs_its_rows(tmp_path):
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_an_old_cancel_marker_does_not_cancel_a_new_batch_in_the_same_dir(tmp_path):
     """L1. An aborted batch's CANCELLED marker is its own: a later batch in the same results_dir runs."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     runner = _BashRunner(tmp_path, canary=_canary())
     app, _rt, _ = await _batch_app(runner=runner)
@@ -1630,7 +1630,7 @@ async def test_an_old_cancel_marker_does_not_cancel_a_new_batch_in_the_same_dir(
     (Path(a.results_dir) / row_engine.CANCEL_MARKER).touch()                  # and the batch's own: a's alone
     b = await server._run_batch(app, command="echo {row}", rows=[7], task_walltime_s=60, results_dir=str(rd))
     for _ in range(3):
-        await batch.tick(app, b.batch_id)
+        await work_queue.tick_batch(app, b.batch_id)
     assert app.ledger.counts(b.batch_id)["done"] == 1
 
 
@@ -1638,9 +1638,9 @@ async def test_an_old_cancel_marker_does_not_cancel_a_new_batch_in_the_same_dir(
 async def test_an_unwritable_results_dir_fails_the_row_with_its_cause(tmp_path, monkeypatch):
     """L1. A claim that fails for any reason but an existing attempt (EACCES here; ENOSPC, EDQUOT on a full disk) fails
     the row with that cause — it is no duplicate, and an idempotent row is not sent again and again."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
-    monkeypatch.setattr(batch, "new_id", lambda: "batch-00000000beef")
+    monkeypatch.setattr(work_queue, "new_id", lambda: "batch-00000000beef")
     d = tmp_path / "out" / "batch-00000000beef" / "tasks" / "0"
     d.mkdir(parents=True)
     d.chmod(0o555)                                  # mkdir attempt-1 fails: EACCES
@@ -1650,7 +1650,7 @@ async def test_an_unwritable_results_dir_fails_the_row_with_its_cause(tmp_path, 
         out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}], task_walltime_s=60,
                                       results_dir=str(tmp_path / "out"), idempotent=True)
         for _ in range(6):
-            await batch.tick(app, out.batch_id)
+            await work_queue.tick_batch(app, out.batch_id)
         sends = _sends(runner.commands, 0)
         t = app.ledger.task(out.batch_id, 0)
         assert sends == 1 and t["state"] == "failed", (sends, t["state"], t["attempt"])
@@ -1676,7 +1676,7 @@ async def test_the_sdk_result_watcher_quitting_keeps_the_rows_in_flight(monkeypa
     """L2. SDK 4.18's "SDK thread quit unexpectedly." (its AMQP thread gave up: a laptop asleep, a network down) is set
     on every open future — the tasks themselves run on in the block. No row is failed on it and no slot refilled: the
     runner is rebuilt, and the results are recovered by REST."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     clock = [1000.0]
     batch_clock(monkeypatch, lambda: clock[0])
@@ -1685,12 +1685,12 @@ async def test_the_sdk_result_watcher_quitting_keeps_the_rows_in_flight(monkeypa
     first = list(runner.futures)
     for f in first:
         f.fail(RuntimeError("SDK thread quit unexpectedly."))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     c = app.ledger.counts(out.batch_id)
     assert c["failed"] == 0 and c["in_flight"] == 2 and len(runner.futures) == 2, (c, len(runner.futures))
     runner.rest[first[0].task_id] = ("success", _ok_report(0))
-    clock[0] += batch.REST_EVERY_S + 1
-    await batch.tick(app, out.batch_id)
+    clock[0] += work_queue.REST_EVERY_S + 1
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "done"
     assert len(runner.futures) == 3                                    # the freed slot, refilled once, on a result
 
@@ -1736,19 +1736,19 @@ def test_braces_that_are_no_placeholder_are_left_as_written():
 async def test_mep_restart_presumption_still_runs_so_stop_is_not_refused_forever(monkeypatch):
     """L4. After a restart on a MEP, the presumption counts from the ledger's record that a block was seen (this process
     never saw one): the rows in flight are presumed lost in time, and a stop is no longer refused for good."""
-    from hpc_bridge import batch, live_work, server
+    from hpc_bridge import live_work, server, work_queue
 
     clock = [1000.0]
     batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, _runner = await _batch_app(mep=True, workers=3)          # capacity 2, block 101 seen by the canary
     out = await _start(app, n=4)
     app2, _rt2, _runner2 = await _restart(app, mep=True)               # the service still lists both as pending
-    clock[0] += 60 + batch.PRESUME_GRACE_S + 3600
+    clock[0] += 60 + work_queue.PRESUME_GRACE_S + 3600
     await server._status(app2, out.batch_id)
     await server._cancel(app2, out.batch_id, "abort")
     for _ in range(3):
         clock[0] += 60
-        await batch.tick(app2, out.batch_id)
+        await work_queue.tick_batch(app2, out.batch_id)
     assert live_work.in_flight_note(app2) is None, app2.ledger.counts(out.batch_id)
 
 
@@ -1791,7 +1791,7 @@ async def test_ssh_restart_before_the_first_answer_does_not_wedge_rows_in_flight
 async def test_ssh_evidence_after_a_restart_settles_rows_this_process_never_sent(monkeypatch):
     """L4. SSH evidence reads the ledger's rows, not this process's futures: after a restart, sacct saying the job they
     were sent to ended settles them lost on that evidence."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, sacct="CANCELLED"))
@@ -1802,7 +1802,7 @@ async def test_ssh_evidence_after_a_restart_settles_rows_this_process_never_sent
     app2, _rt2, _runner2 = await _restart(app)
     clock[0] += 120
     await server._status(app2, out.batch_id)
-    await batch.tick(app2, out.batch_id)
+    await work_queue.tick_batch(app2, out.batch_id)
     rows = app2.ledger.tasks(out.batch_id, states=("lost",))
     assert len(rows) == 2 and all("job 101" in (r["settled_by"] or "") for r in rows), rows
     assert any("-j 101" in c for c in cmds)
@@ -1811,7 +1811,7 @@ async def test_ssh_evidence_after_a_restart_settles_rows_this_process_never_sent
 async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pending():
     """L5. Reconciliation reads EVERY task group the batch used: an idempotent submit_unknown row is not sent again
     while its first copy, in the old runner's group, may still run."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, rt, runner = await _batch_app(workers=3)                       # capacity 2
     made = []
@@ -1828,12 +1828,12 @@ async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pe
     f0.task_id = None                                                   # the POST's answer was lost: S4
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 0", (out.batch_id,))
     f0.fail(ConnectionError("the response to the batch_run POST was lost"))   # yet the task IS in first's group
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "submit_unknown"
     rt.user_endpoint_config["hpcb_block"] = 42                           # a new confirmation (reap + yes, next block)
     first.futures[1].finish(_ok_report(1))
     for _ in range(3):
-        await batch.tick(app, out.batch_id)
+        await work_queue.tick_batch(app, out.batch_id)
     second = app.batches[out.batch_id].backend.runner
     assert second is not first
     assert any(_row_of(c) for c in second.commands), second.commands   # it sent rows, and their headers read
@@ -1843,17 +1843,17 @@ async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pe
 
 async def test_the_next_block_waits_for_an_unknown_submit():
     """L5. The switch to the next block waits for a submit of unknown fate on the block in front, as for a task out."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, runner = await _batch_app(remaining_s=150.0, workers=3)
     app.facility.fresh_ueps = True
     runner.fail_submit_of = {1}
     out = await _start(app, n=6)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     runner.futures[0].finish(_ok_report(0, remaining_s=80.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.counts(out.batch_id)["submit_unknown"] == 1
     assert app.shapes["compute"] is rt, "switched blocks under a submit of unknown fate"
 
@@ -1931,12 +1931,12 @@ async def test_wait_s_waits_when_nothing_changes():
     that changed nothing does not end it."""
     import asyncio
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, _runner = await _batch_app()
     out = await _start(app, n=4)
     app.batch_autoloop = True
-    batch._start_loop(app, app.batches[out.batch_id])
+    work_queue._start_batch_loop(app, app.batches[out.batch_id])
     await asyncio.sleep(0.1)
     try:
         t0 = time.monotonic()
@@ -1952,12 +1952,12 @@ async def test_wait_s_returns_when_a_row_fails():
     tests/test_batch_demo_findings.py, B)."""
     import asyncio
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = await _batch_app()
     out = await _start(app, n=4)
     app.batch_autoloop = True
-    batch._start_loop(app, app.batches[out.batch_id])
+    work_queue._start_batch_loop(app, app.batches[out.batch_id])
     loop = asyncio.get_running_loop()
     loop.call_later(0.5, lambda: runner.futures[0].finish(_ok_report(0, rc=1)))
     try:
@@ -2111,7 +2111,7 @@ class _MintsOnFirstPost(_BatchRunner):
 async def test_an_unknown_submit_queued_in_the_group_its_own_post_minted_is_not_settled_lost(monkeypatch):
     """2, the reviewer's: the groups the client learnt cannot list a task its failed POST queued in a group of its own,
     so absence is no evidence: the row stays submit_unknown and keeps holding the stop."""
-    from hpc_bridge import batch, live_work
+    from hpc_bridge import live_work, work_queue
 
     clock = [1000.0]
     batch_clock(monkeypatch, lambda: clock[0])
@@ -2120,18 +2120,18 @@ async def test_an_unknown_submit_queued_in_the_group_its_own_post_minted_is_not_
     runner.fail_submit_of = {0}
     out = await _start(app, n=2)
     runner.futures[1].finish(_ok_report(1))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "submit_unknown"
     for _ in range(3):
-        clock[0] += session_block.UNKNOWN_SETTLE_S + batch.PRESUME_GRACE_S + 3600
-        await batch.tick(app, out.batch_id)
+        clock[0] += session_block.UNKNOWN_SETTLE_S + work_queue.PRESUME_GRACE_S + 3600
+        await work_queue.tick_batch(app, out.batch_id)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown", f"settled {t['state']} while its task is queued at the service"
     assert live_work.unknown_note(app) is not None, "a stop can now answer down while that task may start a block"
 
 
 async def _ssh_unknown_after_a_stop(monkeypatch, *, ps: str = "0 0", queued: str = "0"):
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.models import ShellOutcome
 
     cmds: list[str] = []
@@ -2150,7 +2150,7 @@ async def _ssh_unknown_after_a_stop(monkeypatch, *, ps: str = "0 0", queued: str
     app, _rt, runner = await _batch_app(workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
 
     async def fake_run_shell(a, command, session_id="default", shape="compute", **_kw):
         return ShellOutcome(phase="complete", exit_code=0, stdout="released 101\n", block_state="warm")
@@ -2165,13 +2165,13 @@ async def test_an_ssh_unknown_submit_stops_holding_once_its_user_endpoint_is_gon
     """2. On SSH the evidence that ends the stop's `draining`: the config the submit went out with is retired, and the
     user endpoint it targets has exited with no pilot queued (two looks). The row stays submit_unknown in the ledger,
     with that evidence; it no longer holds the stop. Counted from the failure."""
-    from hpc_bridge import batch, live_work, server
+    from hpc_bridge import live_work, server, work_queue
 
     app, out, clock, cmds = await _ssh_unknown_after_a_stop(monkeypatch)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert not any("HPCB_UEPX" in c for c in cmds), "looked before the failure was UNKNOWN_SETTLE_S old"
     clock[0] += session_block.UNKNOWN_SETTLE_S + 1
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert any("HPCB_UEPX" in c and "-j 101" in c for c in cmds)
     t = app.ledger.task(out.batch_id, 0)
     assert t["state"] == "submit_unknown" and "has exited" in (t["unheld"] or ""), t
@@ -2181,25 +2181,25 @@ async def test_an_ssh_unknown_submit_stops_holding_once_its_user_endpoint_is_gon
 
 
 async def test_an_ssh_unknown_submit_whose_user_endpoint_still_runs_keeps_holding(monkeypatch):
-    from hpc_bridge import batch, live_work
+    from hpc_bridge import live_work, work_queue
 
     app, out, clock, _cmds = await _ssh_unknown_after_a_stop(monkeypatch, ps="1 1")
     clock[0] += session_block.UNKNOWN_SETTLE_S + 1
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["unheld"] is None and live_work.unknown_note(app) is not None
 
 
 async def test_an_unknown_submit_is_never_presumed_away(monkeypatch):
     """2. The presumption takes rows in flight only: an unknown submit past any clock still holds the stop (MEP)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     clock = [1000.0]
     batch_clock(monkeypatch, lambda: clock[0])
     app, _rt, runner = await _batch_app(mep=True, workers=3)
     runner.fail_submit_of = {0}
     out = await _start(app, n=1)
-    clock[0] += 10 * (batch.PRESUME_GRACE_S + 3600)
-    await batch.tick(app, out.batch_id)
+    clock[0] += 10 * (work_queue.PRESUME_GRACE_S + 3600)
+    await work_queue.tick_batch(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "submit_unknown"
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and out.batch_id in (st.notice or "")
@@ -2268,13 +2268,13 @@ async def test_status_never_calls_a_live_heartbeating_server_gone():
 async def test_a_status_call_is_bounded_while_the_background_pass_is_in_a_long_step(monkeypatch):
     import asyncio
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     async def slow_switch(app_, run):
         await asyncio.sleep(20)
 
-    monkeypatch.setattr(batch, "CALL_BUDGET_S", 1.0)
-    monkeypatch.setattr(batch, "_maybe_switch", slow_switch)
+    monkeypatch.setattr(work_queue, "CALL_BUDGET_S", 1.0)
+    monkeypatch.setattr(work_queue, "_maybe_switch", slow_switch)
     app, _rt, _runner = await _batch_app()
     app.batch_autoloop = True
     out = await _start(app, n=4)
@@ -2294,7 +2294,7 @@ async def test_a_status_call_is_bounded_while_the_background_pass_is_in_a_long_s
 
 async def test_a_tool_calls_pass_never_starts_the_next_block_switch():
     """4. A status call's pass leaves the switch (which confirms a block, and may take minutes) to the loop."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     out, run, runner = await _at_next_block(app)
@@ -2302,7 +2302,7 @@ async def test_a_tool_calls_pass_never_starts_the_next_block_switch():
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
     await server._status(app, out.batch_id)
     assert calls == [] and app.shapes["compute"] is rt
-    await batch.tick(app, out.batch_id)                                 # the loop's pass does it
+    await work_queue.tick_batch(app, out.batch_id)                                 # the loop's pass does it
     assert calls == [True] and app.shapes["compute"] is not rt
 
 
@@ -2346,14 +2346,14 @@ def test_the_result_keeps_the_output_tail_when_a_setsid_child_holds_the_stream(t
 # 6. blocks_left lists every block whose job is unknown.
 
 async def test_a_switched_left_block_of_unknown_job_is_still_named_in_blocks_left():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, rt, _runner = await _batch_app()
     out = await _start(app, n=2)
     run = app.batches[out.batch_id]
     rt.block.job = None
     run.backend.block_job = None
-    run.backend.switched_left.append((None, batch._now() + 300))
+    run.backend.switched_left.append((None, work_queue._now() + 300))
     left = run.backend.blocks_left(app, run, app.ledger.batch(out.batch_id))
     assert len(left) == 2, [b.how_to_end[:60] for b in left]
 

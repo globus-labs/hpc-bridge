@@ -169,12 +169,12 @@ def test_f3_the_result_says_when_a_row_ran_srun_steps(tmp_path, monkeypatch, sle
 
 def _judged(rep, cores: int) -> list[str]:
     """What status would flag for this attempt, judged as the server judges a settled row."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     t = {"state": "done", "req_cores": cores, "pinned": None if rep.pinned is None else int(rep.pinned),
          "cpu_s": rep.cpu_s, "wall_s": rep.wall_s, "threads": rep.threads, "peak_rss_kb": rep.peak_rss_kb,
          "why": rep.why, "r_over": getattr(rep, "r_over", None), "r_samples": getattr(rep, "r_samples", None)}
-    return batch._over(t, {"cores": cores, "pin": 1})
+    return work_queue._over(t, {"cores": cores, "pin": 1})
 
 
 _BUSY = 'timeout {s} sh -c "while :; do :; done"'

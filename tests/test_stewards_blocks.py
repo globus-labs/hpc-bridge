@@ -43,12 +43,12 @@ from hpc_bridge import (
     login,
     mep_pool,
     node_install,
-    pool,
     pool_tasks,
     pool_terms,
     server,
     stewards,
     warmth,
+    work_queue,
 )
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.context import SentCheck
@@ -1016,7 +1016,7 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
     assert not lst.quiet and lst.busy == ""
     if heard == "ending":
         assert lst.ok and lst.jobs == []
-    after, _lst, _ended = await pool._abort_step(w.app, camp)
+    after, _lst, _ended = await work_queue._abort_step(w.app, camp)
     assert after["state"] == "aborting"                               # never settled, never closed, never `down`
 
 

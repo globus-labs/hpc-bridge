@@ -21,8 +21,7 @@ import time
 
 import pytest
 
-from hpc_bridge import pool as poolmode
-from hpc_bridge import sched_channel, sched_jobs, server, stopping, swarm_sched
+from hpc_bridge import sched_channel, sched_jobs, server, stopping, swarm_sched, work_queue
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SshLeft
 from hpc_bridge.ledger import Ledger
@@ -104,7 +103,7 @@ def test_pin_c_an_array_whose_every_subjob_had_finished_went():
 
 def _slow(monkeypatch, *, abort_s: float, login_s: float = 0.0) -> list[str]:
     """The campaign abort takes `abort_s`, each Jobs-mode login call `login_s`; returns the scancels sent."""
-    real_abort, real_login = poolmode.cancel_campaign, sched_channel._login
+    real_abort, real_login = work_queue.cancel_campaign, sched_channel._login
     sent: list[str] = []
 
     async def abort(a, cid, mode="drain"):
@@ -117,7 +116,7 @@ def _slow(monkeypatch, *, abort_s: float, login_s: float = 0.0) -> list[str]:
             sent.append(cmd)
         return await real_login(a, cmd)
 
-    monkeypatch.setattr(poolmode, "cancel_campaign", abort)
+    monkeypatch.setattr(work_queue, "cancel_campaign", abort)
     monkeypatch.setattr(sched_channel, "_login", login)
     return sent
 

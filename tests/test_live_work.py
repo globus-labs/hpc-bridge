@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import ledger, ledger_session, live_work, pool, reach, sched_jobs, server
+from hpc_bridge import ledger, ledger_session, live_work, reach, sched_jobs, server, work_queue
 from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner
 from hpc_bridge.models import JobInfo
 from tests.fake_sched import FakeSched
@@ -101,7 +101,7 @@ def test_only_a_ledger_that_is_not_there_is_none(world, monkeypatch, tmp_path): 
     path.unlink()
     kept.rename(path)
     _will_not_open(monkeypatch, app)                                                   # there, and another process has it
-    for look in (ledger_session.ledger_if_any, live_work.read, pool.live):
+    for look in (ledger_session.ledger_if_any, live_work.read, work_queue.live_campaigns):
         with pytest.raises(LedgerError):
             look(app)
 

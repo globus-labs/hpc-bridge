@@ -236,8 +236,8 @@ class FacilityContext:
     # Cleared by a re-bind or a teardown (`warmth._drop_all_shapes`) and by any switch of the terms (`warmth._repoint`):
     # a quote is for the terms it showed (round 3); a stop keeps them, as it keeps `compute_choice`
     batch_quoted: set[Any] = field(default_factory=set)
-    # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it admits for on this facility's block,
-    # by id. Batch phase 3a (hpc_bridge.pool): the same of each campaign here — its pool's runner and the chunks it has
+    # Batch phase 1 (work_queue): this process's live part of each batch it admits for on this facility's block,
+    # by id. Batch phase 3a (work_queue): the same of each campaign here — its pool's runner and the chunks it has
     # out; the batches and campaigns themselves are the ledger's.
     batches: dict[str, Any] = field(default_factory=dict)
     campaigns: dict[str, Any] = field(default_factory=dict)

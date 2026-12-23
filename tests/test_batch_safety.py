@@ -216,7 +216,7 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
     paused, the cause named."""
     import base64
 
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.support.runners import _Res
     from tests.test_batch_sizing_r2 import _app_with, _measure, _run
 
@@ -232,7 +232,7 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
                        "rc": row_engine.NO_SPACE_RC, "why": "tmpdir", "ran": False,
                        "error_b64": base64.b64encode(err.encode()).decode()}
                 f.finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
-        await batch.tick(app, bid)
+        await work_queue.tick_batch(app, bid)
     c = app.ledger.counts(bid)
     assert not c.get("failed"), c
     b = app.ledger.batch(bid)
@@ -322,7 +322,7 @@ def test_e6_bashs_own_words_at_the_launch_still_reach_the_result(tmp_path):
 async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime():
     """Probe e3: a result 850 s old said remaining_s=900 (measured when its row ENDED). The block has ~50 s left, under
     task_walltime_s 60 + the 30 s margin: the gate must not believe 900 s, and admits nothing."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.support.runners import _Res
 
     app, _rt, runner = await _batch_app(workers=2)          # capacity 1: one row at a time
@@ -333,7 +333,7 @@ async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime()
            "started": int(now) - 860, "ended": int(now) - 850}
     runner.futures[0].finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
     sent_before = len(runner.futures)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     run = app.batches[out.batch_id]
     assert run.backend.remaining() is not None and run.backend.remaining() < 60, run.backend.remaining()
     assert len(runner.futures) == sent_before, "a row was admitted into a block that is ending"
@@ -342,7 +342,7 @@ async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime()
 async def test_c2_a_fresh_result_still_admits_and_a_worker_clock_ahead_adds_no_time():
     """The rule never understates a fresh result, and a worker clock ahead of ours (`ended` in our future) is read as
     now — never as extra walltime."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.support.runners import _Res
 
     app, _rt, runner = await _batch_app(workers=2)
@@ -353,7 +353,7 @@ async def test_c2_a_fresh_result_still_admits_and_a_worker_clock_ahead_adds_no_t
            "started": int(now) + 290, "ended": int(now) + 300}
     runner.futures[0].finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
     sent_before = len(runner.futures)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     left = app.batches[out.batch_id].backend.remaining()
     assert left is not None and 890 <= left <= 900, left
     assert len(runner.futures) == sent_before + 1                    # the next row went out
@@ -384,17 +384,17 @@ async def test_c4_a_non_idempotent_row_in_an_unrecorded_group_never_runs_twice()
     """Probe e4: a runner rebuilt mid-batch mints a NEW task group at its first submit, recorded only at the next pass.
     The server dies in between: row 2's task is in G2, which no record names. After the restart row 2 must not go
     back to the backlog (a non-idempotent row whose fate is unknown is never sent again on absence alone)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 
     app, _rt, r1 = await _batch_app(workers=3)                         # capacity 2
     out = await _start(app, n=4, idempotent=False)                    # rows 0, 1 out on runner 1 (group G1)
-    await batch.tick(app, out.batch_id)                               # G1 on the record
+    await work_queue.tick_batch(app, out.batch_id)                               # G1 on the record
     r2 = _BatchRunner(canary=None)                                    # the rebuilt runner: group G2
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
     app.batches[out.batch_id].backend.runner = None                           # as _runner_broken leaves it
     r1.futures[0].finish(_ok_report(0))
-    await batch.tick(app, out.batch_id)                               # row 0 settles; row 2 goes out on runner 2
+    await work_queue.tick_batch(app, out.batch_id)                               # row 0 settles; row 2 goes out on runner 2
     assert len(r2.futures) == 1, len(r2.futures)
     tid = r2.futures[0].task_id                                       # the service has it, in G2 ...
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
@@ -422,17 +422,17 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
     """Round 2's blocker (probe test_p_c4_strand.py): the row #25 kept in flight was presumed lost — a state that holds
     a slot, which nothing could settle (no task id to pull, no group naming it) — so the batch said `admitting` an hour
     and a day later, and never finished. Settled lost, the batch ends once its other rows do."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 
     app, _rt, r1 = await _batch_app(workers=3)                         # capacity 2
     out = await _start(app, n=4, idempotent=False)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     r2 = _BatchRunner(canary=None)                                     # a rebuilt runner: a group no record names
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
     app.batches[out.batch_id].backend.runner = None
     r1.futures[0].finish(_ok_report(0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     tid1 = r1.futures[1].task_id
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
     app.ledger.close()
@@ -447,15 +447,15 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
     await server._status(app2, out.batch_id, detail="page")
     assert (await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)).phase == "admitting"
     for _ in range(4):                                                 # row 3 goes out and finishes
-        await batch.tick(app2, out.batch_id)
+        await work_queue.tick_batch(app2, out.batch_id)
         for f in r3.futures:
             if not f.done():
                 f.finish(_ok_report(3))
-        await batch.tick(app2, out.batch_id)
-    real = batch._now
+        await work_queue.tick_batch(app2, out.batch_id)
+    real = work_queue._now
     batch_clock(monkeypatch, lambda: real() + 3600)          # an hour on: presumed, had it stayed in flight
     for _ in range(3):
-        await batch.tick(app2, out.batch_id)
+        await work_queue.tick_batch(app2, out.batch_id)
     st = await server._status(app2, out.batch_id, detail="page")
     assert {r.index: r.state for r in st.results} == {0: "done", 1: "done", 2: "lost", 3: "done"}, st.results
     assert st.phase == "done", st.phase
@@ -463,13 +463,13 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
 
 async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again():
     """The other half of the rule: an idempotent row with no task in any recorded group goes back to the backlog."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from tests.test_batch_phase1 import _restart
 
     app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
     out = await _start(app, n=6, idempotent=True)
     runner.futures[0].finish(_ok_report(0))
-    await batch.tick(app, out.batch_id)                               # the group id is on the record
+    await work_queue.tick_batch(app, out.batch_id)                               # the group id is on the record
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
     runner.group_tasks.remove(runner.futures[2].task_id)               # row 2 never reached the service
     app2, _rt2, runner2 = await _restart(app, workers=4)
@@ -482,7 +482,7 @@ async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again(
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("idempotent", [False, True])
 async def test_c4_a_campaign_chunk_absent_from_every_recorded_group(tmp_path, idempotent):
-    """The same rule for a campaign's pool (pool._reconcile): after a restart, a chunk whose task id the dead server
+    """The same rule for a campaign's pool (work_queue._reconcile_campaign): after a restart, a chunk whose task id the dead server
     never recorded, absent from every RECORDED task group, went back to the backlog whatever the batch's idempotency —
     though its task may be in a group no record names (a pool runner rebuilt after a failed send mints a new one). A
     non-idempotent chunk is never sent again on absence alone; an idempotent one still is."""

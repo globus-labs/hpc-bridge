@@ -288,7 +288,7 @@ def test_5_an_invalid_job_id_or_an_empty_listing_is_gone_and_a_listed_job_is_not
 
 
 async def test_6_the_resume_on_the_dead_servers_own_block_admits_once_its_rows_cannot_still_run():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from hpc_bridge.ledger import Owner
     from tests.support.runners import _FakeRunner, _Res
     from tests.test_batch_phase1 import _batch_app, _ok_report, _owner, _start
@@ -297,7 +297,7 @@ async def test_6_the_resume_on_the_dead_servers_own_block_admits_once_its_rows_c
     out = await _start(app, n=6)
     for f in list(runner.futures):                                     # rows 0, 1 done; then 2, 3 admitted
         f.finish(_ok_report(runner.futures.index(f)))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     assert len(runner.futures) == 4
     app.ledger.close()
     # the server is killed with rows 2 and 3 out; long ago enough that the wrapper has ended them (task_walltime_s 60)

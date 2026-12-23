@@ -198,7 +198,7 @@ async def test_s8_with_no_endpoint_up_the_env_waits_and_says_so(tmp_path, monkey
 async def _batch_with_a_purged_env(tmp_path):
     """A batch of two rows on the session's built env; row 0 comes back refused (`gone`: its env purged from its root),
     row 1 done. Returns (app, runner, batch id, finish_builds)."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
     from tests.test_batch_sizing import _app_with, _measure, _report
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -222,35 +222,35 @@ async def _batch_with_a_purged_env(tmp_path):
     runner.futures[runner.commands.index(rows[0])].finish(
         _report(0, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
     runner.futures[runner.commands.index(rows[1])].finish(_report(1))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
     return app, runner, out.batch_id, finish_builds
 
 
 async def test_s1_a_batch_paused_by_one_failed_rebuild_resumes_on_the_users_yes(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the rebuild fails, once
-    await batch.tick(app, bid)
+    await work_queue.tick_batch(app, bid)
     st = await server._status(app, bid)
     assert st.phase == "needs_confirmation" and "confirm_spend=True" in (st.notice or ""), st
     builds = sum(envs.BUILD_TAG in c for c in runner.commands)
     out = await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes, as the status asks
-    await batch.tick(app, bid)
+    await work_queue.tick_batch(app, bid)
     assert sum(envs.BUILD_TAG in c for c in runner.commands) > builds, (out.phase, out.reason, out.notice)
 
 
 async def test_s1_a_second_failure_never_asks_for_a_yes_that_cannot_work(tmp_path):
     """If the yes's one rebuild fails too: paused with the installer's words quoted as data, and the agent told the
     user must change the env — never another yes."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")
-    await batch.tick(app, bid)
+    await work_queue.tick_batch(app, bid)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the retry fails as well
-    await batch.tick(app, bid)
+    await work_queue.tick_batch(app, bid)
     st = await server._status(app, bid)
     notice = st.notice or ""
     assert st.phase == "needs_confirmation" and "confirm_spend=True" not in notice, notice
@@ -424,7 +424,7 @@ async def test_s7_a_runner_made_for_another_config_is_closed_and_replaced(tmp_pa
 # ---- the record a batch keeps of its env, and what its answers say ----------------------------------------------------
 
 async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows_activate(tmp_path, monkeypatch):
-    from hpc_bridge import batch, envs, ledger_session
+    from hpc_bridge import envs, ledger_session, work_queue
     from tests.test_batch_sizing import _app_with, _measure, _report
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -446,13 +446,13 @@ async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows
     app.env_known.clear()
     monkeypatch.setattr(envs, "default_python", lambda: "3.9")
     _purge(tmp_path / "scratch" / "envs" / f"{key}-{ARCH}")
-    await batch.tick(app, bid)
+    await work_queue.tick_batch(app, bid)
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     nonce = re.search(envs.REFUSED + r" ([0-9a-f]{16})", rows[-1]).group(1)
     gone = f"{envs.REFUSED} {nonce} gone {key} {ARCH}\n"
     runner.futures[runner.commands.index(rows[-1])].finish(
         _report(0, attempt=1, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
-    await batch.tick(app, bid)
+    await work_queue.tick_batch(app, bid)
     rebuilt = [c for c in runner.commands if envs.BUILD_TAG in c][-1]
     assert f"{envs.BUILD_TAG} {key}" in rebuilt, f"the rebuild after the refusal built another env: {rebuilt[:60]!r}"
 
@@ -815,12 +815,12 @@ def test_n12_a_rows_command_cannot_forge_the_env_refused_mark(tmp_path):
 
 
 def test_n12_the_batch_nonce_is_its_own_secrets_and_survives_a_restart():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     rec = {"key": "a" * 16, "nonce_key": "f" * 32}
-    a = batch._env_nonce("batch-000000000001", rec, 0, 1)
-    assert a == batch._env_nonce("batch-000000000001", dict(rec), 0, 1)            # the same after a restart
-    assert a != batch._env_nonce("batch-000000000001", rec, 0, 2) != batch._env_nonce("batch-000000000002", rec, 0, 2)
+    a = work_queue._env_nonce("batch-000000000001", rec, 0, 1)
+    assert a == work_queue._env_nonce("batch-000000000001", dict(rec), 0, 1)            # the same after a restart
+    assert a != work_queue._env_nonce("batch-000000000001", rec, 0, 2) != work_queue._env_nonce("batch-000000000002", rec, 0, 2)
     assert re.fullmatch(r"[0-9a-f]{16}", a)
 
 

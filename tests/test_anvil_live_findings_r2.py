@@ -79,15 +79,15 @@ async def test_r2_the_size_first_answers_tell_the_agent_size_first_then_the_yes(
 # ---- the addendum: a pilot of every row ------------------------------------------------------------------------------
 
 async def test_r2_a_pilot_of_every_row_says_it_runs_to_its_end_and_its_done_answer_proposes_a_size():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=1, pilot=1)
     assert "stops at needs_sizing" not in (out.notice or ""), out.notice
     assert "runs to its end" in (out.notice or "") and "proposal" in (out.notice or ""), out.notice
     runner.futures[0].finish(_report(0, cpu_s=3.9, wall_s=2.0, peak_rss_kb=400 * 1024, nproc=4, cpus="0,1,2,3"))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id)
+    await work_queue.tick_batch(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id)
     assert st.phase == "done", (st.phase, st.notice)
     assert st.proposal is not None, "the pilot's own row ran, and the done answer proposes no size"
     assert (st.proposal.cores, st.proposal.memory_gb) == (2, 0.5), st.proposal

@@ -385,7 +385,7 @@ async def test_r4_the_run_time_rule_reads_one_aggregate_never_the_rows(tmp_path,
     """Red on 6f41d67: `_short_words` loaded every row of every batch (`select *`, tails included) on each status call.
     Now one aggregate per call (`Ledger.nproc_by_block`): the field report's shortfall is still named with
     `Ledger.tasks` unusable."""
-    from hpc_bridge import ledger_session, pool
+    from hpc_bridge import ledger_session, work_queue
     from hpc_bridge.ledger import Ledger
 
     app = await _campaign_world(tmp_path, monkeypatch, workers=1, nproc=1)
@@ -399,7 +399,7 @@ async def test_r4_the_run_time_rule_reads_one_aggregate_never_the_rows(tmp_path,
 
     monkeypatch.setattr(Ledger, "tasks", no_rows)
     camp = led.campaign(cid)
-    for text in (pool._short_words(app, camp), pool._short_words(app, camp, s.batch_id)):
+    for text in (work_queue._short_words(app, camp), work_queue._short_words(app, camp, s.batch_id)):
         assert "fewer CPUs" in text and "1 worker" in text, text
 
 
@@ -536,16 +536,16 @@ async def test_s2_a_block_named_short_stops_being_named_once_it_has_ended(tmp_pa
     than the pool's walltime ago, as `_held_until` counts a healthy block)."""
     import time as _time
 
-    from hpc_bridge import ledger_session, pool, pool_terms
+    from hpc_bridge import ledger_session, pool_terms, work_queue
 
     app = await _campaign_world(tmp_path, monkeypatch, workers=1, nproc=1)
     cid, s = await _ran_one_row(app, {**FIELD_POOL, "walltime": "00:15:00", "task_walltime_s": 60})
     camp = ledger_session.ledger_of(app).campaign(cid)
-    assert "Rows on block(s) 22614993" in pool._short_words(app, camp)
+    assert "Rows on block(s) 22614993" in work_queue._short_words(app, camp)
     later = _time.time() + float(camp["walltime_s"]) + 1
-    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+    for clock in (work_queue, pool_terms):   # the queue's own, and what the pools' backends read
         monkeypatch.setattr(clock, "_now", lambda: later)
-    for text in (pool._short_words(app, camp), pool._short_words(app, camp, s.batch_id)):
+    for text in (work_queue._short_words(app, camp), work_queue._short_words(app, camp, s.batch_id)):
         assert "Rows on block(s)" not in text and "22614993" not in text, text
 
 

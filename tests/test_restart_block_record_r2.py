@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import time
 
-from hpc_bridge import batch, binding, earlier, server
+from hpc_bridge import binding, earlier, server, work_queue
 from hpc_bridge.context import AppCtx, LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger
@@ -229,7 +229,7 @@ async def test_5_a_cold_question_runs_no_other_stop_and_keeps_its_jobs(monkeypat
     app.left_blocks = [LeftBlock(endpoint_id=None, job="100", until=time.monotonic() + 600, left_at=time.monotonic(),
                                  how="detach")]
     paused = []
-    monkeypatch.setattr(batch, "pause_all", lambda a, why: paused.append(why) or [])
+    monkeypatch.setattr(work_queue, "pause_all", lambda a, why: paused.append(why) or [])
 
     async def live(a, reconcile=True):
         return [{"id": "job-1", "native_id": "77", "state": "running", "envelope_id": "env-1"}]
@@ -274,7 +274,7 @@ def test_6_on_a_facility_endpoint_a_gone_senders_row_still_holds_its_slot():
 
 
 def test_6_the_presumption_docstring_says_what_holds_now():
-    doc = batch._presume.__doc__ or ""
+    doc = work_queue._presume.__doc__ or ""
     assert "keeps its slot" not in doc and "sender" in doc
 
 

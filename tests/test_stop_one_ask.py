@@ -15,8 +15,7 @@ import shutil
 
 import pytest
 
-from hpc_bridge import pool as poolmode
-from hpc_bridge import server
+from hpc_bridge import server, work_queue
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import JOB_LIVE, Ledger
 from hpc_bridge.models import EndpointStatus
@@ -104,7 +103,7 @@ async def test_a_stop_with_one_kind_asks_in_its_own_words_unchanged(world):  # n
     """The simple path stays simple: one kind, its own question as it was — no lead, no whole call."""
     await _with_rows(world, 4)
     st = await server._stop_endpoint(world.app)
-    own = poolmode.stop_question(world.app, poolmode.live(world.app), op="stop")
+    own = work_queue.stop_question(world.app, work_queue.live_campaigns(world.app), op="stop")
     spend = {"session_spend", "session_spend_unit"}   # both filled at the tool's boundary (`server._fills_spend`)
     assert st.model_dump(exclude=spend) == own.model_dump(exclude=spend), (st.notice, own.notice)
 

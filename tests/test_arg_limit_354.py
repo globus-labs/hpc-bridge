@@ -34,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import pool, row_engine, runner, sched_channel, sched_jobs, session_shell
+from hpc_bridge import row_engine, runner, sched_channel, sched_jobs, session_shell, work_queue
 from hpc_bridge.runner import GlobusRunner
 from hpc_bridge.server import _INTERNAL_SESSION
 
@@ -299,8 +299,8 @@ async def test_one_admission_pass_sends_at_most_its_bytes_and_the_rest_waits(tmp
     from tests.test_campaign_phase3a import _opened, _pool_runners, _world
 
     budget = 300_000
-    monkeypatch.setattr(pool, "PASS_MAX_BYTES", budget, raising=False)
-    monkeypatch.setattr(pool, "next_chunk", lambda *a, **kw: 16)   # rows measured fast: 16 rows a chunk
+    monkeypatch.setattr(work_queue, "PASS_MAX_BYTES", budget, raising=False)
+    monkeypatch.setattr(work_queue, "next_chunk", lambda *a, **kw: 16)   # rows measured fast: 16 rows a chunk
     w = _world(tmp_path)
     c = (await _opened(w.app)).campaign
     rows = [{"x": _noise(6000, seed=i)} for i in range(48)]           # ~25 KB a row, unlike its neighbours
@@ -312,7 +312,7 @@ async def test_one_admission_pass_sends_at_most_its_bytes_and_the_rest_waits(tmp
     sent_rows = 48 - counts.get("backlog", 0)
     assert 1 < sent_rows < 16 and counts.get("in_flight", 0) == sent_rows, counts   # the rest went back, unclaimed
     async with w.app.lock:
-        assert pool._admit(w.app, w.app.ledger.campaign(c.campaign_id)) == 1   # the next pass sends the next chunk
+        assert work_queue._admit_campaign(w.app, w.app.ledger.campaign(c.campaign_id)) == 1   # the next pass sends the next chunk
     assert len(r.commands) == 2 and len(r.commands[1]) <= budget
 
 
