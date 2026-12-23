@@ -2116,7 +2116,7 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         st: EndpointStatus = await run.ensure_up(app, True)
     finally:
         run.switching = False
-    if st.status in ("needs_confirmation", "needs_account", "down"):
+    if st.status not in ("up", "provisioning"):   # a question, a refusal (the operator's ceiling), a call in flight…
         pause(app, run.batch_id, f"the next block could not be confirmed ({st.status}): {st.notice or ''}".strip())
         return st
     new = app.shapes.get("compute")

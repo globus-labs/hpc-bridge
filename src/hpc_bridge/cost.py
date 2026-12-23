@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 
 from . import shapes
 from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
@@ -131,16 +132,18 @@ def accrue(rt: ShapeRuntime, app: AppCtx, hours: float) -> None:
         clock.hours += hours
 
 
-def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False, job: str | None = None) -> None:
+def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False, job: str | None = None,
+              cancelled: Sequence[str] = ()) -> None:
     """This runtime lets go of its block for good (a stop, a reap, a switch, a refused submission), its clock already
     banked: `how` (`BlockClock.ended`) is what its reservation's row is settled by (spend_view.write_clocks). Said once:
     a block already let go of keeps its first word. Its scheduler job, which the accounting settles it by: the one its
-    worker named, else the pilot its own user endpoint told of (never a guess: `SeenPilots.exact`), else `job`: the one
-    a stop's release cancelled."""
+    worker named, else the pilot its own user endpoint told of (never a guess: `SeenPilots.exact`), else `job`, the one
+    a check nobody had read answered from; `cancelled`: every job the release cancelled, among which it may be."""
     clock = clock_of(app, rt.block.reservation)
     if clock is not None and clock.ended is None:
         told = rt.pilots.subject if rt.pilots is not None and rt.pilots.exact else None
-        clock.ended, clock.queued = how, queued
+        clock.ended, clock.queued, clock.cancelled = how, queued, tuple(cancelled)
+        clock.until = rt.block.clock_stopped_at
         clock.job = rt.block.job or clock.job or told or job
 
 

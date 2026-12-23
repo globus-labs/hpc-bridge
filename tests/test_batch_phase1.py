@@ -1121,6 +1121,26 @@ async def _restart(app, *, mep: bool = False, workers: int = 3, runner=None):
     return app2, rt2, runner2
 
 
+async def test_a_next_block_the_ceiling_refuses_pauses_the_batch_saying_so(monkeypatch):
+    """The yes was given, and HPC_BRIDGE_ENVELOPE_MAX has no room for a second block while the first one's hold stands:
+    the batch waits, naming the ceiling. It had carried on as if the block were asked for, and then said its block "was
+    released" and asked for the same yes again."""
+    from hpc_bridge import batch, server
+
+    app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
+    rt.spend_confirmed = False
+    asked = await server._ensure_endpoint_up(app, "compute", confirm_spend=False, walltime="01:00:00")
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", f"{asked.envelope.cap * 1.5} {asked.envelope.unit}")
+    assert (await server._ensure_endpoint_up(app, "compute", confirm_spend=True, walltime="01:00:00")).status == "up"
+    out, _run, runner = await _at_next_block(app)
+    for f in runner.futures[1:]:
+        f.finish(_ok_report(1, remaining_s=70.0))
+    await batch.tick(app, out.batch_id)
+    st = await server._status(app, out.batch_id)
+    assert st.phase == "needs_confirmation" and "HPC_BRIDGE_ENVELOPE_MAX" in str(st), st
+    assert batch.ledger_of(app).batch(out.batch_id)["state"] == "needs_confirmation"
+
+
 async def test_a_drain_withdraws_the_next_block():
     """S1. cancel(drain) admits nothing more: a drained batch must not go on to confirm (and start) the next block."""
     from hpc_bridge import batch, server

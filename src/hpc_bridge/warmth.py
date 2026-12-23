@@ -29,7 +29,7 @@ import secrets
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
@@ -362,7 +362,7 @@ def _bank_behind(app: AppCtx, b: LeftBehind, until: float, how: str) -> None:
     app.released_spend += hours
     if (clock := clock_of(app, b.reservation)) is not None:
         clock.hours += hours
-        clock.ended = clock.ended or how
+        clock.ended, clock.until = clock.ended or how, until
 
 def _settle_left_behind(app: AppCtx) -> None:
     """End the clocks of the blocks let go of while D9's ran on them (`AppCtx.left_behind`), on the same evidence D9
@@ -2965,6 +2965,10 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
         return replace(base, kind="check"), None  # a queued check never expires: the queue wait is unbounded
     return None
 
+def never_asked(rt: ShapeRuntime) -> bool:
+    """Was nothing ever sent for this shape's block (its bring-up failed first)? No block can come of it then."""
+    return rt.runner is None and rt.last_canary is None and rt.block.since is None
+
 def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remember: bool = True) -> LeftBlock | None:
     """A facility-endpoint stop, detach, reconnect or switch lets go of this shape's block, which keeps billing (no
     cancel channel there, #178): resolve it (`_resolve_left`), stop its spend clock and bank it ONCE to its latest end —
@@ -2978,7 +2982,7 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     _prune_left(app, now)
     found = _resolve_left(app, shape, rt, now, how)
     if found is None:
-        end_block(rt, app, "left")
+        end_block(rt, app, "refused" if never_asked(rt) else "left")
         return None
     left, billed = found
     if rt.block.since is not None:  # the confirmed block: stop its clock where a drop would (now, or its presumed end)
@@ -3108,7 +3112,7 @@ def _known_block_job(app: AppCtx, rt: ShapeRuntime | None) -> tuple[str | None, 
             return b.job, False
     return None, False
 
-async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
+async def _drop_compute_shape(app: AppCtx, *, released: bool = True, cancelled: Sequence[str] = ()) -> float:
     """Drop the billed (compute) shape so a later run re-provisions a FRESH block (its runner now
     points at the released block) and stop its spend clock. Keep the login shape (if any), the
     manager, the endpoint_id, and the login-node pin — the endpoint stays online and reusable. Done
@@ -3117,16 +3121,16 @@ async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
     async with app.lock:
-        return _drop_compute_shape_locked(app, released=released)
+        return _drop_compute_shape_locked(app, released=released, cancelled=cancelled)
 
-def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True, job: str | None = None) -> float:
+def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True, cancelled: Sequence[str] = ()) -> float:
     """_drop_compute_shape for a caller that already holds app.lock — a stop that must check what holds the block and
     drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
     that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
     after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
     ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant) — and
     kept in `AppCtx.ssh_left`, for a re-bind, a stop of another facility and a refusal to name: one nothing was seen of
-    yet, too (it was asked for, and may come up). `job`: the one job the stop's release cancelled, if it was one."""
+    yet, too (it was asked for, and may come up). `cancelled`: every job the release cancelled (`cost.end_block`)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
     if compute is not None and not released:
         asked = SshLeft(up=False) if _billable(compute) and compute.spend_confirmed else None
@@ -3141,7 +3145,9 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True, job: str |
         return 0.0
     # stop the spend clock — at the presumed release if the block idled out or hit its walltime long ago
     _bank_warm_interval(compute, app, until=until)
-    end_block(compute, app, "released", job=job)   # (one `_leave_block` let go of above has said "left")
+    late = getattr(compute.runner, "canary_answer", lambda: None)()   # a check that answered with nobody waiting
+    end_block(compute, app, "released", cancelled=cancelled,   # (one `_leave_block` let go of above has said "left")
+              job=late.worker_job if isinstance(late, CanaryResult) and late.ok else None)
     _retire_runner(app, compute)  # its checks still queued stay with the endpoint, for the stop that follows
     app.released_spend += compute.spend_accrued  # still part of the session: _total_session_spend counts it
     return compute.spend_accrued

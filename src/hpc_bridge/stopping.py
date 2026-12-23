@@ -982,8 +982,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # its spend stays in the session total (to its latest end where the block may still be up, which is then kept
         # to be named), its checks with the endpoint
         ended = confirmed and not up_late
-        gone = scheduler_ops._released_jobs(detail)
-        warmth._drop_compute_shape_locked(app, released=ended, job=gone[0] if len(gone) == 1 else None)
+        warmth._drop_compute_shape_locked(app, released=ended, cancelled=scheduler_ops._released_jobs(detail))
         if ended:   # the release cancelled every pilot of this endpoint: nothing left there to name, and a block left
             app.ssh_left.pop(eid, None)         # there behind earlier work ended with them (never on an unconfirmed
             warmth._end_left_behind(app, eid)   # one, nor while a block that came up since runs)
@@ -1014,6 +1013,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # earlier server's included, which the answer names
         theirs = earlier.released_note(app, eid, detail)
         earlier.end_endpoint(app, eid, "stop")
+        governance.end_gone_blocks(app)
         return EndpointStatus(
             status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
             block_state="cold",
@@ -2012,13 +2012,14 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
         await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
         # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
-        confirmed, _detail = await scheduler_ops._release_blocks_over_login(app, eid, commands._login_runner(app))
+        confirmed, detail = await scheduler_ops._release_blocks_over_login(app, eid, commands._login_runner(app))
         app.teardown_release = bool(confirmed)
         # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
         # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
         # stays in the session total (app.released_spend) — to the block's latest end when the release is not
         # confirmed: it may run on to its idle-release or its walltime (review round 6), and is named as the stop's is
-        await warmth._drop_compute_shape(app, released=bool(confirmed))
+        await warmth._drop_compute_shape(app, released=bool(confirmed),
+                                         cancelled=scheduler_ops._released_jobs(detail))
         if confirmed:
             async with app.lock:
                 app.ssh_left.pop(eid, None)
@@ -2171,6 +2172,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> Endpoin
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
+            governance.end_gone_blocks(app)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
             for b in app.left_behind:
                 if b.endpoint_id == eid:

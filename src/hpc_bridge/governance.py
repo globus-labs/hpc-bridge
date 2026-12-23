@@ -578,6 +578,31 @@ def end_unlisted_blocks(led: Ledger, rows: list[dict[str, Any]], unlisted: set[s
     close_settled(led, ended, now)
 
 
+def charge_worst_case(led: Ledger, j: dict[str, Any], now: float, why: str) -> None:
+    """Block reservation `j` is over and nothing can say what it billed (its scheduler job was never known): charged
+    its worst case (`meter.RESERVATION`: that is what every figure says it is), `why` on its row."""
+    led.update_job(j["id"], state="done", charged=float(j.get("worst_case") or 0.0), committed=0.0,
+                   meter_source=meter.RESERVATION, ended_at=now, reason=why)
+    close_settled(led, {str(j["envelope_id"])}, now)
+
+
+def end_gone_blocks(app: AppCtx) -> None:
+    """Every compute block of the bound endpoint is gone (a stop's confirmed `down`, a teardown). This session's are
+    settled by their own clocks (spend_view.write_clocks); an earlier server's whose job is linked, by the accounting.
+    One whose job was never known holds nothing more: charged its worst case, so it frees the ceiling now, not a
+    walltime later."""
+    try:
+        led, now = _ledger(app), sched_channel._now()
+        for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining")):
+            if e.get("approved_by") != app.session_token and _owner_alive(app, e):
+                continue   # another live session's: its server settles them
+            for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE):
+                if j.get("source") == "pool_block" and not j.get("native_id") and j["id"] not in app.block_clocks:
+                    charge_worst_case(led, j, now, "its endpoint's blocks were released, its own job never known")
+    except LedgerError:
+        pass
+
+
 def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
     """Each `draining` envelope of `envelope_ids` with nothing left that keeps it open (`keeps_open`) is closed — the
     tick's own rule, applied where a block reservation was ended outside a tick of its envelope (`billing_jobs`, a
@@ -2049,20 +2074,23 @@ def _block_price(app: AppCtx, uec: dict[str, Any]) -> tuple[_Price | None, float
     return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h)), wall
 
 
-def _block_envelopes(app: AppCtx, account: str | None) -> list[dict[str, Any]]:
+def _block_envelopes(app: AppCtx, account: str | None, agent_id: str) -> list[dict[str, Any]]:
     """This session's admitting envelopes for `account` here that a block can be reserved in: the one approved for its
-    jobs or campaigns first (it binds everything hpc-bridge starts), then its compute blocks' own. Never another
-    session's, nor a swarm's: a relayed yes adds nothing to what a swarm's user signed."""
+    jobs or campaigns first (it binds what that conversation starts), then its compute blocks' own. Never another
+    session's, nor a swarm's: a relayed yes adds nothing to what a swarm's user signed. Nor, of the first kind, one
+    another conversation's yes approved (`covers`, as for a job or a campaign): `agent_id`'s yes to a block would add to
+    a budget its user never saw. (A block budget is every conversation's: each block in it has its own yes.)"""
     mine = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
-            if e.get("approved_by") == app.session_token and _account_ok(e, account)]
+            if e.get("approved_by") == app.session_token and _account_ok(e, account)
+            and (is_block_budget(e) or covers(e, agent_id))]
     return sorted(mine, key=is_block_budget)
 
 
-def block_budget(app: AppCtx, uec: dict[str, Any]) -> BlockBudget | None:
-    """What a yes to a compute block of config `uec` does to this session's budget here — read from the ledger alone,
-    for the spend question as for its admission — or None: nothing bounds what the block can bill. Raises LedgerError
-    (no ledger can be opened here) and CeilingUnreadable."""
-    envs = _block_envelopes(app, uec.get("account"))
+def block_budget(app: AppCtx, uec: dict[str, Any], agent_id: str) -> BlockBudget | None:
+    """What a yes of `agent_id`'s conversation to a compute block of config `uec` does to this session's budget here —
+    read from the ledger alone, for the spend question as for its admission — or None: nothing bounds what the block can
+    bill. Raises LedgerError (no ledger can be opened here) and CeilingUnreadable."""
+    envs = _block_envelopes(app, uec.get("account"), agent_id)
     sh = resources.shape_of(facility_meta(app).partitions, uec.get("partition"))
     p, wall = _block_price(app, uec)
     e: dict[str, Any] | None = None
@@ -2077,7 +2105,7 @@ def block_budget(app: AppCtx, uec: dict[str, Any]) -> BlockBudget | None:
                        own_unit(app, p.unit, sh))
 
 
-def budget_words(app: AppCtx, uec: dict[str, Any]) -> tuple[EnvelopeInfo | None, str]:
+def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str = "") -> tuple[EnvelopeInfo | None, str]:
     """What a spend question says of the session's budget: the envelope as it stands — or, `proposed`, the one the yes
     would open — and one clause. ("", None) where the block has none (`block_budget`), or the ledger cannot be read:
     the question's terms stand on their own."""
@@ -2085,7 +2113,7 @@ def budget_words(app: AppCtx, uec: dict[str, Any]) -> tuple[EnvelopeInfo | None,
         if (why := ceiling_unreadable()) is not None:
             return None, f" A yes would be refused: {why}."
         retire_block_budgets(app)
-        b = block_budget(app, uec)
+        b = block_budget(app, uec, agent_id)
     except LedgerError:
         return None, ""
     if b is None:
@@ -2110,7 +2138,10 @@ def budget_words(app: AppCtx, uec: dict[str, Any]) -> tuple[EnvelopeInfo | None,
                          b.held + b.price.worst, except_id=e["id"] if e is not None else None)
     if over is not None:
         top, open_, clash = _ceiling_room(app, [account or ""], b.price.unit, except_id=e["id"] if e else None)
-        words += f" It would be refused as it stands: {_block_over(b, float(top or 0.0), open_, clash)}"
+        over_words = _block_over(app, b, float(top or 0.0), open_, clash)
+        words += (f" It may be refused: {over_words} The yes first reads what an ended block here really billed."
+                  if e is not None and clash is None and _awaits_reading(app, e) else
+                  f" It would be refused as it stands: {over_words}")
     return in_own_unit(info, b.own), words
 
 
@@ -2155,7 +2186,7 @@ def _block_deadline(wall: float) -> float:
     return sched_channel._now() + DEFAULT_DEADLINE_H * 3600 + wall
 
 
-def _block_over(b: BlockBudget, top: float, open_: float, clash: str | None) -> str:
+def _block_over(app: AppCtx, b: BlockBudget, top: float, open_: float, clash: str | None) -> str:
     """Why the operator's ceiling has no room for the block, in the ceiling's own unit, and what would."""
     head = f"the operator's ceiling HPC_BRIDGE_ENVELOPE_MAX is {fig(top)} {ceiling_unit()} on this facility and account"
     if clash is not None:
@@ -2164,7 +2195,18 @@ def _block_over(b: BlockBudget, top: float, open_: float, clash: str | None) -> 
         return f"{head}, and a budget open there holds an amount that cannot be read as a figure."
     left = max(0.0, top - open_ - b.held)
     return (f"{head}; {fig_up(open_ + b.held)} is held already, so {fig_down(left)} is left, and this block needs up "
-            f"to {fig_up(b.price.worst)}. A shorter or smaller block may fit, or this one once what is held has ended.")
+            f"to {fig_up(b.price.worst)}. A shorter or smaller block may fit, or this one once what is held has ended."
+            + (" An earlier session's block here holds some of it: stop_endpoint releases that block."
+               if facility_caps(app).can_cancel_blocks and _earlier_block_held(app) else ""))
+
+
+def _earlier_block_held(app: AppCtx) -> bool:
+    """Does a compute block of a server that is gone still hold budget on this facility?"""
+    led = _ledger(app)
+    return any(j.get("source") == "pool_block"
+               for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining"))
+               if e.get("approved_by") != app.session_token and not _owner_alive(app, e)
+               for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))
 
 
 def _block_refused(app: AppCtx, reason: str, notice: str) -> EndpointStatus:
@@ -2191,10 +2233,17 @@ def retire_block_budgets(app: AppCtx) -> None:
     """The block budgets here that admit nothing more, drained: one whose server is gone (its session cannot confirm
     another block in it) or whose deadline has passed. What its blocks may still bill is held until a reading settles
     it, or until no block of it can still run (`released_by`: a walltime and the grace from now, or from its stop), and
-    then it is closed — so a budget nobody is left to close never holds the ceiling for good."""
+    then it is closed — so a budget nobody is left to close never holds the ceiling for good. On a facility endpoint an
+    envelope of campaigns past its deadline is drained here too: no tick reads that scheduler, and the tick is what ends
+    one elsewhere — it had stood open, and every block's yes was sent to it and turned away."""
     led, now = _ledger(app), sched_channel._now()
+    metered = facility_caps(app).can_meter_scheduler
     for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining")):
         if not is_block_budget(e):
+            if not metered and float(e["deadline"]) <= now:
+                if e["state"] != "draining":
+                    led.update_envelope(e["id"], state="draining", close_reason="its deadline passed")
+                close_settled(led, {str(e["id"])}, now)
             continue
         mine = e.get("approved_by") == app.session_token
         live = [j for j in led.jobs(envelope_id=e["id"]) if j.get("state") in JOB_LIVE]
@@ -2212,8 +2261,10 @@ def retire_block_budgets(app: AppCtx) -> None:
 
 
 async def block_admission(app: AppCtx, shape: str, *, partition: str | None, account: str | None = None,
-                          sizing: dict[str, Any] | None = None, walltime: str | None = None) -> EndpointStatus | None:
-    """A compute block this call's yes confirms, reserved in its session's budget at its worst case (`block_budget`) —
+                          sizing: dict[str, Any] | None = None, walltime: str | None = None,
+                          agent_id: str = "") -> EndpointStatus | None:
+    """A compute block this call's yes confirms, reserved in its session's budget at its worst case (`block_budget`:
+    the one `agent_id`'s conversation may add to) —
     the size THIS call confirms (its nodes, cores, partition, account: review B1), for its walltime (the one this call
     names, else the block's), never below the queue's minimum charge. None: reserved (`AppCtx.block_reserved`, which the
     bring-up hands to the block: warmth._provision), or nothing to reserve — a block already confirmed on these very
@@ -2246,8 +2297,8 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         return _block_refused(app, "envelope_ceiling", f"{why}.")
     try:
         retire_block_budgets(app)
-        b = block_budget(app, uec)
-        general = next((e for e in _block_envelopes(app, uec.get("account")) if not is_block_budget(e)), None)
+        b = block_budget(app, uec, agent_id)
+        general = next((e for e in _block_envelopes(app, uec.get("account"), agent_id) if not is_block_budget(e)), None)
     except LedgerError as exc:
         return _block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it "
                               f"cannot be used ({exc}).") if capped else None
@@ -2259,7 +2310,27 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     if b is None:
         return _block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and nothing bounds what this "
                               "block could bill (its walltime is not known): name walltime=.") if capped else None
-    return await _admit_block(app, shape, uec, b)
+    out = await _admit_block(app, shape, uec, b)
+    if (out is not None and out.reason == "envelope_ceiling" and _withdraw_unasked(app, shape)
+            and (b := block_budget(app, uec, agent_id)) is not None):
+        out = await _admit_block(app, shape, uec, b)
+    return out
+
+
+def _withdraw_unasked(app: AppCtx, shape: str) -> bool:
+    """The user's yes went to a block whose bring-up failed before anything was sent, and they now choose other terms
+    the operator's ceiling has no room for beside it: that yes is given up, and what it held with it (its own terms are
+    asked about again). False: there is no such block, or another call holds the shape now."""
+    from . import cost, warmth
+
+    rt = app.shapes.get(shape)
+    if rt is None or app.lock.locked() or not rt.spend_confirmed or not warmth.never_asked(rt) or (
+            rid := rt.block.reservation) is None:
+        return False
+    rt.spend_confirmed = False
+    cost.unstart_clock(rt, app, rid)
+    drop_block_reservation(app, rid, "its bring-up failed, and the user chose other terms")
+    return True
 
 
 def _block_terms_key(app: AppCtx, uec: dict[str, Any]) -> tuple[Any, ...]:
@@ -2290,8 +2361,17 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
     except CeilingUnreadable as exc:
         return _block_refused(app, "envelope_ceiling", f"{exc}.")
     except EnvelopeCeiling as exc:
+        rt = app.shapes.get(shape)
+        if rt is not None and rt.spend_confirmed and (
+                _block_terms_key(app, rt.user_endpoint_config) == _block_terms_key(app, uec)):
+            return None   # another call's yes to this very block was recorded meanwhile: it is reserved already
+        if _being_confirmed(app):
+            return EndpointStatus(status="busy", reason=CALL_IN_FLIGHT, block_state="cold",
+                                  endpoint_id=app.state.endpoint_id,
+                                  notice="Nothing was started: another call is confirming a compute block here now. "
+                                         "Call ensure_endpoint_up again to see that block.")
         held = replace(b, held=_ledger(app).envelope_held(e["id"]) if e is not None else 0.0)
-        return _block_refused(app, "envelope_ceiling", _block_over(held, exc.ceiling, exc.open_caps, exc.clash))
+        return _block_refused(app, "envelope_ceiling", _block_over(app, held, exc.ceiling, exc.open_caps, exc.clash))
     except EnvelopeExhausted:   # (its cap is raised for a block: only a hold the ledger cannot read as a figure)
         assert e is not None
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
@@ -2320,6 +2400,15 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
                                "cannot be written now.") if ceiling() is not None else None)
     app.block_reserved[shape] = rid   # handed to the block this confirmation stands for (bring_up._ensure_up_once)
     return None
+
+
+def _being_confirmed(app: AppCtx) -> bool:
+    """Has another call of this session just reserved a compute block here that it has not yet asked for
+    (bring_up._ensure_up_pass: the block takes its reservation where the yes is recorded)?"""
+    led = _ledger(app)
+    return any(j.get("source") == "pool_block" and j["id"] not in app.block_clocks
+               for e in led.envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
+               if e.get("approved_by") == app.session_token for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))
 
 
 def _awaits_reading(app: AppCtx, e: dict[str, Any]) -> bool:
@@ -2375,13 +2464,10 @@ def close_admission(app: AppCtx) -> None:
                 if (j.get("source") != "pool_block" or j.get("state") not in JOB_LIVE
                         or j["id"] in app.block_clocks or j.get("released_at") is not None):
                     continue
-                if j.get("native_id"):
-                    # its block's job is linked: the accounting settles it at what the block billed (step 2 of the one
-                    # spend system) — at the latest a walltime and the grace past this stop, read or not (`released_by`)
-                    led.update_job(j["id"], released_at=now)
-                else:   # another server's, its job never known: nothing says what it billed, so its worst case is
-                    led.update_job(j["id"], state="done", charged=float(j.get("worst_case") or 0.0), committed=0.0,
-                                   meter_source=meter.RESERVATION)
+                # settled by the accounting where its job is linked (step 2 of the one spend system), else once the stop
+                # has seen every block here gone (`end_gone_blocks`) — at the latest a walltime and the grace past this
+                # stop, read or not (`released_by`)
+                led.update_job(j["id"], released_at=now)
             # whatever can still bill keeps it draining until a reading, or its clock, settles it (`keeps_open`)
             if not any(keeps_open(j) for j in led.jobs(envelope_id=e["id"])):
                 led.update_envelope(e["id"], state="closed", closed_at=now, close_reason="stop_endpoint")

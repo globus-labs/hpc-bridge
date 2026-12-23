@@ -8,7 +8,8 @@
 - **`write_clocks(app)`** puts what this session has seen of its compute blocks ([[context]] `AppCtx.block_clocks`, one `BlockClock` per reservation, kept by [[cost]]) on their ledger rows: `clock_h` (the hours held) and `clock_at` (since when it runs on). A row that already says it is not written again: a running clock is rewritten only once it drifts 2 s from what its row's own count says, so a poll does not cost a write. It also gives a row its scheduler job once a worker on the block named it (`native_id`), so the meter can read it.
 - **`_settle`** ends the row of a block this session let go of:
   - *no block came of the yes* (the scheduler refused it, a confirmed release found nothing to cancel, nothing was left that could start it): the row holds nothing, and what its yes added to the budget is taken back (`Ledger.drop_reservation`, `cap_added`);
-  - *its scheduler job is known*: the accounting settles it, as it settles a job;
+  - *its scheduler job is known*: the accounting settles it, as it settles a job. `released_at` is when its hours ended (`BlockClock.until`), not when someone looked: a block can idle out unseen for an hour, and the last reading runs on only to that moment;
+  - *no worker ever answered, and the stop's release cancelled jobs* (`BlockClock.cancelled`): the one job no other row stands for is its own, and is linked. Several left: nothing says which, so its worst case is charged ([[governance]] `charge_worst_case`);
   - *it ran, and no job is known* (every facility endpoint): it is charged what its clock says, to the latest it can have lived;
   - *it may still be queued*: its hold stands until the bound of [[governance]] `released_by`.
 - **One block, one row.** A block taken for gone can answer again on the next yes, with the same scheduler job. Its first row stands, the new one holds nothing (`_same_block_again`).

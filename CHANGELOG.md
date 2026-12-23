@@ -48,6 +48,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   - **`HPC_BRIDGE_ENVELOPE_MAX` now covers interactive blocks.** A block over it is `refused`, `envelope_ceiling`,
     checked in the ledger transaction that reserves it. Until now a block confirmed with no envelope open was outside it.
   - **A block that does not fit an open envelope is no longer refused** with smaller blocks named: its yes adds to it.
+    In a budget of jobs or campaigns, what the block did not bill of that goes back to the cap when it ends, so no job
+    uses it without a yes of its own. Only the conversation that approved such a budget adds to it.
   - `cancel` on a block's budget or on its row is refused, naming `stop_endpoint`.
 - **`session_spend` is read from the ledger** (same step; `hpc_bridge.spend_view`). It is what this session's yeses
   billed on every facility: compute blocks, jobs, campaigns and the swarms its user confirmed here (it had been the
@@ -217,7 +219,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 ### Fixed
 
 - **A block no worker ever answered on is charged what it ran** (Stage 8): its reservation is linked to the job its stop
-  cancelled, so the accounting settles it. It had been charged its whole worst case.
+  cancelled, so the accounting settles it. It had been charged its whole worst case, which stays the figure where the
+  stop cancelled several jobs and nothing says which was the block's.
+- **A batch whose next block is refused pauses and says why** (Stage 8). A `refused` or `busy` answer had been taken for
+  a block that started.
 - **A stop soon after a block was cancelled from outside no longer says `down` too early** (vault `Modules/batch.md`,
   `stopping.md`). When a block ends under a batch (an admin's scancel, a preemption), its rows out are settled `lost` on
   the scheduler's word, but the endpoint counts them for about two minutes more and can start a billed block for them.

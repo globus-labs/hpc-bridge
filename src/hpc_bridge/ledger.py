@@ -233,6 +233,24 @@ def _raise_cap(c: sqlite3.Connection, e: dict[str, Any], held: float, worst: flo
     return cap
 
 
+def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
+    """Inside the caller's transaction: what a compute block's yes added to an envelope of the session's jobs or
+    campaigns (`cap_added`) was for that block alone, so once it has ended, what it neither billed nor still holds goes
+    back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). Never below
+    what the envelope holds. A block budget (`opened_for`) keeps its cap: it admits blocks alone, each on its own yes,
+    and counts what it holds against the ceiling."""
+    r = c.execute("select job.*, envelope.cap as cap, envelope.opened_for as opened_for from job join envelope on "
+                  "envelope.id = job.envelope_id where job.id = ?", (job_id,)).fetchone()
+    if r is None or not r["cap_added"] or r["state"] in JOB_LIVE or r["opened_for"] == "block":
+        return
+    added, kept, cap = float(r["cap_added"]), job_hold(dict(r)), float(r["cap"])
+    if not (math.isfinite(kept) and math.isfinite(cap)) or added <= kept:
+        return
+    c.execute("update job set cap_added = ? where id = ?", (kept, job_id))   # (a later reading may lower it again)
+    c.execute("update envelope set cap = ? where id = ?",
+              (max(envelope_hold(c, r["envelope_id"])[0], cap - (added - kept)), r["envelope_id"]))
+
+
 def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
     """What an envelope not yet closed counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a
     hand submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). A
@@ -1869,7 +1887,8 @@ class Ledger:
         that is not a finite number is never reserved (ValueError): a -inf would make the envelope's hold -inf, room
         for everything after it. `raise_cap` (a compute block's own yes, the user's D2): a worst case the cap has no
         room for raises the cap in this same transaction (`_raise_cap`: within `ceiling`, else EnvelopeCeiling) and is
-        then admitted; the job's row keeps what it added (`cap_added`: `drop_reservation` takes it back)."""
+        then admitted; the job's row keeps what it added (`cap_added`: `drop_reservation` takes it back, and
+        `_return_unspent` what the block did not bill of it)."""
         if not math.isfinite(float(worst_case)):
             raise ValueError(f"a job's worst case must be a finite number, not {worst_case!r}: nothing was reserved")
         at = time.time() if now is None else now
@@ -1995,6 +2014,8 @@ class Ledger:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._tx(immediate=True) as c:
             c.execute(f"update job set {cols} where id = ?", (*fields.values(), job_id))
+            if "state" in fields or "charged" in fields:
+                _return_unspent(c, job_id)
 
     def move_job(self, job_id: str, *, only_from: Iterable[str], unless_cancel: bool = False,
                  while_admitting: bool = False, **fields: Any) -> bool:

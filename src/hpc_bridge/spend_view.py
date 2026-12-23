@@ -69,6 +69,9 @@ def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: fl
     if _same_block_again(app, led, rid, clock):
         return
     job = clock.job or _job_of(app, rid)
+    if job is None:   # no worker said it: the one job the release cancelled that no other row stands for
+        cut = [j for j in clock.cancelled if not _held_by_another(led, row, j)]
+        job, clock.cancelled = (cut[0], ()) if len(cut) == 1 else (None, tuple(cut))
     if clock.metered and job and not row.get("native_id") and not _held_by_another(led, row, job):
         led.update_job(rid, native_id=job)   # its block's own scheduler job: the meter reads what it bills
         row["native_id"] = job
@@ -85,7 +88,7 @@ def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: fl
         led.update_job(rid, **upd)
         row.update(upd)
     if clock.ended is not None:
-        _settle(led, row, clock, now)
+        _settle(led, row, clock, mono, now)
 
 
 def _job_of(app: AppCtx, rid: str) -> str | None:
@@ -126,19 +129,25 @@ def _same_block_again(app: AppCtx, led: Ledger, rid: str, clock: BlockClock) -> 
     return False
 
 
-def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, now: float) -> None:
+def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, now: float) -> None:
     """The row of a block this session let go of (`BlockClock.ended`):
     - the scheduler refused it before it ran, a confirmed release found nothing of it to cancel, or nothing was left
       that could start it: no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
-    - its scheduler job is linked: the accounting settles it — `released_at` bounds how long that is waited for
-      (governance.released_by);
+    - its scheduler job is linked: the accounting settles it — `released_at`, when its hours ended (it may have idled
+      out long before anyone looked), bounds how long that is waited for (governance.released_by) and how far the
+      accounting's last reading runs on (meter.billed);
+    - the release cancelled several jobs, and nothing says which was its own: its worst case is charged;
     - no job is known, and it ran: it is charged what its clock says, to the latest it can have lived;
     - no job is known, and nothing of it was ever seen: it may still be queued, so its hold stands to that bound."""
     rid = str(row["id"])
-    nothing = clock.ended == "refused" or (clock.ended == "released" and not row.get("native_id")) or (
+    unlinked = clock.ended == "released" and not row.get("native_id")
+    nothing = clock.ended == "refused" or (unlinked and not clock.cancelled) or (
         not clock.metered and not clock.queued)
     if not clock.seen and nothing:
         led.drop_reservation(rid, reason="no block came of it")
+    elif not clock.seen and unlinked:
+        governance.charge_worst_case(led, row, now, f"its stop cancelled {', '.join(clock.cancelled)}, and nothing "
+                                                    "says which was its own")
     elif clock.seen and not row.get("native_id"):
         b = governance.row_billed(led, row, now)
         led.update_job(rid, state="ended", sched_state="ENDED", charged=float(b.amount or 0.0), committed=0.0,
@@ -146,7 +155,7 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, now: float) -> 
                        reason="its block was let go of: billed by the session's own clock")
         governance.close_settled(led, {str(row["envelope_id"])}, now)
     elif row.get("released_at") is None:
-        led.update_job(rid, released_at=now)
+        led.update_job(rid, released_at=now if clock.until is None else now - max(0.0, mono - clock.until))
     clock.settled = True
 
 

@@ -177,7 +177,7 @@ async def _ensure_endpoint_up(
     rt0 = app.shapes.get(shape)
     before = (rt0, rt0.spend_confirmed, rt0.block_epoch) if rt0 is not None else None
     st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                               whole_node, recheck=recheck, workers=workers, walltime=walltime)
+                               whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent)
     if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
         # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
         # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
@@ -186,7 +186,7 @@ async def _ensure_endpoint_up(
                               app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
                               force=True)
         st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                                   whole_node, recheck=recheck, workers=workers, walltime=walltime)
+                                   whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent)
         if (again := app.shapes.get(shape)) is not None:
             again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
     chosen: envs.Chosen | None = None
@@ -268,6 +268,7 @@ async def _ensure_up_once(
     recheck: bool = True,
     workers: int | None = None,
     walltime: str | None = None,
+    agent: Agent = IMPLICIT,
 ) -> EndpointStatus:
     """ensure_endpoint_up, in four steps: the call's arguments checked (`_checked_args`: nothing is set unless all of
     them hold), the terms applied to the shape (`_apply_terms`), the block provisioned behind the spend and account
@@ -287,7 +288,7 @@ async def _ensure_up_once(
     async def one_pass() -> EndpointStatus | _NeedsLogin:
         return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirm_spend, account=account,
                                      cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes, whole_node=whole_node,
-                                     recheck=recheck, workers=workers, walltime=walltime)
+                                     recheck=recheck, workers=workers, walltime=walltime, agent=agent)
 
     st = await one_pass()
     if not isinstance(st, _NeedsLogin):
@@ -335,14 +336,14 @@ class _NeedsLogin(NamedTuple):
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
-    workers: int | None, walltime: str | None = None,
+    workers: int | None, walltime: str | None = None, agent: Agent = IMPLICIT,
 ) -> EndpointStatus | _NeedsLogin:
     """One pass of `_ensure_up_once`: its four steps, or `_NeedsLogin` when the block step would reach Globus with no
     login stored — or the size or walltime it names needs a facility template unread for want of one
     (`_template_refusal`)."""
     try:
         asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
-                                    confirm_spend=confirm_spend, workers=workers, walltime=walltime)
+                                    confirm_spend=confirm_spend, workers=workers, walltime=walltime, agent=agent)
     except LoginNeededError:   # (raised before an envelope's admission: no reservation was made)
         return _NeedsLogin(None, None)
     reserved = app.block_reserved.pop(shape, None)   # the ledger's reservation this confirmation made, if any
@@ -355,7 +356,7 @@ async def _ensure_up_pass(
         # terminated (hpc_bridge.stewards; stewards off: nothing, and no await)
         prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
         return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
-                                      prep=prep)
+                                      prep=prep, agent=agent)
     finally:
         if reserved is not None and reserved not in app.block_clocks:
             # no block took it — the yes was not recorded (a reap told first, an earlier server's block to ask about, a
@@ -399,7 +400,8 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
 
 
 async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any, *, confirm_spend: bool,
-                           recheck: bool, prep: stewards.Prepared | None) -> EndpointStatus | _NeedsLogin:
+                           recheck: bool, prep: stewards.Prepared | None,
+                           agent: Agent) -> EndpointStatus | _NeedsLogin:
     """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
     provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
     stewards.PREPARED), and the answer shaped."""
@@ -439,7 +441,7 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
             stewards.PREPARED.reset(placed)
             if not rt.spend_confirmed:   # what the yes confirmed is not what the block would be: asked again
                 unstart_clock(rt, app, reserved)
-        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
+        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend, agent=agent)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
         uec, read_login = dict(rt.user_endpoint_config), app.login_channel.reader(app)
@@ -468,7 +470,7 @@ class _Asked(NamedTuple):
 async def _checked_args(
     app: AppCtx, shape: str, partition: str | None, account: str | None, cores: int | None, memory_gb: float | None,
     gpus: int | None, nodes: int | None, whole_node: bool | None, *, confirm_spend: bool, workers: int | None,
-    walltime: str | None = None,
+    walltime: str | None = None, agent: Agent = IMPLICIT,
 ) -> _Asked | EndpointStatus:
     """An ensure_endpoint_up's arguments, checked before anything is set: a facility bound and a shape it serves, a
     well-formed partition, account and walltime, a well-formed size, terms the facility sends and a size the partition
@@ -522,7 +524,8 @@ async def _checked_args(
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await governance.block_admission(app, shape, partition=partition, account=account,
-                                                   sizing=sizing if not login_only else None, walltime=walltime)
+                                                   sizing=sizing if not login_only else None, walltime=walltime,
+                                                   agent_id=agent.consent)
         if refused is not None:
             # held off by a re-bind: the block as this process knows it
             if refused.reason == sched_channel.CALL_IN_FLIGHT:
@@ -688,7 +691,7 @@ class _Pending(NamedTuple):
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
-                  confirm_spend: bool) -> EndpointStatus | _Pending:
+                  confirm_spend: bool, agent: Agent) -> EndpointStatus | _Pending:
     """The answer to the block's state after `warmth._provision` (`state`): the spend or account floor's question
     (nothing started by this call), a still-cold block's verdict that ends the polling (`_cold_verdict`), or — up, or
     still provisioning — the answer as it stands (`_Pending`). Callers hold app.lock."""
@@ -701,7 +704,9 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
-        envelope, budget = governance.budget_words(app, rt.user_endpoint_config)   # …and what the yes adds to it
+        # …and what the yes adds to this conversation's budget, once the row of a block just found gone says so
+        spend_view.write_clocks(app)
+        envelope, budget = governance.budget_words(app, rt.user_endpoint_config, agent.consent)
         return EndpointStatus(
             status="needs_confirmation",
             block_state="provisioning" if rt.reap.kicked else "cold",

@@ -142,6 +142,8 @@ class BlockClock:
     # gone —, "left" — it may run on: counted to the latest it can —, "gone" — it ended by itself —, or "refused" — the
     # scheduler refused its submission, so no block came of it.
     ended: str | None = None
+    until: float | None = None   # when its hours end (monotonic): it idled out before anyone looked, say
+    cancelled: tuple[str, ...] = ()   # every job the stop's or teardown's release cancelled: one may be its own
     queued: bool = False         # let go of with our check still queued there: a block may yet start for it
     settled: bool = False        # its row says how it ended: nothing more is written
 

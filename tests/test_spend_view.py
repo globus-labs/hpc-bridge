@@ -14,15 +14,22 @@ from dataclasses import replace
 
 import pytest
 
-from hpc_bridge import batch, cost, display, sched_channel, server, spend_view, warmth
+from hpc_bridge import batch, display, governance, sched_channel, server, spend_view, warmth
 from hpc_bridge.context import FacilityContext
-from hpc_bridge.ledger import Ledger, LedgerError, Owner
+from hpc_bridge.ledger import Ledger, LedgerError, Owner, job_hold
 from hpc_bridge.models import AllocationUnits, PartitionShape, ShellOutcome
 from tests.fakes import FakeFacility
-from tests.test_batch_phase2a import _app, _confirmed, pbs, world  # noqa: F401 - the fixtures
+from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
+    _app,
+    _block_in_envelope,
+    _confirmed,
+    _reservation,
+    pbs,
+    world,
+)
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_budget import _block, _rows
-from tests.test_mep_stop_names_block import _attached
+from tests.test_mep_stop_names_block import _age, _attached
 
 pytestmark = _phase2a_marks
 
@@ -188,15 +195,57 @@ async def test_the_figure_outlives_a_stop_a_rebind_and_a_reaped_block(world, how
         warmth._drop_all_shapes(app, bank=True)
         app.facility_manager.bind(FacilityContext(facility=FakeFacility(), machine="elsewhere"), default=True)
     else:
-        rt = app.shapes["compute"]
-        cost._settle_billing(rt, app, "cold")
-        cost.end_block(rt, app, "gone")
+        warmth._mark_reaped(app, app.shapes["compute"], "it idled out", None)
     said = _said(app)
     assert said["session_spend"] == pytest.approx(1.0, abs=0.02) and said["session_spend_unit"] == "billing units", said
     again = _said(app)
     assert again["session_spend"] == pytest.approx(said["session_spend"], abs=1e-3), (said, again)   # nor counted twice
     row = batch.ledger_of(app).job(rid)
     assert float(row["charged"] or 0) or float(row["clock_h"] or 0), row
+
+
+@pytest.mark.parametrize("read", [False, True])
+async def test_a_block_that_idled_out_unseen_is_not_billed_to_its_walltime(world, monkeypatch, read):  # noqa: F811
+    """The accounting last read it running (`read`), and nobody looked for five hours: what is counted until it is read
+    again ends when the block did, never at its walltime (16 of 4/h × 4 h), and the reading that follows never lowers
+    the figure by hours nobody held."""
+    app = world.app
+    await _block(app, wall="04:00:00")
+    uep = f"/home/u/.globus_compute/uep.{app.state.endpoint_id}.0123/submit_scripts"
+    t0 = sched_channel._now()
+    job = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=300, timelimit_min=240, billing=4,
+                              stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+    rt, now = app.shapes["compute"], time.monotonic()
+    rt.block.job, rt.block.since, rt.block.warm_confirmed_at, rt.warm_since = job, now, now, now
+    _age(rt, 300)
+    spend_view.write_clocks(app)
+    if read:
+        await governance.tick(app)
+    world.sched.set(job, state="COMPLETED", elapsed=900)                    # idle-released: 1.0
+    monkeypatch.setattr(sched_channel, "_now", lambda: t0 + 5 * 3600)
+    _age(rt, 5 * 3600)
+    assert (await server._run_shell(app, "true")).phase == "needs_confirmation"
+    assert _said(app)["session_spend"] <= 2.0, _said(app)
+    await governance.tick(app)
+    assert _said(app)["session_spend"] == pytest.approx(1.0, abs=0.01)
+
+
+@pytest.mark.parametrize("how,jobs,charged", [("stop", 1, 1.0), ("stop", 2, 4.2), ("teardown", 1, 4.2)])
+async def test_a_block_that_ran_with_no_worker_answering_is_never_free(world, monkeypatch, how, jobs, charged):  # noqa: F811
+    """Its job ran 15 minutes (1.0) and the release cancelled it. One job: the accounting says what it billed — or, with
+    the endpoint gone before it is read, its worst case stands. Two, and nothing says which was its own: its worst
+    case. (It had been "no block came of it", charged 0.)"""
+    _out, blk = await _block_in_envelope(world, monkeypatch, linked=False)
+    uep = f"/home/u/.globus_compute/uep.{world.app.state.endpoint_id}.0123/submit_scripts"
+    for _ in range(jobs - 1):
+        world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=900, timelimit_min=60, billing=4,
+                            stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+    act = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await act(world.app, jobs="cancel")).status == "down"
+    spend_view.write_clocks(world.app)
+    row = _reservation(world)
+    assert row["state"] != "refused" and job_hold(row) == pytest.approx(charged, abs=0.01), row
+    assert row["native_id"] == (blk if jobs == 1 else None), row
 
 
 async def test_the_next_block_adds_to_the_last_ones_figure(world):  # noqa: F811

@@ -10,16 +10,20 @@ The user's decisions of 2026-12-22, one section each:
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
+import time
 
 import pytest
 
-from hpc_bridge import batch, governance, server
+from hpc_bridge import batch, governance, server, spend_view
+from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeCeiling, Ledger, Owner
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
-from tests.test_mep_stop_names_block import _attached
+from tests.test_block_identity import _REJECTED
+from tests.test_mep_stop_names_block import _age, _attached
 
 pytestmark = _phase2a_marks
 
@@ -190,23 +194,86 @@ def test_two_servers_blocks_at_once_never_pass_the_ceiling_together(tmp_path):
     assert len(got) == 3, got                                             # 3 × 4 fits under 13 beside the rest's 0.1s
 
 
-async def test_a_block_that_never_started_takes_back_what_its_yes_added(world, monkeypatch):  # noqa: F811
-    """The scheduler refuses the block: nothing bills, so its hold and what its yes added go."""
-    from hpc_bridge import cost, spend_view
-
+async def test_a_block_the_scheduler_refuses_takes_back_what_its_yes_added(world):  # noqa: F811
+    """Nothing bills, so its hold and what its yes added go — as the real rejection leaves them."""
     app = world.app
     await _confirmed(app, envelope={"cap": 5})
     before = _envelopes(app)[0]["cap"]
-    await _block(app)
-    [row] = _rows(app)
-    assert _envelopes(app)[0]["cap"] == pytest.approx(before + 4.2)
-    clock = app.block_clocks[row["id"]]
-    clock.seen, clock.hours = False, 0.0
-    rt = app.shapes["compute"]
-    rt.warm_since = None
-    cost.end_block(rt, app, "refused")
+    app.test_runner._canary = _REJECTED
+    out = await _block(app)
     spend_view.write_clocks(app)
+    assert out.status == "down", out
     assert _rows(app)[0]["state"] == "refused" and _envelopes(app)[0]["cap"] == pytest.approx(before)
+
+
+async def _idled_out(world, *, ran_s: int = 900) -> str:  # noqa: F811
+    """The session's block, its job read running, then idle-released after `ran_s` with nobody looking for 3 hours."""
+    app = world.app
+    uep = f"/home/u/.globus_compute/uep.{app.state.endpoint_id}.0123/submit_scripts"
+    job = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=ran_s, timelimit_min=60, billing=4,
+                              stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+    rt, now = app.shapes["compute"], time.monotonic()
+    rt.block.job, rt.block.since, rt.block.warm_confirmed_at, rt.warm_since = job, now, now, now
+    spend_view.write_clocks(app)
+    await governance.tick(app)
+    world.sched.set(job, state="COMPLETED", elapsed=ran_s)
+    _age(rt, 3 * 3600)
+    return job
+
+
+async def test_what_a_block_did_not_bill_of_its_yes_is_no_room_for_a_job(world):  # noqa: F811
+    """The room a block's yes added was that block's: once it ended, what it did not bill goes back, so the next job
+    asks as it did before the block (it had been queued on no yes)."""
+    app = world.app
+    await _confirmed(app, envelope={"cap": 4.2})                          # all of it held by the job
+    second = {"command": "echo two", "walltime": "00:45:00"}
+    assert (await _submit(app, **second)).phase == "needs_confirmation"
+    await _block(app)
+    await _idled_out(world, ran_s=600)                                    # 0.67 of the 4.2 it added
+    await server._run_shell(app, "true")
+    assert (await _submit(app, **second)).phase == "needs_confirmation"
+    [e] = _envelopes(app)
+    assert e["cap"] == pytest.approx(4.2 + 4 * 600 / 3600, abs=0.01), e
+
+
+async def test_a_question_that_a_reading_may_settle_does_not_say_refused(world, monkeypatch):  # noqa: F811
+    """The question reads no scheduler and the yes does: a block that ended early holds its worst case until then. The
+    question had said the yes would be refused, and it was admitted."""
+    monkeypatch.setenv(CEILING, "5.5")
+    await _block(world.app)
+    await _idled_out(world)
+    asked = await _block(world.app, yes=False)
+    assert asked.status == "needs_confirmation" and "would be refused" not in asked.notice, asked.notice
+    assert "may be refused" in asked.notice, asked.notice
+    assert (await _block(world.app)).status == "up"
+
+
+async def test_a_bring_up_that_failed_holds_nothing_once_other_terms_are_chosen(world, monkeypatch):  # noqa: F811
+    """Nothing was sent, so the same yes can be tried again, its hold kept — but it is no block for the ceiling to count
+    beside the one the user chose in its place."""
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+
+    async def fails(*_a, **_k):
+        raise RuntimeError("the login node refused the connection")
+
+    app.state.endpoint_id = None
+    with monkeypatch.context() as m:
+        m.setattr(app.facility, "bootstrap", fails, raising=False)
+        assert (await _block(app)).status == "down"
+    assert [r["state"] for r in _rows(app)] == ["reserved"]
+    assert (await _block(app, partition="shared")).status == "up"
+    assert [r["state"] for r in _rows(app)] == ["refused", "reserved"], _rows(app)
+
+
+@pytest.mark.parametrize("kind", ["ssh", "mep"])
+async def test_two_calls_confirming_one_block_at_once_hold_it_once(kind, world, monkeypatch):  # noqa: F811
+    """One block, one hold: the call that lost is told of the other, never that the ceiling refuses its block."""
+    app, ask, worst, unit = await _on(kind, world, monkeypatch)
+    monkeypatch.setenv(CEILING, f"{worst * 1.1:.2f}" + (f" {unit}" if unit == "node-hours" else ""))
+    got = await asyncio.gather(_block(app, **ask), _block(app, **ask))
+    assert {g.status for g in got} <= {"up", "busy"} and "up" in {g.status for g in got}, got
+    assert [r["state"] != "refused" for r in _rows(app)].count(True) == 1, _rows(app)
 
 
 # ---- whose budget: never a swarm's, nor another session's ----------------------------------------------------------------
@@ -223,6 +290,53 @@ async def test_a_blocks_yes_never_touches_an_envelope_that_is_not_the_sessions(w
     up = await _block(app)
     assert up.status == "up" and up.envelope.envelope_id != "env-00000000feed", up
     assert led.envelope("env-00000000feed") == before and led.jobs(envelope_id="env-00000000feed") == []
+
+
+async def test_a_blocks_yes_never_adds_to_another_conversations_budget(world):  # noqa: F811
+    """As for a job or a campaign: a budget one conversation's user approved is not another's to raise. Theirs opens
+    beside it, and holds blocks alone."""
+    app = world.app
+    a, b = Agent(id="a", root="a"), Agent(id="b", root="b")
+    await _submit(app, envelope={"cap": 5}, agent=a)
+    out = await _submit(app, envelope={"cap": 5}, confirm_spend=True, agent=a)
+    asked = await _block(app, yes=False, agent=b)
+    assert asked.envelope is not None and asked.envelope.state == "proposed", asked.envelope
+    up = await _block(app, agent=b)
+    assert up.status == "up" and up.envelope.envelope_id != out.envelope.envelope_id, up
+    assert [(e["cap"], bool(governance.is_block_budget(e))) for e in _envelopes(app)] == [(5.0, False), (4.2, True)]
+
+
+async def test_a_block_is_not_held_up_by_a_campaigns_budget_past_its_deadline(tmp_path, monkeypatch):
+    """On a facility endpoint no tick ends an envelope at its deadline: every block's yes was sent to it, turned away
+    and asked for again, for ever."""
+    from tests.test_campaign_phase3b import _opened, _polaris
+
+    app = await _polaris(tmp_path, monkeypatch)
+    _ask, out = await _opened(app)
+    led, past = batch.ledger_of(app), time.time() - 60
+    led.update_envelope(out.envelope.envelope_id, deadline=past)
+    led.update_campaign(out.campaign.campaign_id, deadline=past)
+    await server._status(app, out.campaign.campaign_id)
+    kw = {"account": "hpcb", "walltime": "00:15:00"}
+    asked = await server._ensure_endpoint_up(app, "compute", confirm_spend=False, **kw)
+    assert asked.envelope is not None and asked.envelope.state == "proposed", asked.envelope
+    up = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, **kw)
+    assert up.status in ("up", "provisioning"), up
+    assert led.envelope(out.envelope.envelope_id)["state"] in ("draining", "closed")
+
+
+async def test_a_stop_frees_the_ceiling_of_a_gone_servers_block_nobody_read(world, monkeypatch):  # noqa: F811
+    """Its job was never known: once a stop has released every block of the endpoint, it holds nothing. (Its hold had
+    stood for a walltime after the stop said "released".) The refusal before it names the stop."""
+    from tests.test_batch_phase2a import _new_session
+
+    monkeypatch.setenv(CEILING, "5")
+    await _block(world.app)
+    app2 = _new_session(world)
+    out = await _block(app2)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling") and "stop_endpoint" in out.notice, out
+    assert (await server._stop_endpoint(app2, jobs="cancel")).status == "down"
+    assert (await _block(app2)).status == "up", _rows(app2)
 
 
 async def test_a_gone_servers_block_budget_frees_the_ceiling(world, monkeypatch):  # noqa: F811
