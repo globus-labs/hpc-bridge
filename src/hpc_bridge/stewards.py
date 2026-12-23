@@ -784,8 +784,10 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
       normal end (no SIGTERM) waits for nothing. The scheduler's own SIGKILL after its grace still ends all of it:
       nothing here keeps a block past KillWait or kill_delay. On PBS a block so ends a few seconds after a qdel (its
       workers' end and the steward's report), and at kill_delay after its walltime at the latest;
-    - the steward, ONE simple command before `&`, so it is a direct child of the batch shell (PDEATHSIG); the text
-      ends with `& :`, so the `; ` and the config's own worker_init after it parse (A4).
+    - the steward, ONE simple command before `&`, so it is a direct child of the batch shell (PDEATHSIG:
+      `node-python` execs its node's venv's Python); the text ends with `& :`, so the `; ` and the config's own
+      worker_init after it parse (A4). On a node of an architecture the facility home has no venv for it starts
+      nothing: steward.log says which it has, and `refused.<host>.json` beside it (node_install).
 
     A plain Slurm scancel gives no TERM first: it kills the step's processes at once (live on Anvil, 2026-12-14; it is
     how parsl idle-releases a block, how a stop's release cancels it, and what a steward's own `end()` runs). Then the
@@ -828,8 +830,8 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
             "[ $(date +%s) -lt $__hpcb_e ]; do sleep 0.2; done; fi; trap - TERM; kill -s TERM $$; fi")
     head = (f"__hpcb_nh={nh}; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID; mkdir -p $__hpcb_sd; "
             f"rm -f $__hpcb_sd/steward.up; __hpcb_t=; {then}; trap __hpcb_w EXIT; trap __hpcb_t=1 TERM; ")
-    run = (f"$__hpcb_nh/venv/bin/python $__hpcb_nh/counterpart.py --role steward --mailbox {box} --record {record} "
-           f"--walltime-s {secs}")
+    run = (f"$__hpcb_nh/{node_install.NODE_PYTHON} $__hpcb_nh/counterpart.py --role steward --mailbox {box} "
+           f"--record {record} --walltime-s {secs}")
     out = "</dev/null >>$__hpcb_sd/steward.log 2>&1 & :"
     if not wait:
         return f"{head}{run} --dir $__hpcb_sd {out}"
@@ -1452,10 +1454,12 @@ async def _send_when_idle(app: AppCtx, shape: str, rt: Any, job: str, fn: Any, a
 
 
 async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
-    """The lay-down task (`lay_down_soon`): the token held (refreshed from the login when short), the install's command
-    (node_install.install_cmd, its venv by the worker's own Python where `uv` is missing), one function task
-    (counterpart.lay_down) sent at an idle moment (`_send_when_idle`), its Compute future kept (`Local.sent`: what
-    `lay_down_done` reads) and its answer awaited at most LAY_DOWN_S. Returns the install's answer ("ready",
+    """The lay-down task (`lay_down_soon`): the token held (refreshed from the login when short), the files the install
+    puts in place (node_install.shipped_files) and its command (node_install.install_cmd, its venv by the worker's own
+    Python where `uv` is missing), all in one function task (counterpart.lay_down: the files are ~62 KB, so a second
+    task on the block to ask whether the home has them already would cost more than it saves) sent at an idle moment
+    (`_send_when_idle`), its Compute future kept (`Local.sent`: what `lay_down_done` reads) and its answer awaited at
+    most LAY_DOWN_S. Returns the install's answer ("ready",
     "started"), or why not (`no_exchange_consent`, `token_short`, `not_sent`, `install_failed`, `pending` — none in
     time: the task may still be queued); what landed is kept (`Local.landed`), for a pool's placement. Never raises; the
     token is never shown."""
@@ -1471,8 +1475,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         exp = loc.token[1] if tok is not None and loc.token is not None else None
         cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
-                                    (node_install.COUNTERPART_DIR, tok or "", exp, cmd, shipped_sha(), LAID,
-                                     node_install.venv_tag()),
+                                    (node_install.COUNTERPART_DIR, node_install.shipped_files(), tok or "", exp, cmd,
+                                     shipped_sha(), LAID, node_install.venv_tag()),
                                     time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)

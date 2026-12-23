@@ -520,7 +520,8 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
     same agent. While its attaches leave no node process it can see, it backs off, doubling, its wait never past
     STEWARD_KEEP_MAX_S — slept in slices of STEWARD_KEEP_S, each looking that the job script still runs, so the keeper
     outlives it by one slice at most; an attach that says none can run here (ATTACH_STOP: no spool, or a home that
-    takes no lock) ends its looks. Without `host_ok` the
+    takes no lock) ends its looks, and so does `node-python` finding no venv in the facility home that runs on this
+    node (node_install.NO_VENV_EXIT: which architectures the home has one for is in steward.log). Without `host_ok` the
     keeper attaches once and is gone: the job's steward runs once a job that may carry the node's process starts one
     there.
     The keeper ignores TERM and INT (the node's process may serve other jobs) and ends with the job script, or once the
@@ -554,7 +555,7 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
     # environment word, never a flag: a node program installed by an older hpc-bridge ignores it, where an unknown flag
     # would stop its steward
     attach = (f"{WHOLE_NODE_VAR}=1 " if whole_node else "") + (
-              '"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role steward --attach '
+              f'"$__hpcb_nh/{node_install.NODE_PYTHON}" "$__hpcb_nh/counterpart.py" --role steward --attach '
               f'--mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" '
               '--dir "$__hpcb_dir" --batch "$1"' + (" --host-ok" if host_ok else ""))
     if host_ok:   # the keeper stays: it starts the node's process whenever none runs, until this job's report went
@@ -568,12 +569,12 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
                 f'[ -z "$up" ] || w={STEWARD_KEEP_S}; '
                 'if [ "$n" = 0 ] || [ -z "$up" ]; then '
                 f'[ "$n" = 0 ] || w=$((w * 2)); [ "$w" -le {STEWARD_KEEP_MAX_S} ] || w={STEWARD_KEEP_MAX_S}; '
-                f'{attach}; [ "$?" = {ATTACH_STOP} ] && return 0; fi; n=1; i=$w; '
+                f'{attach}; case "$?" in {ATTACH_STOP}|{node_install.NO_VENV_EXIT}) return 0;; esac; fi; n=1; i=$w; '
                 f'while [ "$i" -gt 0 ] && kill -0 "$1" 2>/dev/null; do s={STEWARD_KEEP_S}; [ "$i" -ge "$s" ] || s=$i; '
                 'sleep "$s"; i=$((i - s)); done; done; }')
     else:         # it may not carry the node's process: one attach, and gone
         keep = f"__hpcb_keep() {{ trap '' TERM INT; {attach}; }}"
-    start = ('if [ -x "$__hpcb_nh/venv/bin/python" ] && [ -f "$__hpcb_nh/counterpart.json" ]; then '
+    start = (f'if [ -x "$__hpcb_nh/{node_install.NODE_PYTHON}" ] && [ -f "$__hpcb_nh/counterpart.json" ]; then '
              '__hpcb_keep $$ </dev/null >>"$__hpcb_m$__hpcb_s.log" 2>&1 & __hpcb_sw=$!; '
              "trap '__hpcb_sig=TERM; date +%s >\"$__hpcb_m.term$__hpcb_s\"' TERM; trap '__hpcb_sig=INT' INT; fi")
     # after the wait: a signal the trap held back is sent again, the trap removed, so the script dies of it as it would
@@ -626,8 +627,10 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     swarm's launcher is not in it either), and the one choice within PBS is read from the node itself.
 
     Only where the job's keeper started (the node program is installed: `__hpcb_sw`), counterpart.json names a
-    sampling period (telemetry on: the switch is the facility home's, as the stewards' is) and the installed
-    counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it); otherwise `samplers.log`
+    sampling period (telemetry on: the switch is the facility home's, as the stewards' is), the installed
+    counterpart.py has the sampler role (SAMPLER_ROLE_MARK: an older one would refuse it) and the home has a venv for
+    this node's architecture (else every node's `node-python` would refuse, into the user's .e under pbsdsh);
+    otherwise `samplers.log`
     says which, as the page's words for its nodes not sampled promise (telemetry.SAMPLERS_SILENT). An earlier run's
     exit code and launcher pid are removed first, so any exit code a sampler finds is this run's. The launch starts
     one on EVERY node, the job script's own included: the one there idles (the steward samples that node), so no
@@ -639,7 +642,7 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
-    cmd = ('"$__hpcb_nh/venv/bin/python" "$__hpcb_nh/counterpart.py" --role sampler '
+    cmd = (f'"$__hpcb_nh/{node_install.NODE_PYTHON}" "$__hpcb_nh/counterpart.py" --role sampler '
            f'--mailbox {box} --record {job_id} --dir "$__hpcb_dir" --lead "$(uname -n)" '
            f'--walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" ${{__hpcb_task:+--task "$__hpcb_task"}}'
            + (" --whole-node" if whole_node else ""))
@@ -686,7 +689,9 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
             'elif ! grep -q \'"telemetry_s"\' "$__hpcb_nh/counterpart.json" 2>/dev/null; then '
             '__hpcb_why="telemetry is off (counterpart.json names no sampling period)"',
             f"elif ! grep -q '{SAMPLER_ROLE_MARK}' \"$__hpcb_nh/counterpart.py\" 2>/dev/null; then "
-            '__hpcb_why="the node program installed here is an older one, with no sampler role"; fi',
+            '__hpcb_why="the node program installed here is an older one, with no sampler role"',
+            'elif [ ! -x "$__hpcb_nh/$(uname -m)/venv/bin/python" ]; then '
+            '__hpcb_why="the facility home has no node program venv that runs on $(uname -m)"; fi',
             f'if [ -n "$__hpcb_why" ]; then echo "no sampler on its other nodes: $__hpcb_why" >>{log}; else',
             *launch, "fi",
             'if [ -n "$__hpcb_lp" ]; then echo "$__hpcb_lp" >"$__hpcb_dir/samplers$__hpcb_s.pid"; '

@@ -10,29 +10,33 @@ What it pins:
     arguments are handed on as they were;
 (b) a role this build does not have refuses to start, saying so — the shipped file, run as a node runs it, exits 2
     before it reads counterpart.json or the credential;
-(c) the install's command is, byte for byte, the one main (0b53d56) built, with and without the facility's proxy — the
-    shipped file aside (a stand-in here, whose sha256 and base64 main's command carried);
+(c) the install, run for real in a home under tmp: the files uploaded under their own sha256 and put in place only
+    whole, a small command whatever their size, two versions and two architectures side by side on one home, and
+    `node-python`, which starts the node program with the venv of the machine it runs on or says why it cannot;
 (d) the credential is written as main wrote it: counterpart.write_secret, a function task on the login shape, to
     `.hpc-bridge/counterpart/credential`, its result waited on 120 s;
 (e) counterpart.json holds what main's did: the exchange, and the facility's `node_proxy` when it names one;
 (f) a swarm's job script starts the counterpart from the same directory, and names no role; its counterpart.json is
     the exchange alone, as before.
-The whole swarm open was also compared, main against this branch, once (login commands, job script, files, function
-tasks, normalised for ids and the shipped file's bytes): identical.
 """
 from __future__ import annotations
 
-import base64
 import gzip
 import hashlib
+import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from tests.support import node_home
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 
@@ -77,156 +81,321 @@ def test_the_shipped_file_refuses_an_unknown_role_before_it_reads_anything(tmp_p
     assert not any(home.iterdir())                                # no counterpart.json read, nothing made
 
 
-# ---- (c), (d), (e): the install, pinned ---------------------------------------------------------------------------------
+# ---- (c): the install --------------------------------------------------------------------------------------------------
 
-# node_install.install_cmd's answer, pinned byte for byte for a stand-in shipped file and constraints, an install lock
-# wait of 777 s, and two counterpart.json. Its history: main's (0b53d56, then swarm_sched.install_cmd); the shipped file
-# gzipped; the file in place checked after its write (stewards' review round 2); the block stewards' prune of jobs/
-# (step 4); then steward hardening — the venv built with the constraints, marked with what it was built for
-# (node_install.venv_tag), and (its review round 1) built BESIDE the one in use in a directory of its own
-# (node_install.venv_dir), the `venv` link switched to it only once it is whole, builds but this one and the one before
-# pruned, and the node program written only after that; (review round 2) whole meaning its marker AND its python, and
-# a build pruned only once out of use for KEEP_BUILD_DAYS. The gzip payloads are computed (zlib builds differ).
-SHIPPED = b"# the shipped program\n"
-CONSTRAINTS = b"academy-py==1.0.0 ; python_full_version >= '3.11'\n"
-CFG_PLAIN = "eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCJ9"
-CFG_PROXY = ("eyJleGNoYW5nZSI6ICJodHRwczovL2V4Y2hhbmdlLmV4YW1wbGUuaW52YWxpZCIsICJwcm94eSI6ICJodHRwOi8vcHJveHkuZXhhbXBsZS5p"
-             "bnZhbGlkOjMxMjgifQ==")
+BASH = shutil.which("bash")
+needs_bash = pytest.mark.skipif(BASH is None, reason="needs bash")
+CFG = {"exchange": "https://exchange.example.invalid"}
 PROXY = "http://proxy.example.invalid:3128"
+OLDER = "# an older node program\n"
+
+# a stub uv: `uv venv <dir> …` makes <dir>/bin/python, which says which venv it is and what it was given
+_UV = "#!/bin/sh\n" + node_home.UV_VERSION + r"""printf '%s\n' "uv $*" >> "$HOME/uv.calls"
+[ "$1" = venv ] || exit 0
+mkdir -p "$2/bin" && printf '#!/bin/sh\necho "ran in %s: $*"\n' "$2" > "$2/bin/python" && chmod 755 "$2/bin/python"
+"""
 
 
-def _pinned(cfg64: str, proxy: str | None) -> str:
-    def packed(b: bytes) -> str:
-        return base64.b64encode(gzip.compress(b, mtime=0)).decode()
-
-    build = ('rm -rf "$d/$v" && "$u" venv "$d/$v" --python ">=3.10" && "$u" pip install --python "$d/$v/bin/python" '
-             '-c "$d/constraints.txt" "academy-py==1.0.0" && printf \'%s\\n\' "$t" > "$d/$v/.ready"')
-    if proxy:
-        build = (f"{{ {build}; }} || ( export https_proxy={proxy} http_proxy={proxy} HTTPS_PROXY={proxy} "
-                 f"HTTP_PROXY={proxy}; {build} )")
-    check = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) | '
-             'cut -c1-64); if [ "$h" != "2b222d56bad33be2e3abddfa8c9ffb26217484ecd3db7b94e110be3c906d7bb7" ]; then ')
-    return ('umask 077; d="$HOME/.hpc-bridge/counterpart"; '
-            'mkdir -p "$d" && chmod 700 "$d" || { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
-            'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w 777 9; '
-            # the venv: this build's tag and directory (the stand-in constraints' hashes)
-            "t='academy-py==1.0.0 589245ead41e7aa1'; v=venv-451347bac1a1; "
-            # whole: its marker AND its python (review round 2)
-            'whole() { [ "$(cat "$1/.ready" 2>/dev/null)" = "$t" ] && [ -x "$1/bin/python" ]; }; '
-            'if ! whole "$d/venv"; then '
-            'if ! whole "$d/$v"; then '
-            'u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
-            f"{{ printf %s '{packed(CONSTRAINTS)}' | base64 --decode | gzip -dc > \"$d/constraints.txt\" && "
-            f"{{ {build}; }}; }} "
-            '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
-            'whole "$d/$v" || { echo "HPCB_CP_FAILED the counterpart venv is not whole (see $d/venv.log)"; exit 0; }; '
-            # the switch, once it is whole: an older install's `venv` directory moved aside, the link renamed into
-            # place, the build it leaves marked out of use, and builds out of use for a week pruned (round 2)
-            'p=$(readlink "$d/venv" 2>/dev/null); if [ -z "$p" ] && [ -e "$d/venv" ]; then p=venv-0; '
-            'rm -rf "$d/venv-0" && mv "$d/venv" "$d/venv-0" '
-            '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; fi; '
-            'rm -f "$d/venv.new"; ln -s "$v" "$d/venv.new" && { mv -T "$d/venv.new" "$d/venv" 2>/dev/null '
-            '|| { rm -f "$d/venv.new"; ln -sfn "$v" "$d/venv"; }; } '
-            '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; '
-            '[ -z "$p" ] || [ ! -e "$d/$p/.ready" ] || touch "$d/$p/.ready"; '
-            'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) m="$o/.ready"; [ -e "$m" ] || m="$o"; '
-            '[ -z "$(find "$m" -maxdepth 0 -mtime +7 2>/dev/null)" ] '
-            '|| { rm -f "$o/.ready"; rm -rf "$o"; };; esac; done; fi; '
-            # the node program, only then
-            f"{check}printf %s '{packed(SHIPPED)}' | base64 --decode | gzip -dc > \"$d/counterpart.py.new\" "
-            '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
-            f'{check}rm -f "$d/counterpart.py.new"; echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; '
-            f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
-            'find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
-            'find "$d/nodes" -path "*/agents/*.json" -mtime +7 -exec rm -f {} + 2>/dev/null; '
-            'echo HPCB_CP_READY')
+def _home(tmp_path: Path) -> tuple[Path, Path]:
+    """A facility home, and the directory of stub commands first on its PATH (a `uv` that runs, to begin with)."""
+    home, stubs = tmp_path / "home", tmp_path / "stubs"
+    home.mkdir()
+    node_home.program(stubs / "uv", _UV)
+    return home, stubs
 
 
-def test_the_install_command_is_pinned(monkeypatch):
+def _sh(cmd: str, home: Path, stubs: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(BASH), "-c", cmd, "bash", *args], capture_output=True, text=True, timeout=60,
+                          env={"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin", **env})
+
+
+def _install(home: Path, stubs: Path, *, python: bool = False, **env: str) -> str:
+    """The install's answer: its last line."""
     from hpc_bridge import node_install
 
-    monkeypatch.setattr(node_install, "shipped", lambda: SHIPPED)
-    monkeypatch.setattr(node_install, "constraints", lambda: CONSTRAINTS)
-    monkeypatch.setattr(node_install, "_lock_s", lambda: 777)
-    url = "https://exchange.example.invalid"
-    assert node_install.install_cmd({"exchange": url}) == _pinned(CFG_PLAIN, None)
-    assert node_install.install_cmd({"exchange": url, "proxy": PROXY}) == _pinned(CFG_PROXY, PROXY)
+    p = _sh(node_install.install_cmd(CFG, python=python), home, stubs, **env)
+    return p.stdout.splitlines()[-1] if p.stdout else p.stderr
 
 
-def test_the_install_ships_counterpart_py_as_it_is():
+def _tree(d: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+def _another_version(monkeypatch, n: int) -> bytes:
+    """hpc-bridge at another version: its own node program and its own dependency set. Its node program."""
+    from hpc_bridge import node_install
+
+    program, deps = f"# the node program of version {n}\n".encode(), f"academy-py==1.0.0  # set {n}\n".encode()
+    monkeypatch.setattr(node_install, "shipped", lambda: program)
+    monkeypatch.setattr(node_install, "constraints", lambda: deps)
+    return program
+
+
+def test_the_upload_stages_the_shipped_files_whole_each_under_its_own_sha256(tmp_path):
     from hpc_bridge import node_install
 
     src = (SRC / "counterpart.py").read_bytes()
     assert node_install.shipped() == src
-    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
-    assert hashlib.sha256(src).hexdigest() in cmd
-    packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc > \"\$d/counterpart\.py\.new\"",
-                       cmd).group(1)
-    out = subprocess.run(["sh", "-c", 'printf %s "$1" | base64 --decode | gzip -dc', "sh", packed],
-                         capture_output=True, check=True).stdout
-    assert out == src                                        # the login node's own decode gives the file back whole
-    assert node_install.COUNTERPART_DIR == ".hpc-bridge/counterpart" and node_install.ACADEMY == "academy-py==1.0.0"
+    home, _ = _home(tmp_path)
+    node_home.stage(home)
+    cp, deps = node_home.staged(home, "counterpart.py"), node_home.staged(home, "constraints.txt")
+    assert cp.name == f"{hashlib.sha256(src).hexdigest()}-counterpart.py" and cp.read_bytes() == src
+    assert deps.read_bytes() == node_install.constraints()
+    assert deps.name == f"{hashlib.sha256(node_install.constraints()).hexdigest()}-constraints.txt"
+    d = node_home.root(home)
+    assert sorted(p.name for p in (d / "staged").iterdir()) == sorted([cp.name, deps.name])   # no temporary file left
+    assert [stat.S_IMODE(p.stat().st_mode) for p in (d, d / "staged", cp, deps)] == [0o700, 0o700, 0o600, 0o600]
+    assert not (d / "counterpart.py").exists()          # staged only: the install puts it in place, after its venv
 
 
-@pytest.mark.parametrize("case", ["shipped", "cut_short", "no_gzip", "no_gzip_older_file"])
-def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path, case):
-    """Under this machine's bash, the venv already marked ready: the shipped file written answers READY; a write cut
-    short (a partial payload) or a gzip that fails answers HPCB_CP_FAILED, leaves no .new behind, and never READY over
-    an older node program left in place (review round 2 of the stewards)."""
-    import shutil
+def test_a_file_staged_already_is_only_marked_used(tmp_path):
+    home, _ = _home(tmp_path)
+    node_home.stage(home)
+    cp = node_home.staged(home, "counterpart.py")
+    os.utime(cp, (1e9, 1e9))
+    inode = cp.stat().st_ino
+    node_home.stage(home)
+    assert cp.stat().st_ino == inode and time.time() - cp.stat().st_mtime < 600   # not written; not pruned either
+    cp.write_bytes(b"cut short")                         # what is there is not what its name says: written again
+    node_home.stage(home)
+    assert cp.read_bytes() == (SRC / "counterpart.py").read_bytes()
 
+
+@pytest.mark.parametrize("damage", [lambda b: b[: len(b) // 2], lambda b: gzip.compress(b"# another file\n")],
+                         ids=["cut-short", "other-bytes"])
+def test_a_file_that_did_not_arrive_whole_is_never_staged(tmp_path, damage):
+    from hpc_bridge import counterpart, node_install
+
+    home, _ = _home(tmp_path)
+    files = {name: damage(packed) for name, packed in node_install.shipped_files().items()}
+    with pytest.raises((ValueError, EOFError)):
+        node_home.at_home(home, counterpart.lay_down, node_install.COUNTERPART_DIR, files)
+    assert not list((node_home.root(home) / "staged").iterdir())
+
+
+async def test_the_upload_is_one_function_task_on_the_login_shape_of_the_files_alone(monkeypatch):
+    from hpc_bridge import counterpart, node_install, warmth
+
+    sent: list[tuple] = []
+
+    class _Fut:
+        def result(self, timeout=None):
+            sent.append(("waited", timeout))
+
+    class _Runner:
+        def submit_function(self, fn, *args):
+            sent.append((fn, args))
+            return _Fut()
+
+    shapes: list[str] = []
+    monkeypatch.setattr(warmth, "_runner_for", lambda app, shape: shapes.append(shape) or _Runner())
+    await node_install.upload(object())
+    assert shapes == ["login"]
+    assert sent == [(counterpart.lay_down, (node_install.COUNTERPART_DIR, node_install.shipped_files())),
+                    ("waited", node_install.UPLOAD_S)]
+
+
+@needs_bash
+@pytest.mark.parametrize(("staged", "in_place", "answer"), [
+    ("whole", None, "HPCB_CP_READY"),
+    ("whole", "older", "HPCB_CP_READY"),
+    (None, "shipped", "HPCB_CP_READY"),             # a home that holds it needs no upload
+    (None, None, "HPCB_CP_NEEDS_FILES"),
+    (None, "older", "HPCB_CP_NEEDS_FILES"),
+    ("cut short", "older", "HPCB_CP_NEEDS_FILES"),  # a staged file is checked by its bytes, not by its name
+])
+def test_the_install_answers_ready_only_with_the_shipped_file_in_place(tmp_path, staged, in_place, answer):
+    """The venv is whole already. READY says the shipped node program is the one in place; without it staged whole the
+    install asks for the files, and what was there stays as it was."""
     from hpc_bridge import node_install
 
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("needs bash")
-    want = hashlib.sha256(node_install.shipped()).hexdigest()
-    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
-    home = tmp_path / "home"
-    d = home / node_install.COUNTERPART_DIR
-    (d / "venv" / "bin").mkdir(parents=True)                             # whole for this build: nothing is built
-    (d / "venv" / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")    # (a stand-in, a plain file of this test's)
-    (d / "venv" / "bin" / "python").chmod(0o755)
-    (d / "venv" / ".ready").write_text(node_install.venv_tag() + "\n")
-    path = os.environ["PATH"]
-    if case == "cut_short":
-        packed = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip -dc > \"\$d/counterpart\.py\.new\"",
-                           cmd).group(1)
-        cmd = cmd.replace(packed, packed[: len(packed) // 2])
-    if case.startswith("no_gzip"):
-        stub = tmp_path / "stub"
-        stub.mkdir()
-        (stub / "gzip").write_text("#!/bin/sh\necho 'gzip: not here' >&2\nexit 127\n")
-        (stub / "gzip").chmod(0o755)
-        path = f"{stub}:{path}"
-    if case == "no_gzip_older_file":
-        (d / "counterpart.py").write_text("# an older node program\n")
-    p = subprocess.run([bash, "-c", cmd], env={"HOME": str(home), "PATH": path}, capture_output=True, text=True,
-                       timeout=60)
-    out = p.stdout + p.stderr
-    cp = d / "counterpart.py"
-    if case == "shipped":
-        assert "HPCB_CP_READY" in out and hashlib.sha256(cp.read_bytes()).hexdigest() == want, out
-        return
-    assert "HPCB_CP_READY" not in out and "HPCB_CP_FAILED counterpart.py not written" in out, out
-    assert not (d / "counterpart.py.new").exists()
-    if case == "no_gzip_older_file":
-        assert cp.read_text() == "# an older node program\n"   # left as it was, and said not written
+    home, stubs = _home(tmp_path)
+    node_home.whole_venv(home)
+    d = node_home.root(home)
+    if staged:
+        node_home.stage(home)
+    if staged == "cut short":
+        cp = node_home.staged(home, "counterpart.py")
+        cp.write_bytes(cp.read_bytes()[:1000])
+    if in_place:
+        (d / "counterpart.py").write_bytes(OLDER.encode() if in_place == "older" else node_install.shipped())
+    before = _tree(d)
+    assert _install(home, stubs) == answer
+    if answer == "HPCB_CP_READY":
+        assert (d / "counterpart.py").read_bytes() == node_install.shipped()
+        assert stat.S_IMODE((d / "node-python").stat().st_mode) == 0o700
+        assert json.loads((d / "counterpart.json").read_text()) == CFG
     else:
-        assert not cp.exists()
+        assert {k: v for k, v in _tree(d).items() if k != "install.lock"} == before      # it changed nothing
+    assert not (home / "uv.calls").exists()                                                # and built nothing
 
 
-def test_the_install_command_fits_one_linux_argument_with_room_to_spare():
-    """session_shell base64-encodes it again (x4/3) and ShellFunction hands it to `bash -c` as ONE argument, which
-    Linux caps at 128 KiB (MAX_ARG_STRLEN): uncompressed, the node program with its steward role made it ~141 KB there
-    and the install never ran (live on Anvil, 2026-12-14)."""
+@needs_bash
+def test_an_install_that_needs_its_constraints_asks_for_them_before_it_builds(tmp_path):
+    """The node program in place, no venv yet: the build needs the constraints file, so it is asked for, not built
+    without."""
     from hpc_bridge import node_install
 
-    cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid",
-                                    "proxy": "http://proxy.example.invalid:3128"})
-    assert len(cmd.encode()) <= node_install.MAX_CMD_BYTES
-    assert len(cmd.encode()) * 4 / 3 + 16 * 1024 < 128 * 1024
+    home, stubs = _home(tmp_path)
+    node_home.root(home).mkdir(parents=True)
+    (node_home.root(home) / "counterpart.py").write_bytes(node_install.shipped())
+    assert _install(home, stubs) == "HPCB_CP_NEEDS_FILES"
+    assert not (home / "uv.calls").exists()
 
+
+@needs_bash
+def test_a_node_program_that_cannot_be_written_is_said_and_the_one_in_place_stays(tmp_path):
+    home, stubs = _home(tmp_path)
+    node_home.whole_venv(home)
+    node_home.stage(home)
+    cp = node_home.root(home) / "counterpart.py"
+    cp.write_text(OLDER)
+    node_home.program(stubs / "mktemp", "#!/bin/sh\necho 'mktemp: No space left on device' >&2\nexit 1\n")
+    assert _install(home, stubs) == "HPCB_CP_FAILED counterpart.py not written"
+    assert cp.read_text() == OLDER
+
+
+@needs_bash
+def test_two_versions_installing_at_once_never_take_each_others_files(tmp_path, monkeypatch):
+    """Two servers of different versions on one facility home, both uploads in before either install: each install
+    puts its own node program in place, on its own venv, whichever order they run in and however often."""
+    from hpc_bridge import node_install
+
+    home, stubs = _home(tmp_path)
+    cmds = []
+    for n in (1, 2):
+        program = _another_version(monkeypatch, n)
+        node_home.stage(home)
+        cmds.append((node_install.install_cmd(CFG), program, node_install.venv_dir()))
+    for cmd, program, build in (cmds[1], cmds[0], cmds[1]):
+        assert _sh(cmd, home, stubs).stdout == "HPCB_CP_READY\n"
+        assert (node_home.root(home) / "counterpart.py").read_bytes() == program
+        assert os.readlink(node_home.venv(home)) == build
+    built = [ln.split()[2] for ln in (home / "uv.calls").read_text().splitlines() if ln.startswith("uv venv")]
+    assert sorted(Path(b).name for b in built) == sorted([cmds[0][2], cmds[1][2]])        # each venv built once
+
+
+@needs_bash
+def test_what_an_upload_or_an_install_that_died_left_is_pruned_after_a_week(tmp_path):
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    d = node_home.root(home) / "staged"
+    (d / ("0" * 64 + "-counterpart.py")).write_text(OLDER)          # staged for an install that never ran
+    (d / "new.abc123").write_text("half")                            # a temporary file of a task that was killed
+    (d / ("1" * 64 + "-counterpart.py")).write_text("# another version's, staged just now\n")
+    for name in ("0" * 64 + "-counterpart.py", "new.abc123"):
+        os.utime(d / name, (time.time() - 8 * 86400,) * 2)
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    assert sorted(p.name for p in d.iterdir()) == sorted(
+        ["1" * 64 + "-counterpart.py", *(node_home.staged(home, n).name for n in ("counterpart.py",
+                                                                                    "constraints.txt"))])
+
+
+def test_the_install_command_stays_small_whatever_the_node_programs_size(monkeypatch):
+    """The login shape sends it as ONE argument of `bash -c`, base64-encoded by session_shell with its wrappers, and
+    Linux caps one argument at 128 KiB (MAX_ARG_STRLEN). It carries no file, so counterpart.py may grow freely."""
+    from hpc_bridge import node_install, session_shell
+
+    max_arg_strlen = 128 * 1024
+
+    def commands() -> list[str]:
+        return [node_install.install_cmd({**CFG, "proxy": PROXY}, python=py) for py in (False, True)]
+
+    def wrapped(command: str) -> int:
+        return len(session_shell.wrap(command, session_shell.Session("s1", "/home/user/.hpc-bridge/scratch"),
+                                      result_key="0123456789abcdef", stoppable=True).encode())
+
+    now = commands()
+    assert max(len(c.encode()) for c in now) <= node_install.MAX_CMD_BYTES <= 8 * 1024
+    assert max(wrapped(c) for c in now) < max_arg_strlen / 4                      # as the login shape sends it
+    at_the_bound = node_install.MAX_CMD_BYTES * 4 / 3 + 16 * 1024                 # (16 KiB: ample for the wrappers)
+    assert at_the_bound < max_arg_strlen / 4
+    monkeypatch.setattr(node_install, "shipped", lambda: os.urandom(1024 * 1024))
+    assert [len(c) for c in commands()] == [len(c) for c in now]
+
+
+# ---- (c): one home, several architectures ------------------------------------------------------------------------------
+
+@needs_bash
+def test_two_architectures_share_a_home_each_with_its_own_venv(tmp_path):
+    """A home mounted on machines of two architectures, the install run on each in turn: each builds its own venv
+    once, neither touches the other's, and a launch on either runs its own machine's Python."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    machines = ("x86_64", "aarch64")
+    for m in (*machines, *machines):
+        node_home.uname_stub(stubs, m)
+        assert _install(home, stubs) == "HPCB_CP_READY"
+    d = node_home.root(home)
+    built = [ln.split()[2] for ln in (home / "uv.calls").read_text().splitlines() if ln.startswith("uv venv")]
+    assert [str(Path(b).parent) for b in built] == [str(d / m) for m in machines]      # one build each, its own place
+    for m in machines:
+        node_home.uname_stub(stubs, m)
+        p = _sh(f"{d}/node-python {d}/counterpart.py --role steward 'two words'", home, stubs)
+        want = node_home.venv(home, m).resolve()
+        assert (p.returncode, p.stdout) == (0, f"ran in {want}: {d}/counterpart.py --role steward two words\n"), p
+
+
+@needs_bash
+def test_a_launch_on_a_machine_with_no_venv_starts_nothing_and_names_both_architectures(tmp_path):
+    """Never the other architecture's Python (an exec format error at best): its own exit status, words for a log, and
+    the same as a record in the job's directory."""
+    from hpc_bridge import node_install
+
+    home, stubs = _home(tmp_path)
+    node_home.whole_venv(home, "x86_64", python="#!/bin/sh\necho ran >> \"$HOME/ran\"\n")
+    node_home.stage(home)
+    node_home.uname_stub(stubs, "x86_64")
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    node_home.uname_stub(stubs, "aarch64")
+    job = tmp_path / "a job"
+    job.mkdir()
+    cp = node_home.root(home)
+    p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --lead', home, stubs, str(job))
+    assert p.returncode == node_install.NO_VENV_EXIT and not (home / "ran").exists()
+    host = os.uname().nodename
+    assert [json.loads(f.read_text()) for f in job.iterdir()] == [
+        {"refused": "no_venv", "host": host, "machine": "aarch64", "built": "x86_64"}]
+    assert "aarch64" in p.stderr and "x86_64" in p.stderr
+    p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --lead', home, stubs)          # no directory named: words alone
+    assert p.returncode == node_install.NO_VENV_EXIT and "aarch64" in p.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("python", [False, True], ids=["login", "compute-node"])
+def test_a_uv_that_does_not_run_on_this_machine_is_never_used(tmp_path, python):
+    """The home's `uv` was installed on another architecture. A login node says so; a compute node's install builds
+    with the worker's own Python, which runs there."""
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    (stubs / "uv").unlink()
+    node_home.program(home / ".local" / "bin" / "uv", "#!/bin/sh\necho used >> \"$HOME/uv.calls\"\nexit 126\n")
+    py = node_home.program(tmp_path / "py", '#!/bin/sh\n[ "$2" = venv ] || exit 0\nmkdir -p "$3/bin" && '
+                           "printf '#!/bin/sh\\nexit 0\\n' > \"$3/bin/python\" && chmod 755 \"$3/bin/python\"\n")
+    node_home.uname_stub(stubs, "aarch64")
+    said = _install(home, stubs, python=python, HPCB_PY=str(py))
+    if python:
+        assert said == "HPCB_CP_READY" and (node_home.venv(home, "aarch64") / "bin" / "python").exists()
+    else:
+        assert said == "HPCB_CP_FAILED no uv that runs on this machine (aarch64)"
+        assert not node_home.venv(home, "aarch64").exists()
+    assert set((home / "uv.calls").read_text().split()) == {"used"}                      # asked its version alone
+
+
+def test_a_blocks_check_reads_its_own_architectures_venv(tmp_path):
+    """home_ready (a small facility block's check, before it may carry a steward): a whole venv of another
+    architecture is not ready for this node."""
+    from hpc_bridge import node_install
+
+    home, _ = _home(tmp_path)
+    ask = (node_install.home_ready, node_install.COUNTERPART_DIR, node_install.venv_tag())
+    node_home.whole_venv(home, node_home.OTHER)
+    assert node_home.at_home(home, *ask) == {"ready": False}
+    node_home.whole_venv(home)
+    assert node_home.at_home(home, *ask) == {"ready": True}
+
+
+# ---- (d), (e): the credential and counterpart.json ----------------------------------------------------------------------
 
 async def test_the_credential_goes_as_main_sent_it(monkeypatch):
     from hpc_bridge import counterpart, node_install, warmth
@@ -285,5 +454,5 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
     text = Path(swarm_job(w)["script_path"]).read_text()
     assert '\n__hpcb_cp="$HOME/.hpc-bridge/counterpart"\n' in text
     cmd = re.search(r'^__hpcb_cmd="(.*)"$', text, re.M).group(1)
-    assert cmd.startswith("'$__hpcb_cp/venv/bin/python' '$__hpcb_cp/counterpart.py' --swarm "), cmd
+    assert cmd.startswith("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm "), cmd
     assert "--role" not in text                                    # a missing role: the swarm's, as before

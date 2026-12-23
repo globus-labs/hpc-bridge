@@ -997,7 +997,7 @@ async def _tick_one(app: AppCtx, row: dict[str, Any], now: float) -> None:
             return
         if got is not None and got[0] == "GONE":
             accrue(led, sid, now)
-            _finished(led, row, j, got)
+            _finished(led, row, j, got, await _refusal(app, row))
             return
         # (its state and bill: the meter's, read from the same listing by `_read_job`)
         if got is not None and got[1] is not None and got[0] in ("R", "RUNNING", "B"):
@@ -1138,12 +1138,18 @@ async def read_box(app: AppCtx, row: dict[str, Any], *, budget_s: float) -> str:
 async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
     """The counterparts this owner has no id for, read from the job's directory (each writes counterparts/node<i>.json
     at its start): the second path, over the login shape, should a "started" message be lost (`_hear_started`)."""
-    led = _led(app)
-    j = led.job(row["job_id"]) or {}
-    if not j.get("script_path") or not _missing(led, row["id"]):
-        return
-    d = shlex.quote(posixpath.join(posixpath.dirname(str(j["script_path"])), "counterparts"))
-    out = await _login_run(app, f"echo HPCB_CP_BEGIN; cat {d}/node*.json 2>/dev/null; echo; echo HPCB_CP_END", row)
+    if _missing(_led(app), row["id"]) and (said := await _job_records(app, row, "counterparts/node*.json")) is not None:
+        await _adopt(app, row, said, now)
+
+
+async def _job_records(app: AppCtx, row: dict[str, Any], names: str) -> list[Any] | None:
+    """The JSON lines in the files `names` (a glob of ours) of the swarm's job directory, read over the login shape:
+    data, whoever wrote them. None: the swarm's job has no directory yet."""
+    script = (_led(app).job(row["job_id"]) or {}).get("script_path")
+    if not script:
+        return None
+    d = shlex.quote(posixpath.dirname(str(script)))
+    out = await _login_run(app, f"echo HPCB_CP_BEGIN; cat {d}/{names} 2>/dev/null; echo; echo HPCB_CP_END", row)
     m = re.search(r"HPCB_CP_BEGIN\n(.*?)HPCB_CP_END", out, re.S)
     said = []
     for line in (m.group(1).splitlines() if m else []):
@@ -1151,7 +1157,32 @@ async def _discover(app: AppCtx, row: dict[str, Any], now: float) -> None:
             said.append(json.loads(line))
         except ValueError:
             continue
-    await _adopt(app, row, said, now)
+    return said
+
+
+async def _refusal(app: AppCtx, row: dict[str, Any]) -> str | None:
+    """Why an open swarm's job ended before any of its counterparts was heard of, where its nodes say it themselves:
+    the facility home has no node program venv that runs on them (node_install's `node-python` started nothing, and
+    left `refused.<host>.json` in the job's directory). None: no such word, or not read (its end then reads as any
+    other's). The record is data: only plain names of it are repeated."""
+    led = _led(app)
+    if row["state"] != "open" or len(_missing(led, row["id"])) < len(led.swarm_nodes(row["id"])):
+        return None
+    try:
+        said = await _job_records(app, row, "refused.*.json") or []
+    except Exception:  # noqa: BLE001 - not read: the swarm is closed all the same
+        return None
+    for r in said:
+        if not isinstance(r, dict) or r.get("refused") != "no_venv":
+            continue
+        host, machine = str(r.get("host")), str(r.get("machine"))
+        built = str(r.get("built") or "").split()
+        if all(re.fullmatch(r"[\w.-]{1,64}", x) for x in (host, machine, *built)):
+            return (f"its nodes could not start: {host} is {machine}, and the facility home has no node program venv "
+                    f"that runs on {machine} (it has one for: {', '.join(built) or 'none'}). Ask for nodes of an "
+                    f"architecture it has one for, or have hpc-bridge install it on a {machine} machine (a login node, "
+                    "or a facility endpoint's compute node)")
+    return None
 
 
 def _kept(n: dict[str, Any]) -> list[dict[str, Any]]:

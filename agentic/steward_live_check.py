@@ -805,7 +805,7 @@ class Check:
             if why != "installing" or time.monotonic() - started > INSTALL_WAIT_S:
                 self.step("install", started, ok=False, why=why)
                 raise Refused(f"the node program's install on the facility home: {why} (on Anvil, "
-                              "~/.hpc-bridge/counterpart/venv.log says why a venv build failed)")
+                              "~/.hpc-bridge/counterpart/<uname -m>/venv.log says why a venv build failed)")
             self.say(f"  +{self.t():.0f}s the node program is installing on the facility home …")
             await asyncio.sleep(10)
         self.step("install", started, ok=True)

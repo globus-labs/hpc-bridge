@@ -15,13 +15,22 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
     stays within one sync-wait, under a harness's 180 s per call); the next collect of this server reads that same
     task, never a second copy beside it — it answered, and the job is submitted; or it still runs, and the answer is
     the same. (Within one process: a restart loses the task; the install's flock keeps two from racing.)
+(e) the files the install puts in place go by a function task of their own, only when it answers that they are not on
+    the facility home (HPCB_CP_NEEDS_FILES): a first install is the command, the upload, the command; a ready home is
+    one command. An upload that fails, or is still running, or lands in another home, leaves the swarm open.
+(a)-(d) are about the command alone: their facility home has the files already (`_confirmed`).
 """
 from __future__ import annotations
 
-from tests.support.runners import _PendingFuture
-from tests.swarm_world import pbs_world
+import json
+import subprocess
+from pathlib import Path
+
+from tests.support import node_home
+from tests.support.runners import _DoneFuture, _PendingFuture
+from tests.swarm_world import BASH, HOSTS, counterpart_dir, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
-from tests.test_swarm_phase3 import _as, _ask
+from tests.test_swarm_phase3 import _as, _ask, _open
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks
 
 pytestmark = _phase3_marks
@@ -84,7 +93,10 @@ def _install_runs_long(w, monkeypatch) -> list[_Late]:
     return late
 
 
-async def _confirmed(w, g) -> str:
+async def _confirmed(w, g, *, staged: bool = True) -> str:
+    """A swarm the user has confirmed. `staged`: the facility home holds this version's files already."""
+    if staged:
+        node_home.stage(w.home)
     sid = (await _ask(w)).swarm.swarm_id
     assert _user_confirms(g, sid).ok
     return sid
@@ -162,3 +174,91 @@ async def test_an_install_still_running_at_the_next_collect_is_never_sent_again(
         assert "being set up" in (out.notice or "") and "task" in (out.notice or ""), out.notice
     assert _installs(w) == 1                                                   # never a second copy beside it
     assert w.sched.calls("qsub") == [] and _ledger().swarm(sid)["state"] == "open"
+
+
+# ---- (e): the files the install puts in place ------------------------------------------------------------------------
+
+def _uploads(w) -> int:
+    return sum(name == "lay_down" for name, _args, _kw in w.login.functions)
+
+
+async def test_a_first_install_uploads_the_files_once_and_a_ready_home_takes_one_command(tmp_path, monkeypatch):
+    from hpc_bridge import node_install
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    out = await _open(w, g)
+    assert out.phase == "open" and out.job is not None, out
+    assert (_installs(w), _uploads(w)) == (2, 1)                               # the command, the files, the command
+    first, again = [c for c in w.login.commands if INSTALL in c]
+    assert first == again                                                      # nothing about them but their hashes
+    name, args, _kw = w.login.functions[0]
+    assert (name, args) == ("lay_down", (node_install.COUNTERPART_DIR, node_install.shipped_files()))
+    assert (counterpart_dir(w) / "counterpart.py").read_bytes() == node_install.shipped()
+    assert (await _open(w, g, agents=2)).phase == "open"                       # the next swarm: a ready home
+    assert (_installs(w), _uploads(w)) == (3, 1)
+
+
+async def test_an_upload_still_running_leaves_the_swarm_open_and_the_next_collect_goes_on(tmp_path, monkeypatch):
+    from hpc_bridge import node_install
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g, staged=False)
+    real = w.login.submit_function
+    monkeypatch.setattr(node_install, "UPLOAD_S", 0.05)
+    monkeypatch.setattr(w.login, "submit_function", lambda fn, *a, **kw: _PendingFuture())
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "open" and out.job is None, out                        # retryable, as an install still running
+    assert "still being uploaded" in (out.notice or ""), out.notice
+    assert _ledger().swarm(sid)["state"] == "open" and w.sched.calls("qsub") == []
+    monkeypatch.setattr(w.login, "submit_function", real)
+    done = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert done.phase == "open" and done.job is not None, done
+    assert len(w.sched.calls("qsub")) == 1, w.sched.calls("qsub")
+
+
+async def test_files_uploaded_to_another_home_than_the_installs_are_never_sent_round_and_round(tmp_path, monkeypatch):
+    """The upload ran, and the install still finds nothing staged (its login node has a home of its own): said, after
+    one upload, never a loop."""
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g, staged=False)
+    sent: list[str] = []
+    monkeypatch.setattr(w.login, "submit_function",
+                        lambda fn, *a, **kw: sent.append(fn.__name__) or _DoneFuture({"dir": "elsewhere"}))
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "refused" and out.reason == "not_submitted", out
+    assert "its files were uploaded, and are not in" in (out.notice or ""), out.notice
+    assert sent == ["lay_down"] and _installs(w) == 2
+    assert _ledger().swarm(sid)["state"] == "open" and w.sched.calls("qsub") == []
+
+
+# ---- nodes of an architecture the facility home has no venv for ------------------------------------------------------
+
+async def test_a_swarm_whose_nodes_have_no_venv_closes_with_both_architectures_named(tmp_path, monkeypatch):
+    """The login node that built the home's venv was another architecture than the job's nodes: the job starts no node
+    program and ends at once, and the swarm's close says which architectures, from the nodes' own record of it."""
+    from hpc_bridge import node_install, swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = (await _open(w, g)).swarm.swarm_id
+    d = counterpart_dir(w)
+    (d / node_home.ARCH).rename(d / node_home.OTHER)                           # what that login node would have built
+    job = swarm_job(w)
+    script, nodefile = Path(job["script_path"]), tmp_path / "nodefile"
+    nodefile.write_text("".join(f"{h}\n" for h in HOSTS))
+    p = subprocess.run([BASH, str(script)], cwd=str(script.parent), capture_output=True, text=True, timeout=30,
+                       env={**w.login.env(), "PBS_JOBID": f"{job['id']}.pbsserver", "PBS_NODEFILE": str(nodefile)})
+    assert p.returncode == node_install.NO_VENV_EXIT, (p.returncode, p.stderr[-400:])   # the job ends: nothing bills on
+    assert not (w.home / "counterparts.started").exists()                      # no other venv's python was tried
+    said = [json.loads(f.read_text()) for f in script.parent.glob("refused.*.json")]
+    assert said and all((r["refused"], r["machine"], r["built"]) == ("no_venv", node_home.ARCH, node_home.OTHER)
+                        for r in said), said
+    w.sched.set(str(job["id"]), state="FAILED", start_time=w.clock.t, end_time=w.clock.t + 2)
+    w.clock.advance(60)
+    await swarm_nodes.tick(w.app)
+    row = _ledger().swarm(sid)
+    assert row["state"] == "closed", row
+    assert f"is {node_home.ARCH}" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row

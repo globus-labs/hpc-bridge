@@ -215,13 +215,20 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     return None
 
 
+NEEDS_FILES = "HPCB_CP_NEEDS_FILES"   # the install's word that what it puts in place is not staged on the facility home
+
+
 async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, str] | None:
     """The node program's install (node_install.install_cmd) on the facility home, over the login shape in login
     session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
-    on the login node past the sync-wait (retryable: nothing is decided, the next call reads that same task); "failed" —
-    why not, in the outcome's own words (`_install_why`; an HPCB_CP_FAILED's own reason); "no_login" — no Globus login
-    works (`sched_channel._login_words`: the words say how to sign in), so only the user's sign-in helps. (The stewards
-    read all but "running" as a failed install.)
+    on the login node past the sync-wait, or its files' upload does (retryable: nothing is decided, the next call reads
+    that same task, or sends the install again); "failed" — why not, in the outcome's own words (`_install_why`; an
+    HPCB_CP_FAILED's own reason); "no_login" — no Globus login works (`sched_channel._login_words`: the words say how
+    to sign in), so only the user's sign-in helps. (The stewards read all but "running" as a failed install.)
+
+    The command goes first, alone: a home that is ready answers it in one round trip. HPCB_CP_NEEDS_FILES — this
+    version's files are not staged there, and nothing was changed — has them uploaded (node_install.upload), once, and
+    the command sent again.
 
     A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
     sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
@@ -244,6 +251,16 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
     out = await commands._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
     if out.phase == "failed" and "HPCB_CP_" not in sched_channel._text(out):
         out = await _login_shell(app, cmd, session)
+    if NEEDS_FILES in sched_channel._text(out):
+        try:
+            await node_install.upload(app)
+        except TimeoutError:
+            return "running", "its files are still being uploaded there"
+        except Exception as exc:  # noqa: BLE001 - whatever it raised, the answer says so
+            if (signin := sched_channel._login_words(exc=exc)) is not None:
+                return "no_login", signin
+            return "failed", f"its files could not be uploaded: {type(exc).__name__}: {exc}"[:300]
+        out = await _login_shell(app, cmd, session)
     if out.phase == "running":
         return "running", f"its install, task {out.task_id}, is still running there"
     text = sched_channel._text(out)
@@ -251,6 +268,9 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
         if m:
             return "failed", m.group(1)
+        if NEEDS_FILES in text:
+            return "failed", (f"its files were uploaded, and are not in ~/{node_install.COUNTERPART_DIR}/staged where "
+                              "the install ran (another login node with a home of its own?)")
         if (signin := sched_channel._login_words(out)) is not None:
             return "no_login", signin
         return "failed", _install_why(out)
@@ -313,7 +333,7 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
             assert_never(ad.name)
     native = ad.job_id_env
     dm = int(t.dead_man_minutes) * 60
-    cmd = (f"'$__hpcb_cp/venv/bin/python' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
+    cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
@@ -1081,7 +1101,8 @@ def _ended_by_our_stop(row: dict[str, Any], seen: Listed) -> bool:
             and row.get("stop_at") is not None and seen.end >= int(float(row["stop_at"])))
 
 
-def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None) -> None:
+def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None,
+              refused: str | None = None) -> None:
     """The swarm's job has ended (or is listed no more): it, its envelope and the swarm closed — once: a swarm already
     closed (a cancel finished it while a tick read it) is left as it is, never rewritten from a stale row.
 
@@ -1089,7 +1110,8 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
     the queue's minimum charge); an end no listing showed keeps its last reading, and the rest of its worst case stays
     held (status says "not known yet"). Recorded here: when it ended (PBS's obittime; else when it was seen gone, never
     past its start + walltime: it is never requeued), its state and exit status — CANCELLED when our stop ended it —,
-    its start if no look saw it running, and why it ended (`_ended_on_its_own`)."""
+    its start if no look saw it running, and why it ended (`refused`: its nodes' own word that they could not start,
+    swarm_nodes._refusal; else `_ended_on_its_own`)."""
     from .config import _parse_hhmmss
 
     sid = row["id"]
@@ -1120,8 +1142,11 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
         native = (j or {}).get("native_id")
         led.update_envelope(row["envelope_id"], state="closed", closed_at=_now(),
                             close_reason=f"its swarm's job {native} ended" if native else "its swarm's job ended")
-    why = (_ended_on_its_own(seen, _terms(row).walltime) if read and seen is not None and row["state"] == "open"
-           else "its job ended")
+    why = "its job ended"
+    if row["state"] == "open" and refused:
+        why = refused
+    elif row["state"] == "open" and read and seen is not None:
+        why = _ended_on_its_own(seen, _terms(row).walltime)
     led.finish_swarm(sid, reason=why, now=_now())
 
 

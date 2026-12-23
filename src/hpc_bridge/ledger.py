@@ -805,7 +805,7 @@ create index if not exists node_sample_by_at on node_sample (at);
 #   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
-# - steward_home: a facility endpoint whose facility home holds the node program's venv whole (`venv/.ready`), as a
+# - steward_home: a facility endpoint whose facility home holds the node program's venv whole (its `.ready`), as a
 #   lay-down or a small block's check-only lay-down on it answered, for build `sha` (stewards.home_build: the node
 #   program's sha256 and its venv's tag, node_install.venv_tag) — so a block under stewards.BUILD_MIN_MEM_MB may carry a
 #   steward there without building it, in this server or a later one (PR #383's review round 2, F2).

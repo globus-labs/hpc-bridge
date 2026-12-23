@@ -1,28 +1,34 @@
 """The node program's install in the facility home: `~/.hpc-bridge/counterpart/` (vault `Modules/node_install.md`).
 
 What it is: every mode that starts the node program (hpc_bridge.counterpart, one file run in a role) on a facility's
-compute nodes lays it down here first, over the free login shape: the shipped file as it is, its own venv with
-academy-py (built on the login node, once per build of it: `venv_tag`), counterpart.json (the exchange it reaches, and
-the facility's `node_proxy`), and the exchange credential (a 0600 file, written by a function task: never in a
-shell's text). The directory is one per facility home, shared by every job there, so nothing in it is a job's own: a
-job's settings are in its job script's command line.
+compute nodes lays it down here first. The directory is one per facility home, shared by every job there, so nothing
+in it is a job's own: a job's settings are in its job script's command line. It holds:
 
-The venv is built with the constraints file this package ships (`CONSTRAINTS`: academy-py and its dependencies at the
-versions uv.lock pins, what CI tests; scripts/node_constraints.py generates it), and its `.ready` marker says what it
-was built for (`venv_tag`: the academy pin and the constraints' hash). A marker that says anything else — none, the
-empty one every earlier install left, another academy or dependency set — reads not ready, and the next install
-builds this build's venv (steward hardening, 2026-12-17: an academy bump had never rebuilt a home's venv, while
-counterpart.py is replaced whenever its hash changes) — beside the one in use, in a directory of its own
-(`venv_dir`), switching the home's `venv` link to it only once it is whole, and writing the node program only after
-that (review round 1: the first rebuild had deleted the working venv before building, under running stewards).
+    counterpart.py             the node program, as this package ships it
+    counterpart.json           the exchange it reaches, and the facility's `node_proxy`
+    credential                 the exchange credential (0600, written by a function task: never in a shell's text)
+    node-python                what every launch starts the node program with: this node's own venv's Python
+    <uname -m>/venv            a link to the venv in use on nodes of that architecture: `venv-<id>` beside it
+    staged/<sha256>-<name>     the files an install puts in place, as they were uploaded
 
-This module builds the install's command and writes the credential. Where the command runs (which login session) and
-how a lost or slow install is retried are the caller's: today hpc_bridge.swarm_sched's `lay_down`.
+Two steps lay it down. The files go first, by a function task (counterpart.lay_down: its arguments are data, so their
+size is bounded by no shell's argument limit), into `staged/`, each under its own sha256: two hpc-bridge versions
+installing at once never cross files. Then the install's command (`install_cmd`), a few KB whatever the node program's
+size, builds the venv and puts the staged files in place, or answers HPCB_CP_NEEDS_FILES where they are not there.
+
+The venv holds academy-py, built with the constraints file this package ships (`CONSTRAINTS`: academy-py and its
+dependencies at the versions uv.lock pins, what CI tests; scripts/node_constraints.py generates it). It is keyed twice:
+by what it was built for (`venv_tag`, in its `.ready` marker: any other marker reads not ready) and by the
+architecture of the machine that built it (`uname -m`), so machines that cannot run each other's programs share a home
+without sharing a venv. A build goes beside the one in use, in a directory of its own (`venv_dir`); the
+architecture's `venv` link is switched to it only once it is whole, and the node program is written only after that.
+
+Where the command runs (which login session, or a facility endpoint's compute node) and how a lost or slow install is
+retried are the callers': hpc_bridge.swarm_sched's `install` and hpc_bridge.stewards' `_lay_down`.
 """
 from __future__ import annotations
 
 import asyncio
-import base64
 import gzip
 import hashlib
 import json
@@ -36,6 +42,9 @@ from .context import AppCtx, facility_meta
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
 ACADEMY = "academy-py==1.0.0"
 CONSTRAINTS = "node_constraints.txt"   # package data beside this module (scripts/node_constraints.py writes it)
+NODE_PYTHON = "node-python"   # in COUNTERPART_DIR: what every launch starts the node program with (`_NODE_PYTHON`)
+NO_VENV_EXIT = 78             # its exit status where the home has no venv that runs on the node it was started on
+UPLOAD_S = 60.0               # the longest an upload's answer is waited for
 
 
 def shipped() -> bytes:
@@ -47,21 +56,21 @@ def shipped() -> bytes:
 
 def constraints() -> bytes:
     """The node venv's constraints file (`CONSTRAINTS`, from the installed package): academy-py and every dependency of
-    it at the version uv.lock pins — what CI tests. The install writes it into the facility home (constraints.txt) and
-    builds the venv with it (`-c`), so academy's own dependencies no longer float on the nodes."""
+    it at the version uv.lock pins — what CI tests. The install builds the venv with it (`-c`), so academy's own
+    dependencies do not float on the nodes."""
     return resources.files(__package__ or "hpc_bridge").joinpath(CONSTRAINTS).read_bytes()
 
 
 def venv_tag() -> str:
     """What a whole venv's `.ready` marker holds: what it was built for — ACADEMY and the first 16 hex of the
-    constraints' sha256. Anything else there (no marker, an empty one as every install before this left, another
-    academy or dependency set) reads not ready, and the install builds the venv again."""
+    constraints' sha256. Anything else there (no marker, another academy or dependency set) reads not ready, and the
+    install builds the venv again."""
     return f"{ACADEMY} {hashlib.sha256(constraints()).hexdigest()[:16]}"
 
 
 def venv_dir() -> str:
-    """The directory this build's venv is built in, in the facility home, beside any other: `venv-<the first 12 hex of
-    the tag's sha256>`. The home's `venv` is a link to the build in use (`install_cmd`)."""
+    """The directory this build's venv is built in, in its architecture's directory, beside any other: `venv-<the first
+    12 hex of the tag's sha256>`. The architecture's `venv` is a link to the build in use (`install_cmd`)."""
     return "venv-" + hashlib.sha256(venv_tag().encode()).hexdigest()[:12]
 
 
@@ -90,140 +99,173 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     return cfg
 
 
-# what install_cmd may return for the login shape: base64 again in session_shell (x4/3) plus its wrappers (16 KiB is
-# ample: session_shell.wrap's, stoppable with a result key, measured ~7.7 KB) must stay under Linux's 128 KiB for one
-# argument (MAX_ARG_STRLEN): 83 KiB gives ~110.7 + 16 = ~126.7 KiB, ~1.3 KiB to spare (tests/test_node_roles.py checks
-# both). It was 64 KiB until steward hardening's review round 1 (its venv switch and pinned imports: ~66.2 KB), then
-# 72 KiB until the xpu-smi reader (Intel GPUs), RV2's counterpart fixes (the swarm role's outage tolerance) and the
-# sampler role (#395), all 2026-12-20, took the login command with a proxy to ~83.4 KB (83,373 B; the smallest whole
-# KiB with 1 KiB above it, the train of 2026-12-21). Little room is left: #354's file route (runner) is the way past.
-# (A compute node's command, python=True, goes as a function task's argument, counterpart.lay_down, written to a file:
-# no argument limit applies to it.)
-MAX_CMD_BYTES = 83 * 1024
-# the facility home's counterpart.py's sha256 into `h` (GNU sha256sum, else BSD shasum; empty when there is none)
-_SHA_OF_CP = ('h=$( (sha256sum "$d/counterpart.py" 2>/dev/null || shasum -a 256 "$d/counterpart.py" 2>/dev/null) '
-              '| cut -c1-64)')
+def _sha(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def shipped_files() -> dict[str, bytes]:
+    """The files an install puts in place, as counterpart.lay_down takes them: each gzip-compressed, under the name it
+    is staged by in the facility home (`staged/<its own sha256>-<its name>`), where install_cmd looks for it."""
+    return {f"{_sha(body)}-{name}": gzip.compress(body, mtime=0)
+            for name, body in (("counterpart.py", shipped()), ("constraints.txt", constraints()))}
+
+
+async def upload(app: AppCtx) -> None:
+    """`shipped_files` staged in the facility home over the free login shape, by one function task
+    (counterpart.lay_down, given the files alone). Sent when an install answered HPCB_CP_NEEDS_FILES: a home that holds
+    them already costs no upload. Raises what the task raised, or TimeoutError after UPLOAD_S."""
+    from . import counterpart, warmth
+
+    fut = warmth._runner_for(app, "login").submit_function(counterpart.lay_down, COUNTERPART_DIR, shipped_files())
+    await asyncio.to_thread(fut.result, UPLOAD_S)
+
+
+# The most install_cmd may return. It carries no file, only their hashes, so the node program's size never shows in it:
+# this bound is what keeps it so. The login shape sends it as ONE argument of `bash -c`, base64-encoded by
+# session_shell with up to 16 KiB of wrappers, and Linux caps one argument at 128 KiB (MAX_ARG_STRLEN): 8 KiB is under
+# 27 KiB there (tests/test_node_roles.py checks both).
+MAX_CMD_BYTES = 8 * 1024
+
+KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it) is kept this long: what a steward
+                      # started under it (pinned to it: counterpart.pin_venv) may still run from; as PRUNE's 7 days
+
+# What every launch starts the node program with: `<home>/node-python counterpart.py --role …`, a small script, so the
+# venv is chosen on the machine that runs it — a job's other nodes, reached by ssh, srun or mpiexec, included — and
+# never on the one that built it or wrote the job script. It runs the venv of its machine's architecture in its own
+# place (`exec`: the same process, so the node program is still the launcher's direct child). Where the home has none
+# that runs here it starts nothing, says which architectures the home has one for and what to do, leaves the same as
+# `refused.<host>.json` in the job's directory (its `--dir` argument), and exits NO_VENV_EXIT.
+_NODE_PYTHON = f'''#!/bin/sh
+[ -x "${{0%/*}}/$(uname -m)/venv/bin/python" ] && exec "${{0%/*}}/$(uname -m)/venv/bin/python" "$@"
+d=${{0%/*}}; m=$(uname -m); h=$(uname -n); b=
+for r in "$d"/*/venv/.ready; do
+  [ -e "$r" ] && r=${{r%/venv/.ready}} && b="$b${{b:+ }}${{r##*/}}"
+done
+echo "hpc-bridge: $h is $m, and the facility home has no node program venv that runs on $m (it has one for: \
+${{b:-none}}). Nothing was started. Use nodes of an architecture it has one for, or have hpc-bridge install on a $m \
+machine: a login node, or a facility endpoint's compute node." >&2
+while [ $# -gt 1 ]; do
+  [ "$1" = --dir ] && printf '{{"refused": "no_venv", "host": "%s", "machine": "%s", "built": "%s"}}\\n' \\
+    "$h" "$m" "$b" > "$2/refused.$h.json"
+  shift
+done
+exit {NO_VENV_EXIT}
+'''
+
+# The install command's own functions: `fail` ends it with a reason; `is` checks a file by its sha256 (GNU sha256sum,
+# else BSD shasum); `put` writes its input to a file of a given mode, whole or not at all (a temporary file in staged/,
+# the same filesystem, renamed into place); `whole` is a venv's marker (this build's tag) AND an executable python — a
+# marker alone survives a prune cut short after bin/ went, or a prune of a build in progress that uv then half
+# recreates.
+_FUNCTIONS = ('fail() { echo "HPCB_CP_FAILED $*"; exit 0; }; '
+              'is() { [ "$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null) | cut -c1-64)" = "$2" ]; }; '
+              'put() { n=$(mktemp "$s/new.XXXXXX") && { cat > "$n" && chmod "$2" "$n" && mv -f "$n" "$1" '
+              '|| { rm -f "$n"; false; }; }; }; '
+              'whole() { [ "$(cat "$1/.ready" 2>/dev/null)" = "$t" ] && [ -x "$1/bin/python" ]; }; ')
+
+# The switch of this architecture's `venv` link to this build ($a/$v, built whole): a rename (GNU `mv -T`: atomic, so
+# `venv` is never missing), else (BSD) `ln -sfn`; the build it leaves ($p) marked out of use from now (its `.ready`
+# touched). Then a build of this architecture is pruned only if it is neither this one nor the one before AND has been
+# out of use for KEEP_BUILD_DAYS — a running steward keeps its own build's files (counterpart.pin_venv) — or, with no
+# `.ready`, has not changed for as long (a build in progress, another install's, is never touched); its `.ready` goes
+# first, so a prune cut short never leaves a build marked whole.
+_SWITCH_VENV = ('p=$(readlink "$a/venv" 2>/dev/null); '
+                'rm -f "$a/venv.new"; ln -s "$v" "$a/venv.new" && { mv -T "$a/venv.new" "$a/venv" 2>/dev/null '
+                '|| { rm -f "$a/venv.new"; ln -sfn "$v" "$a/venv"; }; } || fail "the counterpart venv not switched"; '
+                '[ -z "$p" ] || [ ! -e "$a/$p/.ready" ] || touch "$a/$p/.ready"; '
+                'for o in "$a"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) r="$o/.ready"; [ -e "$r" ] || r="$o"; '
+                f'[ -z "$(find "$r" -maxdepth 0 -mtime +{KEEP_BUILD_DAYS} 2>/dev/null)" ] '
+                '|| { rm -f "$o/.ready"; rm -rf "$o"; };; esac; done; ')
+
+# What an install prunes last, after 7 days: a block steward's log and marker under jobs/<its job's id>
+# (stewards.snippet); a job's request in its node's spool (nodes/<host>/agents/, counterpart.run_attach) that no node
+# process ever served and dropped; and a staged file not uploaded again since (an earlier version's, or what an upload
+# or an install that died left)
+PRUNE = ('find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
+         'find "$d/nodes" -path "*/agents/*.json" -mtime +7 -exec rm -f {} + 2>/dev/null; '
+         'find "$s" -type f -mtime +7 -exec rm -f {} + 2>/dev/null; ')
 
 
 def install_cmd(cfg: dict[str, Any], *, python: bool = False) -> str:
-    """One POSIX command for the free login shape: the counterpart's directory (0700); its venv with academy-py (built
-    ON THE LOGIN NODE, with the user's `uv`, a Python >= 3.10, and the constraints file — written as constraints.txt,
-    passed as `-c` — once per build, BESIDE the one in use: `_SWITCH_VENV`); then counterpart.py (the shipped file,
-    written again only when its sha256 differs: never new node code before its venv is whole); counterpart.json
-    (`cfg`). The venv build reaches PyPI directly, and when that fails and the facility names a `node_proxy`, once more
-    through it (ALCF's login nodes may need it) — the proxy is set for that build alone. It answers HPCB_CP_READY, or
-    HPCB_CP_FAILED and why — READY only once the counterpart.py in place hashes as the shipped one (`HPCB_CP_FAILED
-    counterpart.py not written` otherwise: a write cut short, a missing gzip, a full disk, an older file left in place).
+    """One POSIX command that lays the node program down in the facility home, from the files `shipped_files` stages
+    there: the directories (0700); this machine's architecture's venv with academy-py (built where the command runs,
+    with the user's `uv`, a Python >= 3.10 and the constraints file, once per build, BESIDE the one in use); then
+    counterpart.py (written only when the one in place is not the shipped one, and never before its venv is whole and
+    in use); `node-python`, which every launch starts it with; and counterpart.json (`cfg`). Last, it prunes what is
+    out of use (`_SWITCH_VENV`, `PRUNE`).
 
-    The venv (review round 1 of steward hardening): `venv` is a link to the build in use, `venv-<id>` (`venv_dir`), its
-    `.ready` written last with `venv_tag()`. Unless the link's build is this one, this build's directory is built beside
-    it — unless it is whole there already (two server versions taking turns on one home build nothing) — and only then
-    is the link switched. So a build that fails or is cut short leaves the venv in use, and its node program, as they
-    were: the home's `laid` marker (a facility pool's steward waits for it) never vouches for a venv being rebuilt.
+    It answers one of:
+    - HPCB_CP_READY, only once the counterpart.py in place hashes as the shipped one;
+    - HPCB_CP_NEEDS_FILES, having changed nothing: a file it needs is not staged. The caller uploads them (`upload`)
+      and sends it again. A home that is ready needs none, so the usual install is this one small command;
+    - HPCB_CP_FAILED and why. A build that fails or is cut short leaves the venv in use, and its node program, as they
+      were.
 
-    The shipped file (and the constraints) go gzip-compressed (`gzip -dc` on the login node): the command reaches the
-    worker inside session_shell's base64 and ShellFunction's single `bash -c` argument, which Linux caps at 128 KiB
-    (MAX_ARG_STRLEN); uncompressed, the node program with its steward role (~78 KB) made that argument ~141 KB, and the
-    install never ran (live on Anvil, 2026-12-14). `MAX_CMD_BYTES` bounds what this returns for the login shape. Last,
-    it prunes what the block stewards
-    leave under jobs/ that is older than 7 days (`PRUNE_JOBS`).
+    The venv: unless the architecture's `venv` link names this build (`venv_dir`), whole, this build's directory is
+    built beside it — unless it is whole there already (two hpc-bridge versions taking turns on one home build nothing)
+    — its `.ready` written last with `venv_tag()`, and only then is the link switched. The build reaches PyPI directly,
+    and when that fails and the facility names a `node_proxy`, once more through it — the proxy is set for that build
+    alone. `uv` counts only if it runs here: one in the home may be another architecture's.
+
+    One install at a time per facility home, where the machine has flock (util-linux): two collects, or a restart's
+    resend, never race on a build or the switch. The second waits for the first — at most an install task's own ceiling,
+    as envs' builds wait — then finds its work done. It may give way (the first is not always killed by then), which is
+    why a build is whole only with its marker and its python, and why the prune never touches a build in progress.
 
     `python`: it runs on a facility endpoint's compute node (counterpart.lay_down, which sets HPCB_PY to the worker's
-    own interpreter), where `uv` may be missing: with no `uv`, the venv is built by `$HPCB_PY -m venv` and its pip. The
-    login shape's command (python False) is the same text as before."""
-    src = shipped()
-    sha = hashlib.sha256(src).hexdigest()
-    b64 = base64.b64encode(gzip.compress(src, mtime=0)).decode()
-    cfg64 = base64.b64encode(json.dumps(cfg, sort_keys=True).encode()).decode()
-    c64 = base64.b64encode(gzip.compress(constraints(), mtime=0)).decode()   # as the shipped file: MAX_CMD_BYTES
-    mark = 'printf \'%s\\n\' "$t" > "$d/$v/.ready"'   # last: what the venv was built for, once it is whole
-    build = ('rm -rf "$d/$v" && "$u" venv "$d/$v" --python ">=3.10" && "$u" pip install --python '
-             f'"$d/$v/bin/python" -c "$d/constraints.txt" "{ACADEMY}" && {mark}')
+    own interpreter), where `uv` may be missing: with none, the venv is built by `$HPCB_PY -m venv` and its pip."""
+    cp, launcher = _sha(shipped()), _NODE_PYTHON.encode()
+    marker = 'printf \'%s\\n\' "$t" > "$a/$v/.ready"'   # last: what the venv was built for, once it is whole
+    build = ('rm -rf "$a/$v" && "$u" venv "$a/$v" --python ">=3.10" && "$u" pip install --python '
+             f'"$a/$v/bin/python" -c "$c" "{ACADEMY}" && {marker}')
     if python:
-        build = (f'if [ -x "$u" ]; then {build}; else rm -rf "$d/$v" && "$HPCB_PY" -m venv "$d/$v" && '
-                 f'"$d/$v/bin/python" -m pip install -q -c "$d/constraints.txt" "{ACADEMY}" && {mark}; fi')
+        build = (f'if [ -n "$u" ]; then {build}; else rm -rf "$a/$v" && "$HPCB_PY" -m venv "$a/$v" && '
+                 f'"$a/$v/bin/python" -m pip install -q -c "$c" "{ACADEMY}" && {marker}; fi')
     if cfg.get("proxy"):
         p = shlex.quote(str(cfg["proxy"]))
         build = (f"{{ {build}; }} || ( export https_proxy={p} http_proxy={p} HTTPS_PROXY={p} HTTP_PROXY={p}; "
                  f"{build} )")
-    return (f'umask 077; d="$HOME/{COUNTERPART_DIR}"; mkdir -p "$d" && chmod 700 "$d" '
-            '|| { echo "HPCB_CP_FAILED cannot create $d"; exit 0; }; '
-            # one install at a time per facility home (two collects, or a restart's resend, never race on a build or
-            # the switch): where the login node has flock (util-linux), the second waits for the first — at most an
-            # install task's own ceiling, as envs' builds wait — then finds it whole. It may give way (the first is
-            # not always killed by then): a build is whole only with its marker and its python, and the prune never
-            # touches a build in progress (`_SWITCH_VENV`)
+    return (f'umask 077; d="$HOME/{COUNTERPART_DIR}"; s="$d/staged"; m=$(uname -m); a="$d/$m"; {_FUNCTIONS}'
+            'mkdir -p "$s" "$a" && chmod 700 "$d" "$s" "$a" || fail "cannot create $a"; '
             f'exec 9>"$d/install.lock"; command -v flock >/dev/null 2>&1 && flock -w {_lock_s()} 9; '
-            # the venv: unless the link names this build, whole, this build's directory (unless whole already: built
-            # again where it is not, a build that lost its files included), then — once it is whole — the switch
-            f't={shlex.quote(venv_tag())}; v={venv_dir()}; {_WHOLE}'
-            'if ! whole "$d/venv"; then '
-            'if ! whole "$d/$v"; then '
-            'u=$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv"); '
-            f"{{ printf %s '{c64}' | base64 --decode | gzip -dc > \"$d/constraints.txt\" && {{ {build}; }}; }} "
-            '>"$d/venv.log" 2>&1 || { echo "HPCB_CP_FAILED the counterpart venv (see $d/venv.log)"; exit 0; }; fi; '
-            'whole "$d/$v" || { echo "HPCB_CP_FAILED the counterpart venv is not whole (see $d/venv.log)"; exit 0; }; '
+            f't={shlex.quote(venv_tag())}; v={venv_dir()}; h={cp}; f="$s/$h-counterpart.py"; '
+            f'k={_sha(constraints())}; c="$s/$k-constraints.txt"; '
+            # every file it will need, before it changes anything
+            '{ is "$d/counterpart.py" $h || is "$f" $h; } && { whole "$a/venv" || whole "$a/$v" || is "$c" $k; } '
+            '|| { echo HPCB_CP_NEEDS_FILES; exit 0; }; '
+            # the venv, then the switch to it
+            'if ! whole "$a/venv"; then '
+            'if ! whole "$a/$v"; then '
+            'u=; for x in uv "$HOME/.local/bin/uv"; do "$x" --version >/dev/null 2>&1 && u=$x && break; done; '
+            + ("" if python else '[ -n "$u" ] || fail "no uv that runs on this machine ($m)"; ') +
+            f'{{ {build}; }} >"$a/venv.log" 2>&1 || fail "the counterpart venv (see $a/venv.log)"; fi; '
+            'whole "$a/$v" || fail "the counterpart venv is not whole (see $a/venv.log)"; '
             f'{_SWITCH_VENV}fi; '
-            # the node program only once its venv is whole and in use
-            f'{_SHA_OF_CP}; '
-            f'if [ "$h" != "{sha}" ]; then printf %s \'{b64}\' | base64 --decode | gzip -dc > "$d/counterpart.py.new" '
-            '&& mv "$d/counterpart.py.new" "$d/counterpart.py"; fi; '
-            # the file in place is the shipped one, or the install failed: a write cut short, a missing gzip, a full
-            # disk never answers READY over an older node program (review round 2)
-            f'{_SHA_OF_CP}; if [ "$h" != "{sha}" ]; then rm -f "$d/counterpart.py.new"; '
-            'echo "HPCB_CP_FAILED counterpart.py not written"; exit 0; fi; '
-            f"printf %s '{cfg64}' | base64 --decode > \"$d/counterpart.json\"; "
-            f'{PRUNE_JOBS}echo HPCB_CP_READY')
-
-
-KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it) is kept this long: what a steward
-                      # started under it (pinned to it: counterpart.pin_venv) may still run from; as PRUNE_JOBS's 7 days
-
-# A build is whole only with its marker (this build's tag) AND an executable python: a marker alone survives a prune
-# cut short after bin/ went, or a concurrent install's prune of a build in progress that uv then half recreates
-# (review round 2 of steward hardening). Checked on the link (a broken build in use heals) and on this build's own
-# directory, before building and again before the switch.
-_WHOLE = 'whole() { [ "$(cat "$1/.ready" 2>/dev/null)" = "$t" ] && [ -x "$1/bin/python" ]; }; '
-# The venv's switch to this build ($v, built whole): a directory an older install left as `venv` itself moved aside
-# first (to venv-0); the link replaced by a rename (GNU `mv -T`: atomic, so `venv` is never missing), else (BSD) by
-# `ln -sfn`; the build it leaves ($p) marked out of use from now (its `.ready` touched). Then a build is pruned only if
-# it is neither this one nor the one before AND has been out of use for KEEP_BUILD_DAYS — a running steward keeps its
-# own build's files (counterpart.pin_venv) — or, with no `.ready`, has not changed for as long (a build in progress,
-# another install's, is never touched); its `.ready` goes first, so a prune cut short never leaves a build marked whole.
-_SWITCH_VENV = ('p=$(readlink "$d/venv" 2>/dev/null); if [ -z "$p" ] && [ -e "$d/venv" ]; then p=venv-0; '
-                'rm -rf "$d/venv-0" && mv "$d/venv" "$d/venv-0" '
-                '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; fi; '
-                'rm -f "$d/venv.new"; ln -s "$v" "$d/venv.new" && { mv -T "$d/venv.new" "$d/venv" 2>/dev/null '
-                '|| { rm -f "$d/venv.new"; ln -sfn "$v" "$d/venv"; }; } '
-                '|| { echo "HPCB_CP_FAILED the counterpart venv not switched"; exit 0; }; '
-                '[ -z "$p" ] || [ ! -e "$d/$p/.ready" ] || touch "$d/$p/.ready"; '
-                'for o in "$d"/venv-*; do case "${o##*/}" in "$v"|"$p") ;; *) m="$o/.ready"; [ -e "$m" ] || m="$o"; '
-                f'[ -z "$(find "$m" -maxdepth 0 -mtime +{KEEP_BUILD_DAYS} 2>/dev/null)" ] '
-                '|| { rm -f "$o/.ready"; rm -rf "$o"; };; esac; done; ')
+            # the node program only once its venv is whole and in use, and checked where it is
+            'is "$d/counterpart.py" $h || put "$d/counterpart.py" 600 < "$f"; '
+            'is "$d/counterpart.py" $h || fail "counterpart.py not written"; '
+            f'is "$d/{NODE_PYTHON}" {_sha(launcher)} || printf %s {shlex.quote(_NODE_PYTHON)} '
+            f'| put "$d/{NODE_PYTHON}" 700 || fail "{NODE_PYTHON} not written"; '
+            f'printf %s {shlex.quote(json.dumps(cfg, sort_keys=True))} | put "$d/counterpart.json" 600 '
+            '|| fail "counterpart.json not written"; '
+            f'{PRUNE}echo HPCB_CP_READY')
 
 
 def home_ready(rel: str, tag: str) -> dict[str, bool]:
     """On a facility endpoint's block (a function task, sent as its source: self-contained): whether the facility
-    home's node program venv is whole AND built for this build — ~/`rel`/venv/.ready, which install_cmd writes last,
-    holds `tag` (the server's `venv_tag()`; any other marker is a venv the next install builds again), and its python
-    is there (install_cmd's `whole`). CHECKED ONLY: nothing is written, nothing built, so a block too small to build
-    it may ask (stewards' check-only lay-down: PR #383's review round 2, F2)."""
+    home's node program venv for THIS node's architecture is whole AND built for this build —
+    ~/`rel`/<uname -m>/venv/.ready, which install_cmd writes last, holds `tag` (the server's `venv_tag()`; any other
+    marker is a venv the next install builds again), and its python is there (install_cmd's `whole`). CHECKED ONLY:
+    nothing is written, nothing built, so a block too small to build it may ask (the stewards' check-only lay-down)."""
     import os
 
-    venv = os.path.join(os.path.expanduser("~"), rel, "venv")
+    venv = os.path.join(os.path.expanduser("~"), rel, os.uname().machine, "venv")
     try:
         with open(os.path.join(venv, ".ready")) as fh:
             marked = bool(tag) and fh.read().strip() == tag
     except OSError:
         return {"ready": False}
     return {"ready": marked and os.access(os.path.join(venv, "bin", "python"), os.X_OK)}
-
-
-# a block's steward keeps its log and marker under jobs/<its job's id> (stewards.snippet): pruned after 7 days; and
-# a job's request in its node's spool (nodes/<host>/agents/, counterpart.run_attach) that no node process ever served
-# and dropped (step 6): pruned after 7 days too
-PRUNE_JOBS = ('find "$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null; '
-              'find "$d/nodes" -path "*/agents/*.json" -mtime +7 -exec rm -f {} + 2>/dev/null; ')
 
 
 async def write_credential(app: AppCtx, tok: str, expires_at: float | None = None) -> None:

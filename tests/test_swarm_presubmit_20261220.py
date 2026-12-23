@@ -212,12 +212,13 @@ def _fail_once(step: str, w, monkeypatch) -> None:
             return got
 
         monkeypatch.setattr(swarm_sched, "lay_down", heal_after)
-    elif step == "credential_write":     # the token's function task: the endpoint went away
-        real_fn = w.login.submit_function
+    elif step in ("files_upload", "credential_write"):   # the install's or the token's function task: the endpoint
+        real_fn = w.login.submit_function                # went away
         left = {"n": 1}
+        which = {"files_upload": "lay_down", "credential_write": "write_secret"}[step]
 
         def gone_once(fn, *a, **kw):
-            if left["n"]:
+            if left["n"] and fn.__name__ == which:
                 left["n"] -= 1
                 raise RuntimeError("the endpoint went away")
             return real_fn(fn, *a, **kw)
@@ -250,13 +251,13 @@ def _fail_once(step: str, w, monkeypatch) -> None:
         raise AssertionError(step)
 
 
-@pytest.mark.parametrize("step", ["install_lost_twice", "venv_build", "credential_write", "job_sh_unanswered",
-                                  "qsub_check_unanswered"])
+@pytest.mark.parametrize("step", ["install_lost_twice", "files_upload", "venv_build", "credential_write",
+                                  "job_sh_unanswered", "qsub_check_unanswered"])
 async def test_a_failure_before_the_qsub_leaves_the_swarm_open_and_the_retry_submits_once(tmp_path, monkeypatch,
                                                                                          step):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
-    sid = await _confirmed(w, g)
+    sid = await _confirmed(w, g, staged=step != "files_upload")
     signed = len(g.sign_ins)
     _fail_once(step, w, monkeypatch)
     out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
@@ -1017,18 +1018,21 @@ async def test_a_teardown_closes_a_waiting_swarm_on_its_endpoint(tmp_path, monke
     assert _qsubs(w) == []
 
 
-async def test_no_globus_login_met_first_by_the_credentials_write_says_sign_in_first(tmp_path, monkeypatch):
+@pytest.mark.parametrize("task", ["lay_down", "write_secret"])
+async def test_no_globus_login_met_first_by_a_function_task_says_sign_in_first(tmp_path, monkeypatch, task):
+    """The upload of a first install, or the credential's write on a home that has its files."""
     from hpc_bridge.login import NO_LOGIN, LoginNeededError
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
-    sid = await _confirmed(w, g)
+    sid = await _confirmed(w, g, staged=task == "write_secret")
     real_fn = w.login.submit_function
     left = [1]
 
     def no_login_once(fn, *a, **kw):
         if left:
             left.pop()
+            assert fn.__name__ == task
             raise LoginNeededError(NO_LOGIN)
         return real_fn(fn, *a, **kw)
 

@@ -33,6 +33,7 @@ import pytest
 
 from hpc_bridge import login, sched_jobs, stewards, telemetry
 from hpc_bridge.ledger import Ledger, Owner
+from tests.support import node_home
 from tests.test_exchange_cut import _until
 from tests.test_steward_exchange import TapExchange, _close, _events, _gather, _home
 from tests.test_stewards import HOUR, TOKEN, _script, _submit, _world
@@ -113,11 +114,13 @@ def _fake(bin_: Path, name: str, record: Path, version: str = "slurm 23.11.4") -
 
 
 def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile: str = "c1\nc1\nc2\nc3\n",
-            telemetry: bool = True, before: str = "", role: bool = True, installed: bool = True) -> str:
+            telemetry: bool = True, before: str = "", role: bool = True, installed: bool = True,
+            arch: str = node_home.ARCH) -> str:
     """The sampler lines run under bash as job.sh runs them (the steward's variables set — `__hpcb_sw` only where
     `installed` —; counterpart.json naming a period unless `telemetry` is False; counterpart.py the shipped file, or
-    an older one with no sampler role where `role` is False), with only `path` on PATH beside the system's; returns
-    what the launcher was called with (or samplers.log, where none was). `before`: shell run first."""
+    an older one with no sampler role where `role` is False; a venv for machines of `arch`), with only `path` on PATH
+    beside the system's; returns what the launcher was called with (or samplers.log, where none was). `before`: shell
+    run first."""
     from hpc_bridge import counterpart
 
     d = tmp / "job"
@@ -128,6 +131,7 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
     (tmp / "nh" / "counterpart.json").write_text(json.dumps({"exchange": "https://exchange.example.invalid",
                                                              **({"telemetry_s": 60} if telemetry else {})},
                                                             sort_keys=True))
+    node_home.program(tmp / "nh" / arch / "venv" / "bin" / "python", "#!/bin/sh\nexit 0\n")
     (tmp / "nodefile").write_text(nodefile)
     lines = sched_jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3)
     script = "\n".join([f'__hpcb_sw={"1" if installed else ""}; __hpcb_nh="{tmp}/nh"; __hpcb_dir="{d}"; '
@@ -144,7 +148,7 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
 
 
 def _cmd(tmp: Path, task: str = "") -> list[str]:
-    return [f"{tmp}/nh/venv/bin/python", f"{tmp}/nh/counterpart.py", "--role", "sampler", "--mailbox", BOX,
+    return [f"{tmp}/nh/node-python", f"{tmp}/nh/counterpart.py", "--role", "sampler", "--mailbox", BOX,
             "--record", JOB, "--dir", f"{tmp}/job", "--lead", os.uname().nodename, "--walltime-s", "3600", "--t0",
             "1700000000.5", *(["--task", task] if task else [])]
 
@@ -208,16 +212,19 @@ def test_slurm_older_than_22_05_starts_no_sampler_and_says_why(tmp_path, version
 @pytest.mark.parametrize(("case", "why"), [
     ("telemetry_off", "telemetry is off (counterpart.json names no sampling period)"),
     ("older_program", "the node program installed here is an older one, with no sampler role"),
-    ("not_installed", "the node program is not installed here")])
+    ("not_installed", "the node program is not installed here"),
+    ("other_machine", f"the facility home has no node program venv that runs on {node_home.ARCH}")])
 def test_job_sh_starts_no_sampler_where_none_can_run_and_says_why(tmp_path, sched, case, why):
     """No launcher, no step, no process where telemetry is off (review round 1, C2), where the facility home's
     counterpart.py is an older one without the sampler role — whose refusal would land in the user's .e under pbsdsh
-    (review round 2, N1) — or where the node program is not installed; and samplers.log says which, as the page's
+    (review round 2, N1) —, where the node program is not installed, or where the home's venvs are all another
+    architecture's (every node's launch would refuse, into that same .e); and samplers.log says which, as the page's
     words for the nodes not sampled promise (round 2)."""
     _fake(tmp_path / "bin", "srun", tmp_path / "called")
     _fake(tmp_path / "bin", "pbsdsh", tmp_path / "called")
     said = _launch(tmp_path, sched, [tmp_path / "bin"], telemetry=case != "telemetry_off",
-                   role=case != "older_program", installed=case != "not_installed")
+                   role=case != "older_program", installed=case != "not_installed",
+                   arch=node_home.OTHER if case == "other_machine" else node_home.ARCH)
     assert said == f"no sampler on its other nodes: {why}\n", said
     assert not (tmp_path / "called").exists() and not (tmp_path / "job" / "samplers.pid").exists()
     assert "samplers.log beside job.sh says why" in telemetry.SAMPLERS_SILENT

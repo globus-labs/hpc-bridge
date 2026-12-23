@@ -35,6 +35,7 @@ import pytest
 
 from hpc_bridge import counterpart, login, node_install, sched_jobs, stewards
 from hpc_bridge.ledger import Ledger
+from tests.support import node_home
 from tests.test_stewards import HOUR, TOKEN, _box, _led, _submit, _world
 from tests.test_stewards_mep import _landed, _mep, _yes
 
@@ -566,12 +567,9 @@ def _keeper(tmp_path: Path, monkeypatch, *, stub: str, hostname: str | None, run
         monkeypatch.setattr(sched_jobs, "STEWARD_KEEP_MAX_S", max_s)
     t0, start, wait = sched_jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True)
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
-    (nh / "venv" / "bin").mkdir(parents=True)
     count = tmp_path / "attaches"
-    py = nh / "venv" / "bin" / "python"
     now = f"{sys.executable} -c 'import time; print(time.time())'"
-    py.write_text(f'#!/bin/sh\necho "$({now}) $PPID" >> {count}\n{stub}\n')
-    py.chmod(0o755)
+    node_home.program(nh / node_install.NODE_PYTHON, f'#!/bin/sh\necho "$({now}) $PPID" >> {count}\n{stub}\n')
     (nh / "counterpart.py").write_text("")
     (nh / "counterpart.json").write_text("{}")
     live = subprocess.Popen(["sleep", "60"])
@@ -616,9 +614,11 @@ def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(
 
 
 @pytest.mark.slow
-def test_an_attach_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch):
-    stop = counterpart.ATTACH_STOP
-    assert stop == sched_jobs.ATTACH_STOP
+@pytest.mark.parametrize("stop", [counterpart.ATTACH_STOP, node_install.NO_VENV_EXIT], ids=["attach", "node-python"])
+def test_a_launch_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch, stop):
+    """The attach itself (ATTACH_STOP), or `node-python` on a node the facility home has no venv for (NO_VENV_EXIT:
+    another architecture's node; no later look would find one but an install's, hours away)."""
+    assert counterpart.ATTACH_STOP == sched_jobs.ATTACH_STOP
     assert len(_keeper(tmp_path, monkeypatch, stub=f"exit {stop}", hostname=None, live_host=False)) == 1
 
 
@@ -684,7 +684,7 @@ async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotation
     got = await stewards._lay_down(app, "compute", rt, app.state.endpoint_id, str(rt.block.job), 50 * HOUR)
     assert got in ("ready", "started"), got
     (fn, args) = app.lay.functions[-1]
-    assert fn is counterpart.lay_down and args[5] == stewards.LAID          # the marker its steward waits for
+    assert fn is counterpart.lay_down and args[6] == stewards.LAID          # the marker its steward waits for
 
 
 async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refresh_lands_for_the_next(monkeypatch,

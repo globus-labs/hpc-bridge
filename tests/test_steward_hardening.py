@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import counterpart, login, node_install, stewards, telemetry
+from tests.support import node_home
 from tests.swarm_world import FakeClock, FakeExchange
 from tests.test_stewards import HOUR, STEWARD_MARKS, TOKEN, _box, _script, _submit, _world
 from tests.test_stewards_mep import _box as _block_box
@@ -38,6 +39,9 @@ ROOT = Path(__file__).resolve().parent.parent
 BASH = shutil.which("bash")
 LINUX_IMAGE = os.environ.get("HPCB_TEST_LINUX_IMAGE", "")
 NH = node_install.COUNTERPART_DIR
+# the architecture the install's shell runs on (its `uname -m`): this machine's, or the Linux image's (the same
+# processor, which Linux names aarch64 where macOS says arm64)
+ARCH = {"arm64": "aarch64"}.get(node_home.ARCH, node_home.ARCH) if LINUX_IMAGE else node_home.ARCH
 pytestmark = [pytest.mark.skipif(BASH is None and not LINUX_IMAGE, reason="needs bash")]
 
 
@@ -65,7 +69,7 @@ def hub():
 
 # a stub uv: records each call; `uv venv <dir> …` makes <dir>/bin/python; `uv pip install … -c <file> …` keeps a copy
 # of the constraints file as the build read it
-_UV = r"""#!/bin/sh
+_UV = "#!/bin/sh\n" + node_home.UV_VERSION + r"""
 printf '%s\n' "uv $*" >> "$HOME/uv.calls"
 case "$1" in
   venv) mkdir -p "$2/bin" && printf '#!/bin/sh\nexit 0\n' > "$2/bin/python" && chmod 755 "$2/bin/python";;
@@ -111,6 +115,8 @@ def _sh(cmd: str, env: dict[str, str], root: Path) -> str:
 
 
 def _install(tmp_path: Path, env: dict[str, str], *, python: bool = False) -> str:
+    """The files uploaded, then the install's command."""
+    node_home.stage(Path(env["HOME"]))
     cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"}, python=python)
     return _sh(cmd, env, tmp_path.resolve())
 
@@ -121,7 +127,18 @@ def _calls(home: Path, name: str = "uv.calls") -> list[str]:
 
 
 def _marker(home: Path) -> str:
-    return (home / NH / "venv" / ".ready").read_text()
+    return (node_home.venv(home, ARCH) / ".ready").read_text()
+
+
+def _older_build(home: Path, marker: str) -> Path:
+    """A venv an earlier version built and uses: its build directory `venv-older`, the link to it, its `.ready` as given
+    and a file of its own."""
+    a = node_home.root(home) / ARCH
+    (a / "venv-older" / "lib").mkdir(parents=True)
+    (a / "venv-older" / "lib" / "old-academy").write_text("")
+    (a / "venv-older" / ".ready").write_text(marker)
+    (a / "venv").symlink_to("venv-older")
+    return a
 
 
 def test_the_marker_names_the_academy_pin_and_the_constraints_hash():
@@ -135,14 +152,13 @@ def test_the_marker_names_the_academy_pin_and_the_constraints_hash():
 def test_a_fresh_install_builds_with_the_constraints_and_marks_what_it_was_built_for(tmp_path):
     home, env = _home(tmp_path)
     out = _install(tmp_path, env)
-    d = home / NH
     assert "HPCB_CP_READY" in out, out
     assert _marker(home) == node_install.venv_tag() + "\n"
-    assert (d / "constraints.txt").read_bytes() == node_install.constraints()
     assert (home / "constraints.seen").read_bytes() == node_install.constraints()   # as the build read it
-    v = d / node_install.venv_dir()                                    # its own directory; `venv` links to it (r1)
+    v = node_home.root(home) / ARCH / node_install.venv_dir()          # its own directory; `venv` links to it (r1)
+    deps = node_home.staged(home, "constraints.txt")
     assert _calls(home) == [f'uv venv {v} --python >=3.10',
-                            f'uv pip install --python {v}/bin/python -c {d}/constraints.txt {node_install.ACADEMY}']
+                            f'uv pip install --python {v}/bin/python -c {deps} {node_install.ACADEMY}']
 
 
 @pytest.mark.parametrize("marker", ["", "academy-py==0.9.0 0123456789abcdef", "{academy} fedcba9876543210"],
@@ -152,42 +168,38 @@ def test_a_marker_without_a_version_or_with_an_old_one_reads_not_ready_and_is_re
     another dependency set, is another build: each is built again from nothing, by a first build's rules — beside the
     old one, which is kept as the one before (tests/test_steward_hardening_r1.py)."""
     home, env = _home(tmp_path)
-    d = home / NH
-    (d / "venv" / "lib").mkdir(parents=True)
-    (d / "venv" / "lib" / "old-academy").write_text("")
-    (d / "venv" / ".ready").write_text(marker.format(academy=node_install.ACADEMY))
+    a = _older_build(home, marker.format(academy=node_install.ACADEMY))
     out = _install(tmp_path, env)
     assert "HPCB_CP_READY" in out, out
     assert [c.split()[:2] for c in _calls(home)] == [["uv", "venv"], ["uv", "pip"]]
-    assert not (d / "venv" / "lib" / "old-academy").exists()          # built again, not patched over
-    assert (d / "venv-0" / "lib" / "old-academy").exists()             # …beside it: the old one kept, as the one before
+    assert not (a / "venv" / "lib" / "old-academy").exists()          # built again, not patched over
+    assert (a / "venv-older" / "lib" / "old-academy").exists()         # …beside it: the old one kept, as the one before
     assert _marker(home) == node_install.venv_tag() + "\n"
 
 
 def test_a_matching_marker_is_untouched_and_a_second_install_builds_nothing(tmp_path):
     home, env = _home(tmp_path)
     _install(tmp_path, env)
-    d = home / NH
-    (d / "venv" / "lib").mkdir(parents=True)
-    (d / "venv" / "lib" / "academy").write_text("")
+    lib = node_home.venv(home, ARCH) / "lib"
+    lib.mkdir(parents=True)
+    (lib / "academy").write_text("")
     n, before = len(_calls(home)), _marker(home)
     out = _install(tmp_path, env)
     assert "HPCB_CP_READY" in out, out
     assert len(_calls(home)) == n and _marker(home) == before          # idempotent: nothing built, nothing rewritten
-    assert (d / "venv" / "lib" / "academy").exists()
+    assert (lib / "academy").exists()
 
 
 def test_a_compute_nodes_install_with_no_uv_builds_with_the_constraints_by_its_own_python(tmp_path):
     """A facility endpoint's lay-down (python=True): no uv on the node, the worker's own Python builds the venv — with
     the constraints too, and the same marker; an old marker is built again, a matching one never."""
     home, env = _home(tmp_path, uv=False)
-    d = home / NH
-    (d / "venv").mkdir(parents=True)
-    (d / "venv" / ".ready").write_text("")                             # what an older install left
+    a = _older_build(home, "")                                         # what an older install left
     out = _install(tmp_path, env, python=True)
     assert "HPCB_CP_READY" in out, out
-    assert _calls(home, "py.calls") == [f"py -m venv {d / node_install.venv_dir()}",
-                                        f"py -m pip install -q -c {d}/constraints.txt {node_install.ACADEMY}"]
+    deps = node_home.staged(home, "constraints.txt")
+    assert _calls(home, "py.calls") == [f"py -m venv {a / node_install.venv_dir()}",
+                                        f"py -m pip install -q -c {deps} {node_install.ACADEMY}"]
     assert (home / "constraints.seen").read_bytes() == node_install.constraints()
     assert _marker(home) == node_install.venv_tag() + "\n"
     out = _install(tmp_path, env, python=True)
@@ -200,19 +212,12 @@ def test_home_ready_reads_what_the_venv_was_built_for_and_writes_nothing(tmp_pat
     tag = node_install.venv_tag()
     assert node_install.home_ready(NH, tag) == {"ready": False}
     assert not (tmp_path / NH).exists()
-    marker = tmp_path / NH / "venv" / ".ready"
-    _python(marker.parent)                                             # whole: its python too (review round 2)
+    marker = node_home.whole_venv(tmp_path) / ".ready"                 # whole: its python too (review round 2)
+    before = sorted(p.name for p in (tmp_path / NH).rglob("*"))
     for text, ready in (("", False), ("academy-py==0.9.0 0123456789abcdef\n", False), (tag + "\n", True)):
         marker.write_text(text)
         assert node_install.home_ready(NH, tag) == {"ready": ready}, text
-    assert sorted(p.name for p in (tmp_path / NH).rglob("*")) == [".ready", "bin", "python", "venv"]
-
-
-def _python(venv: Path) -> None:
-    """A stand-in python in `venv` (a plain file of the test's own, executable): what makes a marked venv whole."""
-    (venv / "bin").mkdir(parents=True, exist_ok=True)
-    (venv / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")
-    (venv / "bin" / "python").chmod(0o755)
+    assert sorted(p.name for p in (tmp_path / NH).rglob("*")) == before
 
 
 @pytest.mark.parametrize(("marker", "said"), [(None, "started"), ("", "started"), ("old", "started"),
@@ -225,10 +230,8 @@ def test_a_facility_lay_down_says_ready_only_for_this_builds_venv(tmp_path, monk
         monkeypatch.delenv(k, raising=False)
     tag = node_install.venv_tag()
     if marker is not None:
-        _python(tmp_path / NH / "venv")
-        (tmp_path / NH / "venv" / ".ready").write_text({"tag": tag + "\n", "old": "academy-py==0.9.0 0\n"}.get(marker,
-                                                                                                               ""))
-    got = counterpart.lay_down(NH, "", None, "true", "", "", tag)
+        node_home.whole_venv(tmp_path, tag={"tag": tag, "old": "academy-py==0.9.0 0"}.get(marker, ""))
+    got = counterpart.lay_down(NH, {}, cmd="true", tag=tag)
     assert got["install"] == said
 
 

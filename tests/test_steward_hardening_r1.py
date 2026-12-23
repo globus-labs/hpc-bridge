@@ -31,7 +31,9 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import counterpart, node_install, stewards
+from tests.support import node_home
 from tests.test_steward_hardening import (  # noqa: F401 - `no_login` and `on`: fixtures, by name
+    ARCH,
     HOUR,
     LINUX_IMAGE,
     NH,
@@ -52,13 +54,13 @@ OLDER = "# an older node program\n"
 # a stub uv: `uv venv <dir>` makes <dir>/bin/python; `uv pip install` records what the facility home looks like DURING
 # the build (the old venv's package, the home's `laid`, what `venv` is), then fails while ~/.pypi_down exists (PyPI
 # unreachable) and otherwise marks the new venv's package
-_UV = r"""#!/bin/sh
+_UV = "#!/bin/sh\n" + node_home.UV_VERSION + r"""
 d="$HOME/.hpc-bridge/counterpart"
 printf '%s\n' "uv $*" >> "$HOME/uv.calls"
 case "$1" in
   venv) mkdir -p "$2/bin" && printf '#!/bin/sh\nexit 0\n' > "$2/bin/python" && chmod 755 "$2/bin/python";;
   pip)
-    { [ -e "$d/venv/lib/academy-old" ] && echo "old_venv=present" || echo "old_venv=gone"
+    { [ -e "$d/$(uname -m)/venv/lib/academy-old" ] && echo "old_venv=present" || echo "old_venv=gone"
       [ -e "$d/laid" ] && echo "home_laid=present" || echo "home_laid=gone"; } >> "$HOME/during.build"
     if [ -e "$HOME/.pypi_down" ]; then echo "error: Failed to fetch https://pypi.org/simple/academy-py/" >&2; exit 1; fi
     p=""; for a in "$@"; do [ "$p" = --python ] && mkdir -p "${a%/bin/python}/lib" && : > "${a%/bin/python}/lib/academy-new"; p="$a"; done;;
@@ -77,20 +79,24 @@ def _home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     return home, {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin", "HPCB_PY": "/nonexistent"}
 
 
-def _as_0_1_36_left_it(home: Path) -> Path:
-    """A facility home as 0.1.36 left it: a WORKING venv (a real directory, its package, an empty `.ready`), an older
-    node program, and the home's lay-down marker `laid` (every facility pool block's steward waits for it, then execs
-    venv/bin/python: stewards.snippet(wait=True))."""
+def _as_an_older_version_left_it(home: Path) -> tuple[Path, Path]:
+    """A facility home as an older version left it: a WORKING venv (its build `venv-0`, the link to it, its package, a
+    marker that names no build), an older node program, and the home's lay-down marker `laid` (every facility pool
+    block's steward waits for it, then runs `node-python`: stewards.snippet(wait=True)). The home's directory, and its
+    architecture's within it."""
     d = home / NH
-    (d / "venv" / "lib").mkdir(parents=True)
-    (d / "venv" / "lib" / "academy-old").write_text("")
-    (d / "venv" / ".ready").write_text("")
+    a = d / ARCH
+    (a / "venv-0" / "lib").mkdir(parents=True)
+    (a / "venv-0" / "lib" / "academy-old").write_text("")
+    (a / "venv-0" / ".ready").write_text("")
+    (a / "venv").symlink_to("venv-0")
     (d / "counterpart.py").write_text(OLDER)
     (d / stewards.LAID).write_text("")
-    return d
+    return d, a
 
 
 def _install(tmp_path: Path, env: dict[str, str]) -> str:
+    node_home.stage(Path(env["HOME"]))
     return _sh(node_install.install_cmd({"exchange": "https://exchange.example.invalid"}), env, tmp_path.resolve())
 
 
@@ -100,31 +106,31 @@ def _calls(home: Path) -> list[str]:
 
 
 def test_a_failed_rebuild_leaves_the_working_venv_and_its_node_program_as_they_were(tmp_path):
-    """The reviewer's repro, turned around: the first install of this build after 0.1.36 rebuilds (an empty marker),
+    """The reviewer's repro, turned around: the first install of this build after an older version's rebuilds,
     and PyPI is unreachable. The working venv is never touched — during the build or after — and the node program is
     not replaced, so the home's `laid` vouches for an install that is still whole and of one piece."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    d, a = _as_an_older_version_left_it(home)
     (home / ".pypi_down").write_text("")
     out = _install(tmp_path, env)
     assert "HPCB_CP_FAILED the counterpart venv" in out and "HPCB_CP_READY" not in out, out
     assert (home / "during.build").read_text().split() == ["old_venv=present", "home_laid=present"]
-    assert (d / "venv" / "lib" / "academy-old").exists() and (d / "venv" / ".ready").read_text() == ""
+    assert (a / "venv" / "lib" / "academy-old").exists() and (a / "venv" / ".ready").read_text() == ""
     assert (d / "counterpart.py").read_text() == OLDER                   # never new code on the old venv
     assert (d / stewards.LAID).exists()
 
 
 def test_a_rebuild_switches_only_once_the_new_venv_is_whole_and_keeps_the_one_before(tmp_path):
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    d, a = _as_an_older_version_left_it(home)
     out = _install(tmp_path, env)
     v = node_install.venv_dir()
     assert "HPCB_CP_READY" in out, out
     assert (home / "during.build").read_text().split() == ["old_venv=present", "home_laid=present"]
-    assert (d / "venv").is_symlink() and os.readlink(d / "venv") == v    # the switch: a link to this build
-    assert (d / "venv" / ".ready").read_text() == node_install.venv_tag() + "\n"
-    assert (d / "venv" / "lib" / "academy-new").exists()
-    assert (d / "venv-0" / "lib" / "academy-old").exists()               # the one before, kept (moved, not deleted)
+    assert os.readlink(a / "venv") == v                                  # the switch: a link to this build
+    assert (a / "venv" / ".ready").read_text() == node_install.venv_tag() + "\n"
+    assert (a / "venv" / "lib" / "academy-new").exists()
+    assert (a / "venv-0" / "lib" / "academy-old").exists()               # the one before, kept
     assert (d / "counterpart.py").read_bytes() == node_install.shipped()   # replaced only after the venv
     out = _install(tmp_path, env)
     assert "HPCB_CP_READY" in out and [c.split()[1] for c in _calls(home)] == ["venv", "pip"], out   # idempotent
@@ -139,25 +145,25 @@ def _other_build(monkeypatch, n: int) -> None:
 def test_a_further_build_prunes_all_but_the_current_one_and_the_one_before(tmp_path, monkeypatch):
     """…of the builds out of use for KEEP_BUILD_DAYS (review round 2: tests/test_steward_hardening_r2.py)."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _d, a = _as_an_older_version_left_it(home)
     _install(tmp_path, env)
     first = node_install.venv_dir()
     t = time.time() - (node_install.KEEP_BUILD_DAYS + 1) * 86400
-    os.utime(d / "venv-0" / ".ready", (t, t))                           # out of use a week and a day
+    os.utime(a / "venv-0" / ".ready", (t, t))                           # out of use a week and a day
     _other_build(monkeypatch, 1)
     out = _install(tmp_path, env)
     second = node_install.venv_dir()
     assert "HPCB_CP_READY" in out and second != first, out
-    assert os.readlink(d / "venv") == second and (d / first / ".ready").exists()   # the one before: kept
-    assert not (d / "venv-0").exists()                                    # two builds back: pruned
-    assert sorted(p.name for p in d.glob("venv-*")) == sorted([first, second])
+    assert os.readlink(a / "venv") == second and (a / first / ".ready").exists()   # the one before: kept
+    assert not (a / "venv-0").exists()                                    # two builds back: pruned
+    assert sorted(p.name for p in a.glob("venv-*")) == sorted([first, second])
 
 
 def test_two_builds_taking_turns_on_one_home_switch_and_build_nothing(tmp_path, monkeypatch):
     """Two server versions sharing a facility home (the reviewer's P6): each install switches the link to its own
     build, which is still there, and builds nothing — neither deletes the other's venv."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _d, a = _as_an_older_version_left_it(home)
     _install(tmp_path, env)
     first, real = node_install.venv_dir(), node_install.constraints
     _other_build(monkeypatch, 1)
@@ -166,21 +172,21 @@ def test_two_builds_taking_turns_on_one_home_switch_and_build_nothing(tmp_path, 
     for want, build in ((first, real), (second, node_install.constraints), (first, real)):
         monkeypatch.setattr(node_install, "constraints", build)
         assert "HPCB_CP_READY" in _install(tmp_path, env)
-        assert os.readlink(d / "venv") == want and len(_calls(home)) == n    # switched; nothing built
+        assert os.readlink(a / "venv") == want and len(_calls(home)) == n    # switched; nothing built
 
 
 def test_a_build_cut_short_is_built_again_while_the_current_one_stays(tmp_path):
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _d, a = _as_an_older_version_left_it(home)
     v = node_install.venv_dir()
-    (d / v / "bin").mkdir(parents=True)
-    (d / v / "half-built").write_text("")                                # no `.ready`: an idle release cut it short
+    (a / v / "bin").mkdir(parents=True)
+    (a / v / "half-built").write_text("")                                # no `.ready`: an idle release cut it short
     (home / ".pypi_down").write_text("")
     assert "HPCB_CP_FAILED" in _install(tmp_path, env)
-    assert not (d / "venv").is_symlink() and (d / "venv" / "lib" / "academy-old").exists()
+    assert os.readlink(a / "venv") == "venv-0" and (a / "venv" / "lib" / "academy-old").exists()
     (home / ".pypi_down").unlink()
     assert "HPCB_CP_READY" in _install(tmp_path, env)
-    assert os.readlink(d / "venv") == v and not (d / v / "half-built").exists()
+    assert os.readlink(a / "venv") == v and not (a / v / "half-built").exists()
 
 
 def test_a_running_steward_keeps_its_own_builds_files_after_a_switch(tmp_path):
@@ -293,7 +299,7 @@ def test_profile_py_copies_the_constraints_from_the_package_and_no_profile_holds
 def test_the_fake_mep_profiles_boot_build_marks_the_venv_as_the_install_reads_it(tmp_path):
     """The profile's setup.d/login-stewards.sh, sourced as its entrypoint sources it (root, `set -euo pipefail`), with a
     made-up mapped user and a stub uv, in the Linux image, offline: its venv's marker is venv_tag()'s, and the
-    product's own install after it, as that user, builds nothing (no uv call)."""
+    product's own install after it (its files uploaded), as that user, builds nothing (no uv call)."""
     root = tmp_path.resolve()
     merged = _merged(root)
     (root / "uv").write_text("#!/bin/sh\nprintf '%s\\n' \"uv $*\" >> /tmp/uv.calls\ncase \"$1\" in venv) mkdir -p "
@@ -301,10 +307,13 @@ def test_the_fake_mep_profiles_boot_build_marks_the_venv_as_the_install_reads_it
                              "esac\nexit 0\n")
     (root / "uv").chmod(0o755)
     (root / "install.sh").write_text(node_install.install_cmd({"exchange": "https://exchange.example.invalid"}))
+    (root / "uploaded").mkdir()
+    node_home.stage(root / "uploaded")
     inner = (f"set -euo pipefail; useradd -m hpcbmep; : > /tmp/uv.calls; chmod 666 /tmp/uv.calls; "
              f". /etc/hpcb/profile/setup.d/login-stewards.sh; wait; "
-             f"echo \"MARKER=$(cat /home/hpcbmep/.hpc-bridge/counterpart/venv/.ready)\"; "
+             f"echo \"MARKER=$(cat /home/hpcbmep/.hpc-bridge/counterpart/$(uname -m)/venv/.ready)\"; "
              f"echo \"BOOT=$(wc -l < /tmp/uv.calls)\"; : > /tmp/uv.calls; "
+             f"cp -R {root}/uploaded/{NH}/staged /home/hpcbmep/{NH}/; chown -R hpcbmep /home/hpcbmep/{NH}/staged; "
              f"su - hpcbmep -c 'bash {root}/install.sh' | tail -1; echo \"AFTER=$(wc -l < /tmp/uv.calls)\"")
     p = subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{root}:{root}:ro",
                         "-v", f"{merged}:/etc/hpcb/profile:ro", "-v", f"{root}/uv:/usr/local/bin/uv:ro",
