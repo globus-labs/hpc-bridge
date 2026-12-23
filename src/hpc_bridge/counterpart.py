@@ -97,6 +97,8 @@ DEADLINE_MARGIN_S = 0.25  # a wait that would end within this of the deadline gi
 IDLE_SCAN_S = 5.0         # a node that may stop for idleness counts what its commands detached this often (`_idle`)
 RESULT_MAX_BYTES = 4_000_000   # a command's output kept in a file (`result`) is its last this many bytes, a stream
 RESULT_NAME_BYTES = 250   # the file's name, at most (a filesystem's 255, less `.err`)
+RESULT_DEPTH = 64         # …and the directories its path may name
+RESULT_SETTLE_S = 1.0     # what a command left in its process group is waited for this long before the file is written
 IDLE_CANCEL_S = 60.0      # and its job, if it is still there this long after it stopped, is cancelled (> SHUTDOWN_S)
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
@@ -188,10 +190,21 @@ class _Command:
         self.killed = False
         self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
 
+    def live(self) -> bool:
+        """Whether its process group still has a process."""
+        if not self.gone:
+            self.proc.poll()
+            try:
+                os.killpg(self.proc.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                self.gone = True
+        return not self.gone
+
 
 class Scan(NamedTuple):
-    pids: list[int]   # carrying the marker, outside the live groups
-    unread: int       # this user's processes not read in time: unknown
+    pids: list[int]    # carrying the marker, outside the live groups
+    unread: int        # this user's processes not read in time: unknown
+    refused: int = 0   # …and those the node was refused, which may be a command's all the same (`Node._carries`)
 
 
 def read_environ(path: str) -> bytes:
@@ -199,9 +212,11 @@ def read_environ(path: str) -> bytes:
         return fh.read()
 
 
-def _pgrp(proc: str, pid: int) -> int:
+def _stat(proc: str, pid: int) -> list[str]:
+    """/proc/<pid>/stat from its third field on: its state, its parent, its group… (its name, before them, may hold
+    anything)."""
     with open(f"{proc}/{pid}/stat") as fh:
-        return int(fh.read().rsplit(")", 1)[1].split()[2])
+        return fh.read().rsplit(")", 1)[1].split()
 
 
 def make_dirs(path: str) -> None:
@@ -214,10 +229,10 @@ def make_dirs(path: str) -> None:
 
 def keep_output(src: str, dest: str) -> dict[str, Any]:
     """The output file `src` kept at `dest`: whole, or its last RESULT_MAX_BYTES (`truncated`). It is written 0600
-    under another name beside it, synced, then renamed, so a file at `dest` is complete and durable. Answers its
-    `size` and `sha256`, or an `error` and nothing left there: an errno's name (a full disk: ENOSPC), `outside` (a link
-    now stands in `dest`'s directory path, which had none when it was checked) or `exists` (something is there: never
-    written over)."""
+    under another name beside it, synced, then put in place (`_put`), so a file at `dest` is complete and durable.
+    Answers its `size` and `sha256`, or an `error` and nothing left there: an errno's name (a full disk: ENOSPC),
+    `outside` (a link now stands in `dest`'s directory path, which had none when it was checked) or `exists` (something
+    is there: never written over)."""
     parent = os.path.dirname(dest)
     new = os.path.join(parent, f".hpcb-{uuid.uuid4().hex}")
     if os.path.realpath(parent) != parent:
@@ -234,10 +249,9 @@ def keep_output(src: str, dest: str) -> dict[str, Any]:
                 left -= len(block)
             out.flush()
             os.fsync(out.fileno())
-        if os.path.lexists(dest):
-            return {"error": "exists"}
-        os.replace(new, dest)
-        _sync_dir(parent)
+        _put(new, dest)
+    except FileExistsError:
+        return {"error": "exists"}
     except OSError as exc:
         return {"error": _errname(exc)}
     finally:
@@ -246,14 +260,25 @@ def keep_output(src: str, dest: str) -> dict[str, Any]:
     return {"size": size - left, "sha256": sha.hexdigest(), "truncated": size < whole}
 
 
-def _sync_dir(path: str) -> None:
-    """A rename in `path` made durable, where the filesystem syncs directories at all."""
-    fd = os.open(path, os.O_RDONLY)
+def _put(new: str, dest: str) -> None:
+    """The file `new` put at `dest`, in the same directory, durably. Never over what is there, another node's file that
+    came meanwhile included (FileExistsError): a hard link, which the filesystem makes only where there is nothing.
+    Where it makes none, a look and a rename. Any error leaves nothing of it there."""
+    fd = os.open(os.path.dirname(dest), os.O_RDONLY)   # first: nothing is put where it could not be synced
     try:
-        os.fsync(fd)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
-            raise
+        try:
+            os.link(new, dest)
+        except OSError as exc:
+            if not os.path.lexists(dest):
+                os.replace(new, dest)
+            elif not os.path.samestat(os.lstat(new), os.lstat(dest)):   # (the same: NFS asked twice for one link)
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST)) from exc
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):   # (no directory is synced there)
+                os.unlink(dest)
+                raise
     finally:
         os.close(fd)
 
@@ -342,14 +367,16 @@ class Node:
                 "swarm": self.swarm_id, "node": self.node, **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
 
     def _record(self) -> None:
-        """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
+        """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it. Once it
+        has stopped for idleness, that too (`ended`): why the job ended, for a reader that asks when it is over."""
+        ended = {"ended": "idle"} if self.winding is not None and self.winding[0] == "idle" else {}
         try:
             d = os.path.join(self.dir, "counterparts")
             os.makedirs(d, exist_ok=True)
             path = os.path.join(d, f"node{self.node}.json")
             with open(path + ".new", "w") as fh:
                 fh.write(json.dumps({"node": self.node, "host": self.host, "counterpart": self.id,
-                                     "lead": self.lead, "began": self.began}) + "\n")
+                                     "lead": self.lead, "began": self.began, **ended}) + "\n")
             os.replace(path + ".new", path)
         except OSError:
             pass
@@ -383,11 +410,12 @@ class Node:
     def _place(self, asked: Any, separate: bool) -> Place | str:
         """Where a `run`'s `result` is: relative to the job's directory, or absolute, under it or the scratch root the
         server named, once every link is followed. Its directory is made (0700). Else why not: `invalid` (no path, a
-        `..`, a `~` or `$` nothing here expands), `outside`, `exists` (something is there: never written over) or
-        `unwritable`. Never with the lock held: a shared filesystem may block."""
+        `..`, a `~` or `$` nothing here expands, a name too long, more than RESULT_DEPTH directories), `outside`,
+        `exists` (something is there: never written over) or `unwritable`. Never with the lock held: a shared
+        filesystem may block."""
         name = asked.rsplit("/", 1)[-1] if isinstance(asked, str) else ""
         if (name in ("", ".") or ".." in asked.split("/") or "\0" in asked or asked[0] in "~$"
-                or len(os.fsencode(name)) > RESULT_NAME_BYTES):
+                or len(os.fsencode(name)) > RESULT_NAME_BYTES or asked.count("/") > RESULT_DEPTH):
             return "invalid"
         path = os.path.normpath(os.path.join(self.dir, asked))
         real = os.path.realpath(os.path.dirname(path))
@@ -398,7 +426,7 @@ class Node:
             make_dirs(real)
         except OSError:
             return "unwritable"
-        if not (os.path.isdir(real) and os.access(real, os.W_OK | os.X_OK)):
+        if not (os.path.isdir(real) and os.access(real, os.R_OK | os.W_OK | os.X_OK)):   # (read: to sync it, `_put`)
             return "unwritable"
         place = Place(path, os.path.join(real, name))
         if os.path.lexists(place.real) or (separate and os.path.lexists(place.real + ".err")):
@@ -456,15 +484,20 @@ class Node:
 
     @staticmethod
     def _keep(c: _Command) -> None:
-        """The command's full output kept where its `run` asked, once it has ended (a killed one's so far). A thread
+        """The command's full output kept where its `run` asked, once it has ended (a killed one's so far). What it left
+        in its process group — a filter its output goes through, which ends just after it — has RESULT_SETTLE_S to end
+        too; past that the file is written all the same and marked `open`: they may still write to the output. A thread
         of its own: it blocks on the command, then on the shared filesystem."""
         c.proc.wait()
+        end = time.monotonic() + RESULT_SETTLE_S
+        while (left := c.live()) and time.monotonic() < end:
+            time.sleep(0.05)
         for k, (src, place) in c.keep.items():
             try:
                 said = keep_output(src, place.real)
             except Exception as exc:  # noqa: BLE001 - said, whatever it is
                 said = {"error": type(exc).__name__}
-            c.kept[k] = {"path": place.path, **said}
+            c.kept[k] = {"path": place.path, **said, **({"open": True} if left and "error" not in said else {})}
         c.over.set()
 
     def _wrapper(self, sd: str, cmd_file: str) -> str:
@@ -533,18 +566,7 @@ class Node:
     def _groups(self, session: str | None = None) -> list[_Command]:
         """The commands (of `session`, or every one) whose process group still has a process. A group once seen gone
         is never probed again: its pid may since be another process's."""
-        live = []
-        for c in self.commands.values():
-            if c.gone or (session is not None and c.session != session):
-                continue
-            c.proc.poll()
-            try:
-                os.killpg(c.proc.pid, 0)
-            except (ProcessLookupError, PermissionError):
-                c.gone = True
-                continue
-            live.append(c)
-        return live
+        return [c for c in self.commands.values() if (session is None or c.session == session) and c.live()]
 
     def _marked(self, session: str | None = None, groups: set[int] | None = None) -> Scan:
         """The processes carrying this counterpart's marker (of `session`) outside its commands' live groups: what a
@@ -559,7 +581,7 @@ class Node:
         try:
             pids = sorted(int(p) for p in os.listdir(self.proc) if p.isdigit())
         except OSError:
-            return Scan([], 0)
+            return Scan([], 0, int(os.path.isdir(self.proc)))   # there, and not to be read: anything may run
         with self._stuck_lock:
             stuck = {p for p in pids if p in self._stuck}
         me, uid = os.getpid(), os.getuid()
@@ -577,13 +599,24 @@ class Node:
         except OSError:
             return False
 
-    def _carries(self, pid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool:
+    def _carries(self, pid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool | None:
+        """Whether process `pid`, outside `groups`, carries the marker. None: it may, but the node was refused it (a
+        program its user may run and not read; no descriptor left), and it started after the node did, as every
+        command's processes do. One from before it — the user's own login helper, `(sd-pam)` — is none, and neither is
+        one that is gone, or over and not reaped yet."""
+        stat: list[str] = []
         try:
-            if _pgrp(self.proc, pid) in groups:
+            stat = _stat(self.proc, pid)
+            if stat[0] in "ZX" or int(stat[2]) in groups:
                 return False
             return any(carries(e) for e in self.read_environ(f"{self.proc}/{pid}/environ").split(b"\0"))
-        except (OSError, ValueError, IndexError):
+        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
             return False
+        except OSError:
+            try:
+                return None if int(stat[19]) >= int(_stat(self.proc, os.getpid())[19]) else False
+            except (OSError, ValueError, IndexError):   # when either started is not known
+                return None
 
     def _scan(self, todo: list[int], groups: set[int], carries: Callable[[bytes], bool], skipped: int) -> Scan:
         """`todo` read in a daemon thread, waited on SCAN_S at most; the rest, and `skipped`, are unread. A read still
@@ -592,6 +625,7 @@ class Node:
         done = [0]
         at: list[int | None] = [None]       # the pid being read
         blocked: list[int | None] = [None]  # the pid left blocked
+        refused = [0]
         over = threading.Event()
         guard = threading.Lock()
 
@@ -601,7 +635,7 @@ class Node:
                     return
                 with guard:
                     at[0] = pid
-                hit = False
+                hit: bool | None = False
                 try:
                     hit = self._carries(pid, groups, carries)
                 finally:
@@ -610,6 +644,7 @@ class Node:
                         done[0] += 1
                         if hit:
                             found.append(pid)
+                        refused[0] += hit is None
                         if blocked[0] == pid:
                             with self._stuck_lock:
                                 self._stuck.discard(pid)
@@ -623,7 +658,7 @@ class Node:
                 blocked[0] = at[0]
                 with self._stuck_lock:
                     self._stuck.add(at[0])
-            return Scan(list(found), len(todo) - done[0] + skipped)
+            return Scan(list(found), len(todo) - done[0] + skipped, refused[0])
 
     def _signal(self, sig: int, session: str | None = None) -> int:
         """The live groups signalled, under the lock (what they detached: `_signal_marked`)."""
@@ -679,7 +714,9 @@ class Node:
         return self.work()[0]
 
     def work(self) -> tuple[int, int]:
-        """(live groups + what they detached, the processes not read in time: unknown). Never with the lock held."""
+        """(live groups + what they detached, the processes not read in time: unknown). Never with the lock held. Those
+        it was refused are not said: nothing tells them from another job's, and hpc-bridge would hold the node for them
+        (`_idle`, which would end the job over them, counts them)."""
         with self._lock:
             groups = {c.proc.pid for c in self._groups()}
         scan = self._marked(None, groups)
@@ -724,18 +761,22 @@ class Node:
 
     def _idle(self, t: float) -> bool:
         """Whether no command has run here for `idle_s`: since its start, or since the last one ended (its output kept
-        where it asked), what they detached counted with them (`work`; seen every IDLE_SCAN_S, so to within that). A
-        process not read in time (`unread`) may be a command's: no sign of idleness. Only the lead asks: no other node
-        can end the job, and it sees its own node's commands only, so a job of several nodes is given `idle_s` only
-        where the lead runs them all (`swarm_sched.job_script`): an srun or mpiexec that waits for its ranks is work
-        here, a process left behind on another node is not. Never with the lock held."""
+        where it asked), what they detached counted with them (`_marked`; seen every IDLE_SCAN_S, so to within that). A
+        process not read, in time or at all (`Scan`), may be a command's: no sign of idleness, and neither is a look
+        the node could not take (no thread to be had). Only the lead asks: no other node can end the job, and it sees
+        its own node's commands only, so a job of several nodes is given `idle_s` only where the lead runs them all
+        (`swarm_sched.job_script`): an srun or mpiexec that waits for its ranks is work here, a process left behind on
+        another node is not. Never with the lock held."""
         if not self.idle_s or not self.lead or self.stopped or self.winding is not None:
             return False
         with self._lock:
             busy = bool(self._groups()) or not all(c.over.is_set() for c in self.commands.values())
         if not busy and (t - self._looked >= IDLE_SCAN_S or t - self._busy_at >= self.idle_s):
             self._looked = t
-            busy = any(self.work())
+            try:
+                busy = any(self._marked())   # any of the three
+            except RuntimeError:
+                busy = True
         with self._lock:
             if busy:
                 self._busy_at = max(self._busy_at, t)
@@ -3231,7 +3272,7 @@ def keep_time(node: Node) -> None:
     credential. A tick that raises ends the node, as its Runtime ending does. Once the node has stopped, the process
     ends within SHUTDOWN_S: the exchange calls of its agent's shutdown, retried a minute when the exchange is down,
     never hold the job. A node that stopped for idleness has its own job cancelled too, should it still be there
-    (`cancel_if_left`)."""
+    (`cancel_if_left`), and says why it ended in the job's directory (`Node._record`): last, as that write may block."""
     try:
         while not node.stopped:
             node.tick()
@@ -3243,6 +3284,7 @@ def keep_time(node: Node) -> None:
         exit_within(SHUTDOWN_S)
         if node.winding is not None and node.winding[0] == "idle":
             cancel_if_left(node.scheduler, node.native)
+            node._record()
 
 
 async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, name: str, *,

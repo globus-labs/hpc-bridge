@@ -87,8 +87,11 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   - Its full output may go to a file (`run(result=<path>)`: `result` in `poll`, with its size and sha256, or why it
     could not be written), under the job's directory or the scratch root (`--scratch`), up to the last 4 MB of each
     stream. `node_install.read_result` reads it back, checked. `poll` alone answers the last 8,000 characters, which
-    cut the result lines of a large campaign chunk.
-  - A job may give its allocation back once no command has run for a while (`--idle-s`).
+    cut the result lines of a large campaign chunk. `open` says that processes the command left in the background could
+    still write when the file was made. Of two nodes that write one path, the second is told `exists`.
+  - A job may give its allocation back once no command has run for a while (`--idle-s`). A process the node cannot read
+    counts as work, unless it is older than the node program. A job that ended for idleness has `"ended": "idle"` in
+    `counterparts/node0.json`, in its directory.
   - A job on a share of a node reports only its own GPUs (`--no-whole-node`).
   - A job of several nodes that one agent holds may have one shell, the lead's (`--lead-only`).
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at

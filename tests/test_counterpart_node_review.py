@@ -11,10 +11,12 @@
 (8) a command that asks for it (`separate`) keeps its stdout and stderr apart; one that does not has one stream, and
     `poll` the fields it always had;
 (9) a node told to (`idle_s`) gives the job's allocation back once no command has run for that long, and cancels its
-    own job if the job is still there a short while later;
+    own job if the job is still there a short while later. Work it may not read is no sign of idleness, and why it
+    ended stays in the job's directory;
 (10) a command that asks for it (`result`) has its full output in a file on the shared filesystem by the time `poll`
-    says it ended: whole or marked cut, 0600, its size and sha256 said; a path outside the job's directory and the
-    scratch root is refused, and a file that could not be written is said.
+    says it ended: whole or marked cut, 0600, its size and sha256 said, and `open` where its own background processes
+    may still write; a path outside the job's directory and the scratch root is refused, a file that could not be
+    written is said and leaves nothing there, and one path holds one command's output, whichever nodes write it.
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`). Synthetic ids and values only.
@@ -23,8 +25,10 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -306,11 +310,11 @@ def _idle_node(tmp_path: Path, **kw) -> tuple[cp.Node, Clock]:
     return n, clock
 
 
-def _detached(n: cp.Node, pid: int = 4_100_001) -> Path:
+def _detached(n: cp.Node, pid: int = 4_100_001, start: int = 1, state: str = "S") -> Path:
     """A process one of its commands detached, in the /proc under tmp (a made-up pid: read, never signalled)."""
     d = Path(n.proc) / str(pid)
     d.mkdir()
-    (d / "stat").write_text(f"{pid} (sleep) S 1 {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
+    (d / "stat").write_text(f"{pid} (sleep) {state} 1 {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0\n")
     (d / "environ").write_bytes(f"{cp.WORK_MARKER}={n.id}/s1".encode() + b"\0")
     return d
 
@@ -367,19 +371,79 @@ def test_a_process_that_cannot_be_read_is_no_sign_of_idleness(tmp_path, monkeypa
     assert not _later(n, clock, 300, step=100)
 
 
+@pytest.mark.parametrize(("err", "start", "state", "holds"), [
+    (errno.EACCES, 101, "S", True),             # a program that may be run but not read, started by a command
+    (errno.EIO, 101, "S", True),
+    (errno.EACCES, 99, "S", False),             # from before the node program: the user's own login helper, `(sd-pam)`
+    (errno.EACCES, 101, "Z", False),            # over, and not reaped: its environment is no longer its user's to read
+    (errno.ENOENT, 101, "S", False), (errno.ESRCH, 101, "S", False)])     # gone since the listing
+def test_only_a_process_that_is_gone_or_older_than_the_node_is_no_work_of_its_commands(tmp_path, err, start, state,
+                                                                                        holds):
+    """What refuses to be read may be a command's detached work, so the job does not end over it."""
+    n, clock = _idle_node(tmp_path)
+    _detached(n, os.getpid(), start=100)        # the node program itself
+    _detached(n, start=start, state=state)
+
+    def refused(path: str) -> bytes:
+        raise OSError(err, os.strerror(err), path)
+
+    n.read_environ = refused
+    assert _later(n, clock, 3000, step=100) is holds
+    st = n.act("status", {})                    # what hpc-bridge counts as a node's work is only what it always was
+    assert (st["running"], st["unread"]) == (0, 0)
+
+
+def test_a_node_with_no_descriptor_or_thread_left_to_look_with_is_not_idle(tmp_path, monkeypatch):
+    def out(what):
+        def fails(*a, **kw):
+            raise what
+        return fails
+
+    no_descriptor = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+    n, clock = _idle_node(tmp_path)
+    _detached(n)
+    for target, name, exc in ((cp, "open", no_descriptor), (cp.os, "listdir", no_descriptor),
+                              (cp.threading.Thread, "start", RuntimeError("can't start new thread"))):
+        with monkeypatch.context() as m:
+            m.setattr(target, name, out(exc), raising=False)
+            assert _later(n, clock, 3000, step=100), name
+    n.proc = str(tmp_path / "no-proc")          # a system that has none: nothing detached is ever seen there
+    assert not _later(n, clock, 700, step=100)
+
+
+@pytest.mark.skipif(not LINUX or os.geteuid() == 0, reason="the kernel refuses a /proc read (Linux; never to root)")
+def test_a_real_process_that_may_not_be_read_is_counted_until_it_is_over(tmp_path):
+    n, _ = _idle_node(tmp_path)
+    n.proc = "/proc"
+    p = subprocess.Popen([sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
+                          "print('up', flush=True); time.sleep(60)"], stdout=subprocess.PIPE, start_new_session=True)
+    try:                                        # (4: PR_SET_DUMPABLE, off: as for a program its user may not read)
+        assert p.stdout is not None and p.stdout.readline() == b"up\n"
+        with pytest.raises(PermissionError):
+            cp.read_environ(f"/proc/{p.pid}/environ")
+        assert n._carries(p.pid, set(), lambda e: True) is None and n._marked().refused >= 1
+    finally:
+        p.kill()
+    until = time.monotonic() + 20
+    while cp._stat("/proc", p.pid)[0] != "Z" and time.monotonic() < until:       # killed, not reaped yet
+        time.sleep(0.02)
+    assert n._carries(p.pid, set(), lambda e: True) is False
+    p.wait()
+
+
 def test_a_command_that_comes_as_the_node_looks_is_run_and_the_node_stays(tmp_path):
     n, clock = _idle_node(tmp_path)
-    work, came = n.work, []
+    marked, came = n._marked, []
 
-    def look() -> tuple[int, int]:
-        got = work()
+    def look(*a) -> cp.Scan:
+        got = marked(*a)
         came.append(n.act("run", {"session": "s1", "command": "echo just in time"}))
         return got
 
     clock.t += 600
-    n.work = look                               # type: ignore[method-assign]
+    n._marked = look                            # type: ignore[method-assign]
     n.tick()
-    n.work = work                               # type: ignore[method-assign]
+    n._marked = marked                          # type: ignore[method-assign]
     assert not n.stopped and _done(n, came[0]["ticket"])["tail"] == "just in time\n"
 
 
@@ -442,6 +506,23 @@ def test_an_idle_job_still_there_a_short_while_later_is_cancelled_by_its_own_id(
         os.killpg(pids[0], 9)                   # as the scheduler does when the job ends
     time.sleep(2.5)
     assert (said.read_text().splitlines() if said.exists() else []) == [f"qdel {i}" for i in calls]
+
+
+@pytest.mark.parametrize("why", ["idle", "deadline"])
+def test_a_job_that_ended_for_idleness_says_so_in_its_directory(tmp_path, monkeypatch, why):
+    """`winding` is `idle` only as the node stops, so hardly any call can read it; any other end is said as before."""
+    monkeypatch.setattr(cp, "exit_within", lambda s: None)
+    monkeypatch.setattr(cp, "cancel_if_left", lambda *a: None)
+    n, clock = _idle_node(tmp_path, grace_s=0.0)
+    n.announce()
+    record = tmp_path / "job" / "counterparts" / "node1.json"
+    was = json.loads(record.read_text())
+    if why == "deadline":
+        n.deadline = clock.t + 1
+    clock.t += 600
+    cp.keep_time(n)
+    assert n.stopped and n.winding is not None and n.winding[0] == why
+    assert json.loads(record.read_text()) == {**was, **({"ended": "idle"} if why == "idle" else {})}
 
 
 # ---- (10) a command's full output in a file --------------------------------------------------------------------------
@@ -512,7 +593,9 @@ def test_a_file_is_named_as_the_job_knows_its_directory_not_by_where_a_link_ther
     ("a\0b", "invalid"), ("~/x", "invalid"), ("$HOME/x", "invalid"), (7, "invalid"), (["x"], "invalid"),
     ("n" * 300, "invalid"), ("/tmp/elsewhere", "outside"), ("{job}-other/x", "outside"), ("link/x", "outside"),
     ("link/new/x", "outside"), ("dangling/x", "outside"), ("there", "exists"), ("to-file", "exists"),
-    ("dir", "exists"), ("there/x", "unwritable"), ("ro/x", "unwritable"), ("ro/new/x", "unwritable")])
+    ("dir", "exists"), ("there/x", "unwritable"), ("ro/x", "unwritable"), ("ro/new/x", "unwritable"),
+    ("unlisted/x", "unwritable"), pytest.param("d/" * 65 + "x", "invalid", id="deep"),
+    pytest.param("d/" * 3000 + "x", "invalid", id="very-deep")])
 def test_a_path_the_node_may_not_write_is_refused_and_nothing_runs(tmp_path, asked, why):
     n = _node(tmp_path)
     job, away = tmp_path / "job", tmp_path / "away"
@@ -523,11 +606,13 @@ def test_a_path_the_node_may_not_write_is_refused_and_nothing_runs(tmp_path, ask
     (job / "to-file").symlink_to(away / "f")                  # a link where the file would go, its target not there
     (job / "dir").mkdir()
     (job / "ro").mkdir(mode=0o500)
+    (job / "unlisted").mkdir(mode=0o300)                      # the file could not be made durable there
     if why == "unwritable" and os.getuid() == 0:
         pytest.skip("root writes anywhere")
     if isinstance(asked, str):
         asked = asked.replace("{job}", str(job))
     got = _asked(n, "echo RAN > ran", asked)
+    (job / "unlisted").chmod(0o700)                           # (pytest is to remove it)
     assert (got.pop("refused"), got.pop("why"), got.pop("path")) == ("result_path", why, str(asked)[:300]) and not got
     assert not n.commands and not (job / "ran").exists()
     assert not list(away.iterdir()) and not (tmp_path / "not-there").exists() and (job / "there").read_text() == "mine"
@@ -582,6 +667,102 @@ def test_a_file_that_could_not_be_written_is_said_and_leaves_nothing_at_its_path
     assert got["result"] == {"path": f"{job}/out/r", "error": errno.errorcode[err]}
     assert got["stderr_result"] == {"path": f"{job}/out/r.err", "error": errno.errorcode[err]}
     assert _left(tmp_path / "job" / "out") == []
+
+
+@pytest.mark.parametrize("err", [errno.EIO, errno.EINVAL])
+def test_a_directory_that_cannot_be_synced_leaves_no_file_unless_none_there_can_be(tmp_path, monkeypatch, err):
+    """An error says nothing was kept, so nothing is there. EINVAL: a filesystem that syncs no directory."""
+    n = _node(tmp_path)
+    fsync = os.fsync
+
+    def no_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(err, os.strerror(err))
+        fsync(fd)
+
+    monkeypatch.setattr(cp.os, "fsync", no_directory)
+    got = _done(n, _asked(n, "echo out", "out/r")["ticket"])
+    kept = tmp_path / "job" / "out" / "r"
+    if err == errno.EIO:
+        assert got["result"] == {"path": str(kept), "error": "EIO"} and _left(kept.parent) == []
+    else:
+        assert got["result"] == _says(kept)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens any directory")
+def test_a_directory_that_can_no_longer_be_opened_has_no_file_put_in_it(tmp_path):
+    n = _node(tmp_path)
+    out = tmp_path / "job" / "out"
+    got = _done(n, _asked(n, "chmod 300 out", "out/r")["ticket"])
+    out.chmod(0o700)
+    assert got["result"] == {"path": f"{out}/r", "error": "EACCES"} and _left(out) == []
+
+
+def _output(tmp_path: Path, name: str) -> str:
+    (tmp_path / name).write_text(f"{name}\n")
+    return str(tmp_path / name)
+
+
+def test_of_two_nodes_that_write_one_path_the_second_is_told_and_the_first_ones_file_stands(tmp_path, monkeypatch):
+    dest = tmp_path / "r"
+    first: list[dict] = []
+
+    def after_the_other(put):
+        def puts(new, at, **kw):                # the other node's file is put there just before this one's
+            monkeypatch.undo()
+            first.append(cp.keep_output(_output(tmp_path, "first"), str(dest)))
+            return put(new, at, **kw)
+        return puts
+
+    for name in ("link", "replace"):
+        monkeypatch.setattr(cp.os, name, after_the_other(getattr(os, name)))
+    second = cp.keep_output(_output(tmp_path, "second"), str(dest))
+    assert "error" not in first[0] and second == {"error": "exists"}
+    assert dest.read_text() == "first\n" and _left(tmp_path) == ["first", "r", "second"]
+
+
+@pytest.mark.parametrize("err", [errno.EPERM, errno.EOPNOTSUPP])
+def test_a_filesystem_with_no_hard_links_keeps_a_file_all_the_same(tmp_path, monkeypatch, err):
+    def none(*a, **kw):
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(cp.os, "link", none)
+    dest = tmp_path / "r"
+    assert "error" not in cp.keep_output(_output(tmp_path, "first"), str(dest))
+    assert cp.keep_output(_output(tmp_path, "second"), str(dest)) == {"error": "exists"}
+    assert dest.read_text() == "first\n" and _left(tmp_path) == ["first", "r", "second"]
+
+
+def test_a_link_that_was_made_though_it_says_the_file_exists_is_the_nodes_own(tmp_path, monkeypatch):
+    """An NFS client that lost the answer asks again, and hears of the link it made itself."""
+    link = os.link
+
+    def twice(new, dest):
+        link(new, dest)
+        link(new, dest)
+
+    monkeypatch.setattr(cp.os, "link", twice)
+    got = cp.keep_output(_output(tmp_path, "first"), str(tmp_path / "r"))
+    assert "error" not in got and (tmp_path / "r").read_text() == "first\n" and _left(tmp_path) == ["first", "r"]
+
+
+def test_a_file_whose_commands_background_processes_may_still_write_says_so(tmp_path):
+    n = _node(tmp_path)
+    try:
+        got = _done(n, _asked(n, "(sleep 30; echo late) & echo now", "r", separate=True)["ticket"])
+        assert (got["state"], got["rc"]) == ("exited", 0)
+        for field, name in (("result", "r"), ("stderr_result", "r.err")):
+            assert got[field] == {**_says(tmp_path / "job" / name), "open": True}
+        assert (tmp_path / "job" / "r").read_text() == "now\n"
+    finally:
+        n.stop_now()
+
+
+def test_a_filter_of_the_output_that_ends_just_after_its_command_is_waited_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, "RESULT_SETTLE_S", 20.0, raising=False)
+    n = _node(tmp_path)
+    got = _done(n, _asked(n, "exec > >(sleep 0.5; tr a-z A-Z); echo words", "r")["ticket"])
+    assert (tmp_path / "job" / "r").read_text() == "WORDS\n" and got["result"] == _says(tmp_path / "job" / "r")
 
 
 @pytest.mark.parametrize(("command", "error"), [

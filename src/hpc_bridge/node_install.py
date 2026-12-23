@@ -399,8 +399,10 @@ def result_file(path: str, size: int, sha256: str, wait_s: float) -> dict[str, s
 
 async def read_result(app: AppCtx, kept: Mapping[str, Any]) -> str:
     """The text of a file a node program kept a command's output in, as its `poll` says it (`kept`: the answer's
-    `result` or `stderr_result`; one marked `truncated` is the output's end), over the free login shape. ResultUnread
-    where it was not kept, or is not there as the node said; or what the task raised, or a TimeoutError."""
+    `result` or `stderr_result`; one marked `truncated` is the output's end), over the free login shape. One marked
+    `open` is the output up to when the file was written: processes the command left in the background could still write
+    more, which is in no file. ResultUnread where it was not kept, or is not there as the node said; or what the task
+    raised, or a TimeoutError."""
     from . import warmth
 
     path = str(kept["path"])
