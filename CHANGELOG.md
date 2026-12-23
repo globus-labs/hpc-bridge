@@ -74,6 +74,20 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   one the exchange has refused, is replaced whatever its expiry. After a new Globus login, the previous login's exchange
   token is no longer written.
 - A swarm none of whose nodes could start (all `refused`) no longer makes hpc-bridge rebuild its exchange client.
+- **The node program can do what a personal block does** (consolidation Stage 10c, PR 2.2c, Gate C; vault
+  `Modules/counterpart.md`, "What a caller may ask for"). Groundwork for running personal compute on it: no tool uses
+  it yet, and a swarm's job script and answers are as before. A server may ask for each of these; an older node program
+  ignores a new argument of a call, and does not start with a new flag.
+  - A command may run in run_shell's own session, composed by the server (`run(wrapped=true)`,
+    `node_install.shell_command`): the same directory, environment and session env on either transport.
+  - Its stderr may be kept apart (`run(separate=true)`: `stderr_tail`, `stderr_truncated` in `poll`).
+  - Its full output may go to a file (`run(result=<path>)`: `result` in `poll`, with its size and sha256, or why it
+    could not be written), under the job's directory or the scratch root (`--scratch`), up to the last 4 MB of each
+    stream. `node_install.read_result` reads it back, checked. `poll` alone answers the last 8,000 characters, which
+    cut the result lines of a large campaign chunk.
+  - A job may give its allocation back once no command has run for a while (`--idle-s`).
+  - A job on a share of a node reports only its own GPUs (`--no-whole-node`).
+  - A job of several nodes that one agent holds may have one shell, the lead's (`--lead-only`).
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.
