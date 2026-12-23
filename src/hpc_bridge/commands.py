@@ -295,7 +295,7 @@ async def _ready_locked(
             else:
                 busy_cancelled, busy_stop = app.tasks[busy].client_cancelled, app.tasks[busy].stop
     if not_warm == "needs_confirmation":  # billed shape, spend not acknowledged (or its block reaped) -> don't dispatch
-        out = _needs_confirmation_outcome(app, rt)
+        out = _needs_confirmation_outcome(app, rt, agent.consent)
         out.notice = earlier.spend_lead(app, rt) + (out.notice or "")   # an earlier server's block still billing here
         return out
     if not_warm == "needs_account":  # account-required facility, no account -> don't dispatch, nothing started

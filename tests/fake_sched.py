@@ -480,7 +480,8 @@ def squeue(argv: list[str], st: dict[str, Any]) -> int:
                               ("%j", j["name"]), ("%M", _hms(el)), ("%l", _hms(j["timelimit_min"])),
                               ("%r", j["reason"]), ("%P", j["partition"]), ("%D", str(j["nodes"])),
                               ("%C", str(j.get("cpus") or _bill(j))),
-                              ("%k", j.get("comment") or "(null)"), ("%S", _sq_start(j, state))):
+                              ("%k", j.get("comment") or "(null)"), ("%S", _sq_start(j, state)),
+                              ("%o", j.get("script_path") or "(null)")):
                 line = line.replace(code, val)
             print(line)
     return 0

@@ -22,7 +22,7 @@ import time
 
 import pytest
 
-from hpc_bridge import connect, cost, scheduler_ops, server, warmth
+from hpc_bridge import connect, cost, scheduler_ops, server, spend_view, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.facility_manager import Pin
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
@@ -48,7 +48,7 @@ def _billed(monkeypatch, app: AppCtx, *, nodes: int = 4, hours: float = 1.0) -> 
 
 def _filled(app: AppCtx) -> dict:
     """What the agent reads: an answer filled at the boundary, as JSON."""
-    return json.loads(cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).model_dump_json())
+    return json.loads(spend_view.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).model_dump_json())
 
 
 # ---- D1: node-hours by default, the unit named beside the figure ---------------------------------------------------
@@ -104,8 +104,8 @@ async def test_a_re_bind_to_another_facility_says_the_factor_prices_one():
     async with app.lock:
         rebound = await connect._rebind(app, "polaris", fake_entry(id="polaris", facility_key="alcf"), FakeFacility())
     note = rebound.prior_note(same=False)
-    assert "HPC_BRIDGE_CHARGE_FACTOR" in note and "node-hours" in note, note
-    assert rebound.unit == "billing units"                       # nothing has billed here yet
+    assert "HPC_BRIDGE_CHARGE_FACTOR" in note and "no longer prices" in note, note
+    assert "billing units" in rebound.spent                      # nothing has billed here yet
 
 
 async def _pinned_warm(monkeypatch, spelling: str, *, entry=None) -> AppCtx:
@@ -144,7 +144,7 @@ async def test_a_startup_pin_and_a_connect_to_the_same_machine_are_one_facility(
         rebound = await connect._rebind(app, "anvil", fake_entry(id="anvil", facility_key="access"), FakeFacility())
     note = rebound.prior_note(same=True)
     assert not rebound.factor_ends and "another" not in note, note
-    assert rebound.unit == "billing units" and cost.spend_unit(app) == "billing units"
+    assert "billing units" in rebound.spent and cost.spend_unit(app) == "billing units"
     assert app.billed_on == {"anvil"}
 
 
@@ -367,7 +367,7 @@ def test_the_fields_say_the_unit_and_that_null_is_never_free():
     for model in (ShellOutcome, EndpointStatus, BatchStatus):
         figure = model.model_fields["session_spend"].description or ""
         unit = model.model_fields["session_spend_unit"].description or ""
-        assert "session_spend_unit" in figure and "node-hours" in figure and "NOT free" in figure, model.__name__
+        assert "session_spend_unit" in figure and "NOT free" in figure, model.__name__
         assert "every facility" in figure, model.__name__        # it survives a re-bind
         assert "node-hours" in unit and "billing units" in unit and "HPC_BRIDGE_CHARGE_FACTOR" in unit, model.__name__
         assert model(**_required(model)).session_spend_unit is None   # a missed fill: no unit claimed
@@ -379,7 +379,7 @@ def test_the_figure_never_says_a_0_means_nothing_billed():
     for model in (ShellOutcome, EndpointStatus, BatchStatus):
         figure = model.model_fields["session_spend"].description or ""
         assert "upper bound" not in figure, model.__name__
-        assert "0 = no block of ours has been seen up yet" in figure and "may already bill" in figure, model.__name__
+        assert "0 = none has yet" in figure and "may already bill" in figure, model.__name__
         unit = model.model_fields["session_spend_unit"].description or ""
         assert "one facility" in unit, model.__name__            # the factor prices one facility's node-hours
 

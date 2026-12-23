@@ -2713,6 +2713,49 @@ def test_the_release_says_a_failed_scheduler_command_never_released_none(tmp_pat
     assert _bash(cmd, env).strip() == f"release failed: {cancel} refused {first}; cancelled: {second}"
 
 
+@pytest.mark.parametrize("scheduler,query,cancel", [("slurm", "squeue", "scancel"), ("pbs", "qstat", "qdel")])
+@pytest.mark.parametrize("keep", [None, ((), (4242,))])
+def test_the_release_says_which_jobs_had_not_started(tmp_path, scheduler, query, cancel, keep):
+    """Before the line every caller reads, and only this endpoint's: one of them has billed nothing. On PBS a job that
+    has a start time has started, whatever its state is now, and its state is the attribute's own line, never another
+    one's text."""
+    from hpc_bridge.scheduler_ops import _release_cmd, _waiting_jobs
+
+    eid = "0c0c0c0c-0000-4000-8000-000000000001"
+    began = "\n    stime = Mon Jan  5 09:00:00 2026"
+    jobs = (("41", eid, "PENDING", "Q"), ("43", eid, "RUNNING", "R\n    comment = was job_state = Q"),
+            ("44", eid, "PENDING", "H"), ("45", eid, "RUNNING", f"H{began}"), ("42", "other", "PENDING", "Q"))
+    if scheduler == "slurm":
+        listed = "".join(f"{j:<30}{state:<12}/h/uep.{e}.a/x.stdout\n" for j, e, state, _ in jobs)
+    else:
+        listed = "".join(f"Job Id: {j}.pbs\n    job_state = {s}\n    Output_Path = login:/h/uep.{e}.a/x.stdout\n"
+                         for j, e, _, s in jobs)
+    env = {**_stub_scheduler(tmp_path, **{query: (listed, 0), cancel: ("", 0)}), "HOME": str(tmp_path)}
+    lines = _bash(_release_cmd(scheduler, eid, keep=keep), env).strip().splitlines()
+    dot = "" if scheduler == "slurm" else ".pbs"
+    assert _waiting_jobs(lines) == {f"41{dot}", f"44{dot}"}, lines
+    assert lines[-1] == f"released 41{dot} 43{dot} 44{dot} 45{dot}", lines
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "dash"])
+def test_the_waiting_jobs_of_a_pbs_listing_are_read_as_any_login_shell_does(tmp_path, shell):
+    """qstat -f breaks its long lines, here inside the endpoint's own directory name; and an id that would be a file
+    pattern to the shell is said as it is, whatever files are there."""
+    import os
+    import shutil
+    import subprocess
+
+    from hpc_bridge.scheduler_ops import _waiting_jobs, _waiting_sh
+
+    if not shutil.which(shell):
+        pytest.skip(f"no {shell} here")
+    (tmp_path / "471.pbs").touch()
+    listed = "Job Id: 47[1].pbs\n    job_state = Q\n    Output_Path = login:/h/uep.0c0c\n\t0c0c.a/x.stdout\n"
+    out = subprocess.run([shell, "-c", _waiting_sh("pbs", "uep.0c0c0c0c")], cwd=tmp_path, capture_output=True, text=True,
+                         check=False, env={"PATH": os.environ["PATH"], "q": listed})
+    assert _waiting_jobs(out.stdout.splitlines()) == {"47[1].pbs"}, out
+
+
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
 def test_the_pilot_probe_says_a_failed_scheduler_query_and_when_each_finished_pilot_was_submitted(tmp_path, scheduler):
     from hpc_bridge.scheduler_ops import _pilot_status_cmd

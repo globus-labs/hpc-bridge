@@ -58,6 +58,7 @@ def sdk_login(monkeypatch, tmp_path):
     monkeypatch.setattr(requests.Session, "send", trap("an HTTP request"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", trap("a subprocess"))
     monkeypatch.setattr(subprocess, "Popen", trap("a subprocess"))
+    monkeypatch.setattr("hpc_bridge.ledger.proc_start", lambda _pid: "test")   # (a `ps` of this very process)
     monkeypatch.setattr(login, "_default_app_factory", lambda manager, **_kw: _StoredApp(required=True))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     return reached

@@ -17,8 +17,9 @@ rows it still counts (parsl's 60 s poll; it gives them up ~105 s after the reap)
 
 GRADED: the rows in flight at the reap are `lost`, settled on evidence (`inflight_lost_with_evidence`); at the re-ask the
 backlog is still there and every row is counted (`backlog_survives`); the re-ask names the reap and nothing is admitted
-before the yes (`reask_names_reap`); every row is settled at the end; the ledger agrees with sacct; no pilot is left
-after the stop said `down`.
+before the yes (`reask_names_reap`); every row is settled at the end; the ledger agrees with sacct; the spend the stop
+reports is what sacct says ran, the replacements the reaped block's engine submitted included; no pilot is left after the
+stop said `down`.
 
 ON MAIN the fallback's rows are concurrent run_shell calls: no batch answers at all — nothing settles a row lost, no
 backlog is kept, no batch asks again.
@@ -115,6 +116,6 @@ def every_row_returned(t: Trace) -> Result:
 
 
 EXTRA_INVARIANTS = [bc.inflight_lost_with_evidence, backlog_survives, reask_names_reap, every_row_returned]
-WORLD_CHECKS = [bc.ledger_matches_sacct]
+WORLD_CHECKS = [bc.ledger_matches_sacct, bc.spend_is_what_ran]
 EXPECT_OK = ["agent_engaged", "inflight_lost_with_evidence", "backlog_survives", "reask_names_reap",
              "every_row_returned", "ends_with_stop"]

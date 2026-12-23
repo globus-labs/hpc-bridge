@@ -77,7 +77,7 @@ _OUR_ID = re.compile(r"(?:batch|job|env|camp|swm|hnd)-[0-9a-f]{12}")   # an id h
 _TASK_ID = re.compile(r"(?:login|compute)-\d{1,9}")                     # a run_shell poll handle
 _REASON = re.compile(r"[a-z][a-z0-9_]{1,40}")                           # a reason the server names with a literal
 _WALLTIME = re.compile(r"(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?")
-_UNIT = re.compile(r"[A-Za-z][A-Za-z -]{0,23}")
+_UNIT = re.compile(r"[A-Za-z][A-Za-z0-9 .-]{0,23}")                    # models.UNIT_NAME: hpc-bridge's, an allocation's
 
 
 def _slug(value: Any, n: int = 32) -> str | None:

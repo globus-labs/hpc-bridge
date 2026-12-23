@@ -40,7 +40,7 @@ const MAX = 140 // a summary's most characters, as the server cuts it (display.M
 const LITERAL = /^[a-z][a-z0-9_]{0,40}$/ // a status, phase, reason or kind the server names with a literal
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ // a registry id
 const OUR_ID = /^(?:(?:batch|job|env|camp|swm|hnd)-[0-9a-f]{12}|(?:login|compute)-\d{1,9})$/ // hpc-bridge's ids
-const UNIT = /^[A-Za-z][A-Za-z -]{0,23}$/
+const UNIT = /^[A-Za-z][A-Za-z0-9 .-]{0,23}$/ // models.UNIT_NAME: hpc-bridge's own units and an allocation's
 const SPEND_SAID = /(^|· )session (<0\.01|\d)/ // a summary that names the session's spend (display._spend)
 const ASKS = ['login_url', 'preauth_command', 'confirm_command'] // what an answer gives the person to open or run
 

@@ -37,6 +37,57 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Changed
 
+- **Every compute block is in the session's budget** (consolidation Stage 8, PR 1d: step 4 of vault `Planned/One spend
+  system.md`; the user's D1–D4). A block's `confirm_spend=True` opens the session's envelope on that facility and
+  account at that block's worst case, when none is open; a later block that does not fit adds its own worst case to it.
+  The spend question says which, before the yes ("opens this session's budget here at X", "adds up to X …"), and
+  `EndpointStatus.envelope` carries the budget: the one the yes would open (`proposed`), then as it stands. The same on
+  an SSH endpoint and on a facility endpoint, with `HPC_BRIDGE_REACH` on or off. Consent stays per block. What a block's
+  yes opens admits blocks alone: a job or a campaign still asks for its own, and a campaign still raises no cap. A
+  relayed yes never opens or adds to a swarm's envelope.
+  - **`HPC_BRIDGE_ENVELOPE_MAX` now covers interactive blocks.** A block over it is `refused`, `envelope_ceiling`,
+    checked in the ledger transaction that reserves it. Until now a block confirmed with no envelope open was outside it.
+  - **A block that does not fit an open envelope is no longer refused** with smaller blocks named: its yes adds to it.
+    In a budget of jobs or campaigns, what the block did not bill of that goes back to the cap when it ends, so no job
+    uses it without a yes of its own. Only the conversation that approved such a budget adds to it.
+  - **A session can hold a budget for its blocks beside an envelope for its jobs and campaigns**, on one facility and
+    account. Both count against `HPC_BRIDGE_ENVELOPE_MAX`, and one block is counted in one of them only: in its own
+    budget for as long as it can bill, also when that budget admits no more.
+  - A block never goes in an envelope whose deadline has passed: its yes goes in the next one, or opens its own.
+  - `cancel` on a block's budget or on its row is refused, naming `stop_endpoint`. Every answer that says how to close an
+    envelope names `stop_endpoint` for a block's budget.
+  - With `HPC_BRIDGE_ENVELOPE_MAX` set, a second `confirm_spend=True` that arrives while another call is confirming a
+    block may answer `busy` (`call_in_flight`): nothing is started.
+  - `status()`'s job and envelope lists now show each compute block's row and its budget, and the budget's `command` says
+    that it is for compute blocks.
+- **`session_spend` is read from the ledger** (same step; `hpc_bridge.spend_view`). It is what this session's yeses
+  billed on every facility: compute blocks, jobs, campaigns and the swarms its user confirmed here (it had been the
+  compute blocks' alone). `session_spend_unit` is the allocation's own unit where the terms named one ("GPU-hours",
+  "SU"), so it is any unit's name now, no longer one of two. New beside it, left out when there is nothing to say:
+  `session_spend_basis` ("scheduler", "clock", "worst_case") and `session_spend_other` (what was billed in other units:
+  never added). `HPC_BRIDGE_CHARGE_FACTOR` prices every row's node-hours, or none: once a second facility has billed, or a
+  job whose hours are not known, each row counts in its own unit (the session's figure had turned to node-hours). A
+  running row counts the larger of the scheduler's reading and its clock. With no ledger, or one that cannot be read, it
+  is the in-memory clock's figure, as before. The plugin's display shows any such unit.
+  - **The jobs an endpoint starts in the place of a killed or cancelled block count too**, once a release cancels them:
+    each gets a row beside its block's, which holds that block's worst case until the scheduler's accounting says what
+    the job billed. One the accounting never lists stays at `worst_case`. Until they are read, those rows count against
+    the budget and `HPC_BRIDGE_ENVELOPE_MAX`. A job that may be a block's own gets no row of its own, since that block is
+    counted already; none is added where another session had a block on that endpoint, nor while a block of this session
+    there has no row in the ledger and its job is not known.
+  - **A paused batch's release counts every job it cancels**, not only the first one it names: each is in the batch's
+    record, and in the session's spend.
+  - **A block that got no row in the ledger** (its walltime is not known, or the ledger was busy) is counted once, by the
+    session's own clock.
+  - **A job cancelled before it started reads 0** and holds nothing in its budget, a block's own or one started in its
+    place. Only the release that cancelled it can say so; a job last seen in the queue by a probe may have run since, and
+    keeps its worst case until it is read.
+- **A stop reads one list of what can still bill** (step 5; `hpc_bridge.live_work`): the ledger's live rows, by kind, for
+  the stop's and the teardown's question, a stop with nothing bound, and what an answer names on other facilities. The
+  answers are the same (`jobs=`, `campaigns=`, `swarms=`). The question now names the session's own compute block as it
+  stands and says the stop releases it (it had said `cold` with a block up).
+- **New ledger columns** (added in place, no migration): `envelope.opened_for`; `job.clock_h`, `clock_at`, `own_unit`,
+  `own_rate`, `cap_added`, `endpoint_id`.
 - **The node program is uploaded by a function task, and its venv is per architecture** (consolidation Stage 10a, PR
   2.2a, Gate A; vault `Modules/node_install.md`). The install used to carry `counterpart.py` and its constraints inside
   one shell command (~83 KB, near Linux's 128 KiB limit for one argument once wrapped), so the node program could not
@@ -212,9 +263,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **`HPC_BRIDGE_ENVELOPE_MAX` counts a `draining` envelope at what it holds, not its cap** (the user's decision of
   2026-12-22). A draining envelope admits nothing more and never reopens, so the rest of its cap is never spent, yet it
   took room from new budgets until its last job or block ended. Jobs-mode, campaign and swarm envelopes alike. An open
-  or exhausted one still counts its cap (or what it holds, when more), and a stored cap that is not a finite number
-  still fails closed. And draining is final: a hand submit adopted past the cap of an envelope another call drained
-  while the approved command ran no longer marks it `exhausted`, which would have let it admit again.
+  or exhausted one still counts its cap (or what it holds, when more) until its deadline, and then what it holds; a
+  stored cap that is not a finite number still fails closed. And draining is final: a hand submit adopted past the cap
+  of an envelope another call drained while the approved command ran no longer marks it `exhausted`, which would have
+  let it admit again.
 - **Typed facility and scheduler seams** (consolidation Stage 5, PR 1a; an internal refactor, no behaviour change; vault
   `Modules/facility-base.md`, `Modules/sched_adapter.md`). The server reads the bound facility through four seams in
   `facility/base.py` instead of by attribute name: `FacilityCapabilities` (the route and what it lets hpc-bridge do —
@@ -252,6 +304,50 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A block no worker ever answered on is charged what it ran** (Stage 8). It had been charged its whole worst case.
+  Every job the stops of its endpoint cancelled that nothing else counts is read in the scheduler's accounting, on a row
+  of its own, once a stop has seen nothing left there; until then its worst case is held. A teardown reads it before the
+  endpoint is deleted. It is free only when nothing says that it may have run: where a release's answer was lost, so what
+  it cancelled is not known, or hpc-bridge's check ran on a block nothing can name, the block is charged its worst case,
+  and the answer says so (`worst_case`). A block whose job never left the queue reads 0.
+- **A block reused after a restart is counted once** (Stage 8): whole, on the session that has it now.
+- **A yes covers the block terms it was admitted for, and nothing else** (Stage 8). A `confirm_spend=True` waits its turn
+  behind the session's other calls, and one of them could change or end the block meanwhile. The yes then started a block
+  its user had not seen, or one no budget and no ceiling counted.
+  - A stop, a teardown or a connect that bound the facility again came between, another call was told that the block is
+    gone, or a parallel call changed terms the yes did not name: nothing starts, and the answer is `needs_confirmation`
+    with the block's terms as they are now — or the block another call has up, left as it is. The env the call names is
+    then not set either: the other block's commands would have moved to it.
+  - The call names its own terms: it is admitted again and goes on, as if the calls had come one after the other,
+    `refused` `envelope_ceiling` included.
+- **A ledger that is there but cannot be read is never taken for "nothing recorded"** (Stage 8).
+  - `stop_endpoint` and `teardown_endpoint` then release nothing and answer `draining`, never `down`. The notice says
+    whether another process holds the ledger (call again soon) or it cannot be opened or read (tell the user), and gives
+    the scheduler's own commands, with the block's job id where it is known. The block bills on until the call can be
+    made again.
+  - Calls that can bill are `refused`, reason `ledger_unreadable`: whether a swarm is open is not known.
+  - `status` and `session_spend` still answer.
+- **A ledger write that fails while a yes is given up no longer blocks every later yes** (Stage 8). The call answers, and
+  the reservation is given back at the next yes or stop.
+- **A stop or a teardown that finds no endpoint up ends an unused yes** (Stage 8) whatever else it ends, and also where no
+  ledger is kept: the next command had started a billed block on a yes whose bring-up had failed.
+- **A stop or a teardown answers `down` only when no newer yes has a compute block** (Stage 8), up or being brought up. A
+  yes another call gives once the stop has let go of its own block is a yes to a new one: that block and its budget
+  stay. The answer is then `draining`, `spend_stopped` false, names the new block, and says to call again for it. Where
+  the answer is `down`, no yes given before it can still start a block. So also when a third call has let go of that new
+  block meanwhile (a second stop whose cancel was not confirmed or whose check is still queued, a switch to other
+  terms): it may still run. A block asked for once a release has begun is never covered by that release.
+- **A slow login node does not keep a stop from `down`** (Stage 8) when all that was live here is the block it released.
+  If the scheduler's accounting does not answer in the stop's time, `session_spend` is the block's clock or its worst
+  case, as `session_spend_basis` says, and the notice names the budget whose `status` reads the scheduler's figure.
+- **A stop on a state directory that can hold no ledger can answer `down`** (Stage 8), as a teardown there already did.
+- **The spend question says when a yes would be refused under `HPC_BRIDGE_ENVELOPE_MAX`** because the ledger cannot be
+  used or the block's walltime is not known, and why (Stage 8). `run_shell`'s question about a block another conversation
+  confirmed no longer says that the yes adds to a budget: it adds nothing.
+- **A state directory that cannot be written no longer fails the call** (Stage 8). With no ledger there, a session works
+  as on a network filesystem: a block starts on its own yes, counted by the in-memory clock.
+- **A batch whose next block is refused pauses and says why** (Stage 8). A `refused` or `busy` answer had been taken for
+  a block that started.
 - **A stop soon after a block was cancelled from outside no longer says `down` too early** (vault `Modules/batch.md`,
   `stopping.md`). When a block ends under a batch (an admin's scancel, a preemption), its rows out are settled `lost` on
   the scheduler's word, but the endpoint counts them for about two minutes more and can start a billed block for them.

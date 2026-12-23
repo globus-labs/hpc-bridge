@@ -427,13 +427,13 @@ async def test_status_bills_a_job_listed_ended_with_no_used_walltime_its_start_t
 
 
 async def test_on_a_network_filesystem_with_a_ledger_already_there_the_stop_still_answers(tmp_path, monkeypatch):
-    from hpc_bridge import ledger, server, swarm_sched
+    from hpc_bridge import ledger, live_work, server
 
     w = pbs_world(tmp_path)
     ledger.Ledger.open().close()                                              # written while on a local disk
     w.app.ledger = None
     monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs")                  # the state dir is NFS now
-    assert swarm_sched.live(w.app) == [] and w.app.ledger is None             # the refusal branch: no swarm
+    assert live_work.seen(w.app).swarms == [] and w.app.ledger is None             # the refusal branch: no swarm
     st = await server._stop_endpoint(w.app)
     assert st.status in ("down", "draining"), st
 

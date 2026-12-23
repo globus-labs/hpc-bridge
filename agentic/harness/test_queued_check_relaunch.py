@@ -240,6 +240,26 @@ def test_the_tap_samples_the_admin_channel_into_the_file_and_the_jail_reads_it_b
     assert asyncio.run(admin_tap.TapReader(None).wait_until(1.0, deadline_s=99)) == []
 
 
+def test_the_tap_replaces_its_file_at_every_sample_and_never_brings_a_removed_one_back(tmp_path):
+    """The jail's view of a file the host appends to goes stale on a Mac (up to 168 s behind, measured 2026-12-23): the
+    watch then read as cut short. A file replaced whole is a new one to look up."""
+    out, files, seen = tmp_path / ".admin-tap-r5.jsonl", [], []
+    clock = iter(range(0, 1000, 10))
+
+    def run(_argv):
+        if out.exists():
+            files.append(out.stat().st_ino)
+            seen.append(len(admin_tap.read_samples(out)))
+        if len(seen) == 4:
+            out.unlink(missing_ok=True)   # run_smoke.sh stopped the tap while this sample was being taken
+        return 0, "HPCB_NOW 1\n"
+
+    admin_tap.tap(out, ["x"], "squeue", every_s=10, max_s=55, run=run, sleep=lambda s: None,
+                  clock=lambda: float(next(clock)))
+    assert seen == [0, 1, 2, 3] and all(files[n] != files[n + 1] for n in range(3)), files
+    assert not list(tmp_path.iterdir())
+
+
 def test_the_tap_cli_substitutes_the_pool_user_and_stops_on_sigterm(tmp_path):
     out = tmp_path / "tap.jsonl"
     stub = tmp_path / "admin.sh"
@@ -327,6 +347,17 @@ def test_a_watch_that_never_saw_the_cells_own_pilot_fails_blind():
     nothing = qcr.no_relaunch_after_down(_trace(stop, pilot=""), _watch(own=set()))
     assert not nothing.ok and "no pilot id of this stop is known" in nothing.detail
     assert qcr.own_pilots(_trace(DOWN)) == {"7"}
+
+
+@pytest.mark.parametrize("after,ok", [(0.0, True), (0.4, True), (2.0, False)])
+def test_the_scale_out_of_the_stops_own_pilot_is_not_one_after_it(after, ok):
+    """The pilot was submitted within the second before the stop was called: its scale-out is in the lines read from
+    there, and is not a relaunch. One later than it still is."""
+    called = T_STOP - 0.6
+    line = qcr.LogLine(called - 0.9 + after, "uep 34aaadd8",
+                       "status_handling:207 scale_out_facade [Scaling executor X] Scaling out by 1 blocks")
+    w = _watch(_job("7", called - 0.9, state="CANCELLED", reason=""), log_lines=[line])
+    assert qcr.no_relaunch_after_down(_trace(DOWN), w).ok is ok and qcr.strategy_after_stop(w).ok is ok
 
 
 def test_a_scale_out_in_the_endpoint_log_that_the_tap_missed_fails_blind():

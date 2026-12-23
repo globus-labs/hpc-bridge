@@ -84,7 +84,12 @@ from .cost import (
     _block_nodes,
     _settle_billing,
     _total_session_spend,
+    accrue,
+    clock_of,
+    end_block,
+    late_answer,
     node_hours,
+    start_clock,
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
 from .facility.remote import block_number as _block_number
@@ -341,13 +346,24 @@ def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
         return
     blk = rt.block
     if blk.behind_until is not None:
-        rt.spend_accrued += node_hours(max(0.0, blk.behind_until - rt.warm_since), _block_nodes(rt, app))
+        accrue(rt, app, node_hours(max(0.0, blk.behind_until - rt.warm_since), _block_nodes(rt, app)))
     else:
         app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
                                           work=list(blk.behind_held), idle=_idle_window(app),
                                           endpoint_id=app.state.endpoint_id, job=blk.job, scheduler=scheduler_of(app),
-                                          no_stop=not facility_caps(app).can_cancel_blocks))
+                                          no_stop=not facility_caps(app).can_cancel_blocks,
+                                          reservation=blk.reservation))
+        blk.reservation = None   # its ledger row goes with that record: only its end ends it (`_bank_behind`)
     rt.warm_since = None
+
+def _bank_behind(app: AppCtx, b: LeftBehind, until: float, how: str) -> None:
+    """The end of a block let go of while D9's clock ran on it (`AppCtx.left_behind`): its hours to `until` go to the
+    session's spend and to its ledger row's clock, which ends `how` (`BlockClock.ended`)."""
+    hours = node_hours(max(0.0, until - b.since), b.nodes)
+    app.released_spend += hours
+    if (clock := clock_of(app, b.reservation)) is not None:
+        clock.hours += hours
+        clock.ended, clock.until = clock.ended or how, until
 
 def _settle_left_behind(app: AppCtx) -> None:
     """End the clocks of the blocks let go of while D9's ran on them (`AppCtx.left_behind`), on the same evidence D9
@@ -361,8 +377,7 @@ def _settle_left_behind(app: AppCtx) -> None:
             kept.append(b)
             continue
         ended = _work_ended_by(b.work, now)
-        until = ended + b.idle + _RELEASE_BOUND_S if b.idle else ended
-        app.released_spend += node_hours(max(0.0, until - b.since), b.nodes)
+        _bank_behind(app, b, ended + b.idle + _RELEASE_BOUND_S if b.idle else ended, "left")
     app.left_behind = kept
 
 def _end_left_behind(app: AppCtx, eid: str | None) -> None:
@@ -372,7 +387,7 @@ def _end_left_behind(app: AppCtx, eid: str | None) -> None:
     now, kept = time.monotonic(), []
     for b in app.left_behind:
         if b.endpoint_id == eid:
-            app.released_spend += node_hours(max(0.0, now - b.since), b.nodes)
+            _bank_behind(app, b, now, "released")
         else:
             kept.append(b)
     app.left_behind = kept
@@ -490,6 +505,19 @@ class WatchMoved(Exception):   # a wait's own signal, not an error
     """The endpoint, runtime or runner a wait watched changed under it (a stop, a teardown, a connect, a rebuild) — or,
     with the argument "login", the stored Globus login left: nothing is looked at, and the wait says why
     (bring_up._wait_for_block)."""
+
+
+class YesSpent(Exception):   # a call's own signal, not an error
+    """This call's yes covers another block than the one that would start now: its block was let go of while the yes
+    waited (`check_not_let_go`), another call found it gone, or another call changed terms the yes did not name. It
+    starts nothing (bring_up._ensure_endpoint_up answers the call as one with no yes); the message says which."""
+
+
+def check_not_let_go(app: AppCtx, stops: int) -> None:
+    """Raise YesSpent when a stop, a teardown or a re-bind has let go of the compute block since `stops` was read
+    (`AppCtx.compute_stops`)."""
+    if app.compute_stops != stops:
+        raise YesSpent("a stop or a new connection let go of the block it was for")
 
 
 def check_out(app: AppCtx, shape: str) -> Any | None:
@@ -880,7 +908,9 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     connect re-bind's copy silently dropped a warm block's interval (found in review). A block the clock presumes
     released is banked to that time, not to now. The binding's blocks stay in the session's spend
     (`app.released_spend`): a re-bind, a teardown or a detach never starts it again at 0 (the user's decision of
-    2026-12-06). Returns the session's spend (`_total_session_spend`). Callers hold app.lock."""
+    2026-12-06). A yes that waits meanwhile was for a block of this binding: spent (`AppCtx.compute_stops`).
+    Returns the session's spend (`_total_session_spend`). Callers hold app.lock."""
+    app.compute_stops += 1
     untils = {name: _presumed_release_at(app, name, rt) for name, rt in app.shapes.items()} if bank else {}
     _abandon_env_repairs(app)   # the binding ends: a repair of its endpoint never starts a manager after it
     app.tasks.clear()
@@ -888,6 +918,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     for name, rt in app.shapes.items():
         if bank:
             _bank_warm_interval(rt, app, until=untils.get(name))
+        end_block(rt, app, "left", queued=_check_queued(rt))   # (one a stop released or a leave let go of says so)
         _retire_runner(app, rt)  # its checks stay with the endpoint: a re-bind to it keeps them
         app.released_spend += rt.spend_accrued   # still the session's: _total_session_spend counts it
     app.shapes.clear()
@@ -955,20 +986,14 @@ def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     or the end of a task nobody has polled yet (`done_at`), whichever is latest. One source for the presumption and the
     billing bound — the bound used to read the confirmation alone, and billed a block short after a long task; and a
     voided confirmation used to stop the idle presumption for good. A check that answered after its caller stopped
-    waiting is proof too (`_late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
+    waiting is proof too (`late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
     old last activity, short by up to the idle window). So is the ceiling of a command whose result this process cannot
     fetch (`_lost_ceilings`: past it, the last that command may have run — review round 7, F1)."""
     ends = [h.done_at for h in app.tasks.values() if h.shape == shape]
-    late = _late_answer(rt)
+    late = late_answer(rt)
     stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends, *_lost_ceilings(app, shape),
                           late.answered_at if late is not None else None) if t is not None]
     return max(stamps) if stamps else None
-
-def _late_answer(rt: ShapeRuntime) -> CanaryResult | None:
-    """An ok answer, dated, of a check that answered after its caller stopped waiting (the runner's `canary_answer`:
-    read, never waited on): the block it ran on was up then. None when there is none."""
-    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
-    return late if isinstance(late, CanaryResult) and late.ok and late.answered_at is not None else None
 
 def _no_idle_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """No confirmed block to presume about, or work may be on it: a task still running (or its end not yet stamped),
@@ -1014,7 +1039,7 @@ def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest a block with no task of ours could have lived: its last activity, plus its idle window, plus
     _RELEASE_BOUND_S — and never past its walltime's end and the charge allowance after it (`_bill_end`). An upper
     bound, the honest side of a spend estimate. None when either is unknown (bill to now). A late answer from another
-    job than the block's (`_late_answer`) is another block, which started before it answered: its walltime ends no
+    job than the block's (`late_answer`) is another block, which started before it answered: its walltime ends no
     later than that answer plus the walltime."""
     idle, last = _idle_window(app), _last_activity(app, shape, rt)
     if not idle or last is None:
@@ -1024,7 +1049,7 @@ def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     if not wall or rt.block.since is None:
         return bound
     start = rt.block.since
-    if (late := _late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
+    if (late := late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
         start = max(start, late.answered_at)
     return min(bound, _bill_end(start, wall))
 
@@ -1039,6 +1064,7 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
     lived, not now), forget its warmth, and require a fresh acknowledgement for the next block. `kicked`: the reap
     was found by a check that may already have asked for a new block."""
     _bank_warm_interval(rt, app, until=released_at)
+    end_block(rt, app, "gone")
     if rt.pilots is not None:  # that block's pilot is gone with it: never named as still in the queue
         rt.pilots = rt.pilots.without({rt.pilots.subject, rt.block.job})
     rt.block = Block()   # with no cold clock of its own yet: never the gone block's
@@ -1275,7 +1301,8 @@ async def _require_login(app: AppCtx) -> None:
 
 
 async def _provision(
-    app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False
+    app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False,
+    reservation: str | None = None,
 ) -> ProvisionResult:
     """Provision/probe under the session profile and update the spend clock. Returns the
     block state. 'warm' means a WORKER answered a canary — not merely that the manager is
@@ -1291,12 +1318,17 @@ async def _provision(
     first, before any spend or state changes — ensure_endpoint_up and run_shell would otherwise run that config
     again.
 
+    `reservation`: the ledger row this call's yes reserved for the block (governance.block_admission) — taken where the
+    yes is recorded, by the block it confirms and no other (`start_clock`); the caller drops one not taken.
+
     The answers that only state terms (needs_confirmation, needs_account) need no Globus login; past them, with none
-    stored, it raises LoginNeededError (`_require_login`) before anything reaches Globus or a yes is recorded."""
+    stored, it raises LoginNeededError (`_require_login`) before anything reaches Globus or a yes is recorded. A yes
+    whose block a stop let go of on the way there is not recorded either: YesSpent."""
     if (app.state.endpoint_id is None and app.dropped_binding is not None
             and app.dropped_binding[0] is app.facility):
         raise DroppedConfigError(app.dropped_binding[1])
     rt = _shape_runtime(app, shape)
+    stops = app.compute_stops   # a stop with no endpoint up counts without this call's lock, while it waits below
     await warm_template_reads(app)
     _check_reaped(app, shape, rt)
     if rt.reap.why is not None and not rt.reap.told:
@@ -1325,10 +1357,12 @@ async def _provision(
     # check, a check — and records a yes: a login must be stored first, or the SDK runs its own login on stdin.
     await _require_login(app)
     if _billable(rt) and not rt.spend_confirmed:
+        check_not_let_go(app, stops)   # …it may have answered `down`; from here on it reads the yes, and does not
         # a replacement already up — on these terms: a kick met before a switch is the other terms' block
         kicked_up = (rt.reap.kicked and rt.last_canary is not None and rt.last_canary.ok
                      and (rt.switch.reap_terms is None or rt.switch.reap_terms == block_key(app, rt)))
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
+        start_clock(rt, app, reservation)
         rt.reap, rt.switch = Reap(), Switch()
         rt.resized = None
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
@@ -1780,6 +1814,7 @@ def _void_request(app: AppCtx, rt: ShapeRuntime, cause: str, by_scheduler: bool)
                              size=size_key(app, uec),  # what it held too: the same terms are refused again
                              walltime=uec.get("walltime"))
     rt.spend_confirmed = False
+    end_block(rt, app, "refused")
     rt.block = Block()
     _forget_presumed(rt)
     _check_resolved(app, rt)
@@ -2943,6 +2978,10 @@ def _resolve_left(app: AppCtx, shape: str, rt: ShapeRuntime, now: float,
         return replace(base, kind="check"), None  # a queued check never expires: the queue wait is unbounded
     return None
 
+def never_asked(rt: ShapeRuntime) -> bool:
+    """Was nothing ever sent for this shape's block (its bring-up failed first)? No block can come of it then."""
+    return rt.runner is None and rt.last_canary is None and rt.block.since is None
+
 def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remember: bool = True) -> LeftBlock | None:
     """A facility-endpoint stop, detach, reconnect or switch lets go of this shape's block, which keeps billing (no
     cancel channel there, #178): resolve it (`_resolve_left`), stop its spend clock and bank it ONCE to its latest end —
@@ -2956,6 +2995,7 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     _prune_left(app, now)
     found = _resolve_left(app, shape, rt, now, how)
     if found is None:
+        end_block(rt, app, "refused" if never_asked(rt) else "left")
         return None
     left, billed = found
     if rt.block.since is not None:  # the confirmed block: stop its clock where a drop would (now, or its presumed end)
@@ -2969,10 +3009,11 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     start = billed if billed is None or mark is None else max(billed, mark)
     counted = billed
     if left.until is not None and start is not None and left.until > start:
-        rt.spend_accrued += node_hours(left.until - start, _block_nodes(rt, app))
+        accrue(rt, app, node_hours(left.until - start, _block_nodes(rt, app)))
         counted = left.until
     if key is not None and counted is not None:
         app.billed_to[key] = counted if mark is None else max(mark, counted)
+    end_block(rt, app, "left", queued=left.check_queued or left.kind == "held")
     if remember:  # an SSH switch is banked the same way, but never named: a stop there cancels it
         _remember_left(app, left)
     return left
@@ -3093,6 +3134,7 @@ async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
     async with app.lock:
+        app.compute_stops += 1
         return _drop_compute_shape_locked(app, released=released)
 
 def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
@@ -3117,6 +3159,8 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
         return 0.0
     # stop the spend clock — at the presumed release if the block idled out or hit its walltime long ago
     _bank_warm_interval(compute, app, until=until)
+    # (one `_leave_block` let go of above has said "left"; one never sent for is no block)
+    end_block(compute, app, "refused" if never_asked(compute) else "released")
     _retire_runner(app, compute)  # its checks still queued stay with the endpoint, for the stop that follows
     app.released_spend += compute.spend_accrued  # still part of the session: _total_session_spend counts it
     return compute.spend_accrued

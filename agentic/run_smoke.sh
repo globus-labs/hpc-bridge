@@ -385,7 +385,7 @@ NODE_PID=""; NODE_REQ=""
 stop_nodes() {
   if [ -n "$NODE_PID" ]; then kill "$NODE_PID" 2>/dev/null; wait "$NODE_PID" 2>/dev/null || true; fi
   NODE_PID=""
-  [ -z "$NODE_REQ" ] || rm -f "$NODE_REQ" "$NODE_REQ.done" "$NODE_REQ.pid"
+  [ -z "$NODE_REQ" ] || rm -f "$NODE_REQ" "$NODE_REQ.done" "$NODE_REQ.done.new" "$NODE_REQ.pid"
 }
 if [ -n "${HPCB_KNOB_NODE_ACTIONS:-}" ]; then
   [ "$HPCB_T_NAME" = fake ] || { echo "ERROR: scenario '$SCENARIO' declares NODE_ACTIONS: the fake target only"; exit 2; }
@@ -407,10 +407,12 @@ fi
 # the cell, stopped and its raw file removed by the EXIT trap (the bundle keeps the samples: admin-tap.jsonl).
 TAP_PID=""; TAP_FILE=""
 stop_tap() {
-  [ -z "$TAP_PID" ] || kill "$TAP_PID" 2>/dev/null
+  # waited for: it replaces its file at every sample, and one under way would bring back what is removed below
+  if [ -n "$TAP_PID" ]; then kill "$TAP_PID" 2>/dev/null || true; wait "$TAP_PID" 2>/dev/null || true; fi
   TAP_PID=""
-  # .ids / .hold: the jobs the jail asked the tap to look up by id, and the endpoint whose next pilots it holds; .pid: its pid
-  [ -z "$TAP_FILE" ] || rm -f "$TAP_FILE" "$TAP_FILE.ids" "$TAP_FILE.hold" "$TAP_FILE.pid"
+  # .new: the file's next content; .ids / .hold: the jobs the jail asked the tap to look up by id, and the endpoint whose
+  # next pilots it holds; .pid: its pid
+  [ -z "$TAP_FILE" ] || rm -f "$TAP_FILE" "$TAP_FILE.new" "$TAP_FILE.ids" "$TAP_FILE.hold" "$TAP_FILE.pid"
 }
 if [ -n "${HPCB_KNOB_ADMIN_TAP:-}" ]; then
   [ -n "${HPCB_T_ADMIN_ARGV:-}" ] || { echo "ERROR: scenario '$SCENARIO' declares ADMIN_TAP but target '$TARGET' has no admin channel (fake only)"; exit 2; }

@@ -352,7 +352,7 @@ async def test_a_block_left_twice_is_billed_once(monkeypatch):
     assert res.status == "needs_confirmation" and [b.job for b in app.left_blocks] == ["101"]
     switched = server._total_session_spend(app)
     stop = await _stop_endpoint(app)
-    assert stop.block_job_id == "101" and stop.session_spend == pytest.approx(switched, abs=1e-6)
+    assert stop.block_job_id == "101" and stop.session_spend == pytest.approx(switched, abs=1.1 / 3600)   # (its row's 1 s floor)
 
 
 # --- the refusal, the detach, the post-stop probe -----------------------------------------------------------------

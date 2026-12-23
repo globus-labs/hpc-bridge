@@ -72,7 +72,13 @@ class LedgerError(RuntimeError):
     """The ledger cannot be used here."""
 
 
-class NetworkFilesystemError(LedgerError):
+class NoLedgerHere(LedgerError):
+    """No ledger can be kept in the state dir — it is on a network filesystem, or cannot be written — and none is there:
+    nothing was ever recorded in it. (One that is there and will not open is a LedgerError: what it holds is not
+    known.)"""
+
+
+class NetworkFilesystemError(NoLedgerHere):
     """The state dir is on a network filesystem."""
 
 
@@ -179,12 +185,18 @@ def unit_clash(envs: Iterable[dict[str, Any]], *, accounts: Iterable[str], unit:
     return None
 
 
-def _cap_not_finite(envelope_id: str) -> str:
+def close_step(e: Mapping[str, Any]) -> str:
+    """The call that closes envelope `e`, and what becomes of what it holds. `cancel` refuses a compute block's budget:
+    the stop that releases its block closes it."""
+    return ("stop_endpoint, which releases the compute block it counts" if e.get("opened_for") == "block" else
+            f"cancel('{e['id']}', 'drain'): what it holds runs on")
+
+
+def _cap_not_finite(e: Mapping[str, Any]) -> str:
     """Why an envelope whose stored cap is not a finite number admits nothing and is not taken over at it: on main a
     yes raising an open envelope's cap to inf stored it, and it then admitted every job (review round 1 of 2816d9c)."""
-    return (f"envelope {envelope_id}'s cap is not a finite number (an earlier version could store one), so it admits "
-            f"nothing: close it with cancel('{envelope_id}', 'drain') — what it holds runs on — and approve a new "
-            "envelope")
+    return (f"envelope {e['id']}'s cap is not a finite number (an earlier version could store one), so it admits "
+            f"nothing: close it — {close_step(e)} — and approve a new envelope")
 
 
 def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Iterable[str], cap: float, unit: str,
@@ -213,18 +225,71 @@ def _ceiling_check(c: sqlite3.Connection, *, facility: str | None, accounts: Ite
                                   open_caps=open_caps, ceiling=float(ceiling), account=acct or None)
 
 
+def _raise_cap(c: sqlite3.Connection, e: dict[str, Any], held: float, worst: float, *, ceiling: float | None,
+               ceiling_unit: str | None) -> float:
+    """Inside the caller's transaction: envelope `e`'s cap raised by a compute block's worst case — the user's D2, what
+    its question said it adds — or, where only that much more is left under the ceiling, to what the envelope holds
+    plus the block, the least that admits it. What a block already let go of holds beyond what it was charged (the
+    accounting has yet to say) counts against the ceiling, but raises nothing: once it is read, that room would be no
+    yes's. Returns the new cap, which the envelope may hold more than until then; EnvelopeCeiling when neither fits."""
+    unread = sum(job_hold(dict(r)) - float(r["charged"] or 0.0) for r in c.execute(
+        "select * from job where envelope_id = ? and source = 'pool_block' and released_at is not null "
+        "and state != 'refused'", (e["id"],)))
+
+    def check(cap: float) -> float:
+        _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=max(cap, held + worst),
+                       unit=str(e["unit"]), ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=e["id"])
+        return cap
+
+    try:
+        cap = check(max(float(e["cap"]), held - unread) + worst)
+    except EnvelopeCeiling:
+        cap = check(max(float(e["cap"]), held - unread + worst))
+    c.execute("update envelope set cap = ? where id = ?", (cap, e["id"]))
+    c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+              (time.time(), e["id"], "envelope.raise", json.dumps({"cap": cap, "was": e["cap"]})))
+    return cap
+
+
+def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
+    """Inside the caller's transaction: what a compute block's yes added to an envelope of the session's jobs or
+    campaigns (`cap_added`) was for that block alone, so once it has ended, what it neither billed nor still holds goes
+    back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). All of it,
+    also where the envelope holds more than what is left (`link_block_jobs`): the cap is what was approved, and it
+    admits nothing until the hold is below it again. A block budget (`opened_for`) keeps its cap: it admits blocks
+    alone, each on its own yes, and counts what it holds against the ceiling."""
+    r = c.execute("select job.*, envelope.cap as cap, envelope.opened_for as opened_for from job join envelope on "
+                  "envelope.id = job.envelope_id where job.id = ?", (job_id,)).fetchone()
+    if r is None or not r["cap_added"] or r["state"] in JOB_LIVE or r["opened_for"] == "block":
+        return
+    added, kept, cap = float(r["cap_added"]), job_hold(dict(r)), float(r["cap"])
+    if not (math.isfinite(kept) and math.isfinite(cap)) or added <= kept:
+        return
+    c.execute("update job set cap_added = ? where id = ?", (kept, job_id))   # (a later reading may lower it again)
+    c.execute("update envelope set cap = ? where id = ?", (cap - (added - kept), r["envelope_id"]))
+
+
+def _whole_cap(c: sqlite3.Connection, envelope_id: str) -> None:
+    """Inside the caller's transaction: the user named this envelope's cap itself, so what its blocks' yeses had added
+    (`cap_added`) is part of that figure, and no block's end takes it back out."""
+    c.execute("update job set cap_added = null where envelope_id = ?", (envelope_id,))
+
+
 def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
     """What an envelope not yet closed counts against HPC_BRIDGE_ENVELOPE_MAX: its cap — or what it holds, when more (a
     hand submit's jobs are reserved past the cap, and one with no time limit bills on past a drain's deadline). A
     `draining` one counts what it holds alone: it admits nothing more and never reopens, so what is left of its cap is
-    never spent (G2, the user's decision of 2026-12-22). A stored cap that is not a finite number fails closed in any
-    state (inf). What it holds is read from its jobs on `c` (`envelope_hold`), never the spent / committed columns only
-    a tick writes: a hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
+    never spent (G2, the user's decision of 2026-12-22); and so does one past its deadline that no tick has drained yet,
+    for the same reason. So does a compute block's budget (`opened_for`): the room left in it is no one's to spend
+    without another yes, and `reserve_job` checks the ceiling at every one. A stored cap that is not a finite number
+    fails closed in any state (inf). What it holds is read from its jobs on `c` (`envelope_hold`), never the spent /
+    committed columns only a tick writes: a hand submit's adoption reserves after its tick (review 2026-12, round 1)."""
     cap = float(e["cap"])
     if not math.isfinite(cap):
         return math.inf
     held = envelope_hold(c, e["id"])[0]
-    return held if e["state"] == "draining" else max(cap, held)
+    admits = e["state"] != "draining" and float(e["deadline"]) > time.time()
+    return max(cap, held) if admits and e["opened_for"] != "block" else held
 
 
 def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
@@ -876,7 +941,11 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                            # its task id
                            ("chunk", "text")],
                   # swarm phase 2: the agents whose yes covers the envelope (JSON; none: the implicit agent's)
-                  "envelope": [("max_concurrent_blocks", "integer"), ("agents", "text")],
+                  "envelope": [("max_concurrent_blocks", "integer"), ("agents", "text"),
+                               # the one spend system, step 4: "block" for the budget a compute block's own yes opened
+                               # (governance.block_admission, the user's D1) — its session's compute blocks', which no
+                               # job, campaign or hand submit is admitted in; null: a job's or a campaign's
+                               ("opened_for", "text")],
                   # batch phase 3a, review round 1: when its abort began and its last chunk was actually sent (the
                   # abort's grace counts from the later), and the most blocks a campaign's reservation holds
                   "campaign": [("abort_at", "real"), ("last_send_at", "real")],
@@ -908,7 +977,18 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # a compute block's reservation a stop left to the meter: when that stop released its block
                           # (governance.close_admission) — it is ended a walltime and the grace past it at the latest
                           # (governance.end_ran_out), so nothing is held for ever
-                          ("released_at", "real")],
+                          ("released_at", "real"),
+                          # the one spend system, step 4: a compute block's own clock (spend_view.write_clocks) — how
+                          # many hours the session's evidence says it has been held, and while it still is, when that
+                          # was (this machine's clock; null: stopped)
+                          ("clock_h", "real"), ("clock_at", "real"),
+                          # the endpoint a compute block was asked for on: whose stop ends it
+                          ("endpoint_id", "text"),
+                          # the unit its allocation counts in, and how many of them one of its envelope's units is, as
+                          # the terms it was approved on said (terms.own_unit; null: the envelope's own unit)
+                          ("own_unit", "text"), ("own_rate", "real"),
+                          # what its yes added to the envelope's cap (the user's D2): taken back if no block came of it
+                          ("cap_added", "real")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
@@ -962,7 +1042,27 @@ class Ledger:
     # -- opening ---------------------------------------------------------------------------------------------------
     @classmethod
     def open(cls, state_dir: Path | str | None = None) -> Ledger:
+        """The state dir's ledger, made when there is none. Raises NoLedgerHere where none can be made, LedgerError
+        where the one there cannot be used."""
         base = Path(state_dir) if state_dir is not None else _state_dir()
+        try:
+            return cls._open(base)
+        except sqlite3.Error as exc:
+            busy = "locked" in str(exc).lower()
+            raise (LedgerBusy if busy else LedgerError)(f"hpc-bridge's ledger in {base} did not open: {exc}") from exc
+        except OSError as exc:
+            try:
+                (base / "ledger.sqlite3").stat()
+                err = LedgerError
+            except FileNotFoundError:
+                err = NoLedgerHere
+            except OSError:   # (whether one is there cannot be told)
+                err = LedgerError
+            raise err(f"hpc-bridge's ledger in {base} cannot be opened: {exc.strerror or exc}. Point "
+                      "HPC_BRIDGE_STATE_DIR at a directory you can write.") from exc
+
+    @classmethod
+    def _open(cls, base: Path) -> Ledger:
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         kind = fs_type(base)
         if _network(kind):
@@ -1676,12 +1776,14 @@ class Ledger:
             c.execute("update block set held = ? where endpoint_id = ? and request = ? and ended_at is null",
                       (why, endpoint_id, request))
 
-    def open_blocks(self, endpoint_id: str | None = None) -> list[dict[str, Any]]:
-        """The block records not known to have ended (every endpoint's, or one's), oldest first."""
-        q = "select * from block where ended_at is null"
-        args: tuple[Any, ...] = ()
+    def open_blocks(self, endpoint_id: str | None = None, *, since: float | None = None) -> list[dict[str, Any]]:
+        """The block records not known to have ended (every endpoint's, or one's), oldest first. `since`: those that
+        were open at any time from then on, too."""
+        q, args = "select * from block where ended_at is null", tuple[Any, ...]()
+        if since is not None:
+            q, args = "select * from block where (ended_at is null or ended_at >= ?)", (since,)
         if endpoint_id is not None:
-            q, args = q + " and endpoint_id = ?", (endpoint_id,)
+            q, args = q + " and endpoint_id = ?", (*args, endpoint_id)
         return [dict(r) for r in self._con.execute(q + " order by confirmed_at", args).fetchall()]
 
     def end_blocks(self, endpoint_id: str, requests: Iterable[str] | None = None, *, how: str,
@@ -1706,22 +1808,23 @@ class Ledger:
                      accounts: Iterable[str] | None = None, partitions: Iterable[str] | None = None,
                      at_deadline: str = "drain", site_backstop: str | None = None,
                      ceiling: float | None = None, now: float | None = None,
-                     max_concurrent_blocks: int | None = None, ceiling_unit: str | None = None) -> str:
+                     max_concurrent_blocks: int | None = None, ceiling_unit: str | None = None,
+                     opened_for: str | None = None) -> str:
         """Open an envelope. With `ceiling` (HPC_BRIDGE_ENVELOPE_MAX, counting `ceiling_unit`) the sum of the open caps
         is checked in the SAME BEGIN IMMEDIATE transaction as the insert, on every account it admits, and never across
-        units (`EnvelopeCeiling`)."""
+        units (`EnvelopeCeiling`). `opened_for` "block": the budget a compute block's own yes opens."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             _ceiling_check(c, facility=facility, accounts=list(accounts or []) or [account or ""], cap=cap, unit=unit,
                            ceiling=ceiling, ceiling_unit=ceiling_unit)
             c.execute("insert into envelope (id, created_at, facility, endpoint_id, account, unit, cap, max_jobs, "
                       "max_nodes_per_block, accounts, partitions, deadline, at_deadline, site_backstop, approved_by, "
-                      "approved_at, owner_host, owner_pid, owner_start, state, max_concurrent_blocks) "
-                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)",
+                      "approved_at, owner_host, owner_pid, owner_start, state, max_concurrent_blocks, opened_for) "
+                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)",
                       (envelope_id, at, facility, endpoint_id, account, unit, float(cap), max_jobs, max_nodes_per_block,
                        json.dumps(list(accounts or [])), json.dumps(list(partitions or [])), float(deadline),
                        at_deadline, site_backstop, approved_by, at, owner.host, owner.pid, owner.started,
-                       max_concurrent_blocks))
+                       max_concurrent_blocks, opened_for))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, envelope_id, "envelope.open", json.dumps({"cap": cap, "by": approved_by})))
         return envelope_id
@@ -1762,7 +1865,8 @@ class Ledger:
 
     def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
                 ceiling_unit: str | None = None) -> None:
-        """The user's yes to a new cap, checked against the ceiling in the same transaction."""
+        """The user's yes to a new cap, checked against the ceiling in the same transaction. That cap is theirs whole:
+        no part of it is a block's any more (`_whole_cap`)."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
             if r is None:
@@ -1771,6 +1875,7 @@ class Ledger:
             _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, unit=str(e["unit"]),
                            ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=envelope_id)
             c.execute("update envelope set cap = ? where id = ?", (float(cap), envelope_id))
+            _whole_cap(c, envelope_id)
 
     def rebind_envelope(self, envelope_id: str, *, session: str, owner: Owner, cap: float | None = None,
                         ceiling: float | None = None, now: float | None = None,
@@ -1780,9 +1885,9 @@ class Ledger:
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             if cap is None:   # taken over at its own cap: never at one that is not a finite number
-                r = c.execute("select cap from envelope where id = ?", (envelope_id,)).fetchone()
-                if r is not None and not math.isfinite(float(r[0])):
-                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
+                r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
+                if r is not None and not math.isfinite(float(r["cap"])):
+                    raise EnvelopeClosed(_cap_not_finite(dict(r)))
             if cap is not None:
                 r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
                 if r is not None:
@@ -1793,6 +1898,8 @@ class Ledger:
             c.execute("update envelope set approved_by = ?, approved_at = ?, owner_host = ?, owner_pid = ?, "
                       "owner_start = ?, cap = coalesce(?, cap) where id = ?",
                       (session, at, owner.host, owner.pid, owner.started, cap, envelope_id))
+            if cap is not None:
+                _whole_cap(c, envelope_id)
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, envelope_id, "envelope.rebind", json.dumps({"by": session, "cap": cap})))
 
@@ -1823,7 +1930,8 @@ class Ledger:
                     nodes: int = 1, account: str | None = None, partition: str | None = None,
                     source: str = "submit_job", native_id: str | None = None, state: str = "reserved",
                     ignore_owner: bool = False, now: float | None = None, blocks: int | None = None,
-                    limit_blocks: int | None = None, **fields: Any) -> dict[str, Any]:
+                    limit_blocks: int | None = None, raise_cap: bool = False, ceiling: float | None = None,
+                    ceiling_unit: str | None = None, **fields: Any) -> dict[str, Any]:
         """THE admission point of an envelope: in one BEGIN IMMEDIATE transaction, check that the envelope admits (open,
         this session's, before its deadline), that the job passes its dimensions, and that what it holds plus this
         job's worst case stays within the cap — then insert the job, holding its worst case. `ignore_owner`: an adopted
@@ -1831,7 +1939,10 @@ class Ledger:
         campaign's reservation): its pool's max_blocks, which with the envelope's other live campaign reservations stays
         within the envelope's max_concurrent_blocks — lowered by the call's `limit_blocks`, never raised. A worst case
         that is not a finite number is never reserved (ValueError): a -inf would make the envelope's hold -inf, room
-        for everything after it."""
+        for everything after it. `raise_cap` (a compute block's own yes, the user's D2): a worst case the cap has no
+        room for raises the cap in this same transaction (`_raise_cap`: within `ceiling`, else EnvelopeCeiling) and is
+        then admitted; the job's row keeps what it added (`cap_added`: `drop_reservation` takes it back, and
+        `_return_unspent` what the block did not bill of it)."""
         if not math.isfinite(float(worst_case)):
             raise ValueError(f"a job's worst case must be a finite number, not {worst_case!r}: nothing was reserved")
         at = time.time() if now is None else now
@@ -1848,7 +1959,7 @@ class Ledger:
                 if float(e["deadline"]) <= at:
                     raise EnvelopeClosed(f"envelope {envelope_id} is past its deadline")
                 if not math.isfinite(float(e["cap"])):   # main's cap-raise yes could store inf: it bounds nothing
-                    raise EnvelopeClosed(_cap_not_finite(envelope_id))
+                    raise EnvelopeClosed(_cap_not_finite(e))
             accounts = json.loads(e.get("accounts") or "[]")
             partitions = json.loads(e.get("partitions") or "[]")
             if accounts and (account or "") not in accounts and not ignore_owner:
@@ -1872,7 +1983,16 @@ class Ledger:
                 raise EnvelopeLimit(f"{tasks} task(s) would make {admitted + tasks}, over the envelope's max_jobs "
                                     f"{int(e['max_jobs'])}")
             cap = float(e["cap"])
-            if not held + float(worst_case) <= cap + 1e-9 and not ignore_owner:   # fails closed: NaN does not fit
+            fits = held + float(worst_case) <= cap + 1e-9   # fails closed: NaN does not fit
+            if raise_cap and math.isfinite(held):
+                if not fits:
+                    raised = _raise_cap(c, e, held, float(worst_case), ceiling=ceiling, ceiling_unit=ceiling_unit)
+                    fields["cap_added"], fits = raised - cap, True
+                elif e["opened_for"] == "block":   # it counts what it holds there, so its room is checked as it is used
+                    _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e),
+                                   cap=held + float(worst_case), unit=str(e["unit"]), ceiling=ceiling,
+                                   ceiling_unit=ceiling_unit, except_id=e["id"])
+            if not fits and not ignore_owner:
                 raise EnvelopeExhausted(f"{held:g} of {cap:g} is held; this job needs {float(worst_case):g}",
                                         held=held, need=float(worst_case), cap=cap)
             if e["state"] == "exhausted" and not ignore_owner:
@@ -1888,6 +2008,55 @@ class Ledger:
                       (at, envelope_id, "job.reserve", json.dumps({"job": job_id, "worst_case": worst_case,
                                                                    "held_before": held})))
             return cols
+
+    def drop_reservation(self, job_id: str, *, reason: str) -> None:
+        """A compute block's reservation no block came of — its yes was not recorded, or the scheduler refused its
+        submission: refused, so it holds nothing, and what its yes added to the cap goes with it (`_return_unspent`).
+        A block budget (`opened_for`) left with nothing in it is closed."""
+        with self._tx(immediate=True) as c:
+            r = c.execute("select * from job where id = ?", (job_id,)).fetchone()
+            if r is None or r["state"] not in JOB_LIVE:
+                return
+            c.execute("update job set state = 'refused', reason = ?, cap_added = null where id = ?", (reason, job_id))
+            e = c.execute("select * from envelope where id = ?", (r["envelope_id"],)).fetchone()
+            if e is None:
+                return
+            if r["cap_added"]:
+                c.execute("update envelope set cap = ? where id = ?",
+                          (float(e["cap"]) - float(r["cap_added"]), e["id"]))
+            others = c.execute("select 1 from job where envelope_id = ? and state != 'refused'", (e["id"],)).fetchone()
+            if e["opened_for"] == "block" and others is None:
+                c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ?",
+                          (time.time(), reason, e["id"]))
+
+    # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
+    _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "
+                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, worst_case, deadline, whole_node, "
+                    "node_gpus, endpoint_id, own_unit, own_rate")
+
+    def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
+        """The scheduler jobs that came of compute block reservation `job_id`. `jobs`: row id -> scheduler job. The one
+        under `job_id` is its row's own, where no worker ever named it; each other one — started in a cancelled one's
+        place — gets a row beside it, so the accounting says what every one billed. Each may have run to its walltime,
+        so each row holds the block's worst case until it is read: one yes holds as many as jobs came of it."""
+        with self._tx(immediate=True) as c:
+            for rid, native in jobs.items():
+                if rid == job_id:
+                    c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
+                              (native, released_at, rid))
+                    continue
+                c.execute(f"insert into job (id, native_id, released_at, state, {self._BLOCK_TERMS}) "
+                          f"select ?, ?, ?, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
+                          (rid, native, released_at, job_id))
+
+    def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
+        """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms
+        named, each with its envelope's unit and facility: what `session_spend` sums (hpc_bridge.spend_view)."""
+        ids = [session, *swarms]
+        return [dict(r) for r in self._con.execute(
+            "select job.*, envelope.unit as unit, envelope.facility as facility from job join envelope on "
+            f"envelope.id = job.envelope_id where job.approved_by in ({','.join('?' * len(ids))}) and "
+            "job.state != 'refused' order by job.created_at", ids)]
 
     # a job's unit is its envelope's (billing units; node-hours on a PBS queue with no charge weights,
     # resources.node_hours)
@@ -1919,6 +2088,8 @@ class Ledger:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._tx(immediate=True) as c:
             c.execute(f"update job set {cols} where id = ?", (*fields.values(), job_id))
+            if "state" in fields or "charged" in fields:
+                _return_unspent(c, job_id)
 
     def move_job(self, job_id: str, *, only_from: Iterable[str], unless_cancel: bool = False,
                  while_admitting: bool = False, **fields: Any) -> bool:
@@ -2842,12 +3013,12 @@ class Ledger:
 
 
 def _busy(exc: BaseException) -> LedgerBusy | None:
-    """The `LedgerBusy` for a wait for the write lock given up — SQLITE_BUSY, any of its extended codes ("database is
-    locked") — else None: every other error goes on as it is."""
+    """The `LedgerBusy` for a wait for the ledger's lock given up — SQLITE_BUSY, any of its extended codes ("database is
+    locked"), in a transaction or a read (`live_work.read`) — else None: every other error goes on as it is."""
     if not (isinstance(exc, sqlite3.OperationalError)
             and (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF == sqlite3.SQLITE_BUSY):
         return None
-    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this write "
+    return LedgerBusy(f"hpc-bridge's ledger is busy: another hpc-bridge process was writing to it, and this step "
                       f"gave up after waiting up to {BUSY_TIMEOUT_MS / 1000:g} s ({exc}). Nothing of this step was "
                       "written; call it again.")
 

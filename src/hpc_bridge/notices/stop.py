@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Collection
+from typing import Literal
 
 from ..context import AppCtx, LeftBlock, Rejection, SentCheck, _left_state, facility_meta
 from ..resources import ALLOWANCE_WORDS
@@ -24,6 +25,39 @@ def _failed_release_notice(failure: str, *, queued: bool) -> str:
             "little while; if the same command keeps failing, the facility's scheduler may be down or refusing: tell "
             "the user, who can check and cancel the jobs on the facility (squeue / scancel, qstat / qdel). The login "
             "endpoint stays online for reuse.")
+
+
+def _ledger_unread_notice(app: AppCtx, op: Literal["stop", "teardown"], exc: BaseException, *, busy: bool,
+                          job: str | None) -> str:
+    """A stop or a teardown that could not read hpc-bridge's ledger. The ledger says which jobs, campaigns and swarms
+    are ours and still live: without it a release could end one the user was never asked about, so it goes no
+    further. `busy`: another process holds it, and the same call soon works; else calling again does not help and the
+    user is told at once. `job`: the compute block's scheduler job, where this process knows it."""
+    cancel, _check, by_user = _scheduler_cmds(facility_meta(app).scheduler)
+    why = ("could not be read: another hpc-bridge process holds it" if busy else
+           f"could not be opened or read ({type(exc).__name__}: {str(exc).rstrip('.')})")
+    then = (f"Call {op}_endpoint again in a few seconds. If it is still held after a few tries, tell the user:" if busy
+            else f"Tell the user now: {op}_endpoint can end nothing until the ledger can be read again. Meanwhile")
+    return (f"The {op} is not done: hpc-bridge's ledger, its own record of the jobs, campaigns and swarms it started, "
+            f"{why}. Without it the {op} cannot tell whose work it would end, so it went no further, and spend is NOT "
+            f"confirmed stopped: what was up can still bill. {then} they can see what is running with "
+            f"`{by_user.format(user='$USER')}` and end {'the compute block' if job else 'a job of hpc-bridge'} with "
+            f"`{cancel.format(job=job or '<job>')}`.")
+
+
+def _newer_block_notice(op: Literal["stop", "teardown"], job: str | None, *, let_go: bool) -> str:
+    """A stop or a teardown beside another call's confirmed bring-up of a block it was not asked to end. `job`: that
+    block's scheduler job, where it is known. `let_go`: hpc-bridge has let go of that block since, and no release that
+    began after its yes was confirmed. What became of the block this call was for follows, in its own words."""
+    if let_go:
+        return (f"Spend is NOT confirmed stopped: while this {op} ran, another call had the user's yes to a new "
+                "compute block. hpc-bridge has let go of that block since, and no release made after that yes has "
+                f"confirmed it gone, so it may still run. Call {op}_endpoint again to confirm it. The rest speaks "
+                f"only of what this {op} was for:")
+    named = f" (scheduler job {job})" if job else ""
+    return (f"Spend is NOT confirmed stopped: while this {op} ran, another call had the user's yes to a new compute "
+            f"block{named}, and this {op} leaves that block as it is. Once that call has answered, call {op}_endpoint "
+            f"again for the new block. The rest speaks only of what this {op} was for:")
 
 
 _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero-SSH)."

@@ -134,7 +134,7 @@ async def test_r2_s1_the_envelopes_block_refusal_never_sets_the_env(tmp_path, mo
 
     sched = FakeSched(tmp_path / "sched", user="u")
     app = _app(tmp_path, sched)
-    await _confirmed(app, command="sleep 60", envelope={"cap": 5})
+    await _confirmed(app, command="sleep 60", envelope={"cap": 50, "max_nodes_per_block": 1})
     rt = server._shape_runtime(app, "compute")
     rt.user_endpoint_config["walltime"] = "01:00:00"
     st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main", nodes=4,

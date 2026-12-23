@@ -354,16 +354,19 @@ async def test_swarm_an_unreadable_ceiling_lays_nothing_down_before_it_refuses(t
     assert _installs(w) == 1 and len(w.sched.calls("qsub")) == 1
 
 
-# ---- what the ceiling never governed ------------------------------------------------------------------------------------
+# ---- the single agent's path: the free login shape is not governed, its billed block is ------------------------------------------------------------------------------------
 
-async def test_the_single_agent_repl_path_is_not_governed_by_the_ceiling(world, monkeypatch):
+async def test_a_compute_block_is_governed_by_the_ceiling_and_the_login_shape_is_not(world, monkeypatch):
+    """One spend system, step 4: a compute block is a reservation like any other, so a ceiling that cannot be read
+    refuses its yes (it had been passed by), and the question says so first."""
     from hpc_bridge import server
 
     monkeypatch.setenv(VAR, "100 SU")
     sh = await server._run_shell(world.app, "echo hi", shape="login", agent_call=True)
     assert sh.phase == "complete" and VAR not in (sh.notice or ""), sh
     ask = await server._ensure_endpoint_up(world.app, "compute", partition="main")
-    assert ask.status == "needs_confirmation" and VAR not in (ask.notice or ""), ask
-    up = await server._ensure_endpoint_up(world.app, "compute", partition="main", confirm_spend=True)
-    assert up.status != "needs_confirmation" and VAR not in (up.notice or ""), up
-    assert world.app.shapes["compute"].spend_confirmed
+    assert ask.status == "needs_confirmation" and VAR in (ask.notice or ""), ask
+    no = await server._ensure_endpoint_up(world.app, "compute", partition="main", confirm_spend=True)
+    assert (no.status, no.reason) == ("refused", "envelope_ceiling") and VAR in (no.notice or ""), no
+    rt = world.app.shapes.get("compute")
+    assert rt is None or not rt.spend_confirmed

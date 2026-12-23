@@ -290,7 +290,8 @@ async def test_c_a_teardown_whose_jobs_cannot_be_read_is_never_down(monkeypatch)
 
 async def test_c_a_teardown_whose_ledger_is_there_but_will_not_open_is_never_down(monkeypatch):
     """"The ledger could not be read" is not "there is no ledger" (the verify's caution): a server that has not opened
-    the ledger yet, whose open fails, never takes that for no jobs — a job of its ledger may still bill."""
+    the ledger yet, whose open fails, never takes that for no jobs — a job of its ledger may still bill. It cannot ask
+    about that job, so it tears nothing down: the login node the job would be cancelled through stays."""
     fac = _Slurm()
     s1, _n = await _session_1(monkeypatch, fac)
     _a_job(s1, _an_envelope(s1, EID), "4242")
@@ -303,8 +304,8 @@ async def test_c_a_teardown_whose_ledger_is_there_but_will_not_open_is_never_dow
 
     monkeypatch.setattr(Ledger, "open", classmethod(will_not_open))
     st = await server._teardown_endpoint(s1)
-    assert s1.state.endpoint_id is None, st                   # the teardown itself went through
-    assert st.status == "draining" and st.spend_stopped is None, st
+    assert s1.state.endpoint_id == EID, st                    # nothing was torn down: the block is still up
+    assert st.status == "draining" and st.block_state == "warm" and st.spend_stopped is False, st
     assert "disk I/O error" in st.notice and "NOT confirmed stopped" in st.notice, st.notice
 
 

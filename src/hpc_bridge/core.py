@@ -432,7 +432,7 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
     for view in app.views():
         if ident in view.tasks or any(getattr(h.future, "task_id", None) == ident for h in view.tasks.values()):
             return view.here
-    led = batch.ledger_if_any(app)
+    led = batch.ledger_if_it_opens(app)
     if led is None:
         return None
     try:
@@ -572,17 +572,20 @@ class ToolCall:
     async def _stopped(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
         app = self._on()
         t0, began = time.monotonic(), time.time()
-        st = await stopping._stop_endpoint(app, jobs, campaigns, swarms, agent=self.agent)
-        if st.status not in ("down", "draining"):
-            return st
-        # what the stop LEAVES on the login node (the endpoint stays there for reuse), from one fresh read there: the
-        # agent says it as measured, never "a small process" (the value-study pilot, 2026-12-16) — within what is left
-        # of the stop's own budget, else what is held (review round 1 of #386, F2)
-        left_s = stopping.STOP_BUDGET_S - (time.monotonic() - t0) - 5.0
-        if left_s < 1.0:
-            return await commands._with_footprint(app, st, left=True, wait=False, since=began)
-        return await commands._with_footprint(app, st, left=True, fresh=True,
-                                              bound=min(commands.FOOTPRINT_WAIT_S, left_s), since=began)
+
+        async def with_footprint(st: EndpointStatus) -> EndpointStatus:
+            if st.status not in ("down", "draining"):
+                return st
+            # what the stop LEAVES on the login node (the endpoint stays there for reuse), from one fresh read there:
+            # the agent says it as measured, never "a small process" (the value-study pilot, 2026-12-16) — within what
+            # is left of the stop's own budget, else what is held (review round 1 of #386, F2)
+            left_s = stopping.STOP_BUDGET_S - (time.monotonic() - t0) - 5.0
+            if left_s < 1.0:
+                return await commands._with_footprint(app, st, left=True, wait=False, since=began)
+            return await commands._with_footprint(app, st, left=True, fresh=True,
+                                                  bound=min(commands.FOOTPRINT_WAIT_S, left_s), since=began)
+
+        return await stopping._stop_endpoint(app, jobs, campaigns, swarms, agent=self.agent, then=with_footprint)
 
     @calls._fills_spend
     async def teardown_endpoint(self, jobs: Ending = None, campaigns: Ending = None,

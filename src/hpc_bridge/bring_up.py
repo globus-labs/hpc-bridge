@@ -3,9 +3,11 @@ consolidation Stage 7)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import time
+from collections.abc import Iterator
 from typing import Any, Literal, NamedTuple
 
 from . import (
@@ -21,6 +23,7 @@ from . import (
     resources,
     sched_channel,
     scheduler_ops,
+    spend_view,
     stewards,
     warmth,
 )
@@ -42,7 +45,7 @@ from .context import (
 )
 from .cost import (
     _billable,
-    spend_unit,
+    unstart_clock,
 )
 from .lifecycle import BlockState, ProvisionResult
 from .login import NO_LOGIN, LoginNeededError
@@ -77,7 +80,9 @@ from .notices.spend import (
     _rejected_switch_note,
     _switch_receipt,
     _terms_line,
+    _yes_spent_notice,
 )
+from .resources import NODE_HOURS
 from .runner import (
     HANDLES_UNREAD,
     _no_account_failure,
@@ -88,9 +93,11 @@ from .terms import (
     block_terms,
     size_key,
     size_refusal,
+    terms_key,
     walltime_arg,
     walltime_refusal,
     with_default_gpus,
+    with_terms,
 )
 from .warmth import (
     _apply_account,
@@ -174,19 +181,35 @@ async def _ensure_endpoint_up(
                 return refused
     rt0 = app.shapes.get(shape)
     before = (rt0, rt0.spend_confirmed, rt0.block_epoch) if rt0 is not None else None
-    st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                               whole_node, recheck=recheck, workers=workers, walltime=walltime)
-    if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
-        # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock), and
-        # this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
-        unread.earlier_unread = False
-        await earlier.refresh(app, app.state.endpoint_id,
-                              app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
-                              force=True)
-        st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
-                                   whole_node, recheck=recheck, workers=workers, walltime=walltime)
-        if (again := app.shapes.get(shape)) is not None:
-            again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
+    yes = _Yes(stops=app.compute_stops)
+    try:
+        with _on_its_way(app, yes, carried=confirm_spend and shape == DEFAULT_SHAPE):
+            st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
+                                       whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
+                                       yes=yes)
+            if (unread := app.shapes.get(shape)) is not None and unread.earlier_unread:
+                # the bring-up learnt an endpoint whose record no read of this process covers: read now (off the lock),
+                # and this yes decided again — reused, asked about, or a fresh block (hpc_bridge.earlier.unread)
+                unread.earlier_unread = False
+                await earlier.refresh(app, app.state.endpoint_id,
+                                      app.login_channel.runner(app) if facility_caps(app).has_login_channel else None,
+                                      force=True)
+                st = await _ensure_up_once(app, shape, partition, confirm_spend, account, cores, memory_gb, gpus, nodes,
+                                           whole_node, recheck=recheck, workers=workers, walltime=walltime, agent=agent,
+                                           yes=yes)
+                if (again := app.shapes.get(shape)) is not None:
+                    again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
+    except warmth.YesSpent as exc:   # the same call with no yes: the block as it is now, or the question about it
+        rt = app.shapes.get(shape)
+        kept = rt is not None and rt.spend_confirmed
+        if kept:   # another call's block is up: stated as it is — the terms this call names would let go of it, and the
+            partition = account = walltime = cores = memory_gb = gpus = nodes = whole_node = workers = None
+            env = None   # …env would move the commands that run there to another one
+        st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes, whole_node,
+                                       recheck=recheck, workers=workers, env=env, say_env=say_env, agent=agent,
+                                       walltime=walltime)
+        st.notice = f"{_yes_spent_notice(str(exc), kept=kept)} {st.notice or ''}".strip()
+        return st
     chosen: envs.Chosen | None = None
     if spec is not None:
         if st._nothing_set:
@@ -266,10 +289,14 @@ async def _ensure_up_once(
     recheck: bool = True,
     workers: int | None = None,
     walltime: str | None = None,
+    agent: Agent = IMPLICIT,
+    yes: _Yes,
 ) -> EndpointStatus:
     """ensure_endpoint_up, in four steps: the call's arguments checked (`_checked_args`: nothing is set unless all of
     them hold), the terms applied to the shape (`_apply_terms`), the block provisioned behind the spend and account
     floors (`warmth._provision`), and the answer shaped (`_block_answer` under the lock, `_finish_answer` off it).
+    `yes`: what this call's confirm_spend covers, kept over its passes; raises `warmth.YesSpent` where that is not the
+    block that would start.
     `recheck` (the tool's own call): a check is sent even when one passed moments ago — a status probe re-verifies the
     worker. A caller about to send work there (run_batch) passes False: a check that passed within the canary TTL is
     trusted, as run_shell trusts it — its work carries the wrong-block guard. `workers` (run_batch's derived block): the
@@ -283,9 +310,17 @@ async def _ensure_up_once(
     Client built then would run the SDK's own login on stdin (facility-routes review, 2026-12-08) — on the shape's
     standing state (`_login_status`)."""
     async def one_pass() -> EndpointStatus | _NeedsLogin:
-        return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirm_spend, account=account,
-                                     cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes, whole_node=whole_node,
-                                     recheck=recheck, workers=workers, walltime=walltime)
+        # a yes that reserved nothing for the block it would start is admitted again (`_YesUnreserved`), as if this call
+        # had come after the one that got in between; met twice, it is asked for
+        for confirming in (confirm_spend, confirm_spend, False):
+            try:
+                return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirming, account=account,
+                                             cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes,
+                                             whole_node=whole_node, recheck=recheck, workers=workers, yes=yes,
+                                             walltime=walltime, agent=agent)
+            except _YesUnreserved:
+                continue
+        raise AssertionError("unreachable")  # pragma: no cover - a pass with no yes is never unreserved
 
     st = await one_pass()
     if not isinstance(st, _NeedsLogin):
@@ -330,30 +365,83 @@ class _NeedsLogin(NamedTuple):
     applied: _Applied | None
 
 
+@dataclasses.dataclass
+class _Yes:
+    """What this call's yes covers: the block it was first admitted for, and nothing else. Kept over every pass the call
+    makes, and compared under the lock with the block that would start (`_check_yes`)."""
+
+    stops: int                            # AppCtx.compute_stops as the call began
+    block: dict[str, Any] | None = None   # that block's config (terms.with_terms), set as it is admitted; None: not yet
+
+
+@contextlib.contextmanager
+def _on_its_way(app: AppCtx, yes: _Yes, *, carried: bool) -> Iterator[None]:
+    """While this call may start a compute block on its yes (`carried`), a stop beside it can see that
+    (`AppCtx.block_yeses`), before anything of the block is recorded."""
+    yeses = app.block_yeses   # this facility's, whatever is bound at the end
+    if carried:
+        yeses.append(yes.stops)
+    try:
+        yield
+    finally:
+        if carried:
+            yeses.remove(yes.stops)
+
+
+class _YesUnreserved(Exception):
+    """This call's yes covers the block that would start, but reserved nothing for it: the block was up when the yes was
+    admitted, and is not now (its submission was refused, or another call switched to other terms). Recorded as it is,
+    it would start a block no budget and no ceiling counts, so it is admitted again."""
+
+
+def _check_yes(app: AppCtx, rt: ShapeRuntime, asked: _Asked, yes: _Yes) -> None:
+    """A yes covers the block it was admitted for, and nothing else: raises where what this call would now start is
+    another block (`warmth.YesSpent`), or one it holds no reservation for (`_YesUnreserved`). Read before the call's
+    terms are applied, so a yes refused here leaves a block that is up as it is. Callers hold app.lock."""
+    now = rt.user_endpoint_config
+    would = with_terms(app, now, partition=asked.partition, account=asked.account, walltime=asked.walltime,
+                       sizing=asked.sizing)
+    warmth.check_not_let_go(app, yes.stops)
+    if asked.confirmed_already and rt.reap.told:   # (a new block's yes clears it, warmth._provision)
+        raise warmth.YesSpent("the block it was for was found gone, and another call was told so")
+    if yes.block is not None and terms_key(app, would) != terms_key(app, yes.block):
+        raise warmth.YesSpent("another call changed the block's terms")
+    if asked.confirmed_already and not (rt.spend_confirmed and terms_key(app, now) == terms_key(app, would)):
+        raise _YesUnreserved
+
+
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
-    workers: int | None, walltime: str | None = None,
+    workers: int | None, yes: _Yes, walltime: str | None = None, agent: Agent = IMPLICIT,
 ) -> EndpointStatus | _NeedsLogin:
     """One pass of `_ensure_up_once`: its four steps, or `_NeedsLogin` when the block step would reach Globus with no
     login stored — or the size or walltime it names needs a facility template unread for want of one
     (`_template_refusal`)."""
     try:
         asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
-                                    confirm_spend=confirm_spend, workers=workers, walltime=walltime)
+                                    confirm_spend=confirm_spend, workers=workers, yes=yes, walltime=walltime,
+                                    agent=agent)
     except LoginNeededError:   # (raised before an envelope's admission: no reservation was made)
         return _NeedsLogin(None, None)
-    reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
+    reserved = app.block_reserved.pop(shape, None)   # the ledger's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
-    # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request — the
-    # exchange and the login shape are never called under app.lock — and one no block took has its mailbox terminated
-    # (hpc_bridge.stewards; stewards off: nothing, and no await)
-    prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
+    prep: stewards.Prepared | None = None
     try:
+        # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request —
+        # the exchange and the login shape are never called under app.lock — and one no block took has its mailbox
+        # terminated (hpc_bridge.stewards; stewards off: nothing, and no await)
+        prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
         return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
-                                      prep=prep)
+                                      prep=prep, agent=agent, yes=yes)
     finally:
+        app.block_confirming.discard(reserved)   # first, whatever the rest does: held on, every later yes would wait
+        if reserved is not None and reserved not in app.block_clocks:
+            # no block took it — the yes was not recorded (a reap told first, an earlier server's block to ask about, a
+            # login to make, an account to name), or it covers another block than the one that would start: it holds
+            # nothing, and the budget is as it was (a pass made again reserves once more: one per block)
+            governance.drop_block_reservation(app, reserved, "no block was asked for on it")
         await stewards.discard(app, prep)
 
 
@@ -370,15 +458,8 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
         return None
     rt = app.shapes.get(shape)
     now = dict(rt.user_endpoint_config) if rt is not None else warmth._seed_uec(app, shape)
-    after = dict(now)
-    for key, value in (("partition", asked.partition), ("account", asked.account), ("walltime", asked.walltime)):
-        if value is not None:
-            after[key] = value
-    for key, value in asked.sizing.items():
-        if value is None:
-            after.pop(key, None)
-        else:
-            after[key] = value
+    after = with_terms(app, now, partition=asked.partition, account=asked.account, walltime=asked.walltime,
+                       sizing=asked.sizing)
     if rt is not None and rt.spend_confirmed and after == now:
         return None   # no new block request may be drawn (as prepare_block reads it): nothing more to ask
     if facility_meta(app).account_required and not after.get("account"):
@@ -391,7 +472,8 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
 
 
 async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any, *, confirm_spend: bool,
-                           recheck: bool, prep: stewards.Prepared | None) -> EndpointStatus | _NeedsLogin:
+                           recheck: bool, prep: stewards.Prepared | None, agent: Agent,
+                           yes: _Yes) -> EndpointStatus | _NeedsLogin:
     """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
     provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
     stewards.PREPARED), and the answer shaped."""
@@ -407,38 +489,33 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
             # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
             raise warmth.WatchMoved
         rt = _shape_runtime(app, shape)
+        if confirm_spend and shape == DEFAULT_SHAPE:
+            _check_yes(app, rt, asked, yes)
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
-        prior = rt.block.reservation
-        if reserved is not None:
-            # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
-            # a reap, a rejection or a switch starts another Block (governance._link_block; review round 3, R3-B1)
-            rt.block.reservation = reserved
         placed = stewards.PREPARED.set(prep)   # warmth._fresh_block takes it if it draws a block request
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
             # second check right after one passed, slow under load, read a live block as reaped (sweep 2026-11-02).
-            state = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
-        except LoginNeededError:
-            # nothing reached Globus and the yes was not recorded: the reservation this confirmation made stands for no
-            # block, so it goes (a pass made again after a login lands reserves once more: one per block, review
-            # round 2 of the login gate). The gate runs off the lock (_ensure_up_once).
-            if reserved is not None:
-                governance.drop_block_reservation(app, reserved, "its confirmation met no stored Globus login: no "
-                                                                 "block was asked for")
-                rt.block.reservation = prior
+            # `reserved`: it stands for the ONE block this yes confirms, never a later one — a reap, a rejection or a
+            # switch starts another Block (governance._link_block; review round 3, R3-B1).
+            state = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend,
+                                            reservation=reserved)
+        except LoginNeededError:   # nothing reached Globus; the gate runs off the lock (_ensure_up_once)
             return _NeedsLogin(rt, applied)
-        except warmth.WatchMoved:
-            raise   # a wait's look found what it watched gone: the wait says so (`_wait_for_block`)
+        except (warmth.WatchMoved, warmth.YesSpent):
+            raise   # what a wait watched is gone (`_wait_for_block` says so), or the yes is (`_ensure_endpoint_up`)
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
             return _down_status(app.state.endpoint_id, applied,
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         finally:
             stewards.PREPARED.reset(placed)
-        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
+            if not rt.spend_confirmed:   # what the yes confirmed is not what the block would be: asked again
+                unstart_clock(rt, app, reserved or rt.block.reservation)
+        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend, agent=agent)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
         uec, read_login = dict(rt.user_endpoint_config), app.login_channel.reader(app)
@@ -462,12 +539,13 @@ class _Asked(NamedTuple):
     sizing: dict[str, Any]  # resources.requested's, with a derived block's workers ({} on the login shape)
     sizes_named: list[str]  # the size arguments the call gave, by name: a login shape says them ignored
     walltime: str | None    # HH:MM:SS (terms.walltime_arg)
+    confirmed_already: bool = False   # its yes is for a block already confirmed: it reserved nothing (_YesUnreserved)
 
 
 async def _checked_args(
     app: AppCtx, shape: str, partition: str | None, account: str | None, cores: int | None, memory_gb: float | None,
     gpus: int | None, nodes: int | None, whole_node: bool | None, *, confirm_spend: bool, workers: int | None,
-    walltime: str | None = None,
+    yes: _Yes, walltime: str | None = None, agent: Agent = IMPLICIT,
 ) -> _Asked | EndpointStatus:
     """An ensure_endpoint_up's arguments, checked before anything is set: a facility bound and a shape it serves, a
     well-formed partition, account and walltime, a well-formed size, terms the facility sends and a size the partition
@@ -517,19 +595,29 @@ async def _checked_args(
                                                     walltime=walltime))):
         async with app.lock:
             return calls._set_nothing(_dropped_term_status(app, shape, dropped))
+    already = False
     if confirm_spend and shape == DEFAULT_SHAPE:
+        rt = app.shapes.get(shape)
+        would = with_terms(app, rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, shape),
+                           partition=partition, account=account, walltime=walltime, sizing=sizing)
+        if yes.block is None:   # (a pass made again keeps the first one's: what the user said yes to)
+            yes.block = would
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await governance.block_admission(app, shape, partition=partition, account=account,
-                                                   sizing=sizing if not login_only else None, walltime=walltime)
+                                                   sizing=sizing if not login_only else None, walltime=walltime,
+                                                   agent_id=agent.consent)
         if refused is not None:
             # held off by a re-bind: the block as this process knows it
             if refused.reason == sched_channel.CALL_IN_FLIGHT:
                 refused.block_state = calls._standing_block(app, shape)
             return calls._set_nothing(refused)
+        up = app.shapes.get(shape)
+        already = (shape not in app.block_reserved and up is not None and up.spend_confirmed
+                   and terms_key(app, up.user_endpoint_config) == terms_key(app, would))
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
-    return _Asked(partition, account, sizing, named, walltime)
+    return _Asked(partition, account, sizing, named, walltime, already)
 
 
 def _nothing_there(app: AppCtx, notice: str) -> EndpointStatus:
@@ -687,7 +775,7 @@ class _Pending(NamedTuple):
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
-                  confirm_spend: bool) -> EndpointStatus | _Pending:
+                  confirm_spend: bool, agent: Agent) -> EndpointStatus | _Pending:
     """The answer to the block's state after `warmth._provision` (`state`): the spend or account floor's question
     (nothing started by this call), a still-cold block's verdict that ends the polling (`_cold_verdict`), or — up, or
     still provisioning — the answer as it stands (`_Pending`). Callers hold app.lock."""
@@ -700,6 +788,9 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
+        # …and what the yes adds to this conversation's budget, once the row of a block just found gone says so
+        spend_view.write_clocks(app)
+        envelope, budget = governance.budget_words(app, rt.user_endpoint_config, agent.consent)
         return EndpointStatus(
             status="needs_confirmation",
             block_state="provisioning" if rt.reap.kicked else "cold",
@@ -707,7 +798,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             partition=applied.partition,
             account=applied.account,
             block=terms,
-            notice=lead + _needs_confirmation_notice(app, rt, terms),
+            envelope=envelope,
+            notice=lead + _needs_confirmation_notice(app, rt, terms, budget=budget),
         )
     if state == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
         terms = block_terms(app, rt, named=applied.named)
@@ -742,11 +834,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds
             notice += f" {_spend_clock_note(rt)}"   # where its figure starts (the billed sweeps of 2026-12-12)
-            if spend_unit(app) == "node-hours":   # walk finding: a 0, then a null, on a billed block read as free
-                why = ("no charge factor is configured for this facility" if app.charge_factor is None else
-                       "HPC_BRIDGE_CHARGE_FACTOR prices one facility, and this session has billed on more")
-                notice += (f" (session_spend counts node-hours: {why}, so it is not in the allocation's own units — "
-                           "the block is a billed allocation, not a free tier)")
+            if spend_view.session_bill(app).unit == NODE_HOURS:   # walk finding: a 0 on a billed block read as free
+                notice += (" (session_spend counts node-hours: the block is a billed allocation, not a free tier)")
     else:
         status = "provisioning"
         if rt.block.cold_since is None:  # start the grace clock on the first cold poll
@@ -792,6 +881,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     st = EndpointStatus(status=status, block_state=state, endpoint_id=eid,
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
+                        envelope=governance.block_envelope(app, rt.block.reservation) if billable else None,
                         notice=notice)
     return _Pending(st, elapsed, billable, repaired, offline,
                     warmth.watch_of(app, shape) if status == "provisioning" else None)
@@ -1237,7 +1327,8 @@ def _after_wait(first: EndpointStatus, last: EndpointStatus, waited_s: float, sh
 def _restated(first: EndpointStatus) -> EndpointStatus:
     """The call's first answer, given again after a wait: the same answer, its session spend read again at the tool
     boundary (`_fills_spend`), not as it stood when the wait began."""
-    return EndpointStatus.model_validate(first.model_dump(exclude={"session_spend", "session_spend_unit"}))
+    return EndpointStatus.model_validate(first.model_dump(
+        exclude={"session_spend", "session_spend_unit", "session_spend_basis", "session_spend_other"}))
 
 
 def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool) -> EndpointStatus:

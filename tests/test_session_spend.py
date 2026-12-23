@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import core, cost, server, warmth
+from hpc_bridge import core, cost, server, spend_view, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -291,10 +291,10 @@ async def test_the_boundary_fills_only_what_no_builder_set_and_a_detach_keeps_th
     total survives it (the user's decision of 2026-12-06: it had started again from 0, so a teardown and a detach had
     to read their figure before the reset and carry it by hand)."""
     app = _app(factor=None, billed=1.0)
-    kept = cost.with_session_spend(app, EndpointStatus(status="down", block_state="cold", session_spend=1.5,
+    kept = spend_view.with_session_spend(app, EndpointStatus(status="down", block_state="cold", session_spend=1.5,
                                                        session_spend_unit="node-hours"))
     assert kept.session_spend == 1.5
-    filled = cost.with_session_spend(app, ShellOutcome(phase="failed", block_state="cold"))
+    filled = spend_view.with_session_spend(app, ShellOutcome(phase="failed", block_state="cold"))
     assert filled.session_spend == pytest.approx(1.0) and filled.session_spend_unit == "node-hours"
     assert {"session_spend", "session_spend_unit"} <= filled.model_fields_set
     # end to end: a facility endpoint's detach drops every shape; the session keeps what its block billed
@@ -304,12 +304,12 @@ async def test_the_boundary_fills_only_what_no_builder_set_and_a_detach_keeps_th
     st = await _teardown_endpoint(mep)
     assert st.status == "down" and st.session_spend is not None and st.session_spend >= 1.0 - 1e-3
     assert st.session_spend_unit == "billing units"
-    assert cost._total_session_spend(mep) == pytest.approx(st.session_spend)   # it read 0.0: "a new binding's"
+    assert spend_view.session_bill(mep).spent == pytest.approx(st.session_spend)   # it read 0.0: "a new binding's"
 
 
 # The functions that may set `session_spend` (and its unit) themselves: the boundary alone. A teardown and a facility
 # detach had carried their own, read before the binding reset to 0; the reset keeps the session's total now.
-_BY_HAND = {("cost.py", "with_session_spend")}
+_BY_HAND = {("spend_view.py", "with_session_spend")}
 
 
 def _sets_session_spend(node: ast.AST) -> bool:
@@ -409,11 +409,11 @@ async def test_a_busy_answer_carries_the_figure_through_fastmcps_own_tool_run():
 
 
 def test_the_figure_says_whose_blocks_it_counts():
-    """Review round 1: `status` of a job or a swarm says the session's figure while that work bills on its own meter;
-    the field says it counts the session's own compute blocks only."""
+    """Review round 1: the field says whose work it counts — since the one spend system's step 4, everything the
+    session started, not its compute blocks alone."""
     for model in (ShellOutcome, EndpointStatus, BatchStatus):
         said = model.model_fields["session_spend"].description or ""
-        assert "submit_job" in said and "swarm" in said and "campaign" in said, model.__name__
+        assert "blocks" in said and "job" in said and "swarm" in said and "campaign" in said, model.__name__
 
 
 # ---- C3: the bill starts at the block's proof --------------------------------------------------------------------------

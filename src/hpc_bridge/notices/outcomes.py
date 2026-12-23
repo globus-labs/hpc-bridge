@@ -62,17 +62,20 @@ def _needs_account_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
     )
 
 
-def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime) -> ShellOutcome:
+def _needs_confirmation_outcome(app: AppCtx, rt: ShapeRuntime, agent_id: str | None = None, *,
+                                notice: str | None = None) -> ShellOutcome:
     """A billed shape whose spend wasn't acknowledged: the command is NOT dispatched and no
     block is started by it. The agent must run the budget gate and confirm via ensure_endpoint_up.
     After a reap found by a check, that check may already be bringing a block up — say so in block_state. Its `block`
-    and the head of its notice name the terms, in the words ensure_endpoint_up's use."""
+    and the head of its notice name the terms, in the words ensure_endpoint_up's use. `agent_id`: the conversation asked
+    (`Agent.consent`; default: the call's). `notice`: the question, where the caller has its own."""
     terms = block_terms(app, rt)
     return ShellOutcome(
         phase="needs_confirmation",
         block_state="provisioning" if rt.reap.kicked else "cold",
         block=terms,
-        notice=_needs_confirmation_notice(app, rt, terms, said="Spend not confirmed, so nothing ran. "),
+        notice=notice or _needs_confirmation_notice(app, rt, terms, said="Spend not confirmed, so nothing ran. ",
+                                                    agent_id=agent_id),
     )
 
 # A task whose call the client cancelled: the agent never saw its id, so a notice naming one says where it came from.

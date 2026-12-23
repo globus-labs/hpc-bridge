@@ -8,9 +8,9 @@ P3 (sweep 20261206-0036; decision #9, option b). A connect that reattaches to th
 
 Decision #7 (modelling review M4, spike E1). A refusal names only the ways out its own call has. `open_campaign` cannot
    raise an envelope's cap (its yes with `envelope={cap: …}` is exhausted again, the cap unchanged), yet its
-   `envelope_exhausted` said "raise the envelope's cap". So did a compute block's admission (ensure_endpoint_up and
-   run_batch take no cap) and `submit_job(adopt=…)`, which never reads `envelope.cap`. Only a Jobs-mode job's own
-   `submit_job(…, envelope={cap: …}, confirm_spend=True)` raises the cap, and its words keep it.
+   `envelope_exhausted` said "raise the envelope's cap". So did `submit_job(adopt=…)`, which never reads
+   `envelope.cap`. Only a Jobs-mode job's own `submit_job(…, envelope={cap: …}, confirm_spend=True)` raises the cap —
+   and, since the one spend system (2026-12-22), a compute block's yes, by that block's worst case.
 """
 from __future__ import annotations
 
@@ -104,18 +104,25 @@ async def test_a_campaign_that_does_not_fit_names_no_cap_raise_and_its_named_way
     assert smaller.phase == "open" and smaller.campaign.envelope_id == eid, smaller
 
 
-async def test_a_block_that_does_not_fit_the_envelope_names_no_cap_raise(world):  # noqa: F811
-    """A compute block's confirmation (ensure_endpoint_up, run_batch) takes no cap: its refusal names none."""
+async def test_a_block_that_does_not_fit_the_envelope_adds_its_worst_case_to_it(world, monkeypatch):  # noqa: F811
+    """One spend system, step 4 (the user's D2): a compute block's yes is one block's, and it raises the session's
+    envelope by that block's worst case where there is no room — said in the question, before the yes. (A campaign's
+    yes still raises nothing: the test above.)"""
     from hpc_bridge import server
+    from tests.test_batch_phase2a_r1 import _capture_provision, _pool_rows
 
-    await _confirmed(world.app, command="sleep 3600", envelope={"cap": 4.5})   # 4 of 4.5 held by the job
-    server._shape_runtime(world.app, "compute").user_endpoint_config["walltime"] = "01:00:00"   # a bound: 4 units
-    st = await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")
-    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
-    assert not _names_a_raise(st.notice), st.notice
-    assert "cannot raise the envelope's cap" in (st.notice or ""), st.notice
-    assert "slice" not in (st.notice or ""), st.notice   # round 2: a 1-core slice bills 1, over the 0.5 left
-    assert "wait for the envelope's jobs to end" in (st.notice or ""), st.notice
+    first = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 4.5})   # 4.2 of 4.5 held by the job
+    eid = first.envelope.envelope_id
+    server._shape_runtime(world.app, "compute").user_endpoint_config["walltime"] = "01:00:00"   # a bound: 4.2 units
+    ask = await server._ensure_endpoint_up(world.app, "compute", partition="main")
+    assert ask.status == "needs_confirmation" and ask.envelope is not None, ask
+    assert (ask.envelope.envelope_id, ask.envelope.cap, ask.envelope.state) == (eid, 4.5, "open"), ask.envelope
+    assert float(Ledger.open().envelope(eid)["cap"]) == 4.5                    # asked: nothing raised
+    await _capture_provision(monkeypatch, world.app)
+    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")
+    [row] = [j for j in _pool_rows(world.app) if j["state"] != "refused"]
+    assert (row["envelope_id"], row["worst_case"]) == (eid, 4.2) and round(row["cap_added"], 6) == 4.2, row
+    assert round(float(Ledger.open().envelope(eid)["cap"]), 6) == 8.7          # 4.5 + this block's worst case
 
 
 async def test_an_adoption_that_does_not_fit_names_no_cap_raise(world):  # noqa: F811
@@ -362,43 +369,6 @@ async def test_the_opening_proposal_still_names_a_larger_max_jobs(world):  # noq
     assert out.reason == "envelope_limit" and "a larger max_jobs" in (out.notice or ""), out.notice
 
 
-async def test_a_one_node_whole_block_that_does_not_fit_names_a_slice_not_fewer_nodes(tmp_path, monkeypatch):
-    from tests.test_batch_phase2a_r1 import _capture_provision
-
-    w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 4.2 of 5.5 held (1 h + 3 min)
-    st = await _block(w.app)                                                    # 1 whole node: 4.2
-    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
-    assert "fewer nodes" not in (st.notice or "") and "smaller block" not in (st.notice or ""), st.notice
-    assert "a slice on per-core partition 'shared'" in (st.notice or ""), st.notice
-    assert "wait for the envelope's jobs to end" in (st.notice or "") and not _names_a_raise(st.notice), st.notice
-    seen = await _capture_provision(monkeypatch, w.app)
-    await _block(w.app, partition="shared", cores=1, whole_node=False)          # the way out it names: 1.05
-    assert seen.get("pool") == [1.05], seen
-
-
-async def test_a_block_of_several_nodes_that_does_not_fit_names_fewer_nodes(tmp_path, monkeypatch):
-    from tests.test_batch_phase2a_r1 import _capture_provision
-
-    w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 8.5})        # 4.2 of 8.5 held
-    st = await _block(w.app, nodes=2)                                           # 8.4
-    assert st.status == "needs_confirmation" and "fewer nodes" in (st.notice or ""), st.notice
-    seen = await _capture_provision(monkeypatch, w.app)
-    await _block(w.app, nodes=1)                                                # the way out it names: 4.2
-    assert seen.get("pool") == [4.2], seen
-
-
-async def test_a_block_with_no_cheaper_shape_names_only_waiting(pbs):  # noqa: F811
-    """PBS, one whole-node queue: neither fewer nodes nor a per-core partition exists."""
-    await _confirmed(pbs.app, command="sleep 3600", partition="workq", envelope={"cap": 5.5})
-    st = await _block(pbs.app, partition="workq")
-    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
-    assert "fewer" not in (st.notice or "") and "slice" not in (st.notice or ""), st.notice
-    assert "smaller block" not in (st.notice or ""), st.notice                 # there is none
-    assert "wait for the envelope's jobs to end" in (st.notice or ""), st.notice
-
-
 # ---- 7. a swarm's cap is checked against what its envelope reserves --------------------------------------------------
 
 def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_cap_is_taken(tmp_path):
@@ -423,60 +393,6 @@ def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_ca
 # ======================================================================================================================
 # Review round 2 of 4433b99
 # ======================================================================================================================
-
-# ---- A. a smaller block is named only when it fits what is left -------------------------------------------------------
-
-async def test_no_smaller_block_is_named_when_none_fits_what_is_left(tmp_path):
-    w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 4.5})        # 4 of 4.5 held: 0.5 left
-    st = await _block(w.app, nodes=2)                                           # 8
-    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
-    assert "fewer nodes" not in (st.notice or "") and "slice" not in (st.notice or ""), st.notice
-    assert "ask the user to wait for the envelope's jobs to end" in (st.notice or ""), st.notice
-    one = await _block(w.app, nodes=1)                                          # why: 1 node is 4, a slice 1
-    sl = await _block(w.app, partition="shared", cores=1, whole_node=False)
-    assert "does not fit envelope" in (one.notice or "") and "does not fit envelope" in (sl.notice or "")
-
-
-async def test_fewer_nodes_is_not_named_when_one_node_does_not_fit_but_a_slice_that_fits_is(tmp_path, monkeypatch):
-    from tests.test_batch_phase2a_r1 import _capture_provision
-
-    w = _sliced_world(tmp_path)
-    await _confirmed(w.app, command="sleep 3600", envelope={"cap": 5.5})        # 1.3 left
-    st = await _block(w.app, nodes=2)                                     # 8.4; one node 4.2; a 1-core slice 1.05
-    assert "fewer nodes" not in (st.notice or ""), st.notice
-    assert "a slice on per-core partition 'shared'" in (st.notice or ""), st.notice
-    seen = await _capture_provision(monkeypatch, w.app)
-    await _block(w.app, partition="shared", cores=1, whole_node=False)          # the way out it names
-    assert seen.get("pool") == [1.05], seen
-
-
-def _pbs_node_hours(tmp_path):
-    """PBS with no charge weights (ALCF's shape): every queue counts node-hours, so a slice bills a whole node-hour."""
-    from types import SimpleNamespace
-
-    from hpc_bridge.models import PartitionShape
-    from tests.fake_sched import FakeSched
-    from tests.test_batch_phase2a import _app
-
-    queues = [PartitionShape(name="workq", kind="whole_node", cores=4),
-              PartitionShape(name="shared", kind="per_core", cores=4, memory_gb=16.0)]
-    sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=queues))
-
-
-async def test_a_slice_billed_as_a_whole_node_hour_is_not_named(tmp_path, monkeypatch):
-    from hpc_bridge import resources, sched_channel, terms
-
-    w = _pbs_node_hours(tmp_path)
-    monkeypatch.setattr(terms, "size_refusal", lambda *_a, **_k: None)   # the price alone decides here
-    await _confirmed(w.app, command="sleep 3600", partition="workq", envelope={"cap": 1.5})   # 1.05: 0.45 left
-    st = await _block(w.app, partition="workq")                                 # 1.05 node-hours
-    assert st.status == "needs_confirmation" and "does not fit envelope" in (st.notice or ""), st
-    assert "slice" not in (st.notice or ""), st.notice
-    one = {"compute": True, "partition": "shared", resources.CORES: 1, resources.WHOLE: False}
-    assert sched_channel._priced(w.app, one, 3600.0).worst == 1.05                     # why: a slice bills a node-hour too
-
 
 # ---- B. a config is proven only on the endpoint THIS facility id bootstrapped -----------------------------------------
 
@@ -541,18 +457,25 @@ async def test_a_block_over_the_envelopes_max_jobs_names_how_to_close_it(tmp_pat
     assert seen.get("confirm") is True, seen
 
 
-async def test_a_block_past_the_envelopes_deadline_names_how_to_go_on(tmp_path, monkeypatch):
-    import time
-
+async def test_a_block_whose_envelope_is_closed_while_it_is_read_names_how_to_go_on(tmp_path, monkeypatch):
+    """The user closed the budget between the choice and the reservation: the block asks again. (One whose deadline
+    passed is chosen again on the same yes: test_block_budget.)"""
+    from hpc_bridge import sched_channel
     from tests.test_batch_phase2a_r1 import _capture_provision
 
     w = _sliced_world(tmp_path)
     first = await _confirmed(w.app, command="sleep 3600", envelope={"cap": 100})
-    Ledger.open().update_envelope(first.envelope.envelope_id, deadline=time.time() - 1)   # its deadline passed
+    login = sched_channel._login
+
+    async def closed_meanwhile(*a, **k):
+        Ledger.open().update_envelope(first.envelope.envelope_id, state="draining", close_reason="cancel")
+        return await login(*a, **k)
+
+    monkeypatch.setattr(sched_channel, "_login", closed_meanwhile)
     st = await _block(w.app)
     assert st.status == "needs_confirmation" and st.reason == "envelope_limit", st
     assert "admits nothing more" in (st.notice or ""), st.notice
-    assert "the same call again starts it outside any envelope" in (st.notice or ""), st.notice
+    assert "the same call again starts it in a budget of its own" in (st.notice or ""), st.notice
     seen = await _capture_provision(monkeypatch, w.app)
     await _block(w.app)                                                         # the way out it names
     assert seen.get("confirm") is True, seen

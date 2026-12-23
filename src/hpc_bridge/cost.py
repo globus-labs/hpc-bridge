@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TypeVar
+import uuid
+from collections.abc import Collection, Iterable
+from typing import Any
 
 from . import shapes
-from .context import AppCtx, ShapeRuntime, facility_key
-from .models import BatchStatus, EndpointStatus, ShellOutcome, SpendUnit
-
-# The answers that carry `session_spend` (with_session_spend).
-Answer = TypeVar("Answer", bound=ShellOutcome | EndpointStatus | BatchStatus)
+from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
+from .meter import base_id
+from .runner import CanaryResult, answered_job
+from .state import _state_dir
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -103,6 +104,150 @@ def _block_nodes(rt: ShapeRuntime, app: AppCtx) -> int:
 # free tier (code review 2026-12, #1) — not even when its clock is read, or banked, in the tick it started (a coarse
 # clock, a stop at once). The free login shape never starts a clock, so a session that used only it reads 0.
 _MIN_BILLED_S = 1.0
+_QUEUED = ("PENDING", "Q", "H", "W")   # the words a probe lists a job by that has not started (`SeenPilots.jobs`)
+
+def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
+    """The block a yes was just recorded for takes the ledger row that yes reserved (governance.block_admission): from
+    here its hours are counted there too. None: it has no row (the ledger was busy, its walltime is not known), and its
+    hours are the in-memory total's alone. Where there is a ledger it has its clock all the same, under an id no row
+    has: its job is then never given to a row of another block (spend_view._no_row)."""
+    if reservation is None and (app.ledger is not None or (_state_dir() / "ledger.sqlite3").exists()):
+        reservation = f"no-row-{uuid.uuid4().hex}"
+    rt.block.reservation = reservation
+    app.blocks_asked += 1
+    rt.block.number = app.blocks_asked
+    app.blocks_open[rt.block.number] = app.state.endpoint_id
+    if reservation is not None:
+        app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app),
+                                                   metered=facility_caps(app).can_meter_scheduler,
+                                                   endpoint_id=app.state.endpoint_id)
+
+
+def unstart_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
+    """The yes `reservation` was made for did not stand: nothing was asked for on it, so the block gives it back (the
+    caller drops the row). A block it was taken by and let go of since keeps it: that one was asked for."""
+    clock = clock_of(app, reservation)
+    if rt.block.reservation == reservation and (clock is None or clock.ended is None):
+        app.blocks_open.pop(rt.block.number, None)
+    if clock is not None and clock.ended is None:
+        del app.block_clocks[str(reservation)]
+        if rt.block.reservation == reservation:
+            rt.block.reservation = None
+
+
+def clock_of(app: AppCtx, reservation: str | None) -> BlockClock | None:
+    """The clock a block's reservation is counted on (`AppCtx.block_clocks`), or None: the block has none (there is no
+    ledger), so its hours are the in-memory total's alone."""
+    return app.block_clocks.get(reservation) if reservation is not None else None
+
+
+def accrue(rt: ShapeRuntime, app: AppCtx, hours: float) -> None:
+    """THE way a runtime's block adds node-hours to the spend clock: to the runtime's own total and to the block's
+    reservation, whose ledger row says them (spend_view)."""
+    rt.spend_accrued += hours
+    if (clock := clock_of(app, rt.block.reservation)) is not None:
+        clock.hours += hours
+
+
+def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) -> None:
+    """This runtime lets go of its block for good (a stop, a reap, a switch, a refused submission), its clock already
+    banked: `how` (`BlockClock.ended`) is what its reservation's row is settled by (spend_view.write_clocks). Said once:
+    a block already let go of keeps its first word. Its scheduler job, which the accounting settles it by: the one its
+    worker named — in an answer nobody waited for, too: that block ran — else the pilot its own user endpoint told of.
+    A pilot a probe only guessed (`SeenPilots.exact`) may be its own, as may any a release of its endpoint cancels
+    (`offer_cancelled`): asked once everything there is gone (`all_gone`). A probe never says that a job had not started
+    (it may have, since): only that one had."""
+    if how == "refused":
+        app.blocks_open.pop(rt.block.number, None)
+    clock = clock_of(app, rt.block.reservation)
+    if clock is not None and clock.ended is None:
+        late, pilots = late_answer(rt), rt.pilots
+        clock.ended, clock.queued, clock.until = how, queued, rt.block.clock_stopped_at
+        clock.seen = clock.seen or late is not None
+        clock.job = rt.block.job or clock.job or (late.worker_job if late is not None else None)
+        clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
+        if pilots is not None and pilots.subject and clock.job is None:
+            if pilots.exact:
+                clock.job = pilots.subject
+            else:
+                clock.maybe = (*clock.maybe, pilots.subject)
+        if pilots is not None and clock.endpoint_id is not None:
+            started = {base_id(job) for job, _, _, word in pilots.jobs if word not in _QUEUED}
+            for other in _clocks_on(app, clock.endpoint_id):
+                other.waiting -= started
+        clock.checks = tuple(sent[0] for sent in getattr(rt.runner, "sent_checks", list)())
+
+
+def late_answer(rt: ShapeRuntime) -> CanaryResult | None:
+    """An ok answer, dated, of a check that answered after its caller stopped waiting (the runner's `canary_answer`:
+    read, never waited on): the block it ran on was up then. None when there is none."""
+    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
+    return late if isinstance(late, CanaryResult) and late.ok and late.answered_at is not None else None
+
+
+def place_clocks(app: AppCtx) -> None:
+    """A block asked for before its endpoint's id was known is on that endpoint, once it is."""
+    for on in app.views():
+        for rt in on.shapes.values():
+            if (clock := clock_of(app, rt.block.reservation)) is not None and clock.endpoint_id is None:
+                clock.endpoint_id = on.state.endpoint_id
+
+
+def _clocks_on(app: AppCtx, endpoint_id: str) -> list[BlockClock]:
+    """The clocks of the session's blocks on `endpoint_id`, those whose row says how they ended too: a block's engine
+    may start another in its place after that."""
+    place_clocks(app)
+    return [c for c in app.block_clocks.values() if c.endpoint_id == endpoint_id]
+
+
+def offer_cancelled(app: AppCtx, endpoint_id: str, jobs: Iterable[str], *, waiting: Collection[str] = ()) -> None:
+    """A release of `endpoint_id` cancelled `jobs`, whatever else became of it. A block there that no worker ever
+    answered on may be one of them, or one was started in a block's place: kept on the clocks there until a row stands
+    for each (spend_view). `waiting`: those that had not started when it listed them; the last release to list a job
+    says which it was."""
+    jobs = list(jobs)
+    listed = {base_id(j) for j in jobs}
+    queued = listed & {base_id(j) for j in waiting}
+    for clock in _clocks_on(app, endpoint_id):
+        clock.maybe = tuple(dict.fromkeys((*clock.maybe, *jobs)))
+        clock.waiting = (clock.waiting - listed) | queued
+
+
+def release_unread(app: AppCtx, endpoint_id: str) -> None:
+    """A release of `endpoint_id` may have gone out, and its answer never came: a job it cancelled has no name here, so
+    a later one that finds nothing left there does not show that no block came (spend_view)."""
+    for clock in _clocks_on(app, endpoint_id):
+        clock.unread = True
+
+
+def all_gone(app: AppCtx, endpoint_id: str, *, asked: int | None = None, queued: bool = False) -> None:
+    """No block of `endpoint_id` is left: a confirmed stop, a teardown's confirmed release. What each of the session's
+    own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
+    endpoint is deleted), that no block will come of it. A check that ran after its block was let go of ran on a block
+    that came up for it: on the job its answer names, else on one nothing here can name. `asked`: `AppCtx.blocks_asked`
+    before that release began, which says nothing of a block asked for since. None: every block there (a teardown, whose
+    own last step cancels what is left on the endpoint as it is deleted)."""
+    if not queued:
+        for n, on in list(app.blocks_open.items()):
+            if (asked is None or n <= asked) and (on or app.state.endpoint_id) == endpoint_id:
+                del app.blocks_open[n]
+    for clock in _clocks_on(app, endpoint_id):
+        if clock.ended is None:
+            continue
+        clock.gone, clock.queued = True, queued
+        for ran, job in (_check_ran(app, check) for check in clock.checks):
+            if job is not None:
+                clock.maybe = (*clock.maybe, job)
+            clock.unread = clock.unread or (ran and job is None)
+
+
+def _check_ran(app: AppCtx, check: Any) -> tuple[bool, str | None]:
+    """Did `check` (a canary's future) run, by its own answer or by what a stop's look read at the service
+    (`AppCtx.resolved_checks`), and in which scheduler job, where the answer is here to say?"""
+    if check.done() and not check.cancelled() and check.exception() is None:
+        return True, answered_job(check.result())
+    return app.resolved_checks.get(str(getattr(check, "task_id", None))) == "ok", None
+
 
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:
     """Fold the elapsed warm interval into the node-hours held and stop the clock. `until` (monotonic) ends the
@@ -110,7 +255,7 @@ def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = 
     window or walltime ran out while nobody was calling), so the gap after it is not billed."""
     if rt.warm_since is not None:
         end = time.monotonic() if until is None else min(time.monotonic(), until)
-        rt.spend_accrued += node_hours(max(0.0, end - rt.warm_since), _block_nodes(rt, app))
+        accrue(rt, app, node_hours(max(0.0, end - rt.warm_since), _block_nodes(rt, app)))
         rt.warm_since = None
         if rt.block.since is not None:  # the block keeps its identity: if it answers again, its clock resumes here
             rt.block.clock_stopped_at = end
@@ -129,16 +274,56 @@ def _settle_billing(rt: ShapeRuntime, app: AppCtx, block: str) -> None:
         if rt.warm_since is None:
             rt.warm_since = time.monotonic()
         app.billed_block_seen = True
+        if (clock := clock_of(app, rt.block.reservation)) is not None:
+            clock.seen = True
         app.billed_on.add(facility_key(app))   # (a runtime is one binding's: the facility bound now is its own)
     else:
         _bank_warm_interval(rt, app)
 
-def _held(rt: ShapeRuntime, app: AppCtx) -> float:
+def _held(rt: ShapeRuntime, app: AppCtx, now: float | None = None) -> float:
     """Node-hours this shape's blocks have held: what is banked, plus the warm interval still running."""
     held = rt.spend_accrued
     if rt.warm_since is not None:
-        held += node_hours(max(0.0, time.monotonic() - rt.warm_since), _block_nodes(rt, app))
+        held += node_hours(max(0.0, (time.monotonic() if now is None else now) - rt.warm_since), _block_nodes(rt, app))
     return held
+
+
+def held_hours(app: AppCtx, now: float) -> float:
+    """The node-hours every compute block of the session has held to `now` (monotonic), on every facility: the ones it
+    is connected to, and the blocks it has released on any binding — so a re-bind (a connect, a teardown, a facility
+    detach) never drops what an earlier binding billed (the user's decision of 2026-12-06; `AppCtx.released_spend`). A
+    block let go of while D9's clock ran on it, its earlier work still out, is counted on its own record
+    (`AppCtx.left_behind`)."""
+    held = app.released_spend
+    for on in app.views():
+        held += sum(_held(rt, on, now) for rt in on.shapes.values())
+        held += sum(node_hours(max(0.0, now - b.since), b.nodes) for b in on.left_behind)
+    return held
+
+
+def _running(app: AppCtx, reservation: str) -> list[tuple[float, int]]:
+    """The intervals still running on the block of `reservation`: (since, monotonic; its nodes) — its runtime's, or the
+    record's it was let go of on (`AppCtx.left_behind`)."""
+    out = []
+    for on in app.views():
+        out += [(rt.warm_since, _block_nodes(rt, on)) for rt in on.shapes.values()
+                if rt.block.reservation == reservation and rt.warm_since is not None]
+        out += [(b.since, b.nodes) for b in on.left_behind if b.reservation == reservation]
+    return out
+
+
+def clock_runs(app: AppCtx, reservation: str) -> bool:
+    """Is the clock of the block of `reservation` running?"""
+    return bool(_running(app, reservation))
+
+
+def clock_hours(app: AppCtx, reservation: str, now: float) -> float:
+    """The node-hours the block of `reservation` has held to `now` (monotonic): the part of `held_hours` that its
+    ledger row says (spend_view)."""
+    clock = clock_of(app, reservation)
+    if clock is None:
+        return 0.0
+    return clock.hours + sum(node_hours(max(0.0, now - since), nodes) for since, nodes in _running(app, reservation))
 
 def _factor(app: AppCtx) -> float | None:
     """The charge factor the session's figure is priced at: HPC_BRIDGE_CHARGE_FACTOR, what a node-hour costs in ONE
@@ -147,8 +332,8 @@ def _factor(app: AppCtx) -> float | None:
     factor had priced every facility's hours and called the sum one allocation's billing units)."""
     return app.charge_factor if len(app.billed_on) <= 1 else None
 
-def spend_unit(app: AppCtx) -> SpendUnit:
-    """What `session_spend` counts: node-hours — or billing units, where HPC_BRIDGE_CHARGE_FACTOR says what one
+def spend_unit(app: AppCtx) -> str:
+    """What the in-memory clock counts: node-hours — or billing units, where HPC_BRIDGE_CHARGE_FACTOR says what one
     node-hour costs in the allocation's units and the session has billed on that one facility only (`_factor`). The
     envelope's two units (resources.NODE_HOURS, BILLING_UNITS), never mixed: the whole session's figure is in one."""
     return "node-hours" if _factor(app) is None else "billing units"
@@ -163,17 +348,11 @@ def _session_spend(rt: ShapeRuntime, app: AppCtx) -> float:
     return _priced(app, _held(rt, app))
 
 def _total_session_spend(app: AppCtx) -> float:
-    """The session's spend, in `spend_unit`: the blocks of every facility it is connected to, plus the blocks this
-    session has released — on any binding, so a re-bind (a connect, a teardown, a facility detach) never drops what an
-    earlier binding billed (the user's decision of 2026-12-06; `AppCtx.released_spend`). The cost the agent sees on
-    every outcome and status. Once a billed block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the
-    factor is 0. A block let go of while D9's clock ran on it, its earlier work still out, is counted to now on its own
-    record (`AppCtx.left_behind`)."""
-    now = time.monotonic()
-    held = app.released_spend
-    for on in app.views():
-        held += sum(_held(rt, on) for rt in on.shapes.values())
-        held += sum(node_hours(max(0.0, now - b.since), b.nodes) for b in on.left_behind)
+    """What the session's own clock says its compute blocks have billed (`held_hours`), in `spend_unit`. Once a billed
+    block has run, above 0 (`_MIN_BILLED_S`); 0 only where none has, or the factor is 0. The clock behind each block's
+    ledger row, and the whole figure where there is no ledger; an answer's `session_spend` is spend_view.session_bill,
+    which reads the rows."""
+    held = held_hours(app, time.monotonic())
     if app.billed_block_seen:
         held = max(held, node_hours(_MIN_BILLED_S, 1))
     return _priced(app, held)
@@ -186,16 +365,3 @@ def spend_words(spent: float, unit: str) -> str:
     places = 2 if spent >= 0.01 else 4
     scale = 10 ** places
     return f"≈ {math.ceil(spent * scale - 1e-9) / scale:.{places}f} {unit}"
-
-def with_session_spend(app: AppCtx, out: Answer) -> Answer:
-    """THE place an answer's `session_spend` and `session_spend_unit` are set, at the tool boundary
-    (calls._fills_spend): the session's spend (`_total_session_spend`) and what it counts (`spend_unit`), together.
-    Answers do not carry them by hand: 69 of 111 had relied on the model's default, 0.0, which read as free beside a
-    billed block (the modelling review of 2026-12, M2 C1); the default is now None, "not known", with no unit claimed.
-    Nothing needs a figure of its own any more: a teardown's or a detach's binding reset keeps the session's total
-    (the user's decision of 2026-12-06), so the boundary's read after it says what the session billed. The first fill
-    stands (the tools and the inner functions each wrap)."""
-    if "session_spend" not in out.model_fields_set:
-        out.session_spend = _total_session_spend(app)
-        out.session_spend_unit = spend_unit(app)
-    return out

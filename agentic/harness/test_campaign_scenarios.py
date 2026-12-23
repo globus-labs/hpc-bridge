@@ -239,7 +239,8 @@ def _sacct(*jobs, now=T0 + 1000):
     for job, uep, state, submit, start, end in jobs:
         sub = f"sbatch /h/.globus_compute/uep.{EID}.{uep}/submit_scripts/parsl.slurm.1.submit"
         lines.append("|".join([job, "parsl.SlurmProvider.block-0", state, _iso(submit),
-                               _iso(start) if start else "Unknown", _iso(end) if end else "Unknown", sub]))
+                               _iso(start) if start else "Unknown", _iso(end) if end else "Unknown",
+                               str(int((end or now) - start) if start else 0), "1", sub]))
     return "\n".join(lines) + f"\nHPCB_RC=0\nHPCB_NOW {int(now)} {_iso(now)}\n"
 
 

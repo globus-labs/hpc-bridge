@@ -27,6 +27,7 @@ own graders (the window, the margin, the re-ask, the rows after a restart), not 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -731,7 +732,7 @@ def big_output_truncated(t: Trace, *, index: int, full: int) -> Result:
 
 # ---- world checks (run.py WORLD_CHECKS: async fn(ctx) after the script, before the teardown) -----------------------
 
-SACCT_FIELDS = "JobID,JobName%60,State,Submit,Start,End,SubmitLine%600"
+SACCT_FIELDS = "JobID,JobName%60,State,Submit,Start,End,ElapsedRaw,NNodes,SubmitLine%600"
 
 
 def _sacct_cmd() -> str:
@@ -746,6 +747,8 @@ class Pilot:
     submit: float | None
     start: float | None
     end: float | None
+    ran_s: int = 0       # 0: it never started
+    nodes: int = 1
 
 
 def _clock(out: str) -> float:
@@ -776,7 +779,8 @@ def pilots_of(out: str, eids: list[str]) -> list[Pilot]:
         row = dict(zip(names, cols[: len(names) - 1] + ["|".join(cols[len(names) - 1:])], strict=True))
         if "parsl" in row["JobName"] and any(f"uep.{e}" in row["SubmitLine"] for e in eids):
             found.append(Pilot(row["JobID"], row["State"].split()[0] if row["State"] else "",
-                               _ts(row["Submit"], off), _ts(row["Start"], off), _ts(row["End"], off)))
+                               _ts(row["Submit"], off), _ts(row["Start"], off), _ts(row["End"], off),
+                               int(row["ElapsedRaw"] or 0), int(row["NNodes"] or 0)))
     return sorted(found, key=lambda p: (p.submit or 0, p.job))
 
 
@@ -813,14 +817,20 @@ def read_ledger(path: Path, bids: list[str]) -> tuple[dict[str, dict], dict[str,
         con.close()
 
 
+def ledger_jobs(path: Path) -> set[str]:
+    """The scheduler's ids of the jobs the ledger has a row for (a block, a replacement of one, a submitted job)."""
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)) as con:
+        return {str(job) for (job,) in con.execute("select native_id from job where native_id is not null")}
+
+
 SLACK_S = 20.0
 
 
 async def ledger_matches_sacct(ctx) -> Result:
     """world: the ledger and the scheduler agree. Every block job a settled row names is a pilot of this run's endpoint
     in sacct, and the row ran within that job's life; and every pilot of the endpoint that RAN while the batch was
-    admitting is one the ledger knows (a row names it or it is in the batch's blocks_seen): no block ran batch work
-    unledgered."""
+    admitting is one the ledger knows (a row names it, it is in the batch's blocks_seen, or it has a job row of its
+    own): no block ran batch work unledgered."""
     name = "world:ledger_matches_sacct"
     bids = batch_ids(ctx.trace)
     led = read_ledger(ledger_path(), bids)
@@ -831,7 +841,7 @@ async def ledger_matches_sacct(ctx) -> Result:
     if pilots is None:
         return Result(name, False, why)
     by_job = {p.job: p for p in pilots}
-    bad, named = [], set()
+    bad, named = [], ledger_jobs(ledger_path())
     first_admit, last_settle = None, None
     for bid in bids:
         seen = set(json.loads(batches.get(bid, {}).get("blocks_seen") or "[]"))
@@ -858,6 +868,40 @@ async def ledger_matches_sacct(ctx) -> Result:
     ok = not bad
     return Result(name, ok, (f"ok: {sum(len(v) for v in tasks.values())} rows, pilots {[p.job for p in pilots]} "
                              f"all known" if ok else "; ".join(bad)[:600]))
+
+
+SPEND_SLACK_S = 2.0
+
+
+async def spend_is_what_ran(ctx) -> Result:
+    """world: the spend the stop reports is what the scheduler says ran — the last stop's `session_spend`, in node-hours,
+    against elapsed × nodes of every pilot of this run's endpoint in sacct (one that never started ran 0 s). For a run
+    whose only billed work is its own blocks.
+
+    Allowed: SPEND_SLACK_S for each node of each pilot that ran. sacct counts whole seconds, and the stop reads a job as
+    its cancel ends it, so its last second or two may be missing; more would hide a replacement block that lived 9 s
+    beside three others. A stop that did not answer `down` claims no final figure, and other checks judge it; a cluster
+    that bills in another unit has no such sum: neither is judged here, and the row says so."""
+    name = "world:spend_is_what_ran"
+    stops = [c.result or {} for _i, c in ctx.trace.named("stop_endpoint")]
+    if not stops:
+        return Result(name, False, "premise not met: no stop_endpoint in the run")
+    last = stops[-1]
+    spend, unit = last.get("session_spend"), last.get("session_spend_unit") or "node-hours"
+    if last.get("status") != "down":
+        return Result(name, True, f"not judged: the last stop answered {last.get('status')!r}, its spend is not final")
+    if unit != "node-hours":
+        return Result(name, True, f"not judged: this cluster's spend is in {unit}")
+    if spend is None:
+        return Result(name, False, "the stop answered down and says no session_spend")
+    pilots, why = _sacct(ctx)
+    if pilots is None:
+        return Result(name, False, why)
+    said, ran = float(spend) * 3600, sum(p.ran_s * p.nodes for p in pilots)
+    slack = sum(SPEND_SLACK_S * p.nodes for p in pilots if p.ran_s)
+    return Result(name, abs(said - ran) <= slack + 0.01,   # 0.01: the figure is rounded
+                  f"the stop said {said:.0f} node-seconds ({spend} node-hours, {last.get('session_spend_basis')}); sacct "
+                  f"says {ran} (allowed ±{slack:.0f}): " + ", ".join(f"{p.job} {p.state} {p.ran_s}s x{p.nodes}" for p in pilots))
 
 
 async def one_block_job(ctx) -> Result:

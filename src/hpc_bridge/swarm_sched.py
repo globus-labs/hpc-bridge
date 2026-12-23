@@ -27,13 +27,25 @@ import shlex
 import time
 from typing import Any, NamedTuple, assert_never
 
-from . import batch, governance, meter, node_install, resources, row_engine, sched_channel, sched_jobs, session_shell
+from . import (
+    batch,
+    governance,
+    live_work,
+    meter,
+    node_install,
+    resources,
+    row_engine,
+    sched_channel,
+    sched_jobs,
+    session_shell,
+)
 from .agents import Agent
 from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
-from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger, LedgerError
+from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
 from .sched_adapter import adapter_for
+from .terms import own_columns
 
 CALL_TIMEOUT_S = 10.0             # every call to a counterpart is bounded: a dead one never answers
 LOGIN_WAIT_S = 120.0              # a login-shape command on another facility's endpoint (the loop's reads there)
@@ -829,7 +841,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
                         account=t.account, partition=t.queue, source="swarm", state="reserved", scheduler=sched,
                         walltime_s=spec.walltime_s, rate=float(t.rate) * t.nodes_per_job,
                         min_charge_h=spec.min_charge_h, deadline=deadline_at, no_requeue=1, whole_node=1,
-                        node_gpus=sched_jobs.node_gpus(spec))
+                        node_gpus=sched_jobs.node_gpus(spec), **own_columns(app, t.unit, t.queue))
     except EnvelopeError as exc:
         return _retry(led, row, ids, deadline_at, str(exc))
     ids.reserved = True
@@ -1592,22 +1604,6 @@ async def end_mailboxes(app: AppCtx) -> None:
 
 # ---- the stop's question ---------------------------------------------------------------------------------------------
 
-def billing(app: AppCtx) -> list[dict[str, Any]]:
-    """The swarms whose job can still bill, on ANY facility. No ledger (none yet, or one that cannot live on this
-    state dir) means none: a single agent's stop never fails on a look for swarms. Raises LedgerError where there is
-    one that could not be read now (another process holds it): a stop never takes that for no swarm."""
-    led = batch.ledger_if_any(app)
-    return [] if led is None else [r for r in led.swarms(states=("open", "closing")) if r.get("job_id")]
-
-
-def live(app: AppCtx) -> list[dict[str, Any]]:
-    """`billing`, for what an answer names beside its own work: none where the ledger could not be read now."""
-    try:
-        return billing(app)
-    except LedgerError:
-        return []
-
-
 def callers(agent: Agent, row: dict[str, Any]) -> bool:
     """Is swarm `row` the caller's: it coordinates it (by name), or it is an agent of the same harness conversation (its
     root)? A call that names no agent is never counted as a swarm's coordinator or member (a stop on the swarm's own
@@ -1653,9 +1649,10 @@ def closed_waiting_words(rows: list[dict[str, Any]], agent: Agent, op: str) -> s
             "closed, and a new swarm needs the user's confirmation afresh.")
 
 
-def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:
+def for_stop(app: AppCtx, agent: Agent, work: live_work.LiveWork | None = None) -> list[dict[str, Any]]:
     """The live swarms a stop or teardown asks about, and may end: those on the endpoint it stops (any session's: the
     question says whose), and the caller's own (`callers`), whatever facility is bound now. Never another session's
-    swarm elsewhere. With nothing bound: the caller's own alone."""
-    eid = app.state.endpoint_id
-    return [r for r in billing(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]
+    swarm elsewhere. With nothing bound: the caller's own alone. `work`: the look the caller already made."""
+    work = work or live_work.read(app)
+    here = work.swarms_on(app.state.endpoint_id)
+    return [r for r in work.swarms if r in here or callers(agent, r)]

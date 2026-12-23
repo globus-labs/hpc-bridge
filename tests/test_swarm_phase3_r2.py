@@ -52,7 +52,7 @@ def _offline(monkeypatch, *, hang_s: float = 0.0) -> None:
 # ---- 1. a teardown that cancels a swarm; a swarm whose endpoint is gone -------------------------------------------------
 
 async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_before_deleting(tmp_path, monkeypatch):
-    from hpc_bridge import server, swarm_sched
+    from hpc_bridge import live_work, server, swarm_sched
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
@@ -69,13 +69,13 @@ async def test_a_teardown_that_cancels_a_swarm_waits_for_its_job_to_be_gone_befo
     monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_rest", delete)
     await server._teardown_endpoint(w.app, swarms="cancel")
     assert at_delete == ["closed"], at_delete                                  # gone before the endpoint was deleted
-    assert swarm_sched.live(w.app) == []
+    assert live_work.seen(w.app).swarms == []
     _reset_all(w)
 
 
 async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadline_and_walltime(tmp_path,
                                                                                                  monkeypatch):
-    from hpc_bridge import counterpart, server, swarm_nodes, swarm_sched
+    from hpc_bridge import counterpart, live_work, server, swarm_nodes
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -90,7 +90,7 @@ async def test_a_swarm_whose_endpoint_is_gone_closes_unconfirmed_after_its_deadl
     row = _ledger().swarm(sid)
     assert row["state"] == "closed", row
     assert "unconfirmed" in (row["close_reason"] or "") and f"qdel {native}" in row["close_reason"], row
-    assert swarm_sched.live(w.app) == []
+    assert live_work.seen(w.app).swarms == []
     ask = await server._stop_endpoint(w.app)
     assert not ask.swarms, ask                                                 # no stop names it forever
     _reset_all(w)

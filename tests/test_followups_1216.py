@@ -1065,7 +1065,7 @@ async def test_r4_1_an_owed_proposal_is_made_when_another_agents_yes_covers_the_
 
     app = slurm.app
     x, y = Agent("ag-x"), Agent("ag-y")
-    await _confirmed(app, command="sleep 3600", envelope={"cap": 400})
+    await _confirmed(app, command="sleep 3600", envelope={"cap": 400}, agent=x)   # X's own: its block is read there
     _sched_b, _theirs, rebind = _facility_b(slurm)
     fired = _rebind_on(monkeypatch, meter.END_MARK, rebind)
     refused = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, partition="main",

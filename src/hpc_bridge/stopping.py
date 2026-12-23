@@ -3,10 +3,13 @@ server.py, consolidation Stage 7)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import re
+import sqlite3
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any, Literal, NamedTuple, assert_never
 
@@ -16,13 +19,16 @@ from . import (
     calls,
     commands,
     config,
+    cost,
     earlier,
     footprint,
     governance,
+    live_work,
     resources,
     sched_channel,
     sched_jobs,
     scheduler_ops,
+    spend_view,
     stewards,
     swarm_sched,
     warmth,
@@ -45,6 +51,8 @@ from .context import (
     scheduler_of,
 )
 from .facility.base import meta_of, ssh_of
+from .ledger import LedgerBusy, LedgerError, NoLedgerHere
+from .ledger import _busy as _ledger_busy
 from .login import NO_LOGIN, LoginNeededError
 from .models import (
     CancelResult,
@@ -63,6 +71,8 @@ from .notices.stop import (
     _check_pending_notice,
     _check_words,
     _failed_release_notice,
+    _ledger_unread_notice,
+    _newer_block_notice,
     _no_cancel_notice,
     _stop_down_notice,
 )
@@ -118,6 +128,7 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
             # endpoint), so no check of it is ever answered by the block being ended (stewards.facility_reattach)
             stewards.mark_ending(app, refs)
             warmth._drop_compute_shape_locked(app)  # its spend stays in the session total (app.released_spend)
+            app.compute_stops += 1
         out = _mep_stop_answer(app, eid, current, lost)
     if not refs:
         return out
@@ -455,22 +466,40 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     question's words — the swarms (`swarm_sched.for_stop`: the bound endpoint's and the caller's own; `swarms`: the
     cold stop's, which settles them itself), a campaign of an endpoint hpc-bridge stood up, our Jobs-mode jobs
     (`_jobs_question`) — as ONE question (`earlier.questions`; `_whole_call` ends it with the one call that carries
-    every answer). None: nothing asks, and the stop acts on what it was given. A stop had asked one
+    every answer), read from ONE list, the ledger's live rows (hpc_bridge.live_work), so no kind is forgotten. A
+    compute block is no question of its own, a stop releases it whatever the answer: the question says so
+    (`_with_block`). None: nothing asks, and the stop acts on what it was given. A stop had asked one
     kind per call and acted between its questions: a campaign aborted, then the jobs question saying "Nothing was
     changed" (finding D7). The kinds' questions are merged in the tool's argument order (`_TAKES`). `deadline`: the
-    stop's, which its reads take from (`STOP_PRE_S`)."""
+    stop's, which its reads take from (`STOP_PRE_S`). Raises LedgerError when the ledger is there and could not be
+    read: nothing is asked then, and nothing done (`_ledger_unread`)."""
     takes = _TAKES[op]
     open_ = {k for k in takes if given.get(k) not in takes[k]}
     qs: dict[str, EndpointStatus] = {}
-    rows = swarm_sched.for_stop(app, agent) if swarms is None else swarms
+    work = live_work.read(app)
+    rows = swarm_sched.for_stop(app, agent, work) if swarms is None else swarms
     if "swarms" in open_ and rows:
         qs["swarms"] = _swarm_question(app, rows, op, agent)
-    ssh = facility_caps(app).can_cancel_blocks and app.state.endpoint_id is not None
-    if ssh and "campaigns" in open_ and (camps := poolmode.live(app)):
+    camps = work.campaigns_on(app.state.endpoint_id) if facility_caps(app).can_cancel_blocks else []
+    if "campaigns" in open_ and camps:
         qs["campaigns"] = poolmode.stop_question(app, camps, op=op)
     if "jobs" in open_ and (q := await _jobs_question(app, op, deadline=deadline)) is not None:
         qs["jobs"] = q
-    return earlier.questions([qs[k] for k in takes if k in qs]) if qs else None
+    return _with_block(app, op, earlier.questions([qs[k] for k in takes if k in qs])) if qs else None
+
+
+def _with_block(app: AppCtx, op: Literal["stop", "teardown"], q: EndpointStatus) -> EndpointStatus:
+    """The question `q` with the session's own compute block as it stands: it can bill too, and what the call does to
+    it does not wait on any answer. (The questions had all said `cold`, with a block up.)"""
+    state = calls._standing_block(app, DEFAULT_SHAPE)
+    if state == "cold":
+        return q
+    q.block_state, q.block_job_id = state, calls._standing_job(app.shapes.get(DEFAULT_SHAPE))
+    if facility_caps(app).can_cancel_blocks:
+        job = f" (job {q.block_job_id})" if q.block_job_id else ""
+        does = "the stop releases it" if op == "stop" else "it ends with the endpoint"
+        q.notice = f"{q.notice or ''} The session's own compute block{job} can bill too: {does}, whatever the answers."
+    return q
 
 
 async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
@@ -520,17 +549,70 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
 @sched_channel.counts_call("stop_endpoint",
                            lambda exc, app, *_a, **_kw: _in_flight_status(app, exc, "Nothing was stopped"))
 async def _stop_endpoint(app: AppCtx, jobs: str | None = None, campaigns: str | None = None,
-                         swarms: str | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
+                         swarms: str | None = None, agent: Agent = IMPLICIT, *,
+                         then: Callable[[EndpointStatus], Awaitable[EndpointStatus]] | None = None) -> EndpointStatus:
     """stop_endpoint (`_stop_once`); a question it comes back with names the whole call (`_whole_call`). A step that
     reached Globus with no login stored (one that left during the stop) is answered as the stop's own check is. The
     whole call is counted in flight for the re-bind guard (sched_channel.counts_call): busy, nothing done, while a
-    connect_facility or a teardown is under way or waiting."""
+    connect_facility or a teardown is under way or waiting. A ledger that is there but could not be read ends the stop
+    where it was (`_ledger_unread`). `then`: what the tool reads after the stop, for its answer (core.ToolCall). Last,
+    with nothing awaited after it: whether another call has the user's yes to a newer block
+    (`_beside_a_newer_block`)."""
+    stops, asked = app.compute_stops, app.blocks_asked
     try:
         st = await _stop_once(app, jobs, campaigns, swarms, agent=agent)
     except LoginNeededError:
-        return await _stop_without_login(app, app.state.endpoint_id)
-    await stewards.close_ended(app, budget_s=calls.STEWARD_CLOSE_S)   # what the stop ended: its stewards' mailboxes
-    return _whole_call(st, "stop", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
+        st = await _stop_without_login(app, app.state.endpoint_id)
+    except (LedgerError, sqlite3.Error) as exc:
+        st = _ledger_unread(app, "stop", exc)
+    else:
+        await stewards.close_ended(app, budget_s=calls.STEWARD_CLOSE_S)   # what the stop ended: its stewards' mailboxes
+        st = _whole_call(st, "stop", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
+    if then is not None:
+        st = await then(st)
+    return _beside_a_newer_block(app, st, stops, asked, "stop")
+
+
+def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int, asked: int,
+                          op: Literal["stop", "teardown"]) -> EndpointStatus:
+    """The answer `st` of a stop or a teardown, looked at once more as it is given (`stops`, `asked`:
+    AppCtx.compute_stops and AppCtx.blocks_asked as it began). Once the compute block is let go of, a confirmed one is a
+    newer yes's: recorded already, or on its way with a call (`AppCtx.block_yeses`). It stays, and the answer is never
+    `down`: `draining`, spend not stopped, the newer block named before what became of the one this call was for. Nor is
+    it `down` once another call has let go of that newer block: `down` needs every block asked for since this call began
+    to be cleared, by a release that began after its yes and was confirmed (`AppCtx.blocks_open`). The next call begins
+    after all of them, and clears them itself.
+
+    Nothing is awaited here, so nothing changes under it; nor is app.lock waited for: a bring-up can hold it for
+    minutes, and the yes it carries is in `block_yeses`."""
+    if st.status not in ("down", "draining") or st.reason == "endpoint_changed":
+        return st   # nothing was ended, or the session is on another endpoint now: this answer is not about its block
+    if st.status == "draining" and app.compute_stops == stops:
+        return st   # nothing was let go of: it speaks of the block as it stands
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    newer = rt is not None and rt.spend_confirmed
+    under_way = newer or app.compute_stops in app.block_yeses
+    if not under_way and (st.status != "down" or all(n <= asked for n in app.blocks_open)):
+        return st
+    job = calls._standing_job(rt) if newer else None
+    if st.block_state == "cold" and st.block_job_id is None:   # else they are of the block this call left running
+        st.block_state, st.block_job_id = calls._standing_block(app, DEFAULT_SHAPE), job
+    st.status, st.spend_stopped = "draining", False
+    st.notice = f"{_newer_block_notice(op, job, let_go=not under_way)} {st.notice or ''}".strip()
+    return st
+
+
+def _ledger_unread(app: AppCtx, op: Literal["stop", "teardown"], exc: LedgerError | sqlite3.Error) -> EndpointStatus:
+    """A stop or a teardown that could not read hpc-bridge's ledger: `draining`, with the block as this process last
+    knew it. Which work is ours is not known, so nothing more is released, and it is never `down`. The notice names the
+    block's job where it is known, and tells a ledger another process holds (call again soon) from one that cannot be
+    read (tell the user)."""
+    state = calls._standing_block(app, DEFAULT_SHAPE)
+    job = calls._standing_job(app.shapes.get(DEFAULT_SHAPE))
+    busy = isinstance(exc, LedgerBusy) or _ledger_busy(exc) is not None
+    return EndpointStatus(status="draining", block_state=state, block_job_id=job,
+                          endpoint_id=app.state.endpoint_id, spend_stopped=False if state != "cold" else None,
+                          notice=_ledger_unread_notice(app, op, exc, busy=busy, job=job))
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
@@ -618,7 +700,8 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
             if (cold.status != "needs_confirmation" and facility_caps(app).facility_endpoint
                     and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
-            return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
+            # (its session_spend is the session's: the boundary fills it, `_fills_spend`, not a scratch's)
+            return _unused_yes_ended(app, cold, "stop")
     with sched_channel.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
         if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
             return moved
@@ -634,7 +717,22 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
         waiting = swarm_sched.close_waiting(app, {eid} if eid else set(), "stop")   # nothing more starts there
         st = await _stop_endpoint_rest(app, jobs, campaigns, t0=t0)
         st = _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
-        return _after_waiting(st, waiting, agent, "stop")
+        st = _after_waiting(st, waiting, agent, "stop")
+        return st if eid is not None else _unused_yes_ended(app, st, "stop")
+
+
+def _unused_yes_ended(app: AppCtx, st: EndpointStatus, op: Literal["stop", "teardown"]) -> EndpointStatus:
+    """The answer `st` of a stop or a teardown that found no endpoint up. It ends the user's yes to a block as well,
+    whatever else it ended (an earlier server's blocks, one this session left): a yes still waiting
+    (`AppCtx.compute_stops`), and one whose bring-up failed — the next block is a new question. A block confirmed all
+    the same (its bring-up holds app.lock now, or came through meanwhile) is out of this call's reach, and its answer
+    says so (`_beside_a_newer_block`)."""
+    if st.status not in ("down", "draining"):   # it asked, or was refused: nothing was ended
+        return st
+    app.compute_stops += 1
+    if not app.lock.locked():
+        governance.withdraw_unasked(app, DEFAULT_SHAPE, f"its bring-up failed, and a {op} ended it")
+    return st
 
 
 def _in_flight_status(app: AppCtx, exc: sched_channel.CallInFlight | sched_channel.InFlight,
@@ -716,7 +814,8 @@ def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
     settles its endpoint's and the caller's own, never per recorded endpoint (the branch's review round 1: two
     endpoints' stops each ended the caller's swarm)."""
     eids = earlier.stop_endpoints(app)
-    return [r for r in swarm_sched.billing(app) if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
+    return [r for r in live_work.read(app).swarms
+            if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
 
 
 async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
@@ -762,6 +861,8 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
         live = await asyncio.wait_for(sched_jobs.billing_jobs(app, reconcile=False), left(40.0))
     except TimeoutError:
         return sched_jobs.unconfirmed(await release(), "what of ours can still bill was not read")
+    except NoLedgerHere:   # no ledger can be kept here, so no job of ours was ever submitted: as with none live
+        return await release()
     except Exception as exc:  # noqa: BLE001 - the ledger unreadable: the blocks are released, and it is never down
         print(f"hpc-bridge: the stop could not read the Jobs-mode ledger ({type(exc).__name__}: {exc})",
               file=sys.stderr)
@@ -797,10 +898,9 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
         sched_jobs.keep_for_stop(app, live if choice == "keep" else sched_jobs.cancellable(app, live))
     st = await release()
     try:   # the ledger is read again before the answer: an admission that raced the stop is never left out of it
-        return await asyncio.wait_for(sched_jobs.after_stop(app, st, choice if live else None, cancel, notes),
-                                      max(0.5, min(STOP_AFTER_S, _stop_by(t0, "after") - time.monotonic())))
-    except TimeoutError:
-        return sched_jobs.unconfirmed(st, "what of ours can still bill was not read again after the release")
+        return await sched_jobs.after_stop(
+            app, st, choice if live else None, cancel, notes,
+            within=max(0.5, min(STOP_AFTER_S, _stop_by(t0, "after") - time.monotonic())))
     except Exception as exc:  # noqa: BLE001
         print(f"hpc-bridge: the stop's Jobs-mode answer failed ({type(exc).__name__}: {exc})", file=sys.stderr)
         return sched_jobs.ledger_unreadable(st, exc)
@@ -905,6 +1005,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # `down` needs the release confirmed AND every one resolved (or never sent), whatever the shape's own state
         # says. (Our own commands with a live handle are the busy refusal's: a stop never releases under them.)
         checks, store_problem = warmth._our_checks(app, eid, rt_pre, disk)
+        asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
         # On a fresh compute user endpoint (warmth._fresh_block) a cancelled or dead first pilot makes parsl give our
         # check up (bad state) within one scheduler status poll: worth waiting for, so one call usually ends `down`. An
         # endpoint of an earlier plugin keeps one user endpoint, where a cancel is followed by another block instead.
@@ -964,6 +1065,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # to be named), its checks with the endpoint
         ended = confirmed and not up_late
         warmth._drop_compute_shape_locked(app, released=ended)
+        app.compute_stops += 1
         if ended:   # the release cancelled every pilot of this endpoint: nothing left there to name, and a block left
             app.ssh_left.pop(eid, None)         # there behind earlier work ended with them (never on an unconfirmed
             warmth._end_left_behind(app, eid)   # one, nor while a block that came up since runs)
@@ -994,6 +1096,8 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # earlier server's included, which the answer names
         theirs = earlier.released_note(app, eid, detail)
         earlier.end_endpoint(app, eid, "stop")
+        cost.all_gone(app, eid, asked=asked)
+        governance.end_gone_blocks(app, eid)
         return EndpointStatus(
             status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
             block_state="cold",
@@ -1445,18 +1549,24 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
     counted call that starts is refused (sched_channel.rebind_guard) — except a call that only confirms a teardown
     already under way (`_awaits_teardown`: it awaits that task and starts nothing). Its own ops in the background are
     not counted: one that outlives its call's wait (`tearing_down`) clears the endpoint later, after the guard is
-    released."""
-    if _awaits_teardown(app):
-        st = await _teardown_once(app, jobs, campaigns, swarms, agent=agent)
-    else:
-        with sched_channel.rebind_guard(app, "teardown_endpoint", "") as other:
-            if other is not None:
-                if app.state.endpoint_id is not None:   # it would tear one down: new calls are held off meanwhile
-                    sched_channel.hold_new_calls(app, "teardown_endpoint", "")
-                return _in_flight_status(app, other, "Nothing was torn down")
+    released. A ledger that is there but could not be read ends the teardown where it was (`_ledger_unread`). Last, as a
+    stop's: whether another call has the user's yes to a newer block (`_beside_a_newer_block`)."""
+    stops, asked = app.compute_stops, app.blocks_asked
+    try:
+        if _awaits_teardown(app):
             st = await _teardown_once(app, jobs, campaigns, swarms, agent=agent)
+        else:
+            with sched_channel.rebind_guard(app, "teardown_endpoint", "") as other:
+                if other is not None:
+                    if app.state.endpoint_id is not None:   # it would tear one down: new calls are held off meanwhile
+                        sched_channel.hold_new_calls(app, "teardown_endpoint", "")
+                    return _in_flight_status(app, other, "Nothing was torn down")
+                st = await _teardown_once(app, jobs, campaigns, swarms, agent=agent)
+    except (LedgerError, sqlite3.Error) as exc:
+        return _ledger_unread(app, "teardown", exc)
     await stewards.close_ended(app, budget_s=calls.STEWARD_CLOSE_S)   # what the teardown ended: its stewards' mailboxes
-    return _whole_call(st, "teardown", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
+    st = _whole_call(st, "teardown", {"jobs": jobs, "campaigns": campaigns, "swarms": swarms})
+    return _beside_a_newer_block(app, st, stops, asked, "teardown")
 
 
 def _torn_down(app: AppCtx) -> None:
@@ -1492,7 +1602,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
         return await _teardown_endpoint_rest(app, jobs, campaigns)   # awaits it, and starts nothing new
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
         st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
-        return await _teardown_seeded_store(app, st)
+        return _unused_yes_ended(app, await _teardown_seeded_store(app, st), "teardown")
     if (facility_caps(app).teardown_deletes_endpoint and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # no Globus login stored: its release and its reads ride Globus Compute — so admission stops, and nothing else
@@ -1584,12 +1694,18 @@ def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> Endpoint
     can still bill (the branch's review round 1): the caller's own swarms, wherever they run, and every block
     hpc-bridge's record names (`earlier.on_record`: another session's, unverified) are named with the call that ends
     them — stop_endpoint, which reaches recorded endpoints with nothing bound, or the coordinator's cancel("swm-…"). It
-    ends none of them. (Its Jobs-mode jobs: `sched_jobs.after_teardown`.)"""
+    ends none of them. (Its Jobs-mode jobs: `sched_jobs.after_teardown`.) A ledger that could not be read may hold a
+    swarm of the caller's: said so."""
     if st.status != "down" and st.status != "draining":
         return st
-    rows = swarm_sched.for_stop(app, agent)   # nothing bound: the caller's own
-    blocks, kept, problem = earlier.on_record(app)
     words: list[str] = []
+    rows: list[dict] = []
+    try:
+        rows = swarm_sched.for_stop(app, agent)   # nothing bound: the caller's own
+    except LedgerError as exc:
+        words.append(f"hpc-bridge's ledger could not be read ({type(exc).__name__}: {exc}), so a swarm of yours that "
+                     "can still bill is not named here: call teardown_endpoint again.")
+    blocks, kept, problem = earlier.on_record(app)
     if rows:
         st.swarms = [swarm_sched.info_of(r) for r in rows]
         named = ", ".join(f"{r['id']} (job {_swarm_native(app, r) or 'being submitted'} on {r.get('facility')})"
@@ -1797,6 +1913,7 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
 
 
 JOBS_GONE_S = 60.0      # a teardown that cancels our jobs reads the scheduler this long for them to be gone…
+TEARDOWN_READ_S = 20.0  # …and its accounting this long, once, for a block no worker ever answered on
 JOBS_GONE_POLL_S = 2.0  # …this often: once its endpoint is deleted nothing here can read them (swarm_sched.GONE_WAIT_S)
 
 
@@ -1863,9 +1980,8 @@ def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
     envelope, and outlive the endpoint — only jobs="cancel" ends them, before it goes (`_teardown_cancel_jobs`) — and
     as after a stop nothing more is admitted into this facility's envelopes (`close_admission`), with no await: nothing
     runs before the teardown claims its endpoint. (is there a ledger to read them from; why it could not be opened). No
-    ledger means none — there is no ledger file, or none can be kept on this state dir (a network filesystem) — and a
+    ledger means none — there is no ledger file, or none can be kept on this state dir (`NoLedgerHere`) — and a
     single agent's teardown never makes one; a ledger that is there but will not open is never taken for none."""
-    from .ledger import NetworkFilesystemError
     from .state import _state_dir
 
     if app.ledger is None and not (_state_dir() / "ledger.sqlite3").exists():
@@ -1873,7 +1989,7 @@ def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
     try:
         batch.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
         governance.close_admission(app)
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return False, None
     except Exception as exc:  # noqa: BLE001 - said in the answer, which is then never `down`
         print(f"hpc-bridge: the teardown could not open the Jobs-mode ledger ({type(exc).__name__}: {exc})",
@@ -1999,6 +2115,12 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         # stays in the session total (app.released_spend) — to the block's latest end when the release is not
         # confirmed: it may run on to its idle-release or its walltime (review round 6), and is named as the stop's is
         await warmth._drop_compute_shape(app, released=bool(confirmed))
+        # (until the endpoint is deleted, a check of ours still queued there may start one more block)
+        queued = warmth._unresolved_count(app, eid, ([], None)) > 0
+        if confirmed and spend_view.settle_released(app, eid, queued=queued):
+            # a block no worker answered on: what its job billed is read now, while the login node still answers
+            with contextlib.suppress(Exception):   # (unread: its row says at most what it was confirmed for)
+                await asyncio.wait_for(governance.tick(app), TEARDOWN_READ_S)
         if confirmed:
             async with app.lock:
                 app.ssh_left.pop(eid, None)
@@ -2151,6 +2273,8 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> Endpoin
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
+            cost.all_gone(app, eid)
+            governance.end_gone_blocks(app, eid)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
             for b in app.left_behind:
                 if b.endpoint_id == eid:

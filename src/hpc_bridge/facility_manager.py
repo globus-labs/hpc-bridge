@@ -208,6 +208,24 @@ class FacilityContext:
     # Per shape: the reservation governance.block_admission just made for the block this ensure_endpoint_up confirms,
     # until bring_up._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
     block_reserved: dict[str, str] = field(default_factory=dict)
+    # …and every reservation of a call still on its way to its block (governance._admit_block to the end of
+    # bring_up._ensure_up_pass): a second yes meanwhile waits for it, and a stop never takes it for a block gone.
+    block_confirming: set[str] = field(default_factory=set)
+    # …and those no block came of that the ledger could not be written to give back, with why: tried again at the next
+    # yes or stop (governance._drop_owed).
+    block_drops_owed: dict[str, str] = field(default_factory=dict)
+    # How many stops, teardowns and re-binds let go of the compute block here, or found none up: a yes that was waiting
+    # while one did is spent (bring_up._Yes, warmth.check_not_let_go).
+    compute_stops: int = 0
+    # …and that count as each call now on its way with a yes to a compute block began (bring_up._on_its_way): one equal
+    # to the count now is a yes nothing has spent, which may still start its block (stopping._beside_a_newer_block).
+    block_yeses: list[int] = field(default_factory=list)
+    # How many blocks the user's yeses asked for here (`Block.number`), and those that may still have a job, by number,
+    # each with the endpoint it was asked for on (None: not known yet): every one but those the scheduler refused, and
+    # those a release cleared that began after their yes and was confirmed (cost.all_gone). A stop's `down` needs every
+    # one asked for since it began to be cleared (stopping._beside_a_newer_block).
+    blocks_asked: int = 0
+    blocks_open: dict[int, str | None] = field(default_factory=dict)
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

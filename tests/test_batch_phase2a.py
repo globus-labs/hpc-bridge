@@ -52,6 +52,7 @@ import pytest
 
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
+from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
@@ -951,6 +952,8 @@ async def _block_in_envelope(world, monkeypatch, *, linked: bool):
                               stdout=f"{uep}/parsl.slurm.1.submit.stdout")
     if linked:
         rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), blk, time.monotonic()
+    else:
+        rt.last_canary = CanaryResult(ok=False, error="no worker answered in time")   # it was asked for
     return out, blk
 
 
@@ -983,17 +986,33 @@ async def test_a_linked_block_reservation_is_metered_and_a_stop_charges_what_it_
     assert e.spent == pytest.approx(4 * 1200 / 3600, abs=1e-3) and e.spent_worst_case == 0.0, e
 
 
-async def test_a_block_reservation_never_read_is_still_charged_its_worst_case_at_a_stop(world, monkeypatch):
-    """Step 2, the floor: a reservation whose block's job was never linked (or never read) says nothing of what its
-    block billed, so a stop charges its worst case, as before — labelled so (`spent_worst_case`): never understated."""
+async def test_a_block_no_worker_answered_from_is_charged_what_the_job_its_stop_cancelled_ran(world, monkeypatch):
+    """A block whose worker never answered has no job of its own on record, so nothing read it, and a stop charged its
+    whole worst case (4.2). The stop's own release cancels that job, though: its reservation is linked to it, and the
+    stop's last read settles it at what the scheduler says it ran (15 min at 4/h)."""
     from hpc_bridge import server
 
-    out, _blk = await _block_in_envelope(world, monkeypatch, linked=False)
+    out, blk = await _block_in_envelope(world, monkeypatch, linked=False)
     await server._stop_endpoint(world.app, jobs="cancel")
     r = _reservation(world)
-    assert (r["state"], r["meter_source"], r["charged"]) == ("done", "reservation", pytest.approx(4.2)), r
+    assert (r["state"], r["meter_source"], r["native_id"]) == ("cancelled", "sacct", blk), r
+    assert r["charged"] == pytest.approx(1.0, abs=0.01), r
     e = (await server._status(world.app, out.envelope.envelope_id)).envelope
-    assert e.spent_worst_case == pytest.approx(4.2) and e.spent >= 4.2 - 1e-6, e
+    assert e.spent_worst_case == 0.0 and e.spent == pytest.approx(1.0, abs=0.01), e
+
+
+async def test_a_block_nothing_was_ever_seen_of_holds_nothing_after_its_stop_is_confirmed(world, monkeypatch):
+    """No worker answered, and the release found no job of the endpoint's to cancel: no block came of the yes, so its
+    reservation is refused, and what that yes added to the budget goes with it."""
+    from hpc_bridge import server
+
+    out, blk = await _block_in_envelope(world, monkeypatch, linked=False)
+    world.sched.set(blk, state="CANCELLED")   # gone before the stop looked: the release lists nothing
+    st = await server._stop_endpoint(world.app, jobs="cancel")
+    assert st.status == "down", st
+    assert _reservation(world)["state"] == "refused", _reservation(world)
+    e = (await server._status(world.app, out.envelope.envelope_id)).envelope
+    assert e.committed == 0.0, e
 
 
 async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_draining_until_a_reading_settles_it(

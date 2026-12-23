@@ -186,7 +186,7 @@ class Billed(HpcBridge):
     def session_spend(self, app: Any, st: Any) -> tuple[float | None, str | None]:
         """The session's spend as hpc-bridge states it on an answer (`with_session_spend`: THE place it is set), and
         its unit (node-hours: the runner sets no charge factor)."""
-        from hpc_bridge.cost import with_session_spend
+        from hpc_bridge.spend_view import with_session_spend
 
         st = with_session_spend(app, st)
         return st.session_spend, st.session_spend_unit
@@ -1190,24 +1190,25 @@ def _release_said(st: Any, facility: bool, blk: Block, ev: dict[str, Any], raw: 
 
 
 def _hpcb(api: Any, app: Any, st: Any, blk: Block, facility: bool) -> float | None:
-    """hpc-bridge's own figure for the block, in its price's unit: the session's spend on the stop's answer
-    (node-hours: its meter, to the release — on a facility route to the latest end the stop named for the block it
-    left, which the stop has already banked into the session's spend), priced at the terms' own rate. None when
-    hpc-bridge gave no figure in node-hours, or named no end for a facility block it left (its figure then stops at
-    the stop). Nothing is added to it: the runner had added that facility tail a second time (the sweeps of 2026-12-12
-    and -13: Anvil's meter 13 times its bill, Delta's 4.3 times)."""
+    """hpc-bridge's own figure for the block, in its price's unit: the session's spend on the stop's answer (its
+    ledger's, to the release — on a facility route to the latest end the stop named for the block it left, which the
+    stop has already banked into the session's spend) — as it is where it counts in that unit (or in the billing units
+    an SU is), and in node-hours priced at the terms' own rate. None when it is in another, or hpc-bridge named no end
+    for a facility block it left (its figure then stops at the stop). Nothing is added to it: the runner had added that
+    facility tail a second time (sweeps of 2026-12-12 and -13: Anvil's meter 13 times its bill, Delta's 4.3 times)."""
     if st is None or isinstance(st, BaseException):
         return None
     try:
         value, unit = api.session_spend(app, st)
     except Exception:  # noqa: BLE001 - no figure: the reconciliation says so
         return None
-    if unit != "node-hours" or isinstance(value, bool) or not isinstance(value, int | float) or not \
-            math.isfinite(value) or value < 0:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
         return None
     if facility and not api.left_end_named(app, blk.job):
         return None
-    return blk.price.from_node_hours(float(value))
+    if unit == blk.price.unit or (unit, blk.price.unit) == ("billing units", "SU"):
+        return float(value)
+    return blk.price.from_node_hours(float(value)) if unit == "node-hours" else None
 
 
 async def reconcile_later(api: Any, t: Target, pending: list[Outcome], ctx: Ctx, *,

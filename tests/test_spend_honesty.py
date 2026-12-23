@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import config, cost
+from hpc_bridge import config, cost, spend_view
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.models import EndpointStatus, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -69,7 +69,7 @@ def test_1_a_billed_block_with_no_charge_factor_reads_its_node_hours_never_0(mon
     app = AppCtx(facility=FakeFacility(), profile=Profile(), charge_factor=config.charge_factor())
     _billed_hour(monkeypatch, app)                           # 4 nodes, warm 1 h
     assert cost._total_session_spend(app) == pytest.approx(4.0)
-    said = json.loads(cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).model_dump_json())
+    said = json.loads(spend_view.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).model_dump_json())
     assert said["session_spend"] == pytest.approx(4.0) and said["session_spend_unit"] == "node-hours"
     assert json.loads(EndpointStatus(status="up", block_state="warm").model_dump_json())["session_spend"] is None
 

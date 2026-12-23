@@ -849,7 +849,10 @@ async def test_a_confirm_while_a_stop_ends_the_block_is_never_answered_by_that_b
     stop, conf = await asyncio.gather(_stop_endpoint(app), confirm())
     assert order[0] == "end() sent" and s.asked == [("end", {})]
     assert conf.block_job_id != "41" and _uec(app)[stewards.KEY] != before   # never the block being ended
-    assert stop.notice.startswith("END ACCEPTED BY ITS STEWARD")
+    assert "END ACCEPTED BY ITS STEWARD" in stop.notice
+    assert (stop.status, stop.spend_stopped, stop.block_job_id) == ("draining", False, "41")   # still what it ended…
+    assert "scheduler job 42" in stop.notice, stop.notice                     # …and the block confirmed meanwhile
+    assert app.shapes["compute"].spend_confirmed
     assert stewards.ending(app, ref)                                          # accepted: marked for the grace
 
 

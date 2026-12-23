@@ -314,6 +314,12 @@ async def _capture_provision(monkeypatch, app):
             return await real(app_, shape, **kw)
         seen["pool"] = [float(j["worst_case"]) for j in _pool_rows(app_) if j["state"] != "refused"]
         seen["confirm"] = kw.get("confirm_spend")
+        if kw.get("confirm_spend"):   # the yes is recorded and its reservation the block's, as the real one does
+            from hpc_bridge import cost
+
+            rt = app_.shapes[shape]
+            rt.spend_confirmed = True
+            cost.start_clock(rt, app_, kw.get("reservation"))
         raise RuntimeError("stopped by the review test before any block is submitted")
 
     monkeypatch.setattr(warmth, "_provision", fake_provision)

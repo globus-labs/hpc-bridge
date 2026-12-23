@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from hpc_bridge import cost, resources, terms
+from hpc_bridge import cost, resources, spend_view, terms
 from hpc_bridge.context import AppCtx, LeftBehind, ShapeRuntime
 from hpc_bridge.models import PartitionShape, ShellOutcome
 from hpc_bridge.profile import Profile
@@ -28,7 +28,7 @@ def _clocked(monkeypatch) -> dict:
 
 def _said(app: AppCtx) -> float | None:
     """The session's figure as an answer carries it."""
-    return cost.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).session_spend
+    return spend_view.with_session_spend(app, ShellOutcome(phase="complete", block_state="warm")).session_spend
 
 
 @pytest.mark.parametrize(("config", "profile_nodes", "node_hours"), [

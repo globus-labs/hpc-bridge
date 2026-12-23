@@ -1,0 +1,1536 @@
+"""A compute block's yes is the session's budget (the one spend system, step 4: vault `Planned/One spend system.md` §6).
+
+The user's decisions of 2026-12-22, one section each:
+
+- D1: a block confirmed with no envelope of the session's open here opens one, at that block's worst case — on an SSH
+  endpoint and on a facility endpoint alike, with HPC_BRIDGE_REACH on or off. The yes stays the block's own.
+- D2: a block that does not fit raises the cap by its worst case, checked against HPC_BRIDGE_ENVELOPE_MAX in the
+  ledger's own transaction, and the question says which before the yes. A campaign's yes raises nothing; a relayed yes
+  never reaches a swarm's envelope, which its user signed.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+import threading
+import time
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+
+from hpc_bridge import batch, earlier, governance, meter, scheduler_ops, server, spend_view, stopping, warmth
+from hpc_bridge.agents import Agent
+from hpc_bridge.context import SeenPilots
+from hpc_bridge.facility.base import EndpointHandle
+from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
+from hpc_bridge.models import EndpointStatus
+from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
+from tests.test_batch_phase2a import pytestmark as _phase2a_marks
+from tests.test_block_identity import _REJECTED
+from tests.test_mep_stop_names_block import _age, _attached, _reconnect
+
+pytestmark = _phase2a_marks
+
+CEILING = "HPC_BRIDGE_ENVELOPE_MAX"
+# What a session started without HPC_BRIDGE_REACH=1 cannot call, nor should be told to
+REACH_ONLY = re.compile(r"submit_job|open_campaign|open_swarm|assign_node|run_batch|cancel\(")
+
+
+async def _block(app, *, yes: bool = True, partition: str | None = "main", wall: str | None = "01:00:00", **kw):
+    """ensure_endpoint_up of a compute block: on `main`, one hour — 4 billing units an hour, 4.2 with the 3 minutes a
+    facility may bill past its walltime."""
+    if wall is not None:
+        server._shape_runtime(app, "compute").user_endpoint_config["walltime"] = wall
+    return await server._ensure_endpoint_up(app, "compute", partition=partition, confirm_spend=yes, **kw)
+
+
+def _rows(app) -> list[dict]:
+    return [j for j in batch.ledger_of(app).jobs() if j["source"] == "pool_block"]
+
+
+def _envelopes(app) -> list[dict]:
+    return batch.ledger_of(app).envelopes()
+
+
+def _no_ledger(*_a, **_k):
+    raise NetworkFilesystemError("the state dir is on a network filesystem")
+
+
+async def _on(kind: str, world, monkeypatch):  # noqa: F811
+    """(a session on an SSH or a facility endpoint, how its block is asked, that block's worst case)"""
+    if kind == "ssh":
+        return world.app, {}, 4.2, "billing units"
+    app, _runner = await _attached(monkeypatch)
+    return app, {"partition": None, "wall": None}, 2.05, "node-hours"     # one node, the registry's 2 h
+
+
+# ---- D1: the first block's yes opens the session's budget ---------------------------------------------------------------
+
+@pytest.mark.parametrize("reach", [False, True])
+@pytest.mark.parametrize("kind", ["ssh", "mep"])
+async def test_the_first_blocks_yes_opens_the_budget_at_its_worst_case(kind, reach, world, monkeypatch):  # noqa: F811
+    app, ask, worst, unit = await _on(kind, world, monkeypatch)
+    app.reach = reach
+    asked = await _block(app, yes=False, **ask)
+    assert asked.status == "needs_confirmation" and asked.envelope is not None, asked
+    assert (asked.envelope.state, asked.envelope.cap, asked.envelope.unit) == ("proposed", worst, unit), asked.envelope
+    assert _envelopes(app) == []                                       # a question opens nothing
+    up = await _block(app, **ask)
+    assert up.status == "up" and up.envelope is not None, up
+    [e], [row] = _envelopes(app), _rows(app)
+    assert (e["id"], e["state"], e["cap"], e["unit"]) == (up.envelope.envelope_id, "open", worst, unit), e
+    assert e["approved_by"] == app.session_token and governance.is_block_budget(e), e
+    assert (row["envelope_id"], row["worst_case"], row["cap_added"]) == (e["id"], worst, worst), row
+    assert not REACH_ONLY.search((asked.notice or "") + (up.notice or "")), (asked.notice, up.notice)
+
+
+async def test_a_poll_of_a_confirmed_block_reserves_nothing_more(world):  # noqa: F811
+    """The yes is one block's: the same call again, while its block is up, is a poll."""
+    app = world.app
+    first = await _block(app)
+    again = await _block(app)
+    assert (first.status, again.status) == ("up", "up"), again
+    assert len(_rows(app)) == 1 and [e["cap"] for e in _envelopes(app)] == [4.2]
+
+
+async def test_a_job_still_asks_for_a_budget_of_its_own_beside_the_blocks(world):  # noqa: F811
+    """What a block's yes opened admits blocks alone: a job never slips under it, it asks as it always did."""
+    await _block(world.app)
+    job = await _submit(world.app)
+    assert (job.phase, job.reason) == ("needs_confirmation", "envelope_needed"), job
+    out = await _confirmed(world.app, envelope={"cap": 10})
+    assert out.envelope.envelope_id != _rows(world.app)[0]["envelope_id"], out.envelope
+
+
+async def test_the_listing_tells_the_blocks_budget_from_the_jobs_envelope(world):  # noqa: F811
+    await _block(world.app)
+    jobs = (await _confirmed(world.app, envelope={"cap": 10})).envelope.envelope_id
+    listed = {e.id: e for e in (await server._status(world.app)).entries if e.kind == "envelope"}
+    blocks = listed.pop(_rows(world.app)[0]["envelope_id"])
+    assert (listed[jobs].facility, listed[jobs].state) == (blocks.facility, blocks.state) and len(listed) == 1, listed
+    assert "compute blocks" in (blocks.command or "") and listed[jobs].command is None, (blocks, listed)
+
+
+async def test_no_ledger_no_budget_and_the_block_still_starts(world, monkeypatch):  # noqa: F811
+    """The state dir cannot hold a ledger (a network filesystem) and no ceiling is set: the block's own yes is enough,
+    as it always was, and its hours are the in-memory clock's."""
+    monkeypatch.setattr(Ledger, "open", _no_ledger)
+    asked = await _block(world.app, yes=False)
+    assert asked.status == "needs_confirmation" and asked.envelope is None, asked
+    up = await _block(world.app)
+    assert up.status == "up" and up.envelope is None and world.app.block_clocks == {}, up
+
+
+# ---- D1: the operator's ceiling holds for a block too -----------------------------------------------------------------
+
+@pytest.mark.parametrize("reach", [False, True])
+@pytest.mark.parametrize("kind,ceiling", [("ssh", "4"), ("mep", "2 node-hours")])
+async def test_the_ceiling_refuses_a_block_over_it_and_nothing_is_left_open(
+        kind, ceiling, reach, world, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(CEILING, ceiling)
+    app, ask, _worst, _unit = await _on(kind, world, monkeypatch)
+    app.reach = reach
+    asked = await _block(app, yes=False, **ask)
+    assert asked.status == "needs_confirmation" and CEILING in (asked.notice or ""), asked   # said before the yes
+    out = await _block(app, **ask)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out
+    assert _rows(app) == [] and [e for e in _envelopes(app) if e["state"] != "closed"] == []
+    assert not REACH_ONLY.search(out.notice or ""), out.notice
+    assert not app.shapes["compute"].spend_confirmed
+
+
+@pytest.mark.parametrize("missing", ["ledger", "walltime"])
+async def test_a_ceiling_that_cannot_be_held_starts_no_block_and_the_question_says_so(
+        missing, world, monkeypatch):  # noqa: F811
+    """No ledger to hold the ceiling in, or a walltime nobody knows (nothing bounds what the block bills): the yes is
+    refused, and the question before it says so, for the very reason the refusal then gives."""
+    app = world.app
+    monkeypatch.setenv(CEILING, "100")
+    if missing == "ledger":
+        monkeypatch.setattr(Ledger, "open", _no_ledger)
+    wall = "01:00:00" if missing == "ledger" else ""
+    asked = await _block(app, yes=False, wall=wall)
+    out = await _block(app, wall=wall)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out
+    assert not app.shapes["compute"].spend_confirmed and app.block_reserved == {}, out
+    why = out.notice.removeprefix("Refused: ").removesuffix(" Nothing was started.")
+    assert why.startswith(CEILING), why
+    assert asked.status == "needs_confirmation" and asked.envelope is None, asked
+    assert f"A yes would be refused: {why}" in asked.notice, asked.notice
+
+
+# ---- D2: a block that does not fit adds its worst case ------------------------------------------------------------------
+
+async def test_a_second_blocks_yes_adds_its_worst_case_and_the_question_says_so(world):  # noqa: F811
+    app = world.app
+    await _block(app)
+    [e] = _envelopes(app)
+    asked = await _block(app, yes=False, partition="shared", wall="02:00:00")
+    assert asked.status == "needs_confirmation" and asked.envelope.envelope_id == e["id"], asked
+    assert asked.envelope.cap == 4.2, asked.envelope                                       # not raised by a question
+    assert "adds up to 8.2 billing units" in asked.notice, asked.notice                    # 4/h × 2 h 3 min
+    up = await _block(app, partition="shared", wall="02:00:00")
+    assert up.status == "up" and up.envelope.envelope_id == e["id"], up
+    assert up.envelope.cap == pytest.approx(4.2 + 8.2), up.envelope
+    assert len(_envelopes(app)) == 1
+
+
+async def test_the_ceiling_bounds_what_a_block_can_add(world, monkeypatch):  # noqa: F811
+    """4.2 held, 8 allowed: another 4.2 is refused, the budget as it was. The first block runs on."""
+    monkeypatch.setenv(CEILING, "8")
+    await _confirmed(world.app, envelope={"cap": 4.2})                    # a job holds 4.2 of it
+    out = await _block(world.app)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out
+    assert [(e["state"], e["cap"]) for e in _envelopes(world.app)] == [("open", 4.2)] and _rows(world.app) == []
+
+
+async def test_the_question_gives_the_ceilings_room_on_every_account_the_yes_is_held_to(world, monkeypatch):  # noqa: F811
+    """The block goes into a budget for two accounts, and the ceiling is short on the other one: the question's figures
+    are the refusal's (they had left room for the block)."""
+    monkeypatch.setenv(CEILING, "9")
+    app = world.app
+    await _confirmed(app, account="other", envelope={"cap": 4.2})
+    await _confirmed(app, account="hpcb", envelope={"cap": 4.2, "accounts": ["hpcb", "other"]})
+    asked, out = await _block(app, yes=False, account="hpcb"), await _block(app, account="hpcb")
+    assert (asked.status, out.reason) == ("needs_confirmation", "envelope_ceiling"), (asked, out)
+    why = out.notice.removeprefix("Refused: ").removesuffix(" Nothing was started.")
+    assert why in asked.notice, (asked.notice, out.notice)
+
+
+@pytest.mark.parametrize("ceiling,cap", [(None, 24.0), (30.0, 24.0), (23.0, 20.0), (22.0, None)])
+def test_what_ended_blocks_may_still_bill_counts_against_the_ceiling_and_never_moves_the_cap(tmp_path, ceiling, cap):
+    """An envelope of 20 with 19 held, 15 of it by ended blocks the accounting has not charged yet. A block of 4 raises
+    the cap by 4; where the ceiling has no room for that, the cap stays: it has room for the block once they are read.
+    Neither is admitted where what may be billed, 23, is over the ceiling."""
+    led = Ledger.open(tmp_path)
+    env = led.add_envelope("env-0123456789ab", facility="f", account="a", unit="billing units", cap=20.0,
+                           deadline=time.time() + 3600, approved_by="s", owner=Owner.here())
+    led.reserve_job(env, "job-0", session="s", worst_case=4.0)
+    for i in (1, 2, 3):
+        led.reserve_job(env, f"job-{i}", session="s", worst_case=5.0, source="pool_block")
+        led.update_job(f"job-{i}", released_at=time.time())
+
+    def block():
+        return led.reserve_job(env, "job-9", session="s", worst_case=4.0, account="a", source="pool_block",
+                               raise_cap=True, ceiling=ceiling, ceiling_unit="billing units" if ceiling else None)
+
+    if cap is None:
+        with pytest.raises(EnvelopeCeiling):
+            block()
+        assert led.envelope(env)["cap"] == 20.0 and led.job("job-9") is None
+        return
+    row = block()
+    assert (led.envelope(env)["cap"], row["cap_added"]) == (cap, cap - 20.0)
+    for i in (1, 2, 3):
+        led.update_job(f"job-{i}", state="cancelled", meter_source="sacct", charged=0.0, committed=0.0)
+    led.update_job("job-9", state="ended", meter_source="sacct", charged=1.0, committed=0.0)
+    assert led.envelope(env)["cap"] == min(cap, 21.0)                 # what the block billed of it is all that stays
+
+
+def test_two_servers_blocks_at_once_never_pass_the_ceiling_together(tmp_path):
+    """The ceiling is checked in the transaction that raises the cap: of eight sessions' blocks at once, each fitting
+    alone, only as many are admitted as fit together."""
+    led = Ledger.open(tmp_path)
+    for i in range(8):
+        led.add_envelope(f"env-{i:012x}", facility="f", account="a", unit="billing units", cap=0.1, deadline=4e9,
+                         approved_by=f"s{i}", owner=Owner.here(), accounts=["a"], opened_for="block")
+    led.close()
+    got, start = [], threading.Barrier(8)
+
+    def reserve(i: int) -> None:
+        mine = Ledger.open(tmp_path)
+        start.wait()
+        try:
+            mine.reserve_job(f"env-{i:012x}", f"job-{i:012x}", session=f"s{i}", worst_case=4.0, account="a",
+                             source="pool_block", raise_cap=True, ceiling=13.0, ceiling_unit="billing units")
+            got.append(i)
+        except EnvelopeCeiling:
+            pass
+        finally:
+            mine.close()
+
+    threads = [threading.Thread(target=reserve, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(got) == 3, got                                             # 3 × 4 fits under 13 beside the rest's 0.1s
+
+
+async def test_a_block_the_scheduler_refuses_takes_back_what_its_yes_added(world):  # noqa: F811
+    """Nothing bills, so its hold and what its yes added go — as the real rejection leaves them."""
+    app = world.app
+    await _confirmed(app, envelope={"cap": 5})
+    before = _envelopes(app)[0]["cap"]
+    app.test_runner._canary = _REJECTED
+    out = await _block(app)
+    spend_view.write_clocks(app)
+    assert out.status == "down", out
+    assert _rows(app)[0]["state"] == "refused" and _envelopes(app)[0]["cap"] == pytest.approx(before)
+
+
+def _running(world, *, ran_s: int = 900) -> str:  # noqa: F811
+    """The session's block's job, running, a worker's answer having named it."""
+    app = world.app
+    uep = f"/home/u/.globus_compute/uep.{app.state.endpoint_id}.0123/submit_scripts"
+    job = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=ran_s, timelimit_min=60, billing=4,
+                              stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+    rt, now = app.shapes["compute"], time.monotonic()
+    rt.block.job, rt.block.since, rt.block.warm_confirmed_at, rt.warm_since = job, now, now, now
+    return job
+
+
+async def _idled_out(world, *, ran_s: int = 900) -> str:  # noqa: F811
+    """The session's block, its job read running, then idle-released after `ran_s` with nobody looking for 3 hours."""
+    app, job = world.app, _running(world, ran_s=ran_s)
+    spend_view.write_clocks(app)
+    await governance.tick(app)
+    world.sched.set(job, state="COMPLETED", elapsed=ran_s)
+    _age(app.shapes["compute"], 3 * 3600)
+    return job
+
+
+async def test_what_a_block_did_not_bill_of_its_yes_is_no_room_for_a_job(world):  # noqa: F811
+    """The room a block's yes added was that block's: once it ended, what it did not bill goes back, so the next job
+    asks as it did before the block (it had been queued on no yes)."""
+    app = world.app
+    await _confirmed(app, envelope={"cap": 4.2})                          # all of it held by the job
+    second = {"command": "echo two", "walltime": "00:45:00"}
+    assert (await _submit(app, **second)).phase == "needs_confirmation"
+    await _block(app)
+    await _idled_out(world, ran_s=600)                                    # 0.67 of the 4.2 it added
+    await server._run_shell(app, "true")
+    assert (await _submit(app, **second)).phase == "needs_confirmation"
+    [e] = _envelopes(app)
+    assert e["cap"] == pytest.approx(4.2 + 4 * 600 / 3600, abs=0.01), e
+
+
+async def test_a_cap_the_user_named_is_not_lowered_when_a_block_ends(world):  # noqa: F811
+    """What a block's yes added goes back when it ends — but not out of a cap the user has named since."""
+    app = world.app
+    await _confirmed(app, envelope={"cap": 4.2})
+    await _block(app)
+    await _submit(app, command="echo big", envelope={"cap": 20}, confirm_spend=True)
+    await _idled_out(world, ran_s=600)
+    await server._run_shell(app, "true")
+    await governance.tick(app)
+    assert _rows(app)[0]["charged"] == pytest.approx(4 * 600 / 3600, abs=0.01), _rows(app)
+    assert _envelopes(app)[0]["cap"] == pytest.approx(20)
+
+
+async def test_a_question_that_a_reading_may_settle_does_not_say_refused(world, monkeypatch):  # noqa: F811
+    """The question reads no scheduler and the yes does: a block that ended early holds its worst case until then. The
+    question had said the yes would be refused, and it was admitted."""
+    monkeypatch.setenv(CEILING, "5.5")
+    await _block(world.app)
+    await _idled_out(world)
+    asked = await _block(world.app, yes=False)
+    assert asked.status == "needs_confirmation" and "would be refused" not in asked.notice, asked.notice
+    assert "may be refused" in asked.notice, asked.notice
+    assert (await _block(world.app)).status == "up"
+
+
+async def test_a_yes_reads_the_ended_block_where_the_question_said_it_would(world, monkeypatch):  # noqa: F811
+    """The room the reading frees may be the operator's ceiling's, not the cap's: this budget had room for the block,
+    another session's since had taken the ceiling's, and the yes was refused without the reading it had promised."""
+    monkeypatch.setenv(CEILING, "10")
+    app = world.app
+    await _block(app)
+    [e], led = _envelopes(app), batch.ledger_of(app)
+    led.update_envelope(e["id"], cap=8.4)                       # as a second block's yes left it
+    await _idled_out(world, ran_s=600)
+    await server._run_shell(app, "true")                        # finds the block gone
+    led.add_envelope("env-00000000beef", facility="fakehpc", account=None, unit="billing units", cap=3.0, deadline=4e9,
+                     approved_by="another-session", owner=Owner.here())
+    asked = await _block(app, yes=False)
+    assert "first reads what an ended block here really billed" in asked.notice, asked.notice
+    assert (await _block(app)).status == "up"
+
+
+async def _failed_bring_up(app, monkeypatch, *, rows: bool = True) -> None:
+    """The user's yes went to a block whose bring-up failed before anything was sent: its hold is kept for a retry
+    (`rows`: there is a ledger to hold it in)."""
+    async def fails(*_a, **_k):
+        raise RuntimeError("the login node refused the connection")
+
+    app.state.endpoint_id = None
+    with monkeypatch.context() as m:
+        m.setattr(app.facility, "bootstrap", fails, raising=False)
+        assert (await _block(app)).status == "down"
+    assert not rows or [r["state"] for r in _rows(app)] == ["reserved"]
+
+
+async def test_a_bring_up_that_failed_holds_nothing_once_other_terms_are_chosen(world, monkeypatch):  # noqa: F811
+    """Nothing was sent, so the same yes can be tried again, its hold kept — but it is no block for the ceiling to count
+    beside the one the user chose in its place."""
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+    await _failed_bring_up(app, monkeypatch)
+    assert (await _block(app, partition="shared")).status == "up"
+    assert [r["state"] for r in _rows(app)] == ["refused", "reserved"], _rows(app)
+
+
+async def test_a_yes_given_up_for_terms_the_ceiling_refuses_is_said(world, monkeypatch):  # noqa: F811
+    """The block it was for asks again: the answer that gave it up says so."""
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+    await _failed_bring_up(app, monkeypatch)
+    out = await _block(app, partition="shared", wall=None, walltime="02:00:00")
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling") and "given up" in out.notice, out
+    assert (await _block(app, yes=False)).status == "needs_confirmation"
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_bring_up_that_failed_holds_nothing_after_a_stop(world, monkeypatch, how):  # noqa: F811
+    """No endpoint came up, so there is no block to stop — only the yes, and it ends there. (Its hold had stood for the
+    rest of the session.)"""
+    app = world.app
+    await _failed_bring_up(app, monkeypatch)
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await end(app, jobs="cancel")).status == "down"
+    assert [r["state"] for r in _rows(app)] == ["refused"] and not app.shapes["compute"].spend_confirmed, _rows(app)
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_stop_ends_a_yes_that_no_ledger_holds(world, monkeypatch, how):  # noqa: F811
+    """With no ledger the block has no reservation, and the yes to it ends with the stop all the same: the next command
+    asks (it had started the billed block)."""
+    app = world.app
+    monkeypatch.setattr(Ledger, "open", _no_ledger)
+    await _failed_bring_up(app, monkeypatch, rows=False)
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await end(app)).status == "down"
+    assert not app.shapes["compute"].spend_confirmed
+    ran = await server._run_shell(app, "true")
+    assert ran.phase == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, ran
+
+
+async def _left_behind(kind: str, world, monkeypatch):  # noqa: F811
+    """A session with no endpoint up whose stop still has something to end: an earlier server's block on record (SSH),
+    or a block its own teardown left to drain on a facility endpoint."""
+    if kind == "ssh":
+        world.app.state.endpoint_id = None
+
+        async def ended(*_a, **_k):
+            return EndpointStatus(status="down", block_state="cold", spend_stopped=True)
+
+        monkeypatch.setattr(earlier, "stop_cold", ended)
+        return world.app
+    app, _runner = await _attached(monkeypatch)
+    assert (await _block(app, wall=None, partition=None)).status == "up"
+    assert (await server._teardown_endpoint(app)).status == "down" and app.state.endpoint_id is None
+    return app
+
+
+@pytest.mark.parametrize("kind,how", [("ssh", "stop"), ("facility", "stop"), ("facility", "teardown")])
+async def test_a_stop_that_ends_something_else_ends_an_unused_yes_too(kind, how, world, monkeypatch):  # noqa: F811
+    """The next command asks. (It had started a billed block on the yes, after a stop that answered `down`.)"""
+    app = await _left_behind(kind, world, monkeypatch)
+
+    async def fails(*_a, **_k):
+        raise RuntimeError("the service did not answer")
+
+    ask = {} if kind == "ssh" else {"wall": None, "partition": None}
+    with monkeypatch.context() as m:
+        m.setattr(warmth, "ensure_warm", fails)
+        m.setattr(app.facility, "bootstrap", fails if kind == "ssh" else None, raising=False)
+        await _block(app, **ask)
+    assert app.shapes["compute"].spend_confirmed
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await end(app)).status in ("down", "draining")
+    assert not app.shapes["compute"].spend_confirmed and _rows(app)[-1]["state"] == "refused", _rows(app)
+    assert (await server._run_shell(app, "true")).phase == "needs_confirmation"
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_stop_beside_a_first_bring_up_is_never_down(world, monkeypatch, how):  # noqa: F811
+    """No endpoint is up yet, but the block the user confirmed is on its way: `down` would say nothing can bill."""
+    app, started, go = world.app, asyncio.Event(), asyncio.Event()
+    app.state.endpoint_id = None
+
+    async def slow(*_a, **_k):
+        started.set()
+        await go.wait()
+        raise RuntimeError("the login node refused the connection")
+
+    monkeypatch.setattr(app.facility, "bootstrap", slow, raising=False)
+    yes = asyncio.create_task(_block(app))
+    await asyncio.wait_for(started.wait(), 20)
+    end = asyncio.create_task((server._stop_endpoint if how == "stop" else server._teardown_endpoint)(app))
+    if how == "teardown":   # (it waits its turn: by then the bring-up is over)
+        await asyncio.sleep(0.05)
+        go.set()
+    out = await asyncio.wait_for(end, 20)
+    go.set()
+    await yes
+    if how == "teardown":
+        assert out.status == "down" and not app.shapes["compute"].spend_confirmed, out
+        return
+    assert (out.status, out.spend_stopped) == ("draining", False), out
+    assert (await server._stop_endpoint(app)).status == "down" and not app.shapes["compute"].spend_confirmed
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+@pytest.mark.parametrize("at", ["warm_template_reads", "_require_login",   # …then the yes is recorded
+                                "check_stored_login", "bootstrap", "ensure_warm", "adopt_endpoint", "_confirm_worker"])
+async def test_no_block_is_up_after_a_stop_that_answered_down(world, monkeypatch, at, how):  # noqa: F811
+    """The confirmed bring-up of a session with no endpoint up, held at each step it waits on in turn: a stop or a
+    teardown beside it ends the yes, and nothing starts, or ends the block, or does not answer `down`."""
+    from hpc_bridge import stopping
+
+    app, held, go, loop = world.app, asyncio.Event(), asyncio.Event(), asyncio.get_running_loop()
+    app.state.endpoint_id = None
+
+    async def reached(step):
+        if step == at and app.lock.locked() and not held.is_set():
+            held.set()
+            await go.wait()
+
+    async def bootstrap(*_a, **_k):
+        await reached("bootstrap")
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    async def adopt(_eid):
+        await reached("adopt_endpoint")
+
+    def check_stored_login(**_k):   # (asked in a thread)
+        asyncio.run_coroutine_threadsafe(reached("check_stored_login"), loop).result(20)
+        return "works", None
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    monkeypatch.setattr(app.facility, "adopt_endpoint", adopt, raising=False)
+    app.login_flow = SimpleNamespace(login_required=lambda: False, check_stored_login=check_stored_login)
+
+    def waits(step, real):
+        async def first(*a, **k):
+            await reached(step)
+            return await real(*a, **k)
+        return first
+
+    for step in ("warm_template_reads", "_require_login", "ensure_warm", "_confirm_worker"):
+        monkeypatch.setattr(warmth, step, waits(step, getattr(warmth, step)))
+    if how == "stop":
+        yes = asyncio.create_task(_block(app))
+        await asyncio.wait_for(held.wait(), 20)
+        end = asyncio.create_task(server._stop_endpoint(app))
+    else:   # it found nothing up just before the bring-up took its turn, and reads our jobs beside it
+        found, jobs = asyncio.Event(), stopping._teardown_jobs
+
+        async def beside(*a, **k):
+            found.set()
+            await held.wait()
+            return await jobs(*a, **k)
+
+        monkeypatch.setattr(stopping, "_teardown_jobs", beside)
+        yes, turn = await _waits(monkeypatch, app, wall="01:00:00")
+        end = asyncio.create_task(server._teardown_endpoint(app))
+        await asyncio.wait_for(found.wait(), 20)
+        turn.set()
+        await asyncio.wait_for(held.wait(), 20)
+    await asyncio.wait({end}, timeout=0.3)
+    go.set()
+    ended, out = await asyncio.wait_for(end, 20), await asyncio.wait_for(yes, 20)
+    up = "compute" in app.shapes and app.shapes["compute"].spend_confirmed
+    assert ended.status == ("draining" if up else "down"), (ended, out)
+    if at in ("warm_template_reads", "_require_login"):
+        assert out.status == "needs_confirmation" and [r["state"] for r in _rows(app)] == ["refused"], (out, _rows(app))
+
+
+def _cannot_write(*_a, **_k):
+    raise sqlite3.OperationalError("disk I/O error")
+
+
+async def _yes_that_starts_nothing(app, monkeypatch):
+    """A yes that is not recorded (an earlier block is asked about first), its hold not given back: the ledger cannot
+    be written then."""
+    with monkeypatch.context() as m:
+        m.setattr(earlier, "must_ask", lambda *_a: True)
+        m.setattr(Ledger, "drop_reservation", _cannot_write)
+        out = await _block(app)
+    assert out.status == "needs_confirmation" and app.block_confirming == set(), out
+    assert [r["state"] for r in _rows(app)] == ["reserved"], _rows(app)
+
+
+async def test_a_hold_the_ledger_could_not_give_back_ends_at_the_next_yes(world, monkeypatch):  # noqa: F811
+    """It had made every later yes wait for a call that was over (`busy`), for the life of the server."""
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+    await _yes_that_starts_nothing(app, monkeypatch)
+    out = await _block(app)
+    assert out.status == "up", out
+    assert [r["state"] for r in _rows(app)] == ["refused", "reserved"], _rows(app)
+
+
+async def test_a_hold_the_ledger_could_not_give_back_ends_at_a_stop(world, monkeypatch):  # noqa: F811
+    app = world.app
+    monkeypatch.setenv(CEILING, "5")
+    await _yes_that_starts_nothing(app, monkeypatch)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    assert [(r["state"], r["charged"] or 0) for r in _rows(app)] == [("refused", 0)], _rows(app)   # never billed
+    assert [e["state"] for e in _envelopes(app)] == ["closed"]
+    assert (await _block(app)).status == "up"
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_stop_answers_when_the_ledger_cannot_give_a_hold_back(world, monkeypatch, how):  # noqa: F811
+    app = world.app
+    await _failed_bring_up(app, monkeypatch)
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    with monkeypatch.context() as m:
+        m.setattr(Ledger, "drop_reservation", _cannot_write)
+        assert (await end(app, jobs="cancel")).status == "down"
+    assert not app.shapes["compute"].spend_confirmed and list(app.block_drops_owed) == [r["id"] for r in _rows(app)]
+    assert (await end(app, jobs="cancel")).status == "down"
+    assert [r["state"] for r in _rows(app)] == ["refused"] and not app.block_drops_owed, _rows(app)
+
+
+@pytest.mark.parametrize("kind", ["ssh", "mep"])
+async def test_two_calls_confirming_one_block_at_once_hold_it_once(kind, world, monkeypatch):  # noqa: F811
+    """One block, one hold: the call that lost is told of the other, never that the ceiling refuses its block."""
+    app, ask, worst, unit = await _on(kind, world, monkeypatch)
+    monkeypatch.setenv(CEILING, f"{worst * 1.1:.2f}" + (f" {unit}" if unit == "node-hours" else ""))
+    got = await asyncio.gather(_block(app, **ask), _block(app, **ask))
+    assert {g.status for g in got} <= {"up", "busy"} and "up" in {g.status for g in got}, got
+    assert [r["state"] != "refused" for r in _rows(app)].count(True) == 1, _rows(app)
+
+
+async def test_a_yes_that_waited_for_a_refused_block_reserves_its_own(world, monkeypatch):  # noqa: F811
+    """The second yes found the block confirmed already, so it reserved nothing, and waited. The scheduler refused that
+    block meanwhile: the one the second yes then started was counted by no budget and no ceiling."""
+    monkeypatch.setenv(CEILING, "5")
+    app, runner = world.app, world.app.test_runner
+    asked, go, real, good = asyncio.Event(), asyncio.Event(), runner.canary, runner._canary
+
+    async def refused_first(timeout=8.0):
+        if asked.is_set():
+            return await real(timeout)
+        asked.set()
+        await go.wait()
+        runner._canary = _REJECTED
+        try:
+            return await real(timeout)
+        finally:
+            runner._canary = good
+
+    runner.canary = refused_first
+    first = asyncio.create_task(_block(app))
+    await asyncio.wait_for(asked.wait(), 10)
+    second = asyncio.create_task(_block(app))
+    await asyncio.sleep(0.05)
+    go.set()
+    assert (await first).status == "down"
+    up = await second
+    spend_view.write_clocks(app)
+    assert up.status == "up" and [r["state"] for r in _rows(app)] == ["refused", "reserved"], (up, _rows(app))
+
+
+async def test_a_stop_never_ends_the_block_a_yes_is_asking_for(world, monkeypatch):  # noqa: F811
+    """A yes given while a stop runs has reserved its block, and not asked for it yet: nothing the stop released can
+    have been that block, so the stop ends nothing of it. The stop spent the yes, though: the block is asked about
+    again, and what it held is given back."""
+    from hpc_bridge import bring_up, scheduler_ops
+
+    app = world.app
+    await _block(app)
+    releasing, release, preparing, prepare = (asyncio.Event() for _ in range(4))
+    real_release, real_prepare = scheduler_ops._release_blocks_over_login, bring_up._prepare_steward
+
+    async def slow_release(*a, **k):
+        releasing.set()
+        await release.wait()
+        return await real_release(*a, **k)
+
+    async def slow_prepare(*a, **k):                                 # off the lock: a steward's placement
+        preparing.set()
+        await prepare.wait()
+        return await real_prepare(*a, **k)
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", slow_release)
+    monkeypatch.setattr(bring_up, "_prepare_steward", slow_prepare)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(releasing.wait(), 20)
+    yes = asyncio.create_task(_block(app, partition="shared"))
+    await asyncio.wait_for(preparing.wait(), 20)
+    release.set()
+    assert (await stop).status == "down"
+    spend_view.write_clocks(app)
+    row = _rows(app)[-1]
+    assert (row["partition"], row["state"], row["released_at"]) == ("shared", "reserved", None), _rows(app)
+    prepare.set()
+    out = await yes
+    row = _rows(app)[-1]
+    assert (out.status, out.block.queue) == ("needs_confirmation", "shared"), out
+    assert (row["partition"], row["state"]) == ("shared", "refused") and not row["charged"], _rows(app)
+
+
+async def _let_go(world, monkeypatch, tool: str, reads: str, jobs: str | None = "cancel"):  # noqa: F811
+    """The tool `stop_endpoint` or `teardown_endpoint`, held once it has let go of the session's block, in one of the
+    reads that follow: (its task, let it read, the block's job, the job the next yes's block runs on)."""
+    from hpc_bridge import commands, sched_jobs, stewards
+    from hpc_bridge.core import Core
+    from tests.test_spend_view import _answers_on, _pilot, _up_on
+
+    app, reading, read = world.app, asyncio.Event(), asyncio.Event()
+    first = _pilot(world, ran_s=360)                                 # 0.1 h, at 4 billing units an hour
+    await _up_on(world, first)
+    where = {"billing_jobs": sched_jobs, "close_ended": stewards, "_with_footprint": commands}[reads]
+    real = getattr(where, reads)
+
+    async def held(a, *args, **k):
+        if "compute" not in app.shapes and not reading.is_set():
+            reading.set()
+            await read.wait()
+        return await real(a, *args, **k)
+
+    monkeypatch.setattr(where, reads, held)
+    task = asyncio.create_task(getattr(Core(app).call(), tool)(jobs=jobs))
+    await asyncio.wait({task, asyncio.create_task(reading.wait())}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    assert reading.is_set(), task.result()
+    second = _pilot(world, ran_s=0, eid="fake-eid")
+    _answers_on(world, second)
+    return task, read, first, second
+
+
+@pytest.mark.parametrize("reads,yes_at", [("billing_jobs", "answered"), ("billing_jobs", "_prepare_steward"),
+                                          ("_with_footprint", "warm_template_reads")])
+async def test_a_yes_given_after_a_stops_release_keeps_its_block_and_its_budget(
+        reads, yes_at, world, monkeypatch):  # noqa: F811
+    """The stop reads the accounting, then the login node, once its block is released. A yes given then is for the next
+    block: up when the stop answers, or still on its way there (off the session's lock, or holding it). The stop leaves
+    that block and its budget as they are, and does not answer `down`; the next stop releases the block."""
+    from hpc_bridge import bring_up
+
+    app = world.app
+    stop, read, first, second = await _let_go(world, monkeypatch, "stop_endpoint", reads)
+    assert world.sched.job(first)["state"] == "CANCELLED"
+    on_its_way, go = asyncio.Event(), asyncio.Event()
+    if yes_at == "answered":
+        go.set()
+    else:
+        where = warmth if yes_at == "warm_template_reads" else bring_up
+        real = getattr(where, yes_at)
+
+        async def slow(*a, **k):
+            on_its_way.set()
+            await go.wait()
+            return await real(*a, **k)
+
+        monkeypatch.setattr(where, yes_at, slow)
+    yes = asyncio.create_task(_block(app))
+    await asyncio.wait({yes, asyncio.create_task(on_its_way.wait())}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    read.set()
+    st = await asyncio.wait_for(stop, 20)
+    assert (st.status, st.spend_stopped) == ("draining", False), st
+    assert st.session_spend == pytest.approx(0.4, abs=0.02), st      # the released block's, to its cancel
+    if yes_at == "answered":
+        assert (st.block_state, st.block_job_id) == ("warm", second), st
+    go.set()
+    up = await asyncio.wait_for(yes, 20)
+    assert (up.status, up.block_job_id) == ("up", second) and app.shapes["compute"].spend_confirmed, up
+    assert world.sched.job(second)["state"] == "RUNNING"
+    assert [e["state"] for e in _envelopes(app) if e["id"] == up.envelope.envelope_id] == ["open"], _envelopes(app)
+    st = await server._stop_endpoint(app, jobs="cancel")
+    assert (st.status, st.spend_stopped, st.block_state) == ("down", True, "cold"), st
+    assert world.sched.job(second)["state"] == "CANCELLED" and "compute" not in app.shapes
+
+
+@pytest.mark.parametrize("tool,reads,ledger", [
+    ("teardown_endpoint", "billing_jobs", True),
+    *(((tool, reads, ledger) for ledger in (True, False) for tool, reads in (
+        ("stop_endpoint", "_with_footprint"), ("teardown_endpoint", "close_ended"))))])
+async def test_a_block_that_comes_up_in_the_last_reads_of_a_stop_or_a_teardown_is_in_its_answer(
+        tool, reads, ledger, world, monkeypatch):  # noqa: F811
+    """What the stop leaves on the login node, or the mailboxes of what the teardown ended, are read last: a yes given
+    then brings the next block up, and the answer is not `down`. While a teardown still ends things, the yes is told to
+    wait (`busy`) and starts nothing."""
+    if not ledger:
+        monkeypatch.setattr(Ledger, "open", _no_ledger)
+    app = world.app
+
+    async def bootstrap(*_a, **_k):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    end, read, _first, second = await _let_go(world, monkeypatch, tool, reads, "cancel" if ledger else None)
+    out = await asyncio.wait_for(_block(app), 20)
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    if reads == "billing_jobs":
+        assert (out.status, out.reason, st.status) == ("busy", "call_in_flight", "down"), (out, st)
+        assert not app.shapes["compute"].spend_confirmed
+        return
+    assert (out.status, st.status, st.spend_stopped) == ("up", "draining", False), (out, st)
+    assert (st.block_state, st.block_job_id) == ("warm", second), st
+
+
+@pytest.mark.parametrize("tool,then,ledger", [
+    ("stop_endpoint", "stop", True), ("stop_endpoint", "stop", False), ("stop_endpoint", "switch", True),
+    ("teardown_endpoint", "stop", True), ("stop_endpoint", "confirmed", True)])
+async def test_a_newer_block_let_go_of_in_the_last_reads_keeps_a_stop_from_down_until_it_is_released(
+        tool, then, ledger, world, monkeypatch):  # noqa: F811
+    """The next yes's block comes up while a stop makes its last read, and another call lets go of it before that stop
+    answers: a second stop whose release is not confirmed, or a switch to other terms, which cancels nothing. It may
+    still run, so the first stop does not answer `down` either. Once a release is confirmed, it does."""
+    if not ledger:
+        monkeypatch.setattr(Ledger, "open", _no_ledger)
+    app = world.app
+
+    async def bootstrap(*_a, **_k):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    async def not_confirmed(*_a, **_k):
+        return False, "cancel not confirmed"
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    reads, jobs = "close_ended" if tool == "teardown_endpoint" else "_with_footprint", "cancel" if ledger else None
+    end, read, _first, second = await _let_go(world, monkeypatch, tool, reads, jobs)
+    assert (up := await asyncio.wait_for(_block(app), 20)).status == "up", up
+    if then == "switch":
+        other = await _block(app, partition="shared", yes=False)
+    else:
+        with monkeypatch.context() as m:
+            if then == "stop":
+                m.setattr(scheduler_ops, "_release_blocks_over_login", not_confirmed)
+            other = await server._stop_endpoint(app, jobs=jobs)
+    assert other.status == {"stop": "draining", "switch": "needs_confirmation", "confirmed": "down"}[then], other
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    if then == "confirmed":
+        assert (st.status, world.sched.job(second)["state"]) == ("down", "CANCELLED"), st
+        return
+    assert world.sched.job(second)["state"] == "RUNNING"
+    assert (st.status, st.spend_stopped) == ("draining", False), st
+    st = await server._stop_endpoint(app, jobs=jobs)
+    assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
+
+
+@pytest.mark.parametrize("then", ["stop", "switch"])
+async def test_a_block_that_comes_up_while_a_stops_own_release_is_out_is_not_covered_by_it(
+        then, world, monkeypatch):  # noqa: F811
+    """The stop's release has listed and cancelled its block, and its answer is on the way. A yes to another queue
+    brings up the next block, and another call lets go of that one with nothing cancelled. That release says nothing of
+    it, so the stop does not answer `down`; the next one does, once it has cancelled it."""
+    from tests.test_spend_view import _answers_on, _not_confirmed, _pilot, _up_on
+
+    app = world.app
+    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "0")
+    await _up_on(world, _pilot(world, ran_s=60))
+    listed, go, real, first = asyncio.Event(), asyncio.Event(), scheduler_ops._release_blocks_over_login, [True]
+
+    async def held(*a, **k):
+        mine, out = bool(first and first.pop()), await real(*a, **k)
+        if mine:
+            listed.set()
+            await go.wait()
+        return out
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", held)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(listed.wait(), 20)
+    warmth._retire_runner(app, app.shapes["compute"])
+    app.shapes["compute"].runner = None
+    _answers_on(world, second := _pilot(world, ran_s=0))
+    for _ in range(2):                                               # (the first call asks about the other queue)
+        up = await asyncio.wait_for(_block(app, partition="shared"), 20)
+    assert (up.status, up.block_job_id) == ("up", second), up
+    if then == "switch":
+        assert (await _block(app, partition="main", yes=False)).status == "needs_confirmation"
+    else:
+        with monkeypatch.context() as m:
+            m.setattr(scheduler_ops, "_release_blocks_over_login", _not_confirmed)
+            assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    go.set()
+    st = await asyncio.wait_for(stop, 25)
+    assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("draining", False, "RUNNING"), st
+    st = await server._stop_endpoint(app, jobs="cancel")
+    assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
+
+
+async def test_a_newer_block_whose_check_is_still_queued_keeps_a_stop_from_down(world, monkeypatch):  # noqa: F811
+    """A stop is in its last read; a yes sends its check, which waits at the service. A second stop finds nothing there
+    to cancel, but the check can still start a block, so it answers `draining`. So does the first."""
+    from tests.test_spend_view import _asked
+
+    app = world.app
+    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "0")
+    end, read, _first, _second = await _let_go(world, monkeypatch, "stop_endpoint", "_with_footprint")
+    await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    assert (st.status, st.spend_stopped) == ("draining", False), st
+
+
+async def test_a_running_block_let_go_of_is_not_called_an_ended_job(world):  # noqa: F811
+    """A switch without a yes leaves the block running in the session's jobs budget. What it may still bill is no hold
+    that a reading frees, so the refusal of a job there does not say so."""
+    from hpc_bridge.ledger import envelope_hold
+    from tests.test_spend_view import _pilot, _up_on
+
+    app = world.app
+    eid = (await _confirmed(app, envelope={"cap": 9})).envelope.envelope_id
+    await _up_on(world, _pilot(world, ran_s=360))
+    assert (await _block(app, partition="shared", yes=False)).status == "needs_confirmation"
+    await governance.tick(app)
+    for n in range(4):
+        if (out := await _submit(app, command=f"echo {n}")).reason == "envelope_exhausted":
+            break
+    assert [r["state"] for r in _rows(app)] == ["running"] and envelope_hold(batch.ledger_of(app)._con, eid)[0] > 4
+    assert out.reason == "envelope_exhausted" and "ended jobs" not in out.notice, out.notice
+
+
+async def test_a_yes_that_started_nothing_does_not_keep_a_stop_from_down(world, monkeypatch):  # noqa: F811
+    """The stop is in its last read; the scheduler refuses the block another call's yes asks for. No block came of it."""
+    app = world.app
+    end, read, _first, _second = await _let_go(world, monkeypatch, "stop_endpoint", "_with_footprint")
+    app.test_runner._canary = _REJECTED
+    app.runner_factory = lambda *_a, **_k: app.test_runner
+    out = await asyncio.wait_for(_block(app), 20)
+    read.set()
+    st = await asyncio.wait_for(end, 20)
+    assert (out.status, st.status) == ("down", "down"), (out, st)
+
+
+def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811
+    """The login node answers everything but the meter's read of the accounting: those reads, each never answered."""
+    runner, reads = world.app.test_runner, []
+    real = runner.submit
+
+    def submit(command):
+        done = real(command)
+        if meter.END_MARK not in done.result().stdout:
+            return done
+        reads.append(Future())
+        return reads[-1]
+
+    monkeypatch.setattr(runner, "submit", submit)
+    monkeypatch.setattr(runner, "timeout", 120.0)                    # its sync-wait: longer than what waits on it
+    monkeypatch.setattr(stopping, "STOP_AFTER_S", 0.1)
+    monkeypatch.setattr(stopping, "TEARDOWN_READ_S", 0.1)
+    return reads
+
+
+@pytest.mark.parametrize("tool,answered", [("stop", True), ("stop", False), ("teardown", False)])
+async def test_a_confirmed_stop_of_a_block_alone_is_down_though_the_accounting_does_not_answer(
+        tool, answered, world, monkeypatch):  # noqa: F811
+    """A loaded login node: the release is confirmed, and the one read after it never comes back. Whether anything else
+    of ours can bill is in the ledger, so the answer is `down`. What the block billed is then its clock's, or its worst
+    case; `status` of its budget has the scheduler's figure once the login node answers."""
+    from tests.test_spend_view import _asked, _pilot, _said, _up_on
+
+    app = world.app
+    job = _pilot(world, ran_s=360)                                   # 0.1 h, at 4 billing units an hour
+    if answered:
+        await _up_on(world, job)
+        _age(app.shapes["compute"], 360)
+    else:
+        await _asked(world)
+    with monkeypatch.context() as m:
+        reads = _accounting_hangs(world, m)
+        out = await getattr(server, f"_{tool}_endpoint")(app, jobs="cancel")
+    # (a teardown that ends `down` says so by its status alone)
+    assert (out.status, out.spend_stopped, len(reads)) == ("down", True if tool == "stop" else None, 1), out
+    assert world.sched.job(job)["state"] == "CANCELLED"
+    spend = (0.4, "clock") if answered else (4.2, "worst_case")
+    assert (out.session_spend, out.session_spend_basis) == (pytest.approx(spend[0], abs=0.02), spend[1]), out
+    if tool == "teardown":
+        return
+    (row,), (env,) = _rows(app), _envelopes(app)
+    assert row["native_id"] == job and env["id"] in out.notice and not REACH_ONLY.search(out.notice), out
+    await server._status(app, env["id"])
+    said = _said(app)
+    assert (said["session_spend"], said["session_spend_basis"]) == (pytest.approx(0.4, abs=0.01), "scheduler"), said
+    assert (_rows(app)[0]["state"], _envelopes(app)[0]["state"]) == ("cancelled", "closed"), (_rows(app), _envelopes(app))
+
+
+@pytest.mark.parametrize("beside", ["submit_job", "campaign", "hand", "another endpoint", "another facility", "a yes"])
+async def test_what_the_ledger_holds_beside_the_block_decides_a_stop_whose_last_read_hangs(
+        beside, world, monkeypatch):  # noqa: F811
+    """Recorded while the stop released the block: work of ours here that can still bill keeps it from `down`, another
+    facility's is named beside it, and a newer yes's block is said as after any other stop."""
+    from tests.test_spend_view import _answers_on, _pilot, _up_on
+
+    app, led = world.app, batch.ledger_of(world.app)
+    await _up_on(world, _pilot(world))
+    reads, real = _accounting_hangs(world, monkeypatch), scheduler_ops._release_blocks_over_login
+
+    async def released(*a, **k):
+        done = await real(*a, **k)
+        if beside == "a yes":
+            return done
+        elsewhere, block = beside == "another facility", beside == "another endpoint"
+        led.add_envelope("env-0123456789ab", facility="elsewhere" if elsewhere else app.machine, account=None,
+                         unit="billing units", cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
+                         owner=Owner.here(), endpoint_id="other-eid" if elsewhere or block else "fake-eid")
+        if beside == "hand":
+            led.add_hand("0123456789ab", envelope_id="env-0123456789ab", facility=app.machine,
+                         session=app.session_token, mark_path=str(world.tmp / "mark"))
+        else:
+            led.reserve_job("env-0123456789ab", "job-0123456789ab", session=app.session_token, worst_case=4.0,
+                            source="pool_block" if block else "campaign" if beside == "campaign" else "submit_job",
+                            native_id="901", state="queued", walltime_s=3600.0, rate=4.0)
+        return done
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", released)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    if beside == "a yes":
+        while not reads and not stop.done():
+            await asyncio.sleep(0.01)
+        _answers_on(world, second := _pilot(world, ran_s=0))
+        up = await asyncio.wait_for(_block(app), 20)
+        assert (up.status, up.block_job_id) == ("up", second), up
+    out = await asyncio.wait_for(stop, 20)
+    assert reads, out
+    assert (out.status, out.spend_stopped) == {"another facility": ("down", True), "a yes": ("draining", False)}.get(
+        beside, ("draining", None)), out
+    assert len(out.jobs_elsewhere or []) == (beside == "another facility"), out
+    if beside == "a yes":
+        assert out.block_job_id == second and [e["state"] for e in _envelopes(app)][-1] == "open", _envelopes(app)
+
+
+async def test_an_earlier_servers_block_never_makes_a_yes_wait(world, monkeypatch):  # noqa: F811
+    """`busy` is for another call of this session on its way to its block. A row an earlier server left, in a budget
+    this session took over, had said it for ever."""
+    from tests.test_batch_phase2a import _new_session
+
+    monkeypatch.setenv(CEILING, "10")
+    await _confirmed(world.app, envelope={"cap": 4.2})
+    await _block(world.app)
+    app2 = _new_session(world)
+    assert (await _submit(app2, command="echo two", walltime="00:10:00", confirm_spend=True)).phase != "refused"
+    out = await _block(app2)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out
+
+
+# ---- whose budget: never a swarm's, nor another session's ----------------------------------------------------------------
+
+@pytest.mark.parametrize("whose", ["swm-0123456789ab", "another-session"])
+async def test_a_blocks_yes_never_touches_an_envelope_that_is_not_the_sessions(world, whose):  # noqa: F811
+    """Two-tier consent: a swarm's envelope is the one its user signed in their own terminal, and another session's is
+    its own user's. A relayed confirm_spend=True opens this session's own beside it."""
+    app = world.app
+    led = batch.ledger_of(app)
+    led.add_envelope("env-00000000feed", facility="fakehpc", account=None, unit="billing units", cap=1000.0,
+                     deadline=4e9, approved_by=whose, owner=Owner.here())
+    before = led.envelope("env-00000000feed")
+    up = await _block(app)
+    assert up.status == "up" and up.envelope.envelope_id != "env-00000000feed", up
+    assert led.envelope("env-00000000feed") == before and led.jobs(envelope_id="env-00000000feed") == []
+
+
+async def test_a_blocks_yes_never_adds_to_another_conversations_budget(world):  # noqa: F811
+    """As for a job or a campaign: a budget one conversation's user approved is not another's to raise. Theirs opens
+    beside it, and holds blocks alone."""
+    app = world.app
+    a, b = Agent(id="a", root="a"), Agent(id="b", root="b")
+    await _submit(app, envelope={"cap": 5}, agent=a)
+    out = await _submit(app, envelope={"cap": 5}, confirm_spend=True, agent=a)
+    asked = await _block(app, yes=False, agent=b)
+    assert asked.envelope is not None and asked.envelope.state == "proposed", asked.envelope
+    up = await _block(app, agent=b)
+    assert up.status == "up" and up.envelope.envelope_id != out.envelope.envelope_id, up
+    assert [(e["cap"], bool(governance.is_block_budget(e))) for e in _envelopes(app)] == [(5.0, False), (4.2, True)]
+
+
+async def test_run_shells_question_names_the_budget_its_conversation_has(world):  # noqa: F811
+    """run_shell asks for the block it needs: its question is for the conversation that called, as
+    ensure_endpoint_up's is — it had said the yes would open a budget the user had already."""
+    app, a = world.app, Agent(id="", root="conversation-1", main=True)
+    await _submit(app, envelope={"cap": 9}, agent=a)
+    await _submit(app, envelope={"cap": 9}, confirm_spend=True, agent=a)
+    server._shape_runtime(app, "compute").user_endpoint_config.update(walltime="01:00:00", partition="main")
+    asked = await server._run_shell(app, "true", agent=a)
+    assert asked.phase == "needs_confirmation" and "counts in this session's budget" in asked.notice, asked.notice
+
+
+@pytest.mark.parametrize("ceiling", [None, "5"])
+async def test_run_shells_question_on_another_conversations_block_says_nothing_of_a_budget(
+        ceiling, world, monkeypatch):  # noqa: F811
+    """The block is reserved already, by the yes that started it: one more yes to it adds nothing and meets no ceiling.
+    run_shell asks in the words ensure_endpoint_up uses."""
+    if ceiling is not None:
+        monkeypatch.setenv(CEILING, ceiling)
+    app, a, b = world.app, Agent(id="", root="conversation-1", main=True), Agent(id="", root="conversation-2", main=True)
+    assert (await _block(app, agent=a)).status == "up"
+    asked = await server._run_shell(app, "true", agent=b)
+    assert asked.phase == "needs_confirmation" and asked.block is not None, asked
+    assert asked.notice == (await _block(app, yes=False, agent=b)).notice, asked.notice
+    assert "budget" not in asked.notice and CEILING not in asked.notice, asked.notice
+    assert (await _block(app, agent=b)).status == "up" and [e["cap"] for e in _envelopes(app)] == [4.2]
+
+
+async def test_a_block_is_not_held_up_by_a_campaigns_budget_past_its_deadline(tmp_path, monkeypatch):
+    """On a facility endpoint no tick ends an envelope at its deadline: every block's yes was sent to it, turned away
+    and asked for again, for ever."""
+    from tests.test_campaign_phase3b import _opened, _polaris
+
+    app = await _polaris(tmp_path, monkeypatch)
+    _ask, out = await _opened(app)
+    led, past = batch.ledger_of(app), time.time() - 60
+    led.update_envelope(out.envelope.envelope_id, deadline=past)
+    led.update_campaign(out.campaign.campaign_id, deadline=past)
+    await server._status(app, out.campaign.campaign_id)
+    kw = {"account": "hpcb", "walltime": "00:15:00"}
+    asked = await server._ensure_endpoint_up(app, "compute", confirm_spend=False, **kw)
+    assert asked.envelope is not None and asked.envelope.state == "proposed", asked.envelope
+    up = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, **kw)
+    assert up.status in ("up", "provisioning"), up
+    assert led.envelope(out.envelope.envelope_id)["state"] in ("draining", "closed")
+
+
+@pytest.mark.parametrize("ceiling", [None, "9"])
+@pytest.mark.parametrize("passes", ["before the question", "before the yes", "while the yes reads"])
+async def test_a_yes_never_meets_a_jobs_budget_past_its_deadline(passes, ceiling, world, monkeypatch):  # noqa: F811
+    """Whenever that budget's deadline passes, the block's yes starts the block, in a budget of its own. What is left
+    under the passed budget's cap is no longer anyone's to spend: the ceiling counts only what its job holds."""
+    from hpc_bridge import sched_channel
+
+    if ceiling is not None:
+        monkeypatch.setenv(CEILING, ceiling)
+    app = world.app
+    eid = (await _confirmed(app, envelope={"cap": 8})).envelope.envelope_id    # its job holds 4.2
+    led, login = batch.ledger_of(app), sched_channel._login
+
+    def runs_out(in_s: float) -> float:
+        led.update_envelope(eid, deadline=(at := time.time() + in_s))
+        return at
+
+    if passes == "before the question":
+        runs_out(-1)
+    asked = await _block(app, yes=False)
+    assert asked.status == "needs_confirmation", asked
+    if passes == "before the question":
+        assert asked.envelope.state == "proposed" and CEILING not in asked.notice, asked
+    else:
+        assert asked.envelope.envelope_id == eid, asked
+    if passes == "before the yes":
+        runs_out(-1)
+    elif passes == "while the yes reads":
+        at = runs_out(1.0)
+
+        async def slow(*a, **k):
+            await asyncio.sleep(max(0.0, at + 0.01 - time.time()))
+            return await login(*a, **k)
+
+        monkeypatch.setattr(sched_channel, "_login", slow)
+    up = await _block(app)
+    assert up.status == "up", up
+    [row] = _rows(app)
+    assert row["envelope_id"] != eid and governance.is_block_budget(led.envelope(row["envelope_id"])), row
+
+
+async def test_a_block_budget_nothing_fits_beside_is_closed_by_the_step_its_answers_name(world, monkeypatch):  # noqa: F811
+    """What the budget holds cannot be read as a figure, so it admits no block and leaves a job no room under the
+    ceiling. No answer sends the user to a cancel of it, which refuses a block's budget: they name the stop."""
+    from hpc_bridge import sched_jobs
+
+    monkeypatch.setenv(CEILING, "100")
+    app = world.app
+    await _block(app)
+    await _idled_out(world, ran_s=600)
+    led, [row] = batch.ledger_of(app), _rows(app)
+    led.update_job(row["id"], meter_source="sacct", charged=float("inf"), state="ended")
+    asked, yes, job = await _block(app, yes=False), await _block(app), await _submit(app, envelope={"cap": 9})
+    assert (asked.status, yes.status) == ("needs_confirmation", "needs_confirmation") and len(_rows(app)) == 1, yes
+    assert (job.phase, job.reason) == ("refused", "envelope_ceiling"), job
+    assert (await sched_jobs.cancel(app, row["envelope_id"], "drain")).status == "refused"
+    for notice in (asked.notice, yes.notice, job.notice):
+        assert row["envelope_id"] not in " ".join(re.findall(r"cancel\([^)]*\)", notice)), notice
+        assert "stop_endpoint" in notice, notice
+    await server._stop_endpoint(app)
+    assert led.envelope(row["envelope_id"])["state"] == "closed"
+    assert (await _submit(app, envelope={"cap": 9})).phase == "needs_confirmation"
+    assert (await _block(app)).status == "up"
+
+
+def _counted_against_the_ceiling(app) -> float:
+    led = batch.ledger_of(app)
+    return sum(led.ceiling_share(e) for e in _envelopes(app) if e["state"] != "closed")
+
+
+@pytest.mark.parametrize("named_by", ["a worker", "a probe"])
+async def test_a_job_proposed_beside_a_block_no_reading_has_met_counts_the_job_alone(
+        named_by, world, monkeypatch):  # noqa: F811
+    """The block's own budget holds it from its yes on, so a job beside it is asked for, and let in, under a ceiling
+    with room for the two."""
+    monkeypatch.setenv(CEILING, "9")                                      # 4.2 for the block and 4.2 for the job
+    app = world.app
+    await _block(app)
+    job, rt = _running(world), app.shapes["compute"]
+    if named_by == "a probe":                                             # it starts: no worker has answered on it
+        rt.block.job, rt.block.warm_confirmed_at = None, None
+        rt.pilots = SeenPilots(jobs=((job, "R", "None", "RUNNING"),), at=time.monotonic(), subject=job, exact=True)
+    asked = await _submit(app)
+    assert asked.phase == "needs_confirmation" and asked.envelope.unledgered == [], asked
+    assert asked.envelope.cap == pytest.approx(4.2), asked.envelope
+    await _confirmed(app)
+    assert _rows(app)[0]["native_id"] == job and _counted_against_the_ceiling(app) == pytest.approx(8.4)
+
+
+async def test_a_job_is_still_asked_about_while_the_blocks_row_cannot_be_written(world, monkeypatch):  # noqa: F811
+    """Another process holds the ledger's write lock: the block is counted twice in the question, never left out."""
+    await _block(world.app)
+    job = _running(world)
+    monkeypatch.setattr(Ledger, "update_job", _cannot_write)
+    asked = await _submit(world.app)
+    assert asked.phase == "needs_confirmation" and [u.native_id for u in asked.envelope.unledgered] == [job], asked
+
+
+@pytest.mark.parametrize("jobs_budget", ["open already", "asked for later"])
+async def test_a_block_that_outlives_its_budgets_deadline_is_counted_there_until_it_ends(
+        jobs_budget, world, monkeypatch):  # noqa: F811
+    """A block runs on past its budget's deadline, and that budget goes on holding it: a jobs' budget counts it only
+    once its row there is settled."""
+    monkeypatch.setenv(CEILING, "9")
+    app, led = world.app, batch.ledger_of(world.app)
+    await _block(app)
+    job, [row] = _running(world), _rows(app)
+    await governance.tick(app)
+    jobs = (await _confirmed(app)).envelope.envelope_id if jobs_budget == "open already" else None
+    led.update_envelope(row["envelope_id"], deadline=time.time() - 1)
+    await governance.tick(app)
+    assert led.envelope(row["envelope_id"])["state"] == "draining"
+    if jobs is None:
+        jobs = (await _confirmed(app)).envelope.envelope_id
+    await governance.tick(app)
+
+    def unledgered() -> list[str]:
+        return [u["native_id"] for u in json.loads(led.envelope(jobs)["unledgered"] or "[]")]
+
+    assert unledgered() == [] and _counted_against_the_ceiling(app) == pytest.approx(8.4, abs=0.01)
+    world.sched.set(job, state="COMPLETED", elapsed=1800)
+    await governance.tick(app)
+    assert led.envelope(row["envelope_id"])["state"] == "closed" and unledgered() == [job], _envelopes(app)
+
+
+async def test_a_block_that_outlives_its_budget_is_counted_by_another_sessions_jobs(world):  # noqa: F811
+    from tests.test_batch_phase2a import _new_session
+
+    app = world.app
+    await _block(app)
+    job, [row] = _running(world), _rows(app)
+    await governance.tick(app)
+    batch.ledger_of(app).update_envelope(row["envelope_id"], deadline=time.time() - 1)
+    await governance.tick(app)
+    asked = await _submit(_new_session(world, owner_gone=False))
+    assert [u.native_id for u in asked.envelope.unledgered] == [job], asked.envelope
+
+
+@pytest.mark.parametrize("budgets_endpoint", ["this", "none yet", "an earlier one"])
+async def test_a_stop_frees_the_ceiling_of_a_gone_servers_block_nobody_read(world, monkeypatch,  # noqa: F811
+                                                                            budgets_endpoint):
+    """Its job was never known: once a stop has released every block of the endpoint, it holds nothing. (Its hold had
+    stood for a walltime after the stop said "released".) The refusal before it names the stop. The block's row names
+    its endpoint: its budget may have been opened before any was bound, or on one since made again."""
+    from tests.test_batch_phase2a import _new_session
+
+    monkeypatch.setenv(CEILING, "5")
+    app = world.app
+    if budgets_endpoint == "none yet":
+        app.state.endpoint_id = None
+    await _block(app)
+    if budgets_endpoint == "an earlier one":
+        led = batch.ledger_of(app)
+        led.update_envelope(led.envelopes(facility=governance.facility_key(app))[0]["id"], endpoint_id="earlier-eid")
+    app2 = _new_session(world)
+    app2.state.endpoint_id = app.state.endpoint_id
+    out = await _block(app2)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling") and "stop_endpoint" in out.notice, out
+    assert (await server._stop_endpoint(app2, jobs="cancel")).status == "down"
+    assert (await _block(app2)).status == "up", _rows(app2)
+
+
+async def test_a_stop_ends_no_block_of_another_endpoint(world, monkeypatch):  # noqa: F811
+    """Its release reached this endpoint alone: a gone server's block on another one may still run, and is held."""
+    from tests.test_batch_phase2a import _new_session
+
+    monkeypatch.setenv(CEILING, "5")
+    world.app.state.endpoint_id = "other-eid"
+    await _block(world.app)
+    app2 = _new_session(world)
+    assert (await server._stop_endpoint(app2, jobs="cancel")).status == "down"
+    assert _rows(app2)[0]["state"] == "reserved" and (await _block(app2)).reason == "envelope_ceiling", _rows(app2)
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_ledger_that_fails_after_the_release_does_not_fail_the_stop(world, monkeypatch, how):  # noqa: F811
+    """The blocks are gone, and the answer says so: what is left is bookkeeping, which the rows' own bound settles."""
+    import sqlite3
+
+    app = world.app
+    await _block(app)
+    real, envelopes = governance.end_gone_blocks, Ledger.envelopes
+
+    def fails(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def end_gone_blocks(*a):
+        monkeypatch.setattr(Ledger, "envelopes", fails)
+        try:
+            real(*a)
+        finally:
+            monkeypatch.setattr(Ledger, "envelopes", envelopes)
+
+    monkeypatch.setattr(governance, "end_gone_blocks", end_gone_blocks)
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await end(app, jobs="cancel")).status == "down"
+
+
+async def test_a_gone_servers_block_in_a_jobs_budget_is_not_held_for_good_on_a_facility_endpoint(
+        tmp_path, monkeypatch):
+    """No tick reads that scheduler, so nothing had ended the block at its bound: the budget held it for ever."""
+    from hpc_bridge import sched_channel
+    from tests.support.facility_world import _mep_app
+
+    app = await _mep_app(tmp_path, monkeypatch)
+    led, now = batch.ledger_of(app), time.time()
+    led.add_envelope("env-0000000090ne", facility=governance.facility_key(app), account="hpcb", unit="node-hours",
+                     cap=10.0, deadline=now + 4 * 3600, approved_by="gone", owner=Owner(Owner.here().host, 2 ** 22 + 7),
+                     endpoint_id=app.state.endpoint_id)
+    led.reserve_job("env-0000000090ne", "job-0000000090ne", session="gone", worst_case=4.2, source="pool_block",
+                    walltime_s=3600, ignore_owner=True)
+    await server._stop_endpoint(app, jobs="cancel", campaigns="cancel")
+    assert led.envelope("env-0000000090ne")["state"] == "draining"
+    monkeypatch.setattr(sched_channel, "_now", lambda: now + 5 * 3600)
+    governance.retire_block_budgets(app)
+    assert led.envelope("env-0000000090ne")["state"] == "closed", led.jobs(envelope_id="env-0000000090ne")
+
+
+async def test_a_gone_servers_block_budget_frees_the_ceiling(world, monkeypatch):  # noqa: F811
+    """A server that ended with its budget open leaves nobody to close it: the next one drains it, and once its block
+    has certainly ended, what it held no longer counts against the ceiling."""
+    from hpc_bridge import sched_channel
+    from tests.test_batch_phase2a import _new_session
+
+    monkeypatch.setenv(CEILING, "5")
+    await _block(world.app)
+    app2 = _new_session(world)
+    out = await _block(app2)
+    assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out          # that block may still run
+    real = sched_channel._now()
+    monkeypatch.setattr(sched_channel, "_now", lambda: real + 3600 + governance.RAN_OUT_GRACE_S + 60)
+    out = await _block(app2)
+    assert out.status == "up", out
+    assert [e["state"] for e in _envelopes(app2)] == ["closed", "open"], _envelopes(app2)
+
+
+# ---- a yes covers the block it was admitted for, and nothing else -------------------------------------------------------
+
+async def _waits(monkeypatch, app, **ask):
+    """A yes given now that is admitted and then waits for the session's lock (as it does while a steward is placed):
+    (its call, what lets it go on)."""
+    from hpc_bridge import bring_up
+
+    admitted, go, real = asyncio.Event(), asyncio.Event(), bring_up._prepare_steward
+
+    async def placed(*a, **k):
+        if k["confirm_spend"] and not admitted.is_set():
+            admitted.set()
+            await go.wait()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(bring_up, "_prepare_steward", placed)
+    yes = asyncio.create_task(_block(app, **{"wall": None, **ask}))
+    await asyncio.wait_for(admitted.wait(), 20)
+    return yes, go
+
+
+@pytest.mark.parametrize("ceiling,status,reason", [("9", "refused", "envelope_ceiling"), (None, "up", None)])
+async def test_a_yes_that_names_its_block_is_admitted_again_after_a_siblings_switch(
+        ceiling, status, reason, world, monkeypatch):  # noqa: F811
+    """`main` is up, so a yes to `main` reserves nothing; a sibling's yes then moves the session to `shared`. The first
+    one now asks for a new block: answered as if it had come second, never started on no reservation."""
+    app = world.app
+    if ceiling is not None:
+        monkeypatch.setenv(CEILING, ceiling)
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app)
+    assert (await _block(app, partition="shared")).status == "up"
+    go.set()
+    out = await yes
+    spend_view.write_clocks(app)
+    assert (out.status, out.reason) == (status, reason), out
+    rt, rows = app.shapes["compute"], _rows(app)
+    assert [r["partition"] for r in rows] == (["main", "shared"] if ceiling else ["main", "shared", "main"]), rows
+    assert rt.spend_confirmed and rt.block.reservation == rows[-1]["id"], rt.block
+    assert rt.user_endpoint_config["partition"] == rows[-1]["partition"]
+
+
+def _terms(st) -> tuple:
+    b = st.block
+    return b.queue, b.account, b.nodes, b.cores_per_node, b.walltime, b.max_charge
+
+
+@pytest.mark.parametrize("up", [False, True])
+@pytest.mark.parametrize("moved,partition", [({"nodes": 2}, "main"), ({"walltime": "02:00:00"}, "main"),
+                                             ({"partition": "shared"}, None)])
+async def test_a_yes_never_starts_the_block_a_parallel_question_moved_it_to(
+        moved, partition, up, world, monkeypatch):  # noqa: F811
+    """The yes names nothing of what the question changed, so its user never saw that block: it is asked about, and
+    nothing is started or held for it — whether the yes was for a new block or for the one already up."""
+    app = world.app
+    if up:
+        await _block(app)
+    else:
+        server._shape_runtime(app, "compute").user_endpoint_config.update(partition="main", walltime="01:00:00")
+    yes, go = await _waits(monkeypatch, app, partition=partition)
+    asked = await _block(app, yes=False, **{"partition": None, "wall": None, **moved})
+    assert asked.status == "needs_confirmation", asked
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and _terms(out) == _terms(asked), (out, asked)
+    rt = app.shapes["compute"]
+    assert not rt.spend_confirmed and rt.block.reservation is None and app.block_confirming == set(), rt.block
+    spend_view.write_clocks(app)
+    assert [r["state"] for r in _rows(app)] == (["ended"] if up else ["refused"]), _rows(app)   # (the question ended it)
+
+
+async def test_a_yes_is_spent_by_a_stop_that_ended_its_block(world, monkeypatch):  # noqa: F811
+    """A call that polls the block carries the yes it was started with. The stop answered `down` while it waited: a new
+    block then is a new question."""
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
+    assert len(_rows(app)) == 1, _rows(app)
+    assert (await _block(app)).status == "up"                                       # the user's yes to that question
+
+
+async def test_a_yes_is_spent_by_a_stop_made_while_its_terms_are_checked(world, monkeypatch):  # noqa: F811
+    """The stop found nothing up and answered `down`, before the yes was admitted: the block may not start after it."""
+    from hpc_bridge import bring_up
+
+    app, stopped, real = world.app, [], bring_up._template_refusal
+
+    async def check(*a, **k):
+        if not stopped:
+            stopped.append(await server._stop_endpoint(app))
+        return await real(*a, **k)
+
+    monkeypatch.setattr(bring_up, "_template_refusal", check)
+    out = await _block(app)
+    assert (stopped[0].status, out.status) == ("down", "needs_confirmation"), out
+    assert not app.shapes["compute"].spend_confirmed and app.block_confirming == set()
+
+
+@pytest.mark.parametrize("up", [False, True])
+async def test_a_yes_is_spent_by_a_connect_that_binds_its_facility_again(up, monkeypatch):
+    """The yes was for a block of the binding that went, new or already up. On the new one it is a new question."""
+    app, _runner = await _attached(monkeypatch)
+    if up:
+        assert (await _block(app, wall=None, partition=None)).status == "up"
+    yes, go = await _waits(monkeypatch, app, partition=None)
+    await _reconnect(app)
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
+    spend_view.write_clocks(app)
+    assert len(_rows(app)) == 1 and app.block_confirming == set(), _rows(app)
+    assert (await _block(app, wall=None, partition=None)).status == "up"            # the user's yes to that question
+
+
+async def test_a_yes_is_spent_by_a_reap_another_call_was_told_of(world, monkeypatch):  # noqa: F811
+    """The block idled out: the command sent beside the poll is told so and asks. The poll carries the old block's yes,
+    so it asks too (it had started a new block)."""
+    app = world.app
+    await _block(app)
+    app.facility.max_idletime_s = 600
+    yes, go = await _waits(monkeypatch, app)
+    _age(app.shapes["compute"], 4000)
+    assert (await server._run_shell(app, "true")).phase == "needs_confirmation"
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
+    spend_view.write_clocks(app)
+    assert len(_rows(app)) == 1, _rows(app)
+    assert (await _block(app)).status == "up"                                       # the user's yes to that question
+
+
+async def test_a_spent_yes_leaves_the_block_another_call_started(world, monkeypatch):  # noqa: F811
+    """Its own terms are not set either: they would let go of the block that is up."""
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app, partition=None, nodes=2)
+    assert (await _block(app, partition="shared")).status == "up"
+    rt = app.shapes["compute"]
+    before = dict(rt.user_endpoint_config)
+    go.set()
+    out = await yes
+    assert (out.status, out.partition) == ("up", "shared") and rt.user_endpoint_config == before, out
+    spend_view.write_clocks(app)
+    assert rt.spend_confirmed and [r["state"] for r in _rows(app)][-2:] == ["refused", "reserved"], _rows(app)
+
+
+async def test_a_spent_yes_leaves_the_env_another_calls_block_runs_in(world, monkeypatch):  # noqa: F811
+    """The env a call names is the whole session's: set by a call that started nothing, it would move the commands of
+    the block another call confirmed to it."""
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app, partition=None, nodes=2, env={"activate": "export HPCB_TAG=late"})
+    up = await _block(app, partition="shared", env={"activate": "export HPCB_TAG=in-use"})
+    assert up.status == "up" and app.env_spec.activate == "export HPCB_TAG=in-use", up
+    go.set()
+    out = await yes
+    assert (out.status, out.partition) == ("up", "shared"), out
+    assert app.env_spec.activate == "export HPCB_TAG=in-use" and out.env == up.env is not None, out
+
+
+async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # noqa: F811
+    """A teardown answered `tearing_down` runs on, and drops the block while a yes to another one waits: that yes
+    starts nothing on the endpoint being removed, and gives back what it held."""
+    from hpc_bridge import config, scheduler_ops, stopping
+
+    app = world.app
+    await _block(app)
+    releasing, release, real = asyncio.Event(), asyncio.Event(), scheduler_ops._release_blocks_over_login
+
+    async def slow_release(*a, **k):
+        releasing.set()
+        await release.wait()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", slow_release)
+    monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.2)
+    assert (await server._teardown_endpoint(app, jobs="cancel")).status == "tearing_down" and releasing.is_set()
+    yes, go = await _waits(monkeypatch, app, partition="shared")
+    gate = stopping._teardown_preauth_gate
+
+    async def after_the_block(*a, **k):                              # the block is dropped, the endpoint not yet
+        go.set()
+        await asyncio.wait({yes}, timeout=20)
+        return await gate(*a, **k)
+
+    monkeypatch.setattr(stopping, "_teardown_preauth_gate", after_the_block)
+    release.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and app.block_confirming == set(), out
+    await asyncio.wait_for(asyncio.shield(app.teardown_task), 20)
+    assert [r["state"] for r in _rows(app)] == ["ended", "refused"], _rows(app)
+
+
+async def test_a_poll_that_waited_beside_an_unchanged_block_is_still_a_poll(world, monkeypatch):  # noqa: F811
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app)
+    assert (await _block(app, yes=False)).status == "up"
+    go.set()
+    assert (await yes).status == "up" and len(_rows(app)) == 1, _rows(app)
+
+
+async def test_a_spent_yes_covers_no_block_its_conversation_did_not_see(world, monkeypatch):  # noqa: F811
+    """Another conversation's yes, spent while it waited, is not taken for one to the block now up."""
+    app = world.app
+    a, b = Agent(id="a", root="a"), Agent(id="b", root="b")
+    await _block(app, agent=a)
+    yes, go = await _waits(monkeypatch, app, agent=b)
+    assert (await _block(app, agent=a, nodes=2)).status == "up"
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and out.block.nodes == 2, out
+    assert app.shapes["compute"].confirmed_by == {a.consent}

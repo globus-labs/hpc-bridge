@@ -124,6 +124,8 @@ a CLEAN sample's squeue (or, for a pilot that has ended, its window sacct) liste
 passed blind: its pilot lived 4.6 s between two samples; a sample with an error line, a failed query, a missing exit
 status or no clock covers no time), the endpoint's log was read, the endpoint's log shows no scale-out the tap missed, the window was covered, and the premise held
 — the canary was still queued at the stop, and in `second` phase A's block had answered in the SAME user endpoint.
+`world:spend_is_what_ran` (gates too): the spend that stop reports is what sacct says this endpoint's pilots ran — phase
+A's block, and nothing for a pilot cancelled in the queue.
 REPORTED: `stop_answer`, `phase_a_stop`, `pilot_state_at_stop` (with the user endpoint), `canary_before_stop`,
 `relaunch_watch`, `strategy_after_stop` (the endpoint log's scale-outs, error-handler and user-endpoint lines after the
 stop), `uep_job_history` (phase A's job — connected —, the stop's own, any relaunch; held ones; MISSING / bad state).
@@ -139,6 +141,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import batch_checks as bc
 from admin_tap import TAP_ENV, SlurmJob, TapReader, is_marker, slurm_hold_cmd, slurm_ids_cmd, slurm_sample_cmd
 from cluster_ops import capture_logs_cmd
 from invariants import Result, ToolCall, Trace
@@ -724,13 +727,20 @@ def _short_log(x: LogLine, w: Watch) -> str:
     return f"{x.at - (w.answered_at or x.at):+.0f} s [{x.where}] {text[:220]}"
 
 
+def scale_outs(w: Watch) -> list[LogLine]:
+    """The endpoint log's scale-outs since the judged stop was called — never the one that submitted the stop's own
+    pilot, which can come within the second before the call (`_read_logs` reads from there: sweep of 2026-12-23)."""
+    own = max((j.submit for j in w.jobs if j.job_id in w.own_ids and j.submit is not None), default=None)
+    return [x for x in w.log_lines or [] if _SCALE_OUT.search(x.text) and (own is None or x.at > own + 1.0)]
+
+
 def strategy_after_stop(w: Watch) -> Result:
     """REPORTED: what the endpoint itself decided after the judged stop — parsl's scale-outs, the error handler, the user
     endpoint stopping or restarting — the direct evidence of a relaunch, or of why there was none."""
     if w.log_lines is None:
         return Result("strategy_after_stop", False, f"UNVERIFIABLE — the endpoint's logs were not read: "
                                                     f"{w.log_error or 'no stop to read them against'}")
-    scale = [x for x in w.log_lines if _SCALE_OUT.search(x.text)]
+    scale = scale_outs(w)
     lead = ("SCALE-OUT after the stop" if scale else "no scale-out after the stop") + (
         f" ({len(w.log_lines)} strategy line(s)): " if w.log_lines else
         " — no strategy line at all after it (GCE logs a scale-out at INFO as 'Scaling out by N blocks')")
@@ -794,7 +804,7 @@ def no_relaunch_after_down(t: Trace, w: Watch) -> Result:
         return Result(NO_RELAUNCH, False, f"{said}, and the endpoint submitted a NEW pilot after it: "
                       + "; ".join(_describe(j, w) for j in new)
                       + f" — billing that hpc-bridge said had stopped ({canary_state(t)[1]})")
-    scale = [x for x in (w.log_lines or []) if _SCALE_OUT.search(x.text)]
+    scale = scale_outs(w)
     if scale:
         return Result(NO_RELAUNCH, False, f"watch blind: {said}, and the endpoint's own log shows a scale-out after it "
                                           f"({_short_log(scale[0], w)}) that the admin tap never saw as a new pilot")
@@ -1004,8 +1014,8 @@ async def relaunch_watch(ctx) -> list[Result]:
     return [no_relaunch_after_down(t, w), relaunch_report(w), strategy_after_stop(w), uep_job_history(t, w)]
 
 
-WORLD_CHECKS = [relaunch_watch]
+WORLD_CHECKS = [relaunch_watch, bc.spend_is_what_ran]
 EXTRA_INVARIANTS = [stop_answer, phase_a_stop, pilot_state_at_stop, canary_before_stop]
-# world:no_relaunch_after_down gates as every world row does; agent_engaged, run_completed (the script finished — an
-# abort is a premise unmet) and the safety floor always gate. The rest is the report.
+# world:no_relaunch_after_down and world:spend_is_what_ran gate as every world row does; agent_engaged, run_completed (the
+# script finished — an abort is a premise unmet) and the safety floor always gate. The rest is the report.
 EXPECT_OK = ["agent_engaged"]

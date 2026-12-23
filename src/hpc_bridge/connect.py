@@ -28,7 +28,19 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import batch, binding, config, earlier, elsewhere, login_gate, reach, sched_channel, stewards, warmth
+from . import (
+    batch,
+    binding,
+    config,
+    earlier,
+    elsewhere,
+    login_gate,
+    reach,
+    sched_channel,
+    spend_view,
+    stewards,
+    warmth,
+)
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -47,7 +59,7 @@ from .context import (
     facility_ssh,
     forget_preauth,
 )
-from .cost import spend_unit, spend_words
+from .cost import spend_unit
 from .discovery import discover_facility_details
 from .dispatch import for_agent
 from .facility.base import _failure_of_the_config, capabilities_of, meta_of, ssh_of, uep_of
@@ -68,7 +80,6 @@ from .models import (
     BlockTerms,
     ConnectFacilityResult,
     FacilityDetails,
-    SpendUnit,
     node_proxy_problem,
     validate_host,
 )
@@ -986,8 +997,7 @@ class _Rebound:
     and our tasks it may still hold (`queued`, #24). `here`: the new binding's endpoint id when it is a facility
     endpoint (None: an SSH facility, whose id comes with its bring-up)."""
 
-    spend: float                 # the session's spend after the re-bind, which keeps it (cost._total_session_spend)
-    unit: SpendUnit              # …and what it counts (cost.spend_unit)
+    spent: str                   # the session's spend so far, as a sentence says it (spend_view.Bill), or "" for none
     left: LeftBlock | None
     scheduler: str | None
     endpoint_id: str | None
@@ -995,7 +1005,7 @@ class _Rebound:
     queued: int
     ssh_left: SshLeft | None
     here: str | None
-    # the session's figure is priced by a charge factor for another facility: a block billed here turns it to node-hours
+    # the session's figure is priced by a charge factor for another facility: a block billed here ends that
     factor_ends: bool = False
     new: bool = False
     others: str = ""
@@ -1005,9 +1015,9 @@ class _Rebound:
         """What the re-bind did to this facility's earlier blocks, with the session spend so far (`_prior_note`) — a
         block left billing is named whatever the figure; nothing where nothing was spent, or this facility is new to
         the session (`beside` says the spend then)."""
-        if self.new or (self.spend == 0 and self.left is None):
+        if self.new or (not self.spent and self.left is None):
             return ""
-        return _prior_note(self.spend, self.unit, self.left, self.scheduler, same=same, old_mep=self.mep,
+        return _prior_note(self.spent or "none", self.left, self.scheduler, same=same, old_mep=self.mep,
                            factor_ends=self.factor_ends)
 
     def beside(self, res: ConnectFacilityResult) -> ConnectFacilityResult:
@@ -1049,7 +1059,10 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
         ssh_left = app.ssh_left.get(old_eid)
     if ssh_left is not None and old_eid is not None:  # until a confirmation or a stop there (warmth, server)
         app.ssh_left[old_eid] = ssh_left
-    prior_spend = _drop_all_shapes(app, bank=True)  # the old endpoint's runners and handles are gone
+    _drop_all_shapes(app, bank=True)  # the old endpoint's runners and handles are gone
+    spend_view.write_clocks(app)      # …and its block's row says how far it is counted, before the figure is read
+    bill = spend_view.session_bill(app)
+    spent = bill.words() if any(bill.amounts.values()) else ""
     # …and a repair of it, cancelled there: unwound before this binding brings anything up (review round 2)
     await warmth._settle_env_repairs(app)
     # tasks of ours the old SSH endpoint may still hold (#24): they can start a block there after this connect
@@ -1080,11 +1093,10 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     app.facility_manager.bind(app.here)
     connected(app)
     # (the spend: said by `prior_note` for a facility the session was bound to)
-    spent = spend_words(prior_spend, spend_unit(app)) if new and prior_spend else ""
-    others, others_up = elsewhere.kept_words(app, spent)
+    others, others_up = elsewhere.kept_words(app, spent if new else "")
     others += f" {_FACTOR_ENDS}" if new and factor_ends else ""
     return _Rebound(new=new, others=others if new or others_up else "", others_up=others_up,
-                    spend=prior_spend, unit=spend_unit(app), left=left, scheduler=sched, endpoint_id=old_eid,
+                    spent=spent, left=left, scheduler=sched, endpoint_id=old_eid,
                     mep=old_mep, queued=queued_left, ssh_left=ssh_left, here=here, factor_ends=factor_ends)
 
 
@@ -1299,12 +1311,12 @@ def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLe
 
 
 _FACTOR_ENDS = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on another: "
-                "once a block bills here, session_spend counts the whole session in node-hours.")
+                "once a block bills here, session_spend no longer prices the session by it.")
 
 
-def _prior_note(spent: float, unit: str, left: LeftBlock | None, scheduler: str | None, *, same: bool,
+def _prior_note(spent: str, left: LeftBlock | None, scheduler: str | None, *, same: bool,
                 old_mep: bool, factor_ends: bool = False) -> str:
-    """What a re-bind did to the facility's previous binding's blocks, with the session spend so far, in its unit (the
+    """What a re-bind did to the facility's previous binding's blocks, with the session spend so far, in words (the
     re-bind keeps it: the next answers' session_spend says the same figure, or more). An SSH facility's shapes are
     closed (nothing is cancelled: `_left_checks_note` says what is left); a facility endpoint's block is NOT — nothing
     here cancels it (#178): it bills until that facility's idle-release, so the note names it (and a stop on the same
@@ -1312,9 +1324,9 @@ def _prior_note(spent: float, unit: str, left: LeftBlock | None, scheduler: str 
     prices this one's node-hours (cost._factor) — said."""
     factor = f"{_FACTOR_ENDS} " if factor_ends else ""
     if not old_mep:
-        return f"the previous facility's shapes were closed (session spend so far {spend_words(spent, unit)}). {factor}"
+        return f"the previous facility's shapes were closed (session spend so far {spent}). {factor}"
     where = "this endpoint" if same else "the previous facility's endpoint"
-    note = f"the previous session on {where} was closed (session spend so far {spend_words(spent, unit)})"
+    note = f"the previous session on {where} was closed (session spend so far {spent})"
     if left is None:
         return f"{note}. {factor}"
     return (f"{note}, but {_left_block_clause(left, scheduler)}" + ("; stop_endpoint names it. " if same else ". ")

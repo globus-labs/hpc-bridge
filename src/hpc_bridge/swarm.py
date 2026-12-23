@@ -39,6 +39,7 @@ import os
 import re
 import secrets
 import shlex
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -48,7 +49,7 @@ from . import batch, governance, resources, sched_channel, sched_jobs
 from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _no_facility_bound, facility_caps, facility_key, scheduler_of, view_of
-from .ledger import SWARM_MAX_HOURS, Ledger
+from .ledger import SWARM_MAX_HOURS, Ledger, LedgerError
 from .models import JobInfo, SwarmInfo, SwarmResult, SwarmTerms
 from .notices.phrases import personal_route_pointer
 from .sched_adapter import adapter_for
@@ -406,16 +407,16 @@ def _ends(sid: str) -> str:
             "terminal.")
 
 
-def worker_refusal(app: AppCtx, agent: Agent) -> str | None:
-    """A worker's refusal of spend (and of open_swarm): the notice, or None (no swarm open, or this agent is a
-    coordinator)."""
+def worker_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
+    """A worker's refusal of spend (and of open_swarm), as (reason, notice) — an agent whose role could not be read is
+    refused as one too — or None (no swarm open, or this agent is a coordinator)."""
     got = spend_refusal(app, agent)
-    return got[1] if got is not None and got[0] == "swarm_worker" else None
+    return None if got is None or got[0] == "swarm_open" else got
 
 
 def _open_rows(app: AppCtx) -> list[dict[str, Any]]:
     """The ledger's open swarms, on any facility, before their time is up (any process's). No ledger (none yet, or
-    one that cannot live on this state dir) means no swarm."""
+    one that cannot live on this state dir) means no swarm; one that is there but will not open raises LedgerError."""
     from . import swarm_sched
 
     led, now = batch.ledger_if_any(app), time.time()
@@ -477,12 +478,24 @@ def _unnamed_way_on(sid: str) -> str:
             "their own terminal.")
 
 
+def _role_unread(exc: LedgerError | sqlite3.Error, done: str) -> tuple[str, str]:
+    """The refusal where the ledger, which says whether a swarm is open and who coordinates it, could not be read: a
+    worker is never let spend for that. `done`: what did not happen."""
+    return "ledger_unreadable", (
+        f"Refused, {done}: hpc-bridge's ledger could not be read ({type(exc).__name__}: {str(exc).rstrip('.')}). It "
+        "says whether a swarm is open, and while one is only its coordinator may start spend. Call again; if it still "
+        "cannot be read, tell the user. Free login-shape commands still run.")
+
+
 def spend_refusal(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
     """Whether this call may start spend while a swarm is open: ("swarm_open", why) — this agent coordinates an open
     swarm, whose budget is the only one the user confirmed (the user's ruling, 2026-12-02: its other billed paths are
-    refused; a relayed yes proves nothing) —, ("swarm_worker", why) — a worker of an open swarm (`_role`) —, or
-    None."""
-    role = _role(app, agent)
+    refused; a relayed yes proves nothing) —, ("swarm_worker", why) — a worker of an open swarm (`_role`) —,
+    ("ledger_unreadable", why) — whether a swarm is open could not be read —, or None."""
+    try:
+        role = _role(app, agent)
+    except (LedgerError, sqlite3.Error) as exc:
+        return _role_unread(exc, "nothing was started")
     if role is None:
         return None
     reason, sid = role
@@ -508,8 +521,12 @@ def submit_refusal(app: AppCtx, agent: Agent, submit: str | None, *, unread: str
     agent of it, its coordinator too — the job would bill outside the swarm's budget, the one the user confirmed. With
     `submit` None the command could not be read for one (`unread`: why; `advice`: what to do, swarm_nodes.
     CommandUnread's), and is refused all the same: a swarm's door fails closed (swarm_nodes.hand_submit). (the reason,
-    a notice naming the submit), or None (no swarm open for this agent)."""
-    role = _role(app, agent)
+    a notice naming the submit), or None (no swarm open for this agent). A ledger that could not be read refuses too
+    (`_role_unread`)."""
+    try:
+        role = _role(app, agent)
+    except (LedgerError, sqlite3.Error) as exc:
+        return _role_unread(exc, "nothing ran")
     if role is None:
         return None
     reason, sid = role
@@ -730,8 +747,8 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     from . import swarm_nodes, swarm_sched
 
     swarm_nodes.ensure_loop(app)
-    if (why := worker_refusal(app, agent)) is not None:
-        return SwarmResult(phase="refused", reason="swarm_worker", notice=why)
+    if (got := worker_refusal(app, agent)) is not None:
+        return SwarmResult(phase="refused", reason=got[0], notice=got[1])
     led = batch.ledger_of(app)
     if swarm_id is not None:
         sid = str(swarm_id)
