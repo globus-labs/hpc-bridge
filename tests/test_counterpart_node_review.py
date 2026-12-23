@@ -7,7 +7,9 @@
     commands with the defaults (`catch_hangups`);
 (5) a reset's answer never counts what it has just killed as work left (Linux: what was detached is read in /proc);
 (6) a run the node cannot start is refused with the reason, never raised out of `act`;
-(7) the tail is the output's last TAIL_CHARS characters, not bytes.
+(7) the tail is the output's last TAIL_CHARS characters, not bytes;
+(8) a command that asks for it (`separate`) keeps its stdout and stderr apart; one that does not has one stream, and
+    `poll` the fields it always had.
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`). Synthetic ids and values only.
@@ -237,3 +239,31 @@ def test_a_short_output_is_whole_and_an_ascii_one_cut_at_tail_chars(tmp_path):
     assert (len(got["tail"]), got["truncated"]) == (cp.TAIL_CHARS, False)
     got = _run(n, f"python3 -c \"print('x' * {cp.TAIL_CHARS} + 'END', end='')\"")
     assert got["tail"].endswith("END") and len(got["tail"]) == cp.TAIL_CHARS and got["truncated"] is True
+
+
+# ---- (8) stdout and stderr apart --------------------------------------------------------------------------------------
+
+POLL_FIELDS = {"ticket", "session", "request", "state", "rc", "tail", "truncated", "running", "unread"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_command_that_asks_for_it_has_its_stdout_and_stderr_apart(tmp_path, wrapped):
+    n = _node(tmp_path)
+    big = cp.TAIL_CHARS + 5
+    for command, want in (
+        ("echo out; echo err >&2; echo out2; (exit 3)", ("out\nout2\n", False, "err\n", False, 3)),
+        (f"echo out; printf 'e%.0s' $(seq {big}) >&2", ("out\n", False, "e" * cp.TAIL_CHARS, True, 0)),
+        (f"echo err >&2; printf 'o%.0s' $(seq {big})", ("o" * cp.TAIL_CHARS, True, "err\n", False, 0)),
+        ("true", ("", False, "", False, 0)),
+    ):
+        got = n.act("run", {"session": "s1", "command": command, "separate": True, "wrapped": wrapped})
+        got = _done(n, got["ticket"])
+        assert set(got) == POLL_FIELDS | {"stderr_tail", "stderr_truncated"}
+        assert (got["tail"], got["truncated"], got["stderr_tail"], got["stderr_truncated"], got["rc"]) == want
+
+
+def test_a_command_that_does_not_ask_has_one_stream_and_todays_fields(tmp_path):
+    n = _node(tmp_path)
+    got = _run(n, "echo one; echo two >&2; echo three")
+    assert (got["tail"], got["truncated"]) == ("one\ntwo\nthree\n", False)
+    assert set(got) == POLL_FIELDS

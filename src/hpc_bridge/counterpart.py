@@ -158,8 +158,10 @@ log = logging.getLogger("hpc_bridge.steward")
 
 
 class _Command:
-    def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str):
-        self.ticket, self.session, self.request, self.proc, self.out = ticket, session, request, proc, out
+    def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str,
+                 err: str | None = None):
+        self.ticket, self.session, self.request, self.proc = ticket, session, request, proc
+        self.out, self.err = out, err   # its output's file, and its stderr's own where it asked for one (`separate`)
         self.killed = False
         self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
 
@@ -294,10 +296,12 @@ class Node:
         env[WORK_MARKER] = f"{self.id}/{session}"
         return env
 
-    def _run(self, session: str, command: str, request: str | None, *, wrapped: bool = False) -> dict[str, Any]:
+    def _run(self, session: str, command: str, request: str | None, *, wrapped: bool = False,
+             separate: bool = False) -> dict[str, Any]:
         """A command started in `session`. `wrapped`: the server composed it with run_shell's own session wrapper
         (hpc_bridge.node_install.shell_command: the working directory, the kept environment, the session's env), so it
-        runs as it is, and its session's state is run_shell's (`<scratch>/sessions/<id>`), not this node's."""
+        runs as it is, and its session's state is run_shell's (`<scratch>/sessions/<id>`), not this node's.
+        `separate`: its stderr in a file of its own; else the two are one stream, as they were written."""
         if request and request in self.requests:
             return {"ticket": self.requests[request]}
         busy = next((c.ticket for c in self.commands.values() if c.session == session and c.proc.poll() is None), None)
@@ -310,12 +314,13 @@ class Node:
         with open(cmd_file, "w") as fh:
             fh.write(command + "\n")
         out = os.path.join(sd, f"{ticket}.out")
+        err = os.path.join(sd, f"{ticket}.err") if separate else None
         bash = shutil.which("bash") or "/bin/bash"
         argv = [bash, cmd_file] if wrapped else [bash, "-c", self._wrapper(sd, cmd_file)]
-        with open(out, "wb") as fh:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+        with open(out, "wb") as fh, (open(err, "wb") if err else contextlib.nullcontext()) as efh:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=efh or subprocess.STDOUT,
                                     env=self._env(session), start_new_session=True)
-        self.commands[ticket] = _Command(ticket, session, request, proc, out)
+        self.commands[ticket] = _Command(ticket, session, request, proc, out, err)
         if request:
             self.requests[request] = ticket
         return {"ticket": ticket}
@@ -337,13 +342,14 @@ class Node:
             f'mv {_q(sd)}/env.new {_q(sd)}/env; '
             'exit $__hpcb_rc')
 
-    def _tail(self, c: _Command) -> tuple[str, bool]:
-        """The output's last TAIL_CHARS characters (not bytes), and whether it was cut: read from 4 bytes a character
-        before the end, a character the read split dropped."""
+    @staticmethod
+    def _tail(path: str) -> tuple[str, bool]:
+        """The last TAIL_CHARS characters (not bytes) of a command's output file, and whether that cut it: read from 4
+        bytes a character before the end, a character the read split dropped."""
         span = 4 * TAIL_CHARS
         try:
-            size = os.path.getsize(c.out)
-            with open(c.out, "rb") as fh:
+            size = os.path.getsize(path)
+            with open(path, "rb") as fh:
                 if size > span:
                     fh.seek(size - span)
                 data = fh.read(span)
@@ -370,10 +376,13 @@ class Node:
         with self._lock:
             rc = c.proc.poll()
             state = "running" if rc is None else ("killed" if c.killed else "exited")
-        tail, cut = self._tail(c)
+        tail, cut = self._tail(c.out)
         running, unread = self.work()   # the node's own count (every session's)
-        return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
-                "tail": tail, "truncated": cut, "running": running, "unread": unread}
+        got = {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
+               "tail": tail, "truncated": cut, "running": running, "unread": unread}
+        if c.err is not None:   # `tail` is then the stdout alone
+            got["stderr_tail"], got["stderr_truncated"] = self._tail(c.err)
+        return got
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:
@@ -664,7 +673,8 @@ class Node:
             if session is None or not isinstance(command, str) or not command.strip():
                 return {"refused": "run needs a session and a command"}
             request = a.get("request")
-            return self._run(session, command, str(request) if request else None, wrapped=a.get("wrapped") is True)
+            return self._run(session, command, str(request) if request else None, wrapped=a.get("wrapped") is True,
+                             separate=a.get("separate") is True)
         if action == "signal":
             sig = self._sig_of(a)
             if sig is None:
