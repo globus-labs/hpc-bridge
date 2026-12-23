@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 
 from pydantic import (
     BaseModel,
@@ -16,44 +16,46 @@ from pydantic import (
     model_validator,
 )
 
-# The session's spend so far, carried by every result with its unit beside it (`session_spend_unit`): its billed
-# blocks' node-hours, each counted from its job's start as the scheduler reports it where the check read one, else
-# from its first proof (a worker answering; the answer saying the block is up says which), to the latest it can bill —
-# or, where HPC_BRIDGE_CHARGE_FACTOR says what a node-hour costs and the session has billed on one facility only, those
-# node-hours × the factor, in billing units (the user's decision of 2026-12-06, #8: no registry facility sets a factor,
-# so the figure had been null — "not known" — on every real one). The unit words are the envelope's two
-# (resources.NODE_HOURS, BILLING_UNITS), never mixed: once a second facility's blocks have billed, node-hours
-# (cost._factor; review round 1 of #8). A block seen up never reads 0 (the review of 2026-12: a 0 there read as a free
-# tier; cost._MIN_BILLED_S); one still starting is not counted yet, so a 0 is never "nothing billed" (review round 1:
-# a pilot of ours RUNNING, its worker still starting, read 0 beside those words). It is the SESSION's, on every
-# facility it was bound to: a re-bind, a teardown or a detach keeps it (it had started a new binding at 0). Set in ONE
-# place, at the tool boundary (calls._fills_spend → cost.with_session_spend), never by the answer's builder; the
-# default None is what an answer the boundary missed would say: not known, never free (the modelling review of
-# 2026-12, M2 C1: 69 of 111 constructions had relied on a default of 0.0). It counts the session's own compute blocks
-# (the REPL's: run_shell, run_batch) only: a submit_job job, a campaign or a swarm bills on its own envelope or job,
-# which status(id) reports — beside one, this figure can read 0 while it bills (review round 1, 2026-12-06: the
-# description now says so).
-SessionSpend = Annotated[float | None, Field(description=(
-    "This session's own compute blocks (run_shell, run_batch) billed so far, on every facility it has been bound to, "
-    "in `session_spend_unit`: node-hours (each block's nodes × the hours it was held, counted from its job's start as "
-    "the scheduler reports it where hpc-bridge read it, else from the first sign it was up — a worker answering, which "
-    "leaves its start-up out), or billing units where HPC_BRIDGE_CHARGE_FACTOR prices a node-hour. Above 0 once a "
-    "block of ours has been seen up; 0 = no block of ours has been seen up yet — one still starting may already bill. "
-    "null = not known (with no unit) — it is NOT free. A submit_job job, a campaign or a swarm is NOT in it, and "
-    "bills while this reads 0: status(id) reports its own spend (the envelope's `spent`, the swarm's "
-    "`billed_node_hours`)."))]
+# Where a billed figure comes from (meter.billed; vault `Planned/One spend system.md` §6 step 1, the user's D4): the
+# scheduler's accounting as last read, the row's own clock (while it runs, where it says more than that reading, which
+# lags; a compute block's, on a facility endpoint), or nothing read (a reservation charged its worst case at its close,
+# or a row no reading has read: its worst case held).
+BilledBasis = Literal["scheduler", "clock", "worst_case"]
 
-# What `session_spend` counts: "node-hours" (no charge factor is configured: every registry facility; or the session
-# has billed on two facilities), or "billing units" (HPC_BRIDGE_CHARGE_FACTOR set, one facility billed: node-hours ×
-# it). The envelope's own two unit words (resources.NODE_HOURS, BILLING_UNITS); a figure is never converted from one to
-# the other. Filled beside the figure, at the same boundary.
-SpendUnit = Literal["node-hours", "billing units"]
+# The session's spend so far, carried by every result with its unit beside it: the billed figures of the ledger rows
+# this session's yeses made — its compute blocks, jobs and campaigns, and the swarms its user confirmed here — on every
+# facility it was bound to (hpc_bridge.spend_view; the one spend system, step 4). In the unit each allocation counts in,
+# as the terms said it, and never added across units (the user's D3): billed in two, the answer's facility's is here
+# and the rest in `session_spend_other`. A block seen up never reads 0 (the review of 2026-12: a 0 there read as a free
+# tier; cost._MIN_BILLED_S); one still starting, or a job no reading has read, is not counted yet, so a 0 is never
+# "nothing billed" (review round 1). A re-bind, a teardown or a detach keeps it (the user's decision of 2026-12-06). Set
+# in ONE place, at the tool boundary (calls._fills_spend → spend_view.with_session_spend), never by the answer's
+# builder; the default None is what an answer the boundary missed would say: not known, never free (the modelling
+# review of 2026-12, M2 C1: 69 of 111 constructions had relied on a default of 0.0).
+SessionSpend = Annotated[float | None, Field(description=(
+    "What this session has billed so far, in `session_spend_unit`, on every facility it has been bound to: its compute "
+    "blocks (run_shell, run_batch), and any job, campaign or swarm it started. A block counts from its job's start as "
+    "the scheduler reports it where hpc-bridge read it, else from the first sign it was up — a worker answering, which "
+    "leaves its start-up out. Above 0 once a block of ours has been seen up; 0 = none has yet — one still starting, or "
+    "a job the scheduler's accounting has not been read for, may already bill. null = not known (with no unit) — it is "
+    "NOT free. What was billed in another unit is in `session_spend_other`, never added here."))]
+
+# What `session_spend` counts: the allocation's own unit where the registry states one ("GPU-hours") or the facility's
+# allocation listing does ("SU"); else the scheduler's billing units; else node-hours (a PBS queue, a partition whose
+# charge weights are not known) — or billing units where HPC_BRIDGE_CHARGE_FACTOR prices a node-hour.
+SpendUnit = str
 SessionSpendUnit = Annotated[SpendUnit | None, Field(description=(
-    "What session_spend counts: \"node-hours\" (no HPC_BRIDGE_CHARGE_FACTOR is configured — the allocation may bill "
-    "in other units, such as core-hours or SUs, so say node-hours when you report it), or \"billing units\" "
-    "(node-hours × HPC_BRIDGE_CHARGE_FACTOR, the allocation's units as the user priced them). The factor prices one "
-    "facility: once blocks of a second facility have billed in this session, it is node-hours. null only with a null "
-    "session_spend."))]
+    "What session_spend counts: the allocation's own unit where it is known (\"GPU-hours\", \"SU\"), \"billing "
+    "units\" (the scheduler's, or node-hours priced by HPC_BRIDGE_CHARGE_FACTOR, which prices one facility's), or "
+    "\"node-hours\" (the allocation may bill in other units, such as core-hours, so say node-hours when you report "
+    "it). null only with a null session_spend."))]
+SessionSpendBasis = Annotated[BilledBasis | None, Field(description=(
+    "Where session_spend comes from: \"scheduler\" (its accounting, as last read), \"clock\" (some of it is a "
+    "running or released block's own time, held or since the last reading) or \"worst_case\" (some of it was never "
+    "read and is counted at the most it could bill). null: nothing billed yet."))]
+SessionSpendOther = Annotated[dict[str, float] | None, Field(description=(
+    "What this session billed in units other than session_spend_unit (another facility's allocation), by unit. Never "
+    "add them together. null: nothing."))]
 
 
 @dataclass(frozen=True)
@@ -98,11 +100,6 @@ SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "faci
 # Where a block's walltime comes from (BlockTerms): ensure_endpoint_up(walltime=…) this call or an earlier one this
 # binding, or the route's default (the registry entry's, the facility details', or a facility endpoint's own).
 WalltimeSource = Literal["this_call", "earlier_call", "default"]
-# Where a row's billed figure comes from (meter.billed; vault `Planned/One spend system.md` §6 step 1, the user's D4):
-# the scheduler's accounting as last read, the row's own clock while it runs (more than that reading, which lags), or
-# nothing read (a reservation charged its worst case at its close, or a row no reading has read: its worst case held).
-BilledBasis = Literal["scheduler", "clock", "worst_case"]
-
 # The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool and
 # scheduler_ops read them; review 2026-12): none of these lets a value become code.
 # Each is applied with `fullmatch`: a whole value, never a prefix, and never one with a trailing newline (`$` with
@@ -677,18 +674,22 @@ class _OmitsNullReason(ToolAnswer):
     next field moving up (ToolAnswer). Pydantic's own serializer, so the structured result and its text both leave it
     out; the JSON schema is unchanged (`reason` is optional in it). (Works on every pydantic 2.x: no new floor.)"""
 
+    _ALSO_OMITTED: ClassVar[frozenset[str]] = frozenset()   # one answer's own, beside _OMITTED_WHEN_NULL
+
     @model_serializer(mode="wrap")
     def _omit_null_reason(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
         if isinstance(out, dict):   # (and the login footprint, where an answer has one: `_OmitsNullFootprint`)
+            null = _OMITTED_WHEN_NULL | self._ALSO_OMITTED
             out = {k: v for k, v in out.items()
-                   if not ((k in _OMITTED_WHEN_NULL and v is None) or (k in _OMITTED_WHEN_EMPTY and not v))}
+                   if not ((k in null and v is None) or (k in _OMITTED_WHEN_EMPTY and not v))}
         return cast("dict[str, Any]", out)
 
 
-# The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason) and the login-node
-# footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16), so an answer that has neither carries neither.
-_OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint"})
+# The fields an answer leaves out when they are None: a refusal's `reason` (_OmitsNullReason), the login-node
+# footprint (_OmitsNullFootprint, the value-study pilot of 2026-12-16) and what qualifies its session_spend, so an
+# answer that has none carries none.
+_OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint", "session_spend_basis", "session_spend_other"})
 # …when it is empty: what the session has up on its other facilities (EndpointStatus.elsewhere)
 _OMITTED_WHEN_EMPTY = frozenset({"elsewhere"})
 # …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
@@ -702,8 +703,8 @@ class _OmitsNullFootprint(ToolAnswer):
     @model_serializer(mode="wrap")
     def _omit_null_footprint(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         out = handler(self)
-        if isinstance(out, dict) and out.get("login_footprint", 0) is None:
-            out = {k: v for k, v in out.items() if k != "login_footprint"}
+        if isinstance(out, dict):
+            out = {k: v for k, v in out.items() if not (k in _OMITTED_WHEN_NULL and k != "reason" and v is None)}
         return cast("dict[str, Any]", out)
 
 
@@ -757,6 +758,8 @@ class ShellOutcome(_OmitsNullReason):
     block_state: Literal["warm", "cold", "provisioning"]
     session_spend: SessionSpend = None
     session_spend_unit: SessionSpendUnit = None
+    session_spend_basis: SessionSpendBasis = None    # omitted when None (_OmitsNullReason)
+    session_spend_other: SessionSpendOther = None    # omitted when None
     est_wait_s: int | None = None
     # phase="running": poll for this task's result with poll_task(task_id). None for every other phase.
     task_id: str | None = None
@@ -930,6 +933,8 @@ class EndpointStatus(_OmitsNullReason):
     block_state: Literal["warm", "cold", "provisioning"]
     session_spend: SessionSpend = None
     session_spend_unit: SessionSpendUnit = None
+    session_spend_basis: SessionSpendBasis = None    # omitted when None (_OmitsNullReason)
+    session_spend_other: SessionSpendOther = None    # omitted when None
     endpoint_id: str | None = None   # (after the fields a person reads first: ToolAnswer)
     # Scheduler queue/partition this shape will provision onto (from the discovery selection gate,
     # or the facility default). None for the login shape.
@@ -957,6 +962,12 @@ class EndpointStatus(_OmitsNullReason):
     # (up / provisioning): the block it confirmed (a receipt — a one-call start still shows what it started); a poll
     # that passes confirm_spend=True again on a block already confirmed carries none. None for the login shape (free).
     block: BlockTerms | None = None
+    # A compute block's own budget: needs_confirmation — the envelope the yes counts it in, as it stands (state
+    # `proposed`: the one the yes opens; the notice says what the yes does to it); up / provisioning — the one it is
+    # reserved in; refused (`reason` envelope_*) — the one with no room. In the unit the block's terms speak in.
+    # Omitted when None: the login shape, a block nothing bounds, or no ledger here.
+    envelope: EnvelopeInfo | None = None
+    _ALSO_OMITTED: ClassVar[frozenset[str]] = frozenset({"envelope"})
     notice: str | None = None
     # provisioning: a repair of the endpoint's broken environment needs an SSH login the USER opens in their own
     # terminal (a password / one-time code) — relay this command, as connect_facility's needs_preauth; never handle the
@@ -1138,6 +1149,8 @@ class BatchStatus(_OmitsNullFootprint):
     block: BlockTerms | None = None
     session_spend: SessionSpend = None
     session_spend_unit: SessionSpendUnit = None
+    session_spend_basis: SessionSpendBasis = None    # omitted when None (_OmitsNullReason)
+    session_spend_other: SessionSpendOther = None    # omitted when None
     notice: str | None = None
     job: JobInfo | None = None
     envelope: EnvelopeInfo | None = None

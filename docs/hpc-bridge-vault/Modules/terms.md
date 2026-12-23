@@ -16,6 +16,7 @@
 - **The quick-start queue.** `quick_partition(app, queue)` → `BlockTerms.quick_partition`: the queue the bound route keeps for short tests that serves a block on `queue` ([[queues]] `quick_lane`, from the registry's `quick_partition`), where the block is not already on it and the facility takes a partition (`wire_keys`: a facility endpoint whose template has no partition setting would drop it). [[notices]] says it in one line; hpc-bridge never switches to it.
 
 No I/O and no state change: each function reads [[context]], [[config]] and [[resources]] and returns a value.
+- **`own_unit(app, unit, shape)`** and **`own_columns(app, unit, partition)`**: the unit an allocation counts in on a partition, as `cost_line` names it, and how many of them one unit of an envelope is (Delta's GPU-hours, a thousandth of a billing unit each). The second is what a job's, a block's, a campaign's or a swarm's ledger row keeps of it (`own_unit`, `own_rate`; nothing where it is the envelope's own unit), so `session_spend` speaks in the unit its terms did ([[spend_view]]).
 
 ## See also
 [[notices]] · [[resources]] · [[models]] · [[warmth]] · [[queues]] · [[Resource requests]] · [[Resource shapes & the spend floor]]

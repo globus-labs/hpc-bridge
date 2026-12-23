@@ -24,7 +24,7 @@ import shlex
 import time
 from typing import Any, Literal, NamedTuple
 
-from . import batch, governance, meter, sched_channel, sched_jobs, scheduler_ops
+from . import batch, governance, live_work, meter, sched_channel, sched_jobs, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
@@ -61,7 +61,6 @@ from .swarm_sched import (
     _terms,
     _unconfirmed,
     _undecided_at_deadline,
-    billing,
     deadline_of,
     end_job,
     end_mailboxes,
@@ -1260,7 +1259,7 @@ def _looping(app: AppCtx) -> bool:
     """Whether the loop has a swarm left to look after. A ledger that could not be read now ends nothing: it looks
     again."""
     try:
-        return bool(billing(app)) or _sweeping(app)
+        return bool(live_work.read(app).swarms) or _sweeping(app)
     except LedgerError:
         return True
 

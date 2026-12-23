@@ -27,10 +27,7 @@ from .context import (
     facility_caps,
     facility_key,
 )
-from .cost import (
-    _billable,
-    with_session_spend,
-)
+from .cost import _billable
 from .models import (
     BatchStatus,
     EndpointStatus,
@@ -44,6 +41,7 @@ from .notices.outcomes import (
 from .notices.spend import (
     _terms_line,
 )
+from .spend_view import with_session_spend, write_clocks
 from .terms import (
     block_terms,
 )
@@ -72,9 +70,10 @@ def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
 
 def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     """The tool boundary of every answer that carries `session_spend` (ShellOutcome, EndpointStatus, BatchStatus): the
-    figure is filled here, from the session's real total (cost.with_session_spend), never by the answer's builder. On
-    the tools (core.ToolCall) and on the inner `_tool(app, …)` each wraps (what tests and run_batch call); the first
-    fill stands. The clocks of blocks let go of while D9's ran on them are settled first (warmth._settle_left_behind).
+    figure is filled here, from the session's ledger rows (spend_view.with_session_spend), each compute block's clock
+    put on its row first (`write_clocks`), never by the answer's builder. On the tools (core.ToolCall) and on the inner
+    `_tool(app, …)` each wraps (what tests and run_batch call); the first fill stands. The clocks of blocks let go of
+    while D9's ran on them are settled first (warmth._settle_left_behind).
     While D9's clock runs with its earlier work out, the tool's own answer — never an inner helper's, which the login
     runner and the stops read and quote (review round 5, F1) — says why the block is counted and what would end it
     (warmth._behind_note)."""
@@ -88,6 +87,7 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
         if isinstance(out, (ShellOutcome, EndpointStatus, BatchStatus)) and (app := _app_of(args, kwargs)) is not None:
             for on in app.views():   # the figure is the session's, every facility's blocks
                 warmth._settle_left_behind(on)
+            write_clocks(app)
             with_session_spend(app, out)
             outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # a ToolCall's own
             for note in _behind_notes(app) if outer else []:

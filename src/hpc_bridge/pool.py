@@ -47,6 +47,7 @@ from typing import Any, Protocol, assert_never
 from . import (
     batch,
     governance,
+    live_work,
     meter,
     resources,
     row_engine,
@@ -74,7 +75,6 @@ from .ledger import (
     CampaignNotOpen,
     EnvelopeError,
     EnvelopeExhausted,
-    LedgerError,
     Owner,
     RetiredConfig,
 )
@@ -98,7 +98,16 @@ from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_poin
 from .sched_adapter import adapter_for
 from .sched_channel import fig, iso_utc
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
-from .terms import billing_cost, block_size, cost_line, cost_words, gpu_line_refusal, queue_word, with_default_gpus
+from .terms import (
+    billing_cost,
+    block_size,
+    cost_line,
+    cost_words,
+    gpu_line_refusal,
+    own_columns,
+    queue_word,
+    with_default_gpus,
+)
 
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 STATES = ("open", "paused", "aborting", "closed")
@@ -1615,7 +1624,8 @@ async def _record_open(app: AppCtx, e: dict[str, Any], plan: _Plan, cid: str, to
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=plan.terms.worst_case,
                         nodes=1, account=plan.account, partition=plan.partition, source="campaign",
                         walltime_s=plan.spec.walltime_s, rate=plan.rate, min_charge_h=plan.min_h,
-                        deadline=float(e["deadline"]), blocks=plan.spec.max_blocks, limit_blocks=limit_blocks)
+                        deadline=float(e["deadline"]), blocks=plan.spec.max_blocks, limit_blocks=limit_blocks,
+                        **own_columns(app, plan.unit, plan.partition))
     except EnvelopeExhausted as exc:
         info = governance.envelope_info(app, led.envelope(e["id"]) or e)
         if not math.isfinite(exc.held):   # the ledger failed closed on a hold it cannot read: said, never a figure
@@ -2956,13 +2966,8 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
 # ---- the stop (stop_endpoint / teardown_endpoint) --------------------------------------------------------------------
 
 def live(app: AppCtx) -> list[dict[str, Any]]:
-    """The bound endpoint's campaigns that can still bill (not closed)."""
-    if app.state.endpoint_id is None:
-        return []
-    try:
-        return _led(app).campaigns(endpoint_id=app.state.endpoint_id, states=("open", "paused", "aborting"))
-    except LedgerError:
-        return []
+    """The bound endpoint's campaigns that can still bill (not closed); none where the ledger cannot be read now."""
+    return live_work.seen(app).campaigns_on(app.state.endpoint_id)
 
 
 def _named(camps: list[dict[str, Any]]) -> str:

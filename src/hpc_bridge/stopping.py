@@ -19,6 +19,7 @@ from . import (
     earlier,
     footprint,
     governance,
+    live_work,
     resources,
     sched_channel,
     sched_jobs,
@@ -455,22 +456,39 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     question's words — the swarms (`swarm_sched.for_stop`: the bound endpoint's and the caller's own; `swarms`: the
     cold stop's, which settles them itself), a campaign of an endpoint hpc-bridge stood up, our Jobs-mode jobs
     (`_jobs_question`) — as ONE question (`earlier.questions`; `_whole_call` ends it with the one call that carries
-    every answer). None: nothing asks, and the stop acts on what it was given. A stop had asked one
+    every answer), read from ONE list, the ledger's live rows (hpc_bridge.live_work), so no kind is forgotten. A
+    compute block is no question of its own, a stop releases it whatever the answer: the question says so
+    (`_with_block`). None: nothing asks, and the stop acts on what it was given. A stop had asked one
     kind per call and acted between its questions: a campaign aborted, then the jobs question saying "Nothing was
     changed" (finding D7). The kinds' questions are merged in the tool's argument order (`_TAKES`). `deadline`: the
     stop's, which its reads take from (`STOP_PRE_S`)."""
     takes = _TAKES[op]
     open_ = {k for k in takes if given.get(k) not in takes[k]}
     qs: dict[str, EndpointStatus] = {}
-    rows = swarm_sched.for_stop(app, agent) if swarms is None else swarms
+    work = live_work.read(app) if swarms is None else live_work.seen(app)
+    rows = swarm_sched.for_stop(app, agent, work) if swarms is None else swarms
     if "swarms" in open_ and rows:
         qs["swarms"] = _swarm_question(app, rows, op, agent)
-    ssh = facility_caps(app).can_cancel_blocks and app.state.endpoint_id is not None
-    if ssh and "campaigns" in open_ and (camps := poolmode.live(app)):
+    camps = work.campaigns_on(app.state.endpoint_id) if facility_caps(app).can_cancel_blocks else []
+    if "campaigns" in open_ and camps:
         qs["campaigns"] = poolmode.stop_question(app, camps, op=op)
     if "jobs" in open_ and (q := await _jobs_question(app, op, deadline=deadline)) is not None:
         qs["jobs"] = q
-    return earlier.questions([qs[k] for k in takes if k in qs]) if qs else None
+    return _with_block(app, op, earlier.questions([qs[k] for k in takes if k in qs])) if qs else None
+
+
+def _with_block(app: AppCtx, op: Literal["stop", "teardown"], q: EndpointStatus) -> EndpointStatus:
+    """The question `q` with the session's own compute block as it stands: it can bill too, and what the call does to
+    it does not wait on any answer. (The questions had all said `cold`, with a block up.)"""
+    state = calls._standing_block(app, DEFAULT_SHAPE)
+    if state == "cold":
+        return q
+    q.block_state, q.block_job_id = state, calls._standing_job(app.shapes.get(DEFAULT_SHAPE))
+    if facility_caps(app).can_cancel_blocks:
+        job = f" (job {q.block_job_id})" if q.block_job_id else ""
+        does = "the stop releases it" if op == "stop" else "it ends with the endpoint"
+        q.notice = f"{q.notice or ''} The session's own compute block{job} can bill too: {does}, whatever the answers."
+    return q
 
 
 async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
@@ -716,7 +734,8 @@ def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
     settles its endpoint's and the caller's own, never per recorded endpoint (the branch's review round 1: two
     endpoints' stops each ended the caller's swarm)."""
     eids = earlier.stop_endpoints(app)
-    return [r for r in swarm_sched.billing(app) if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
+    return [r for r in live_work.read(app).swarms
+            if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
 
 
 async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
@@ -963,7 +982,8 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # its spend stays in the session total (to its latest end where the block may still be up, which is then kept
         # to be named), its checks with the endpoint
         ended = confirmed and not up_late
-        warmth._drop_compute_shape_locked(app, released=ended)
+        gone = scheduler_ops._released_jobs(detail)
+        warmth._drop_compute_shape_locked(app, released=ended, job=gone[0] if len(gone) == 1 else None)
         if ended:   # the release cancelled every pilot of this endpoint: nothing left there to name, and a block left
             app.ssh_left.pop(eid, None)         # there behind earlier work ended with them (never on an unconfirmed
             warmth._end_left_behind(app, eid)   # one, nor while a block that came up since runs)

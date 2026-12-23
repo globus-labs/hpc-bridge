@@ -21,6 +21,7 @@ from . import (
     resources,
     sched_channel,
     scheduler_ops,
+    spend_view,
     stewards,
     warmth,
 )
@@ -42,7 +43,7 @@ from .context import (
 )
 from .cost import (
     _billable,
-    spend_unit,
+    unstart_clock,
 )
 from .lifecycle import BlockState, ProvisionResult
 from .login import NO_LOGIN, LoginNeededError
@@ -78,6 +79,7 @@ from .notices.spend import (
     _switch_receipt,
     _terms_line,
 )
+from .resources import NODE_HOURS
 from .runner import (
     HANDLES_UNREAD,
     _no_account_failure,
@@ -343,17 +345,23 @@ async def _ensure_up_pass(
                                     confirm_spend=confirm_spend, workers=workers, walltime=walltime)
     except LoginNeededError:   # (raised before an envelope's admission: no reservation was made)
         return _NeedsLogin(None, None)
-    reserved = app.block_reserved.pop(shape, None)   # the envelope's reservation this confirmation made, if any
+    reserved = app.block_reserved.pop(shape, None)   # the ledger's reservation this confirmation made, if any
     if isinstance(asked, EndpointStatus):
         return asked
-    # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request — the
-    # exchange and the login shape are never called under app.lock — and one no block took has its mailbox terminated
-    # (hpc_bridge.stewards; stewards off: nothing, and no await)
-    prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
+    prep: stewards.Prepared | None = None
     try:
+        # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request —
+        # the exchange and the login shape are never called under app.lock — and one no block took has its mailbox
+        # terminated (hpc_bridge.stewards; stewards off: nothing, and no await)
+        prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
         return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
                                       prep=prep)
     finally:
+        if reserved is not None and reserved not in app.block_clocks:
+            # no block took it — the yes was not recorded (a reap told first, an earlier server's block to ask about, a
+            # login to make, an account to name), or what it confirmed turned out not to be what the user saw: it holds
+            # nothing, and the budget is as it was (a pass made again reserves once more: one per block)
+            governance.drop_block_reservation(app, reserved, "no block was asked for on it")
         await stewards.discard(app, prep)
 
 
@@ -410,25 +418,16 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
-        prior = rt.block.reservation
-        if reserved is not None:
-            # it stands for the block these terms now name (a switch just started a fresh one), never a later block:
-            # a reap, a rejection or a switch starts another Block (governance._link_block; review round 3, R3-B1)
-            rt.block.reservation = reserved
         placed = stewards.PREPARED.set(prep)   # warmth._fresh_block takes it if it draws a block request
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
             # second check right after one passed, slow under load, read a live block as reaped (sweep 2026-11-02).
-            state = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend)
-        except LoginNeededError:
-            # nothing reached Globus and the yes was not recorded: the reservation this confirmation made stands for no
-            # block, so it goes (a pass made again after a login lands reserves once more: one per block, review
-            # round 2 of the login gate). The gate runs off the lock (_ensure_up_once).
-            if reserved is not None:
-                governance.drop_block_reservation(app, reserved, "its confirmation met no stored Globus login: no "
-                                                                 "block was asked for")
-                rt.block.reservation = prior
+            # `reserved`: it stands for the ONE block this yes confirms, never a later one — a reap, a rejection or a
+            # switch starts another Block (governance._link_block; review round 3, R3-B1).
+            state = await warmth._provision(app, shape, force_canary=recheck, confirm_spend=confirm_spend,
+                                            reservation=reserved)
+        except LoginNeededError:   # nothing reached Globus; the gate runs off the lock (_ensure_up_once)
             return _NeedsLogin(rt, applied)
         except warmth.WatchMoved:
             raise   # a wait's look found what it watched gone: the wait says so (`_wait_for_block`)
@@ -438,6 +437,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         finally:
             stewards.PREPARED.reset(placed)
+            if not rt.spend_confirmed:   # what the yes confirmed is not what the block would be: asked again
+                unstart_clock(rt, app, reserved)
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
@@ -700,6 +701,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
+        envelope, budget = governance.budget_words(app, rt.user_endpoint_config)   # …and what the yes adds to it
         return EndpointStatus(
             status="needs_confirmation",
             block_state="provisioning" if rt.reap.kicked else "cold",
@@ -707,7 +709,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             partition=applied.partition,
             account=applied.account,
             block=terms,
-            notice=lead + _needs_confirmation_notice(app, rt, terms),
+            envelope=envelope,
+            notice=lead + _needs_confirmation_notice(app, rt, terms, budget=budget),
         )
     if state == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
         terms = block_terms(app, rt, named=applied.named)
@@ -742,11 +745,8 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             bounds = _billed_bounds_note(app, rt)
             notice = f"{notice}. {bounds}" if notice else bounds
             notice += f" {_spend_clock_note(rt)}"   # where its figure starts (the billed sweeps of 2026-12-12)
-            if spend_unit(app) == "node-hours":   # walk finding: a 0, then a null, on a billed block read as free
-                why = ("no charge factor is configured for this facility" if app.charge_factor is None else
-                       "HPC_BRIDGE_CHARGE_FACTOR prices one facility, and this session has billed on more")
-                notice += (f" (session_spend counts node-hours: {why}, so it is not in the allocation's own units — "
-                           "the block is a billed allocation, not a free tier)")
+            if spend_view.session_bill(app).unit == NODE_HOURS:   # walk finding: a 0 on a billed block read as free
+                notice += (" (session_spend counts node-hours: the block is a billed allocation, not a free tier)")
     else:
         status = "provisioning"
         if rt.block.cold_since is None:  # start the grace clock on the first cold poll
@@ -792,6 +792,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
     st = EndpointStatus(status=status, block_state=state, endpoint_id=eid,
                         partition=applied.partition, account=applied.account,
                         block_job_id=rt.block.job if status == "up" and billable else None, block=receipt_terms,
+                        envelope=governance.block_envelope(app, rt.block.reservation) if billable else None,
                         notice=notice)
     return _Pending(st, elapsed, billable, repaired, offline,
                     warmth.watch_of(app, shape) if status == "provisioning" else None)
@@ -1237,7 +1238,8 @@ def _after_wait(first: EndpointStatus, last: EndpointStatus, waited_s: float, sh
 def _restated(first: EndpointStatus) -> EndpointStatus:
     """The call's first answer, given again after a wait: the same answer, its session spend read again at the tool
     boundary (`_fills_spend`), not as it stood when the wait began."""
-    return EndpointStatus.model_validate(first.model_dump(exclude={"session_spend", "session_spend_unit"}))
+    return EndpointStatus.model_validate(first.model_dump(
+        exclude={"session_spend", "session_spend_unit", "session_spend_basis", "session_spend_other"}))
 
 
 def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool) -> EndpointStatus:

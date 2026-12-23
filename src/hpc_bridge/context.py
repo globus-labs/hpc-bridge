@@ -128,6 +128,25 @@ class LetGoRow:
 
 
 @dataclass
+class BlockClock:
+    """What the session's evidence has counted for one compute block, by its reservation's id (`AppCtx.block_clocks`):
+    the block's own share of the spend clock, which `spend_view.write_clocks` puts on that reservation's ledger row at
+    each answer. Everything that adds to the runtime's clock adds here too (`cost.accrue`)."""
+
+    nodes: int = 1
+    metered: bool = False        # its facility's scheduler can be read (an SSH endpoint): that settles the row
+    hours: float = 0.0           # node-hours counted so far, less the interval still running
+    seen: bool = False           # its clock has started: it billed, and never reads 0 (cost._MIN_BILLED_S)
+    job: str | None = None       # its scheduler job, once a worker said it
+    # How this session let go of it (None: it is still the runtime's block): "released" — the scheduler confirmed it
+    # gone —, "left" — it may run on: counted to the latest it can —, "gone" — it ended by itself —, or "refused" — the
+    # scheduler refused its submission, so no block came of it.
+    ended: str | None = None
+    queued: bool = False         # let go of with our check still queued there: a block may yet start for it
+    settled: bool = False        # its row says how it ended: nothing more is written
+
+
+@dataclass
 class LeftBehind:
     """A block D9's clock was running on (warmth._billed_behind) when a re-bind, a switch or a facility endpoint's stop
     or detach let go of it (warmth._leave_block), its earlier work still out. Nothing has answered on it, and that work
@@ -147,6 +166,7 @@ class LeftBehind:
     # no stop of ours ends it: let go of on a facility endpoint (no cancel channel), or its endpoint torn down since
     # with the release not confirmed (stopping._finish_teardown; review round 6)
     no_stop: bool = False
+    reservation: str | None = None   # the block's ledger row: its clock runs on there too (`BlockClock`)
 
 
 @dataclass
@@ -759,6 +779,10 @@ class SessionState:
     # A re-bind, a teardown or a detach adds the binding's blocks here (`warmth._drop_all_shapes`) and never clears it:
     # the session's spend survives a re-bind (the user's decision of 2026-12-06; it had started each binding at 0).
     released_spend: float = 0.0
+    # The compute blocks of this session that have a reservation in the ledger (governance.block_admission), by its id:
+    # what each has billed by the session's own evidence (spend_view). Session-wide, as `released_spend` is, and never
+    # cleared: the hours counted here are the ones their rows say, so only the rest is counted beside them.
+    block_clocks: dict[str, BlockClock] = field(default_factory=dict)
     # A billed block's spend clock has started in this session (cost._settle_billing): from then on its figure is
     # never 0 (cost._MIN_BILLED_S), which read as free. Never cleared, as `released_spend` is not.
     billed_block_seen: bool = False

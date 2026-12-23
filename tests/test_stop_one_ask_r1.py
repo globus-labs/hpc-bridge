@@ -154,14 +154,14 @@ async def test_red_2c_a_campaign_that_turns_up_after_the_ask_is_kept_never_abort
 
 
 async def test_red_2d_a_teardown_that_ended_a_swarm_never_says_nothing_was_done(world, monkeypatch):  # noqa: F811
-    from hpc_bridge import pool as poolmode
+    from hpc_bridge.live_work import LiveWork
 
     app = world.app
     c, _b = await _with_rows(world, 4)
     sid = _a_swarm(app, CAMP_EID)
     ended = _swarm_ends(monkeypatch)
-    real = poolmode.live
-    monkeypatch.setattr(poolmode, "live", lambda a: real(a) if ended else [])   # it turns up once the swarm has ended
+    real = LiveWork.campaigns_on                             # it turns up once the swarm has ended
+    monkeypatch.setattr(LiveWork, "campaigns_on", lambda self, eid: real(self, eid) if ended else [])
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, swarms="cancel", agent=Agent(id="coord"))
     assert claimed == [] and app.state.endpoint_id == CAMP_EID, claimed            # not torn down
@@ -366,6 +366,7 @@ async def test_pin_7_m6_the_stops_ask_asks_about_an_approved_command_still_runni
         return [({"token": "hand-0123", "envelope_id": "env-0123456789ab"}, HandResult(running=True))]
 
     monkeypatch.setattr(sched_jobs, "hand_results", hands)
+    world.app.ledger = Ledger.open()                                      # where an approved command is recorded
     st = await server._stop_endpoint(world.app)
     assert st.status == "needs_confirmation", st
     assert "an approved hand-submit command is still running" in st.notice, st.notice

@@ -258,7 +258,8 @@ _NOT_PRIVATE: dict[str, str] = {
     "quotes is read by the patterns)": (
         "batch.shape batch.state batch.pause_reason batch.cancel_requested batch.sizing_defaulted batch.pilot_saved "
         "batch.needs_yes block.scheduler block.ended_how block.held campaign.scheduler campaign.at_deadline "
-        "campaign.state campaign.pause_reason campaign.close_reason envelope.unit envelope.at_deadline "
+        "campaign.state campaign.pause_reason campaign.close_reason envelope.unit envelope.at_deadline envelope.opened_for "
+        "job.own_unit "
         "envelope.site_backstop envelope.state envelope.close_reason event.kind hand.state hand.note itask.shape "
         "job.source job.scheduler job.state job.sched_state job.reason job.meter_source meter_reading.source "
         "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "

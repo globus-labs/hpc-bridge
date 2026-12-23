@@ -60,7 +60,7 @@ async def test_on_a_network_filesystem_the_single_agents_stop_and_bring_up_still
 async def test_a_single_agents_look_for_swarms_never_creates_the_ledger(tmp_path, monkeypatch):
     import os
 
-    from hpc_bridge import swarm, swarm_sched
+    from hpc_bridge import live_work, swarm
     from hpc_bridge.agents import resolve
 
     w = pbs_world(tmp_path)
@@ -69,7 +69,7 @@ async def test_a_single_agents_look_for_swarms_never_creates_the_ledger(tmp_path
     if os.path.exists(path):
         os.remove(path)
     assert swarm.spend_refusal(w.app, resolve(None)) is None
-    assert swarm_sched.live(w.app) == []
+    assert live_work.seen(w.app).swarms == []
     assert not os.path.exists(path) and w.app.ledger is None
 
 

@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .ledger import JOB_LIVE, job_hold
-from .resources import BILLING_UNITS, CHARGE_ALLOWANCE_S
+from .resources import BILLING_UNITS, CHARGE_ALLOWANCE_S, NODE_HOURS
 from .runner import SNIPPET_LINES
 
 SACCT_FIELDS = ("JobID", "JobName", "State", "ElapsedRaw", "TimelimitRaw", "AllocTRES", "ReqTRES", "Partition",
@@ -648,7 +648,8 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
     reason: str | None = None
     finals = [r for r in rows if r.state != "REQUEUED"]
     for r in rows:
-        r_rate = r.billing if r.billing is not None else rate
+        # (a compute block counted in node-hours stays so: sacct's billing is another unit — governance._block_price)
+        r_rate = r.billing if r.billing is not None and job.get("unit") != NODE_HOURS else rate
         r_limit = r.limit_s if r.limit_s is not None else limit_s
         if r.pending_tasks:
             n = r.pending_tasks
@@ -736,26 +737,60 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
     the larger of the scheduler's last reading and its clock, saying which. Never below what the accounting read, never
     above what the row holds (`ledger.job_hold`). `start`: when it started, where the caller reads that itself
     (`start_read`: a swarm's own look reads its job's start, so None there means it has not started — nothing billed
-    yet); otherwise its clock runs on from the accounting's last reading (`_clock`)."""
+    yet); otherwise its clock runs on from the accounting's last reading (`_clock`). A compute block has its session's
+    own clock beside those (`block_clock`): the larger of them while it runs, and all there is on a facility endpoint,
+    whose scheduler nothing here reads — its row is ended on it (`meter_source` CLOCK)."""
     charged = float(j.get("charged") or 0.0)
     if j.get("state") == "refused":   # it never reached the scheduler, and holds nothing
         return Billed(0.0, WORST_CASE, final=True)
     if (j.get("meter_source") or "none") == RESERVATION:   # its worst case, charged at its close: never read
         return Billed(charged, WORST_CASE, final=True)
+    if j.get("meter_source") == CLOCK:   # a block settled by its session's clock (spend_view._settle)
+        return Billed(charged, CLOCK, clock=charged, final=True)
+    held = block_clock(j, now)
     read_at = float(j["metered_at"]) if j.get("metered_at") else None
     reading = charged if read_at is not None else None   # the accounting's figure as last read (a later unread
     if j.get("state") not in JOB_LIVE:                   # reading keeps it: governance.record_reading)
+        final = float(j.get("committed") or 0.0) <= 1e-9
+        if held is not None and not (reading is not None and (final or reading >= held)):   # no last word of its own
+            return Billed(held, CLOCK, read_at, reading, held)
         if reading is None:   # ended with no reading (its cancel's listing, the walltime bound): not known
             return Billed(None, WORST_CASE)
-        return Billed(reading, SCHEDULER, read_at, reading, final=float(j.get("committed") or 0.0) <= 1e-9)
+        return Billed(reading, SCHEDULER, read_at, reading, final=final)
     if start_read and start is None and reading is None:   # its own look says it has not started
         return Billed(0.0, SCHEDULER)
-    clock = _clock(j, now, start=start, start_read=start_read, read_at=read_at, reading=reading)
+    clock = _clock(j, _let_go(j, now), start=start, start_read=start_read, read_at=read_at, reading=reading)
+    if held is not None:
+        clock = held if clock is None else max(clock, held)
     if clock is not None and (reading is None or clock > reading + 1e-9):
         return Billed(clock, CLOCK, read_at, reading, clock)
     if reading is None:
         return Billed(None, WORST_CASE)
     return Billed(reading, SCHEDULER, read_at, reading, clock)
+
+
+def _let_go(j: Mapping[str, Any], now: float) -> float:
+    """The instant row `j`'s clock runs to: `now` — or when a stop or a switch let go of its block (`released_at`), past
+    which only a reading, or the tail its own clock already counted (`clock_h`), says what it billed."""
+    at = j.get("released_at")
+    return now if at is None else min(now, float(at))
+
+
+def clock_hours(j: Mapping[str, Any], now: float) -> float:
+    """How long the compute block of row `j` has been held at `now`, in hours, by its session's evidence as written
+    there (spend_view.write_clocks): counted so far, and running on since when it still was."""
+    at = j.get("clock_at")
+    more = 0.0 if at is None else max(0.0, _let_go(j, now) - float(at)) / 3600
+    return float(j.get("clock_h") or 0.0) + more
+
+
+def block_clock(j: Mapping[str, Any], now: float) -> float | None:
+    """What a compute block has billed by that clock, in its row's unit — at least its queue's minimum charge, never
+    above what the row holds — or None: not a block's row, or no block of it has been seen up."""
+    if j.get("source") != "pool_block" or j.get("clock_h") is None or float(j.get("rate") or 0.0) <= 0:
+        return None
+    billed_h = max(clock_hours(j, now), float(j.get("min_charge_h") or 0.0))
+    return min(float(j["rate"]) * billed_h, job_hold(dict(j)))
 
 
 def _clock(j: Mapping[str, Any], now: float, *, start: float | None, start_read: bool, read_at: float | None,

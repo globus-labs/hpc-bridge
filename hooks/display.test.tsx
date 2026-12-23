@@ -109,6 +109,13 @@ describe('ToolResult: on the terminal, the summary and its facts in place of the
       // the summary's own figure stands: never a second one beside it, whatever the field says
       [{ summary: 'polaris · ran it · session 0.12 NH', exit_code: null, block_state: null, session_spend: 0.13 },
         ['polaris · ran it · session 0.12 NH', 'complete']],
+      // an allocation's own unit (Delta's GPU-hours, ACCESS's SU) reads as one; what is no unit's name is left out
+      [{ summary: 'delta · ran it', exit_code: null, block_state: null, session_spend: 0.53,
+        session_spend_unit: 'GPU-hours' }, ['delta · ran it', 'complete · session 0.53 GPU-hours']],
+      [{ summary: 'anvil · ran it', exit_code: null, block_state: null, session_spend: 12, session_spend_unit: 'SU' },
+        ['anvil · ran it', 'complete · session 12 SU']],
+      [{ summary: 'anvil · ran it', exit_code: null, block_state: null, session_spend: 12,
+        session_spend_unit: 'SU; rm -rf ~' }, ['anvil · ran it', 'complete · session 12']],
       // free text where a literal goes, a command's output, a typed facility and the notice are never shown
       [{ summary: 'polaris · ran it', phase: 'Ran `cat /etc/passwd` as alice', reason: 'RuntimeError: hunter2',
         exit_code: '0; rm -rf ~', block_state: 'warm\nnow', session_spend: null, facility: 'my box; cat x',

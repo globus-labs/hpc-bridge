@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from . import dispatch, resources, row_engine, session_shell, warmth
+from . import cost, dispatch, resources, row_engine, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
@@ -2107,7 +2107,8 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         warmth._bank_warm_interval(rt, app)
         billed = resources.bill_bound_s(rem)
         if billed > 0:
-            rt.spend_accrued += warmth.node_hours(billed, warmth._block_nodes(rt, app))
+            cost.accrue(rt, app, cost.node_hours(billed, cost._block_nodes(rt, app)))
+        cost.end_block(rt, app, "left")   # it runs out its last minutes on its own
         run.switched_left.append((old_job, _now() + max(0.0, billed)))
         warmth._drop_compute_shape_locked(app)
         run.switching = True
@@ -3139,11 +3140,12 @@ def _reading_stale(read_at: Any, now: float) -> str | None:
 
 
 def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | None = None,
-            active_only: bool = False) -> BatchStatus:
+            active_only: bool = False, blocks: bool = True) -> BatchStatus:
     """status() with no id: every batch, Jobs-mode job, envelope, campaign and swarm (an open or closing one active,
     its nodes counted by state, its job and envelope named) in the ledger, active first, then newest first —
     one page of at most LIST_MAX. A READ of the ledger: nothing is ticked, admitted, collected or leased, so a listing
-    never starts work, and a record that looks abandoned is said to be (`stale`), never changed."""
+    never starts work, and a record that looks abandoned is said to be (`stale`), never changed. `blocks` False: without
+    the compute blocks' reservations and the budgets their yeses opened (hpc_bridge.reach, which names the rest)."""
     try:
         led = ledger_of(app)
     except LedgerError as exc:
@@ -3162,14 +3164,16 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             created_at=_iso(float(b["created_at"])) or "", tasks=sum(c.values()), counts=counts,
             command=_preview(b.get("command")), stale=_batch_stale(app, led, b, now) if active else None,
             env=env_mod.label(env_rec(b)))))
-    from .governance import envelope_spend  # (governance imports this module)
+    from .governance import envelope_spend, is_block_budget  # (governance imports this module)
 
     envs = {e["id"]: e for e in led.envelopes()}
     for e in envs.values():
+        if is_block_budget(e) and not blocks:
+            continue
         active = e["state"] in _ACTIVE_ENVELOPE
-        why = [w for w in (
+        why = [w for w in (   # (a block budget is settled by its session's clock and the next stop or yes: never stale)
             f"its deadline passed {_ago(now - float(e['deadline']))} ago" if float(e["deadline"]) < now else None,
-            _reading_stale(e.get("metered_at"), now)) if w] if active else []
+            _reading_stale(e.get("metered_at"), now)) if w] if active and not is_block_budget(e) else []
         # status(id)'s own figures, from its job rows — never the columns only an envelope tick writes (a swarm's
         # envelope is never ticked: its listing read "spent 0.0" after its job charged 2.6, the Aurora S3 run)
         spent, committed = envelope_spend(app, e)
@@ -3204,7 +3208,8 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
                 f"{terms.get('agents')} agent(s)" if terms.get("agents") else None,
                 f"queue {terms['queue']}" if terms.get("queue") else None) if w)))))
     for j in led.jobs():
-        if j.get("source") == "campaign":   # a campaign's reservation: listed as its campaign
+        block = j.get("source") == "pool_block"
+        if j.get("source") == "campaign" or (block and not blocks):   # a campaign's reservation: listed as its campaign
             continue
         active = j["state"] in JOB_LIVE
         what = [str(j.get("source") or "submit_job")]   # the ledger keeps a job's script, not its command
@@ -3216,7 +3221,8 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             id=j["id"], kind="job", facility=(envs.get(j["envelope_id"]) or {}).get("facility"),
             state=str(j.get("sched_state") or j["state"]), active=active, created_at=_iso(float(j["created_at"])) or "",
             tasks=int(j.get("tasks") or 1), counts=json.loads(j.get("array_counts") or "{}"),
-            command=_preview(", ".join(what)), stale=_reading_stale(j.get("metered_at"), now) if active else None,
+            command=_preview(", ".join(what)),
+            stale=_reading_stale(j.get("metered_at"), now) if active and not block else None,
             env=env_mod.label(env_rec(j)))))
     rows = [e for _at, e in sorted(out, key=lambda x: (not x[1].active, -x[0]))
             if (facility is None or e.facility == facility) and (e.active or not active_only)]

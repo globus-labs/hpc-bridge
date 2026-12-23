@@ -84,7 +84,11 @@ from .cost import (
     _block_nodes,
     _settle_billing,
     _total_session_spend,
+    accrue,
+    clock_of,
+    end_block,
     node_hours,
+    start_clock,
 )
 from .facility.remote import BLOCK_MAX as _BLOCK_MAX  # the block-request numbers `_fresh_block` draws
 from .facility.remote import block_number as _block_number
@@ -341,13 +345,24 @@ def _carry_behind(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
         return
     blk = rt.block
     if blk.behind_until is not None:
-        rt.spend_accrued += node_hours(max(0.0, blk.behind_until - rt.warm_since), _block_nodes(rt, app))
+        accrue(rt, app, node_hours(max(0.0, blk.behind_until - rt.warm_since), _block_nodes(rt, app)))
     else:
         app.left_behind.append(LeftBehind(since=rt.warm_since, nodes=_block_nodes(rt, app),
                                           work=list(blk.behind_held), idle=_idle_window(app),
                                           endpoint_id=app.state.endpoint_id, job=blk.job, scheduler=scheduler_of(app),
-                                          no_stop=not facility_caps(app).can_cancel_blocks))
+                                          no_stop=not facility_caps(app).can_cancel_blocks,
+                                          reservation=blk.reservation))
+        blk.reservation = None   # its ledger row goes with that record: only its end ends it (`_bank_behind`)
     rt.warm_since = None
+
+def _bank_behind(app: AppCtx, b: LeftBehind, until: float, how: str) -> None:
+    """The end of a block let go of while D9's clock ran on it (`AppCtx.left_behind`): its hours to `until` go to the
+    session's spend and to its ledger row's clock, which ends `how` (`BlockClock.ended`)."""
+    hours = node_hours(max(0.0, until - b.since), b.nodes)
+    app.released_spend += hours
+    if (clock := clock_of(app, b.reservation)) is not None:
+        clock.hours += hours
+        clock.ended = clock.ended or how
 
 def _settle_left_behind(app: AppCtx) -> None:
     """End the clocks of the blocks let go of while D9's ran on them (`AppCtx.left_behind`), on the same evidence D9
@@ -361,8 +376,7 @@ def _settle_left_behind(app: AppCtx) -> None:
             kept.append(b)
             continue
         ended = _work_ended_by(b.work, now)
-        until = ended + b.idle + _RELEASE_BOUND_S if b.idle else ended
-        app.released_spend += node_hours(max(0.0, until - b.since), b.nodes)
+        _bank_behind(app, b, ended + b.idle + _RELEASE_BOUND_S if b.idle else ended, "left")
     app.left_behind = kept
 
 def _end_left_behind(app: AppCtx, eid: str | None) -> None:
@@ -372,7 +386,7 @@ def _end_left_behind(app: AppCtx, eid: str | None) -> None:
     now, kept = time.monotonic(), []
     for b in app.left_behind:
         if b.endpoint_id == eid:
-            app.released_spend += node_hours(max(0.0, now - b.since), b.nodes)
+            _bank_behind(app, b, now, "released")
         else:
             kept.append(b)
     app.left_behind = kept
@@ -888,6 +902,7 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     for name, rt in app.shapes.items():
         if bank:
             _bank_warm_interval(rt, app, until=untils.get(name))
+        end_block(rt, app, "left", queued=_check_queued(rt))   # (one a stop released or a leave let go of says so)
         _retire_runner(app, rt)  # its checks stay with the endpoint: a re-bind to it keeps them
         app.released_spend += rt.spend_accrued   # still the session's: _total_session_spend counts it
     app.shapes.clear()
@@ -1039,6 +1054,7 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
     lived, not now), forget its warmth, and require a fresh acknowledgement for the next block. `kicked`: the reap
     was found by a check that may already have asked for a new block."""
     _bank_warm_interval(rt, app, until=released_at)
+    end_block(rt, app, "gone")
     if rt.pilots is not None:  # that block's pilot is gone with it: never named as still in the queue
         rt.pilots = rt.pilots.without({rt.pilots.subject, rt.block.job})
     rt.block = Block()   # with no cold clock of its own yet: never the gone block's
@@ -1275,7 +1291,8 @@ async def _require_login(app: AppCtx) -> None:
 
 
 async def _provision(
-    app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False
+    app: AppCtx, shape: str, *, force_canary: bool = False, confirm_spend: bool = False,
+    reservation: str | None = None,
 ) -> ProvisionResult:
     """Provision/probe under the session profile and update the spend clock. Returns the
     block state. 'warm' means a WORKER answered a canary — not merely that the manager is
@@ -1290,6 +1307,9 @@ async def _provision(
     A bound facility whose configuration connect dropped (`AppCtx.dropped_binding`) is never bootstrapped: refused
     first, before any spend or state changes — ensure_endpoint_up and run_shell would otherwise run that config
     again.
+
+    `reservation`: the ledger row this call's yes reserved for the block (governance.block_admission) — taken where the
+    yes is recorded, by the block it confirms and no other (`start_clock`); the caller drops one not taken.
 
     The answers that only state terms (needs_confirmation, needs_account) need no Globus login; past them, with none
     stored, it raises LoginNeededError (`_require_login`) before anything reaches Globus or a yes is recorded."""
@@ -1329,6 +1349,7 @@ async def _provision(
         kicked_up = (rt.reap.kicked and rt.last_canary is not None and rt.last_canary.ok
                      and (rt.switch.reap_terms is None or rt.switch.reap_terms == block_key(app, rt)))
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
+        start_clock(rt, app, reservation)
         rt.reap, rt.switch = Reap(), Switch()
         rt.resized = None
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
@@ -1780,6 +1801,7 @@ def _void_request(app: AppCtx, rt: ShapeRuntime, cause: str, by_scheduler: bool)
                              size=size_key(app, uec),  # what it held too: the same terms are refused again
                              walltime=uec.get("walltime"))
     rt.spend_confirmed = False
+    end_block(rt, app, "refused")
     rt.block = Block()
     _forget_presumed(rt)
     _check_resolved(app, rt)
@@ -2956,6 +2978,7 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     _prune_left(app, now)
     found = _resolve_left(app, shape, rt, now, how)
     if found is None:
+        end_block(rt, app, "left")
         return None
     left, billed = found
     if rt.block.since is not None:  # the confirmed block: stop its clock where a drop would (now, or its presumed end)
@@ -2969,10 +2992,11 @@ def _leave_block(app: AppCtx, shape: str, rt: ShapeRuntime, *, how: str, remembe
     start = billed if billed is None or mark is None else max(billed, mark)
     counted = billed
     if left.until is not None and start is not None and left.until > start:
-        rt.spend_accrued += node_hours(left.until - start, _block_nodes(rt, app))
+        accrue(rt, app, node_hours(left.until - start, _block_nodes(rt, app)))
         counted = left.until
     if key is not None and counted is not None:
         app.billed_to[key] = counted if mark is None else max(mark, counted)
+    end_block(rt, app, "left", queued=left.check_queued or left.kind == "held")
     if remember:  # an SSH switch is banked the same way, but never named: a stop there cancels it
         _remember_left(app, left)
     return left
@@ -3095,14 +3119,14 @@ async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     async with app.lock:
         return _drop_compute_shape_locked(app, released=released)
 
-def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
+def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True, job: str | None = None) -> float:
     """_drop_compute_shape for a caller that already holds app.lock — a stop that must check what holds the block and
     drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
     that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
     after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
     ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant) — and
     kept in `AppCtx.ssh_left`, for a re-bind, a stop of another facility and a refusal to name: one nothing was seen of
-    yet, too (it was asked for, and may come up)."""
+    yet, too (it was asked for, and may come up). `job`: the one job the stop's release cancelled, if it was one."""
     compute = app.shapes.get(DEFAULT_SHAPE)
     if compute is not None and not released:
         asked = SshLeft(up=False) if _billable(compute) and compute.spend_confirmed else None
@@ -3117,6 +3141,7 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
         return 0.0
     # stop the spend clock — at the presumed release if the block idled out or hit its walltime long ago
     _bank_warm_interval(compute, app, until=until)
+    end_block(compute, app, "released", job=job)   # (one `_leave_block` let go of above has said "left")
     _retire_runner(app, compute)  # its checks still queued stay with the endpoint, for the stop that follows
     app.released_spend += compute.spend_accrued  # still part of the session: _total_session_spend counts it
     return compute.spend_accrued

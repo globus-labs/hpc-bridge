@@ -115,15 +115,14 @@ def block_terms(app: AppCtx, rt: ShapeRuntime, *, named: Collection[str] = ()) -
     nodes = _block_nodes(rt, app) if "nodes_per_block" in sent else None  # not sent: the facility's own size
     walltime = str(uec["walltime"]) if "walltime" in sent else None
     walltime_source: WalltimeSource | None = (chosen("walltime") or "default") if walltime is not None else None
-    secs = _parse_hhmmss(walltime)
     size, shape = block_size(app, uec, sent)
     # a node count or walltime the facility's own scheduler_options set stands over the config's (parsl writes its own
     # first: resources.options_size): the terms count the larger; a walltime set there that cannot be read leaves the
     # most it can bill not known
     if nodes is not None:
         nodes = max(nodes, size.nodes)
-    if size.walltime_s is not None and (size.walltime_s == 0 or size.walltime_s > secs):
-        secs = size.walltime_s
+    secs = block_wall_s(uec, size, sent)
+    if secs != _parse_hhmmss(walltime):
         walltime = _hhmmss(secs) if secs else None
         walltime_source = "default" if secs else None   # the facility's own line (walltime= is refused over it)
     # the most it can bill runs past the walltime by the charge allowance (a facility may bill a job past it), in the
@@ -192,6 +191,36 @@ def cost_line(app: AppCtx, cost: tuple[float, str] | None, shape: PartitionShape
     if units is not None and name:
         cost, charge_unit = resources.in_units(cost, name, units.billing_per_unit), name
     return CostLine(cost[0], charge_unit, cost[1])
+
+
+def own_unit(app: AppCtx, unit: str, shape: PartitionShape | None) -> tuple[str, float]:
+    """The unit the allocation counts a block or job on partition `shape` in, as `cost_line` names it, and how many of
+    them one `unit` of an envelope's is: Delta's GPU-hours, a thousandth of a billing unit each; Anvil's SU, one. An
+    envelope in node-hours, or a partition whose charge weights are not known, is in its own (`billing_cost`)."""
+    if unit != resources.BILLING_UNITS or shape is None or not shape.billing:
+        return unit, 1.0
+    units = facility_meta(app).allocation_units
+    if units is None:
+        return app.charge_unit or unit, 1.0
+    name = units.unit_for(shape)
+    return (name, 1.0 / units.billing_per_unit) if name else (unit, 1.0)
+
+
+def own_columns(app: AppCtx, unit: str, partition: str | None) -> dict[str, Any]:
+    """`own_unit` as a ledger row keeps it (`own_unit`, `own_rate`), from the terms its yes was given on: so what the
+    row bills is said in its allocation's unit for as long as it bills, whatever facility is bound by then. {}: that is
+    the envelope's own unit."""
+    name, per = own_unit(app, unit, resources.shape_of(facility_meta(app).partitions, partition))
+    return {} if name == unit else {"own_unit": name, "own_rate": per}
+
+
+def block_wall_s(uec: Mapping[str, Any], size: resources.Size, sent: Collection[str]) -> int:
+    """How long a block of config `uec` may run, in seconds, as its terms say it: its walltime where the facility takes
+    one (`sent`: `wire_keys`) — or a longer one its own scheduler_options set; 0: not known."""
+    secs = _parse_hhmmss(uec.get("walltime")) if "walltime" in sent else 0
+    if size.walltime_s is not None and (size.walltime_s == 0 or size.walltime_s > secs):
+        return size.walltime_s
+    return secs
 
 
 def billing_cost(worst: float, unit: str, basis: str, shape: PartitionShape | None) -> tuple[float, str] | None:

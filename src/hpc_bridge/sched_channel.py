@@ -14,7 +14,7 @@ the scheduler commands sent over it, the facility's directives, and pricing (con
 - **What the scheduler states**: a job's request, read back (`_read_requests`); the facility's own directives
   (`facility_directives`); the cluster's local time for a `--deadline` (`local_time_sh`).
 - **Pricing**: THE rate of a job hpc-bridge did not cost itself (`held_rate`), a compute block's worst case
-  (`_priced`, `_cheaper_blocks`, `_allowed_blocks`), and the figures every answer prints (`fig`, `fig_up`,
+  (`_priced`, `_allowed_blocks`), and the figures every answer prints (`fig`, `fig_up`,
   `fig_down`), never below what can bill.
 
 It imports neither `governance` nor `sched_jobs`: both are built on it.
@@ -1307,41 +1307,6 @@ def _priced(app: AppCtx, uec: dict[str, Any], wall: float) -> _Price | None:
     rate, unit, _per = got
     min_h = sh.min_charge_h if sh is not None else None
     return _Price(size, rate, unit, min_h, rate * resources.billed_hours(wall, min_h))
-
-
-def _cheaper_blocks(app: AppCtx, e: dict[str, Any], uec: dict[str, Any], p: _Price, wall: float, *,
-                    left: float) -> list[str]:
-    """The smaller blocks to name as ways out for a block over what an envelope has `left`: fewer nodes (more than one
-    asked), fewer cores (a slice of more than one), a slice on a per-core partition the envelope allows (a whole
-    node). Each is priced at its smallest — one node, one core — as admission prices it (`_priced`), and named only
-    when that fits what is left, in the envelope's unit, and the facility takes it as ensure_endpoint_up checks a size
-    (`terms.size_refusal`): a named way out is one that admits (review round 2: "fewer nodes" had been named where one
-    node did not fit, and a slice on PBS, which bills a whole node-hour). None fits: only waiting is named."""
-    from .terms import size_refusal
-
-    size = p.size
-    tries: list[tuple[str, dict[str, Any]]] = []   # (its words, what it changes: None clears a key)
-    if size.nodes > 1:
-        tries.append(("for a block of fewer nodes", {resources.NODES: 1}))
-    elif size.whole_node is False and (size.cores or 0) > 1:
-        tries.append(("for a slice of fewer cores", {resources.CORES: 1}))
-    allowed = json.loads(e.get("partitions") or "[]")
-    here = uec.get("partition")
-    for part in facility_meta(app).partitions:
-        if part.kind == "per_core" and (not allowed or part.name in allowed) and (
-                size.whole_node is not False or part.name != here):
-            tries.append((f"for a slice on per-core partition {part.name!r}",   # with its own default memory
-                          {"partition": part.name, resources.NODES: 1, resources.CORES: 1, resources.WHOLE: False,
-                           resources.MEM: None}))
-    out = []
-    for words, change in tries:
-        after = {k: v for k, v in {**uec, **change}.items() if v is not None}
-        q = _priced(app, after, wall)
-        if q is None or q.unit != p.unit or q.worst > left + 1e-9:
-            continue
-        if size_refusal(app, after, {k: v for k, v in change.items() if k != "partition"}, set(change)) is None:
-            out.append(words)
-    return out
 
 
 def _allowed_blocks(e: dict[str, Any], uec: dict[str, Any], size: resources.Size) -> list[str]:

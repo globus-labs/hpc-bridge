@@ -160,7 +160,6 @@ from .cost import (  # noqa: F401 - re-exported
     _settle_billing,
     _total_session_spend,
     spend_unit,
-    with_session_spend,
 )
 from .login import LoginMode
 from .login_gate import (  # noqa: F401 - re-exported for imports
@@ -197,6 +196,7 @@ from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH sche
     _summarize_pilot,
 )
 from .shapes import SHAPES
+from .spend_view import with_session_spend  # noqa: F401 - re-exported
 from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.<name>, not server.<name>
     _ANSWERS,
     _KIND_WORDS,
@@ -701,9 +701,11 @@ async def ensure_endpoint_up(
     with the reason — even one that passes confirm_spend=True — so the user is asked again for the new block.
     A different partition or account is a different block too: the call that changes them answers
     needs_confirmation (saying what becomes of the old block) unless it passes confirm_spend=True itself.
-    Not needed for shape="login" (free). While a budget envelope of this session's is open (submit_job,
-    open_campaign), the block is admitted against it; status="refused", reason "envelope_unit", while a job the meter
-    counts there bills in another unit than the envelope (the notice names it and the ways out).
+    Not needed for shape="login" (free). The yes is the session's budget on that facility and account too: it opens one
+    at the block's worst case, or adds the block's to it where it has no room (`envelope`: its cap, spent and remaining;
+    the question says which). status="refused": reason "envelope_ceiling" where the operator's limit
+    (HPC_BRIDGE_ENVELOPE_MAX) has no room for the block — a shorter or smaller one may fit, a yes changes nothing — and
+    "envelope_unit" while a job counted there bills in another unit than the budget (the notice names the ways out).
 
     The block's size, per node — `cores`, `memory_gb` (GB), `gpus` — and `nodes` ask for what the work needs: a slice of
     a node, not a whole one, unless `whole_node=True` or the partition hands out only whole nodes. With none of them on

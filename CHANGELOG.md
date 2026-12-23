@@ -37,6 +37,31 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Changed
 
+- **Every compute block is in the session's budget** (consolidation Stage 8, PR 1d: step 4 of vault `Planned/One spend
+  system.md`; the user's D1–D4). A block's `confirm_spend=True` opens the session's envelope on that facility and
+  account at that block's worst case, when none is open; a later block that does not fit adds its own worst case to it.
+  The spend question says which, before the yes ("opens this session's budget here at X", "adds up to X …"), and
+  `EndpointStatus.envelope` carries the budget: the one the yes would open (`proposed`), then as it stands. The same on
+  an SSH endpoint and on a facility endpoint, with `HPC_BRIDGE_REACH` on or off. Consent stays per block. What a block's
+  yes opens admits blocks alone: a job or a campaign still asks for its own, and a campaign still raises no cap. A
+  relayed yes never opens or adds to a swarm's envelope.
+  - **`HPC_BRIDGE_ENVELOPE_MAX` now covers interactive blocks.** A block over it is `refused`, `envelope_ceiling`,
+    checked in the ledger transaction that reserves it. Until now a block confirmed with no envelope open was outside it.
+  - **A block that does not fit an open envelope is no longer refused** with smaller blocks named: its yes adds to it.
+  - `cancel` on a block's budget or on its row is refused, naming `stop_endpoint`.
+- **`session_spend` is read from the ledger** (same step; `hpc_bridge.spend_view`). It is what this session's yeses
+  billed on every facility: compute blocks, jobs, campaigns and the swarms its user confirmed here (it had been the
+  compute blocks' alone). `session_spend_unit` is the allocation's own unit where the terms named one ("GPU-hours",
+  "SU"), so it is any unit's name now, no longer one of two. New beside it, left out when there is nothing to say:
+  `session_spend_basis` ("scheduler", "clock", "worst_case") and `session_spend_other` (what was billed in other units:
+  never added). A running row counts the larger of the scheduler's reading and its clock. With no ledger, or one that
+  cannot be read, it is the in-memory clock's figure, as before. The plugin's display shows any such unit.
+- **A stop reads one list of what can still bill** (step 5; `hpc_bridge.live_work`): the ledger's live rows, by kind, for
+  the stop's and the teardown's question, a stop with nothing bound, and what an answer names on other facilities. The
+  answers are the same (`jobs=`, `campaigns=`, `swarms=`). The question now names the session's own compute block as it
+  stands and says the stop releases it (it had said `cold` with a block up).
+- **New ledger columns** (added in place, no migration): `envelope.opened_for`; `job.clock_h`, `clock_at`, `own_unit`,
+  `own_rate`, `cap_added`.
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.
@@ -191,6 +216,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A block no worker ever answered on is charged what it ran** (Stage 8): its reservation is linked to the job its stop
+  cancelled, so the accounting settles it. It had been charged its whole worst case.
 - **A stop soon after a block was cancelled from outside no longer says `down` too early** (vault `Modules/batch.md`,
   `stopping.md`). When a block ends under a batch (an admin's scancel, a preemption), its rows out are settled `lost` on
   the scheduler's word, but the endpoint counts them for about two minutes more and can start a billed block for them.

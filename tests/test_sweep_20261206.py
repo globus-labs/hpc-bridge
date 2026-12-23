@@ -568,7 +568,8 @@ def test_r2_fs2_a_live_sessions_block_is_another_sessions_never_an_earlier_ones(
 async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(world, monkeypatch):  # noqa: F811
     """Red on 0333b2a (review probe test_relink_to_a_closed_envelopes_reservation_hides_the_block): E1's block (its
     reservation linked to job 1) ended with E1 (cancel abort) and an idle release; block 2 (16/h) came up with no
-    envelope admitting it, and E2's first reading moved E1's reservation onto it — E2 counted nothing of it."""
+    envelope admitting it, and E2's first reading moved E1's reservation onto it — E2 counted nothing of it. Its own
+    yes reserves it now (the one spend system, step 4), in a budget of its own: it is that reservation's, once."""
     from hpc_bridge import warmth
 
     e1, rt = await _confirmed_in_envelope(world, monkeypatch)
@@ -587,8 +588,8 @@ async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(wo
     await _submit(world.app, command="sleep 60")
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
     st = await server._status(world.app, yes.envelope.envelope_id)
-    assert _pools(world) == [j1]
-    assert any(u.native_id == j2 and u.session_block for u in st.envelope.unledgered), st.envelope.unledgered
+    assert _pools(world) == [j1, j2]
+    assert j2 not in {u.native_id for u in st.envelope.unledgered}, st.envelope.unledgered
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -596,9 +597,11 @@ async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(wo
 async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(world, monkeypatch, linked):  # noqa: F811
     """Red on 0333b2a (review probe test_relink_moves_an_old_reservation_to_a_block_without_its_own, and its unlinked
     form): block 1's reservation (worst 4) — linked to its job, or never linked because no worker answered on it before
-    it went — was taken by block 2, confirmed on an account the envelope does not hold (no reservation of its own:
-    16/h). Every reservation is bound to the block it was made for (`Block.reservation`)."""
-    from hpc_bridge import warmth
+    it went — was taken by block 2, confirmed on an account the envelope does not hold (16/h). Every reservation is
+    bound to the block it was made for (`Block.reservation`): block 2's is its own, in a budget of that account's (the
+    one spend system, step 4)."""
+    from hpc_bridge import batch, warmth
+    from tests.test_batch_phase2a_r1 import _pool_rows
 
     eid, rt = await _confirmed_in_envelope(world, monkeypatch)   # R1: 4
     if linked:
@@ -608,15 +611,18 @@ async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(
         await server._status(world.app, eid)
     warmth._mark_reaped(world.app, rt, "idle-released", None)
     await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main", account="other",
-                                     nodes=4)   # no reservation: the envelope does not hold "other"
+                                     nodes=4)   # the envelope does not hold "other"
     j2 = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=1800, timelimit_min=60, billing=16,
                              account="other")
     rt.spend_confirmed = True
     rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j2, time.monotonic()
-    e = (await server._status(world.app, eid)).envelope
-    assert j2 not in _pools(world), _pools(world)
-    assert any(u.native_id == j2 for u in e.unledgered), e.unledgered
-    assert e.spent + e.committed >= 4 + 16 - 1e-6, (e.spent, e.committed)   # the job, block 2 (and R1 or block 1)
+    await server._status(world.app, eid)
+    first, second = _pool_rows(world.app)
+    assert first["native_id"] != j2 and first["envelope_id"] == eid, first
+    own = (await server._status(world.app, second["envelope_id"])).envelope
+    assert second["envelope_id"] != eid and own.account == "other", own
+    assert batch.ledger_of(world.app).job(second["id"])["native_id"] == j2
+    assert own.spent == pytest.approx(8.0, abs=0.05) and own.spent + own.committed >= 16, own   # 30 min at 16/h
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")

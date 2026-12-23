@@ -66,7 +66,9 @@ None of it is written to disk: `ShapeRuntime` is built only in memory (`warmth._
 preview), and what reaches the ledger and the state files are values read from it (a job id, a time), not the record.
 
 **The session's spend (2026-12-06, decision #8 and its review round 1).** `AppCtx.released_spend` holds the node-hours
-of every block a binding let go, on any binding, and nothing clears it. `AppCtx.billed_block_seen` keeps a block seen
+of every block a binding let go, on any binding, and nothing clears it. `AppCtx.block_clocks` holds the part each block
+with a row in the ledger counted (`BlockClock`, by its reservation's id: hours, whether it was seen up, how it was let
+go), which [[spend_view]] `write_clocks` puts on that row. `AppCtx.billed_block_seen` keeps a block seen
 up from ever reading 0. `AppCtx.billed_on` is the set of facilities whose blocks' clocks have started, by
 `facility_key(app)`: the catalog id of the entry connect bound (`AppCtx.bound_entry`, always ONE route's entry — a personal route's id is `<id>-personal`, so its envelopes and spend never mix with the facility route's, [[Facility routes]]; else the machine as typed), else the catalog id the startup pin resolved to
 (`FacilityContext.pinned_machine`, set by [[core]] `Core.start` from `Pin.entry`: HPC_BRIDGE_MACHINE by its id, its

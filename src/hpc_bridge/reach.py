@@ -25,10 +25,11 @@ _SHOWN = 6   # pieces of work named in full; the rest are counted
 def open_work(app: AppCtx) -> tuple[list[str], int]:
     """The reach work still open, each as `<id> (<facility>, <state>)`: the ledger's active batches, jobs, envelopes,
     campaigns and swarms (any facility, as status() lists them: a swarm open or closing is active there, so each is
-    named once — review round 1 of #403, when the swarms were also appended here). Returns the first page of names and
-    how many there are in all. Raises LedgerError."""
+    named once — review round 1 of #403, when the swarms were also appended here). Never a compute block's reservation
+    or the budget its yes opened: that is every session's own path, and an earlier server's block is for
+    hpc_bridge.earlier to name. Returns the first page of names and how many there are in all. Raises LedgerError."""
     batch.ledger_of(app)   # opening it is what raises: NetworkFilesystemError where no ledger can be kept
-    listed = batch.listing(app, active_only=True, limit=batch.LIST_MAX)
+    listed = batch.listing(app, active_only=True, limit=batch.LIST_MAX, blocks=False)
     if listed.phase == "refused":
         raise LedgerError(listed.notice or listed.reason or "the ledger could not be read")
     names = [f"{e.id} ({e.facility or 'facility not recorded'}, {e.state})" for e in listed.entries]

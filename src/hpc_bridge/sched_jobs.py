@@ -37,14 +37,26 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, assert_never
 
-from . import batch, earlier, meter, node_install, queues, resources, row_engine, sched_channel, session_shell, stewards
+from . import (
+    batch,
+    earlier,
+    live_work,
+    meter,
+    node_install,
+    queues,
+    resources,
+    row_engine,
+    sched_channel,
+    session_shell,
+    spend_view,
+    stewards,
+)
 from . import envs as env_mod
 from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, sched_of, scheduler_of
 from .governance import (
     BINDS,
     MAX_CAP,
-    NOT_TICKED,
     RAN_OUT,
     RESERVATIONS,
     UNLISTED_WORDS,
@@ -78,9 +90,11 @@ from .governance import (
     exclusion_refusal,
     find_envelope,
     first_reading,
+    is_block_budget,
     is_past,
     job_info,
     keeps_open,
+    native_words,
     open_envelope,
     own_block_refusal,
     proposal_deadline,
@@ -170,7 +184,7 @@ from .sched_channel import (
     login_refusal_words,
     says_ssh_rides,
 )
-from .terms import billing_cost, cost_line, cost_words
+from .terms import billing_cost, cost_line, cost_words, own_columns
 
 MAX_TASKS = 10_000
 
@@ -1146,7 +1160,8 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
                         # its job.sh asks no rerun (`job_script`): the walltime bound may end it
                         no_requeue=int(asks_no_requeue(scheduler_of(app), spec)),
                         whole_node=1 if spec.whole_node else 0,   # it holds its nodes alone: their GPUs are its own
-                        node_gpus=node_gpus(spec))                # …as many as its partition's entry says a node has
+                        node_gpus=node_gpus(spec),                # …as many as its partition's entry says a node has
+                        **own_columns(app, spec.unit, spec.partition))
     except EnvelopeExhausted as exc:
         if not read.ok and math.isfinite(exc.held) and _fits_at_last_charge(led, e, spec.worst_case):
             # refused ONLY because jobs this call could not read are held at their worst case (#368): busy, the yes
@@ -1343,7 +1358,8 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
         # another facility's job is read by nothing here: its walltime bound (#368)
         end_ran_out(led, [row], sched_channel._now())
         info = job_info(row, app)
-        note = f"{ident} ({row.get('native_id') or 'not submitted'}): {info.state}"
+        note = (f"{ident} ({'a compute block, ' if row['source'] == 'pool_block' else ''}{native_words(row)}): "
+                f"{info.state}")
         if info.state == "ENDED" and info.meter_source == RAN_OUT:   # (`end_ran_out`): held, never "more" (#368)
             note = (f"{ident} ({row.get('native_id')}) has ended (unconfirmed): it was "
                     f"{_last_read(_seen_at(row), sched_channel._now())} as running, and its time limit has run out "
@@ -1666,6 +1682,13 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     else:
         return CancelResult(id=str(ident), status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"{ident!r} is no job or envelope id")
+    if is_block_budget(env_row) or (JOB_ID.match(ident) and rows[0].get("source") == "pool_block"):
+        # a compute block's reservation, or the budget its yes opened: no job of either is cancelled here
+        whose = "this session's" if env_row.get("approved_by") == app.session_token else "another session's"
+        return CancelResult(id=ident, status="refused", mode=mode, notice=(   # type: ignore[arg-type]
+            f"Nothing was changed: {ident} counts {whose} compute block{'s' if ENV_ID.match(ident) else ''} on "
+            f"{env_row.get('facility')}, and no job. stop_endpoint there releases a compute block, and its budget "
+            "closes with it."))
     if (why := _not_ours_here(app, ident, env_row, rows, mode)) is not None:
         return CancelResult(id=ident, status="refused", mode=mode, notice=why)  # type: ignore[arg-type]
     if ENV_ID.match(ident) and env_row["state"] in ENVELOPE_ADMITTING:
@@ -1815,7 +1838,8 @@ def gate_envelope(app: AppCtx, sub: Submission | None) -> dict[str, Any] | None:
         return None
     try:
         envs = [e for e in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
-                if e.get("approved_by") == app.session_token and float(e["deadline"]) > sched_channel._now()]
+                if e.get("approved_by") == app.session_token and float(e["deadline"]) > sched_channel._now()
+                and not is_block_budget(e)]   # (a compute block's yes opened that: it gates no job)
     except LedgerError:
         return None
     return envs[0] if envs else None
@@ -1938,13 +1962,14 @@ def _adopt_row(app: AppCtx, e: dict[str, Any], job_id: str, native: str, r: _Req
     nothing watches the clock). Under `drain` nothing ends it, and no answer calls its figure a bound
     (`_unlimited_words`, `_adopted_words`). Costed by `_request_rate`, in the envelope's unit (the caller checks it)."""
     horizon = _adopt_horizon(e, r)
-    rate, _unit = _request_rate(app, r)
+    rate, unit = _request_rate(app, r)
     worst, min_h = _worst(app, r, rate, horizon_s=horizon)
     _ledger(app).reserve_job(e["id"], job_id, session=session, worst_case=worst, tasks=r.tasks, nodes=r.nodes,
                              account=r.account, partition=r.partition, source="adopt", native_id=native,
                              state={"RUNNING": "running"}.get(r.state, "held" if r.held else "queued"),
                              scheduler=scheduler_of(app), walltime_s=r.walltime_s or horizon, rate=rate,
-                             min_charge_h=min_h, deadline=None, unheld=1 if r.walltime_s > 0 else 0, **fields)
+                             min_charge_h=min_h, deadline=None, unheld=1 if r.walltime_s > 0 else 0,
+                             **own_columns(app, unit, r.partition), **fields)
     return worst
 
 
@@ -2289,7 +2314,8 @@ async def _adopt_existing(app: AppCtx, native: str, *, req: EnvelopeRequest, con
     e, _orphan = find_envelope(app, None)
     if e is None:
         envs = [x for x in _ledger(app).envelopes(facility=facility_key(app), states=ENVELOPE_ADMITTING)
-                if x.get("approved_by") == app.session_token]
+                if x.get("approved_by") == app.session_token
+                and not is_block_budget(x)]
         e = envs[0] if envs else None
     if e is None:
         return _refused("adopt needs an open envelope of this session: submit_job a job first (its envelope)",
@@ -2363,33 +2389,37 @@ def _facility_of(led: Ledger, j: dict[str, Any], cache: dict[str, str | None]) -
     return cache[eid]
 
 
-async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = True) -> list[dict[str, Any]]:
+async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = True,
+                       blocks: bool = False) -> list[dict[str, Any]]:
     """Every Jobs-mode job of ours that can still bill — any session's, a dead server's included, an adopted one
     too — on ANY facility (review B6): this facility's read fresh by the meter when a login channel is bound (its open
     hand submits adopted first, with `reconcile`); every other's, the ledger's last view, bounded by its deadline and
     walltime only where the scheduler enforces the deadline. `fresh=False`: no meter read, this facility's jobs judged
     as every other's (a teardown: it reads once it has claimed its endpoint, whose login-node ops own the channel).
-    Compute blocks are not here: the stop releases those."""
+    Compute blocks are not here: the stop releases those — and their budget alone is no reason to read the scheduler,
+    unless `blocks` (a stop's last read: what it released is settled by what the accounting says it ran)."""
     led = _ledger(app)
     fac = facility_key(app)
     here = fresh and app.state.endpoint_id is not None and _can_reach(app)
     if here:
         if reconcile:
             await reconcile_pending(app, budget_s=30.0)
-        ids = [e["id"] for e in led.envelopes(facility=fac) if any(j.get("state") in JOB_LIVE
-                                                                   for j in led.jobs(envelope_id=e["id"]))]
+        ids = [e["id"] for e in led.envelopes(facility=fac)
+               if any(j.get("source") != "pool_block" or (blocks and j.get("native_id"))
+                      for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))]
         if ids:
             await tick(app, envelope_ids=ids)
     now = sched_channel._now()
     cache: dict[str, str | None] = {}
     out = []
-    live = led.jobs(states=JOB_LIVE)
-    end_ran_out(led, live, now)   # one last read running whose walltime has run out since bills nothing more (#368)
+    work = live_work.read(app)
+    live = work.jobs   # (a campaign's and a swarm's the stop asks about by their own kind; a block's it releases)
+    # one last read running whose walltime has run out since bills nothing more (#368); nor does a block let go of a
+    # walltime ago, read or not
+    end_ran_out(led, [*live, *work.blocks], now)
     for j in live:
         if j.get("state") not in JOB_LIVE:
             continue
-        if j.get("source") in NOT_TICKED:   # a block's, a campaign's, a swarm's: the stop asks about or releases those
-            continue                        # itself
         if here and _facility_of(led, j, cache) == fac:
             out.append(j)
             continue
@@ -2686,7 +2716,9 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     Another facility's jobs are not this stop's: named in `jobs_elsewhere` as still counted, they never keep it from
     `down` (`_said_elsewhere`, #368) — a job of this facility on a facility endpoint, which no cancel reaches either,
     still does. `notes`: what the adoptions said — never thrown away."""
-    still = await billing_jobs(app)   # always read again: a job admitted while the stop ran is one that can bill
+    spend_view.write_clocks(app)   # the block just released: its row says so, and names its job, before the read
+    # always read again: a job admitted while the stop ran is one that can bill
+    still = await billing_jobs(app, blocks=True)
     still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     away = elsewhere(app, still)   # another facility's: named and counted, never this stop's to end or say (#368)
     still = [j for j in still if j not in away]

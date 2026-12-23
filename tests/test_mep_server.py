@@ -372,7 +372,7 @@ async def test_warm_billed_block_explains_a_zero_spend(monkeypatch):
     app = _app()
     await _connect(app, monkeypatch)
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "up" and "no charge factor is configured" in res.notice and "not a free tier" in res.notice
+    assert res.status == "up" and "session_spend counts node-hours" in res.notice and "not a free tier" in res.notice
 
 
 async def test_persistent_resource_conflict_escalates_to_down(monkeypatch):

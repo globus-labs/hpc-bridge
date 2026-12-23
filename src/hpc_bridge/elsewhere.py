@@ -15,8 +15,7 @@ from __future__ import annotations
 
 import time
 
-from . import batch, calls, earlier, swarm_sched, warmth
-from . import pool as poolmode
+from . import batch, calls, earlier, live_work, warmth
 from .context import DEFAULT_SHAPE, AppCtx, facility_key
 from .models import Elsewhere, EndpointStatus
 
@@ -33,9 +32,9 @@ def _may_start_one(app: AppCtx, eid: str | None) -> bool:
                                 or batch.unknown_note(app) is not None)
 
 
-def _held(app: AppCtx) -> Elsewhere | None:
+def _held(app: AppCtx, work: live_work.LiveWork) -> Elsewhere | None:
     """What the facility `app` is on has up or running, as this process last knew it, and as the ledger has it for what
-    another server or conversation left there; None when nothing."""
+    another server or conversation left there (`work`); None when nothing."""
     now = time.monotonic()
     key = facility_key(app)
     stop = f"stop_endpoint(facility={key!r})"
@@ -58,9 +57,9 @@ def _held(app: AppCtx) -> Elsewhere | None:
     commands = len(warmth._live_task_handles(app, DEFAULT_SHAPE))
     commands += sum(r.inflight for r in ([rt] if rt is not None else []) + warmth._released_waiting(app))
     batches = batch.at_work(app)
-    campaigns = [str(c["id"]) for c in poolmode.live(app)] if batch.ledger_if_any(app) is not None else []
+    campaigns = [str(c["id"]) for c in work.campaigns_on(eid)]
     before = earlier.left_here(app)
-    swarms = [str(r["id"]) for r in swarm_sched.live(app) if eid is not None and r.get("endpoint_id") == eid]
+    swarms = [str(r["id"]) for r in work.swarms_on(eid)]
     if state == "cold" and not (before or commands or batches or campaigns or swarms):
         return None
     return Elsewhere(facility=key, endpoint_id=eid, block_state=state, block_job_id=job, earlier_blocks=before,
@@ -70,7 +69,9 @@ def _held(app: AppCtx) -> Elsewhere | None:
 
 def held(app: AppCtx) -> list[Elsewhere]:
     """What each other facility of the session has up or running (those with nothing are left out)."""
-    return [h for view in others(app) if (h := _held(view)) is not None]
+    away = others(app)
+    work = live_work.seen(app) if away else live_work.LiveWork()   # one look at the ledger, for all of them
+    return [h for view in away if (h := _held(view, work)) is not None]
 
 
 def _words(h: Elsewhere) -> str:
