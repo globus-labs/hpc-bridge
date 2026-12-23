@@ -618,6 +618,32 @@ def test_a_path_the_node_may_not_write_is_refused_and_nothing_runs(tmp_path, ask
     assert not list(away.iterdir()) and not (tmp_path / "not-there").exists() and (job / "there").read_text() == "mine"
 
 
+def _wound_down(n: cp.Node) -> None:
+    n.deadline = time.time() - 1
+    n.tick()
+    assert n.winding is not None and not n.stopped
+
+
+@pytest.mark.parametrize(("kw", "then"), [({"lead_only": True}, lambda n: None), ({}, cp.Node.stop_now),
+                                          ({}, _wound_down)], ids=["no-shell", "stopped", "winding-down"])
+def test_a_run_the_node_takes_no_more_of_makes_no_directory_for_its_file(tmp_path, kw, then):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    n = _node(tmp_path, scratch=str(root), **kw)
+    then(n)
+    got = _asked(n, "echo x", str(root / "batches" / "b1" / "chunk"))
+    assert got == _asked(n, "echo x", None) and got["refused"] and got["refused"] != "result_path"
+    assert not list(root.iterdir()) and not n.commands
+
+
+@pytest.mark.parametrize("then", [cp.Node.stop_now, _wound_down], ids=["stopped", "winding-down"])
+def test_a_node_that_stops_as_a_runs_path_is_looked_at_still_refuses_it(tmp_path, monkeypatch, then):
+    n = _node(tmp_path)
+    real = n._place
+    monkeypatch.setattr(n, "_place", lambda *a: (real(*a), then(n))[0])
+    assert "refused" in _asked(n, "echo x", "out/r") and not n.commands
+
+
 def test_a_file_is_one_commands(tmp_path):
     """A path another command is to write is taken, its stderr's too; the same request again is the same command."""
     n = _node(tmp_path)

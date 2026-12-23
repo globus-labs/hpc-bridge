@@ -831,6 +831,9 @@ class Node:
                 return self._poll(str(args.get("ticket")), float(args.get("wait_s") or 0))
             place = None
             if action == "run" and args.get("result") is not None:   # its path looked at outside the lock too
+                no = self._no_run()   # first: `_place` makes directories (`_act` looks again, with the lock held)
+                if no is not None:
+                    return no
                 place = self._place(args["result"], args.get("separate") is True)
             with self._lock:
                 got = self._act(str(action), args, place)
@@ -872,6 +875,14 @@ class Node:
             raise ValueError(f"session {s!r} is not a plain name (letters, digits, - and _; at most 64)")
         return s
 
+    def _no_run(self) -> dict[str, Any] | None:
+        """Why this node runs no command at all: it has no shell, or it is stopping. None: it does."""
+        if not self.shell:
+            return {"refused": "lead_only"}
+        if self.stopped or self.winding is not None:
+            return {"refused": "this counterpart is stopping: no new command"}
+        return None
+
     def _act(self, action: str, a: dict[str, Any], place: Place | str | None = None) -> dict[str, Any]:
         if action == "status":
             return self.status()
@@ -881,10 +892,9 @@ class Node:
             self.last_heard = self.clock()          # its own clock: never the caller's times
             return {"lease_until": self.last_heard + self.dead_man_s}   # its count: `_unlocked`, with the lock released
         if action == "run":
-            if not self.shell:
-                return {"refused": "lead_only"}
-            if self.stopped or self.winding is not None:
-                return {"refused": "this counterpart is stopping: no new command"}
+            no = self._no_run()
+            if no is not None:
+                return no
             session, command = self._session_of(a), a.get("command")
             if session is None or not isinstance(command, str) or not command.strip():
                 return {"refused": "run needs a session and a command"}

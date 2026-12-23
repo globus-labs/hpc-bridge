@@ -1060,6 +1060,19 @@ async def test_a_file_the_node_could_not_write_is_unread_with_the_nodes_own_reas
     assert err.value.why == "ENOSPC" and login.sent == []
 
 
+async def test_a_size_no_node_program_says_is_unread_and_no_task_is_sent(tmp_path, login, monkeypatch):
+    """`result_file` reads as many bytes as it is told, and -2 would be the whole file, whatever is there."""
+    from hpc_bridge import counterpart, node_install
+
+    monkeypatch.setattr(counterpart, "RESULT_MAX_BYTES", 5)
+    kept = _kept(tmp_path / "r", b"rows\n")
+    for size in (-2, -1, 6, 5.0, "5", True, None):
+        with pytest.raises(node_install.ResultUnread) as err:
+            await node_install.read_result(object(), {**kept, "size": size})
+        assert (err.value.why, login.sent) == ("size", []), size
+    assert await node_install.read_result(object(), kept) == "rows\n"       # the most a node keeps is read
+
+
 async def test_a_file_the_login_node_does_not_see_yet_is_waited_for(tmp_path, login, monkeypatch):
     """A shared filesystem shows a node's new file to the login node a little later."""
     from hpc_bridge import node_install

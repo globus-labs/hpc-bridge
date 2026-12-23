@@ -360,8 +360,8 @@ def shell_command(command: str, session: session_shell.Session,
 
 class ResultUnread(Exception):
     """A command's result file not read: `why` is the errno's name the node program or the login node met (a full
-    disk: ENOSPC), the node's `outside` or `exists` (counterpart.keep_output), or `differs`: what is there is not what
-    the node wrote."""
+    disk: ENOSPC), the node's `outside` or `exists` (counterpart.keep_output), `size`: the answer's size is none a node
+    program keeps, or `differs`: what is there is not what the node wrote."""
 
     def __init__(self, path: str, why: str) -> None:
         super().__init__(f"the result file {path} could not be read: {why}")
@@ -402,15 +402,18 @@ async def read_result(app: AppCtx, kept: Mapping[str, Any]) -> str:
     """The text of a file a node program kept a command's output in, as its `poll` says it (`kept`: the answer's
     `result` or `stderr_result`; one marked `truncated` is the output's end), over the free login shape. One marked
     `open` is the output up to when the file was written: processes the command left in the background could still write
-    more, which is in no file. ResultUnread where it was not kept, or is not there as the node said; or what the task
-    raised, or a TimeoutError."""
-    from . import warmth
+    more, which is in no file. ResultUnread where it was not kept, or is not there as the node said, or (nothing sent)
+    where the size it says is not a whole number from 0 to RESULT_MAX_BYTES; or what the task raised, or a
+    TimeoutError."""
+    from . import counterpart, warmth
 
     path = str(kept["path"])
     if kept.get("error"):
         raise ResultUnread(path, str(kept["error"]))
-    fut = warmth._runner_for(app, "login").submit_function(result_file, path, int(kept["size"]), str(kept["sha256"]),
-                                                           RESULT_SEEN_S)
+    size = kept.get("size")   # a node's word, and `result_file` reads that much into the login node's memory
+    if type(size) is not int or not 0 <= size <= counterpart.RESULT_MAX_BYTES:
+        raise ResultUnread(path, "size")
+    fut = warmth._runner_for(app, "login").submit_function(result_file, path, size, str(kept["sha256"]), RESULT_SEEN_S)
     got = await asyncio.to_thread(fut.result, RESULT_SEEN_S + RESULT_READ_S)
     if "gz" not in got:
         raise ResultUnread(path, str(got.get("error")))
