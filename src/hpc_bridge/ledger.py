@@ -72,7 +72,13 @@ class LedgerError(RuntimeError):
     """The ledger cannot be used here."""
 
 
-class NetworkFilesystemError(LedgerError):
+class NoLedgerHere(LedgerError):
+    """No ledger can be kept in the state dir — it is on a network filesystem, or cannot be written — and none is there:
+    nothing was ever recorded in it. (One that is there and will not open is a LedgerError: what it holds is not
+    known.)"""
+
+
+class NetworkFilesystemError(NoLedgerHere):
     """The state dir is on a network filesystem."""
 
 
@@ -249,6 +255,12 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     c.execute("update job set cap_added = ? where id = ?", (kept, job_id))   # (a later reading may lower it again)
     c.execute("update envelope set cap = ? where id = ?",
               (max(envelope_hold(c, r["envelope_id"])[0], cap - (added - kept)), r["envelope_id"]))
+
+
+def _whole_cap(c: sqlite3.Connection, envelope_id: str) -> None:
+    """Inside the caller's transaction: the user named this envelope's cap itself, so what its blocks' yeses had added
+    (`cap_added`) is part of that figure, and no block's end takes it back out."""
+    c.execute("update job set cap_added = null where envelope_id = ?", (envelope_id,))
 
 
 def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
@@ -1014,7 +1026,27 @@ class Ledger:
     # -- opening ---------------------------------------------------------------------------------------------------
     @classmethod
     def open(cls, state_dir: Path | str | None = None) -> Ledger:
+        """The state dir's ledger, made when there is none. Raises NoLedgerHere where none can be made, LedgerError
+        where the one there cannot be used."""
         base = Path(state_dir) if state_dir is not None else _state_dir()
+        try:
+            return cls._open(base)
+        except sqlite3.Error as exc:
+            busy = "locked" in str(exc).lower()
+            raise (LedgerBusy if busy else LedgerError)(f"hpc-bridge's ledger in {base} did not open: {exc}") from exc
+        except OSError as exc:
+            try:
+                (base / "ledger.sqlite3").stat()
+                err = LedgerError
+            except FileNotFoundError:
+                err = NoLedgerHere
+            except OSError:   # (whether one is there cannot be told)
+                err = LedgerError
+            raise err(f"hpc-bridge's ledger in {base} cannot be opened: {exc.strerror or exc}. Point "
+                      "HPC_BRIDGE_STATE_DIR at a directory you can write.") from exc
+
+    @classmethod
+    def _open(cls, base: Path) -> Ledger:
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         kind = fs_type(base)
         if _network(kind):
@@ -1815,7 +1847,8 @@ class Ledger:
 
     def set_cap(self, envelope_id: str, cap: float, *, ceiling: float | None = None,
                 ceiling_unit: str | None = None) -> None:
-        """The user's yes to a new cap, checked against the ceiling in the same transaction."""
+        """The user's yes to a new cap, checked against the ceiling in the same transaction. That cap is theirs whole:
+        no part of it is a block's any more (`_whole_cap`)."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from envelope where id = ?", (envelope_id,)).fetchone()
             if r is None:
@@ -1824,6 +1857,7 @@ class Ledger:
             _ceiling_check(c, facility=e["facility"], accounts=envelope_accounts(e), cap=cap, unit=str(e["unit"]),
                            ceiling=ceiling, ceiling_unit=ceiling_unit, except_id=envelope_id)
             c.execute("update envelope set cap = ? where id = ?", (float(cap), envelope_id))
+            _whole_cap(c, envelope_id)
 
     def rebind_envelope(self, envelope_id: str, *, session: str, owner: Owner, cap: float | None = None,
                         ceiling: float | None = None, now: float | None = None,
@@ -1846,6 +1880,8 @@ class Ledger:
             c.execute("update envelope set approved_by = ?, approved_at = ?, owner_host = ?, owner_pid = ?, "
                       "owner_start = ?, cap = coalesce(?, cap) where id = ?",
                       (session, at, owner.host, owner.pid, owner.started, cap, envelope_id))
+            if cap is not None:
+                _whole_cap(c, envelope_id)
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, envelope_id, "envelope.rebind", json.dumps({"by": session, "cap": cap})))
 
@@ -1974,6 +2010,22 @@ class Ledger:
             if e["opened_for"] == "block" and others is None:
                 c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ?",
                           (time.time(), reason, e["id"]))
+
+    def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
+        """The scheduler jobs that came of compute block reservation `job_id`, whose block no worker ever named: its row
+        stands for the first, and each other one — a replacement started for a cancelled one — gets a row beside it, so
+        the accounting says what every one billed. `jobs`: row id -> scheduler job, `job_id`'s first. One yes holds one
+        worst case: the rows beside it hold nothing until they are read."""
+        with self._tx(immediate=True) as c:
+            for rid, native in jobs.items():
+                if rid == job_id:
+                    c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
+                              (native, released_at, rid))
+                    continue
+                row = dict(c.execute("select * from job where id = ?", (job_id,)).fetchone())
+                row.update(id=rid, native_id=native, worst_case=0.0, cap_added=None)
+                c.execute(f"insert into job ({', '.join(row)}) values ({', '.join('?' * len(row))})",
+                          tuple(row.values()))
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms

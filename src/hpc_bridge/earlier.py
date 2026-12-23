@@ -57,7 +57,7 @@ from .context import (
     facility_uep,
 )
 from .facility.remote import block_number
-from .ledger import Ledger, NetworkFilesystemError, Owner
+from .ledger import Ledger, NoLedgerHere, Owner
 from .lifecycle import EndpointState
 from .models import EndpointStatus, ShellOutcome
 from .notices.earlier import (
@@ -237,7 +237,7 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
             owner_host=me.host, owner_pid=me.pid, owner_start=me.started, owner_ns=_me_ns(),
             owner_machine=_machine_id(), nodes=_nodes(app, uec))
         rt.unrecorded = None
-    except NetworkFilesystemError as exc:
+    except NoLedgerHere as exc:
         rt.unrecorded = str(exc)   # the ledger cannot live there: nothing can be recorded
         return
     except Exception as exc:  # noqa: BLE001 - a record is never a reason a call fails
@@ -258,7 +258,7 @@ def record_up(app: AppCtx, rt: ShapeRuntime, job: str | None, since: float) -> N
         if not any(r["request"] == req for r in led.open_blocks(eid)):
             record_request(app, rt)
         led.block_up(eid, req, job, at=_wall(since))
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return
     except Exception as exc:  # noqa: BLE001
         _warn("updated", exc)
@@ -270,7 +270,7 @@ def end_endpoint(app: AppCtx, eid: str, how: str) -> None:
     app.earlier.pop(eid, None)
     try:
         _ledger(app).end_blocks(eid, how=how)
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return
     except Exception as exc:  # noqa: BLE001
         _warn("closed", exc)
@@ -286,7 +286,7 @@ def hold_request(app: AppCtx, rt: ShapeRuntime, why: str) -> None:
         return
     try:
         _ledger(app).hold_block(eid, _request(app, rt.user_endpoint_config), why)
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return
     except Exception as exc:  # noqa: BLE001
         _warn("updated", exc)
@@ -299,7 +299,7 @@ def end_request(app: AppCtx, rt: ShapeRuntime, how: str) -> None:
         return
     try:
         _ledger(app).end_blocks(eid, [_request(app, rt.user_endpoint_config)], how=how)
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return
     except Exception as exc:  # noqa: BLE001
         _warn("closed", exc)
@@ -321,7 +321,7 @@ def _records(app: AppCtx, eid: str | None = None) -> tuple[list[dict], str | Non
     try:
         led = _ledger(app)
         rows = led.open_blocks(eid)
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return [], None   # no ledger can live there: nothing was ever recorded
     except Exception as exc:  # noqa: BLE001
         return [], f"{type(exc).__name__}: {exc}"[:300]
@@ -732,11 +732,12 @@ def _note(app: AppCtx, blocks: list[EarlierBlock], uec: dict, *, unread: str | N
 
 
 def _unrecordable(app: AppCtx) -> str | None:
-    """Why no record of billed blocks can be kept here at all — the ledger cannot live in the state dir (a network
-    filesystem) — else None. (A ledger that opens but cannot be read is said as such: `unread_note`.)"""
+    """Why no record of billed blocks can be kept here at all — the state dir is on a network filesystem, or cannot be
+    written (ledger.NoLedgerHere) — else None. (A ledger that opens but cannot be read is said as such:
+    `unread_note`.)"""
     try:
         _ledger(app)
-    except NetworkFilesystemError as exc:
+    except NoLedgerHere as exc:
         return str(exc)
     except Exception:  # noqa: BLE001 - not this note's to say
         return None

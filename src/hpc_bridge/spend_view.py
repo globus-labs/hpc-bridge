@@ -69,10 +69,7 @@ def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: fl
     if _same_block_again(app, led, rid, clock):
         return
     job = clock.job or _job_of(app, rid)
-    if job is None:   # no worker said it: the one job the release cancelled that no other row stands for
-        cut = [j for j in clock.cancelled if not _held_by_another(led, row, j)]
-        job, clock.cancelled = (cut[0], ()) if len(cut) == 1 else (None, tuple(cut))
-    if clock.metered and job and not row.get("native_id") and not _held_by_another(led, row, job):
+    if clock.metered and job and not row.get("native_id") and governance.unclaimed(led, row, [job]):
         led.update_job(rid, native_id=job)   # its block's own scheduler job: the meter reads what it bills
         row["native_id"] = job
     running = clock.seen and clock.ended is None and cost.clock_runs(app, rid)
@@ -94,14 +91,6 @@ def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: fl
 def _job_of(app: AppCtx, rid: str) -> str | None:
     """The scheduler job of the block reservation `rid` stands for, once a worker on it said so."""
     return next((rt.block.job for on in app.views() for rt in on.shapes.values() if rt.block.reservation == rid), None)
-
-
-def _held_by_another(led: Ledger, row: Mapping[str, Any], job: str) -> bool:
-    """Another row stands for scheduler job `job` already: it is counted there, once."""
-    e, base = led.envelope(str(row["envelope_id"])), meter.base_id(job)
-    here = led.envelopes(facility=e["facility"]) if e is not None else []
-    return any(meter.base_id(j["native_id"]) == base for j in led.jobs(envelope_ids=[x["id"] for x in here])
-               if j.get("native_id") and j["id"] != row["id"])
 
 
 def _same_block_again(app: AppCtx, led: Ledger, rid: str, clock: BlockClock) -> bool:
@@ -130,33 +119,47 @@ def _same_block_again(app: AppCtx, led: Ledger, rid: str, clock: BlockClock) -> 
 
 
 def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, now: float) -> None:
-    """The row of a block this session let go of (`BlockClock.ended`):
-    - the scheduler refused it before it ran, a confirmed release found nothing of it to cancel, or nothing was left
-      that could start it: no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
+    """The row of a block this session let go of (`BlockClock.ended`), the first of these that holds:
     - its scheduler job is linked: the accounting settles it — `released_at`, when its hours ended (it may have idled
       out long before anyone looked), bounds how long that is waited for (governance.released_by) and how far the
       accounting's last reading runs on (meter.billed);
-    - the release cancelled several jobs, and nothing says which was its own: its worst case is charged;
-    - no job is known, and it ran: it is charged what its clock says, to the latest it can have lived;
-    - no job is known, and nothing of it was ever seen: it may still be queued, so its hold stands to that bound."""
-    rid = str(row["id"])
-    unlinked = clock.ended == "released" and not row.get("native_id")
-    nothing = clock.ended == "refused" or (unlinked and not clock.cancelled) or (
-        not clock.metered and not clock.queued)
-    if not clock.seen and nothing:
-        led.drop_reservation(rid, reason="no block came of it")
-    elif not clock.seen and unlinked:
-        governance.charge_worst_case(led, row, now, f"its stop cancelled {', '.join(clock.cancelled)}, and nothing "
-                                                    "says which was its own")
-    elif clock.seen and not row.get("native_id"):
+    - a stop has seen everything on its endpoint gone (`BlockClock.gone`), and the releases there cancelled jobs that
+      nothing else counts: they came of it, and the accounting settles each;
+    - it ran: it is charged what its clock says, to the latest it can have lived;
+    - no job of it is left that could start or run (the scheduler refused it, it was never sent, such a stop found
+      nothing of it): no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
+    - else it may still be queued, or run: its hold stands, and this is asked again, until such a stop or that bound."""
+    rid, linked = str(row["id"]), bool(row.get("native_id"))
+    jobs = governance.unclaimed(led, row, clock.cancelled) if clock.gone and not linked else []
+    none_came = clock.gone or clock.ended == "refused" or not (clock.metered or clock.queued)
+    if jobs:
+        governance.link_block_jobs(led, row, jobs, now)
+    elif not linked and clock.seen:
         b = governance.row_billed(led, row, now)
         led.update_job(rid, state="ended", sched_state="ENDED", charged=float(b.amount or 0.0), committed=0.0,
                        meter_source=meter.CLOCK, ended_at=now, clock_at=None,
                        reason="its block was let go of: billed by the session's own clock")
         governance.close_settled(led, {str(row["envelope_id"])}, now)
+    elif not linked and none_came:
+        led.drop_reservation(rid, reason="no block came of it")
     elif row.get("released_at") is None:
         led.update_job(rid, released_at=now if clock.until is None else now - max(0.0, mono - clock.until))
-    clock.settled = True
+    clock.settled = linked or clock.seen or none_came
+
+
+def settle_released(app: AppCtx, endpoint_id: str) -> bool:
+    """A teardown's release is confirmed: nothing is left on `endpoint_id`, and its login node still answers. The rows
+    of the blocks there are settled (`_settle`); True: a block no worker had answered on got its scheduler job only
+    now, so the accounting is still to say what it billed."""
+    unnamed = [rid for rid, c in app.block_clocks.items()
+               if c.endpoint_id == endpoint_id and not c.settled and not c.seen]
+    cost.all_gone(app, endpoint_id)
+    write_clocks(app)
+    try:
+        led = batch.ledger_if_any(app)
+        return led is not None and any((led.job(rid) or {}).get("native_id") for rid in unnamed)
+    except _UNREADABLE:
+        return False
 
 
 # ---- the session's bill ----------------------------------------------------------------------------------------------
@@ -207,12 +210,20 @@ def _my_rows(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
     return led.session_rows(app.session_token, mine)
 
 
+def _one_price(app: AppCtx, billed: list[dict[str, Any]]) -> bool:
+    """May HPC_BRIDGE_CHARGE_FACTOR price these rows? It says what a node-hour costs on ONE facility, in its
+    allocation's units, which are not the scheduler's billing units: it prices all of them or none, so no figure of its
+    is ever added to one the scheduler counted. None, then, once another facility has billed or a row has no hours to
+    price (a job whose rate is not known)."""
+    where = {str(r.get("facility")) for r in billed} | set(app.billed_on)
+    return len(where) <= 1 and all(float(r.get("rate") or 0.0) > 0 for r in billed)
+
+
 def session_bill(app: AppCtx) -> Bill:
     """What the session has billed so far: its ledger rows' billed figures, each in its allocation's own unit, and
-    beside them the hours of any compute block that has no row. With HPC_BRIDGE_CHARGE_FACTOR in force
-    (cost._factor: what a node-hour costs, on the one facility the session has billed on) a block's hours are priced by
-    it instead, as the user set it. The ledger is only read: none is made to answer this, and one that cannot be read
-    leaves the in-memory figure."""
+    beside them the hours of any compute block that has no row. With HPC_BRIDGE_CHARGE_FACTOR in force (`_one_price`)
+    every figure is its node-hours × that instead, as the user set it. The ledger is only read: none is made to answer
+    this, and one that cannot be read leaves the in-memory figure."""
     mono, now = time.monotonic(), sched_channel._now()
     try:
         led = batch.ledger_if_any(app)
@@ -220,13 +231,14 @@ def session_bill(app: AppCtx) -> Bill:
         figures = [(r, governance.row_billed(led, r, now)) for r in rows] if led is not None else []
     except _UNREADABLE:
         rows, figures = [], []
-    bill, factor = Bill(cost.spend_unit(app)), cost._factor(app)
+    factor = cost._factor(app) if _one_price(app, [r for r, b in figures if b.amount]) else None
+    bill = Bill(NODE_HOURS if factor is None else BILLING_UNITS)
     here, newest = facility_key(app), None
     for r, b in figures:
         amount, unit = own_figure(r, float(b.amount or 0.0))
-        rate = float(r.get("rate") or 0.0)
-        if factor is not None and r.get("source") == "pool_block" and rate > 0:
-            amount, unit = float(b.amount or 0.0) / rate * int(r.get("nodes") or 1) * factor, BILLING_UNITS
+        if factor is not None:
+            amount = float(b.amount or 0.0) / float(r.get("rate") or 1.0) * int(r.get("nodes") or 1) * factor
+            unit = BILLING_UNITS
         bill.add(unit, amount, b.basis)  # type: ignore[arg-type]
         if newest is None or r.get("facility") == here or newest[0] != here:
             newest = (r.get("facility"), unit)
@@ -236,7 +248,7 @@ def session_bill(app: AppCtx) -> Bill:
     if not counted and app.billed_block_seen:
         left = max(left, cost.node_hours(cost._MIN_BILLED_S, 1))
     if left * 3600 > 1e-3:   # blocks with no row, by the clock alone
-        bill.add(BILLING_UNITS if factor is not None else NODE_HOURS, cost._priced(app, left), "clock")
+        bill.add(*((NODE_HOURS, left) if factor is None else (BILLING_UNITS, left * factor)), "clock")
     billed = [u for u, a in bill.amounts.items() if a > 0]
     if newest is not None and (newest[1] in billed or not billed):
         bill.unit = newest[1]

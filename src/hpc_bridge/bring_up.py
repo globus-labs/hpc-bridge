@@ -286,9 +286,17 @@ async def _ensure_up_once(
     Client built then would run the SDK's own login on stdin (facility-routes review, 2026-12-08) — on the shape's
     standing state (`_login_status`)."""
     async def one_pass() -> EndpointStatus | _NeedsLogin:
-        return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=confirm_spend, account=account,
-                                     cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes, whole_node=whole_node,
-                                     recheck=recheck, workers=workers, walltime=walltime, agent=agent)
+        # a yes whose block went before it was recorded is admitted again (`_YesUnreserved`); met twice, it is asked
+        # for: no block ever starts on a yes that reserved nothing for it
+        for yes in (confirm_spend, confirm_spend, False):
+            try:
+                return await _ensure_up_pass(app, shape, partition=partition, confirm_spend=yes, account=account,
+                                             cores=cores, memory_gb=memory_gb, gpus=gpus, nodes=nodes,
+                                             whole_node=whole_node, recheck=recheck, workers=workers,
+                                             walltime=walltime, agent=agent)
+            except _YesUnreserved:
+                continue
+        raise AssertionError("unreachable")  # pragma: no cover - a pass with no yes is never unreserved
 
     st = await one_pass()
     if not isinstance(st, _NeedsLogin):
@@ -333,6 +341,12 @@ class _NeedsLogin(NamedTuple):
     applied: _Applied | None
 
 
+class _YesUnreserved(Exception):
+    """This call's yes found its block already confirmed, so it reserved nothing in the budget — and by the time it held
+    the lock that block was gone (its submission refused, a stop): recorded now, it would start a block no budget and no
+    ceiling counts."""
+
+
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
@@ -363,6 +377,7 @@ async def _ensure_up_pass(
             # login to make, an account to name), or what it confirmed turned out not to be what the user saw: it holds
             # nothing, and the budget is as it was (a pass made again reserves once more: one per block)
             governance.drop_block_reservation(app, reserved, "no block was asked for on it")
+        app.block_confirming.discard(reserved)
         await stewards.discard(app, prep)
 
 
@@ -417,6 +432,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
             # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
             raise warmth.WatchMoved
         rt = _shape_runtime(app, shape)
+        if asked.confirmed_already and not rt.spend_confirmed:
+            raise _YesUnreserved
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
@@ -465,6 +482,7 @@ class _Asked(NamedTuple):
     sizing: dict[str, Any]  # resources.requested's, with a derived block's workers ({} on the login shape)
     sizes_named: list[str]  # the size arguments the call gave, by name: a login shape says them ignored
     walltime: str | None    # HH:MM:SS (terms.walltime_arg)
+    confirmed_already: bool = False   # its yes is for a block already confirmed: it reserved nothing (_YesUnreserved)
 
 
 async def _checked_args(
@@ -533,7 +551,9 @@ async def _checked_args(
             return calls._set_nothing(refused)
     named = [a for a, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                             ("whole_node", whole_node)) if v is not None]
-    return _Asked(partition, account, sizing, named, walltime)
+    already = (confirm_spend and shape == DEFAULT_SHAPE and shape not in app.block_reserved
+               and getattr(app.shapes.get(shape), "spend_confirmed", False))
+    return _Asked(partition, account, sizing, named, walltime, already)
 
 
 def _nothing_there(app: AppCtx, notice: str) -> EndpointStatus:

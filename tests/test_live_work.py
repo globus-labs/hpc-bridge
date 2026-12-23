@@ -9,7 +9,7 @@ import typing
 import pytest
 
 from hpc_bridge import batch, live_work, reach, sched_jobs, server
-from hpc_bridge.ledger import Ledger, LedgerError, Owner
+from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerError, Owner
 from hpc_bridge.models import JobInfo
 from tests.test_batch_phase2a import _confirmed, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
@@ -71,6 +71,40 @@ async def test_a_stops_question_covers_the_job_and_names_the_block_it_releases(w
     st = await server._stop_endpoint(app, jobs="cancel")
     assert st.status in ("down", "draining") and "compute" not in app.shapes, st
     assert live_work.read(app).blocks == [], live_work.read(app).blocks
+
+
+async def test_an_open_campaign_is_its_own_kind_beside_a_job_and_the_question_asks_each_once(tmp_path):
+    """A campaign is live by its own record; the reservation that holds its budget is not a job of its own."""
+    from tests.test_campaign_phase3a import _opened, _world
+
+    app = _world(tmp_path).app
+    cid = (await _opened(app)).campaign.campaign_id
+    job = (await _confirmed(app, command="sleep 3600", envelope={"cap": 20})).job.job_id
+    assert [r["source"] for r in batch.ledger_of(app).jobs(states=JOB_LIVE)] == ["campaign", "submit_job"]
+    work = live_work.read(app)
+    assert ([c["id"] for c in work.campaigns], [j["id"] for j in work.jobs]) == ([cid], [job]), work
+    assert (work.swarms, work.blocks) == ([], []), work
+    ask = await server._stop_endpoint(app)
+    assert ask.status == "needs_confirmation" and sorted(ask._asks) == ["campaigns", "jobs"], ask
+    assert ([j.job_id for j in ask.jobs], ask.swarms) == ([job], []), ask
+
+
+async def test_a_swarms_job_is_its_own_kind_beside_a_job_and_the_question_asks_each_once(tmp_path, monkeypatch):
+    """A swarm is live by its own record, once its job is submitted: that job is never asked about as a job too."""
+    from tests.swarm_world import pbs_world
+    from tests.test_swarm_phase2 import _fake_globus
+    from tests.test_swarm_phase3 import _open
+
+    g, w = _fake_globus(monkeypatch), pbs_world(tmp_path)
+    sid = (await _open(w, g)).swarm.swarm_id
+    job = (await _confirmed(w.app, command="sleep 3600", partition="capacity", envelope={"cap": 20})).job.job_id
+    assert [r["source"] for r in batch.ledger_of(w.app).jobs(states=JOB_LIVE)] == ["swarm", "submit_job"]
+    work = live_work.read(w.app)
+    assert ([s["id"] for s in work.swarms], [j["id"] for j in work.jobs]) == ([sid], [job]), work
+    assert (work.campaigns, work.blocks) == ([], []), work
+    ask = await server._stop_endpoint(w.app)
+    assert ask.status == "needs_confirmation" and sorted(ask._asks) == ["jobs", "swarms"], ask
+    assert ([s.swarm_id for s in ask.swarms], [j.job_id for j in ask.jobs]) == ([sid], [job]), ask
 
 
 async def test_a_block_alone_is_never_a_question(world):  # noqa: F811

@@ -394,8 +394,6 @@ def test_a_swarm_cap_is_checked_against_the_reserved_worst_case_and_the_named_ca
 # Review round 2 of 4433b99
 # ======================================================================================================================
 
-# ---- A. a smaller block is named only when it fits what is left -------------------------------------------------------
-
 # ---- B. a config is proven only on the endpoint THIS facility id bootstrapped -----------------------------------------
 
 def test_another_facility_ids_untried_config_on_this_sessions_endpoint_is_not_proven(monkeypatch, tmp_path):

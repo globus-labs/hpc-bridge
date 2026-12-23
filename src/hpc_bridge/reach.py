@@ -16,7 +16,7 @@ import sys
 
 from . import batch
 from .context import AppCtx
-from .ledger import LedgerError, NetworkFilesystemError
+from .ledger import LedgerError, NoLedgerHere
 from .models import EndpointStatus
 
 _SHOWN = 6   # pieces of work named in full; the rest are counted
@@ -28,7 +28,7 @@ def open_work(app: AppCtx) -> tuple[list[str], int]:
     named once — review round 1 of #403, when the swarms were also appended here). Never a compute block's reservation
     or the budget its yes opened: that is every session's own path, and an earlier server's block is for
     hpc_bridge.earlier to name. Returns the first page of names and how many there are in all. Raises LedgerError."""
-    batch.ledger_of(app)   # opening it is what raises: NetworkFilesystemError where no ledger can be kept
+    batch.ledger_of(app)   # opening it is what raises: NoLedgerHere where no ledger can be kept
     listed = batch.listing(app, active_only=True, limit=batch.LIST_MAX, blocks=False)
     if listed.phase == "refused":
         raise LedgerError(listed.notice or listed.reason or "the ledger could not be read")
@@ -44,7 +44,7 @@ def open_work_note(app: AppCtx) -> str:
         return ""
     try:
         names, total = open_work(app)
-    except NetworkFilesystemError:   # no ledger can be kept on this state dir: no reach work was ever recorded
+    except NoLedgerHere:   # no ledger can be kept on this state dir: no reach work was ever recorded
         return ""
     except Exception as exc:  # noqa: BLE001 - never hide spend: an unreadable ledger is said, not taken for empty
         print(f"hpc-bridge: the reach work in the ledger could not be read ({type(exc).__name__}: {exc})",

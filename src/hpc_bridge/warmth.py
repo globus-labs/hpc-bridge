@@ -29,7 +29,7 @@ import secrets
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
@@ -3112,7 +3112,7 @@ def _known_block_job(app: AppCtx, rt: ShapeRuntime | None) -> tuple[str | None, 
             return b.job, False
     return None, False
 
-async def _drop_compute_shape(app: AppCtx, *, released: bool = True, cancelled: Sequence[str] = ()) -> float:
+async def _drop_compute_shape(app: AppCtx, *, released: bool = True) -> float:
     """Drop the billed (compute) shape so a later run re-provisions a FRESH block (its runner now
     points at the released block) and stop its spend clock. Keep the login shape (if any), the
     manager, the endpoint_id, and the login-node pin — the endpoint stays online and reusable. Done
@@ -3121,17 +3121,20 @@ async def _drop_compute_shape(app: AppCtx, *, released: bool = True, cancelled: 
     Returns the spend the dropped shape had accrued; it is ALSO folded into `app.released_spend`, which
     _total_session_spend() counts — so callers must not add the return value again (0.1.18)."""
     async with app.lock:
-        return _drop_compute_shape_locked(app, released=released, cancelled=cancelled)
+        return _drop_compute_shape_locked(app, released=released)
 
-def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True, cancelled: Sequence[str] = ()) -> float:
+def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     """_drop_compute_shape for a caller that already holds app.lock — a stop that must check what holds the block and
     drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
     that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
     after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
     ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant) — and
     kept in `AppCtx.ssh_left`, for a re-bind, a stop of another facility and a refusal to name: one nothing was seen of
-    yet, too (it was asked for, and may come up). `cancelled`: every job the release cancelled (`cost.end_block`)."""
+    yet, too (it was asked for, and may come up)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
+    if compute is not None and (clock := clock_of(app, compute.block.reservation)) is not None and not clock.job:
+        late = getattr(compute.runner, "canary_answer", lambda: None)()   # a check that answered with nobody waiting
+        clock.job = late.worker_job if isinstance(late, CanaryResult) and late.ok else None
     if compute is not None and not released:
         asked = SshLeft(up=False) if _billable(compute) and compute.spend_confirmed else None
         if app.state.endpoint_id is not None and (left := _ssh_left(compute) or asked) is not None:
@@ -3145,9 +3148,8 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True, cancelled:
         return 0.0
     # stop the spend clock — at the presumed release if the block idled out or hit its walltime long ago
     _bank_warm_interval(compute, app, until=until)
-    late = getattr(compute.runner, "canary_answer", lambda: None)()   # a check that answered with nobody waiting
-    end_block(compute, app, "released", cancelled=cancelled,   # (one `_leave_block` let go of above has said "left")
-              job=late.worker_job if isinstance(late, CanaryResult) and late.ok else None)
+    # (one `_leave_block` let go of above has said "left"; one never sent for is no block)
+    end_block(compute, app, "refused" if never_asked(compute) else "released")
     _retire_runner(app, compute)  # its checks still queued stay with the endpoint, for the stop that follows
     app.released_spend += compute.spend_accrued  # still part of the session: _total_session_spend counts it
     return compute.spend_accrued

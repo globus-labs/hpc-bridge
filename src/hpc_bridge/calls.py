@@ -347,7 +347,7 @@ def _another_agents_yes_outcome(app: AppCtx, shape: str, rt: ShapeRuntime, agent
     is refused by role; any other caller is asked for its own yes. Nothing is sent."""
     if (why := swarm.worker_refusal(app, agent)) is not None:
         return _refused_shell(app, shape, why)
-    out = _needs_confirmation_outcome(app, rt)
+    out = _needs_confirmation_outcome(app, rt, agent.consent)
     out.notice = _ANOTHER_AGENTS_YES + (out.notice or "")
     return out
 _INTERNAL_SESSION = f"{_RESERVED_SESSION_PREFIX}-internal"

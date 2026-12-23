@@ -262,27 +262,30 @@ def _connect_terms_note(app: AppCtx, terms: BlockTerms | None, *, listed: bool =
 
 
 def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms | None = None, *,
-                               said: str | None = None, budget: str | None = None) -> str:
+                               said: str | None = None, budget: str | None = None,
+                               agent_id: str | None = None) -> str:
     """The spend-floor notice: the block's terms first (queue and account with their sources, size, walltime), then why
     spend is asked again if it is, then what to do. After a reap a check found (`reap.kicked`), a replacement may
     already be starting, so it does not say nothing was started. The size is the block's own (its config), not the
     never-set profile default (review 2026-09-05 #6b). `said`: run_shell's own sentence for what did not happen (its
     command did not run), in place of ensure_endpoint_up's. `budget`: what the yes does to the session's budget
-    (governance.budget_words, read here unless the caller has it)."""
+    (governance.budget_words, read here for `agent_id`'s conversation unless the caller has it)."""
     terms = terms or block_terms(app, rt)
     if budget is None:
-        budget = _budget_clause(app, rt.user_endpoint_config)
+        budget = _budget_clause(app, rt.user_endpoint_config, agent_id)
     started = said or ("Spend not yet confirmed. " if rt.reap.kicked else
                        "Spend not yet confirmed: nothing was started. ")
     return (_terms_line(app, terms) + _reask_prefix(app, rt) + started + _spend_floor_guidance(app, terms)
             + budget)
 
 
-def _budget_clause(app: AppCtx, uec: dict[str, Any]) -> str:
-    """What the user's yes to a block of config `uec` does to the session's budget here (governance.budget_words)."""
+def _budget_clause(app: AppCtx, uec: dict[str, Any], agent_id: str | None = None) -> str:
+    """What the user's yes to a block of config `uec` does to the session's budget here (governance.budget_words), for
+    the conversation asked: `agent_id`'s, else that of the call being answered. It decides which budget the yes adds to,
+    so the question must name the one the admission will use."""
     from .. import governance  # (it imports the notices)
 
-    return governance.budget_words(app, uec)[1]
+    return governance.budget_words(app, uec, app.call.agent_scope if agent_id is None else agent_id)[1]
 
 
 def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:

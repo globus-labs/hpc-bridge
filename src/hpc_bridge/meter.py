@@ -755,7 +755,7 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
         if held is not None and not (reading is not None and (final or reading >= held)):   # no last word of its own
             return Billed(held, CLOCK, read_at, reading, held)
         if reading is None:   # ended with no reading (its cancel's listing, the walltime bound): not known
-            return Billed(None, WORST_CASE)
+            return _unread(j)
         return Billed(reading, SCHEDULER, read_at, reading, final=final)
     if start_read and start is None and reading is None:   # its own look says it has not started
         return Billed(0.0, SCHEDULER)
@@ -765,8 +765,14 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
     if clock is not None and (reading is None or clock > reading + 1e-9):
         return Billed(clock, CLOCK, read_at, reading, clock)
     if reading is None:
-        return Billed(None, WORST_CASE)
+        return _unread(j) if j.get("released_at") is not None and j.get("native_id") else Billed(None, WORST_CASE)
     return Billed(reading, SCHEDULER, read_at, reading, clock)
+
+
+def _unread(j: Mapping[str, Any]) -> Billed:
+    """A row that is over and that no accounting read: not known — but a compute block's yes was asked for by the
+    session itself, whose spend never reads nothing for it: at most what the row holds."""
+    return Billed(job_hold(dict(j)) if j.get("source") == "pool_block" else None, WORST_CASE)
 
 
 def _let_go(j: Mapping[str, Any], now: float) -> float:

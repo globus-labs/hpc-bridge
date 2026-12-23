@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable
 
 from . import shapes
-from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
+from .context import DEFAULT_SHAPE, AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -106,7 +106,8 @@ def start_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
     rt.block.reservation = reservation
     if reservation is not None:
         app.block_clocks[reservation] = BlockClock(nodes=_block_nodes(rt, app),
-                                                   metered=facility_caps(app).can_meter_scheduler)
+                                                   metered=facility_caps(app).can_meter_scheduler,
+                                                   endpoint_id=app.state.endpoint_id)
 
 
 def unstart_clock(rt: ShapeRuntime, app: AppCtx, reservation: str | None) -> None:
@@ -132,19 +133,43 @@ def accrue(rt: ShapeRuntime, app: AppCtx, hours: float) -> None:
         clock.hours += hours
 
 
-def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False, job: str | None = None,
-              cancelled: Sequence[str] = ()) -> None:
+def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) -> None:
     """This runtime lets go of its block for good (a stop, a reap, a switch, a refused submission), its clock already
     banked: `how` (`BlockClock.ended`) is what its reservation's row is settled by (spend_view.write_clocks). Said once:
     a block already let go of keeps its first word. Its scheduler job, which the accounting settles it by: the one its
-    worker named, else the pilot its own user endpoint told of (never a guess: `SeenPilots.exact`), else `job`, the one
-    a check nobody had read answered from; `cancelled`: every job the release cancelled, among which it may be."""
+    worker named, else the pilot its own user endpoint told of (never a guess: `SeenPilots.exact`). Neither: the
+    releases of its endpoint say it (`offer_cancelled`), once one of them saw everything there gone (`all_gone`)."""
     clock = clock_of(app, rt.block.reservation)
     if clock is not None and clock.ended is None:
         told = rt.pilots.subject if rt.pilots is not None and rt.pilots.exact else None
-        clock.ended, clock.queued, clock.cancelled = how, queued, tuple(cancelled)
-        clock.until = rt.block.clock_stopped_at
-        clock.job = rt.block.job or clock.job or told or job
+        clock.ended, clock.queued, clock.until = how, queued, rt.block.clock_stopped_at
+        clock.job = rt.block.job or clock.job or told
+        clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
+
+
+def _unsettled_on(app: AppCtx, endpoint_id: str) -> list[BlockClock]:
+    """The clocks of the session's blocks on `endpoint_id` whose row does not say yet how they ended: those let go of
+    there, and the compute shape's own (asked for before the endpoint's id was known, it may not carry it)."""
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    own = clock_of(app, rt.block.reservation) if rt is not None and app.state.endpoint_id == endpoint_id else None
+    if own is not None and own.endpoint_id is None:
+        own.endpoint_id = endpoint_id
+    return [c for c in app.block_clocks.values() if c.endpoint_id == endpoint_id and not c.settled]
+
+
+def offer_cancelled(app: AppCtx, endpoint_id: str, jobs: Iterable[str]) -> None:
+    """A release of `endpoint_id` cancelled `jobs`, whatever else became of it. A block there that no worker ever
+    answered on may be one of them: kept on its clock until its row can be settled (spend_view)."""
+    jobs = list(jobs)
+    for clock in _unsettled_on(app, endpoint_id):
+        clock.cancelled = tuple(dict.fromkeys((*clock.cancelled, *jobs)))
+
+
+def all_gone(app: AppCtx, endpoint_id: str) -> None:
+    """A confirmed stop, or a teardown's confirmed release: no block of `endpoint_id` is left, and nothing queued there
+    can start one. What each of the session's own there came to can now be said."""
+    for clock in _unsettled_on(app, endpoint_id):
+        clock.gone = clock.ended is not None
 
 
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:

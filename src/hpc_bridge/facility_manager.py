@@ -208,6 +208,9 @@ class FacilityContext:
     # Per shape: the reservation governance.block_admission just made for the block this ensure_endpoint_up confirms,
     # until bring_up._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
     block_reserved: dict[str, str] = field(default_factory=dict)
+    # …and every reservation of a call still on its way to its block (governance._admit_block to the end of
+    # bring_up._ensure_up_pass): a second yes meanwhile waits for it, and a stop never takes it for a block gone.
+    block_confirming: set[str] = field(default_factory=set)
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

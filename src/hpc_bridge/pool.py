@@ -2589,6 +2589,9 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any]) -> tuple[dict[str, Any]
         led.update_campaign(camp["id"], uep_id=ended.uep_id)
     lst = await ch.listing(app, camp)
     camp = led.campaign(camp["id"]) or camp
+    seen = json.loads(camp.get("blocks_seen") or "[]")
+    if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: never taken for the
+        led.update_campaign(camp["id"], blocks_seen=json.dumps([*seen, *new]))   # REPL's block (governance.unclaimed)
     # `down` needs the manager's own word that the pool's user endpoint exited with no start after it (or that none
     # ever started) AND the last send and the abort SEND_GRACE_S old: a send still in flight — the SDK sends later than
     # the submit returns — revives a user endpoint within ~18 s (S5), its log or not (review round 1)

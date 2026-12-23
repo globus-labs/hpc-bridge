@@ -52,6 +52,7 @@ import pytest
 
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
+from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
@@ -951,6 +952,8 @@ async def _block_in_envelope(world, monkeypatch, *, linked: bool):
                               stdout=f"{uep}/parsl.slurm.1.submit.stdout")
     if linked:
         rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), blk, time.monotonic()
+    else:
+        rt.last_canary = CanaryResult(ok=False, error="no worker answered in time")   # it was asked for
     return out, blk
 
 

@@ -3,6 +3,7 @@ server.py, consolidation Stage 7)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import re
 import sys
@@ -16,6 +17,7 @@ from . import (
     calls,
     commands,
     config,
+    cost,
     earlier,
     footprint,
     governance,
@@ -24,6 +26,7 @@ from . import (
     sched_channel,
     sched_jobs,
     scheduler_ops,
+    spend_view,
     stewards,
     swarm_sched,
     warmth,
@@ -885,6 +888,8 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     if eid is None and facility_caps(app).facility_endpoint and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
     if eid is None:
+        if not app.lock.locked():   # (locked: a bring-up runs, whose yes this did not end)
+            governance.withdraw_unasked(app, DEFAULT_SHAPE, "its bring-up failed, and a stop ended it")
         return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up" + _seeded_store_kept(app))
     if not facility_caps(app).can_cancel_blocks:  # a facility MEP: no release channel exists — drain honestly
         return await _stop_mep(app, eid)
@@ -948,6 +953,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     started = time.monotonic()
     settled = await _release_until_settled(app, eid, checks, wait, call_deadline, fresh=fresh)
     confirmed, detail, states, ran = settled.confirmed, settled.detail, settled.states, settled.ran
+    cost.offer_cancelled(app, eid, scheduler_ops._released_jobs(detail))   # (at once, whatever this stop then says)
     if confirmed:
         said.append(detail)
     waited = time.monotonic() - started
@@ -982,7 +988,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # its spend stays in the session total (to its latest end where the block may still be up, which is then kept
         # to be named), its checks with the endpoint
         ended = confirmed and not up_late
-        warmth._drop_compute_shape_locked(app, released=ended, cancelled=scheduler_ops._released_jobs(detail))
+        warmth._drop_compute_shape_locked(app, released=ended)
         if ended:   # the release cancelled every pilot of this endpoint: nothing left there to name, and a block left
             app.ssh_left.pop(eid, None)         # there behind earlier work ended with them (never on an unconfirmed
             warmth._end_left_behind(app, eid)   # one, nor while a block that came up since runs)
@@ -1013,7 +1019,8 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # earlier server's included, which the answer names
         theirs = earlier.released_note(app, eid, detail)
         earlier.end_endpoint(app, eid, "stop")
-        governance.end_gone_blocks(app)
+        cost.all_gone(app, eid)
+        governance.end_gone_blocks(app, eid)
         return EndpointStatus(
             status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
             block_state="cold",
@@ -1817,6 +1824,7 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
 
 
 JOBS_GONE_S = 60.0      # a teardown that cancels our jobs reads the scheduler this long for them to be gone…
+TEARDOWN_READ_S = 20.0  # …and its accounting this long, once, for a block no worker ever answered on
 JOBS_GONE_POLL_S = 2.0  # …this often: once its endpoint is deleted nothing here can read them (swarm_sched.GONE_WAIT_S)
 
 
@@ -1883,9 +1891,9 @@ def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
     envelope, and outlive the endpoint — only jobs="cancel" ends them, before it goes (`_teardown_cancel_jobs`) — and
     as after a stop nothing more is admitted into this facility's envelopes (`close_admission`), with no await: nothing
     runs before the teardown claims its endpoint. (is there a ledger to read them from; why it could not be opened). No
-    ledger means none — there is no ledger file, or none can be kept on this state dir (a network filesystem) — and a
+    ledger means none — there is no ledger file, or none can be kept on this state dir (`NoLedgerHere`) — and a
     single agent's teardown never makes one; a ledger that is there but will not open is never taken for none."""
-    from .ledger import NetworkFilesystemError
+    from .ledger import NoLedgerHere
     from .state import _state_dir
 
     if app.ledger is None and not (_state_dir() / "ledger.sqlite3").exists():
@@ -1893,7 +1901,7 @@ def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
     try:
         batch.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
         governance.close_admission(app)
-    except NetworkFilesystemError:
+    except NoLedgerHere:
         return False, None
     except Exception as exc:  # noqa: BLE001 - said in the answer, which is then never `down`
         print(f"hpc-bridge: the teardown could not open the Jobs-mode ledger ({type(exc).__name__}: {exc})",
@@ -1950,6 +1958,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # already detached, but a block it left may still bill: say so again, never a bare 'down' (#178)
             return _left_blocks_status(app, None, None, "", op="detach")
         if task is None and eid is None:
+            governance.withdraw_unasked(app, DEFAULT_SHAPE, "its bring-up failed, and a teardown ended it")
             return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up")
         if task is None and not facility_caps(app).teardown_deletes_endpoint:
             # A facility MEP is NOT ours to destroy (and there's no release channel): detach — drop our
@@ -2018,8 +2027,12 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
         # stays in the session total (app.released_spend) — to the block's latest end when the release is not
         # confirmed: it may run on to its idle-release or its walltime (review round 6), and is named as the stop's is
-        await warmth._drop_compute_shape(app, released=bool(confirmed),
-                                         cancelled=scheduler_ops._released_jobs(detail))
+        cost.offer_cancelled(app, eid, scheduler_ops._released_jobs(detail))
+        await warmth._drop_compute_shape(app, released=bool(confirmed))
+        if confirmed and spend_view.settle_released(app, eid):
+            # a block no worker answered on: what its job billed is read now, while the login node still answers
+            with contextlib.suppress(Exception):   # (unread: its row says at most what it was confirmed for)
+                await asyncio.wait_for(governance.tick(app), TEARDOWN_READ_S)
         if confirmed:
             async with app.lock:
                 app.ssh_left.pop(eid, None)
@@ -2172,7 +2185,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> Endpoin
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
-            governance.end_gone_blocks(app)
+            governance.end_gone_blocks(app, eid)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
             for b in app.left_behind:
                 if b.endpoint_id == eid:

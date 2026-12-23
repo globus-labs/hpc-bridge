@@ -8,13 +8,14 @@ block, and falls back to the in-memory clock where no ledger can be read."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import replace
 
 import pytest
 
-from hpc_bridge import batch, display, governance, sched_channel, server, spend_view, warmth
+from hpc_bridge import batch, display, governance, sched_channel, scheduler_ops, server, spend_view, warmth
 from hpc_bridge.context import FacilityContext
 from hpc_bridge.ledger import Ledger, LedgerError, Owner, job_hold
 from hpc_bridge.models import AllocationUnits, PartitionShape, ShellOutcome
@@ -23,13 +24,13 @@ from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
     _app,
     _block_in_envelope,
     _confirmed,
-    _reservation,
+    _ShellRunner,
     pbs,
     world,
 )
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_budget import _block, _rows
-from tests.test_mep_stop_names_block import _age, _attached
+from tests.test_mep_stop_names_block import _TIMEOUT, _age, _attached, _ok
 
 pytestmark = _phase2a_marks
 
@@ -50,14 +51,14 @@ def _held(app, s: float) -> None:
 
 
 def _row(app, *, unit: str = "node-hours", facility: str | None = None, charged: float = 1.0, session: str | None = None,
-         source: str = "submit_job", n: int = 0, **fields) -> str:
+         source: str = "submit_job", n: int = 0, rate: float = 1.0) -> str:
     """One of the session's rows on `facility`, ended, `charged` in `unit` by the scheduler's accounting."""
     led = batch.ledger_of(app)
     eid, jid = f"env-{n:012x}", f"job-{n:012x}"
     led.add_envelope(eid, facility=facility or app.machine, account=None, unit=unit, cap=100.0, deadline=4e9,
                      approved_by=session or app.session_token, owner=Owner.here())
-    led.reserve_job(eid, jid, session=session or app.session_token, worst_case=5.0, rate=1.0, walltime_s=3600,
-                    source=source, native_id=str(1000 + n), **fields)
+    led.reserve_job(eid, jid, session=session or app.session_token, worst_case=5.0, rate=rate, walltime_s=3600,
+                    source=source, native_id=str(1000 + n))
     led.update_job(jid, state="done", charged=charged, committed=0.0, meter_source="sacct", metered_at=time.time())
     return jid
 
@@ -92,19 +93,24 @@ def test_every_unit_reads_as_one_in_the_plugins_summary_line(unit, label):
     assert display._spend(out) == f"session 1.5 {label}"
 
 
-def test_two_facilities_that_bill_in_two_units_are_two_figures(world):  # noqa: F811
-    """1000 billing units of Delta's are 1 GPU-hour, beside 2.5 node-hours elsewhere: never 3.5 of anything. The
-    figure is the bound facility's; the other's is beside it."""
-    app = world.app
-    _row(app, unit="billing units", facility="delta", charged=1000.0, n=1, own_unit="GPU-hours", own_rate=0.001)
-    _row(app, unit="node-hours", facility=app.machine, charged=2.5, n=2)
-    said = _said(app)
-    assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(2.5), "node-hours"), said
-    assert said["session_spend_other"] == {"GPU-hours": pytest.approx(1.0)}, said
-    app.machine = "delta"                                              # bound there: its own unit leads
-    said = _said(app)
-    assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(1.0), "GPU-hours"), said
-    assert said["session_spend_other"] == {"node-hours": pytest.approx(2.5)}, said
+async def test_a_block_on_each_of_two_facilities_is_two_figures_and_the_calls_own_leads(tmp_path):
+    """One session on two facilities, a block confirmed on each: half an hour at 4 billing units an hour on one, a
+    quarter of an hour of 4 GPUs on the other, whose allocation counts GPU-hours. An answer's figure is its own
+    facility's; the other's is beside it, never added."""
+    from tests.test_facility_manager import _two_schedulers
+
+    session, _scheds = _two_schedulers(tmp_path)
+    anvil, delta = (session.app.on(session.app.facility_manager.facilities[name]) for name in ("anvil", "delta"))
+    delta.facility.partitions = [GPU]
+    delta.facility.allocation_units = AllocationUnits(billing_per_unit=1000, gpu="GPU-hours")
+    blocks = [(anvil, "main", 2.0, "billing units"), (delta, "gpuA", 1.0, "GPU-hours")]
+    for app, partition, spent, _unit in blocks:
+        assert (await _block(app, partition=partition)).status == "up"
+        _held(app, 3600 * spent / 4)
+    for (app, partition, spent, unit), (_, _, others, other) in zip(blocks, reversed(blocks), strict=True):
+        out = await _block(app, partition=partition)                   # a poll of the block up there
+        assert (out.session_spend, out.session_spend_unit) == (pytest.approx(spent, abs=0.01), unit), out
+        assert out.session_spend_other == {other: pytest.approx(others, abs=0.01)}, out
 
 
 def test_one_unit_on_two_facilities_is_one_figure(world):  # noqa: F811
@@ -119,8 +125,8 @@ def test_one_unit_on_two_facilities_is_one_figure(world):  # noqa: F811
 # ---- the ledger's rows, of every kind and channel ---------------------------------------------------------------------
 
 async def test_the_session_spend_is_its_ledgered_rows(world, tmp_path):  # noqa: F811
-    """A Slurm job read by the meter, a swarm's job of this server, and a campaign's block: each counted once. Another
-    session's row is not this one's."""
+    """A Slurm job read by the meter and a campaign's blocks: each counted once. Another session's row is not this
+    one's."""
     app = world.app
     job = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
     world.sched.set(job.job.native_id, state="COMPLETED", elapsed=1800, billing=4)
@@ -133,13 +139,39 @@ async def test_the_session_spend_is_its_ledgered_rows(world, tmp_path):  # noqa:
     assert _said(app)["session_spend"] == pytest.approx(sum(figures)), figures
 
 
-async def test_a_pbs_jobs_node_hours_are_the_sessions(pbs):  # noqa: F811
-    """qstat's own reading, through the meter, on a queue with charge weights."""
+async def test_a_pbs_jobs_billing_units_are_the_sessions(pbs):  # noqa: F811
+    """qstat's own reading, through the meter, on a queue with charge weights: 4 billing units an hour."""
     app = pbs.app
     job = await _confirmed(app, command="sleep 3600", partition="workq", envelope={"cap": 20})
     pbs.sched.set(job.job.native_id.split(".")[0], state="COMPLETED", elapsed=900)
     read = (await server._status(app, job.job.job_id)).job
-    assert _said(app)["session_spend"] == pytest.approx(read.billed) and read.billed == pytest.approx(1.0), read
+    said = _said(app)
+    assert said["session_spend"] == pytest.approx(read.billed) and read.billed == pytest.approx(1.0), read
+    assert (said["session_spend_unit"], said["session_spend_basis"]) == ("billing units", "scheduler"), said
+
+
+async def test_a_pbs_blocks_spend_is_its_clock_while_it_runs_and_its_stops_reading_after(pbs, monkeypatch):  # noqa: F811
+    """A compute block on PBS, on the same queue: its clock's 15 minutes while it runs, then the 20 that qstat says the
+    job its stop cancelled ran. (The release is a stand-in: the fake's `qstat -f` lists no Output_Path to find it by.)"""
+    app = pbs.app
+    assert (await _block(app, partition="workq")).status == "up"
+    _held(app, 900)
+    said = _said(app)
+    assert (said["session_spend"], said["session_spend_unit"], said["session_spend_basis"]) == (
+        pytest.approx(1.0, abs=0.01), "billing units", "clock"), said
+    began = time.time() - 1200
+    blk = pbs.sched.add_job(name="parsl.pbs.1", state="RUNNING", elapsed=1200, start_time=began, timelimit_min=60)
+
+    async def release(*_a, **_k):
+        pbs.sched.set(blk, state="CANCELLED", end_time=began + 1200)
+        return True, f"released {blk}.pbsserver"
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    out = await server._stop_endpoint(app)
+    assert (out.status, out.session_spend_unit, out.session_spend_basis) == ("down", "billing units", "scheduler"), out
+    assert out.session_spend == pytest.approx(4 * 1200 / 3600, abs=1e-3), out
+    [row] = _rows(app)
+    assert (row["state"], row["meter_source"], row["native_id"]) == ("cancelled", "qstat", f"{blk}.pbsserver"), row
 
 
 async def test_a_facility_endpoints_block_bills_by_its_clock_and_its_row_says_the_same(monkeypatch):
@@ -230,22 +262,127 @@ async def test_a_block_that_idled_out_unseen_is_not_billed_to_its_walltime(world
     assert _said(app)["session_spend"] == pytest.approx(1.0, abs=0.01)
 
 
-@pytest.mark.parametrize("how,jobs,charged", [("stop", 1, 1.0), ("stop", 2, 4.2), ("teardown", 1, 4.2)])
-async def test_a_block_that_ran_with_no_worker_answering_is_never_free(world, monkeypatch, how, jobs, charged):  # noqa: F811
-    """Its job ran 15 minutes (1.0) and the release cancelled it. One job: the accounting says what it billed — or, with
-    the endpoint gone before it is read, its worst case stands. Two, and nothing says which was its own: its worst
-    case. (It had been "no block came of it", charged 0.)"""
+@pytest.mark.parametrize("how,jobs", [("stop", 1), ("stop", 2), ("teardown", 1)])
+async def test_a_block_that_ran_with_no_worker_answering_is_never_free(world, monkeypatch, how, jobs):  # noqa: F811
+    """Its job ran 15 minutes (1.0) and the release cancelled it: the accounting says what it billed, a teardown's
+    before the login node is out of reach. Two (one started in the other's place): each is read, on a row of its own.
+    (It had been "no block came of it", charged 0.)"""
     _out, blk = await _block_in_envelope(world, monkeypatch, linked=False)
     uep = f"/home/u/.globus_compute/uep.{world.app.state.endpoint_id}.0123/submit_scripts"
-    for _ in range(jobs - 1):
-        world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=900, timelimit_min=60, billing=4,
-                            stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+    ran = [blk] + [world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=900, timelimit_min=60, billing=4,
+                                       stdout=f"{uep}/parsl.slurm.1.submit.stdout") for _ in range(jobs - 1)]
     act = server._stop_endpoint if how == "stop" else server._teardown_endpoint
     assert (await act(world.app, jobs="cancel")).status == "down"
-    spend_view.write_clocks(world.app)
-    row = _reservation(world)
-    assert row["state"] != "refused" and job_hold(row) == pytest.approx(charged, abs=0.01), row
-    assert row["native_id"] == (blk if jobs == 1 else None), row
+    said = _said(world.app)
+    await governance.tick(world.app)
+    rows = _rows(world.app)
+    assert sorted(r["native_id"] for r in rows) == sorted(ran), rows
+    assert [job_hold(r) for r in rows] == [pytest.approx(1.0, abs=0.01)] * jobs, rows
+    if how == "teardown":
+        assert said["session_spend_basis"] == "scheduler", said
+
+
+def _pilot(world, *, state: str = "RUNNING", ran_s: int = 900) -> str:  # noqa: F811
+    """A block job of the endpoint's, as Parsl submits it: what a stop's release finds and cancels."""
+    uep = f"/home/u/.globus_compute/uep.{world.app.state.endpoint_id}.0123/submit_scripts"
+    return world.sched.add_job(name="parsl.slurm.1", state=state, elapsed=ran_s, timelimit_min=60, billing=4,
+                               stdout=f"{uep}/parsl.slurm.1.submit.stdout")
+
+
+async def _asked(world, *, fate: dict | None = None):  # noqa: F811
+    """The session's block asked for, and no worker's answer in time: its check's runner. `fate`: what the service says
+    of that check when it is asked (default: it failed, so nothing of ours is left there to start a block)."""
+    from globus_compute_sdk.errors import TaskExecutionFailed
+
+    login, compute = world.app.test_runner, _ShellRunner(world.sched, world.tmp / "home")
+    compute.check_prefix, compute._canary, compute.fate = "compute", _TIMEOUT, fate
+
+    def lookup(_task):
+        if compute.fate is None:
+            raise TaskExecutionFailed("the block did not start", "0")
+        return compute.fate
+
+    compute.lookup = lookup
+    world.app.runner_factory = lambda _eid, user_endpoint_config=None, **_kw: (
+        compute if (user_endpoint_config or {}).get("compute") else login)
+    assert (await _block(world.app)).status == "provisioning"
+    return compute
+
+
+async def _not_confirmed(*_a, **_k):
+    return False, "cancel not confirmed (unconfirmed)"
+
+
+async def test_jobs_cancelled_before_they_ran_bill_nothing(world):  # noqa: F811
+    await _asked(world)
+    waiting = [_pilot(world, state="PENDING", ran_s=0) for _ in range(2)]
+    assert (await server._stop_endpoint(world.app, jobs="cancel")).status == "down"
+    await governance.tick(world.app)
+    rows = _rows(world.app)
+    assert sorted(r["native_id"] for r in rows) == sorted(waiting) and [job_hold(r) for r in rows] == [0.0, 0.0], rows
+    assert _said(world.app)["session_spend"] == 0.0
+
+
+async def test_a_stop_that_could_not_confirm_loses_nothing_of_the_next_ones_figure(world, monkeypatch):  # noqa: F811
+    """The first stop let go of the block with its cancel unconfirmed; the second one's release cancelled its job. (Its
+    row had been settled at the first, so what that job billed was in no answer.)"""
+    app = world.app
+    await _asked(world)
+    job = _pilot(world)
+    with monkeypatch.context() as m:
+        m.setattr(scheduler_ops, "_release_blocks_over_login", _not_confirmed)
+        assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    assert [job_hold(r) for r in _rows(app)] == [pytest.approx(4.2)], _rows(app)      # it may run on: held
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(1.0, abs=0.01),
+                                                                       "scheduler"), out
+    assert [r["native_id"] for r in _rows(app)] == [job], _rows(app)
+
+
+async def test_a_block_its_queued_check_may_still_start_is_held_until_a_stop_sees_the_end(world):  # noqa: F811
+    """The release finds nothing, but the check is queued there and starts a block after it: the next stop cancels that
+    one, and what it billed is counted once a stop has seen nothing left."""
+    app = world.app
+    check = await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    job = _pilot(world, ran_s=1800)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    assert [(r["state"], job_hold(r)) for r in _rows(app)] == [("reserved", pytest.approx(4.2))], _rows(app)
+    check.fate = None
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    await governance.tick(app)
+    assert [(r["native_id"], job_hold(r)) for r in _rows(app)] == [(job, pytest.approx(2.0, abs=0.01))], _rows(app)
+
+
+async def test_a_check_that_answered_with_nobody_waiting_names_its_blocks_job(world, monkeypatch):  # noqa: F811
+    app = world.app
+    check = await _asked(world, fate={"pending": False, "status": "success"})
+    job = _pilot(world, ran_s=1500)
+    check.canary_answer = lambda: replace(_ok(job), answered_at=time.monotonic() - 1200)
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", _not_confirmed)
+    await server._stop_endpoint(app, jobs="cancel")
+    _said(app)
+    assert [r["native_id"] for r in _rows(app)] == [job], _rows(app)
+
+
+async def test_a_campaigns_block_is_never_taken_for_the_sessions(tmp_path):
+    """A release cancels every block of the endpoint. A campaign's own is counted by the campaign's row, one no chunk
+    ever answered from too: its abort saw it listed."""
+    from tests import test_campaign_phase3a as campaigns
+
+    w = campaigns._world(tmp_path)
+    c, _batch = await campaigns._with_rows(w, 4)
+    uep, proc = campaigns._uep(w.home, c.token)
+    theirs = campaigns._job(w.sched, w.home, uep)
+    w.sched.set(theirs, elapsed=1800, timelimit_min=60, billing=4)
+    w.sched.knob(cancel_lag=6)                                          # COMPLETING for a while: listed, and cancelled
+    try:
+        await _block(w.app)
+        await server._stop_endpoint(w.app, campaigns="cancel", jobs="cancel")
+    finally:
+        proc.kill()
+    led, [row] = batch.ledger_of(w.app), _rows(w.app)
+    assert governance.unclaimed(led, row, [theirs, "4242"]) == ["4242"], led.campaign(c.campaign_id)
 
 
 async def test_the_next_block_adds_to_the_last_ones_figure(world):  # noqa: F811
@@ -273,6 +410,26 @@ async def test_a_ledger_that_cannot_be_read_leaves_the_clocks_own_figure(world, 
     assert said["session_spend"] == pytest.approx(0.25, abs=0.01), said
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes anywhere")
+async def test_a_state_dir_that_cannot_be_written_leaves_the_clocks_own_figure(world):  # noqa: F811
+    """No ledger can be made there, as on a network filesystem: the block starts on its own yes, and its hours count.
+    (sqlite's own error had come out of the call.)"""
+    from hpc_bridge.state import _state_dir
+
+    app, state = world.app, _state_dir()
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o500)
+    try:
+        assert (await _block(app, yes=False)).status == "needs_confirmation"
+        up = await _block(app)
+        assert up.status == "up" and up.envelope is None, up
+        _held(app, 900)
+        said = _said(app)
+    finally:
+        state.chmod(0o700)
+    assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(0.25, abs=0.01), "node-hours"), said
+
+
 async def test_a_session_with_no_ledger_makes_none_to_say_its_spend(world):  # noqa: F811
     from hpc_bridge.state import _state_dir
 
@@ -289,6 +446,24 @@ async def test_a_set_charge_factor_prices_the_blocks_hours_as_it_always_did(worl
     _held(app, 900)
     said = _said(app)
     assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(0.5, abs=0.01), "billing units"), said
+
+
+@pytest.mark.parametrize("where,rate,said_as", [
+    ("here", 4.0, (0.5 + 1.5, "billing units", None)),            # a job of 0.75 node-hours: priced as the block is
+    ("elsewhere", 4.0, (0.25, "node-hours", {"billing units": 3.0})),
+    ("here", 0.0, (3.0, "billing units", {"node-hours": 0.25}))])         # no hours known of it to price
+async def test_a_set_charge_factor_prices_every_figure_or_none(world, where, rate, said_as):  # noqa: F811
+    """Its unit is the user's own: added to what the scheduler counted, 0.5 + 3 had read as 3.5 billing units."""
+    app = world.app
+    app.charge_factor = 2.0
+    app.facility.partitions = []                                        # no weights known: the block counts node-hours
+    await _block(app)
+    _held(app, 900)
+    _row(app, unit="billing units", facility=app.machine if where == "here" else where, charged=3.0, n=1, rate=rate)
+    said = _said(app)
+    amount, unit, other = said_as
+    assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(amount, abs=0.01), unit), said
+    assert said.get("session_spend_other") == (other and {k: pytest.approx(v, abs=0.01) for k, v in other.items()}), said
 
 
 def test_the_bill_in_words_keeps_each_unit_apart():

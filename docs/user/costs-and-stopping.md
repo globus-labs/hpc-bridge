@@ -49,15 +49,19 @@ needs 9 cores' memory share on partition 'shared' (1896 MB each): 9 cores are bi
 8". Where it does not know the cap, it guesses nothing, and the terms say the scheduler may give, and bill, more cores
 than asked. On PBS, it raises the cores only where the registry's entry for the facility states the share.
 
-The agent reports a session spend estimate with its unit. By default it is in node-hours (each block's nodes × the
-hours it was held, counted from the first time a worker on it answered), since hpc-bridge does not know your
-facility's rates; a node-hour is not your allocation's unit on most Slurm sites, where a service unit is often a
-core-hour. Set `HPC_BRIDGE_CHARGE_FACTOR` to your allocation's service-unit rate per node-hour and it is in those
-billing units instead. The rate is for one facility: if the session also runs blocks on a second facility, the
-estimate goes back to node-hours. A block that has been seen up never reads zero; set the variable to `0` for a
-machine that does not meter its blocks. A zero means no block of yours has been seen up yet, but one still starting
-may already be billing. The estimate covers the whole session: connecting to another facility, or tearing an endpoint
-down, keeps what earlier blocks billed.
+The agent reports what the session has spent so far, with its unit: your blocks, and any jobs, campaigns and swarms you
+confirmed in it. The unit is the one the terms named: your allocation's own (GPU-hours, SU) where hpc-bridge knows it,
+else the scheduler's billing units, else node-hours. A node-hour is not your allocation's unit on most Slurm sites,
+where a service unit is often a core-hour. While a block runs, the figure is the larger of the scheduler's own reading
+and hpc-bridge's clock; after it ends, the scheduler's, where hpc-bridge can read it. Amounts in two units are given
+apart, never added.
+
+Where the rate is not known, set `HPC_BRIDGE_CHARGE_FACTOR` to your allocation's service-unit rate per node-hour, and the
+figure is node-hours × that rate. The rate is for one facility: once the session has spent on a second one, each amount
+is in its own unit again. Set it to `0` for a machine that does not meter its blocks. A block that has been seen up never
+reads zero otherwise. A zero means no block of yours has been seen up yet, but one still starting may already be
+billing. The figure covers the whole session: connecting to another facility, or tearing an endpoint down, keeps what
+earlier blocks billed.
 
 ## Warm between commands
 
