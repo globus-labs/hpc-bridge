@@ -59,6 +59,21 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   starts from changed), and it bills until it ends. The first install on each facility home builds its venv once more,
   in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in `~/.hpc-bridge/counterpart/` are not used or
   removed (an older hpc-bridge on that home may still run from them): delete them by hand once none does.
+- **A swarm's node outlives an exchange credential that is refused** (consolidation Stage 10b, PR 2.2b, Gate B; vault
+  `Modules/counterpart.md`). When the exchange refused its credential (a token revoked, or replaced by one that lapsed),
+  a swarm node's program ended, and its command with it. Now it waits for a newer credential in the facility home and
+  goes on as the same agent, its command running on throughout and its answers kept, as a job's steward does. It hears
+  no renewal while it waits, so the swarm's dead-man time and its deadline bound the wait as they bound any silence. A
+  swarm's nodes also read a rewritten credential without a restart, and Academy's heartbeat is started again after an
+  outage ended it. While a swarm's job runs, the stewards' rotation keeps the facility home's credential fresh for it
+  (stewards on, an SSH route, the login shape up).
+- **An exchange credential on a facility home is never replaced by one that expires sooner** (same stage). A facility
+  home has one credential file for all of a user's work there, and a swarm submitted by one server could overwrite a
+  later-expiring token another server's stewards were using. Every writer now compares the two on the facility, under a
+  lock (`credential.lock`), and keeps the later one. A token of another login or another exchange (`credential.for`), or
+  one the exchange has refused, is replaced whatever its expiry. After a new Globus login, the previous login's exchange
+  token is no longer written.
+- A swarm none of whose nodes could start (all `refused`) no longer makes hpc-bridge rebuild its exchange client.
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.

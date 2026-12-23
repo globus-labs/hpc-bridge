@@ -581,7 +581,7 @@ def wrote(app: AppCtx, until: float | None) -> None:
 # last saw there has less than ROTATE_LEFT_S left — with a fresh 48 h token, every ~20 h — and what runs on the nodes
 # reads the rewritten file (counterpart.CredentialWatch); an agent whose token lapsed meanwhile (a laptop asleep past
 # its life) is refused by the exchange, waits, and goes on as the same agent once the new one is in place
-# (counterpart.serve_steward, run_swarm): silent in between, never `down`. Never a block started, held or extended to
+# (counterpart.run_through_refusals): silent in between, never `down`. Never a block started, held or extended to
 # rotate:
 # - an SSH route: a function task on the free login shape (node_install.write_credential), by this process's loop
 #   (`ensure_rotation`: every ROTATE_TICK_S while one of them is open), only while the login shape is up (it never
@@ -1480,7 +1480,7 @@ async def _send_when_idle(app: AppCtx, shape: str, rt: Any, job: str, fn: Any, a
 async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, walltime_s: float) -> str:
     """The lay-down task (`lay_down_soon`): the token held (refreshed from the login when short), the files the install
     puts in place (node_install.shipped_files) and its command (node_install.install_cmd, its venv by the worker's own
-    Python where `uv` is missing), all in one function task (counterpart.lay_down: the files are ~62 KB, so a second
+    Python where `uv` is missing), all in one function task (counterpart.lay_down: the files are ~64 KB, so a second
     task on the block to ask whether the home has them already would cost more than it saves) sent at an idle moment
     (`_send_when_idle`), its Compute future kept (`Local.sent`: what `lay_down_done` reads) and its answer awaited at
     most LAY_DOWN_S. Returns the install's answer ("ready",

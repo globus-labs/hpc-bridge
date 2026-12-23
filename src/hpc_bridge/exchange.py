@@ -18,11 +18,13 @@ own (tests/swarm_world.py).
 exchange (`HPC_BRIDGE_EXCHANGE_URL`, else Academy's). Its token is a swarm's: the user's `hpc-bridge confirm` sign-in
 asks for the exchange's scope too (`exchange_scope()`: academy-py's own `AcademyExchangeScopes` for the hosted
 exchange), and the token it gives is kept with the confirmation for the swarm's life; the submit hands it to the
-counterparts and to this client (`adopt_token`). It lives 48 h, a swarm at most 47 (swarm.MAX_DEADLINE_H): nothing
-rotates. An exchange of the user's own with no scope set needs no token. Whether the hosted exchange accepts a token
-issued to hpc-bridge's client (the Compute SDK's) is a live check; its server code checks only the token's audience.
-The pilot checks it live; tests/test_exchange_cut.py runs it against Academy's own exchange server on 127.0.0.1 (a
-listen stream cut mid-body: `counterpart.guard_listen`, academy#421's stopgap).
+counterparts and to this client (`adopt_token`). It lives 48 h, a swarm at most 47 (swarm.MAX_DEADLINE_H), so it
+covers the swarm by itself; the facility home's one credential file is still rewritten while the swarm runs, by the
+rotation it shares with the stewards (stewards.rotate). An exchange of the user's own with no scope set needs no token.
+Whether the hosted exchange accepts a token issued to hpc-bridge's client (the Compute SDK's) is a live check; its
+server code checks only the token's audience. The pilot checks it live; tests/test_exchange_cut.py runs it against
+Academy's own exchange server on 127.0.0.1 (a listen stream cut mid-body: `counterpart.guard_listen`, academy#421's
+stopgap).
 
 Academy's own Globus login NEVER runs in this process (the telemetry default's review, B1). academy-py 1.0.0's
 HttpExchangeFactory forces `auth_method="globus"` for the hosted exchange: a factory built with no Authorization
@@ -66,7 +68,7 @@ def guard_login() -> None:
     the hosted exchange); its login is a command-line flow — a URL on stdout, a prompt on stdin — which in the MCP
     server would write into its JSON-RPC channel and block its event loop. hpc-bridge's exchange token comes from its
     own login (hpc_bridge.login.exchange_token, which never prompts) or a swarm's confirmation, never from Academy's.
-    Patched once per process; the node program has its own answer (counterpart.steward_factory)."""
+    Patched once per process; the node program has its own answer (counterpart.connect)."""
     import academy.exchange.cloud.client as client
     import academy.exchange.cloud.login as academy_login
 
