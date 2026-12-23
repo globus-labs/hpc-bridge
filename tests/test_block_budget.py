@@ -18,9 +18,10 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, governance, server, spend_view
+from hpc_bridge import batch, earlier, governance, server, spend_view, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
+from hpc_bridge.models import EndpointStatus
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_identity import _REJECTED
@@ -342,6 +343,71 @@ async def test_a_stop_ends_a_yes_that_no_ledger_holds(world, monkeypatch, how): 
     assert not app.shapes["compute"].spend_confirmed
     ran = await server._run_shell(app, "true")
     assert ran.phase == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, ran
+
+
+async def _left_behind(kind: str, world, monkeypatch):  # noqa: F811
+    """A session with no endpoint up whose stop still has something to end: an earlier server's block on record (SSH),
+    or a block its own teardown left to drain on a facility endpoint."""
+    if kind == "ssh":
+        world.app.state.endpoint_id = None
+
+        async def ended(*_a, **_k):
+            return EndpointStatus(status="down", block_state="cold", spend_stopped=True)
+
+        monkeypatch.setattr(earlier, "stop_cold", ended)
+        return world.app
+    app, _runner = await _attached(monkeypatch)
+    assert (await _block(app, wall=None, partition=None)).status == "up"
+    assert (await server._teardown_endpoint(app)).status == "down" and app.state.endpoint_id is None
+    return app
+
+
+@pytest.mark.parametrize("kind,how", [("ssh", "stop"), ("facility", "stop"), ("facility", "teardown")])
+async def test_a_stop_that_ends_something_else_ends_an_unused_yes_too(kind, how, world, monkeypatch):  # noqa: F811
+    """The next command asks. (It had started a billed block on the yes, after a stop that answered `down`.)"""
+    app = await _left_behind(kind, world, monkeypatch)
+
+    async def fails(*_a, **_k):
+        raise RuntimeError("the service did not answer")
+
+    ask = {} if kind == "ssh" else {"wall": None, "partition": None}
+    with monkeypatch.context() as m:
+        m.setattr(warmth, "ensure_warm", fails)
+        m.setattr(app.facility, "bootstrap", fails if kind == "ssh" else None, raising=False)
+        await _block(app, **ask)
+    assert app.shapes["compute"].spend_confirmed
+    end = server._stop_endpoint if how == "stop" else server._teardown_endpoint
+    assert (await end(app)).status in ("down", "draining")
+    assert not app.shapes["compute"].spend_confirmed and _rows(app)[-1]["state"] == "refused", _rows(app)
+    assert (await server._run_shell(app, "true")).phase == "needs_confirmation"
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+async def test_a_stop_beside_a_first_bring_up_is_never_down(world, monkeypatch, how):  # noqa: F811
+    """No endpoint is up yet, but the block the user confirmed is on its way: `down` would say nothing can bill."""
+    app, started, go = world.app, asyncio.Event(), asyncio.Event()
+    app.state.endpoint_id = None
+
+    async def slow(*_a, **_k):
+        started.set()
+        await go.wait()
+        raise RuntimeError("the login node refused the connection")
+
+    monkeypatch.setattr(app.facility, "bootstrap", slow, raising=False)
+    yes = asyncio.create_task(_block(app))
+    await asyncio.wait_for(started.wait(), 20)
+    end = asyncio.create_task((server._stop_endpoint if how == "stop" else server._teardown_endpoint)(app))
+    if how == "teardown":   # (it waits its turn: by then the bring-up is over)
+        await asyncio.sleep(0.05)
+        go.set()
+    out = await asyncio.wait_for(end, 20)
+    go.set()
+    await yes
+    if how == "teardown":
+        assert out.status == "down" and not app.shapes["compute"].spend_confirmed, out
+        return
+    assert (out.status, out.spend_stopped) == ("draining", False), out
+    assert (await server._stop_endpoint(app)).status == "down" and not app.shapes["compute"].spend_confirmed
 
 
 def _cannot_write(*_a, **_k):
@@ -742,6 +808,38 @@ async def test_a_yes_is_spent_by_a_stop_that_ended_its_block(world, monkeypatch)
     assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
     assert len(_rows(app)) == 1, _rows(app)
     assert (await _block(app)).status == "up"                                       # the user's yes to that question
+
+
+async def test_a_yes_is_spent_by_a_reap_another_call_was_told_of(world, monkeypatch):  # noqa: F811
+    """The block idled out: the command sent beside the poll is told so and asks. The poll carries the old block's yes,
+    so it asks too (it had started a new block)."""
+    app = world.app
+    await _block(app)
+    app.facility.max_idletime_s = 600
+    yes, go = await _waits(monkeypatch, app)
+    _age(app.shapes["compute"], 4000)
+    assert (await server._run_shell(app, "true")).phase == "needs_confirmation"
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
+    spend_view.write_clocks(app)
+    assert len(_rows(app)) == 1, _rows(app)
+    assert (await _block(app)).status == "up"                                       # the user's yes to that question
+
+
+async def test_a_spent_yes_leaves_the_block_another_call_started(world, monkeypatch):  # noqa: F811
+    """Its own terms are not set either: they would let go of the block that is up."""
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app, partition=None, nodes=2)
+    assert (await _block(app, partition="shared")).status == "up"
+    rt = app.shapes["compute"]
+    before = dict(rt.user_endpoint_config)
+    go.set()
+    out = await yes
+    assert (out.status, out.partition) == ("up", "shared") and rt.user_endpoint_config == before, out
+    spend_view.write_clocks(app)
+    assert rt.spend_confirmed and [r["state"] for r in _rows(app)][-2:] == ["refused", "reserved"], _rows(app)
 
 
 async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # noqa: F811

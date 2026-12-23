@@ -19,6 +19,7 @@ written down is still said.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -57,9 +58,10 @@ def write_clocks(app: AppCtx) -> None:
         if led is None:
             return
         mono, now = time.monotonic(), sched_channel._now()
-        for row, clock in [(_write_clock(app, led, rid, c, mono, now), c) for rid, c in open_]:
+        rows = [(_write_clock(app, led, rid, c, mono, now), c) for rid, c in open_]   # (oldest block first)
+        for n, (row, clock) in enumerate(rows, 1):
             if row is not None and clock.ended is not None:
-                _settle(led, row, clock, mono, now)
+                _settle(led, row, clock, mono, now, later=[c for r, c in rows[n:] if r and not r.get("native_id")])
     except _UNREADABLE:
         return
 
@@ -77,9 +79,13 @@ def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: fl
     if clock.endpoint_id and row.get("endpoint_id") != clock.endpoint_id:   # whose stop ends it, in any server
         led.update_job(rid, endpoint_id=clock.endpoint_id)
     job = clock.job or _job_of(app, rid)
-    if clock.metered and job and not row.get("native_id") and governance.unclaimed(led, row, [job]):
+    if clock.metered and job and not row.get("native_id") and (
+            governance.unclaimed(led, row, [job]) or governance.take_over(app, led, row, job)):
         led.update_job(rid, native_id=job)   # its block's own scheduler job: the meter reads what it bills
         row["native_id"] = job
+    if row.get("native_id") in clock.waiting and row.get("metered_at") is None:
+        led.update_job(rid, sched_state=meter.WAITING)
+        row["sched_state"] = meter.WAITING
     running = clock.seen and clock.ended is None and cost.clock_runs(app, rid)
     held = cost.clock_hours(app, rid, mono) / clock.nodes
     if clock.seen:   # a block that has run never reads 0
@@ -125,34 +131,45 @@ def _same_block_again(app: AppCtx, led: Ledger, rid: str, clock: BlockClock) -> 
     return False
 
 
-def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, now: float) -> None:
+def _its_jobs(led: Ledger, row: dict[str, Any], clock: BlockClock, later: list[BlockClock]) -> list[str]:
+    """The scheduler jobs that came of the block of `row`, which no worker named: those of `BlockClock.maybe` nothing
+    else counts. The blocks let go of since (`later`) may be as nameless, with the same jobs to choose from: jobs are
+    numbered as they were submitted, so each later block is left one of the last, and this one takes the rest."""
+    if not clock.gone or clock.ended == "refused":
+        return []
+    jobs = sorted(governance.unclaimed(led, row, clock.maybe), key=lambda j: int(re.split(r"\D", j)[0] or 0))
+    left = sum(1 for c in later if c.gone and c.ended != "refused" and set(c.maybe) & set(jobs))
+    return jobs[:max(1, len(jobs) - left)]
+
+
+def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, now: float, *,
+            later: list[BlockClock]) -> None:
     """The row of a block this session let go of (`BlockClock.ended`), the first of these that holds:
     - its scheduler job is linked: the accounting settles it — `released_at`, when its hours ended (it may have idled
       out long before anyone looked), bounds how long that is waited for (governance.released_by) and how far the
       accounting's last reading runs on (meter.billed);
     - a stop has seen everything on its endpoint gone (`BlockClock.gone`), and nothing else counts some of the jobs its
-      own may be among (`BlockClock.maybe`): they came of it, and the accounting settles each;
+      own may be among (`_its_jobs`): they came of it, and the accounting settles each;
     - it ran: it is charged what its clock says, to the latest it can have lived;
-    - all is gone there, but a release's answer was lost (`BlockClock.unread`): it may have cancelled the block, and
-      nothing can say what that billed, so it is charged its worst case, said to be that;
+    - all is gone there, and something says a block of it may have run (`BlockClock.unread`), but nothing can say what
+      that billed: it is charged its worst case, said to be that;
     - no job of it is left that could start or run (the scheduler refused it, it was never sent, such a stop found
       nothing of it): no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
     - else it may still be queued, or run: its hold stands, and this is asked again, until such a stop or that bound."""
     rid, linked = str(row["id"]), bool(row.get("native_id"))
-    jobs = governance.unclaimed(led, row, clock.maybe) if clock.gone and not linked else []
+    jobs = _its_jobs(led, row, clock, later) if not linked else []
     over = clock.gone and not clock.queued   # nothing of it is left, nor of ours to start it
     none_came = over or clock.ended == "refused" or not (clock.metered or clock.queued)
     if jobs:
-        governance.link_block_jobs(led, row, jobs, now)
+        governance.link_block_jobs(led, row, jobs, now, clock.waiting)
     elif not linked and clock.seen:
         b = governance.row_billed(led, row, now)
         led.update_job(rid, state="ended", sched_state="ENDED", charged=float(b.amount or 0.0), committed=0.0,
                        meter_source=meter.CLOCK, ended_at=now, clock_at=None,
                        reason="its block was let go of: billed by the session's own clock")
         governance.close_settled(led, {str(row["envelope_id"])}, now)
-    elif not linked and over and clock.unread:
-        governance.charge_worst_case(led, row, now, "a stop's cancel there went unanswered, so whether its block ran "
-                                                    "is not known")
+    elif not linked and over and clock.unread and clock.ended != "refused":
+        governance.charge_worst_case(led, row, now, "its block may have run, and its scheduler job was never known")
     elif not linked and none_came:
         led.drop_reservation(rid, reason="no block came of it")
     elif row.get("released_at") is None:

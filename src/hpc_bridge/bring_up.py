@@ -197,10 +197,14 @@ async def _ensure_endpoint_up(
             if (again := app.shapes.get(shape)) is not None:
                 again.earlier_unread = False   # (once: a second miss answers as it stands — nothing started)
     except _YesSpent as exc:   # the same call with no yes: the block as it is now, or the question about it
+        rt = app.shapes.get(shape)
+        kept = rt is not None and rt.spend_confirmed
+        if kept:   # another call's block is up: stated as it is — the terms this call names would let go of it
+            partition = account = walltime = cores = memory_gb = gpus = nodes = whole_node = workers = None
         st = await _ensure_endpoint_up(app, shape, partition, False, account, cores, memory_gb, gpus, nodes, whole_node,
                                        recheck=recheck, workers=workers, env=env, say_env=say_env, agent=agent,
                                        walltime=walltime)
-        st.notice = f"{_yes_spent_notice(str(exc))} {st.notice or ''}".strip()
+        st.notice = f"{_yes_spent_notice(str(exc), kept=kept)} {st.notice or ''}".strip()
         return st
     chosen: envs.Chosen | None = None
     if spec is not None:
@@ -369,8 +373,8 @@ class _Yes:
 
 class _YesSpent(Exception):
     """This call's yes covers another block than the one that would start now: a stop ended its block while the yes
-    waited, or another call changed terms the yes did not name. It starts nothing (`_ensure_endpoint_up` answers the
-    call as one with no yes); the message says which."""
+    waited, another call found it gone, or another call changed terms the yes did not name. It starts nothing
+    (`_ensure_endpoint_up` answers the call as one with no yes); the message says which."""
 
 
 class _YesUnreserved(Exception):
@@ -388,6 +392,8 @@ def _check_yes(app: AppCtx, rt: ShapeRuntime, asked: _Asked, yes: _Yes) -> None:
                        sizing=asked.sizing)
     if app.compute_stops != yes.stops:
         raise _YesSpent("a stop ended the block it was for")
+    if asked.confirmed_already and rt.reap.told:   # (a new block's yes clears it, warmth._provision)
+        raise _YesSpent("the block it was for was found gone, and another call was told so")
     if yes.block is not None and terms_key(app, would) != terms_key(app, yes.block):
         raise _YesSpent("another call changed the block's terms")
     if asked.confirmed_already and not (rt.spend_confirmed and terms_key(app, now) == terms_key(app, would)):

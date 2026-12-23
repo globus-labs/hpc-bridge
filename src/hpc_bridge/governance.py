@@ -31,7 +31,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -617,8 +617,8 @@ def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
 
 
 def unclaimed(led: Ledger, row: Mapping[str, Any], jobs: Iterable[str]) -> list[str]:
-    """Those of scheduler `jobs` that nothing else in the ledger counts, so they can be block reservation `row`'s: no
-    other row of its facility stands for them, and no campaign's pool started them."""
+    """Those of scheduler `jobs` that nothing else in the ledger counts, each once, so they can be block reservation
+    `row`'s: no other row of its facility stands for them, and no campaign's pool started them."""
     e = led.envelope(str(row["envelope_id"]))
     here = led.envelopes(facility=e["facility"]) if e is not None else []
     taken = {_base(j["native_id"]) for j in led.jobs(envelope_ids=[x["id"] for x in here])
@@ -626,13 +626,37 @@ def unclaimed(led: Ledger, row: Mapping[str, Any], jobs: Iterable[str]) -> list[
     for x in here:
         for camp in led.campaigns(envelope_id=x["id"]):
             taken |= {_base(b) for b in json.loads(camp.get("blocks_seen") or "[]")}
-    return [j for j in jobs if _base(j) not in taken]
+    free: dict[str | None, str] = {}
+    for j in jobs:
+        if _base(j) not in taken:
+            free.setdefault(_base(j), j)
+    return list(free.values())
 
 
-def link_block_jobs(led: Ledger, row: dict[str, Any], jobs: list[str], now: float) -> None:
-    """Scheduler `jobs` (one or more) came of block reservation `row`: the accounting settles each (`ledger`)."""
+def link_block_jobs(led: Ledger, row: dict[str, Any], jobs: list[str], now: float,
+                    waiting: Collection[str] = ()) -> None:
+    """Scheduler `jobs` (one or more) came of block reservation `row`: the accounting settles each (`ledger`).
+    `waiting`: those last seen still in the queue (`meter.WAITING`)."""
     ids = [str(row["id"]), *(_new_id("job") for _ in jobs[1:])]
     led.link_block_jobs(str(row["id"]), dict(zip(ids, jobs, strict=True)), released_at=now)
+    for rid, job in zip(ids, jobs, strict=True):
+        if job in waiting:
+            led.update_job(rid, sched_state=meter.WAITING)
+
+
+def take_over(app: AppCtx, led: Ledger, row: Mapping[str, Any], job: str) -> bool:
+    """The block that answered this session's yes was up already: scheduler `job`, which the row of a server that is
+    gone stands for. One job is counted on one row, whole: on block reservation `row` from now on, and that one holds
+    nothing. False: no such row (a live server's block is its own to count)."""
+    e = led.envelope(str(row["envelope_id"]))
+    for x in led.envelopes(facility=e["facility"]) if e is not None else []:
+        if x.get("approved_by") == app.session_token or _owner_alive(app, x):
+            continue
+        for j in led.jobs(envelope_id=x["id"], states=JOB_LIVE):
+            if j.get("source") == "pool_block" and j.get("native_id") and _base(j["native_id"]) == _base(job):
+                led.drop_reservation(j["id"], reason=f"its block went on in a later session: counted on {row['id']}")
+                return True
+    return False
 
 
 def drop_block_reservation(app: AppCtx, rid: str, why: str) -> None:

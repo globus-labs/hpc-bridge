@@ -71,6 +71,7 @@ from .notices.stop import (
     _failed_release_notice,
     _ledger_unread_notice,
     _no_cancel_notice,
+    _still_starting_notice,
     _stop_down_notice,
 )
 from .sched_adapter import adapter_for
@@ -657,7 +658,8 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
             if (cold.status != "needs_confirmation" and facility_caps(app).facility_endpoint
                     and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
-            return cold   # its session_spend is the session's: the boundary fills it (`_fills_spend`), not a scratch's
+            # (its session_spend is the session's: the boundary fills it, `_fills_spend`, not a scratch's)
+            return _unused_yes_ended(app, cold, "stop")
     with sched_channel.bound_call(app, facility=facility, endpoint=eid, name=name, given=True):
         if (moved := _stop_moved(app)) is not None:   # bound elsewhere while its login was checked
             return moved
@@ -673,7 +675,27 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
         waiting = swarm_sched.close_waiting(app, {eid} if eid else set(), "stop")   # nothing more starts there
         st = await _stop_endpoint_rest(app, jobs, campaigns, t0=t0)
         st = _after_swarms(app, st, kept, cancelled, short, agent) if (kept or cancelled or short) else st
-        return _after_waiting(st, waiting, agent, "stop")
+        st = _after_waiting(st, waiting, agent, "stop")
+        return st if eid is not None else _unused_yes_ended(app, st, "stop")
+
+
+def _unused_yes_ended(app: AppCtx, st: EndpointStatus, op: Literal["stop", "teardown"]) -> EndpointStatus:
+    """The answer `st` of a stop or a teardown that found no endpoint up. It ends the user's yes to a block as well,
+    whatever else it ended (an earlier server's blocks, one this session left): a yes still waiting
+    (`AppCtx.compute_stops`), and one whose bring-up failed — the next block is a new question. A block confirmed all
+    the same (its bring-up holds app.lock now, or came through meanwhile) is out of this call's reach: never `down`."""
+    if st.status not in ("down", "draining"):   # it asked, or was refused: nothing was ended
+        return st
+    app.compute_stops += 1
+    if not app.lock.locked() and governance.withdraw_unasked(
+            app, DEFAULT_SHAPE, f"its bring-up failed, and a {op} ended it"):
+        return st
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    if rt is not None and rt.spend_confirmed:
+        st.status, st.spend_stopped = "draining", False
+        st.block_state = calls._standing_block(app, DEFAULT_SHAPE)
+        st.notice = f"{_still_starting_notice(op)} {st.notice or ''}".strip()
+    return st
 
 
 def _in_flight_status(app: AppCtx, exc: sched_channel.CallInFlight | sched_channel.InFlight,
@@ -908,9 +930,6 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     if eid is None and facility_caps(app).facility_endpoint and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
     if eid is None:
-        app.compute_stops += 1
-        if not app.lock.locked():   # (locked: a bring-up runs, whose yes this did not end)
-            governance.withdraw_unasked(app, DEFAULT_SHAPE, "its bring-up failed, and a stop ended it")
         return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up" + _seeded_store_kept(app))
     if not facility_caps(app).can_cancel_blocks:  # a facility MEP: no release channel exists — drain honestly
         return await _stop_mep(app, eid)
@@ -1544,7 +1563,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
         return await _teardown_endpoint_rest(app, jobs, campaigns)   # awaits it, and starts nothing new
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
         st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
-        return await _teardown_seeded_store(app, st)
+        return _unused_yes_ended(app, await _teardown_seeded_store(app, st), "teardown")
     if (facility_caps(app).teardown_deletes_endpoint and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # no Globus login stored: its release and its reads ride Globus Compute — so admission stops, and nothing else
@@ -1988,8 +2007,6 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # already detached, but a block it left may still bill: say so again, never a bare 'down' (#178)
             return _left_blocks_status(app, None, None, "", op="detach")
         if task is None and eid is None:
-            app.compute_stops += 1
-            governance.withdraw_unasked(app, DEFAULT_SHAPE, "its bring-up failed, and a teardown ended it")
             return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up")
         if task is None and not facility_caps(app).teardown_deletes_endpoint:
             # A facility MEP is NOT ours to destroy (and there's no release channel): detach — drop our

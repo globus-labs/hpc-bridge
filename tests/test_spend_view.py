@@ -11,17 +11,21 @@ import json
 import os
 import re
 import time
+from concurrent.futures import Future
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from hpc_bridge import (
     batch,
     commands,
+    cost,
     display,
     governance,
     meter,
     sched_channel,
+    sched_jobs,
     scheduler_ops,
     server,
     spend_view,
@@ -36,6 +40,7 @@ from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
     _app,
     _block_in_envelope,
     _confirmed,
+    _new_session,
     _ShellRunner,
     pbs,
     world,
@@ -321,6 +326,23 @@ async def _asked(world, *, fate: dict | None = None):  # noqa: F811
     return compute
 
 
+def _sent_check(runner) -> Future:
+    """The check `runner` sent, as the SDK holds it: registered, and no worker has answered it."""
+    fut = Future()
+    fut.task_id = "0c0c0c0c-0000-4000-8000-000000000001"
+    client = SimpleNamespace(get_task=runner.lookup)
+    runner.sent_checks = lambda: [] if fut.done() else [(fut, client, time.time() - 60)]
+    return fut
+
+
+def _answers_on(world, job: str) -> None:  # noqa: F811
+    """A worker of block `job` answers the session's checks."""
+    login, compute = world.app.test_runner, _ShellRunner(world.sched, world.tmp / "home")
+    compute.check_prefix, compute._canary = "compute", _ok(job)
+    world.app.runner_factory = lambda _eid, user_endpoint_config=None, **_kw: (
+        compute if (user_endpoint_config or {}).get("compute") else login)
+
+
 async def _not_confirmed(*_a, **_k):
     return False, "cancel not confirmed (unconfirmed)"
 
@@ -378,6 +400,128 @@ async def test_a_check_that_answered_with_nobody_waiting_names_its_blocks_job(wo
 
 
 # ---- which job was the block's, and when it can be said that none was ------------------------------------------------
+
+@pytest.mark.parametrize("end", ["stop", "teardown"])
+async def test_a_job_a_probe_guessed_and_a_release_cancelled_is_counted_once(world, end):  # noqa: F811
+    """The poll's probe saw it, unable to tell it for this block's; the release then cancelled it. (It had two rows.)"""
+    app = world.app
+    await _asked(world)
+    job = _pilot(world, ran_s=1800)
+    await _block(app)
+    assert app.shapes["compute"].pilots.subject == job and not app.shapes["compute"].pilots.exact
+    out = await (server._stop_endpoint if end == "stop" else server._teardown_endpoint)(app, jobs="cancel")
+    assert (out.session_spend, out.session_spend_basis) == (pytest.approx(2.0, abs=0.01), "scheduler"), out
+    assert [r["native_id"] for r in _rows(app)] == [job], _rows(app)
+
+
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("left_by", ["stop", "switch"])
+async def test_a_check_that_ran_after_its_block_was_let_go_of_is_never_free(world, left_by, named):  # noqa: F811
+    """A stop, or a switch, while the check was queued; a block then came up for it, ran it and idled out, so the next
+    stop finds nothing there. Its answer names the job, which the accounting settles; read at the service alone, it
+    names none, and the block is charged its worst case. (It had read 0: "no block came of it".)"""
+    app = world.app
+    check = await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+    sent = _sent_check(check)
+    if left_by == "stop":
+        assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    else:
+        await _block(app, partition="shared", yes=False)
+    job = _pilot(world, ran_s=1800)
+    world.sched.set(job, state="COMPLETED", elapsed=1800)
+    if named:
+        sent.set_result(SimpleNamespace(stdout=f"HPCB_JOB {job}\n", stderr="", returncode=0))
+    check.fate = {"pending": False, "status": "success"}
+    out = await server._stop_endpoint(app, jobs="cancel")
+    billed, basis = (2.0, "scheduler") if named else (4.2, "worst_case")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(billed, abs=0.01),
+                                                                       basis), out
+    assert [r["native_id"] for r in _rows(app)] == [job if named else None], _rows(app)
+
+
+async def test_two_blocks_nobody_answered_on_are_each_given_their_own_job(world):  # noqa: F811
+    """A CPU block, then a GPU block on another account instead, neither's job known. One stop cancels both jobs: they
+    are numbered as they were asked for. (The older block had taken both, at its rate, on its account's budget.)"""
+    app = world.app
+    app.facility.partitions = [*app.facility.partitions, GPU.model_copy(update={"cores": 4})]
+    app.facility.allocation_units = AllocationUnits(billing_per_unit=1000, gpu="GPU-hours", cpu="CPU-hours")
+    await _asked(world)
+    assert (await _block(app, partition="gpuA", account="gpu-acct")).status == "provisioning"
+    cpu, gpu = _pilot(world, state="PENDING", ran_s=0), _pilot(world, ran_s=1800)
+    world.sched.set(gpu, billing=4000)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.session_spend, out.session_spend_unit) == (pytest.approx(2.0, abs=0.01), "GPU-hours"), out
+    assert {r["account"]: (r["native_id"], job_hold(r)) for r in _rows(app)} == {
+        None: (cpu, 0.0), "gpu-acct": (gpu, pytest.approx(2000.0, abs=5))}, _rows(app)
+
+
+async def test_a_block_still_up_after_a_restart_is_counted_on_one_row(world):  # noqa: F811
+    """The next server's yes is answered by the block the last one left up: its job is that session's now, whole, and
+    the row it had holds nothing. (Both were charged: 2.0 by the accounting, 1.33 by the clock.)"""
+    job = _pilot(world, ran_s=600)
+    _answers_on(world, job)
+    assert (await _block(world.app)).status == "up"
+    _said(world.app)
+    app = world.app = _new_session(world)
+    _answers_on(world, job)
+    assert (await _block(app)).status == "up"
+    _said(app)
+    assert [(r["state"], r["native_id"], job_hold(r)) for r in _rows(app)] == [
+        ("refused", job, 0.0), ("reserved", job, pytest.approx(4.2))], _rows(app)
+    world.sched.set(job, elapsed=1800)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.session_spend, out.session_spend_basis) == (pytest.approx(2.0, abs=0.01), "scheduler"), out
+    assert sum(job_hold(r) for r in _rows(app)) == pytest.approx(2.0, abs=0.01), _rows(app)
+
+
+async def test_a_live_servers_block_stays_on_its_own_row(world):  # noqa: F811
+    """Two servers on one block: the other's row still counts its job, and is never taken from it."""
+    job = _pilot(world, ran_s=600)
+    _answers_on(world, job)
+    await _block(world.app)
+    _said(world.app)
+    app = world.app = _new_session(world, owner_gone=False)
+    _answers_on(world, job)
+    await _block(app)
+    _said(app)
+    assert [(r["state"], r["native_id"]) for r in _rows(app)] == [("reserved", job), ("reserved", None)], _rows(app)
+
+
+@pytest.mark.parametrize("exact", [True, False])
+async def test_a_job_last_seen_in_the_queue_has_billed_nothing(world, monkeypatch, exact):  # noqa: F811
+    """Its pilot waits, and the user asks what another partition would cost, then stops. The accounting lists no job
+    that was never eligible to start (a later start time, a hold), so nothing more is ever read of it. (Its worst case
+    had read as spent, in every answer.)"""
+    app = world.app
+    await _asked(world)
+    job = _pilot(world, state="PENDING", ran_s=0)
+    app.shapes["compute"].pilots = SeenPilots(jobs=((job, "P", "BeginTime", "PENDING"),), at=time.monotonic(),
+                                              subject=job, exact=exact)
+    out = await _block(app, partition="shared", yes=False)
+    assert (out.status, out.session_spend) == ("needs_confirmation", 0.0), out
+
+    async def lists_nothing(*_a, **_k):
+        return governance.Tick(True)
+
+    monkeypatch.setattr(sched_jobs, "tick", lists_nothing)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", 0.0, None), out
+    assert [(r["native_id"], r["sched_state"]) for r in _rows(app)] == [(job, "PENDING")], _rows(app)
+
+
+async def test_a_refused_block_takes_no_other_blocks_job(world, monkeypatch):  # noqa: F811
+    """The scheduler refused the first block's submission: no job of it ever was, whatever a later release cancels or
+    leaves unanswered."""
+    app = world.app
+    await _asked(world)
+    cost.end_block(app.shapes["compute"], app, "refused")
+    clock = next(iter(app.block_clocks.values()))
+    cost.offer_cancelled(app, clock.endpoint_id, [_pilot(world)])
+    cost.release_unread(app, clock.endpoint_id)
+    cost.all_gone(app, clock.endpoint_id)
+    spend_view.write_clocks(app)
+    assert [(r["state"], r["native_id"]) for r in _rows(app)] == [("refused", None)], _rows(app)
+
 
 @pytest.mark.parametrize("known", ["told", "late"])
 async def test_a_blocks_own_job_is_never_taken_for_an_earlier_blocks(world, known):  # noqa: F811

@@ -227,12 +227,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   Every job the stops of its endpoint cancelled that nothing else counts is read in the scheduler's accounting, on a row
   of its own, once a stop has seen nothing left there; until then its worst case is held. A teardown reads it before the
   endpoint is deleted. It is free only when nothing says that it may have run: where a release's answer was lost, so what
-  it cancelled is not known, the block is charged its worst case, and the answer says so (`worst_case`).
+  it cancelled is not known, or hpc-bridge's check ran on a block nothing can name, the block is charged its worst case,
+  and the answer says so (`worst_case`). A block whose job never left the queue reads 0.
+- **A block reused after a restart is counted once** (Stage 8): whole, on the session that has it now.
 - **A yes covers the block terms it was admitted for, and nothing else** (Stage 8). A `confirm_spend=True` waits its turn
   behind the session's other calls, and one of them could change or end the block meanwhile. The yes then started a block
   its user had not seen, or one no budget and no ceiling counted.
-  - A stop or a teardown came between, or a parallel call changed terms the yes did not name: nothing starts, and the
-    answer is `needs_confirmation` with the block's terms as they are now.
+  - A stop or a teardown came between, another call was told that the block is gone, or a parallel call changed terms
+    the yes did not name: nothing starts, and the answer is `needs_confirmation` with the block's terms as they are now —
+    or the block another call has up, left as it is.
   - The call names its own terms: it is admitted again and goes on, as if the calls had come one after the other,
     `refused` `envelope_ceiling` included.
 - **A ledger that is there but cannot be read is never taken for "nothing recorded"** (Stage 8).
@@ -242,8 +245,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   - `status` and `session_spend` still answer.
 - **A ledger write that fails while a yes is given up no longer blocks every later yes** (Stage 8). The call answers, and
   the reservation is given back at the next yes or stop.
-- **A stop or a teardown that finds no endpoint up ends an unused yes also where no ledger is kept** (Stage 8), and a stop
-  on a state directory that can hold no ledger can answer `down`, as a teardown there already did.
+- **A stop or a teardown that finds no endpoint up ends an unused yes** (Stage 8) whatever else it ends, and also where no
+  ledger is kept: the next command had started a billed block on a yes whose bring-up had failed. While a confirmed
+  block's bring-up is still running, it answers `draining`, never `down`.
+- **A stop on a state directory that can hold no ledger can answer `down`** (Stage 8), as a teardown there already did.
 - **The spend question says when a yes would be refused under `HPC_BRIDGE_ENVELOPE_MAX`** because the ledger cannot be
   used or the block's walltime is not known, and why (Stage 8). `run_shell`'s question about a block another conversation
   confirmed no longer says that the yes adds to a budget: it adds nothing.

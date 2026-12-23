@@ -713,6 +713,7 @@ WORST_CASE = "worst_case"
 # the `meter_source` of a reservation charged its whole worst case at its close, never read (a campaign's: pool.py; a
 # block's whose job was never read: governance.close_admission)
 RESERVATION = "reservation"
+WAITING = "PENDING"   # a row's `sched_state`: its job was in the queue when last seen, not running
 
 
 @dataclass(frozen=True)
@@ -771,8 +772,9 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
 
 def _unread(j: Mapping[str, Any]) -> Billed:
     """A row that is over and that no accounting read: not known — but a compute block whose scheduler job is known
-    did come, so the session's spend never reads nothing for it: at most what the row holds."""
-    came = j.get("source") == "pool_block" and j.get("native_id")
+    did come, so the session's spend never reads nothing for it: at most what the row holds. Not one last seen waiting
+    in the queue: it had billed nothing (Slurm's accounting does not list a job that was never eligible to start)."""
+    came = j.get("source") == "pool_block" and j.get("native_id") and j.get("sched_state") != WAITING
     return Billed(job_hold(dict(j)) if came else None, WORST_CASE)
 
 

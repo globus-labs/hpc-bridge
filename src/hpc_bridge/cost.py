@@ -3,10 +3,11 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Iterable
+from typing import Any
 
 from . import shapes
 from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
-from .runner import CanaryResult
+from .runner import CanaryResult, answered_job
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -152,6 +153,9 @@ def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) 
                 clock.job = pilots.subject
             else:
                 clock.maybe = (*clock.maybe, pilots.subject)
+        if pilots is not None:
+            clock.waiting = frozenset(job for job, state, *_ in pilots.jobs if state != "R")
+        clock.checks = tuple(sent[0] for sent in getattr(rt.runner, "sent_checks", list)())
         clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
 
 
@@ -194,10 +198,24 @@ def release_unread(app: AppCtx, endpoint_id: str) -> None:
 def all_gone(app: AppCtx, endpoint_id: str, *, queued: bool = False) -> None:
     """No block of `endpoint_id` is left: a confirmed stop, a teardown's confirmed release. What each of the session's
     own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
-    endpoint is deleted), that no block will come of it."""
+    endpoint is deleted), that no block will come of it. A check that ran after its block was let go of ran on a block
+    that came up for it: on the job its answer names, else on one nothing here can name."""
     for clock in _unsettled_on(app, endpoint_id):
-        if clock.ended is not None:
-            clock.gone, clock.queued = True, queued
+        if clock.ended is None:
+            continue
+        clock.gone, clock.queued = True, queued
+        for ran, job in (_check_ran(app, check) for check in clock.checks):
+            if job is not None:
+                clock.maybe = (*clock.maybe, job)
+            clock.unread = clock.unread or (ran and job is None)
+
+
+def _check_ran(app: AppCtx, check: Any) -> tuple[bool, str | None]:
+    """Did `check` (a canary's future) run, by its own answer or by what a stop's look read at the service
+    (`AppCtx.resolved_checks`), and in which scheduler job, where the answer is here to say?"""
+    if check.done() and not check.cancelled() and check.exception() is None:
+        return True, answered_job(check.result())
+    return app.resolved_checks.get(str(getattr(check, "task_id", None))) == "ok", None
 
 
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:

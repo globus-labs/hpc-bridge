@@ -147,7 +147,11 @@ class BlockClock:
     # The scheduler jobs its own may be among: every one a release there has cancelled since the yes, and the pilot a
     # probe saw there but could not tell for its own (`SeenPilots.exact`)
     maybe: tuple[str, ...] = ()
-    unread: bool = False         # a release there may have gone out, its answer lost: it may have cancelled one unnamed
+    waiting: frozenset[str] = frozenset()   # those a probe last saw waiting in the queue, never running
+    # Something shows that a block of it may have run, and nothing names its job: a release there may have gone out and
+    # its answer was lost (it may have cancelled one), or our check ran after the block was let go of
+    unread: bool = False
+    checks: tuple[Any, ...] = ()   # the checks (futures) still queued when it was let go of: one that runs has a block
     gone: bool = False           # a stop, or a teardown's release, saw nothing of it left there
     queued: bool = False         # let go of with our check still queued there: a block may yet start for it
     settled: bool = False        # its row says how it ended: nothing more is written

@@ -329,6 +329,17 @@ def test_a_watch_that_never_saw_the_cells_own_pilot_fails_blind():
     assert qcr.own_pilots(_trace(DOWN)) == {"7"}
 
 
+@pytest.mark.parametrize("after,ok", [(0.0, True), (0.4, True), (2.0, False)])
+def test_the_scale_out_of_the_stops_own_pilot_is_not_one_after_it(after, ok):
+    """The pilot was submitted within the second before the stop was called: its scale-out is in the lines read from
+    there, and is not a relaunch. One later than it still is."""
+    called = T_STOP - 0.6
+    line = qcr.LogLine(called - 0.9 + after, "uep 34aaadd8",
+                       "status_handling:207 scale_out_facade [Scaling executor X] Scaling out by 1 blocks")
+    w = _watch(_job("7", called - 0.9, state="CANCELLED", reason=""), log_lines=[line])
+    assert qcr.no_relaunch_after_down(_trace(DOWN), w).ok is ok and qcr.strategy_after_stop(w).ok is ok
+
+
 def test_a_scale_out_in_the_endpoint_log_that_the_tap_missed_fails_blind():
     line = qcr.LogLine(T_STOP + 61, "uep 9f7c4349", "INFO MainProcess-443 JobStatusPoller-x parsl.executors."
                        "status_handling:207 scale_out_facade [Scaling executor X] Scaling out by 1 blocks")

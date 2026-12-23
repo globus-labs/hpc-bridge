@@ -760,6 +760,11 @@ def _canary_result(res: object, answered_at: float) -> CanaryResult:
                         block_measure=parse_measure(stdout))
 
 
+def answered_job(res: object) -> str | None:
+    """The scheduler job the worker that answered a canary runs in, or None when its answer does not say."""
+    return _parse_canary_tagged(getattr(res, "stdout", "") or "", _CANARY_JOB)
+
+
 def _float_or_none(v: str | None) -> float | None:
     try:
         return float(v) if v is not None else None

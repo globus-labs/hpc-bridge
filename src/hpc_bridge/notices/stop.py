@@ -40,6 +40,13 @@ def _ledger_unread_notice(app: AppCtx, op: Literal["stop", "teardown"], exc: Bas
             f"`{cancel.format(job='<job>')}`.")
 
 
+def _still_starting_notice(op: Literal["stop", "teardown"]) -> str:
+    """A stop or a teardown that found no endpoint up, while a block the user confirmed was being brought up."""
+    return (f"Spend is NOT confirmed stopped: a compute block the user confirmed is being brought up by another call, "
+            f"and this {op} came before there was anything of it to end. Call {op}_endpoint again once that call has "
+            "answered.")
+
+
 _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero-SSH)."
 
 
