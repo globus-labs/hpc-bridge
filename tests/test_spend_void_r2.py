@@ -35,7 +35,7 @@ async def test_1_a_running_batch_never_sends_a_row_to_a_block_that_became_held()
     run = app.batches[bid]
     assert len(runner.commands) == 1
     runner.futures[0].finish(_ok_report(0))
-    work_queue._collect_batch(app, run)                       # row 0 settled: nothing of ours on the block now
+    work_queue._collect(app, run)                       # row 0 settled: nothing of ours on the block now
     runner._canary = _failed_canary(RECEIPT)       # the next check meets a submit that may have queued its job
     held = await _ensure_endpoint_up(app, recheck=True)
     assert held.status == "provisioning" and rt.block.may_be_queued is not None

@@ -232,9 +232,28 @@ def _out_now(c: dict[str, int]) -> int:
     return c.get("in_flight", 0) + c.get("submit_unknown", 0)
 
 
+def _is_campaign(q: Queue) -> bool:
+    """Whether the queue's record is a campaign and all its batches, not one batch."""
+    return q.id.startswith("camp-")
+
+
+def _batches(led: Ledger, q: Queue) -> list[dict[str, Any]]:
+    return led.campaign_batches(q.id) if _is_campaign(q) else [led.batch(q.id)]
+
+
+def _holding(led: Ledger, q: Queue) -> list[dict[str, Any]]:
+    """The queue's rows that hold a slot now (in flight, of unknown fate, presumed lost)."""
+    return led.campaign_holding(q.id) if _is_campaign(q) else led.tasks(q.id, states=HOLDING)
+
+
 def _row_key(index: int, attempt: int) -> str:
     """`Queue.sent`'s key for the task of one row's attempt."""
     return f"{index}.{attempt}"
+
+
+def _key_of(t: dict[str, Any]) -> str:
+    """`Queue.sent`'s key for the task a row of the ledger went out in: its chunk, else its own."""
+    return str(t["chunk"]) if t.get("chunk") else _row_key(int(t["idx"]), int(t["attempt"]))
 
 
 def _out(q: Queue) -> set[tuple[int, int]]:
@@ -300,7 +319,7 @@ def _adopt(app: AppCtx, bid: str) -> Queue | None:
     if not lease.ok:
         return None
     b = led.batch(bid)
-    q = app.batches[bid] = Queue(bid, backends.for_batch(app, bid), adopted=True)
+    q = app.batches[bid] = Queue(bid, backends.for_batch(app, bid))
     if b["state"] in ("admitting", "needs_sizing"):
         # one waiting for its size owes the yes as well (`pause` keeps it at needs_sizing): a resize alone never
         # resumes it on whatever block this process has confirmed for other work (review R2-I)
@@ -1058,7 +1077,6 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         q = Queue(bid, block)
         if old is not None:   # results of tasks sent on the old block still settle through their own futures
             q.sent = old.sent
-            q.adopted = old.adopted   # rows a dead server queued are still reconciled after the resume
             if old.loop is not None and not old.loop.done():
                 old.loop.cancel()
         app.batches[bid] = q
@@ -1573,7 +1591,9 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
     q = _live(app, camp)
     if old is not None:   # this process's own chunks still out: kept, never sent again
         q.sent = old.sent
-    await _reconcile_campaign(app, camp, q)
+    await _pull(app, q)
+    await _reconcile(app, q)
+    _finish(app, q)
     async with app.lock:
         admitted = _admit_campaign(app, led.campaign(cid) or camp)
     _start_campaign_loop(app, cid)
@@ -1716,10 +1736,10 @@ async def _batch_pass(app: AppCtx, bid: str, q: Queue, deadline: float | None = 
     b = led.batch(bid)
     if b.get("cancel_requested"):
         await _apply_cancel(app, q, str(b["cancel_requested"]), deadline=deadline)
-    _collect_batch(app, q)
+    _collect(app, q)
     if _has_time(deadline, 20):
         await _pull(app, q)
-        await _reconcile_batch(app, q)
+        await _reconcile(app, q)
     _presume(app, q)
     if _has_time(deadline, 40):
         await _look(app, q)
@@ -1736,7 +1756,7 @@ async def _batch_pass(app: AppCtx, bid: str, q: Queue, deadline: float | None = 
             pause(app, bid, why.why)
     async with app.lock:
         n = _admit_batch(app, q)
-    _maybe_done(app, q)
+    _finish(app, q)
     q.backend.passed(app, q)
     q.wake.set()
     return n
@@ -1754,19 +1774,22 @@ async def tick_campaign(app: AppCtx, cid: str) -> dict[str, Any] | None:
         q = _live(app, camp)          # a restarted server: what the dead one left out is read (review round 2)
     if q is not None:
         async with q.passing:
-            camp = _collect_campaign(app, camp)
-            camp = _refresh_campaign(app, camp)
+            _collect(app, q)
+            _finish(app, q)
+            camp = _refresh_campaign(app, led.campaign(cid) or camp)
             if camp["state"] == "aborting" and _mine(app, camp) and _now() - q.last_end >= REST_EVERY_S:
                 q.last_end = _now()
                 camp, _lst, _ended = await _abort_step(app, camp)   # an at_deadline abort acts with no tool call
             if _reads(app, camp):
-                await _reconcile_campaign(app, camp, q)               # any state but closed: it only reads the service
+                await _pull(app, q)               # any state but closed: it only reads the service
+                await _reconcile(app, q)
             async for _verdict in q.backend.look(app, q, camp):
                 pass   # a pool's own evidence settles no row: what became of one is its task's word, or the abort's
             camp = led.campaign(cid) or camp
             if camp["state"] == "open" and _mine(app, camp) and _elsewhere(app, camp) is None:
                 async with app.lock:
                     _admit_campaign(app, camp)
+            _finish(app, q)
     else:
         camp = _refresh_campaign(app, camp)
     return led.campaign(cid) or camp
@@ -2018,7 +2041,7 @@ def _admit_campaign(app: AppCtx, camp: dict[str, Any]) -> int:
         sent += 1
     if sent:
         led.update_campaign(cid, heartbeat=_now())
-        _note_group(app, camp, q)
+        _note_sends(app, q)
     return sent
 
 
@@ -2029,121 +2052,119 @@ def _drop(app: AppCtx, q: Queue, sent: Sent) -> None:
     q.backend.dropped(app, sent)
 
 
-def _collect_batch(app: AppCtx, q: Queue) -> None:
+def _id_of(sent: Sent) -> str | None:
+    """The service's id for a send, once it gave one (the SDK's submitter thread sends, and the service answers, after
+    the submit returned)."""
+    tid = getattr(sent.handle, "task_id", None)
+    return str(tid) if tid else None
+
+
+def _note_sends(app: AppCtx, q: Queue) -> None:
+    """What the service has said of this process's sends, on the record as soon as it exists: each task's id on its
+    rows, and every task group they went out in — a server that restarts finds its tasks by them. A campaign's
+    `last_send_at` is the moment of the actual send, which the abort's grace counts from."""
     led = _led(app)
+    for sent in q.sent.values():
+        tid = _id_of(sent)
+        if tid is None or sent.noted:
+            continue
+        for bid, idx, attempt in sent.rows:
+            t = led.task(bid, idx)
+            if t is not None and int(t["attempt"] or 0) == attempt and not t.get("task_id"):
+                led.set_task_id(bid, idx, attempt, tid)
+        sent.noted = True
+        if _is_campaign(q):
+            led.update_campaign(q.id, last_send_at=_now())
     for tg in q.backend.facts().groups:
         if tg not in q.groups:
-            # on the record as soon as the service minted it: every runner's (reconciliation reads them all, and a
-            # server that restarts too)
             led.add_task_group(q.id, tg)
             q.groups.add(tg)
-    for sent in list(q.sent.values()):
-        _bid, index, attempt = sent.rows[0]
-        tid = getattr(sent.handle, "task_id", None)
-        if tid:
-            t = led.task(q.id, index)
-            if t is not None and t.get("attempt") == attempt and not t.get("task_id"):
-                led.set_task_id(q.id, index, attempt, str(tid))
-        if not sent.handle.done():
-            continue
+
+
+def _collect(app: AppCtx, q: Queue) -> None:
+    """Every send of this process's that came back, into the ledger."""
+    back = [sent for sent in q.sent.values() if sent.handle.done()]
+    _note_sends(app, q)
+    for sent in back:
         _drop(app, q, sent)
-        if sent.handle.cancelled():
-            led.settle(q.id, index, attempt, "backlog", only_from=("in_flight",))
-            continue
-        exc = sent.handle.exception()
-        if exc is None:
-            _settle_answer(app, q, index, attempt, q.backend.read(app, q, sent, sent.handle.result()), sent)
-            continue
-        if not tid:   # the submit itself failed: the POST may still have reached the service (S4)
-            led.settle(q.id, index, attempt, "submit_unknown", only_from=("in_flight",),
-                       evidence=f"the submit failed: {f'{type(exc).__name__}: {exc}'[:300]}", unknown_since=_now(),
-                       unheld=None)
-            ledger_session.event(q.id, "batch.settle", index, attempt, "submit_unknown")
-            continue
-        failed = q.backend.failure(exc)
-        if failed is None:   # the channel's failure, not the task's: `_pull` finds its result, now
-            q.last_recover = 0.0
-            continue
-        _settle_answer(app, q, index, attempt, failed, sent)
+        answer = _came_back(app, q, sent)
+        if answer is not None:
+            _settle(app, q, sent.key, answer, sent)
 
 
-def _note_group(app: AppCtx, camp: dict[str, Any], q: Queue) -> None:
-    """The task groups the pool's sends went out in, once the service minted them, on the record: a restarted server
-    finds there the chunks whose ids it never recorded."""
-    for tg in q.backend.facts().groups:
-        if tg not in q.groups:
-            _led(app).add_task_group(camp["id"], tg)
-            q.groups.add(tg)
+def _came_back(app: AppCtx, q: Queue, sent: Sent) -> Answer | None:
+    """What a send that came back says of its rows. None: nothing more now — the channel failed, not the task, so its
+    slot is kept and `_pull` finds its result; or a batch's row whose submit never got an id, settled here."""
+    try:
+        got = sent.handle.result()
+    except Exception as exc:  # noqa: BLE001 - what it means for the rows is the backend's to say
+        if not _is_campaign(q) and (sent.handle.cancelled() or _id_of(sent) is None):
+            _never_got_an_id(app, q, sent, exc)
+            return None
+        answer = q.backend.failure(exc)
+        if answer is None:
+            q.last_recover = 0.0   # now
+        return answer
+    return q.backend.read(app, q, sent, got)
 
 
-def _note_ids(app: AppCtx, camp: dict[str, Any], q: Queue) -> None:
-    """Task ids the SDK set after the submit returned (its submitter thread sends, and the service answers, later):
-    recorded on the chunk's rows as soon as they exist — the moment of the actual send, which the abort's grace counts
-    from."""
+def _never_got_an_id(app: AppCtx, q: Queue, sent: Sent, exc: Exception) -> None:
+    """A row of a batch whose submit was cancelled, so it was never sent; or failed, and then its POST may still have
+    reached the service (S4)."""
     led = _led(app)
-    for chunk, sent in list(q.sent.items()):
-        tid = getattr(sent.handle, "task_id", None)
-        if not tid or sent.noted:
-            continue
-        for t in led.chunk_rows(chunk):
-            if t["state"] in HOLDING and not t.get("task_id"):
-                led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), str(tid))
-        sent.noted = True
-        led.update_campaign(camp["id"], last_send_at=_now())
-    _note_group(app, camp, q)
+    bid, index, attempt = sent.rows[0]
+    if sent.handle.cancelled():
+        led.settle(bid, index, attempt, "backlog", only_from=("in_flight",))
+        return
+    led.settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",),
+               evidence=f"the submit failed: {f'{type(exc).__name__}: {exc}'[:300]}", unknown_since=_now(), unheld=None)
+    ledger_session.event(bid, "batch.settle", index, attempt, "submit_unknown")
 
 
-def _collect_campaign(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
-    """Every chunk of this process's that came back: its rows settled from their own results, the rows it never
-    started back to the backlog (cancelled once their batch is), the block's workers and job learnt, the rows' walls
-    kept for the next chunk's size. A row its chunk said nothing of is lost, on that evidence."""
-    q = app.campaigns.get(camp["id"])
-    if q is None:
-        return camp
-    _note_ids(app, camp, q)
-    for chunk, sent in list(q.sent.items()):
-        if not sent.handle.done():
-            continue
-        q.sent.pop(chunk, None)
-        q.backend.dropped(app, sent)
-        try:
-            res = sent.handle.result()
-        except Exception as exc:  # noqa: BLE001 - what it means for the rows is the backend's to say
-            answer = q.backend.failure(exc)
-            if answer is None:   # the channel's failure, not the task's: `_reconcile_campaign` finds its result
-                q.last_recover = 0.0
-                continue
-        else:
-            answer = q.backend.read(app, q, sent, res)
-        _settle_chunk(app, camp, chunk, answer, sent)
-    _finish_batches(app, camp["id"])
-    return _led(app).campaign(camp["id"]) or camp
-
-_REPORT_FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "truncated", "job_id", "host", "workers",
-                  "remaining_s", "started_at", "wall_s", "cpu_s", "peak_rss_kb", "why", "nproc", "cpus", "gpu_ids")
+def _settle(app: AppCtx, q: Queue, key: str, answer: Answer, sent: Sent | None = None) -> None:
+    """One task's answer into the ledger: a campaign's task is a chunk of rows, a batch's one row. `sent`: the task as
+    this process sent it (None: pulled by REST, or after a restart — which block it ran on is not known here, so it
+    vouches for none)."""
+    if _is_campaign(q):
+        _settle_chunk(app, q, key, answer, sent)
+    else:
+        index, attempt = map(int, key.split("."))
+        _settle_row(app, q, index, attempt, answer, sent)
 
 
 def _report_fields(rep: row_engine.TaskReport) -> dict[str, Any]:
-    out = {"rc": rep.rc, "tail": rep.tail[-row_engine.TAIL_BYTES:],
-           "stderr_tail": rep.stderr_tail[-row_engine.STDERR_TAIL_BYTES:],
-           "stdout_path": rep.stdout_path, "stdout_bytes": rep.stdout_bytes, "truncated": int(bool(rep.truncated)),
-           "job_id": rep.job, "host": rep.host, "workers": rep.workers, "remaining_s": rep.remaining_s,
-           "started_at": rep.started, "wall_s": rep.wall_s, "cpu_s": rep.cpu_s, "peak_rss_kb": rep.peak_rss_kb,
-           "why": rep.why, "nproc": rep.nproc, "cpus": rep.cpus, "gpu_ids": rep.gpu_ids}
-    return {k: v for k, v in out.items() if k in _REPORT_FIELDS}
+    """A row's own result as the ledger keeps it, its use measured inside its block among it."""
+    return {"rc": rep.rc, "tail": rep.tail[-row_engine.TAIL_BYTES:],
+            "stderr_tail": rep.stderr_tail[-row_engine.STDERR_TAIL_BYTES:],
+            "stdout_path": rep.stdout_path, "stdout_bytes": rep.stdout_bytes, "truncated": int(bool(rep.truncated)),
+            "job_id": rep.job, "host": rep.host, "workers": rep.workers, "remaining_s": rep.remaining_s,
+            "started_at": rep.started, "wall_s": rep.wall_s, "cpu_s": rep.cpu_s, "peak_rss_kb": rep.peak_rss_kb,
+            "why": rep.why, "nproc": rep.nproc, "cpus": rep.cpus, "gpu_ids": rep.gpu_ids}
+
+
+def _no_answer(app: AppCtx, bid: str, index: int, attempt: int, why: str, /, *, retry: str | None,
+               evidence: str | None = None, event: str = "lost", **about: Any) -> None:
+    """A row whose result will never come: sent again, on the evidence `retry`, where that is given (its batch is
+    idempotent), else lost, saying `why`."""
+    if retry is not None:
+        _led(app).settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=retry)
+    else:
+        _led(app).settle(bid, index, attempt, "lost", only_from=HOLDING, settled_by=f"evidence: {why}",
+                         evidence=why if evidence is None else evidence)
+    ledger_session.event(bid, "batch.settle", index, attempt, event, **about)
 
 
 def _ended_state(b: dict[str, Any]) -> str:
     return "cancelled" if b.get("cancel_requested") == "abort" or b["state"] == "cancelled" else "backlog"
 
 
-def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, answer: Answer, sent: Sent | None = None) -> None:
-    """One chunk's answer — its handle's (`sent`), or one pulled after a restart: its rows settled from their own
-    results, the rows it never started back to the backlog (cancelled once their batch is), a duplicate attempt holding
-    its slot as submit_unknown (its first copy's result is still to come), the block's workers and job learnt, the rows'
-    walls kept for the next chunk's size. A row its chunk said nothing of is lost, on that evidence."""
+def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent | None = None) -> None:
+    """A chunk's answer: its rows settled from their own results, the rows it never started back to the backlog
+    (cancelled once their batch is), a duplicate attempt holding its slot as submit_unknown (its first copy's result is
+    still to come), the block's workers and job learnt, the rows' walls kept for the next chunk's size. A row its chunk
+    said nothing of is lost, on that evidence."""
     led = _led(app)
-    camp = led.campaign(camp["id"]) or camp
+    camp = led.campaign(q.id) or {}
     walls = _walls(camp)
     seen = json.loads(camp.get("blocks_seen") or "[]")
     workers = camp.get("workers_seen")
@@ -2169,9 +2190,9 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, answer: Answer,
                 state = "done"
             else:
                 state = "failed"
-            fields = _report_fields(rep)
-            led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by="result", **fields)
-            ledger_session.event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=camp["id"],
+            led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by="result",
+                       **_report_fields(rep))
+            ledger_session.event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=q.id,
                                  job_id=rep.job, rc=rep.rc)
             if rep.wall_s is not None:
                 walls.append(float(rep.wall_s))
@@ -2189,56 +2210,41 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, answer: Answer,
         if near and near not in seen:   # a block that took the chunk: seen, though it ran nothing
             seen.append(near)
             led.add_block_seen(bid, near)
-        q = app.campaigns.get(camp["id"])
-        if q is not None:
-            q.backend.learn(app, q, sent, answer)
-        for key in by:
-            if key in done:
-                continue
-            why = answer.error or "its task ended with no result for it"
-            if int(b.get("idempotent") or 0) and _ended_state(b) == "backlog":
-                led.settle(bid, key[0], key[1], "backlog", only_from=HOLDING, evidence=why)
-            else:
-                led.settle(bid, key[0], key[1], "lost", only_from=HOLDING, settled_by=f"evidence: {why}"[:400],
-                           evidence=why[:400])
-            ledger_session.event(bid, "batch.settle", key[0], key[1], "lost", campaign_id=camp["id"], why=why[:200])
+        q.backend.learn(app, q, sent, answer)
+        why = answer.error or "its task ended with no result for it"
+        again = bool(b.get("idempotent")) and _ended_state(b) == "backlog"
+        for idx, attempt in by:
+            if (idx, attempt) not in done:
+                _no_answer(app, bid, idx, attempt, why[:390], retry=why if again else None, evidence=why[:400],
+                           campaign_id=q.id, why=why[:200])
     upd: dict[str, Any] = {"walls": json.dumps(walls[-WALLS_KEPT:]), "blocks_seen": json.dumps(seen)}
     if workers:
         upd["workers_seen"] = int(workers)
-    led.update_campaign(camp["id"], **upd)
+    led.update_campaign(q.id, **upd)
 
 
 def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, *, lost: bool) -> None:
-    """The service said the task failed. `lost`: its word names a worker or a manager that died."""
+    """The service said the row's task failed. `lost`: its word names a worker or a manager that died."""
     led = _led(app)
-    bid = q.id
-    holding = list(HOLDING)
     if lost:
-        if led.batch(bid)["idempotent"]:
-            led.settle(bid, index, attempt, "backlog", only_from=holding,
-                       evidence=f"retry on evidence: {text[:300]}")
-            ledger_session.event(bid, "batch.settle", index, attempt, "retry")
-        else:
-            led.settle(bid, index, attempt, "lost", only_from=holding, settled_by="evidence: " + text[:200],
-                       evidence=text[:1000])
-            ledger_session.event(bid, "batch.settle", index, attempt, "lost")
+        again = bool(led.batch(q.id)["idempotent"])
+        _no_answer(app, q.id, index, attempt, text[:200], evidence=text[:1000],
+                   retry=f"retry on evidence: {text[:300]}" if again else None, event="retry" if again else "lost")
         return
-    led.settle(bid, index, attempt, "failed", only_from=holding, settled_by="result", tail=text[-4000:],
+    led.settle(q.id, index, attempt, "failed", only_from=HOLDING, settled_by="result", tail=text[-4000:],
                evidence=text[:1000])
-    ledger_session.event(bid, "batch.settle", index, attempt, "failed")
+    ledger_session.event(q.id, "batch.settle", index, attempt, "failed")
 
 
-def _settle_answer(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer, sent: Sent | None = None) -> None:
-    """A row's answer. `sent`: the task it answers, as this process sent it (None: pulled by REST, or after a restart —
-    which block it ran on is not known here, so it vouches for none)."""
+def _settle_row(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer, sent: Sent | None = None) -> None:
+    """The answer of the task that is one row of a batch."""
     led = _led(app)
     bid = q.id
-    holding = list(HOLDING)
     if answer.error is not None:
         _settle_failure(app, q, index, attempt, answer.error, lost=answer.lost)
         return
     if answer.refused is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
-        led.settle(bid, index, attempt, "backlog", only_from=holding, evidence=answer.refused)
+        led.settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=answer.refused)
         q.backend.learn(app, q, sent, answer)
         if answer.pause is not None:
             pause(app, bid, answer.pause.why)
@@ -2248,7 +2254,7 @@ def _settle_answer(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answ
         return
     rc, out, err = answer.shell or (None, "", "")
     if not answer.reports:
-        led.settle(bid, index, attempt, "failed", only_from=holding, rc=rc, settled_by="result",
+        led.settle(bid, index, attempt, "failed", only_from=HOLDING, rc=rc, settled_by="result",
                    tail=(out or "")[-row_engine.TAIL_BYTES:], stderr_tail=(err or "")[-row_engine.STDERR_TAIL_BYTES:],
                    evidence="the task's wrapper printed no result line")
         ledger_session.event(bid, "batch.settle", index, attempt, "failed")
@@ -2273,17 +2279,10 @@ def _settle_answer(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answ
         _lock_dir_refused(app, q, index, attempt, rep)
         return
     q.busy_streak = 0
-    fields: dict[str, Any] = {"rc": rep.rc, "tail": rep.tail, "stderr_tail": rep.stderr_tail,
-                              "stdout_path": rep.stdout_path, "stdout_bytes": rep.stdout_bytes,
-                              "truncated": int(rep.truncated), "job_id": rep.job, "host": rep.host,
-                              "workers": rep.workers, "remaining_s": rep.remaining_s, "started_at": rep.started,
-                              # batch row sizing: the attempt's own use, from inside its block
-                              "peak_rss_kb": rep.peak_rss_kb, "cpu_s": rep.cpu_s, "wall_s": rep.wall_s,
-                              "nproc": rep.nproc, "cpus": rep.cpus, "gpu_ids": rep.gpu_ids, "why": rep.why,
-                              "threads": rep.threads, "oom_kills": rep.oom_kills,
-                              "pinned": None if rep.pinned is None else int(rep.pinned),
-                              "r_samples": rep.r_samples, "r_over": rep.r_over,
-                              "srun": None if rep.srun is None else int(rep.srun)}
+    fields = {**_report_fields(rep),
+              "threads": rep.threads, "oom_kills": rep.oom_kills,   # batch row sizing
+              "pinned": None if rep.pinned is None else int(rep.pinned), "r_samples": rep.r_samples,
+              "r_over": rep.r_over, "srun": None if rep.srun is None else int(rep.srun)}
     if rep.cancelled:
         state, by = "cancelled", f"evidence: the {row_engine.CANCEL_MARKER} marker (cancel abort)"
     elif rep.no_space:
@@ -2306,7 +2305,7 @@ def _settle_answer(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answ
         # killed at a memory hpc-bridge chose, not the user: it runs again at the size the user picks
         state, by = "backlog", (f"retry at the size the user picks: killed at the "
                                 f"{'pilot' if pilot_kill else 'default'} memory (rc {row_engine.MEMORY_RC})")
-    led.settle(bid, index, attempt, state, only_from=holding, settled_by=by, **fields)
+    led.settle(bid, index, attempt, state, only_from=HOLDING, settled_by=by, **fields)
     ledger_session.event(bid, "batch.settle", index, attempt, state, rc=rep.rc, job_id=rep.job,
                          remaining_s=rep.remaining_s)
     if pilot_kill:
@@ -2325,7 +2324,7 @@ def _slot_busy(app: AppCtx, q: Queue, index: int, attempt: int) -> None:
     led = _led(app)
     bid = q.id
     q.busy_streak += 1
-    led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
+    led.settle(bid, index, attempt, "backlog", only_from=HOLDING,
                evidence="no free slot on its node within the claim wait: it ran nothing",
                not_before=_now() + SLOT_BUSY_BACKOFF_S * q.busy_streak)
     ledger_session.event(bid, "batch.settle", index, attempt, "slot_busy")
@@ -2350,7 +2349,7 @@ def _env_refused(app: AppCtx, q: Queue, index: int, attempt: int, rec: dict[str,
     (`_env_unusable`)."""
     led = _led(app)
     bid = q.id
-    led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
+    led.settle(bid, index, attempt, "backlog", only_from=HOLDING,
                evidence=f"its env {ref.key} refused it on its node ({ref.why}): it ran nothing")
     ledger_session.event(bid, "batch.settle", index, attempt, "env_refused")
     # what the node said is believed as run_shell's refusal is (review R2-S2: one path) — a `.failed` mark makes the
@@ -2398,7 +2397,7 @@ def _lock_dir_refused(app: AppCtx, q: Queue, index: int, attempt: int, rep: row_
     led = _led(app)
     bid = q.id
     what = "its output pipes in the node's TMPDIR" if rep.why == "tmpdir" else "its node's slot lock directory"
-    led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
+    led.settle(bid, index, attempt, "backlog", only_from=HOLDING,
                evidence=f"refused by {what}, it ran nothing: {rep.error or 'no reason given'}")
     ledger_session.event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
     on = f" on {rep.host}" if rep.host else ""
@@ -2465,26 +2464,20 @@ def _default_memory_killed(app: AppCtx, q: Queue, index: int, b: dict[str, Any],
                  proposal=p)
 
 
-def _maybe_done(app: AppCtx, q: Queue) -> None:
+def _finish(app: AppCtx, q: Queue) -> None:
+    """A batch with nothing waiting and nothing out is over."""
     led = _led(app)
-    c = led.counts(q.id)
-    if c.get("backlog", 0) == 0 and _held(c) == 0 and not q.sent:
-        b = led.batch(q.id)
-        if b["state"] not in ("done", "cancelled"):
+    for b in _batches(led, q):
+        c = led.counts(b["id"])
+        if b["state"] in ("done", "cancelled") or c.get("backlog", 0) or _held(c):
+            continue
+        if _is_campaign(q):
+            led.update_batch(b["id"], state="cancelled" if b.get("cancel_requested") == "abort" else "done")
+        elif not q.sent:
             if b.get("pilot") and not b.get("proposal"):   # a pilot of every row: its size, on the done answer
                 _pilot_done_proposal(app, q, b)
-            led.update_batch(q.id, state="done", pause_reason=None)
-            led.event(q.id, "batch.done", c)
-
-
-def _finish_batches(app: AppCtx, cid: str) -> None:
-    led = _led(app)
-    for b in led.campaign_batches(cid):
-        if b["state"] in ("done", "cancelled"):
-            continue
-        c = led.counts(b["id"])
-        if c.get("backlog", 0) == 0 and not any(c.get(s, 0) for s in HOLDING):
-            led.update_batch(b["id"], state="cancelled" if b.get("cancel_requested") == "abort" else "done")
+            led.update_batch(b["id"], state="done", pause_reason=None)
+            led.event(b["id"], "batch.done", c)
 
 
 # ---- rows out that this process holds no task for --------------------------------------------------------------------
@@ -2494,12 +2487,10 @@ def _due(stamp: float) -> bool:
 
 
 async def _pull(app: AppCtx, q: Queue) -> None:
-    """Rows out whose handle this process does not hold (a restart, a result channel that failed): asked for by the
-    service's ids on the record."""
-    held = {i for i, _a in _out(q)}
-    known = {str(t["task_id"]): _row_key(int(t["idx"]), int(t["attempt"]))
-             for t in _led(app).tasks(q.id, states=HOLDING)
-             if t.get("task_id") and t["idx"] not in held}
+    """Tasks out that this process holds no handle for (a restart, a result channel that failed): asked for by the
+    service's ids on the record, and settled from their answers. One still pending may still run: it keeps its slot."""
+    known = {str(t["task_id"]): _key_of(t) for t in _holding(_led(app), q)
+             if t.get("task_id") and _key_of(t) not in q.sent}
     if not known or not _due(q.last_recover):
         return
     before, q.last_recover = q.last_recover, _now()
@@ -2508,161 +2499,128 @@ async def _pull(app: AppCtx, q: Queue) -> None:
         q.last_recover = before
         return
     for key, answer in found.answers.items():
-        index, attempt = map(int, key.split("."))
-        _settle_answer(app, q, index, attempt, answer)
+        _settle(app, q, key, answer)
 
 
 async def collect_now(app: AppCtx, bid: str) -> None:
     """What came back of a batch this process runs, into the ledger (`task_polls.Collect`: poll_task by a row's id)."""
     q = app.batches.get(bid)
     if q is not None:
-        _collect_batch(app, q)
+        _collect(app, q)
         await _pull(app, q)
 
 
 def _unnamed(app: AppCtx, q: Queue) -> list[dict[str, Any]]:
-    """The rows out whose task the record does not name: those whose submit failed (its POST may still have reached the
-    service), and after a restart those a dead server queued and died before it recorded the service's id."""
-    mine = _out(q)   # this process's own sends: their ids come with the service's answer
-    return [t for t in _led(app).tasks(q.id, states=HOLDING)
-            if t["state"] == "submit_unknown"
-            or (q.adopted and not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine)]
+    """The rows out whose task the record does not name, and this process holds no handle for (its own sends' ids come
+    with the service's answer): those whose submit failed (its POST may still have reached the service), those whose
+    first copy is still to answer, and after a restart those a dead server queued and died before it recorded the
+    service's id."""
+    return [t for t in _holding(_led(app), q) if _key_of(t) not in q.sent
+            and (t["state"] == "submit_unknown" or not t.get("task_id"))]
 
 
-async def _reconcile_batch(app: AppCtx, q: Queue) -> None:
-    """Rows whose task the record does not name (`_unnamed`), looked for in the batch's task groups: a task the ledger
-    does not know settles, once it answers, the row its HPCB_RESULT names. While one is still pending nothing is
-    decided. With every task of the recorded groups accounted for, what is still without one never answers
+async def _reconcile(app: AppCtx, q: Queue) -> None:
+    """Rows whose task the record does not name (`_unnamed`), looked for in the queue's task groups: a task the ledger
+    does not know settles, once it answers, the rows its own output names (`_place`). While one is still pending
+    nothing is decided. With every task of the recorded groups accounted for, what is still without one never answers
     (`_never_answered`). No group on the record (the server died before the service's first answer): nothing can be
-    reconciled — those rows are presumed in time instead (`_presume`)."""
+    reconciled — a batch's rows are presumed in time instead (`_presume`)."""
     led = _led(app)
     rows, groups = _unnamed(app, q), led.task_groups(q.id)
-    if not rows or not groups or not (_due(q.last_unsent) or any(t["state"] == "submit_unknown" for t in rows)):
+    # a batch's failed submit is looked for on every pass
+    now = _due(q.last_unsent) or (not _is_campaign(q) and any(t["state"] == "submit_unknown" for t in rows))
+    if not rows or not groups or not now:
         return
     before, q.last_unsent = q.last_unsent, _now()
-    recorded = frozenset(str(t["task_id"]) for t in led.tasks(q.id) if t.get("task_id"))
+    recorded = frozenset(str(t["task_id"]) for b in _batches(led, q) for t in led.tasks(b["id"]) if t.get("task_id"))
     found = await q.backend.recover(app, q, {}, groups, recorded)
     if found is None:
         q.last_unsent = before
         return
     for tid, answer in found.strays:
-        rep = answer.reports[0]
-        row = led.task(q.id, rep.index)
-        if rep.duplicate or row is None or int(row["attempt"]) != rep.attempt:
-            continue
-        if row["state"] == "submit_unknown":
-            led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
-                       unheld="its copy's result came back (the batch's task group)")
-        elif row["state"] == "in_flight":
-            led.set_task_id(q.id, rep.index, rep.attempt, tid)
-        else:
-            continue
-        _settle_answer(app, q, rep.index, rep.attempt, answer)
-    if found.complete:
-        for t in _unnamed(app, q):
-            _never_answered(app, q, t)
+        key = _place(app, q, tid, answer)
+        if key is not None:
+            _settle(app, q, key, answer)
+    if not found.complete:
+        return
+    if _is_campaign(q) and found.failed:
+        _fail_unplaced(app, q, found.failed[0])
+        return
+    for t in _unnamed(app, q):
+        _never_answered(app, q, t)
+
+
+def _place(app: AppCtx, q: Queue, tid: str, answer: Answer) -> str | None:
+    """The key of the task that answered, by what its own output says — a campaign's names its chunk (`HPCB_CHUNK`), a
+    batch's its row — with the service's id for it now on its rows. None: it is no row's still out."""
+    led = _led(app)
+    if _is_campaign(q):
+        for t in led.chunk_rows(str(answer.key)):
+            if t["state"] in HOLDING and not t.get("task_id"):
+                led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), tid)
+        return str(answer.key)
+    rep = answer.reports[0]
+    row = led.task(q.id, rep.index)
+    if rep.duplicate or row is None or int(row["attempt"]) != rep.attempt:
+        return None
+    if row["state"] == "submit_unknown":
+        led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
+                   unheld="its copy's result came back (the batch's task group)")
+    elif row["state"] == "in_flight":
+        led.set_task_id(q.id, rep.index, rep.attempt, tid)
+    else:
+        return None
+    return _row_key(rep.index, rep.attempt)
+
+
+def _fail_unplaced(app: AppCtx, q: Queue, said: str) -> None:
+    """A task of the campaign's groups failed: it was sent, and its answer names no chunk. No row is then called never
+    sent: each chunk still unplaced is settled from that failure, as a batch settles a failed task (review round 2)."""
+    why = (f"a task of the campaign's task group failed at the service ({said[:200]}), and the record cannot tell "
+           "which of its unplaced chunks it was: each is settled from that failure, never sent again on a presumption")
+    for chunk in sorted({str(t["chunk"]) for t in _unnamed(app, q) if t.get("chunk") and not t.get("task_id")}):
+        _settle(app, q, chunk, Answer(error=why))
 
 
 def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
-    """A row out that no task of the batch's recorded groups answers for. Of an idempotent batch: sent again, as a new
-    attempt. Of any other it never is on absence alone: its task may be in a group no record names (a failed POST may
-    have queued it in a group of its own; a runner rebuilt before the server died mints one at its first submit,
-    recorded only at its next pass). A submit that failed then keeps its slot until the user cancels. One a dead server
-    left is settled lost, saying so: its fate cannot be learnt, and kept in flight it was presumed lost, held its slot,
-    and the batch never finished (code review, round 2)."""
+    """A row out that no task of the queue's recorded groups answers for. Of an idempotent batch: sent again. Of any
+    other it never is on absence alone: its task may be in a group no record names (a failed POST may have queued it in
+    a group of its own; a runner rebuilt before the server died mints one at its first submit, recorded only at its
+    next pass). A batch's submit that failed then keeps its slot until the user cancels. One a dead server left is
+    settled lost, saying so: its fate cannot be learnt, and kept in flight it was presumed lost, held its slot, and the
+    batch never finished (code review, round 2)."""
     led = _led(app)
-    index, attempt = int(t["idx"]), int(t["attempt"])
-    idempotent = bool(led.batch(q.id)["idempotent"])
+    bid, index, attempt = str(t["batch_id"]), int(t["idx"]), int(t["attempt"])
+    b = led.batch(bid)
+    if _is_campaign(q):
+        if t.get("task_id"):   # its first copy answers for it
+            return
+        ended = _ended_state(b)
+        if b["idempotent"] or ended == "cancelled":   # back to the backlog — or cancelled, once its batch is (an abort)
+            led.unsend(bid, index, attempt, state=ended)
+            ledger_session.event(bid, "batch.settle", index, attempt, "never_sent", campaign_id=q.id)
+            return
+        why = ("its server died before recording its task, and the recorded task groups list nothing for it: it may "
+               "have run in a group no record names. Not sent again: the batch is not idempotent")
+        _no_answer(app, bid, index, attempt, why, retry=None, campaign_id=q.id, why="unknown fate, not idempotent")
+        return
     if t["state"] == "submit_unknown":
-        if idempotent:
+        if b["idempotent"]:
             # its first copy may still be queued in a group we never learnt, so the row keeps holding the stop
             # (`unknown_since`) until evidence clears it
-            led.settle(q.id, index, attempt, "backlog", only_from=("submit_unknown",),
+            led.settle(bid, index, attempt, "backlog", only_from=("submit_unknown",),
                        evidence="reconciled: no task of ours in the batch's known task groups answers for it; sent "
                                 "again (idempotent)")
         return
-    if idempotent:
-        led.settle(q.id, index, attempt, "backlog", only_from=("in_flight",),
-                   evidence="never sent, as far as the record can tell: the server that queued it died first, and "
-                            "its recorded task groups list nothing for it; sent again (idempotent)")
-        ledger_session.event(q.id, "batch.settle", index, attempt, "never_sent")
+    if t["state"] != "in_flight":
         return
     why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
            "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
            "not idempotent")
-    led.settle(q.id, index, attempt, "lost", only_from=("in_flight",), settled_by=f"evidence: {why}", evidence=why)
-    ledger_session.event(q.id, "batch.settle", index, attempt, "lost")
-
-
-async def _reconcile_campaign(app: AppCtx, camp: dict[str, Any], q: Queue) -> None:
-    """After a restart (§4, as phase 1): the chunks a dead server sent, which this process holds no handle for. One
-    whose task id is on the record is pulled and settled from its answer (pending: it may still run, and holds its
-    slot). One whose id was never recorded is looked for in the campaign's task groups: a task the ledger does not
-    know is pulled, and its answer names its chunk (`HPCB_CHUNK`); once every task of the recorded groups is accounted
-    for, a row of an idempotent batch still without one goes back to the backlog. A non-idempotent one is never sent
-    again on absence alone: its task may be in a group no record names, so it is lost on that evidence. A task
-    of the groups that failed was sent, and its answer names no chunk: while one is there, no row is called never sent —
-    each chunk still unplaced is settled from that failure, as phase 1 settles a failed task (review round 2).
-    It only reads the service: in any state but closed, it starts nothing."""
-    led = _led(app)
-    stray = [t for t in led.campaign_holding(camp["id"]) if t.get("chunk") not in q.sent]
-    if not stray or (q.last_recover and _now() - q.last_recover < REST_EVERY_S):
-        return
-    known = {str(t["task_id"]): str(t["chunk"]) for t in stray if t.get("task_id") and t.get("chunk")}
-    before, q.last_recover = q.last_recover, _now()
-    found = await q.backend.recover(app, q, known, (), frozenset())
-    if found is None:   # nothing to read with: the next pass tries again
-        q.last_recover = before
-        return
-    for chunk, answer in found.answers.items():
-        _settle_chunk(app, camp, chunk, answer)
-    # rows whose task the record does not name — never recorded, or a duplicate whose first copy's id is unknown —
-    # are looked for in the task groups
-    unsent = [t for t in led.campaign_holding(camp["id"]) if t.get("chunk") not in q.sent
-              and (not t.get("task_id") or t["state"] == "submit_unknown")]
-    groups = led.task_groups(camp["id"])
-    if not unsent or not groups:
-        _finish_batches(app, camp["id"])
-        return
-    recorded = frozenset(str(t["task_id"]) for b in led.campaign_batches(camp["id"]) for t in led.tasks(b["id"])
-                         if t.get("task_id"))
-    found = await q.backend.recover(app, q, {}, groups, recorded)
-    if found is None:
-        return
-    for tid, answer in found.strays:
-        ch = str(answer.key)
-        for t in led.chunk_rows(ch):
-            if t["state"] in HOLDING and not t.get("task_id"):
-                led.set_task_id(t["batch_id"], int(t["idx"]), int(t["attempt"]), tid)
-        _settle_chunk(app, camp, ch, answer)
-    if found.complete:
-        rest = [t for t in led.campaign_holding(camp["id"])
-                if not t.get("task_id") and t.get("chunk") not in q.sent]
-        if found.failed:   # sent, and its answer names no chunk
-            why = (f"a task of the campaign's task group failed at the service ({found.failed[0][:200]}), and the "
-                   "record cannot tell which of its unplaced chunks it was: each is settled from that failure, never "
-                   "sent again on a presumption")
-            for ch in sorted({str(t["chunk"]) for t in rest if t.get("chunk")}):
-                _settle_chunk(app, camp, ch, Answer(error=why))
-        else:
-            for t in rest:   # back to the backlog — or cancelled, once its batch is (an abort)
-                b = led.batch(t["batch_id"])
-                if not int(b.get("idempotent") or 0) and _ended_state(b) == "backlog":
-                    # never sent again on absence alone: its task may be in a group no record names (a runner rebuilt
-                    # after a failed send mints its own), so it may have run — lost on that evidence, as a chunk's
-                    # row with no result is (`_settle_chunk`; a batch's rule too, code review #25)
-                    why = ("its server died before recording its task, and the recorded task groups list nothing for "
-                           "it: it may have run in a group no record names. Not sent again: the batch is not "
-                           "idempotent")
-                    led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "lost", only_from=HOLDING,
-                               settled_by=f"evidence: {why}", evidence=why)
-                    ledger_session.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "lost",
-                                         campaign_id=camp["id"], why="unknown fate, not idempotent")
-                    continue
-                led.unsend(t["batch_id"], int(t["idx"]), int(t["attempt"]), state=_ended_state(b))
-                ledger_session.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
-                                     campaign_id=camp["id"])
-    _finish_batches(app, camp["id"])
+    again = ("never sent, as far as the record can tell: the server that queued it died first, and its recorded task "
+             "groups list nothing for it; sent again (idempotent)")
+    _no_answer(app, bid, index, attempt, why, retry=again if b["idempotent"] else None,
+               event="never_sent" if b["idempotent"] else "lost")
 
 
 def _presume(app: AppCtx, q: Queue) -> None:
@@ -2716,13 +2674,8 @@ def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
             continue
         for sent in [x for x in q.sent.values() if row in x.rows]:
             _drop(app, q, sent)
-        if idempotent:
-            led.settle(q.id, row.idx, row.attempt, "backlog", only_from=list(HOLDING),
-                       evidence=f"retry on evidence: {v.why}")
-        else:
-            led.settle(q.id, row.idx, row.attempt, "lost", only_from=list(HOLDING), settled_by=f"evidence: {v.why}",
-                       evidence=v.why)
-        ledger_session.event(q.id, "batch.settle", row.idx, row.attempt, "lost", reason=v.why)
+        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if idempotent else None,
+                   reason=v.why)
     if v.pause is not None and led.batch(q.id)["state"] in PAUSABLE_STATES:
         pause(app, q.id, v.pause.why)
 
@@ -3288,8 +3241,9 @@ async def _cancel_in_campaign(app: AppCtx, bid: str, mode: str = "drain") -> Can
     if mode == "abort" and b.get("results_dir") and camp is not None and here:
         q = _at_hand(app, camp)
         await q.backend.stop_rows(app, q, row_engine.batch_dir(str(b["results_dir"]), bid), None)
-    if camp is not None and cid in app.campaigns:
-        _collect_campaign(app, camp)
+    if (live := app.campaigns.get(cid)) is not None:
+        _collect(app, live)
+        _finish(app, live)
     c = led.counts(bid)
     out = sum(c.get(s, 0) for s in HOLDING)
     return CancelResult(id=bid, status="draining" if out else "down", mode=mode,  # type: ignore[arg-type]
@@ -3309,7 +3263,7 @@ def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
     led.update_campaign(camp["id"], abort_at=_now())
     q = app.campaigns.get(camp["id"])
     if q is not None:
-        _note_ids(app, camp, q)
+        _note_sends(app, q)
         try:   # a task not handed to the service yet is cancelled: it is never sent
             q.backend.close()
         except Exception:  # noqa: BLE001 - closing is best-effort: the grace covers a send in flight
@@ -3355,9 +3309,9 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
         for t in led.campaign_holding(camp["id"]):
             led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "cancelled" if t["state"] == "in_flight"
                        else "lost", only_from=HOLDING, settled_by=f"evidence: {why}", evidence=why)
-        if (q := app.campaigns.get(camp["id"])) is not None:
-            _drop_sent(app, q)
-        _finish_batches(app, camp["id"])
+        q = _at_hand(app, camp)
+        _drop_sent(app, q)
+        _finish(app, q)
         camp = led.campaign(camp["id"]) or camp
         if camp["state"] == "aborting" and not led.campaign_holding(camp["id"]):
             camp = _set_campaign_state(app, camp, "settled", reason="abort")
@@ -3410,8 +3364,10 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     if _reads(app, camp):   # what came back, and what a dead server left out (review round 2): read, never sent
         q = _live(app, camp)
         async with q.passing:
-            camp = _collect_campaign(app, camp)
-            await _reconcile_campaign(app, camp, q)
+            _collect(app, q)
+            await _pull(app, q)
+            await _reconcile(app, q)
+            _finish(app, q)
         camp = led.campaign(cid) or camp
     if camp["state"] == "aborting":
         camp, lst, ended = await _abort_step(app, camp, pool)

@@ -482,7 +482,7 @@ async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again(
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("idempotent", [False, True])
 async def test_c4_a_campaign_chunk_absent_from_every_recorded_group(tmp_path, idempotent):
-    """The same rule for a campaign's pool (work_queue._reconcile_campaign): after a restart, a chunk whose task id the dead server
+    """The same rule for a campaign's pool (work_queue._never_answered): after a restart, a chunk whose task id the dead server
     never recorded, absent from every RECORDED task group, went back to the backlog whatever the batch's idempotency —
     though its task may be in a group no record names (a pool runner rebuilt after a failed send mints a new one). A
     non-idempotent chunk is never sent again on absence alone; an idempotent one still is."""

@@ -43,7 +43,7 @@ def _importers(name: str) -> set[str]:
 def test_what_a_pool_runs_on_does_not_know_the_queue(name):
     """RATCHET. A pool answers the queue that asks: it imports neither the queue nor what sits above it, nor the other
     kind of pool."""
-    above = {"batch", "pool", "stopping", "core", "server"}
+    above = {"work_queue", "stopping", "core", "server"}
     other = {"parsl_pool": {"mep_pool"}, "mep_pool": {"parsl_pool"}, "backends": set()}.get(
         name, {"parsl_pool", "mep_pool", "backends"})
     assert not _imports(name) & (above | other), (name, _imports(name) & (above | other))
@@ -52,7 +52,7 @@ def test_what_a_pool_runs_on_does_not_know_the_queue(name):
 def test_one_module_names_the_kinds_of_pool():
     """RATCHET. A kind of pool is chosen in `backends` alone: whoever else holds one knows it as a PoolBackend."""
     assert _importers("parsl_pool") == _importers("mep_pool") == {"backends"}
-    assert "pool" in _importers("backends") and _importers("backends") <= {"pool", "stopping"}
+    assert _importers("backends") == {"work_queue"}
 
 
 # ---- the protocol ----------------------------------------------------------------------------------------------------

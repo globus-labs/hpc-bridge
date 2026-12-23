@@ -467,7 +467,7 @@ async def test_a_batch_row_out_on_this_block_still_vouches_for_it():
 
 async def _batch_reaped_by_a_refusal():
     """A confirmed batch block (job 101) runs two rows; row 0 reaches job 102 and refuses, and the batch's own path reaps
-    the block (work_queue._settle_answer) with row 1 still out on it. Returns (app, rt, runner)."""
+    the block (work_queue._settle_row) with row 1 still out on it. Returns (app, rt, runner)."""
     from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 

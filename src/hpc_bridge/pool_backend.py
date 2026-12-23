@@ -91,7 +91,6 @@ class Queue:
     sent: dict[str, Sent] = field(default_factory=dict)
     names: dict[str, set[str]] = field(default_factory=dict)   # batch id -> its rows' placeholder names
     groups: set[str] = field(default_factory=set)              # task groups on the record
-    adopted: bool = False                                      # taken over from a server that is gone
     waiting: str | None = None                                 # why nothing is admitted now, for the answer
     held_by: str | None = None      # the other queues whose tasks fill the slice while this one is refused slots
     busy_streak: int = 0            # how many rows in a row found no free slot on their node (`slot_busy`)
