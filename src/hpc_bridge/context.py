@@ -131,7 +131,9 @@ class LetGoRow:
 class BlockClock:
     """What the session's evidence has counted for one compute block, by its reservation's id (`AppCtx.block_clocks`):
     the block's own share of the spend clock, which `spend_view.write_clocks` puts on that reservation's ledger row at
-    each answer. Everything that adds to the runtime's clock adds here too (`cost.accrue`)."""
+    each answer. Everything that adds to the runtime's clock adds here too (`cost.accrue`). A yes that got no row has
+    one as well, under an id no row has (`cost.start_clock`): it is written nowhere, and keeps that block's job off the
+    rows of the others (`spend_view._no_row`)."""
 
     nodes: int = 1
     metered: bool = False        # its facility's scheduler can be read (an SSH endpoint): that settles the row
@@ -792,9 +794,10 @@ class SessionState:
     # A re-bind, a teardown or a detach adds the binding's blocks here (`warmth._drop_all_shapes`) and never clears it:
     # the session's spend survives a re-bind (the user's decision of 2026-12-06; it had started each binding at 0).
     released_spend: float = 0.0
-    # The compute blocks of this session that have a reservation in the ledger (governance.block_admission), by its id:
-    # what each has billed by the session's own evidence (spend_view). Session-wide, as `released_spend` is, and never
-    # cleared: the hours counted here are the ones their rows say, so only the rest is counted beside them.
+    # The compute blocks of this session, by the id of their reservation in the ledger (governance.block_admission; one
+    # that got none: `BlockClock`): what each has billed by the session's own evidence (spend_view). Session-wide, as
+    # `released_spend` is, and never cleared: the hours counted here are the ones their rows say, so only the rest, a
+    # block with no row in it, is counted beside them.
     block_clocks: dict[str, BlockClock] = field(default_factory=dict)
     # A billed block's spend clock has started in this session (cost._settle_billing): from then on its figure is
     # never 0 (cost._MIN_BILLED_S), which read as free. Never cleared, as `released_spend` is not.

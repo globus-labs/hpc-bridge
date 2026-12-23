@@ -12,6 +12,7 @@ import os
 import re
 import time
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -32,7 +33,7 @@ from hpc_bridge import (
     warmth,
 )
 from hpc_bridge.context import FacilityContext, SeenPilots
-from hpc_bridge.ledger import Ledger, LedgerError, Owner, job_hold
+from hpc_bridge.ledger import Ledger, LedgerBusy, LedgerError, Owner, job_hold
 from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
 from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
@@ -41,6 +42,7 @@ from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
     _confirmed,
     _new_session,
     _ShellRunner,
+    _submit,
     pbs,
     world,
 )
@@ -566,15 +568,19 @@ async def test_a_job_seen_running_after_a_release_listed_it_waiting_is_never_fre
     assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(4.2), "worst_case"), out
 
 
-async def test_of_two_cancelled_jobs_the_one_that_ran_keeps_the_hold(world):  # noqa: F811
-    """One yes, two jobs of it cancelled, neither in the accounting: one had not started, the other ran."""
+@pytest.mark.parametrize("one,held", [("PENDING", 0.0), ("RUNNING", 4.2)])
+async def test_each_of_two_cancelled_jobs_that_ran_keeps_a_hold(world, one, held):  # noqa: F811
+    """One yes, two jobs of it cancelled, neither in the accounting: each that ran holds the yes's worst case until it
+    is read, and one that had not started nothing."""
     app = world.app
     await _asked(world)
-    waited, ran = _pilot(world, state="PENDING", ran_s=0), _pilot(world, ran_s=60)
-    world.sched.knob(hide_sacct=[waited, ran])
+    first, ran = _pilot(world, state=one, ran_s=60 if one == "RUNNING" else 0), _pilot(world, ran_s=60)
+    world.sched.knob(hide_sacct=[first, ran])
     out = await server._stop_endpoint(app, jobs="cancel")
-    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(4.2), "worst_case"), out
-    assert {r["native_id"]: job_hold(r) for r in _rows(app)} == {waited: 0.0, ran: pytest.approx(4.2)}, _rows(app)
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(held + 4.2),
+                                                                       "worst_case"), out
+    assert {r["native_id"]: job_hold(r) for r in _rows(app)} == {first: pytest.approx(held),
+                                                                 ran: pytest.approx(4.2)}, _rows(app)
 
 
 # ---- the blocks Parsl starts in a cancelled one's place ----------------------------------------------------------------
@@ -584,6 +590,13 @@ async def _up_on(world, job: str) -> None:  # noqa: F811
     _answers_on(world, job)
     assert (await _block(world.app)).status == "up"
     assert _said(world.app) and world.app.shapes["compute"].block.job == job
+
+
+async def _a_paused_batchs_release(app) -> None:
+    """A batch paused with its block gone cancels what its old user endpoint may still start, as it is resumed."""
+    await batch._release_old_uep(app, SimpleNamespace(
+        batch_id="b-1", old_uep=f"uep.{app.state.endpoint_id}.0123", old_uep_until=sched_channel._now() + 300,
+        old_uep_hash=None, last_release=0.0))
 
 
 async def test_every_block_that_ran_on_the_sessions_yeses_is_in_its_spend(world):  # noqa: F811
@@ -596,9 +609,7 @@ async def test_every_block_that_ran_on_the_sessions_yeses_is_in_its_spend(world)
     warmth._mark_reaped(app, app.shapes["compute"], "its job was cancelled", None)
     world.sched.set(first, state="CANCELLED", elapsed=440)
     second = _pilot(world, ran_s=90)
-    await batch._release_old_uep(app, SimpleNamespace(
-        batch_id="b-1", old_uep=f"uep.{app.state.endpoint_id}.0123", old_uep_until=sched_channel._now() + 300,
-        old_uep_hash=None, last_release=0.0))
+    await _a_paused_batchs_release(app)
     assert world.sched.job(second)["state"] == "CANCELLED"
     assert (await _block(app, yes=False)).status == "needs_confirmation"   # told that it is gone, and asked again
     third = _pilot(world, ran_s=360)
@@ -665,6 +676,226 @@ async def test_a_cancelled_job_that_may_be_anothers_is_not_the_sessions(world, w
     assert world.sched.job(other)["state"] == "CANCELLED"
     rows = [r for r in _rows(app) if r["approved_by"] == app.session_token]
     assert [(r["native_id"], job_hold(r)) for r in rows] == [(job, pytest.approx(1.0, abs=0.01))], rows
+
+
+@contextmanager
+def _busy(monkeypatch):
+    """The ledger is busy as the next yes is recorded, and no ceiling is set: its block starts with no row."""
+    def busy(*_a, **_k):
+        raise LedgerBusy("another hpc-bridge process holds the ledger")
+
+    with monkeypatch.context() as m:
+        m.setattr(Ledger, "reserve_job", busy)
+        yield
+
+
+@pytest.mark.parametrize("why", ["busy", "no walltime"])
+async def test_the_block_of_a_yes_with_no_row_is_counted_once(world, monkeypatch, why):  # noqa: F811
+    """The first block has its row. The second yes gets none, so its block's hours are the in-memory clock's, and the
+    stop that cancels it gives its job no row beside the first's. (It had: 4.4 said for the 2.4 that ran.)"""
+    app = world.app
+    app.charge_factor = 4.0   # (every figure in one unit: what the in-memory clock counts has no other)
+    first = _pilot(world, ran_s=360)
+    await _up_on(world, first)
+    assert (await server._stop_endpoint(app, jobs="cancel")).session_spend == pytest.approx(0.4, abs=0.01)
+    second = _pilot(world, ran_s=1800)
+    if why == "busy":
+        with _busy(monkeypatch):
+            await _up_on(world, second)
+    else:
+        _answers_on(world, second)
+        assert (await _block(app, wall=None)).status == "up"
+    _held(app, 1800)
+    assert _said(app)["session_spend"] == pytest.approx(2.4, abs=0.01)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_other) == ("down", pytest.approx(2.4, abs=0.01), None), out
+    assert [r["native_id"] for r in _rows(app)] == [first], _rows(app)
+
+
+async def test_a_job_that_may_be_the_block_of_a_yes_with_no_row_gets_none(world, monkeypatch):  # noqa: F811
+    """No worker answered on it, so which of the cancelled jobs it was is not known: the first block's row is given none
+    of them. Once that stop has seen its end it keeps nothing more back: what a later block's engine started in its
+    place is counted."""
+    app = world.app
+    first = _pilot(world, ran_s=360)
+    await _up_on(world, first)
+    await server._stop_endpoint(app, jobs="cancel")
+    with _busy(monkeypatch):
+        await _asked(world)
+    _pilot(world, ran_s=1800)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    assert [r["native_id"] for r in _rows(app)] == [first], _rows(app)
+    third = _pilot(world, ran_s=360)
+    await _up_on(world, third)
+    fourth = _pilot(world, ran_s=90)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.session_spend, out.session_spend_basis) == (pytest.approx(0.9, abs=0.01), "scheduler"), out
+    assert sorted(r["native_id"] for r in _rows(app)) == sorted([first, third, fourth]), _rows(app)
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_a_block_nobody_answered_on_takes_no_job_of_a_yes_with_no_row(world, monkeypatch, known):  # noqa: F811
+    """One stop cancels both: the first block's own job is the first, and the other's never goes on its row or beside
+    it. (Both had: the one a worker answered on was in the in-memory clock too.)"""
+    app = world.app
+    app.charge_factor = 4.0
+    await _asked(world)
+    mine = _pilot(world, ran_s=360)
+    with _busy(monkeypatch):
+        theirs = _pilot(world, ran_s=1800)
+        if known:
+            _answers_on(world, theirs)
+        assert (await _block(app, partition="shared")).status == ("up" if known else "provisioning")
+    if known:
+        _held(app, 1800)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend) == ("down", pytest.approx(2.4 if known else 0.4, abs=0.01)), out
+    assert [r["native_id"] for r in _rows(app)] == [mine], _rows(app)
+
+
+@pytest.mark.parametrize("settled", ["worst case", "clock"])
+async def test_a_block_whose_job_was_never_named_hides_no_later_replacement(world, monkeypatch, settled):  # noqa: F811
+    """The first block's row is over with no job on it: charged its worst case, a release's answer lost; or by its
+    clock, its worker having named none. The next block's job is known, and the one started in its place is counted.
+    (It was kept back for the first's row, which no job can be linked to any more.)"""
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app = world.app
+    if settled == "worst case":
+        await _asked(world)
+        real, sent = commands._login_runner, []
+
+        def runner(a):
+            async def run(cmd):
+                sent.append(cmd)
+                out = await real(a)(cmd)
+                return ShellOutcome(phase="running", block_state="warm") if len(sent) == 1 else out
+            return run
+
+        with monkeypatch.context() as m:
+            m.setattr(commands, "_login_runner", runner)
+            await server._stop_endpoint(app, jobs="cancel")
+    else:
+        _answers_on(world, "")
+        assert (await _block(app)).status == "up"
+        _held(app, 360)
+        warmth._mark_reaped(app, app.shapes["compute"], "idled out", None)
+        _said(app)
+        await _block(app, yes=False)
+        app.shapes["compute"].runner = None
+    before = {"worst case": 4.2, "clock": 0.4}[settled]
+    [row] = _rows(app)
+    assert (row["native_id"], job_hold(row)) == (None, pytest.approx(before, abs=0.01)), row
+    second = _pilot(world, ran_s=360)
+    await _up_on(world, second)
+    third = _pilot(world, ran_s=1800)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend) == ("down", pytest.approx(before + 2.4, abs=0.01)), out
+    assert [r["native_id"] for r in _rows(app)] == [None, second, third], _rows(app)
+
+
+async def test_a_job_of_a_block_its_clock_settled_is_not_counted_beside_it(world):  # noqa: F811
+    """Its worker named no job, so its row was settled by its clock. Its job was still there when the next stop came,
+    and was cancelled with the next block's: that row covers it, and only what follows it is counted."""
+    app = world.app
+    unnamed = _pilot(world, ran_s=360)
+    _answers_on(world, "")
+    assert (await _block(app)).status == "up"
+    _held(app, 360)
+    warmth._mark_reaped(app, app.shapes["compute"], "idled out", None)
+    _said(app)
+    await _block(app, yes=False)
+    app.shapes["compute"].runner = None
+    second = _pilot(world, ran_s=360)
+    await _up_on(world, second)
+    third = _pilot(world, ran_s=1800)
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert world.sched.job(unnamed)["state"] == "CANCELLED"
+    assert (out.status, out.session_spend) == ("down", pytest.approx(0.4 + 0.4 + 2.0, abs=0.01)), out
+    assert [r["native_id"] for r in _rows(app)] == [None, second, third], _rows(app)
+
+
+async def test_a_replacement_the_accounting_does_not_list_yet_reads_its_worst_case(world):  # noqa: F811
+    """It ran and was cancelled; Slurm's accounting lags. Until a reading lists it, it holds the worst case of the
+    block it was started in the place of, and the answer says so. (It had read 0, with nothing to say so.)"""
+    app = world.app
+    first = _pilot(world, ran_s=360)
+    await _up_on(world, first)
+    second = _pilot(world, ran_s=1800)
+    world.sched.knob(hide_sacct=[second])
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(0.4 + 4.2, abs=0.01),
+                                                                       "worst_case"), out
+    world.sched.knob(hide_sacct=[])
+    await governance.tick(app)
+    said = _said(app)
+    assert (said["session_spend"], said["session_spend_basis"]) == (pytest.approx(2.4, abs=0.01), "scheduler"), said
+    assert {r["native_id"]: job_hold(r) for r in _rows(app)} == {first: pytest.approx(0.4, abs=0.01),
+                                                                 second: pytest.approx(2.0, abs=0.01)}, _rows(app)
+
+
+async def test_a_replacement_no_accounting_will_ever_list_reads_its_worst_case(pbs, monkeypatch):  # noqa: F811
+    """PBS with no job history: nothing says what a job that is over billed."""
+    app, t = pbs.app, time.time()
+    first = pbs.sched.add_job(name="parsl.pbs.1", state="RUNNING", elapsed=360, start_time=t - 360, timelimit_min=60)
+    _answers_on(pbs, f"{first}.pbsserver")
+    assert (await _block(app, partition="workq")).status == "up"
+    _held(app, 360)
+    _said(app)
+    await governance.tick(app)
+    pbs.sched.set(first, state="CANCELLED", elapsed=360, end_time=t)
+    second = pbs.sched.add_job(name="parsl.pbs.1", state="RUNNING", elapsed=1800, start_time=t - 1800, timelimit_min=60)
+    pbs.sched.knob(no_history=True)
+
+    def release(*_a, **_k):
+        pbs.sched.set(second, state="CANCELLED", end_time=t)
+        return f"echo released {second}.pbsserver"
+
+    monkeypatch.setattr(scheduler_ops, "_release_cmd_for", release)
+    out = await server._stop_endpoint(app)
+    assert (out.status, out.session_spend_basis) == ("down", "worst_case"), out
+    [own, beside] = _rows(app)
+    assert job_hold(beside) == pytest.approx(float(own["worst_case"])) and out.session_spend == pytest.approx(
+        0.4 + job_hold(beside), abs=0.01), (out, own, beside)
+
+
+async def test_what_a_replacement_may_have_billed_keeps_its_room_until_it_is_read(world):  # noqa: F811
+    """The block was admitted inside an envelope of the session's jobs, whose cap its yes raised for it alone. It is
+    killed, and the two jobs started in its place hold its worst case each there, over that cap: the next job is asked
+    about, the operator's ceiling counts them, and the cap is still what was approved. Once they are read, the envelope
+    admits again."""
+    app = world.app
+    eid = (await _confirmed(app, envelope={"cap": 9})).envelope.envelope_id
+    first = _pilot(world, ran_s=360)
+    await _up_on(world, first)
+    warmth._mark_reaped(app, app.shapes["compute"], "its job was cancelled", None)
+    world.sched.set(first, state="CANCELLED", elapsed=360)
+    more: list[str] = []
+    for _ in range(2):
+        more.append(_pilot(world, ran_s=90))
+        await _a_paused_batchs_release(app)
+    world.sched.knob(hide_sacct=more)
+    assert (await _block(app, yes=False)).status == "needs_confirmation"   # (told that its block is gone)
+    await governance.tick(app)
+    led = batch.ledger_of(app)
+    assert {r["envelope_id"] for r in _rows(app)} == {eid} and len(_rows(app)) == 3, _rows(app)
+
+    def cap_and_share() -> tuple[float, float]:
+        e = led.envelope(eid)
+        return e["cap"], led.ceiling_share(e)
+
+    capped = pytest.approx(9.0 + 0.4, abs=0.01)             # (what the block billed stays in: its own yes added it)
+    held = pytest.approx(4.2 + 0.4 + 2 * 4.2, abs=0.01)     # the job, the block, the two in its place
+    assert cap_and_share() == (capped, held)
+    led.reserve_job(eid, "job-x", session=app.session_token, worst_case=4.2, source="pool_block", raise_cap=True)
+    led.drop_reservation("job-x", reason="no block came of it")
+    assert cap_and_share() == (capped, held)                # one more yes, given back: nothing of it stays
+    out = await _submit(app)
+    assert (out.phase, out.reason) == ("needs_confirmation", "envelope_exhausted"), out
+    world.sched.knob(hide_sacct=[])
+    await governance.tick(app)
+    assert cap_and_share() == (capped, capped)
+    out = await _submit(app)
+    assert out.phase in ("queued", "running") and led.envelope(eid)["state"] == "open", (out, led.envelope(eid))
 
 
 async def test_a_refused_block_takes_no_other_blocks_job(world, monkeypatch):  # noqa: F811

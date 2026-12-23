@@ -13,11 +13,12 @@ boundary of every answer (calls._fills_spend):
   allocation counts in, and never across units (the user's D3). `session_spend` is that sum.
 
 Where no ledger can be opened (a state directory on a network filesystem, a read-only one), and for a block no row
-could be reserved for (its walltime is not known), the in-memory clock is the figure, as before: a spend that cannot be
-written down is still said.
+could be reserved for (its walltime is not known, or the ledger was busy), the in-memory clock is the figure, as before:
+a spend that cannot be written down is still said. No row counts that block's job as well (`_no_row`).
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import sqlite3
@@ -62,9 +63,12 @@ def write_clocks(app: AppCtx) -> None:
         rows = [(_write_clock(app, led, rid, c, mono, now), c) for rid, c in open_]   # (oldest block first)
         for n, (row, clock) in enumerate(rows, 1):
             if row is not None and clock.ended is not None:
-                _settle(led, row, clock, mono, now, later=[c for r, c in rows[n:] if r and not r.get("native_id")])
+                _settle(app, led, row, clock, mono, now,
+                        later=[c for r, c in rows[n:] if r and not r.get("native_id")])
         _add_replacements(app, led, now)
         _free_unstarted(app, led)
+        for rid, clock in open_:   # a block with no row, all gone: one whose job is not known keeps nothing more back
+            clock.settled = clock.settled or (clock.gone and not clock.queued and led.job(rid) is None)
     except _UNREADABLE:
         return
 
@@ -72,12 +76,16 @@ def write_clocks(app: AppCtx) -> None:
 def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: float,
                  now: float) -> dict[str, Any] | None:
     """What `clock` knows of its block, on row `rid`: its endpoint, its scheduler job, its hours. Returns the row, or
-    None when it stands for the block no more."""
+    None when it stands for the block no more, or the block never had one: its job is kept on its clock then
+    (`_no_row`)."""
     row = led.job(rid)
-    if row is None or row.get("state") not in JOB_LIVE:   # settled by a reading, a refusal or another stop
-        clock.settled = row is None or clock.ended is not None
+    if row is not None and row.get("state") not in JOB_LIVE:   # settled by a reading, a refusal or another stop
+        clock.settled = clock.ended is not None
         return None
     if _same_block_again(app, led, rid, clock):
+        return None
+    if row is None:
+        clock.job = clock.job or _job_of(app, rid)
         return None
     if clock.endpoint_id and row.get("endpoint_id") != clock.endpoint_id:   # whose stop ends it, in any server
         led.update_job(rid, endpoint_id=clock.endpoint_id)
@@ -136,18 +144,30 @@ def _number(job: str) -> int:
     return int(re.split(r"\D", job)[0] or 0)
 
 
-def _its_jobs(led: Ledger, row: dict[str, Any], clock: BlockClock, later: list[BlockClock]) -> list[str]:
+def _no_row(app: AppCtx, led: Ledger, endpoint_id: str | None) -> tuple[set[str], bool]:
+    """The jobs (base ids) of the session's blocks on `endpoint_id` whose yes has no row, and whether the job of one
+    there is not known. The in-memory clock counts those blocks (`session_bill`), so no row may count their jobs."""
+    blocks = [(c, meter.base_id(c.job)) for rid, c in app.block_clocks.items()
+              if c.endpoint_id == endpoint_id and led.job(rid) is None]
+    return ({job for _, job in blocks if job},
+            any(not job and not c.settled and c.ended != "refused" for c, job in blocks))
+
+
+def _its_jobs(app: AppCtx, led: Ledger, row: dict[str, Any], clock: BlockClock, later: list[BlockClock]) -> list[str]:
     """The scheduler jobs that came of the block of `row`, which no worker named: those of `BlockClock.maybe` nothing
     else counts. The blocks let go of since (`later`) may be as nameless, with the same jobs to choose from: jobs are
-    numbered as they were submitted, so each later block is left one of the last, and this one takes the rest."""
+    numbered as they were submitted, so each later block is left one of the last, and this one takes the rest. It takes
+    one alone while the job of a block with no row is not known (`_no_row`): any other may be that one's."""
     if not clock.gone or clock.ended == "refused":
         return []
-    jobs = sorted(governance.unclaimed(led, row, clock.maybe), key=_number)
+    theirs, unknown = _no_row(app, led, clock.endpoint_id)
+    free = governance.unclaimed(led, row, clock.maybe)
+    jobs = sorted((j for j in free if meter.base_id(j) not in theirs), key=_number)
     left = sum(1 for c in later if c.gone and c.ended != "refused" and set(c.maybe) & set(jobs))
-    return jobs[:max(1, len(jobs) - left)]
+    return jobs[:1 if unknown else max(1, len(jobs) - left)]
 
 
-def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, now: float, *,
+def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, now: float, *,
             later: list[BlockClock]) -> None:
     """The row of a block this session let go of (`BlockClock.ended`), the first of these that holds:
     - its scheduler job is linked: the accounting settles it — `released_at`, when its hours ended (it may have idled
@@ -162,7 +182,7 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
       nothing of it): no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
     - else it may still be queued, or run: its hold stands, and this is asked again, until such a stop or that bound."""
     rid, linked = str(row["id"]), bool(row.get("native_id"))
-    jobs = _its_jobs(led, row, clock, later) if not linked else []
+    jobs = _its_jobs(app, led, row, clock, later) if not linked else []
     over = clock.gone and not clock.queued   # nothing of it is left, nor of ours to start it
     none_came = over or clock.ended == "refused" or not (clock.metered or clock.queued)
     if jobs:   # (one that may have run takes the row, and its hold, before one that had not started)
@@ -185,47 +205,70 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
 def _add_replacements(app: AppCtx, led: Ledger, now: float) -> None:
     """A block's engine starts another job in the place of one that was killed or cancelled, and a release of its
     endpoint cancels that one too (`BlockClock.maybe`). Each that nothing in the ledger counts ran on this session's
-    yes: it gets a row beside the last block of its submitted before it (`governance.link_block_jobs`), so the
-    accounting says what it billed. Not one that may be the block of a row whose own job is not known (kept until it
-    is), nor any while another session had a block there: a release cancels that one's too, and nothing tells them
-    apart (`governance.others_block_since`)."""
+    yes: it gets a row beside the last block of its submitted before it (`governance.link_block_jobs`), which holds that
+    block's worst case until the accounting says what it billed. Not these, which may be a block's own:
+    - all that a row still live, whose own job is not known, may stand for (`_kept`: until it is known); once such a row
+      is over, the one job it was charged for;
+    - the job of a block with no row, and any there while that is not known (`_no_row`);
+    - any while another session had a block there: a release cancels that one's too, and nothing tells them apart
+      (`governance.others_block_since`)."""
     there: dict[str, list[tuple[dict[str, Any], BlockClock]]] = {}
     for rid, clock in app.block_clocks.items():
         row = led.job(rid) if clock.maybe else None
-        if row is None or row.get("state") == "refused":   # no block came of it
+        if row is None or row.get("state") == "refused":   # no block came of it, or none a row may count
             clock.maybe = ()
         else:
             there.setdefault(str(clock.endpoint_id), []).append((row, clock))
     for endpoint_id, blocks in there.items():
-        ours = [(row, c) for row, c in blocks if row.get("native_id")]
-        if not ours:
+        rows = sorted((row for row, _ in blocks if row.get("native_id")), key=lambda r: _number(r["native_id"]))
+        if not rows:
             continue
-        kept = {meter.base_id(j) for row, c in blocks if not row.get("native_id") for j in c.maybe}
-        jobs = governance.unclaimed(led, ours[0][0], [j for _, c in ours for j in c.maybe
-                                                      if meter.base_id(j) not in kept])
-        rows = sorted((row for row, _ in ours), key=lambda r: _number(r["native_id"]))
-        if jobs and not governance.others_block_since(app, led, endpoint_id,
-                                                      min(float(r["created_at"]) for r in rows)):
+        theirs, unknown = _no_row(app, led, endpoint_id)
+        kept = _kept(led, blocks, theirs)
+        jobs = governance.unclaimed(led, rows[0], [j for _, c in blocks for j in c.maybe
+                                                   if meter.base_id(j) not in kept | theirs])
+        if jobs and not unknown and not governance.others_block_since(app, led, endpoint_id,
+                                                                      min(float(r["created_at"]) for r in rows)):
             for job in jobs:
                 before = [r for r in rows if _number(r["native_id"]) < _number(job)]
                 governance.link_block_jobs(led, (before or rows[:1])[-1], [job], now)
-        for _, c in ours:
+        for _, c in blocks:
             c.maybe = tuple(j for j in c.maybe if meter.base_id(j) in kept)
 
 
+def _kept(led: Ledger, blocks: list[tuple[dict[str, Any], BlockClock]], theirs: set[str]) -> set[str]:
+    """The jobs (base ids) on one endpoint that the rows of its `blocks` (oldest first) stand for with no job named on
+    them. One still live can still be linked: any of its own. One that is over was charged for one job, by its clock or
+    at its worst case: the first there that no earlier row stands for, submitted before the next block whose job is
+    known."""
+    kept: set[str] = set()
+    for n, (row, clock) in enumerate(blocks, 1):
+        if row.get("native_id"):
+            continue
+        its = [j for j in governance.unclaimed(led, row, clock.maybe) if meter.base_id(j) not in kept | theirs]
+        if row["state"] not in JOB_LIVE:
+            later = next((_number(r["native_id"]) for r, _ in blocks[n:] if r.get("native_id")), math.inf)
+            its = sorted((j for j in its if _number(j) < later), key=_number)[:1]
+        kept |= {meter.base_id(j) for j in its}
+    return kept
+
+
 def _free_unstarted(app: AppCtx, led: Ledger) -> None:
-    """A block's job that the release which cancelled it listed as not started (`BlockClock.waiting`), nothing of its
-    endpoint left since: it billed nothing, so its row holds nothing, whatever the accounting lists (Slurm's lists no
-    job that was never eligible to start). Not where anything shows that one may have run: a worker's answer, a reading
-    that saw it, a release or a check whose job is not known."""
+    """A job that the release which cancelled it listed as not started (`BlockClock.waiting`), nothing of its endpoint
+    left since: it billed nothing, so its row — the block's own, or one beside it (`_add_replacements`) — holds nothing,
+    whatever the accounting lists (Slurm's lists no job that was never eligible to start). Not where a reading saw it
+    run; nor a block's own row where anything else shows that one may have run: a worker's answer, a release or a check
+    whose job is not known."""
     for rid, clock in app.block_clocks.items():
         if not clock.waiting or not clock.gone or clock.queued:
             continue
-        row = led.job(rid)
-        if (row is not None and meter.base_id(row.get("native_id")) in clock.waiting and not clock.seen
-                and not clock.unread and row.get("metered_at") is None and row.get("live_seen_at") is None):
-            led.update_job(rid, worst_case=0.0, charged=0.0, committed=0.0)
-        clock.waiting = frozenset()
+        for row in led.session_rows(app.session_token):
+            if (meter.base_id(row.get("native_id")) in clock.waiting and row.get("endpoint_id") == clock.endpoint_id
+                    and row.get("metered_at") is None and row.get("live_seen_at") is None
+                    and (row["id"] not in app.block_clocks
+                         or (row["id"] == rid and not clock.seen and not clock.unread))):
+                led.update_job(str(row["id"]), worst_case=0.0, charged=0.0, committed=0.0)
+        clock.waiting &= {meter.base_id(j) for j in clock.maybe}   # (one kept back may get its row later)
 
 
 def _linked(app: AppCtx) -> set[str]:

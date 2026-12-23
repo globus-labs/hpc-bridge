@@ -248,9 +248,10 @@ def _raise_cap(c: sqlite3.Connection, e: dict[str, Any], held: float, worst: flo
 def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     """Inside the caller's transaction: what a compute block's yes added to an envelope of the session's jobs or
     campaigns (`cap_added`) was for that block alone, so once it has ended, what it neither billed nor still holds goes
-    back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). Never below
-    what the envelope holds. A block budget (`opened_for`) keeps its cap: it admits blocks alone, each on its own yes,
-    and counts what it holds against the ceiling."""
+    back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). All of it,
+    also where the envelope holds more than what is left (`link_block_jobs`): the cap is what was approved, and it
+    admits nothing until the hold is below it again. A block budget (`opened_for`) keeps its cap: it admits blocks
+    alone, each on its own yes, and counts what it holds against the ceiling."""
     r = c.execute("select job.*, envelope.cap as cap, envelope.opened_for as opened_for from job join envelope on "
                   "envelope.id = job.envelope_id where job.id = ?", (job_id,)).fetchone()
     if r is None or not r["cap_added"] or r["state"] in JOB_LIVE or r["opened_for"] == "block":
@@ -259,8 +260,7 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     if not (math.isfinite(kept) and math.isfinite(cap)) or added <= kept:
         return
     c.execute("update job set cap_added = ? where id = ?", (kept, job_id))   # (a later reading may lower it again)
-    c.execute("update envelope set cap = ? where id = ?",
-              (max(envelope_hold(c, r["envelope_id"])[0], cap - (added - kept)), r["envelope_id"]))
+    c.execute("update envelope set cap = ? where id = ?", (cap - (added - kept), r["envelope_id"]))
 
 
 def _whole_cap(c: sqlite3.Connection, envelope_id: str) -> None:
@@ -2003,8 +2003,8 @@ class Ledger:
 
     def drop_reservation(self, job_id: str, *, reason: str) -> None:
         """A compute block's reservation no block came of — its yes was not recorded, or the scheduler refused its
-        submission: refused, so it holds nothing, and what its yes added to the cap goes with it (never below what the
-        envelope still holds). A block budget (`opened_for`) left with nothing in it is closed."""
+        submission: refused, so it holds nothing, and what its yes added to the cap goes with it (`_return_unspent`).
+        A block budget (`opened_for`) left with nothing in it is closed."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from job where id = ?", (job_id,)).fetchone()
             if r is None or r["state"] not in JOB_LIVE:
@@ -2014,9 +2014,8 @@ class Ledger:
             if e is None:
                 return
             if r["cap_added"]:
-                held = envelope_hold(c, e["id"])[0]
                 c.execute("update envelope set cap = ? where id = ?",
-                          (max(held, float(e["cap"]) - float(r["cap_added"])), e["id"]))
+                          (float(e["cap"]) - float(r["cap_added"]), e["id"]))
             others = c.execute("select 1 from job where envelope_id = ? and state != 'refused'", (e["id"],)).fetchone()
             if e["opened_for"] == "block" and others is None:
                 c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ?",
@@ -2024,22 +2023,22 @@ class Ledger:
 
     # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
     _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "
-                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, deadline, whole_node, node_gpus, "
-                    "endpoint_id, own_unit, own_rate")
+                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, worst_case, deadline, whole_node, "
+                    "node_gpus, endpoint_id, own_unit, own_rate")
 
     def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
         """The scheduler jobs that came of compute block reservation `job_id`. `jobs`: row id -> scheduler job. The one
         under `job_id` is its row's own, where no worker ever named it; each other one — started in a cancelled one's
-        place — gets a row beside it, so the accounting says what every one billed. One yes holds one worst case: the
-        rows beside it hold nothing until they are read."""
+        place — gets a row beside it, so the accounting says what every one billed. Each may have run to its walltime,
+        so each row holds the block's worst case until it is read: one yes holds as many as jobs came of it."""
         with self._tx(immediate=True) as c:
             for rid, native in jobs.items():
                 if rid == job_id:
                     c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
                               (native, released_at, rid))
                     continue
-                c.execute(f"insert into job (id, native_id, released_at, worst_case, state, {self._BLOCK_TERMS}) "
-                          f"select ?, ?, ?, 0.0, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
+                c.execute(f"insert into job (id, native_id, released_at, state, {self._BLOCK_TERMS}) "
+                          f"select ?, ?, ?, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
                           (rid, native, released_at, job_id))
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
