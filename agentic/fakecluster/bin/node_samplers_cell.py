@@ -4,13 +4,14 @@ ends — normally, cancelled, or at its walltime — and no sampler is left on a
 `stewards`) and a REAL OpenPBS (profile `stewards_pbs`), and — on Slurm — the user's own step starting at once beside
 the samplers (`srun --overlap`). Free: no Globus, no facility, no hpc-bridge server.
 
-What it drives, as the product does but without a server: the node program's install exactly as hpc-bridge writes it
-(`node_install.install_cmd`, run as a pool user on the login node: the shipped counterpart.py, its venv, counterpart.json
-with `telemetry_s`); Academy's own exchange server (no auth), run on the login node from that venv; the record's mailbox;
-and a 2-node whole-node job whose script is `sched_jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted
-with sbatch / qsub as that user. Each case reads every node's processes (`ps`, never `pgrep -f`, which matches itself)
-until each node has its sampler, checks the job's other node samples into the mailbox naming the job's steward, ends the
-job its way, and then reads every node again: no `--role sampler` process may be left.
+What it drives, as the product does but without a server: the node program's install exactly as hpc-bridge does it, as
+a pool user on the login node (the files staged by `counterpart.lay_down`, sent as its source; then
+`node_install.install_cmd`: the shipped counterpart.py, its venv, counterpart.json with `telemetry_s`); Academy's own
+exchange server (no auth), run on the login node from that venv; the record's mailbox; and a 2-node whole-node job whose
+script is `sched_jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted with sbatch / qsub as that
+user. Each case reads every node's processes (`ps`, never `pgrep -f`, which matches itself) until each node has its
+sampler, checks the job's other node samples into the mailbox naming the job's steward, ends the job its way, and then
+reads every node again: no `--role sampler` process may be left.
 
 Not part of the unit tier (it needs Docker and a stack up). From the repo root:
 
@@ -40,12 +41,14 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from hpc_bridge import node_install, sched_jobs
+from hpc_bridge import counterpart, node_install, sched_jobs
+from hpc_bridge.runner import function_source
 
 USER = "hpcbridge-test-07"
 HOME = f"/home/{USER}"
 CELL = f"{HOME}/hpcb-cell"
 NH = f"{HOME}/{node_install.COUNTERPART_DIR}"
+PY = f"{NH}/{node_install.NODE_PYTHON}"   # what every launch starts: the node's own venv's Python
 EXCHANGE = "http://login:8700"
 SAMPLER = "--role sampler"
 
@@ -115,6 +118,13 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def upload_program() -> str:
+    """The install's upload as a Python program: the product's own writer, as its source, called with the shipped files.
+    Run from stdin, as a function task's arguments are data: no argument limit bounds the node program's size."""
+    return (f"from __future__ import annotations\n{function_source(counterpart.lay_down)}\n"
+            f"lay_down({node_install.COUNTERPART_DIR!r}, {node_install.shipped_files()!r})\n")
+
+
 class Cell:
     def __init__(self, project: str, sched: str) -> None:
         self.sched = sched
@@ -125,12 +135,12 @@ class Cell:
 
     # ---- the channel: docker exec, as root or the pool user -------------------------------------------------------
     def sh(self, cmd: str, *, user: bool = True, container: str | None = None, timeout: float = 900,
-           check: bool = True) -> str:
-        argv = ["docker", "exec"]
+           check: bool = True, stdin: str | None = None) -> str:
+        argv = ["docker", "exec", *(["-i"] if stdin is not None else [])]
         if user:
             argv += ["-u", USER, "-e", f"HOME={HOME}", "-w", HOME]
         argv += [container or self.login, "bash", "-lc", cmd]
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
         if check and p.returncode != 0:
             raise RuntimeError(f"{cmd[:200]!r} exited {p.returncode}: {(p.stdout + p.stderr)[-2000:]}")
         return p.stdout
@@ -160,6 +170,7 @@ class Cell:
     # ---- the world: the node program, the exchange, the mailbox --------------------------------------------------
     def setup(self) -> None:
         log(f"{self.sched}: installing the node program as {USER} (node_install.install_cmd, telemetry_s 30)")
+        self.sh("python3 -", stdin=upload_program())
         out = self.sh(node_install.install_cmd({"exchange": EXCHANGE, "telemetry_s": 30}))
         if "HPCB_CP_READY" not in out:
             raise RuntimeError(f"install: {out[-2000:]}")
@@ -167,7 +178,7 @@ class Cell:
         self.put(f"{CELL}/helper.py", HELPER)
         self.sh(f"pkill -u {USER} -f academy.exchange.cloud || true", check=False)
         subprocess.run(["docker", "exec", "-d", "-u", USER, "-e", f"HOME={HOME}", self.login, "bash", "-lc",
-                        f"exec {NH}/venv/bin/python -m academy.exchange.cloud --config {CELL}/exchange.toml "
+                        f"exec {PY} -m academy.exchange.cloud --config {CELL}/exchange.toml "
                         f">{CELL}/exchange.log 2>&1"], check=True)
         for _ in range(60):
             if self.sh("curl -s -o /dev/null -w '%{http_code}' http://localhost:8700/ || true", check=False).strip() \
@@ -176,12 +187,12 @@ class Cell:
             time.sleep(1)
         else:
             raise RuntimeError("the exchange never answered: " + self.sh(f"tail -5 {CELL}/exchange.log", check=False))
-        self.box = self.sh(f"{NH}/venv/bin/python {CELL}/helper.py new {EXCHANGE}").strip().splitlines()[-1]
+        self.box = self.sh(f"{PY} {CELL}/helper.py new {EXCHANGE}").strip().splitlines()[-1]
         uuid.UUID(self.box)
         log(f"{self.sched}: exchange up on the login node; the record's mailbox {self.box}")
 
     def read(self, secs: float = 4.0) -> list[dict]:
-        out = self.sh(f"{NH}/venv/bin/python {CELL}/helper.py read {EXCHANGE} {self.box} {secs}", check=False)
+        out = self.sh(f"{PY} {CELL}/helper.py read {EXCHANGE} {self.box} {secs}", check=False)
         return [json.loads(ln) for ln in out.splitlines() if ln.startswith("{")]
 
     # ---- a job: job.sh as the product writes it, submitted as the user -------------------------------------------
@@ -306,7 +317,7 @@ class Cell:
                                       for h in self.nodes}
             if how == "checkpoint":   # the steward's own checkpoint, through the exchange, as hpc-bridge asks it
                 launcher = self.sh(f"cat {CELL}/jobs/{job_id}/samplers.pid", check=False).strip()
-                ans = self.sh(f"{NH}/venv/bin/python {CELL}/helper.py call {EXCHANGE} {agent} checkpoint "
+                ans = self.sh(f"{PY} {CELL}/helper.py call {EXCHANGE} {agent} checkpoint "
                               "'{\"sig\": \"USR1\"}'", check=False).strip().splitlines()
                 got = json.loads(ans[-1]) if ans and ans[-1].startswith("{") else {"error": ans[-3:]}
                 time.sleep(10)

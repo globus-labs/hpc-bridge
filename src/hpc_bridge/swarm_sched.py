@@ -27,7 +27,18 @@ import shlex
 import time
 from typing import Any, NamedTuple, assert_never
 
-from . import batch, governance, live_work, meter, node_install, row_engine, sched_channel, sched_jobs, session_shell
+from . import (
+    batch,
+    governance,
+    live_work,
+    meter,
+    node_install,
+    resources,
+    row_engine,
+    sched_channel,
+    sched_jobs,
+    session_shell,
+)
 from .agents import Agent
 from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
@@ -138,10 +149,12 @@ def _session_task(app: AppCtx, session: str) -> tuple[str, Any] | None:
     return next(((tid, h) for tid, h in app.tasks.items() if h.session_id == session), None)
 
 
-async def _login_shell(app: AppCtx, cmd: str, session: str) -> Any:
+async def _login_shell(app: AppCtx, cmd: str, session: str, wait: float | None = None) -> Any:
+    """`cmd` on the login shape, in login session `session`. `wait`: less than one sync-wait, for a caller that has
+    spent some of its own already."""
     from . import commands
 
-    return await commands._run_shell(app, cmd, session_id=session, shape="login")
+    return await commands._run_shell(app, cmd, session_id=session, shape="login", sync_wait=wait)
 
 
 def on_its_facility(app: AppCtx, row: dict[str, Any]) -> AppCtx:
@@ -211,29 +224,46 @@ async def lay_down(app: AppCtx, ex: Any, tok: str | None, sid: str) -> tuple[str
     install runs in the swarm's own login session, so another swarm's never holds it up."""
     if (laid := await install(app, ex.url, _submit_session(sid))) is not None:
         return laid
-    if tok:   # written once: the swarm's token outlives the swarm (`_token_for`)
-        await node_install.write_credential(app, tok)
+    if tok:   # it outlives the swarm (`_token_for`), and so does one kept in its place, which expires later
+        from . import stewards
+
+        _, exp = _led(app).swarm_exchange_token(sid) or (None, None)
+        stewards.wrote(app, await node_install.write_credential(app, tok, exp))
     return None
+
+
+NEEDS_FILES = "HPCB_CP_NEEDS_FILES"   # the install's word that what it puts in place is not staged on the facility home
 
 
 async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, str] | None:
     """The node program's install (node_install.install_cmd) on the facility home, over the login shape in login
     session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
-    on the login node past the sync-wait (retryable: nothing is decided, the next call reads that same task); "failed" —
-    why not, in the outcome's own words (`_install_why`; an HPCB_CP_FAILED's own reason); "no_login" — no Globus login
-    works (`sched_channel._login_words`: the words say how to sign in), so only the user's sign-in helps. (The stewards
-    read all but "running" as a failed install.)
+    on the login node when this call's time is up, or its files' upload does (retryable: nothing is decided, the next
+    call reads that same task, or sends the install again); "failed" — why not, in the outcome's own words
+    (`_install_why`; an HPCB_CP_FAILED's own reason); "no_login" — no Globus login works (`sched_channel._login_words`:
+    the words say how to sign in), so only the user's sign-in helps. (The stewards read all but "running" as a failed
+    install.)
 
-    A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
-    sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
-    install's lock then keeps two from racing). One past its task's ceiling (counted from its submit) may only be queued
+    The command goes first, alone: a home that is ready answers it in one round trip. HPCB_CP_NEEDS_FILES — this
+    version's files are not staged there, and nothing was changed — has them uploaded (node_install.upload), once, and
+    the command sent again. All the steps of a call share one sync-wait: each waits only for what the ones before it
+    left (a second at least, so that what is sent is there for the next call to go on with).
+
+    A call reads the install an earlier call left in that session (`_session_task`, at once) instead of sending a
+    second copy beside it — within this process (a restart loses the task; the install's lock then keeps two from
+    racing). One past its task's ceiling (counted from its submit) may only be queued
     behind other login work, and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace
     for a lost task (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not
     run (`failed` with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real
     failure (the venv build): never retried. A task presumed lost is let go of (its handle dropped from `app.tasks`):
     the next call sends the install afresh — its flock keeps it from racing a lost one that still runs — and the
     session it held is free for the qsub (review round 1 of #413, C1: kept, it failed every later call the same way)."""
-    from . import commands, warmth
+    from . import commands, config, warmth
+
+    ends = time.monotonic() + config.SYNC_WAIT_S
+
+    def left() -> float:
+        return max(1.0, ends - time.monotonic())
 
     cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
     earlier = _session_task(app, session)
@@ -244,7 +274,17 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
                           "it again)")
     out = await commands._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
     if out.phase == "failed" and "HPCB_CP_" not in sched_channel._text(out):
-        out = await _login_shell(app, cmd, session)
+        out = await _login_shell(app, cmd, session, left())
+    if NEEDS_FILES in sched_channel._text(out):
+        try:
+            await node_install.upload(app, left())
+        except TimeoutError:
+            return "running", "its files are still being uploaded there"
+        except Exception as exc:  # noqa: BLE001 - whatever it raised, the answer says so
+            if (signin := sched_channel._login_words(exc=exc)) is not None:
+                return "no_login", signin
+            return "failed", f"its files could not be uploaded: {type(exc).__name__}: {exc}"[:300]
+        out = await _login_shell(app, cmd, session, left())
     if out.phase == "running":
         return "running", f"its install, task {out.task_id}, is still running there"
     text = sched_channel._text(out)
@@ -252,6 +292,9 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
         m = re.search(r"HPCB_CP_FAILED (.*)", text)
         if m:
             return "failed", m.group(1)
+        if NEEDS_FILES in text:
+            return "failed", (f"its files were uploaded, and are not in ~/{node_install.COUNTERPART_DIR}/staged where "
+                              "the install ran (another login node with a home of its own?)")
         if (signin := sched_channel._login_words(out)) is not None:
             return "no_login", signin
         return "failed", _install_why(out)
@@ -284,11 +327,23 @@ def _directives(sched: str, request: str) -> list[str]:
 
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
-               deadline_at: float) -> str:
+               deadline_at: float, idle_s: float = 0.0, lead_only: bool = False,
+               results_in_scratch: bool = False) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
     scheduler_options lines: `sched_channel.facility_directives`), the job's hosts in order, one counterpart per other
-    host (the launch line), the lead's in the foreground — when it exits, the job ends."""
+    host (the launch line), the lead's in the foreground — when it exits, the job ends.
+
+    Three that no swarm asks. `lead_only`, for a job that one agent holds: its one shell is the lead's; the other nodes'
+    programs are started as ever, for their samples, and run no commands (the agent reaches them by srun or mpiexec).
+    `idle_s`: the lead stops once no command has run for that long, and the job ends (`Node._idle`). Idleness is the
+    whole job's, and the lead sees its own node's commands only: refused (ValueError) for a job whose other nodes run
+    commands of their own. `results_in_scratch`: a command's result file (`Node._place`) may be anywhere under the
+    scratch root, not in the job's directory only."""
     t = _terms(row)
+    if lead_only and t.nodes_per_job > t.nodes_per_agent:
+        raise ValueError(f"lead_only: this job's {t.nodes_per_job} nodes are not one agent's")
+    if idle_s and t.nodes_per_job > 1 and not lead_only:
+        raise ValueError(f"idle_s: the lead of a job of {t.nodes_per_job} nodes cannot tell that the others are idle")
     sched = t.scheduler
     ad = adapter_for(sched)
     sid = row["id"]
@@ -314,15 +369,23 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
             assert_never(ad.name)
     native = ad.job_id_env
     dm = int(t.dead_man_minutes) * 60
-    cmd = (f"'$__hpcb_cp/venv/bin/python' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
+    cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
+    # said only where the job is not as every swarm's (whole nodes, a shell on each, held until its end), so a
+    # swarm's job.sh is the one an earlier node program reads too
+    cmd += f" --idle-s {idle_s:g}" if idle_s else ""
+    cmd += "" if resources.options_size("\n".join(head)).whole else " --no-whole-node"
+    cmd += " --lead-only" if lead_only else ""
+    cmd += " --scratch '$__hpcb_scratch'" if results_in_scratch else ""
+    scratch = [f"__hpcb_scratch={row_engine.quoted_dir(app.scratch_root)}"] if results_in_scratch else []
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return "\n".join([
         "#!/bin/bash", *head,
         f"# hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id}): frozen when it was written; its sha256 is "
         "on the ledger",
         f"__hpcb_dir={row_engine.quoted_dir(sched_jobs.job_dir(app, job_id))}",
+        *scratch,
         'cd "$__hpcb_dir" || exit 1',
         *scrub,
         f'__hpcb_cp="$HOME/{node_install.COUNTERPART_DIR}"',
@@ -893,6 +956,9 @@ async def _decide(app: AppCtx, led: Ledger, row: dict[str, Any], job_id: str, en
         return SubmitResult(_job_info(led, led.swarm(sid) or now_row), "closed", (
             f"Swarm {sid} closed while its job {native} was being submitted ({now_row.get('close_reason') or 'closed'})"
             f": {line or f'`{w2} {native}` could not be sent yet (hpc-bridge sends it on its next look)'}."))
+    from . import stewards
+
+    stewards.ensure_rotation(app)   # its nodes' credential rewritten while it runs
     return SubmitResult(_job_info(led, now_row))
 
 
@@ -1082,7 +1148,8 @@ def _ended_by_our_stop(row: dict[str, Any], seen: Listed) -> bool:
             and row.get("stop_at") is not None and seen.end >= int(float(row["stop_at"])))
 
 
-def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None) -> None:
+def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: Listed | None = None,
+              refused: str | None = None) -> None:
     """The swarm's job has ended (or is listed no more): it, its envelope and the swarm closed — once: a swarm already
     closed (a cancel finished it while a tick read it) is left as it is, never rewritten from a stale row.
 
@@ -1090,7 +1157,8 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
     the queue's minimum charge); an end no listing showed keeps its last reading, and the rest of its worst case stays
     held (status says "not known yet"). Recorded here: when it ended (PBS's obittime; else when it was seen gone, never
     past its start + walltime: it is never requeued), its state and exit status — CANCELLED when our stop ended it —,
-    its start if no look saw it running, and why it ended (`_ended_on_its_own`)."""
+    its start if no look saw it running, and why it ended (`refused`: its nodes' own word that they could not start,
+    swarm_nodes._refusal; else `_ended_on_its_own`)."""
     from .config import _parse_hhmmss
 
     sid = row["id"]
@@ -1121,8 +1189,11 @@ def _finished(led: Ledger, row: dict[str, Any], j: dict[str, Any] | None, seen: 
         native = (j or {}).get("native_id")
         led.update_envelope(row["envelope_id"], state="closed", closed_at=_now(),
                             close_reason=f"its swarm's job {native} ended" if native else "its swarm's job ended")
-    why = (_ended_on_its_own(seen, _terms(row).walltime) if read and seen is not None and row["state"] == "open"
-           else "its job ended")
+    why = "its job ended"
+    if row["state"] == "open" and refused:
+        why = refused
+    elif row["state"] == "open" and read and seen is not None:
+        why = _ended_on_its_own(seen, _terms(row).walltime)
     led.finish_swarm(sid, reason=why, now=_now())
 
 

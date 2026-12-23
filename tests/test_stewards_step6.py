@@ -35,6 +35,7 @@ import pytest
 
 from hpc_bridge import counterpart, login, node_install, sched_jobs, stewards
 from hpc_bridge.ledger import Ledger
+from tests.support import node_home
 from tests.test_stewards import HOUR, TOKEN, _box, _led, _submit, _world
 from tests.test_stewards_mep import _landed, _mep, _yes
 
@@ -124,6 +125,34 @@ async def test_the_ssh_rotation_rewrites_the_credential_while_a_record_is_open_a
     assert await stewards.rotate(ssh.app) == "none"                        # nothing open: the loop ends
 
 
+async def test_a_credential_in_the_home_good_for_longer_is_kept_and_the_rotation_counts_from_it(ssh, monkeypatch):
+    """Another server on the same home wrote one that expires later: this one's write is not made, and its next is due
+    once THAT one has less than ROTATE_LEFT_S left."""
+    out = await _submit(ssh.app, walltime="01:00:00")
+    _login_up(ssh)
+    eid, later = ssh.app.state.endpoint_id, max(ssh.clock.t, time.time()) + 400 * HOUR
+    await node_install.write_credential(ssh.app, "another-servers", later)
+    monkeypatch.setattr(stewards, "rotation_due", lambda app, eid, now=None: True)
+    assert out.job and await stewards.rotate(ssh.app) == "rotated"
+    assert _cred(ssh) == "another-servers" and stewards.local(ssh.app).written[eid] == (ssh.clock.t, later)
+
+
+async def test_after_a_new_login_the_rotations_next_look_writes_its_token(ssh, monkeypatch):
+    """The old login's token is never written as the new one's, and the home's is due however long it has left: it may
+    be another identity's, or revoked (why the user signed in again)."""
+    from hpc_bridge import warmth
+
+    out = await _submit(ssh.app, walltime="01:00:00")
+    _login_up(ssh)
+    assert out.job and await stewards.rotate(ssh.app) == "fresh" and _cred(ssh) == TOKEN
+    warmth._forget_identity_verdicts(ssh.app)
+    assert stewards.local(ssh.app).token is None
+    ssh.clock.advance(60)
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("tok-new-login", ssh.clock.t + 48 * HOUR))
+    _login_up(ssh)                                                         # (its runner made again)
+    assert await stewards.rotate(ssh.app) == "rotated" and _cred(ssh) == "tok-new-login"
+
+
 async def test_a_restarted_server_rotates_at_its_first_look(ssh, monkeypatch):
     """This process wrote nothing on that home yet (a restart: an earlier process's records still open): due."""
     out = await _submit(ssh.app)
@@ -133,12 +162,19 @@ async def test_a_restarted_server_rotates_at_its_first_look(ssh, monkeypatch):
     assert await stewards.rotate(ssh.app) == "rotated"
 
 
-async def test_with_stewards_off_nothing_rotates(tmp_path, monkeypatch, no_login):
-    w = _world(tmp_path, on=False)
-    _login_up(w)
-    assert await stewards.rotate(w.app) == "none" and w.login.functions == []
-    stewards.ensure_rotation(w.app)
-    assert stewards.local(w.app).rotation is None
+async def test_with_stewards_off_nothing_rotates_for_a_steward(ssh):
+    """An earlier process's stewards left their record open: with stewards off now, it is no reason to rotate (a swarm
+    is: tests/test_swarm_laydown.py (f))."""
+    assert (await _submit(ssh.app)).job
+    ssh.app.stewards = False
+    ssh.app.batch_autoloop = True
+    stewards.local(ssh.app).written.clear()                                # (due, were anything to rotate for)
+    _login_up(ssh)
+    sent = len(ssh.login.functions)
+    assert _led(ssh).open_steward_records(ssh.app.state.endpoint_id)
+    assert await stewards.rotate(ssh.app) == "none" and len(ssh.login.functions) == sent
+    stewards.ensure_rotation(ssh.app)
+    assert stewards.local(ssh.app).rotation is None
 
 
 async def test_the_rotation_loop_starts_with_a_mailbox_and_ends_with_nothing_open(ssh, monkeypatch):
@@ -223,6 +259,37 @@ async def test_a_facility_rotation_rides_right_behind_the_blocks_answer_to_a_com
         await asyncio.sleep(0.05)
     assert not stewards.rotation_due(app, eid)
     assert stewards.lay_down_done(app, eid, str(rt.block.job))
+
+
+async def test_a_blocks_tasks_say_whose_the_token_is_and_a_later_one_kept_there_is_counted(monkeypatch, hub, no_login):
+    """The lay-down and the rotation on a facility endpoint: each says whose the token it sends is, and where one in
+    the home that expires later was kept, that one's expiry is what this process counts from."""
+    from hpc_bridge import exchange
+
+    async def whose(app):
+        return "id-a an-exchange"
+
+    monkeypatch.setattr(exchange, "token_owner", whose)
+    monkeypatch.setattr(stewards, "LAY_DOWN_RETRY_S", 0.05)
+    app = await _mep(monkeypatch, hub, on=True)
+    eid, first, second = app.state.endpoint_id, time.time() + 300 * HOUR, time.time() + 400 * HOUR
+    real, kept = app.lay.submit_function, [first, second]
+
+    def keeps(fn, *args):
+        fut = real(fn, *args)
+        fut.result().update(kept="newer", expires=repr(kept[len(app.lay.functions) - 1]))
+        return fut
+
+    monkeypatch.setattr(app.lay, "submit_function", keeps)
+    await _yes(app)
+    await _landed(app)
+    assert stewards.local(app).landed[eid] == (first, "ready") and stewards.local(app).written[eid][1] == first
+    stewards.local(app).written[eid] = (time.time(), time.time() + 3600)   # due
+    assert await stewards._rotate_facility(app, "compute", app.shapes["compute"], eid, "41",
+                                           time.monotonic() + 5) == "rotated"
+    assert [(fn, args[-1]) for fn, args in app.lay.functions] == [
+        (counterpart.lay_down, "id-a an-exchange"), (counterpart.write_secret, "id-a an-exchange")]
+    assert stewards.local(app).landed[eid] == (second, "ready") and stewards.local(app).written[eid][1] == second
 
 
 async def test_a_facility_rotation_never_goes_later_than_its_ride_nor_onto_a_busy_block(monkeypatch, hub, no_login):
@@ -566,12 +633,9 @@ def _keeper(tmp_path: Path, monkeypatch, *, stub: str, hostname: str | None, run
         monkeypatch.setattr(sched_jobs, "STEWARD_KEEP_MAX_S", max_s)
     t0, start, wait = sched_jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True)
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
-    (nh / "venv" / "bin").mkdir(parents=True)
     count = tmp_path / "attaches"
-    py = nh / "venv" / "bin" / "python"
     now = f"{sys.executable} -c 'import time; print(time.time())'"
-    py.write_text(f'#!/bin/sh\necho "$({now}) $PPID" >> {count}\n{stub}\n')
-    py.chmod(0o755)
+    node_home.program(nh / node_install.NODE_PYTHON, f'#!/bin/sh\necho "$({now}) $PPID" >> {count}\n{stub}\n')
     (nh / "counterpart.py").write_text("")
     (nh / "counterpart.json").write_text("{}")
     live = subprocess.Popen(["sleep", "60"])
@@ -616,9 +680,11 @@ def test_a_keeper_backs_off_while_its_attaches_leave_no_node_process_it_can_see(
 
 
 @pytest.mark.slow
-def test_an_attach_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch):
-    stop = counterpart.ATTACH_STOP
-    assert stop == sched_jobs.ATTACH_STOP
+@pytest.mark.parametrize("stop", [counterpart.ATTACH_STOP, node_install.NO_VENV_EXIT], ids=["attach", "node-python"])
+def test_a_launch_that_says_none_can_run_here_ends_the_keepers_looks(tmp_path, monkeypatch, stop):
+    """The attach itself (ATTACH_STOP), or `node-python` on a node the facility home has no venv for (NO_VENV_EXIT:
+    another architecture's node; no later look would find one but an install's, hours away)."""
+    assert counterpart.ATTACH_STOP == sched_jobs.ATTACH_STOP
     assert len(_keeper(tmp_path, monkeypatch, stub=f"exit {stop}", hostname=None, live_host=False)) == 1
 
 
@@ -684,7 +750,7 @@ async def test_a_facility_block_outliving_the_token_is_laid_down_by_the_rotation
     got = await stewards._lay_down(app, "compute", rt, app.state.endpoint_id, str(rt.block.job), 50 * HOUR)
     assert got in ("ready", "started"), got
     (fn, args) = app.lay.functions[-1]
-    assert fn is counterpart.lay_down and args[5] == stewards.LAID          # the marker its steward waits for
+    assert fn is counterpart.lay_down and args[6] == stewards.LAID          # the marker its steward waits for
 
 
 async def test_a_rides_deadline_is_counted_from_the_blocks_answer_and_a_cut_refresh_lands_for_the_next(monkeypatch,

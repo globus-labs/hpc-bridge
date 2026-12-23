@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import node_install, stewards
+from tests.support import node_home
 from tests.test_steward_hardening import (  # noqa: F401 - `no_login` and `on`: fixtures, by name
     LINUX_IMAGE,
     NH,
@@ -31,7 +32,7 @@ from tests.test_steward_hardening import (  # noqa: F401 - `no_login` and `on`: 
     no_login,
     on,
 )
-from tests.test_steward_hardening_r1 import _UV, _as_0_1_36_left_it, _calls, _home, _install, _other_build
+from tests.test_steward_hardening_r1 import _UV, _as_an_older_version_left_it, _calls, _home, _install, _other_build
 
 pytestmark = [pytest.mark.skipif(shutil.which("bash") is None and not LINUX_IMAGE, reason="needs bash")]
 DAY = 86400.0
@@ -53,7 +54,7 @@ def test_a_marker_without_its_venv_is_never_switched_to_and_heals(tmp_path, monk
     cut short). Server X's next install must not switch to it as it is: it builds X again, and `venv/bin/python` —
     what every steward execs — is there."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     _install(tmp_path, env)
     x, real = node_install.venv_dir(), node_install.constraints
     _other_build(monkeypatch, 1)
@@ -68,7 +69,7 @@ def test_a_marker_without_its_venv_is_never_switched_to_and_heals(tmp_path, monk
 
 def test_a_link_to_a_build_that_lost_its_python_heals(tmp_path):
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     _install(tmp_path, env)
     ((d / "venv").resolve() / "bin" / "python").unlink()                  # the build in use lost its python (never
                                                                           # through the link)
@@ -85,10 +86,9 @@ def test_a_marker_without_its_python_is_not_ready_to_the_block_checks_either(tmp
     for k in ("SLURM_JOB_ID", "PBS_JOBID"):
         monkeypatch.delenv(k, raising=False)
     tag = node_install.venv_tag()
-    (tmp_path / NH / "venv").mkdir(parents=True)
-    (tmp_path / NH / "venv" / ".ready").write_text(tag + "\n")
+    (node_home.whole_venv(tmp_path).resolve() / "bin" / "python").unlink()
     assert node_install.home_ready(NH, tag) == {"ready": False}
-    assert counterpart.lay_down(NH, "", None, "true", "", "", tag)["install"] == "started"
+    assert counterpart.lay_down(NH, {}, cmd="true", tag=tag)["install"] == "started"
 
 
 # a stub uv slow to install into a build marked `~/slow-<its directory>` (an install still under way)
@@ -106,7 +106,7 @@ def test_two_installs_of_other_builds_at_once_never_leave_venv_without_its_pytho
     install B runs while A still builds. B's prune must leave A's build in progress alone, and whichever finishes, the
     link names a whole build — and A's next install answers READY over a whole one."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     stubs = tmp_path / "stubs"
     (stubs / "uv").write_text(_SLOW_UV)
     (stubs / "flock").write_text("#!/bin/sh\nexit 1\n")
@@ -115,6 +115,7 @@ def test_two_installs_of_other_builds_at_once_never_leave_venv_without_its_pytho
     cmds = []
     for n in (1, 2):
         _other_build(monkeypatch, n)
+        node_home.stage(home)
         (root / f"{n}.sh").write_text(node_install.install_cmd({"exchange": "https://exchange.example.invalid"}))
         cmds.append((root / f"{n}.sh", node_install.venv_dir()))
     (home / f"slow-{cmds[0][1]}").write_text("")
@@ -134,7 +135,7 @@ def test_a_third_build_keeps_a_build_a_running_steward_may_be_pinned_to(tmp_path
     to venv-X: X stays until it has been out of use KEEP_BUILD_DAYS."""
     assert node_install.KEEP_BUILD_DAYS == 7
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     builds = []
     for n in (1, 2, 3):
         _other_build(monkeypatch, n)
@@ -145,7 +146,7 @@ def test_a_third_build_keeps_a_build_a_running_steward_may_be_pinned_to(tmp_path
 
 def test_a_build_out_of_use_for_a_week_is_pruned_by_a_later_switch(tmp_path, monkeypatch):
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     builds = []
     for n in (1, 2, 3):
         _other_build(monkeypatch, n)
@@ -162,7 +163,7 @@ def test_the_switch_marks_when_the_build_before_went_out_of_use(tmp_path, monkey
     """A build's age is counted from when the link left it, not from when it was built: a build in use for a month,
     replaced today, is kept another KEEP_BUILD_DAYS."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     _install(tmp_path, env)
     x = node_install.venv_dir()
     _age(d / x / ".ready", 30)                                            # built a month ago, in use since
@@ -177,7 +178,7 @@ def test_a_build_in_progress_is_never_pruned_and_an_abandoned_one_is(tmp_path, m
     """A directory with no `.ready` is a build under way (another install's), or one abandoned: left alone while it
     changed within KEEP_BUILD_DAYS, pruned after."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     (d / "venv-0000000000aa" / "bin").mkdir(parents=True)                 # under way: just made
     (d / "venv-0000000000bb" / "bin").mkdir(parents=True)                 # abandoned a week and a day ago
     _age(d / "venv-0000000000bb", node_install.KEEP_BUILD_DAYS + 1)
@@ -194,7 +195,7 @@ exec /bin/rm "$@"
 
 def test_a_prune_cut_short_never_leaves_a_build_marked_whole(tmp_path, monkeypatch):
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     _install(tmp_path, env)
     _other_build(monkeypatch, 1)
     _install(tmp_path, env)                                               # venv-0 now two back
@@ -210,8 +211,9 @@ def test_a_prune_cut_short_never_leaves_a_build_marked_whole(tmp_path, monkeypat
 def test_the_whole_install_runs_under_dash(tmp_path):
     """A compute node with no bash runs the lay-down's install under /bin/sh (counterpart.lay_down)."""
     home, env = _home(tmp_path)
-    d = _as_0_1_36_left_it(home)
+    _, d = _as_an_older_version_left_it(home)
     root = tmp_path.resolve()
+    node_home.stage(home)
     (root / "a.sh").write_text(node_install.install_cmd({"exchange": "https://exchange.example.invalid"}))
     assert "HPCB_CP_READY" in _sh(f"dash {root}/a.sh", env, root)
     assert os.readlink(d / "venv") == node_install.venv_dir() and (d / "venv" / "bin" / "python").exists()

@@ -88,6 +88,67 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   stands and says the stop releases it (it had said `cold` with a block up).
 - **New ledger columns** (added in place, no migration): `envelope.opened_for`; `job.clock_h`, `clock_at`, `own_unit`,
   `own_rate`, `cap_added`, `endpoint_id`.
+- **The node program is uploaded by a function task, and its venv is per architecture** (consolidation Stage 10a, PR
+  2.2a, Gate A; vault `Modules/node_install.md`). The install used to carry `counterpart.py` and its constraints inside
+  one shell command (~83 KB, near Linux's 128 KiB limit for one argument once wrapped), so the node program could not
+  grow. The files now go as a function task's arguments (`counterpart.lay_down`) into
+  `~/.hpc-bridge/counterpart/staged/`, each under its own sha256, and the command is ~4 KB whatever their size
+  (`MAX_CMD_BYTES` 8 KiB, was 83 KiB). A home that is ready still answers in one round trip; one without this version's
+  files says so (`HPCB_CP_NEEDS_FILES`), and they are uploaded once. A facility endpoint's block takes the files, the
+  credential and the install in its one task, as before. **Architectures:** a venv is built in `<uname -m>/` and every
+  launch goes through `node-python` there, which picks the venv of the machine it runs on. A home shared by x86_64 and
+  arm64 nodes holds both; before, whichever was built first was used on both. On a node whose architecture has none
+  (`no_venv`), or where the Python its venv was built with is missing (`no_python`), nothing starts: the reason and what
+  to do are in the job's `steward.log` or output and in `refused.<host>.json` (a swarm's node:
+  `refused.<host>.<node>.json`). In a swarm, such a node's state is `refused`, with the `reason`, in `status("swm-…")`:
+  no worker is given it, a command on it is refused (`node_refused`), and it is billed with its job, counted as `lost`
+  hours. Where it is the lead node the job ends, and the swarm's close says why. A `uv` that does not run on the machine
+  is no longer picked. A facility block too small to build a venv in (under 4 GB) builds none where its nodes are of an
+  architecture the home has no venv for: it has no steward. A first install's steps in one call (command, upload,
+  command) share one sync-wait; past it the call says that the install is still running, and the next call goes on from
+  there. **On upgrade:** stop, or let idle out, a block that an older version started, before you upgrade. This version
+  does not pick it up again (the text its steward starts from changed), and it bills until it ends. The first install on
+  each facility home builds its venv once more, in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in
+  `~/.hpc-bridge/counterpart/` are not used or removed (an older hpc-bridge on that home may still run from them):
+  delete them by hand once none does.
+- **A swarm's node outlives an exchange credential that is refused** (consolidation Stage 10b, PR 2.2b, Gate B; vault
+  `Modules/counterpart.md`). When the exchange refused its credential (a token revoked, or replaced by one that lapsed),
+  a swarm node's program ended, and its command with it. Now it waits for a newer credential in the facility home and
+  goes on as the same agent, its command running on throughout and its answers kept, as a job's steward does. It hears
+  no renewal while it waits, so the swarm's dead-man time and its deadline bound the wait as they bound any silence.
+  Renewals sent meanwhile count from when it runs again, so a swarm let go of during the wait can last up to one more
+  dead-man time, within its deadline. A swarm's nodes also read a rewritten credential without a restart, and Academy's
+  heartbeat is started again after an outage ended it. While a swarm's job runs, hpc-bridge keeps the facility
+  home's credential fresh for it as it does for stewards, with `HPC_BRIDGE_STEWARDS=0` too: on an SSH route, while the
+  login shape is up, where you gave the exchange consent that stewards ask for. Without that consent a swarm runs on
+  its own sign-in's token, which lasts longer than the swarm.
+- **An exchange credential on a facility home is never replaced by one that expires sooner** (same stage). A facility
+  home has one credential file for all of a user's work there, and a swarm submitted by one server could overwrite a
+  later-expiring token another server's stewards were using. Every writer now compares the two on the facility, under a
+  lock (`credential.lock`), and keeps the later one. A token of another login or another exchange (`credential.for`), or
+  one the exchange has refused, is replaced whatever its expiry. A write that fails (a full disk, a quota) leaves the
+  earlier token as it was. After a new Globus login, the previous login's exchange token is no longer written, and the
+  rotation writes the new login's at its next look. Without a new login, a token revoked early (more than 28 h left) is
+  not replaced by the rotation: sign in again, or restart hpc-bridge, to replace it.
+- A swarm none of whose nodes could start (all `refused`) no longer makes hpc-bridge rebuild its exchange client.
+- **The node program can do what a personal block does** (consolidation Stage 10c, PR 2.2c, Gate C; vault
+  `Modules/counterpart.md`, "What a caller may ask for"). Groundwork for running personal compute on it: no tool uses
+  it yet, and a swarm's job script and answers are as before. A server may ask for each of these; an older node program
+  ignores a new argument of a call, and does not start with a new flag.
+  - A command may run in run_shell's own session, composed by the server (`run(wrapped=true)`,
+    `node_install.shell_command`): the same directory, environment and session env on either transport.
+  - Its stderr may be kept apart (`run(separate=true)`: `stderr_tail`, `stderr_truncated` in `poll`).
+  - Its full output may go to a file (`run(result=<path>)`: `result` in `poll`, with its size and sha256, or why it
+    could not be written), under the job's directory or the scratch root (`--scratch`), up to the last 4 MB of each
+    stream. `node_install.read_result` reads it back, checked, and sends nothing for a size no node program says.
+    `poll` alone answers the last 8,000 characters, which cut the result lines of a large campaign chunk. `open` says
+    that processes the command left in the background could still write when the file was made. Of two nodes that write
+    one path, the second is told `exists`. A node that takes no command (no shell, stopping) makes no directory for one.
+  - A job may give its allocation back once no command has run for a while (`--idle-s`). A process the node cannot read
+    counts as work, unless it is older than the node program. A job that ended for idleness has `"ended": "idle"` in
+    `counterparts/node0.json`, in its directory.
+  - A job on a share of a node reports only its own GPUs (`--no-whole-node`).
+  - A job of several nodes that one agent holds may have one shell, the lead's (`--lead-only`).
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.

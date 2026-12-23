@@ -146,7 +146,7 @@ answer until the shape is warm.
   - It forgets the session's env, a pending one and what is known of each env (`env_spec`, `env_pending`, `env_known`).
   - It closes the build runner (`envs.drop_runner`); a build it cuts off claims nothing.
   - A stop keeps all of them.
-  - `_forget_identity_verdicts` (a new Globus login) and a repaired endpoint drop the build runner too (review S7).
+  - `_forget_identity_verdicts` (a new Globus login) and a repaired endpoint drop the build runner too (review S7). The new login also drops the exchange token held for the rotation and what it last wrote, so its next look writes the new login's ([[stewards]]).
   - `_resolve_task` reads a polled command's env refusal (`TaskHandle.env`) as `run_shell` does: a command that never ran (review S9).
 
 **A facility endpoint's steward ([[stewards]] step 5).** `_fresh_block` on a facility endpoint (no login shape: no block request is drawn there) sets the config's steward key (`stewards.use_facility_block`: one per session and terms; a record of this session on the same terms taken over with its own key, whatever the flag) where no block of ours is up on the config, marking the runner stale when it changed. `_provision`, once a check passed, schedules the block's lay-down (`stewards.lay_down_soon`: one function task to the block, once per block job, never awaited under the lock).

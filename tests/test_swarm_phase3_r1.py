@@ -33,6 +33,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support import node_home
 from tests.swarm_world import HOSTS, new_server, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, W1, W2, _fake_globus, _ledger, _user_confirms
 from tests.test_swarm_phase3 import (
@@ -174,6 +175,36 @@ async def test_the_token_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_inst
     cred = home / ".hpc-bridge" / "counterpart" / "credential"
     assert cred.read_text().strip() == tok and cred.stat().st_mode & 0o777 == 0o600
     assert tok not in p.stdout                                                 # it answers where, never the text
+
+
+async def test_the_files_writer_runs_on_an_endpoint_where_hpc_bridge_is_not_installed(tmp_path, monkeypatch):
+    """The upload of a first install, sent as the real runner sends it (its source, the files its argument) and run as
+    an endpoint runs it: this package's own bytes, staged under their sha256."""
+    import globus_compute_sdk
+    from globus_compute_sdk.serialize import ComputeSerializer
+    from globus_compute_sdk.serialize.concretes import PureSourceTextInspect
+
+    from hpc_bridge import node_install
+    from hpc_bridge.runner import GlobusRunner
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    await _open(w, g)
+    fn, args = w.login.sent[0]
+    ex = _SourceOnlyExecutor()
+    assert GlobusRunner("eid", executor_factory=lambda: ex).submit_function(fn, *args) == "future"
+    [(source, name)] = ex.registered
+    payload = f"{PureSourceTextInspect.identifier}{name}{PureSourceTextInspect._separator}{source}"
+    task = json.dumps({"fn": payload, "args": ComputeSerializer().serialize(args)})
+    home = tmp_path / "endpoint-home"
+    home.mkdir()
+    site = str(Path(globus_compute_sdk.__file__).resolve().parents[1])
+    p = subprocess.run([sys.executable, "-I", "-S", "-c", _ENDPOINT, site], input=task, capture_output=True,
+                       text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=120)
+    assert p.returncode == 0, p.stderr[-800:]
+    assert name == "lay_down" and node_home.staged(home, "counterpart.py").read_bytes() == node_install.shipped()
+    assert node_home.staged(home, "constraints.txt").stat().st_mode & 0o777 == 0o600
+    assert not (node_home.root(home) / "credential").exists()                  # the files alone
 
 
 async def test_any_failure_before_the_qsub_never_leaves_the_swarm_submitting_or_the_coordinator_locked_out(
@@ -379,10 +410,11 @@ async def test_a_swarm_lasts_at_most_47_hours_the_life_of_the_token_minted_at_it
     assert long.phase == "needs_confirmation" and long.terms.deadline_hours == 47, long
     assert "47" in (long.notice or ""), long.notice                           # the cap, shown with the terms
     await _running(w, g, monkeypatch)
-    assert [f[0] for f in w.login.functions] == ["write_secret"]               # minted and written once, at the submit
+    tasks = ["lay_down", "write_secret"]                                       # a first install's files; the token,
+    assert [f[0] for f in w.login.functions] == tasks                          # minted and written once, at the submit
     w.clock.advance(25 * 3600)
     await swarm_nodes.tick(w.app)
-    assert [f[0] for f in w.login.functions] == ["write_secret"]               # no rotation to do
+    assert [f[0] for f in w.login.functions] == tasks                          # no rotation to do
     _reset_all(w)
 
 
@@ -492,7 +524,7 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
     # found by the Linux check (stage B round 1): srun's launch line ends in `&`, and `then … &; fi` is a syntax error
     from types import SimpleNamespace
 
-    from hpc_bridge import swarm_sched
+    from hpc_bridge import node_install, swarm_sched
     from hpc_bridge.models import SwarmTerms
     from tests.swarm_world import BASH
 
@@ -514,10 +546,9 @@ def test_each_schedulers_job_script_parses_and_slurms_starts_its_counterparts_wi
     if sched == "pbs":
         return                                    # PBS's start runs in every world test (FakeExchange.start)
     home = tmp_path / "home"
-    py = home / ".hpc-bridge" / "counterpart" / "venv" / "bin" / "python"
-    py.parent.mkdir(parents=True)
-    py.write_text('#!/bin/sh\nprintf \'%s\\t%s\\n\' "${HPCB_TEST_HOST:-head}" "$*" >> "$HOME/started"\n')
-    py.chmod(0o755)
+    node_home.whole_venv(home, python=(
+        '#!/bin/sh\nprintf \'%s\\t%s\\n\' "${HPCB_TEST_HOST:-head}" "$*" >> "$HOME/started"\n'))
+    node_home.program(node_home.root(home) / node_install.NODE_PYTHON, node_install._NODE_PYTHON)
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, body in _SLURM_STUBS.items():

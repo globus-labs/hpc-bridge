@@ -20,6 +20,7 @@ from typing import ClassVar
 
 import pytest
 
+from tests.support import node_home
 from tests.swarm_world import counterpart_dir, pbs_world, read_json, swarm_job
 from tests.test_swarm_phase2 import COORD, W1, _fake_globus, _ledger, _rows, _user_confirms
 from tests.test_swarm_phase3 import _as, _ask, _assign, _open, _running
@@ -108,7 +109,7 @@ async def test_the_login_nodes_venv_build_reaches_pypi_through_the_proxy_when_it
     (w.home / ".pypi_needs_proxy").write_text("")                              # no direct route to PyPI here
     await _open(w, g)                                                          # the counterpart's venv: built
     calls = (w.home / "uv.calls").read_text()
-    assert "pip install" in calls and (counterpart_dir(w) / "venv" / "bin" / "python").exists(), calls
+    assert "pip install" in calls and (node_home.venv(w.home) / "bin" / "python").exists(), calls
     assert f"https_proxy={PROXY}" in (w.home / "uv.env").read_text()           # the retry went through the proxy
 
 

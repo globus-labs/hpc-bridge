@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import batch, earlier, login, pool, server, stewards, warmth
+from hpc_bridge import batch, earlier, login, node_install, pool, server, stewards, warmth
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.context import SentCheck
 from hpc_bridge.facility import remote
@@ -44,6 +44,7 @@ from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
 from hpc_bridge.shapes import shape_config
+from tests.support import node_home
 from tests.support.sessions import _none, _scripted_login
 from tests.swarm_world import FakeClock, FakeExchange, FakeSteward
 from tests.test_remote_facility import _pbs_profile, _profile, _render
@@ -98,7 +99,7 @@ def test_the_snippet_passes_the_templates_rules_and_names_ids_and_a_path_only():
         assert never not in s                                         # a path and ids, never a value; no proxy here
     # the steward: ONE simple command before the last `&` (a direct child of the batch shell, so PDEATHSIG holds)
     last = s.rsplit("; ", 1)[1]
-    assert last.endswith(" & :") and last.startswith("$__hpcb_nh/venv/bin/python $__hpcb_nh/counterpart.py ")
+    assert last.endswith(" & :") and last.startswith("$__hpcb_nh/node-python $__hpcb_nh/counterpart.py ")
     assert not any(t in last[:-4] for t in ("&&", "|", "(", ";"))
 
 
@@ -281,10 +282,7 @@ class _Block:
         self.tmp = tmp
         home = tmp / "home"
         nh = home / ".hpc-bridge" / "counterpart"
-        (nh / "venv" / "bin").mkdir(parents=True)
-        py = nh / "venv" / "bin" / "python"
-        py.write_text(_STUB_STEWARD.replace("{send}", str(send_s)))
-        py.chmod(0o755)
+        node_home.program(nh / node_install.NODE_PYTHON, _STUB_STEWARD.replace("{send}", str(send_s)))
         (nh / "counterpart.py").write_text("# the node program\n")
         worker = tmp / "worker.sh"
         worker.write_text(_STUB_WORKER)
@@ -1066,11 +1064,9 @@ async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its
 
 
 def test_the_install_prunes_what_block_stewards_leave():
-    from hpc_bridge import node_install
-
     cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
-    assert node_install.PRUNE_JOBS in cmd and cmd.endswith("echo HPCB_CP_READY")
-    assert '"$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7' in node_install.PRUNE_JOBS
+    assert node_install.PRUNE in cmd and cmd.endswith("echo HPCB_CP_READY")
+    assert '"$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7' in node_install.PRUNE
 
 
 def test_the_templates_are_the_ones_the_snippet_was_checked_against():

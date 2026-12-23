@@ -1767,13 +1767,15 @@ class SwarmResult(_OmitsNullReason):
 
 class SwarmNode(BaseModel):
     """One node of a swarm's job: its index, host and `state` (starting — its counterpart not up yet | free | assigned
-    | draining — given back, its commands ending | lost — its counterpart silent while the job runs | ended), the
+    | draining — given back, its commands ending | lost — its counterpart silent while the job runs | refused — the
+    node program could not start on it, `reason` says why: it takes no command, and bills with its job | ended), the
     worker it is assigned to and its handle, and its billed node-hours by what they were: busy (a command running),
-    held (assigned, nothing running), free, starting, lost. Every billed node-hour is in exactly one."""
+    held (assigned, nothing running), free, starting, lost (refused too). Every billed node-hour is in exactly one."""
 
     node: int
     host: str | None = None
-    state: Literal["starting", "free", "assigned", "draining", "lost", "ended"]
+    state: Literal["starting", "free", "assigned", "draining", "lost", "refused", "ended"]
+    reason: str | None = None
     worker: str | None = None
     handle: str | None = None
     busy_node_hours: float = 0.0

@@ -3,6 +3,9 @@
 > [!abstract] Role
 > The cwd/env persistence shim. Wraps each command so `cd`/exports survive `ShellFunction`'s fresh-subprocess model, persisting state in `<root>/sessions/<id>/{.cwd,.env}` on the shared filesystem.
 
+> [!info] One session on two transports
+> The wrapper is the server's, whoever runs it: a Globus Compute worker (run_shell), or a node program ([[node_install]] `shell_command`, [[counterpart]] `run(wrapped=true)`; consolidation Stage 10c). The state directory is the same, so a session's directory and environment go from one to the other. On a node it has no result key (the node answers a command's status and output itself) and no wrong-block guard (a node program's id names one node of one job). One command at a time per session holds on each transport by itself, not across the two.
+
 ## What it does
 
 - **`Session`** — `(session_id, root)`. `session_id` is an untrusted MCP param, so it's validated against `_VALID_SESSION_ID` (strict allowlist — no `../`, no metacharacters → no path traversal). **`quoted_state_dir()`** is the state dir as a shell word: a root written `$HOME/…` / `${HOME}/…` / `~/…` is emitted as `"$HOME"'/rest'` so the variable expands **on the worker** — what lets a [[facility-mep|multi-user endpoint]], whose local username we can't know client-side, use a home-relative scratch; anything else is quoted whole.

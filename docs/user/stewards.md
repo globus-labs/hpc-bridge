@@ -182,4 +182,5 @@ their jobs end. For the samples, in the words the node-health page and `hpc-brid
 > send meanwhile is never kept by a server with it off. Samples already kept expire after 7 days.
 
 With stewards off, hpc-bridge still closes the mailboxes an earlier session's stewards left once their jobs have
-ended; it reads no steward and sends nothing else.
+ended; it reads no steward and sends nothing else. If you had approved the consent, it also goes on renewing the
+48-hour token above on a facility where a swarm of yours is running, whose nodes use that same file.

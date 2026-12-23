@@ -870,7 +870,7 @@ create index if not exists node_sample_by_at on node_sample (at);
 #   `last_seq`: the newest event taken (one at or below it is a duplicate, dropped); `last_heard`: our clock at the read
 #   that took it; `state`
 #   up | exited | ending (its newest `exit` or `ending`); `rc` from `exit`, `reason` from `ending`.
-# - steward_home: a facility endpoint whose facility home holds the node program's venv whole (`venv/.ready`), as a
+# - steward_home: a facility endpoint whose facility home holds the node program's venv whole (its `.ready`), as a
 #   lay-down or a small block's check-only lay-down on it answered, for build `sha` (stewards.home_build: the node
 #   program's sha256 and its venv's tag, node_install.venv_tag) — so a block under stewards.BUILD_MIN_MEM_MB may carry a
 #   steward there without building it, in this server or a later one (PR #383's review round 2, F2).
@@ -1013,8 +1013,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             ("read_at", "real")],
                   # (slice 7 review r3) the counterpart ids read for a node from the swarm's mailbox and not yet
                   # confirmed (JSON [{counterpart, host, began, read_at}]): a read takes a message off the exchange, so
-                  # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`)
-                  "swarm_node": [("said", "text")],
+                  # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`); and why the node
+                  # program could not start on it (state `refused`: `swarm_nodes._mark_refused`)
+                  "swarm_node": [("said", "text"), ("refused", "text")],
                   # (the Aurora pilot, 2026-12-08) when a command still recorded on a node — its outcome never reached
                   # its agent — was settled as ended with its swarm's job (`finish_swarm`): its poll says so, no result
                   "swarm_request": [("ended_at", "real")],
@@ -2861,8 +2862,8 @@ class Ledger:
     def open_steward_records(self, endpoint_id: str) -> list[tuple[str, str]]:
         """The records of endpoint `endpoint_id` that carry a steward and are still open (their mailbox open, the record
         not ended): a job of an envelope on that endpoint not in JOB_ENDED, a block record of it with no `ended_at`, a
-        campaign on it not closed — what the stewards' rotation rewrites the facility home's credential for
-        (hpc_bridge.stewards.rotate). (kind, ref), oldest first."""
+        campaign on it not closed — what the rotation rewrites the facility home's credential for with stewards on, as
+        it does for a swarm's job (hpc_bridge.stewards.rotate). (kind, ref), oldest first."""
         ended = ", ".join(repr(s) for s in JOB_ENDED)
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
             "select b.kind, b.ref from steward_box b where b.closed_at is null and b.mailbox is not null and ("

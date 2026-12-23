@@ -56,7 +56,7 @@ REQUIRES_SLURM = {**REQUIRES, "scheduler": "slurm"}
 SIZE = {"whole_node": True}
 MARK = "HPCB_STEWARD_JOB"     # the script's words naming the job it grades: `HPCB_STEWARD_JOB <job id> <native> <mailbox>`
 INSTALL_WAIT_S = 300.0        # the node program's first install on a stack (a uv venv from PyPI on the login node)
-READY = '"$HOME/.hpc-bridge/counterpart/venv/.ready"'   # node_install.install_cmd's marker of a whole venv
+READY = '"$HOME/.hpc-bridge/counterpart/$(uname -m)/venv/.ready"'   # node_install.install_cmd's marker of a whole venv
 LOOK_EVERY_S = 10.0           # between two status() looks while waiting for a steward's word
 RUNNING_WAIT_S = 300.0
 

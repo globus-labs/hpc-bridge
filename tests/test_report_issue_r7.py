@@ -266,6 +266,8 @@ _NOT_PRIVATE: dict[str, str] = {
         "steward_box.read_error swarm.state swarm.close_reason swarm.stop swarm_handle.worker swarm_handle.released_why "
         "swarm_node.state swarm_node.worker task.state task.settled_by task.unheld task.why "
         "node_sample.kind"),
+    "hpc-bridge's own words, naming a host that `swarm_node.host` holds too (swarm_nodes._mark_refused)": (
+        "swarm_node.refused"),
     "the server's own process start times and pid namespace, and an opaque machine id": (
         "batch.owner_start block.owner_start block.owner_ns block.owner_machine campaign.owner_start "
         "envelope.owner_start swarm.owner_start task.sent_start"),

@@ -42,6 +42,8 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
+from hpc_bridge import node_install
+from tests.support import node_home
 from tests.test_exchange_cut import CuttingExchange, _cut_and_wait, _until
 
 
@@ -123,7 +125,7 @@ def _credential(home: Path, tok: str, mode: int = 0o600) -> Path:
 
 def _start(tmp_path: Path, home: Path, job: Path, box: str, job_env: dict[str, str], *,
            path_first: Path | None = None) -> subprocess.Popen[bytes]:
-    """The steward, started as job.sh's line starts it (the shipped file, its venv's Python: here this one)."""
+    """The steward, started as job.sh's line starts it (the shipped file, run by this test's own Python)."""
     argv = [sys.executable, "-I", str(home / ".hpc-bridge" / "counterpart" / "counterpart.py"), "--role", "steward",
             "--mailbox", box, "--record", "job-0123456789ab", "--payload", "--walltime-s", "600",
             "--t0", f"{time.time():.6f}", "--dir", str(job), "--hb-s", "0.5"]
@@ -634,10 +636,7 @@ async def test_one_node_process_serves_every_jobs_steward_each_its_own_agent_and
     url = await ex.start()
     maker, reader = AcademyExchange(url, None), AcademyExchange(url, None)
     home, _ = _home(tmp_path, url, {"\nHB_S = 30.0 ": "\nHB_S = 0.5 "})
-    venv = home / ".hpc-bridge" / "counterpart" / "venv" / "bin"
-    venv.mkdir(parents=True)
-    (venv / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "$@"\n')
-    (venv / "python").chmod(0o755)
+    node_home.program(node_home.root(home) / node_install.NODE_PYTHON, f'#!/bin/sh\nexec "{sys.executable}" -I "$@"\n')
     spool = home / ".hpc-bridge" / "counterpart" / "nodes" / socket.gethostname()
     procs: list[subprocess.Popen[bytes]] = []
     try:

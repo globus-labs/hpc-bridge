@@ -42,6 +42,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support import node_home
 from tests.swarm_world import EID, FakeClock, FakeExchange, LoginRunner, _stubs
 
 BASH = shutil.which("bash")
@@ -429,23 +430,24 @@ async def test_a_placement_installs_writes_the_token_and_makes_the_records_mailb
     assert box["mailbox"] == got.mailbox and box["why_none"] is None and box["exchange"] == on.exchange.url
     # the install, in the stewards' own login session (never Jobs mode's internal one)
     home = on.home / node_install.COUNTERPART_DIR
-    assert (home / "venv" / "bin" / "python").exists() and (home / "counterpart.json").exists()
+    assert (node_home.venv(on.home) / "bin" / "python").exists() and (home / "counterpart.json").exists()
     sessions = {d.name for d in (Path(on.app.scratch_root) / "sessions").iterdir()}
     assert stewards.STEWARD_SESSION in sessions, sessions
     # the token: in the 0600 file, by a function task alone — never in a command's text
     cred = home / "credential"
     assert cred.read_text().strip() == TOKEN and stat.S_IMODE(cred.stat().st_mode) == 0o600
-    assert [f[0] for f in on.login.functions] == ["write_secret"]
+    # (the first install on a home uploads its files first: one more function task, the files its arguments)
+    assert [f[0] for f in on.login.functions] == ["lay_down", "write_secret"]
     assert all(TOKEN not in c for c in on.login.commands)
 
 
 async def test_a_second_placement_reuses_the_install_and_writes_the_credential_again(on):
     await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
-    n = len(on.login.commands)
+    n, sent = len(on.login.commands), len(on.login.functions)
     got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=2 * HOUR, footprint_ok=True)
     assert got.mailbox is not None and got.mailbox != _box(on, "job-0123456789ab")["mailbox"]   # one per record
     assert len(on.login.commands) == n                                   # no second install
-    assert [f[0] for f in on.login.functions] == ["write_secret", "write_secret"]   # one function task each
+    assert [f[0] for f in on.login.functions[sent:]] == ["write_secret"]   # one function task: no upload again
 
 
 async def test_a_swarms_credential_write_is_written_over_by_the_next_placement(on):
@@ -529,7 +531,9 @@ async def test_an_exchange_with_no_auth_needs_no_token(tmp_path, monkeypatch, no
     monkeypatch.delenv("HPC_BRIDGE_EXCHANGE_SCOPE", raising=False)
     w = _world(tmp_path, on=True)
     got = await stewards.place(w.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
-    assert got.mailbox is not None and w.login.functions == [] and no_login == []
+    assert got.mailbox is not None and no_login == []
+    assert [f[0] for f in w.login.functions] == ["lay_down"]     # its files alone: no credential is written
+    assert not (node_home.root(w.home) / "credential").exists()
 
 
 async def test_an_install_still_running_is_installing_and_the_next_placement_waits_on_the_same_call(on, monkeypatch):
@@ -565,7 +569,7 @@ async def test_a_failed_install_is_install_failed(on):
     (on.home / ".pypi_needs_proxy").write_text("")   # the stub uv cannot reach PyPI: HPCB_CP_FAILED
     got = await stewards.place(on.app, "job", "job-0123456789ab", walltime_s=HOUR, footprint_ok=True)
     assert got == stewards.Placement(None, "install_failed")
-    assert on.login.functions == [] and on.exchange.boxes == {}
+    assert [f[0] for f in on.login.functions] == ["lay_down"] and on.exchange.boxes == {}   # no credential, no mailbox
 
 
 async def test_a_credential_that_could_not_be_written_is_install_failed(on, monkeypatch):
@@ -663,7 +667,7 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
             and '--batch "$1" --host-ok' in keeper)
     # a whole-node job (this partition's): its attach says so in its environment, so its sampler counts the node's
     # GPUs as its own (#395); never a flag, which an older node program would refuse
-    assert spec.whole_node and f'{sched_jobs.WHOLE_NODE_VAR}=1 "$__hpcb_nh/venv/bin/python"' in keeper
+    assert spec.whole_node and f'{sched_jobs.WHOLE_NODE_VAR}=1 "$__hpcb_nh/node-python"' in keeper
     from hpc_bridge import counterpart
 
     assert sched_jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
@@ -740,9 +744,9 @@ esac
 async def _frozen(on, command: str) -> tuple[Path, str]:
     out = await _submit(on.app, command=command, walltime="00:05:00")
     path = Path(on.app.scratch_root) / "jobs" / out.job.job_id / "job.sh"
-    # `venv` is a link to the build in use (node_install.venv_dir): written in that build's own directory, never
-    # through a link, and only a plain file of this test's home
-    py = (on.home / node_install.COUNTERPART_DIR / "venv").resolve() / "bin" / "python"
+    # the machine's `venv` is a link to the build in use (node_install.venv_dir): written in that build's own directory,
+    # never through a link, and only a plain file of this test's home
+    py = node_home.venv(on.home).resolve() / "bin" / "python"
     assert not py.is_symlink() and on.home.resolve() in py.parents, py
     py.write_text(_STUB)
     py.chmod(0o755)
@@ -750,9 +754,8 @@ async def _frozen(on, command: str) -> tuple[Path, str]:
 
 
 def _uninstall(on) -> None:
-    """No node program's venv on the home: its `venv` link removed (the link alone), or an older install's directory."""
-    venv = on.home / node_install.COUNTERPART_DIR / "venv"
-    venv.unlink() if venv.is_symlink() else shutil.rmtree(venv)
+    """No node program on the home: what every launch starts it with, removed."""
+    (node_home.root(on.home) / node_install.NODE_PYTHON).unlink()
 
 
 def _run(on, path: Path, mode: str, *, installed: bool = True) -> tuple[subprocess.CompletedProcess, float]:

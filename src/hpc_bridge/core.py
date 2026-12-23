@@ -182,8 +182,8 @@ async def _connect_facility(
     swarms' loop starts (swarm_nodes.ensure_loop: it reconciles every swarm an earlier process left, any facility), a
     bind with a login shape catches the facility up — every open job this ledger holds there read once, in the
     background, after this answer (governance.ensure_catch_up) —, the mailboxes of ended records an earlier process's
-    stewards left are closed (stewards.close_ended), and the stewards' rotation starts (stewards.ensure_rotation: it
-    ends at once with no open record to rotate for). A sleep
+    stewards left are closed (stewards.close_ended), and the credential's rotation starts (stewards.ensure_rotation: it
+    ends at once with no steward's open record and no swarm's job to rotate for). A sleep
     since the last call renews the result streams first (warmth.note_wake; the next answer that carries session_spend
     says it). While another tool call is in flight on the facility it would renew it answers busy and changes nothing;
     from its check to its end, a counted call that starts there is refused (sched_channel.rebind_guard). Calls on the
@@ -213,7 +213,7 @@ async def _connect_facility(
         if getattr(res, "phase", None) in ("needs_account", "provisioning"):   # bound, its login shape up or coming up
             governance.ensure_catch_up(app)   # every open job of this ledger here read once, in the background
         await stewards.close_ended(app, budget_s=calls.STEWARD_CLOSE_S)
-        stewards.ensure_rotation(app)   # an earlier process's records still open here: their credential kept fresh
+        stewards.ensure_rotation(app)   # an earlier process's records and swarms up here: their credential kept fresh
         # the login node up on an endpoint hpc-bridge stood up over SSH: what of hpc-bridge's runs there (one read)
         if isinstance(res, ConnectFacilityResult) and res.phase not in commands._NO_FOOTPRINT_PHASES:
             return await commands._with_footprint(app, res)

@@ -132,6 +132,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support import node_home
 from tests.swarm_world import BASH, HOSTS, MINQ, counterpart_dir, pbs_world, read_json, swarm_job
 from tests.test_swarm_phase2 import (
     COORD,
@@ -426,10 +427,10 @@ def test_the_counterpart_is_a_standalone_file_the_stdlib_only_at_import():
     assert "hpc_bridge" not in every and "academy" in every        # academy: only inside main(), on the node
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "RuntimeConfig"]
     assert calls and all(any(k.arg == "allowed_deserializers" for k in c.keywords) for c in calls)   # JSON only (A1)
-    # No PBS/Slurm command from a swarm's counterpart: the one scheduler command in the file is the steward role's
-    # end() — its own job's cancel, built in Steward.end_command and nowhere else (Stewards.md §2). Every string in
-    # the code naming qdel or scancel (docstrings aside: words, never run) lies in that one method, and no code of the
-    # swarm role (Node, its agent, its start) reaches it.
+    # The one scheduler command in the file is the cancel of the caller's own job, built in cancel_command and nowhere
+    # else: every string in the code naming qdel or scancel (docstrings aside: words, never run) lies in that one
+    # function. Two callers: the steward role's end() (Stewards.md §2), and the backstop of a node that stopped for
+    # idleness, which only its clock sets (keep_time). No other code of the swarm role reaches either.
     scopes = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
     docs = {n.body[0].value for n in ast.walk(tree) if isinstance(n, (ast.Module, *scopes)) and n.body
             and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
@@ -445,14 +446,18 @@ def test_the_counterpart_is_a_standalone_file_the_stdlib_only_at_import():
 
     named = [where(n) for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
              and n not in docs and re.search(r"\b(qdel|scancel)\b", n.value)]
-    assert named == ["Steward.end_command"] * 2, named                  # "scancel" and "qdel": there, and only there
+    assert named == ["cancel_command"] * 2, named                       # "scancel" and "qdel": there, and only there
+    callers = {fn: sorted(where(c) for c in ast.walk(tree) if isinstance(c, ast.Name) and c.id == fn)
+               for fn in ("cancel_command", "cancel_if_left")}
+    assert callers == {"cancel_command": ["Steward.end_command", "cancel_if_left"], "cancel_if_left": ["keep_time"]}
     swarm = [n for n in tree.body if isinstance(n, scopes) and n.name in ("Node", "parse_args", "swarm_agent",
                                                                           "run_swarm")]
     assert len(swarm) == 4
     for n in swarm:
         used = {getattr(c, "attr", getattr(c, "id", None)) for c in ast.walk(n) if isinstance(c, (ast.Attribute,
                                                                                                 ast.Name))}
-        assert not used & {"Steward", "end_command", "_cancel"}, (n.name, used & {"Steward", "end_command"})
+        reached = used & {"Steward", "end_command", "_cancel", "cancel_command", "cancel_if_left"}
+        assert not reached, (n.name, reached)
 
 
 def test_every_action_is_json_in_and_json_out(tmp_path):
@@ -709,7 +714,8 @@ def test_parse_args_reads_what_the_job_script_passes():
     assert counterpart.parse_args(argv) == {
         "swarm_id": "swm-0123456789ab", "job_id": "job-0123456789ab", "node": 2, "dir": "/x/jobs/job-0123456789ab",
         "dead_man_s": 3600.0, "deadline": 1796260000.0, "native": "1001.pbsserver", "scheduler": "pbs",
-        "lead": False, "mailbox": None}
+        "lead": False, "mailbox": None, "idle_s": 0.0, "whole_node": True, "lead_only": False,
+        "scratch": None}
     assert counterpart.parse_args([*argv, "--lead"])["lead"] is True
     # the swarm's mailbox, for its one "started" message (every build's job.sh passes it)
     box = "0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7"
@@ -762,8 +768,8 @@ async def test_the_job_ends_when_its_lead_counterpart_exits(tmp_path, monkeypatc
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _open(w, g)
-    py = counterpart_dir(w) / "venv" / "bin" / "python"
-    py.write_text("#!/bin/sh\ncase \" $* \" in *' --lead '*) exit 7;; esac\nexit 0\n")   # the lead fails to start
+    node_home.program(node_home.venv(w.home) / "bin" / "python",               # the lead fails to start
+                      "#!/bin/sh\ncase \" $* \" in *' --lead '*) exit 7;; esac\nexit 0\n")
     job = swarm_job(w)
     nodefile = tmp_path / "nf"
     nodefile.write_text("".join(f"{h}\n" for h in HOSTS))
@@ -821,7 +827,9 @@ async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_p
     cred = counterpart_dir(w) / "credential"
     assert cred.read_text().strip() == tok
     assert cred.stat().st_mode & 0o777 == 0o600 and cred.parent.stat().st_mode & 0o777 == 0o700
-    assert [f[0] for f in w.login.functions] == ["write_secret"]             # a function task, as A9's put_token
+    # function tasks: the files of a first install, and the credential (as A9's put_token)
+    assert [f[0] for f in w.login.functions] == ["lay_down", "write_secret"]
+    assert tok not in repr(w.login.functions[0])
 
 
 async def test_the_counterpart_is_laid_down_once_from_the_shipped_file(tmp_path, monkeypatch):

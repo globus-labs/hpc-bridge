@@ -631,7 +631,7 @@ def _node_word(n: Mapping[str, Any]) -> str:
     """A swarm node's state in the page's words (the ledger's `swarm_node.state` and its `running` count, as its last
     renewal said): busy (held, a command running), held (assigned, nothing running), free (in the job, billed, held by
     no worker), being given back, starting, not answering (no renewal answered lately: never "lost" or "down" on the
-    page), ended."""
+    page), refused (the node program could not start there), ended."""
     st = str(n.get("state") or "")
     if st == "assigned":
         return "busy" if int(n.get("running") or 0) > 0 else "held"

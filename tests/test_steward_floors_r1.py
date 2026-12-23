@@ -24,10 +24,11 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import inspect
 import json
 import math
 import re
+import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,7 @@ from hpc_bridge import node_install, resources, sizing, stewards
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, personal_raw_problems
 from hpc_bridge.models import PartitionShape
+from tests.support import node_home
 
 ALCF_PROXY = "http://proxy.alcf.anl.gov:3128"
 URL = "https://exchange.example.org/v1"
@@ -333,12 +335,12 @@ async def test_deltas_facility_route_asks_2_gb_where_it_is_free_and_nothing_on_c
 # ---- D2: one facility home, one counterpart.json — the proxy is the facility's -------------------------------------
 
 def _counterpart_json(fac) -> dict:
-    """counterpart.json as the install writes it on the facility home (node_install.install_cmd's base64)."""
+    """counterpart.json as the install writes it on the facility home (read out of node_install.install_cmd's text)."""
     app = SimpleNamespace(facility=fac)
     cmd = node_install.install_cmd(node_install.node_config(app, URL))
-    m = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 --decode > \"\$d/counterpart.json\"", cmd)
+    m = re.search(r"printf %s ('\{[^']*\}') \| put \"\$d/counterpart.json\"", cmd)
     assert m is not None
-    return json.loads(base64.b64decode(m.group(1)))
+    return json.loads(shlex.split(m.group(1))[0])
 
 
 @pytest.mark.parametrize("entry_id", ["polaris", "crux"])
@@ -392,17 +394,21 @@ def test_a_small_facility_block_builds_nothing(monkeypatch, memory_gb, ready, ok
 
 
 def test_home_ready_checks_and_writes_nothing(tmp_path, monkeypatch):
-    """The check-only task's function: whether ~/<rel>/venv/.ready is there, built for this build (steward hardening:
-    its marker holds node_install.venv_tag()) — nothing written, nothing built."""
+    """The check-only task's function: whether this node's architecture's venv/.ready is there, built for this build
+    (steward hardening: its marker holds node_install.venv_tag()) — nothing written, nothing built."""
     monkeypatch.setenv("HOME", str(tmp_path))
     rel, tag = node_install.COUNTERPART_DIR, node_install.venv_tag()
     assert node_install.home_ready(rel, tag) == {"ready": False}
     assert not (tmp_path / rel).exists()
-    (tmp_path / rel / "venv" / "bin").mkdir(parents=True)
-    (tmp_path / rel / "venv" / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")   # whole: its python too
-    (tmp_path / rel / "venv" / "bin" / "python").chmod(0o755)
-    (tmp_path / rel / "venv" / ".ready").write_text(tag + "\n")
+    node_home.whole_venv(tmp_path)                                            # whole: its marker and its python
     assert node_install.home_ready(rel, tag) == {"ready": True}
+
+
+def _builds(sent: tuple) -> bool:
+    """Whether the lay-down task `sent` (its function, its arguments) may build the venv."""
+    bound = inspect.signature(sent[0]).bind(*sent[1])
+    bound.apply_defaults()
+    return bound.arguments["build"]
 
 
 async def _settled(app) -> None:
@@ -461,6 +467,8 @@ async def test_a_session_of_small_blocks_alone_reaches_ready_once_the_home_is_bu
     box = _box(app)
     assert box["mailbox"] and box["why_none"] is None and isinstance(_uec(app).get(stewards.KEY), dict)
     assert names()[-1] == "lay_down"                                           # its lay-down finds the venv ready
+    assert _builds(lay.functions[-1]) is False   # …and builds none where this block's nodes are of an architecture the
+    #                                              home has no venv for: the block is too small for it
 
     app.steward_local = None                                                  # a new server: no process memory
     assert stewards.home_ready(app) is True                                   # the ledger says so, for this build
