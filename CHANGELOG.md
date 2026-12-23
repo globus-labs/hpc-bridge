@@ -51,14 +51,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   to do are in the job's `steward.log` or output and in `refused.<host>.json` (a swarm's node:
   `refused.<host>.<node>.json`). In a swarm, such a node's state is `refused`, with the `reason`, in `status("swm-…")`:
   no worker is given it, a command on it is refused (`node_refused`), and it is billed with its job, counted as `lost`
-  hours. Where it is the lead node the job ends, and the swarm's close says why. A `uv` that does not run on the machine is no longer picked. A facility block too small to
-  build a venv in (under 4 GB) builds none where its nodes are of an architecture the home has no venv for: it has no
-  steward. A first install's steps in one call (command, upload, command) share one sync-wait; past it the call says
-  that the install is still running, and the next call goes on from there. **On upgrade:** stop, or let idle out, a
-  block that an older version started, before you upgrade. This version does not pick it up again (the text its steward
-  starts from changed), and it bills until it ends. The first install on each facility home builds its venv once more,
-  in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in `~/.hpc-bridge/counterpart/` are not used or
-  removed (an older hpc-bridge on that home may still run from them): delete them by hand once none does.
+  hours. Where it is the lead node the job ends, and the swarm's close says why. A `uv` that does not run on the machine
+  is no longer picked. A facility block too small to build a venv in (under 4 GB) builds none where its nodes are of an
+  architecture the home has no venv for: it has no steward. A first install's steps in one call (command, upload,
+  command) share one sync-wait; past it the call says that the install is still running, and the next call goes on from
+  there. **On upgrade:** stop, or let idle out, a block that an older version started, before you upgrade. This version
+  does not pick it up again (the text its steward starts from changed), and it bills until it ends. The first install on
+  each facility home builds its venv once more, in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in
+  `~/.hpc-bridge/counterpart/` are not used or removed (an older hpc-bridge on that home may still run from them):
+  delete them by hand once none does.
 - **A swarm's node outlives an exchange credential that is refused** (consolidation Stage 10b, PR 2.2b, Gate B; vault
   `Modules/counterpart.md`). When the exchange refused its credential (a token revoked, or replaced by one that lapsed),
   a swarm node's program ended, and its command with it. Now it waits for a newer credential in the facility home and
