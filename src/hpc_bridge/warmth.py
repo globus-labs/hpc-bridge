@@ -1925,8 +1925,8 @@ def _check_key(c: SentCheck) -> str:
 _OWN_NO_ID = f"no-id-{secrets.token_hex(6)}-"
 
 def _counted_out(c: SentCheck) -> bool:
-    """A batch row past the time parsl can count it (`SentCheck.ceiling_at`): it starts no block, whatever the service
-    says — a user endpoint that ended with its block never reports the row's end."""
+    """A batch row past `SentCheck.ceiling_at`: parsl gives a dead manager's tasks up well before it, and a user
+    endpoint that ended with its block never reports their end, so a stop waits no longer, whatever the service says."""
     return c.what == "row" and c.ceiling_at is not None and time.time() >= c.ceiling_at
 
 def _locally_resolved(c: SentCheck) -> bool:
@@ -2013,8 +2013,9 @@ def _persist_checks(app: AppCtx, eid: str) -> None:
     rows: dict[str, dict] = {}
     for c in [*app.sent_checks.get(eid, []), *current, *inflight]:
         key = _check_key(c)
-        if c.future is None or _locally_resolved(c) or key in app.resolved_checks:
-            continue  # (one read back from the record is on it already: the process that sent it removes it)
+        if (c.future is None and c.what != "row") or _locally_resolved(c) or key in app.resolved_checks:
+            continue  # (one read back from the record is on it already: the process that sent it removes it; a batch
+            # row may have no future and be on no record: one sent before a restart, or whose result watcher quit)
         # a task with no id yet (just submitted, or a submit that may have been taken) is written too, under a key of
         # its own: a server that restarts reads it as unknown (fail closed) — replaced by its id once the SDK has one
         rows[key] = {"task_id": key, "no_id": c.tid is None, "partition": c.terms[0], "account": c.terms[1],

@@ -197,8 +197,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   A stop in that window answered `down`, and such a block came up seconds later (it idled out by itself). Now the stop
   waits for the Globus service's word on those rows, releasing whatever lands, and usually still ends `down` in one
   call — about a minute longer than before, in that window only; otherwise it is `draining`, naming the rows and until
-  when they can count. A server restarted in between sees them too. Proof: `tests/test_batch_phase1.py` (three tests, each failing first) and the scripted fake-cluster cell
-  `batch_block_reaped_midrun`, whose stop now comes 16 s later, where the old code failed.
+  when they can count (five minutes at most). A server restarted in between sees them too, and a stop on an endpoint
+  that has gone offline says when to call again. Proof: `tests/test_batch_phase1.py` (four tests, each failing first)
+  and the scripted fake-cluster cell `batch_block_reaped_midrun`, whose stop now comes 16 s later, where the old code
+  failed.
 
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 

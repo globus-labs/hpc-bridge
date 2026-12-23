@@ -231,7 +231,8 @@ def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: 
                      "parsl read no job id, so a job of it may be queued and billing (its job id is unknown here)")
     if not parts and not queued:
         return ""
-    things = "a check (or command) of hpc-bridge's" if queued == 1 else f"{queued} checks (or commands) of hpc-bridge's"
+    things = ("a check, command or batch row of hpc-bridge's" if queued == 1 else
+              f"{queued} checks, commands or batch rows of hpc-bridge's")
     if not same:
         if not parts:  # checks only: the words a bind elsewhere has always used
             return (f"On the endpoint this connect left ({old_eid}), {things} not seen to finish may still be queued: "

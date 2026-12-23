@@ -583,8 +583,8 @@ class SentCheck:
     sent_at: float = 0.0         # when it was sent (wall clock, time.time())
     what: Literal["check", "command", "row"] = "check"
     # a command's: past this (wall clock: its ceiling — it is killed at its walltime once running — plus the grace a
-    # queued one gets) it can no longer make a stop refuse; a batch row's: past this parsl no longer counts it,
-    # whatever the service says (batch.RELEASE_OLD_UEP_S); None: unknown, or a check
+    # queued one gets) it can no longer make a stop refuse; a batch row's: past this a stop no longer waits for it
+    # (batch.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
     ceiling_at: float | None = None
     # the key of its row on disk when it has no task id (read back from a record: the submit's row, written before the
     # service answered with an id)

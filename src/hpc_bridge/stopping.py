@@ -57,6 +57,7 @@ from .notices.phrases import (
     _idle_window_text,
     _scheduler_cmds,
     _skipped_end,
+    _wall_clock,
 )
 from .notices.stop import (
     _check_pending_notice,
@@ -1095,6 +1096,11 @@ _UNCONFIRMED: dict[str, str] = {
                        "it is offline. If the endpoint comes back first, a stop cancels what it finds and looks "
                        "again, and the user can find such a block with `{listing}` and end it by its job id with "
                        "`{cancel}`, in their own terminal on the facility."),
+    # the same, and only batch rows whose block ended are left: they end by themselves, so no teardown is advised
+    "offline_rows": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
+                     "dispatched through it (ORPHANED), and {what} may still count there, which can start a block to "
+                     "run {it} until {until} at the latest.{job} Call stop_endpoint again after {until}; "
+                     "connect_facility stands the endpoint up afresh."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
@@ -1406,6 +1412,7 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
                       "— so a check of an earlier session may still be queued there")
     if (unknown_batch := batch.unknown_note(app)) is not None:
         queued.append(unknown_batch)
+    rows_only = len(queued) == 1 and bool(pending) and all(c.what == "row" for c in pending)
     if not queued:
         return EndpointStatus(
             status="down", block_state="cold", endpoint_id=eid,
@@ -1418,7 +1425,10 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
     on_record = (f" The block hpc-bridge started there before, job {job}, may still be listed: the user checks it with "
                  f"`{check.format(job=job)}` and ends it with `{cancel.format(job=job)}` in their own terminal on the "
                  "facility." if job else "")
+    until = max((c.ceiling_at or 0.0 for c in pending), default=0.0)
     st = _draining(app, eid, _unconfirmed_notice(
+        "offline_rows", what=what, it="them" if plural else "it", until=_wall_clock(until), job=on_record)
+        if rows_only and until else _unconfirmed_notice(
         "offline_queued", what="; and ".join(queued),
         it="them" if plural or len(queued) > 1 or unknown_batch is not None else "it", job=on_record,
         listing=by_user.format(user="$USER"), cancel=cancel.format(job="<job>")))

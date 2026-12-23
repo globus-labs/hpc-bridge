@@ -1319,14 +1319,17 @@ def _releases(monkeypatch, *found: str) -> list[str]:
     return sent
 
 
-async def _reaped_batch(monkeypatch, *, idempotent: bool = False):
-    """Two rows out on job 101 when sacct says it was cancelled: the evidence settles them and the batch asks again."""
+async def _reaped_batch(monkeypatch, *, idempotent: bool = False, futures_lost: bool = False):
+    """Two rows out on job 101 when sacct says it was cancelled: the evidence settles them and the batch asks again.
+    `futures_lost`: the SDK's result watcher quit before that, so this process holds no future for them."""
     from hpc_bridge import batch
 
     _login_through(monkeypatch, _login_fake([]))
     app, _rt, runner = await _batch_app(workers=3)
     out = await _start(app, n=4, idempotent=idempotent)
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
+    for f in runner.futures[:2] if futures_lost else []:
+        f.fail(RuntimeError("SDK thread quit unexpectedly."))
     await batch.tick(app, out.batch_id)
     c = app.ledger.counts(out.batch_id)
     assert c["in_flight"] == 0 and (c["backlog"] == 4 if idempotent else c["lost"] == 2), c
@@ -1369,12 +1372,15 @@ async def test_a_stop_releases_once_more_when_the_lost_rows_end_during_it(monkey
     assert "ran hpc-bridge's last check" not in st.notice, st.notice
 
 
-async def test_a_restarted_server_still_sees_the_lost_rows_and_they_stop_counting_after_their_window(monkeypatch):
-    """The rows are on the endpoint's record on disk, so a new server's stop waits for them too — for as long as parsl
-    can count them (RELEASE_OLD_UEP_S): a user endpoint that died with its block never says that they ended."""
+@pytest.mark.parametrize("futures_lost", [False, True])
+async def test_a_restarted_server_still_sees_the_lost_rows_and_they_stop_counting_after_their_window(monkeypatch,
+                                                                                                     futures_lost):
+    """The rows are on the endpoint's record on disk — one this process held no future for too (the review of #430) —
+    so a new server's stop waits for them as well, for RELEASE_OLD_UEP_S at most: a user endpoint that died with its
+    block never says that they ended."""
     from hpc_bridge import batch, elsewhere, server, warmth
 
-    app, _runner, _out, tids = await _reaped_batch(monkeypatch)
+    app, _runner, _out, tids = await _reaped_batch(monkeypatch, futures_lost=futures_lost)
     await warmth._flush_all(app)
     assert elsewhere._may_start_one(app, "fake-eid")
     app2, _rt2, _runner2 = await _restart(app)
@@ -1388,6 +1394,32 @@ async def test_a_restarted_server_still_sees_the_lost_rows_and_they_stop_countin
     assert not elsewhere._may_start_one(app2, "fake-eid") and warmth._unresolved_count(app2, "fake-eid", disk) == 0
     st = await server._stop_endpoint(app2)
     assert st.status == "down" and st.spend_stopped is True, st
+
+
+async def test_a_stop_on_an_offline_endpoint_says_when_the_lost_rows_stop_counting(monkeypatch):
+    """The endpoint reads OFFLINE while the lost rows still count: they end by themselves, so the stop says from when
+    another one can say `down`, and advises no teardown (the review of #430)."""
+    from hpc_bridge import batch, server, stopping, warmth
+    from hpc_bridge.models import ShellOutcome
+
+    async def cold(a, command, session_id="default", shape="compute", **_kw):
+        return ShellOutcome(phase="cold_start", block_state="cold")
+
+    async def gone(_app):
+        return True
+
+    app, _runner, _out, tids = await _reaped_batch(monkeypatch)
+    _releases(monkeypatch)
+    monkeypatch.setattr("hpc_bridge.commands._run_shell", cold)
+    monkeypatch.setattr(stopping, "_endpoint_gone", gone)
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    st = await server._stop_endpoint(app)
+    assert st.status == "draining" and not st.spend_stopped and "OFFLINE" in st.notice, st
+    assert all(t in st.notice for t in tids) and "Call stop_endpoint again after" in st.notice, st.notice
+    assert "teardown_endpoint" not in st.notice and "Do not call" not in st.notice, st.notice
+    real = time.time
+    monkeypatch.setattr(warmth.time, "time", lambda: real() + batch.RELEASE_OLD_UEP_S + 1)
+    assert (await server._stop_endpoint(app)).status == "down"
 
 
 async def test_abort_after_a_restart_does_not_claim_a_marker_it_never_wrote():
