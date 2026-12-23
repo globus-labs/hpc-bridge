@@ -136,7 +136,8 @@ KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it)
 # never on the one that built it or wrote the job script. It runs the venv of its machine's architecture in its own
 # place (`exec`: the same process, so the node program is still the launcher's direct child). Where that cannot run
 # here it starts nothing, says why and what to do, leaves the same as `refused.<host>.json` in the job's directory (its
-# `--dir` argument; `node`: its `--node`), and exits NO_VENV_EXIT. Why is one of:
+# `--dir` argument; `node`: its `--node`; renamed into place, so never read half written), and exits NO_VENV_EXIT. Why
+# is one of:
 # - no_venv: the home has none for this architecture (`built`: those it has one for);
 # - no_python: it has one, but the Python it was built with is not on this node.
 _NODE_PYTHON = f'''#!/bin/sh
@@ -161,8 +162,8 @@ while [ $# -gt 1 ]; do
   case "$1" in --dir) j=$2;; --node) i=$2;; esac
   shift
 done
-[ -z "$j" ] || printf '{{"refused": "%s", "host": "%s", "machine": "%s", "built": "%s", "node": %s}}\\n' \\
-  "$w" "$h" "$m" "$b" "$i" > "$j/refused.$h.json"
+[ -z "$j" ] || {{ printf '{{"refused": "%s", "host": "%s", "machine": "%s", "built": "%s", "node": %s}}\\n' \\
+  "$w" "$h" "$m" "$b" "$i" > "$j/.refused.$h.$$" && mv -f "$j/.refused.$h.$$" "$j/refused.$h.json"; }}
 exit {NO_VENV_EXIT}
 '''
 
