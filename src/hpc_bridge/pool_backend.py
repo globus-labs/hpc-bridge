@@ -24,19 +24,28 @@ How it works:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+import hashlib
+import json
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
 
-from .context import AppCtx
-from .models import BlockLeft, CampaignTerms, CancelResult
+from .context import AppCtx, ShapeRuntime
+from .models import BlockLeft, CampaignTerms, CancelResult, EndpointStatus
 from .row_engine import Slot, TaskReport
-from .sizing import Proposal
+from .sizing import BlockMeasure, Proposal
 
 if TYPE_CHECKING:
     from .stewards import Prepared
 
 Record = dict[str, Any]   # a ledger row: a batch's, or a campaign's
+
+
+def uec_hash(rt: ShapeRuntime | dict[str, Any]) -> str:
+    """The identity of the block request a task goes out on (its user endpoint config: on SSH its `hpcb_block` token
+    makes each confirmation unique) — what a stop or a reap retires."""
+    uec = rt if isinstance(rt, dict) else rt.user_endpoint_config
+    return hashlib.sha256(json.dumps(uec, sort_keys=True, default=str).encode()).hexdigest()[:24]
 
 
 # ---- what is out -----------------------------------------------------------------------------------------------------
@@ -82,7 +91,12 @@ class Queue:
     groups: set[str] = field(default_factory=set)              # task groups on the record
     adopted: bool = False                                      # taken over from a server that is gone
     waiting: str | None = None                                 # why nothing is admitted now, for the answer
+    held_by: str | None = None      # the other queues whose tasks fill the slice while this one is refused slots
+    busy_streak: int = 0            # how many rows in a row found no free slot on their node (`slot_busy`)
+    # the user's yes covers the slice's NEXT block while the one in front cannot take a row (`RowBackend.next_block`)
+    next_block: bool = False
     last_recover: float = 0.0
+    last_unsent: float = 0.0
     last_end: float = 0.0
     # one pass at a time: the background loop's and a tool call's
     passing: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -95,11 +109,14 @@ class Queue:
 @dataclass(frozen=True)
 class Room:
     """Rows may go out: at most `window` tasks at once. `slot`: what each row holds of its node (None: a whole worker).
-    `need_left_s`: each row starts only while its block has that much walltime left (0: the slice sees to it itself)."""
+    `need_left_s`: each row starts only while its block has that much walltime left (0: the slice sees to it itself).
+    `record`: what the backend worked out for the queue's own record (a size, an environment), which the queue writes
+    before anything else; so in `Wait` and `Pause` too."""
 
     window: int
     slot: Slot | None = None
     need_left_s: float = 0.0
+    record: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -107,6 +124,7 @@ class Wait:
     """Nothing goes out now, and nothing is asked of the user: the next pass looks again."""
 
     why: str | None = None
+    record: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -116,20 +134,23 @@ class Pause:
     why: str
     sizing: bool = False
     proposal: Proposal | None = None
+    record: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class Answer:
     """What came back of one task. `reports`: the rows that ran. `unstarted`: the rows it never started, which go back
     to the backlog unrun. `refused`: it reached a block it was not sent to and ran nothing. `error`: the service's own
-    word that the task failed; `lost`: that word names a worker or manager that died. `pause`: what the answer means for
-    admission, once its rows are settled."""
+    word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a task that is one
+    row's command gave, as (exit code, stdout, stderr), for an answer that carries no report. `pause`: what the answer
+    means for admission, once its rows are settled."""
 
     reports: list[TaskReport] = field(default_factory=list)
     unstarted: list[int] = field(default_factory=list)
     refused: str | None = None
     error: str | None = None
     lost: bool = False
+    shell: tuple[int | None, str, str] | None = None
     pause: Pause | None = None
 
 
@@ -151,11 +172,37 @@ class Recovered:
 @dataclass(frozen=True)
 class Verdict:
     """The slice's own evidence about rows out (the scheduler says their block ended): settled `lost`, or sent again
-    where the batch is idempotent. `pause`: what it means for admission."""
+    where the batch is idempotent. `unheld`: rows whose send was never confirmed, on a block that ended: whether they
+    ran stays unknown, so they keep their state, and hold a stop no longer. `pause`: what it means for admission."""
 
     rows: tuple[RowRef, ...]
     why: str
     pause: Pause | None = None
+    unheld: bool = False
+
+
+@dataclass(frozen=True)
+class SliceFacts:
+    """What this process knows of the slice now, for the answers. `job`: the block rows run on; `left_s`: its walltime
+    left; `seen_at`: the first evidence that a block started; `groups`: the task groups its sends went out in;
+    `watching`: a block that ended may still start another for a task that was out on it, so the pass goes on."""
+
+    job: str | None = None
+    left_s: float | None = None
+    seen_at: float | None = None
+    groups: tuple[str, ...] = ()
+    watching: bool = False
+
+
+@dataclass(frozen=True)
+class NextBlock:
+    """The block the user said yes to after the one in front was asked for. `receipt`: the answer that asking gave.
+    `after`: the job of the block it follows. `pause`: it could not be confirmed. `record`: as `Room.record`."""
+
+    receipt: EndpointStatus
+    after: str | None = None
+    pause: Pause | None = None
+    record: Mapping[str, Any] = field(default_factory=dict)
 
 
 # ---- a pool: what it would be, and how it ends -----------------------------------------------------------------------
@@ -311,14 +358,23 @@ class RowBackend(Protocol):
         task `groups` whose id is not `recorded`. Only reads. None: it could not look now."""
         ...
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> list[Verdict]:
+    def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
         """The slice's own evidence about what is out, and its housekeeping, at its own pace: what the scheduler says of
-        a block that ended, its stewards' mailbox. Never called where the caller's time is short."""
+        a block that ended, its stewards' mailbox. Each verdict comes as soon as it is known, and the queue settles it
+        before it asks for the next: what the slice did just before it (its work kept counted) and the settlement have
+        no await between them, so no call of the user's sees one without the other. Never called where the caller's
+        time is short."""
+        ...
+
+    async def next_block(self, app: AppCtx, q: Queue, rec: Record) -> NextBlock | None:
+        """Ask for the block the user already said yes to (`Queue.next_block`), once the one in front can take no more
+        rows and nothing of ours runs on it. None: nothing was asked for. The background loop's and a resume's, since it
+        may take minutes."""
         ...
 
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
-        """The background loop's alone, since it may take minutes: bring the slice to where rows can run (confirm the
-        next block the user said yes to, check one that is starting)."""
+        """The background loop's alone, since it may take minutes: bring the slice to where rows can run (check a block
+        that is starting)."""
         ...
 
     async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
@@ -327,6 +383,22 @@ class RowBackend(Protocol):
 
     def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
         """Every block of the slice that can still bill, until when, and what ends it."""
+        ...
+
+    def facts(self) -> SliceFacts:
+        """What this process knows of the slice now."""
+        ...
+
+    def measure(self, app: AppCtx) -> BlockMeasure | None:
+        """The slice's nodes as measured from inside: what the rows' sizes are worked out against."""
+        ...
+
+    def shares_worker(self, rt: ShapeRuntime | None) -> bool:
+        """Whether its tasks run on the one worker that `rt`'s own commands need."""
+        ...
+
+    def passed(self, app: AppCtx, q: Queue) -> None:
+        """A pass over the queue is done: what the slice kept only for tasks that were out can go once none is."""
         ...
 
     def close(self) -> None:

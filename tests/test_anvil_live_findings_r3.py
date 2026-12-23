@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 
-from hpc_bridge import server
+from hpc_bridge import pool_backend, server
 from hpc_bridge.resources import CORES
 from tests.test_batch_sizing import _canary, _measure, _report, _run, _sized_app, _yes
 
@@ -123,7 +123,7 @@ async def _stopped(monkeypatch):
     first = await _yes(app, **_TWO)
     assert first.batch_id, (first.phase, first.notice)
     await batch.tick(app, first.batch_id)
-    h = batch.uec_hash(app.shapes["compute"])
+    h = pool_backend.uec_hash(app.shapes["compute"])
     st = await server._stop_endpoint(app)
     assert "compute" not in app.shapes, (st.status, st.notice)
     assert app.ledger.retired(app.state.endpoint_id, h), "the stop retired no config: the scenario is not set up"
@@ -153,7 +153,7 @@ async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_an
     assert up.batch_id, (up.phase, up.notice)
     await batch.tick(app, up.batch_id)
     rt = app.shapes["compute"]
-    app.ledger.retire(app.state.endpoint_id, batch.uec_hash(rt), why="stop_endpoint released this block")
+    app.ledger.retire(app.state.endpoint_id, pool_backend.uec_hash(rt), why="stop_endpoint released this block")
     rt.spend_confirmed = True                                          # … and the block confirmed once more since
     n = len(app.ledger.batches())
     asked = await _run(app, **_TWO)

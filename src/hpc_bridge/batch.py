@@ -77,13 +77,14 @@ from .models import (
     EndpointStatus,
     SizingProposal,
 )
+from .pool_backend import uec_hash
 from .sched_channel import detached_context
 
-MARGIN_S = 30.0                        # a row is admitted only with task_walltime_s + this left on its block
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
 MAX_WAIT_S = 60.0
 # A row in flight reaches its worker this long after its admission at most: the submit, the service, the interchange
-# (the window admits a row only into a free slot) — independent of the configurable admission margin (MARGIN_S).
+# (the window admits a row only into a free slot) — independent of the configurable admission margin
+# (row_engine.MARGIN_S).
 DELIVERY_S = 60.0
 # How long past its admission a gone server's row in flight can hold a worker of the block: task_walltime_s + this
 # (ledger `_on_block`; ledger.HOLD_MARGIN_S is the same value, a test ties them)
@@ -111,11 +112,6 @@ def _now() -> float:
 
 # ---- pure rules ------------------------------------------------------------------------------------------------------
 
-def admit_ok(remaining_s: float | None, task_walltime_s: float, margin_s: float = MARGIN_S) -> bool:
-    """The admission gate: the block's remaining walltime is known and covers the task plus the margin."""
-    return remaining_s is not None and remaining_s >= task_walltime_s + margin_s
-
-
 def presumed_lost(*, admitted_at: float, block_seen_at: float | None, task_walltime_s: float, now: float,
                   grace_s: float = PRESUME_GRACE_S) -> bool:
     """MEP only: a task out with no result is presumed lost once task_walltime_s + the grace have passed since BOTH
@@ -123,13 +119,6 @@ def presumed_lost(*, admitted_at: float, block_seen_at: float | None, task_wallt
     if block_seen_at is None:
         return False
     return now - max(admitted_at, block_seen_at) > task_walltime_s + grace_s
-
-
-def uec_hash(rt: ShapeRuntime | dict) -> str:
-    """The identity of the block request a task goes out on (its user endpoint config: on SSH its `hpcb_block` token
-    makes each confirmation unique) — what a stop or a reap retires."""
-    uec = rt if isinstance(rt, dict) else rt.user_endpoint_config
-    return hashlib.sha256(json.dumps(uec, sort_keys=True, default=str).encode()).hexdigest()[:24]
 
 
 def workers_of(rt: ShapeRuntime) -> int | None:
@@ -636,12 +625,12 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     if hold := warmth.held_block(rt):   # #212: nothing is sent to a held block, so no row of it would ever run
         return refused(f"{hold}, so no row would run on it.", notice=st.notice)
     block_wall = _parse_hhmmss(rt.user_endpoint_config.get("walltime"))
-    if block_wall and wall > block_wall - MARGIN_S:
-        fits = int(block_wall - MARGIN_S)
+    if block_wall and wall > block_wall - row_engine.MARGIN_S:
+        fits = int(block_wall - row_engine.MARGIN_S)
         return refused(f"task_walltime_s {wall:g} s does not fit the block: its walltime is {int(block_wall)} s, and "
-                        f"a task needs task_walltime_s + {MARGIN_S:g} s of it left to be admitted, so this batch would "
-                        f"never start a row. Ask the user for a longer block (ensure_endpoint_up's walltime=), or rows "
-                        f"of at most {fits} s.")
+                        f"a task needs task_walltime_s + {row_engine.MARGIN_S:g} s of it left to be admitted, so this "
+                        f"batch would never start a row. Ask the user for a longer block (ensure_endpoint_up's "
+                        f"walltime=), or rows of at most {fits} s.")
     measure = measure_of(app, rt)
     if (why := _multi_node(rt, measure)) is not None:
         return refused(why, notice=_MULTI_NODE_NOTE)
@@ -1014,7 +1003,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
     led.event(bid, "batch.resume", {"by": str(owner)})
     ledger_session.journal({"event": "batch.resume", "batch_id": bid})
     wall = float(led.batch(bid)["task_walltime_s"])
-    if confirm_spend and run.remaining() is not None and not admit_ok(run.remaining(), wall):
+    if confirm_spend and run.remaining() is not None and not row_engine.admit_ok(run.remaining(), wall):
         run.next_block = True   # the block in front cannot take a row: the yes is for the next one
         receipt = await _maybe_switch(app, run)
         if receipt is not None:
@@ -1565,22 +1554,22 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
             led.update_batch(bid, env=json.dumps(now))
             b = led.batch(bid)   # the rows sent below carry the record as it stands now: its arch included (SS3)
     remaining = run.remaining()
-    need = float(b["task_walltime_s"]) + MARGIN_S
+    need = float(b["task_walltime_s"]) + row_engine.MARGIN_S
     if remaining is None:
         run.waiting = ("the block's remaining walltime is not known yet (its first check has not answered from inside "
                        "it): nothing is admitted until it is")
         return 0
     run.waiting = None
-    if not admit_ok(remaining, float(b["task_walltime_s"])) and run.next_block:
+    if not row_engine.admit_ok(remaining, float(b["task_walltime_s"])) and run.next_block:
         run.waiting = (f"the block in front (job {run.block_job or '?'}) has ~{max(0, int(remaining))} s of walltime "
                        "left, too little for a row; the next block, which the user confirmed, is asked for once the "
                        "tasks on this one finish" + ("" if _fresh_ok(app) else " and this one ends"))
         return 0
-    if not admit_ok(remaining, float(b["task_walltime_s"])):
+    if not row_engine.admit_ok(remaining, float(b["task_walltime_s"])):
         job = f" (job {run.block_job})" if run.block_job else ""
         pause(app, bid, f"the block{job} has ~{max(0, int(remaining))} s of walltime left, under task_walltime_s + "
-                        f"the {MARGIN_S:g} s margin ({int(need)} s): the rest needs a new block, which needs the "
-                        f"user's yes — run_batch(batch_id='{bid}', confirm_spend=True)")
+                        f"the {row_engine.MARGIN_S:g} s margin ({int(need)} s): the rest needs a new block, which "
+                        f"needs the user's yes — run_batch(batch_id='{bid}', confirm_spend=True)")
         return 0
     slot: row_engine.Slot | None = None
     measure = measure_of(app, rt, run) if b.get("cores") is not None else None
@@ -1848,7 +1837,7 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         run.next_block = False   # nothing left for a next block to run, or the batch was paused, drained or stopped
         return None
     if (not run.next_block or run.ensure_up is None or rt is None or rt is not run.rt or not _fresh_ok(app)
-            or rem is None or admit_ok(rem, float(b["task_walltime_s"])) or run.futures or rt.inflight
+            or rem is None or row_engine.admit_ok(rem, float(b["task_walltime_s"])) or run.futures or rt.inflight
             or rt.batch_inflight or c.get("submit_unknown", 0) or c.get("in_flight", 0)
             or warmth._live_task_handles(app, "compute")):
         return None

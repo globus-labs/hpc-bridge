@@ -10,9 +10,10 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 - `Ledger.add_batch(...)`, `take_lease(batch_id, owner)`, `reserve(batch_id, owner, n, uec_hash=…)` (the ONE admission
   choke point: lease holder, retired configs and the window are checked in one BEGIN IMMEDIATE transaction),
   `retire(endpoint_id, uec_hash, why)`, `counts(batch_id)`, `tasks(batch_id)`.
-- `batch.admit_ok(remaining_s, task_walltime_s, margin_s)`, `batch.presumed_lost(...)`, `row_engine.task_script(...)` (the
-  wrapper), `row_engine.parse_result(stdout)`, `row_engine.collect_rest(client, task_ids)`, `batch.tick(app, batch_id)` (one
-  admission + collection pass; `app.batch_autoloop = False` keeps the background loop off in tests).
+- `row_engine.admit_ok(remaining_s, task_walltime_s, margin_s)`, `batch.presumed_lost(...)`,
+  `row_engine.task_script(...)` (the wrapper), `row_engine.parse_result(stdout)`,
+  `row_engine.collect_rest(client, task_ids)`, `batch.tick(app, batch_id)` (one admission + collection pass;
+  `app.batch_autoloop = False` keeps the background loop off in tests).
 - `server._run_batch / _status / _cancel` — the tools' orchestration seams, like `_run_shell`.
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import row_engine
+from hpc_bridge import pool_backend, row_engine
 from hpc_bridge.core import Core
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -281,7 +282,7 @@ async def test_retired_token_pauses_every_engine_path(monkeypatch):
     app, rt, runner = await _batch_app()
     out = await _start(app, n=6, idempotent=True)
     sent = len(runner.futures)
-    app.ledger.retire("fake-eid", batch.uec_hash(rt), why="the block was reaped")
+    app.ledger.retire("fake-eid", pool_backend.uec_hash(rt), why="the block was reaped")
     # an idempotent row comes back ManagerLost (evidence): its retry would reuse the retired config
     from globus_compute_sdk.errors import TaskExecutionFailed
 
@@ -298,7 +299,7 @@ async def test_retired_token_pauses_every_engine_path(monkeypatch):
     sent2 = len(runner2.futures)
     assert sent2 == 2
     runner2.futures[0].finish(_ok_report(0))
-    app2.ledger.retire("fake-eid", batch.uec_hash(rt2), why="stop_endpoint released this block")
+    app2.ledger.retire("fake-eid", pool_backend.uec_hash(rt2), why="stop_endpoint released this block")
     res = await server._run_batch(app2, batch_id=out2.batch_id)
     assert len(runner2.futures) == sent2, runner2.commands[sent2:]
     assert res.phase == "needs_confirmation" and "retired" in (res.reason or ""), res
@@ -402,11 +403,10 @@ def test_wrapper_caps_output_and_times_out_itself(tmp_path):
 # ---- admission, settling and the collector ---------------------------------------------------------------------------
 
 def test_admission_gate_pure():
-    from hpc_bridge import batch
 
-    assert not batch.admit_ok(None, 60, margin_s=30)               # unknown admits nothing
-    assert not batch.admit_ok(89.9, 60, margin_s=30)
-    assert batch.admit_ok(90.0, 60, margin_s=30)
+    assert not row_engine.admit_ok(None, 60, margin_s=30)               # unknown admits nothing
+    assert not row_engine.admit_ok(89.9, 60, margin_s=30)
+    assert row_engine.admit_ok(90.0, 60, margin_s=30)
 
 
 async def test_admission_gate_remaining_walltime():
@@ -1271,13 +1271,13 @@ async def test_reap_release_never_cancels_the_new_confirmed_block_on_the_same_us
     app, rt, _runner = await _batch_app(workers=3)
     app.facility.fresh_ueps = False
     out = await _start(app, n=4)
-    h0 = batch.uec_hash(rt)
+    h0 = pool_backend.uec_hash(rt)
     run = app.batches[out.batch_id]
     clock[0] += 60
     await batch.tick(app, out.batch_id)                      # sacct: CANCELLED -> reap, old_uep recorded
     assert run.old_uep == _UEP
     res = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
-    assert batch.uec_hash(app.shapes["compute"]) == h0       # the same config: the same user endpoint
+    assert pool_backend.uec_hash(app.shapes["compute"]) == h0       # the same config: the same user endpoint
     cmds.clear()
     clock[0] += 20
     await batch.tick(app, out.batch_id)

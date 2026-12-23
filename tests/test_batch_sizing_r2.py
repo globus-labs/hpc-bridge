@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from hpc_bridge import row_engine
+from hpc_bridge import pool_backend, row_engine
 from tests.support.runners import _Res
 from tests.support.sessions import _login_through
 from tests.test_batch_phase1 import _login_fake, _owner, _row_of
@@ -218,15 +218,14 @@ def test_r2_2_a_lock_dir_another_user_could_have_made_is_still_refused_as_not_ou
 async def test_r2_2_every_row_on_a_block_names_the_blocks_own_unguessable_lock_dir():
     """The lock dir's name carries a random token the server made when it first measured the block, kept on the ledger
     with the measure: every row of every batch on that block gets the same one; another user cannot guess it."""
-    from hpc_bridge import batch
 
     app, rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     one = await _run(app, n=2, cores=1, memory_gb=0.5)
     two = await _run(app, n=2, cores=1, memory_gb=0.5)
     assert one.batch_id and two.batch_id and len(runner.commands) == 4
-    token = app.ledger.slot_token("fake-eid", batch.uec_hash(rt))
+    token = app.ledger.slot_token("fake-eid", pool_backend.uec_hash(rt))
     assert re.fullmatch(r"[0-9a-f]{16}", token)
-    measured = app.ledger.block_measure("fake-eid", batch.uec_hash(rt))
+    measured = app.ledger.block_measure("fake-eid", pool_backend.uec_hash(rt))
     assert measured is not None and measured["slot_token"] == token                  # kept with the block's measure
     for cmd in runner.commands:
         assert f"\n__hb_SLOT_TOKEN=-{token}\n" in cmd and 'hpcb-slots-$(id -u)-${__hb_jn}${__hb_SLOT_TOKEN}"' in cmd

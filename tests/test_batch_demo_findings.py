@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from hpc_bridge import row_engine
+from hpc_bridge import pool_backend, row_engine
 from hpc_bridge.ledger import HOLDING
 from tests.support.runners import _Res
 from tests.test_batch_phase1 import _add, _batch_app, _ledger, _ok_report, _owner, _start
@@ -281,7 +281,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     assert (await server._status(app, first.batch_id)).phase == "cancelled"
 
     app2, rt2, _runner2 = await _batch_app(workers=2, mep=True)          # a later session, same endpoint and config
-    assert batch.uec_hash(rt2) == batch.uec_hash(rt)
+    assert pool_backend.uec_hash(rt2) == pool_backend.uec_hash(rt)
     second = await _start(app2, n=4)
     for _ in range(3):
         await batch.tick(app2, second.batch_id)

@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import scheduler_ops, server, warmth
+from hpc_bridge import pool_backend, scheduler_ops, server, warmth
 from hpc_bridge.context import Block, Reap
 from hpc_bridge.core import Core
 from hpc_bridge.runner import CanaryResult
@@ -933,7 +933,7 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
     st = await batch.status(app, out.batch_id, detail="page")
     assert {r.state for r in st.results} <= {"lost", "backlog"}         # job 101's rows: settled on its evidence
     assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
-    assert not app.ledger.retired(app.state.endpoint_id, batch.uec_hash(rt))   # the confirmed block's config stays
+    assert not app.ledger.retired(app.state.endpoint_id, pool_backend.uec_hash(rt))   # the confirmed block's config stays
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -969,7 +969,7 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
     assert rt.reap.why is not None and "101" in rt.reap.why
     b = app.ledger.batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"]   # paused: the user's yes is owed
-    assert app.ledger.retired(app.state.endpoint_id, batch.uec_hash(rt))
+    assert app.ledger.retired(app.state.endpoint_id, pool_backend.uec_hash(rt))
 
 
 # ---- review round 5 (written failing first on 1f341b7) ---------------------------------------------------------------

@@ -50,6 +50,7 @@ from . import (
     ledger_session,
     live_work,
     meter,
+    pool_backend,
     resources,
     row_engine,
     sched_channel,
@@ -1619,7 +1620,7 @@ async def _record_open(app: AppCtx, e: dict[str, Any], plan: _Plan, cid: str, to
     runner built."""
     led = _led(app)
     eid = _eid(app)
-    uh = batch.uec_hash(wire)
+    uh = pool_backend.uec_hash(wire)
     job_id = sched_channel._new_id("job")
     try:
         led.reserve_job(e["id"], job_id, session=app.session_token, worst_case=plan.terms.worst_case,
@@ -1798,7 +1799,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         # the terms' row_walltime_check (a facility template that renders no drain_period): each row first checks
         # that its block has the row's bound left
         check = bool(getattr(_terms_of(camp), "row_walltime_check", False))
-        need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
+        need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + row_engine.MARGIN_S if check else 0.0
         build = functools.partial(chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
                                   batch_id=b["id"], task_walltime_s=float(b["task_walltime_s"]), session=session,
                                   names=_names_of(led, live, b["id"]), env_rec=env_mod.record_of(b), chunk=chunk,

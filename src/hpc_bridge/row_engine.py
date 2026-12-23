@@ -64,6 +64,7 @@ TASK_WALLTIME_WORDS = (f"a finite number of seconds, more than 0 and at most {MA
 # within one poll, TERMs the group and waits the kill grace before KILL; the cleanup then waits the kill grace again,
 # KILLs, and gives the stream readers the reader grace twice (review round 2: 7 s had been assumed, 14 s measured).
 WRAPPER_TAIL_S = WATCH_POLL_S + 2 * KILL_GRACE_S + 2 * READER_GRACE_S
+MARGIN_S = 30.0                        # a row is admitted only with task_walltime_s + this left on its block
 RESULT_MARK = "HPCB_RESULT"
 CANCEL_MARKER = "CANCELLED"
 # The wrapper's own exit codes — ONE table. `why` in the result is the primary signal; a code is chosen out of 124–128
@@ -511,6 +512,11 @@ def batch_dir(results_dir: str, batch_id: str) -> str:
 
 def under_home(path: str) -> bool:
     return path.startswith(("$HOME", "${HOME}", "~/")) or bool(re.match(r"^/(home|Users|global/homes)/", path))
+
+
+def admit_ok(remaining_s: float | None, task_walltime_s: float, margin_s: float = MARGIN_S) -> bool:
+    """The admission gate: the block's remaining walltime is known and covers the task plus the margin."""
+    return remaining_s is not None and remaining_s >= task_walltime_s + margin_s
 
 
 # ---- the wrapper -----------------------------------------------------------------------------------------------------

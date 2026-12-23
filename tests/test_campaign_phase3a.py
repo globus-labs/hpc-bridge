@@ -62,6 +62,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hpc_bridge import row_engine
 from hpc_bridge.facility import remote
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
@@ -311,13 +312,13 @@ def test_drain_period_leaves_every_task_its_whole_bound_before_the_walltime():
     """parsl's manager stops taking tasks `drain_period` seconds after it starts (a block's job starts a little before
     its manager): what is left of the block then is at least a task's whole bound — its rows' span plus one more row's
     task_walltime_s — plus a margin."""
-    from hpc_bridge import batch, pool
+    from hpc_bridge import pool
 
     bound = pool.chunk_bound_s(300)
     assert bound >= 300 + pool.CHUNK_SPAN_S
     d = pool.drain_period_s(3600, 300)
     assert isinstance(d, int) and d == int(3600 - bound - pool.POOL_MARGIN_S)
-    assert 3600 - d >= 300 + pool.CHUNK_SPAN_S + batch.MARGIN_S
+    assert 3600 - d >= 300 + pool.CHUNK_SPAN_S + row_engine.MARGIN_S
     with pytest.raises(pool.PoolRefusal, match="walltime"):
         pool.drain_period_s(600, 500)                      # a block of 10 min cannot carry a 500 s row and its margin
 
