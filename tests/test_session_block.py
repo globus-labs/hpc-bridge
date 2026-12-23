@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import batch, ledger_session, pool_backend, row_engine, session_block, warmth
+from hpc_bridge import batch, ledger_session, live_work, pool_backend, row_engine, session_block, warmth
 from hpc_bridge.context import ShapeRuntime
+from hpc_bridge.ledger import LedgerBusy
 from hpc_bridge.pool_backend import Pause, Queue, Room, RowRef, Wait
 from hpc_bridge.session_block import SessionBlock
 from tests.support.runners import _Res
@@ -124,8 +125,26 @@ async def test_a_refusal_says_so_and_ends_only_the_block_the_task_went_out_on():
     unknown = block.read(app, q, None, refusal)
     assert unknown.refused and unknown.pause is None and not unknown.reports and rt.reap.why is None
     mine = block.read(app, q, sent, refusal)
-    assert mine.refused and mine.pause is not None and not mine.reports and rt.reap.why is not None
-    assert block.relaunched == ["102"]
+    assert mine.refused and mine.pause is not None and not mine.reports and rt.reap.why is None
+    block.learn(app, q, sent, mine)              # the queue has settled the row: only now is the block marked gone
+    assert rt.reap.why is not None and block.relaunched == ["102"]
+
+
+async def test_a_refused_row_is_settled_before_its_block_is_marked_gone(monkeypatch):
+    """Marking the block retires its config in the ledger, which raises while the ledger is busy: the row that was
+    refused must not be left out by it."""
+    app, _rt, _runner, q, _block = await _up()
+
+    def busy(*_a):
+        raise LedgerBusy("busy")
+
+    monkeypatch.setattr(live_work, "retire_all", busy)
+    sent = q.sent["0.1"]
+    sent.handle.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {sent.note.guard.nonce} 102\n"))
+    with pytest.raises(LedgerBusy):
+        await batch.tick(app, q.id)
+    row = ledger_session.ledger_of(app).task(q.id, 0)
+    assert row["state"] == "backlog" and "0.1" not in q.sent
 
 
 async def test_only_a_result_of_this_block_is_proof_of_life_for_it():

@@ -33,7 +33,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from . import cost, ledger_session, live_work, resources, row_engine, runner, session_shell, warmth
+from . import cost, globus_tasks, ledger_session, live_work, resources, row_engine, runner, session_shell, warmth
 from . import envs as env_mod
 from . import sizing as sz
 from .config import _task_ceiling_s
@@ -231,22 +231,6 @@ def _batch_runner(app: AppCtx, rt: ShapeRuntime) -> Any:
     return app.runner_factory(eid, user_endpoint_config=uec, walltime=ceiling, timeout=5.0)
 
 
-def _client_side(exc: BaseException) -> bool:
-    """A future's exception that is the SDK's own (its AMQP result watcher gave up and failed every open future: "SDK
-    thread quit unexpectedly.", a connection it could not reopen, a channel it could not keep) — not the task's result,
-    which a TaskExecutionFailed is (a ManagerLost / WorkerLost included)."""
-    return not (type(exc).__name__ == "TaskExecutionFailed" or runner.LOST_WORKER.search(str(exc)))
-
-
-def _client(app: AppCtx, own: Any) -> Any:
-    """A client that can ask the service for a task by its id: the batch's own runner's, else a shape's; or None."""
-    for r in (own, *(getattr(app.shapes.get(n), "runner", None) for n in ("login", "compute"))):
-        client = getattr(r, "task_client", lambda: None)() if r is not None else None
-        if client is not None:
-            return client
-    return None
-
-
 # ---- the backend -----------------------------------------------------------------------------------------------------
 
 @dataclass
@@ -301,6 +285,9 @@ class SessionBlock:
     # after the confirmed one went (the wrong-block guard's job)
     switched_left: list[tuple[str | None, float | None]] = field(default_factory=list)
     relaunched: list[str] = field(default_factory=list)
+    # the last task that refused to run on a block it was not sent to, until `learn` notes it: (that block's job, why
+    # the confirmed block is gone, None when the refusal does not say so)
+    refusal: tuple[str | None, str | None] = (None, None)
     marker_future: Any = None          # a MEP abort's marker task, while it is out: never a second one
     marker_written: bool = False       # …and once it wrote the marker, none again
 
@@ -605,9 +592,7 @@ class SessionBlock:
             return Answer(reports=[rep] if rep is not None else [], shell=shell)
         # it reached ANOTHER block than the one it went out on and ran nothing
         answer = Answer(refused="refused on a replacement block", shell=shell)
-        if wrong.job and wrong.job not in self.relaunched and wrong.job != self.block_job:
-            self.relaunched.append(wrong.job)
-            ledger_session.ledger_of(app).add_block_seen(self.batch_id, wrong.job)
+        self.refusal = (wrong.job, None)   # noted (`learn`) once the queue has settled the row
         rt = app.shapes.get("compute")
         if not warmth._same_block(rt, on.block if on is not None else None):
             # it went out on an earlier block — one a reap, a rejection or a switch has replaced since — or on one not
@@ -618,14 +603,12 @@ class SessionBlock:
         job = "job " + wrong.job if wrong.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {self.block_job or '?'}) is gone: a task of {self.batch_id} reached another "
                f"block ({job}) and refused to run there")
-        if rt is self.rt and rt.reap.why is None:
-            warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
-        live_work.retire_all(app, self.rt, why)
+        self.refusal = (wrong.job, why)
         answer.pause = Pause(f"the block was reaped — {why}")
         return answer
 
     def failure(self, exc: BaseException) -> Answer | None:
-        if _client_side(exc):
+        if globus_tasks.client_side(exc):
             # the SDK's own machinery failed (its result watcher quit: a laptop asleep, a network down) — not the task,
             # which runs on in the block. It keeps its slot (nothing is refilled on it), the runner is rebuilt, and its
             # result is pulled by REST
@@ -639,6 +622,9 @@ class SessionBlock:
         return Answer(error=text, lost=bool(runner.LOST_WORKER.search(text)))
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
+        if answer.refused is not None:
+            self._learn_refusal(app)
+            return
         for rep in answer.reports:
             if rep.remaining_s is not None:
                 # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the
@@ -657,9 +643,28 @@ class SessionBlock:
         if answer.reports and warmth._same_block(rt, sent.note.block if sent is not None else None):
             rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block it went out on answered: liveness
 
+    def _learn_refusal(self, app: AppCtx) -> None:
+        """What a task's refusal to run on another block says of the confirmed one, once its row is settled: marking the
+        block retires its config in the ledger, which raises while the ledger is busy."""
+        (job, why), self.refusal = self.refusal, (None, None)
+        if job and job not in self.relaunched and job != self.block_job:
+            self.relaunched.append(job)
+            ledger_session.ledger_of(app).add_block_seen(self.batch_id, job)
+        if why is None:
+            return
+        rt = app.shapes.get("compute")
+        if rt is not None and rt is self.rt and rt.reap.why is None:
+            warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
+        live_work.retire_all(app, self.rt, why)
+
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
                       recorded: frozenset[str]) -> Recovered | None:
-        raise NotImplementedError("the queue reads what a restart left by REST itself (batch._rest_pull, _reconcile)")
+        client = globus_tasks.lookup_client(app, self.runner)
+        if client is None:
+            return None
+        return await globus_tasks.recover(client, f"batch {self.batch_id}", q, known, groups, recorded,
+                                          read=lambda result: self.read(app, q, None, result),
+                                          names_its_rows=lambda answer: bool(answer.reports))
 
     # ---- the scheduler's word on what is out ----
 
@@ -754,7 +759,7 @@ class SessionBlock:
         between this and the settling, so no stop finds the rows settled and their tasks not kept."""
         if app.state.endpoint_id is None or not facility_caps(app).can_cancel_blocks:
             return
-        led, client = ledger_session.ledger_of(app), _client(app, self.runner)
+        led, client = ledger_session.ledger_of(app), globus_tasks.lookup_client(app, self.runner)
         kept = []
         for ref in rows:
             sent, row = _sent_with(q, ref), led.task(self.batch_id, ref.idx) or {}

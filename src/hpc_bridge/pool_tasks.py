@@ -105,26 +105,9 @@ class PoolTasks:
         client = globus_tasks.reading_client(app, self._runner(app), who)
         if client is None:
             return None
-        found = await globus_tasks.recover(client, who, q.id, list(known), groups, recorded)
-        if found is None:
-            return None
-        out = Recovered()
-        for tid, r in found.known.items():
-            if r.state == "success":
-                out.answers[known[tid]] = self.read(app, q, None, r.result)
-            elif r.state == "failed":
-                out.answers[known[tid]] = Answer(error=r.error)
-        for tid, r in (found.strays or {}).items():
-            if r.state == "pending":
-                out.pending = True
-                continue
-            answer = self.read(app, q, None, r.result) if r.state == "success" else None
-            if answer is not None and answer.key:
-                out.strays.append((tid, answer))
-            else:   # it was sent, and nothing it said names its chunk
-                out.failed.append(r.error or "its task ended with no result the record can place")
-        out.complete = found.strays is not None and not out.pending
-        return out
+        return await globus_tasks.recover(client, who, q, known, groups, recorded,
+                                          read=lambda result: self.read(app, q, None, result),
+                                          names_its_rows=lambda answer: bool(answer.key))   # its chunk
 
     # ---- the slice between its rows ----
 

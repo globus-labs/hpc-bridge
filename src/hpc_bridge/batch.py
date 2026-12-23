@@ -30,7 +30,7 @@ import time
 from typing import Any
 
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
-from . import ledger_session, live_work, resources, row_engine, runner, session_block, session_shell, warmth
+from . import ledger_session, live_work, resources, row_engine, session_block, session_shell, warmth
 from . import sizing as sz
 from .config import _parse_hhmmss
 from .context import (
@@ -59,7 +59,7 @@ from .models import (
     EndpointStatus,
     SizingProposal,
 )
-from .pool_backend import Pause, Queue, RowRef, Sent, SliceFacts, Verdict, Wait, uec_hash
+from .pool_backend import Answer, Pause, Queue, RowRef, Sent, SliceFacts, Verdict, Wait, uec_hash
 from .sched_channel import detached_context
 
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
@@ -1005,8 +1005,7 @@ async def _tick(app: AppCtx, bid: str, q: Queue, deadline: float | None = None) 
         await _apply_cancel(app, q, str(b["cancel_requested"]), deadline=deadline)
     _collect(app, q)
     if _room(deadline, 20):
-        await _rest_pull(app, q)
-        await _reconcile_unsent(app, q)
+        await _pull(app, q)
         await _reconcile(app, q)
     _presume(app, q)
     if _room(deadline, 40):
@@ -1239,7 +1238,7 @@ def _collect(app: AppCtx, q: Queue) -> None:
             continue
         exc = sent.handle.exception()
         if exc is None:
-            _settle_result(app, q, index, attempt, sent.handle.result(), sent)
+            _settle_answer(app, q, index, attempt, q.backend.read(app, q, sent, sent.handle.result()), sent)
             continue
         if not tid:   # the submit itself failed: the POST may still have reached the service (S4)
             led.settle(q.id, index, attempt, "submit_unknown", only_from=("in_flight",),
@@ -1248,10 +1247,10 @@ def _collect(app: AppCtx, q: Queue) -> None:
             ledger_session.event(q.id, "batch.settle", index, attempt, "submit_unknown")
             continue
         failed = q.backend.failure(exc)
-        if failed is None:   # the channel's failure, not the task's: `_rest_pull` finds its result, now
+        if failed is None:   # the channel's failure, not the task's: `_pull` finds its result, now
             q.last_recover = 0.0
             continue
-        _settle_failure(app, q, index, attempt, failed.error or "", lost=failed.lost)
+        _settle_answer(app, q, index, attempt, failed, sent)
 
 
 def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, *, lost: bool) -> None:
@@ -1274,15 +1273,18 @@ def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, 
     ledger_session.event(bid, "batch.settle", index, attempt, "failed")
 
 
-def _settle_result(app: AppCtx, q: Queue, index: int, attempt: int, res: Any, sent: Sent | None = None) -> None:
-    """A row's result. `sent`: the task it answers, as this process sent it (None: pulled by REST, or after a restart —
+def _settle_answer(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer, sent: Sent | None = None) -> None:
+    """A row's answer. `sent`: the task it answers, as this process sent it (None: pulled by REST, or after a restart —
     which block it ran on is not known here, so it vouches for none)."""
     led = ledger_session.ledger_of(app)
     bid = q.id
     holding = list(HOLDING)
-    answer = q.backend.read(app, q, sent, res)
+    if answer.error is not None:
+        _settle_failure(app, q, index, attempt, answer.error, lost=answer.lost)
+        return
     if answer.refused is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
         led.settle(bid, index, attempt, "backlog", only_from=holding, evidence=answer.refused)
+        q.backend.learn(app, q, sent, answer)
         if answer.pause is not None:
             pause(app, bid, answer.pause.why)
         else:
@@ -1518,40 +1520,27 @@ def _maybe_done(app: AppCtx, q: Queue) -> None:
             led.event(q.id, "batch.done", c)
 
 
-def lookup_client(app: AppCtx, q: Queue | None = None) -> Any:
-    own = getattr(q.backend, "runner", None) if q is not None else None
-    for r in (own, *(getattr(app.shapes.get(n), "runner", None) for n in ("login", "compute"))):
-        client = getattr(r, "task_client", lambda: None)() if r is not None else None
-        if client is not None:
-            return client
-    return None
+def _due(stamp: float) -> bool:
+    return not stamp or _now() - stamp >= REST_EVERY_S
 
 
-async def _rest_pull(app: AppCtx, q: Queue) -> None:
-    """Rows in flight whose future this process does not hold (a restart): pulled by REST, results first."""
-    led = ledger_session.ledger_of(app)
+async def _pull(app: AppCtx, q: Queue) -> None:
+    """Rows out whose handle this process does not hold (a restart, a result channel that failed): asked for by the
+    service's ids on the record."""
     held = {i for i, _a in _out(q)}
-    rows = [t for t in led.tasks(q.id, states=HOLDING) if t.get("task_id") and t["idx"] not in held]
-    if not rows or (q.last_recover and _now() - q.last_recover < REST_EVERY_S):
+    known = {str(t["task_id"]): _key(int(t["idx"]), int(t["attempt"]))
+             for t in ledger_session.ledger_of(app).tasks(q.id, states=HOLDING)
+             if t.get("task_id") and t["idx"] not in held}
+    if not known or not _due(q.last_recover):
         return
-    client = lookup_client(app, q)
-    if client is None:
+    before, q.last_recover = q.last_recover, _now()
+    found = await q.backend.recover(app, q, known, (), frozenset())
+    if found is None:   # nothing to ask with yet: the next pass tries again
+        q.last_recover = before
         return
-    q.last_recover = _now()
-    try:
-        got = await asyncio.to_thread(row_engine.collect_rest, client, [str(t["task_id"]) for t in rows])
-    except Exception as exc:  # noqa: BLE001 - the service unreachable: try again next pass
-        print(f"hpc-bridge: batch {q.id}: REST pull failed ({exc})", file=sys.stderr)
-        return
-    for t in rows:
-        r = got.get(str(t["task_id"]))
-        if r is None or r.state == "pending":
-            continue
-        if r.state == "failed":
-            _settle_failure(app, q, int(t["idx"]), int(t["attempt"]), r.error,
-                            lost=bool(runner.LOST_WORKER.search(r.error)))
-        else:
-            _settle_result(app, q, int(t["idx"]), int(t["attempt"]), r.result)
+    for key, answer in found.answers.items():
+        index, attempt = map(int, key.split("."))
+        _settle_answer(app, q, index, attempt, answer)
 
 
 async def collect_now(app: AppCtx, bid: str) -> None:
@@ -1559,113 +1548,81 @@ async def collect_now(app: AppCtx, bid: str) -> None:
     q = app.batches.get(bid)
     if q is not None:
         _collect(app, q)
-        await _rest_pull(app, q)
+        await _pull(app, q)
 
 
-async def _reconcile_unsent(app: AppCtx, q: Queue) -> None:
-    """After a restart: a row the dead server admitted whose task id it never recorded (it died between its queueing and
-    the service's answer). The batch's task group says what was sent: a task in it the ledger does not know, once it
-    answers, settles the row its HPCB_RESULT names; while one is still pending nothing is decided; once every task of
-    the recorded groups is accounted for, an idempotent row still without one goes back to the backlog. A
-    non-idempotent one never does on absence alone, as `_reconcile` rules (code review C4): a runner rebuilt before the
-    server died mints a group at its first submit, recorded only at its next pass, so the row's task may be in a group
-    no record names. Its fate cannot be learnt — no task id to pull, no group naming it — so it is settled lost, saying
-    so: kept in flight it was presumed lost, held its slot, and the batch never finished (code review, round 2)."""
-    if not q.adopted:
-        return
-    led = ledger_session.ledger_of(app)
+def _unnamed(app: AppCtx, q: Queue) -> list[dict[str, Any]]:
+    """The rows out whose task the record does not name: those whose submit failed (its POST may still have reached the
+    service), and after a restart those a dead server queued and died before it recorded the service's id."""
     mine = _out(q)   # this process's own sends: their ids come with the service's answer
-    unsent = [t for t in led.tasks(q.id, states=("in_flight",))
-              if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine]
-    groups = led.task_groups(q.id)
-    client = lookup_client(app, q)
-    # no group on the record (the server died before the service's first answer): nothing can be reconciled — those
-    # rows are presumed in time instead (`_presume`)
-    if not unsent or not groups or client is None or (q.last_unsent and _now() - q.last_unsent < REST_EVERY_S):
-        return
-    q.last_unsent = _now()
-    ids = await row_engine.group_tasks(client, q.id, groups)
-    if ids is None:
-        return
-    known = {str(t["task_id"]) for t in led.tasks(q.id) if t.get("task_id")}
-    strays = [i for i in ids if i not in known]
-    got = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
-    pending = False
-    for tid, res in got.items():
-        if res.state == "pending":
-            pending = True
-            continue
-        rep = row_engine.parse_result(row_engine.shell_fields(res.result)[1]) if res.state == "success" else None
-        if rep is None or rep.duplicate:
-            continue
-        row = led.task(q.id, rep.index)
-        if row is not None and row["state"] == "in_flight" and int(row["attempt"]) == rep.attempt:
-            led.set_task_id(q.id, rep.index, rep.attempt, tid)
-            _settle_result(app, q, rep.index, rep.attempt, res.result)
-    if pending:
-        return
-    idempotent = bool(led.batch(q.id)["idempotent"])
-    for t in led.tasks(q.id, states=("in_flight",)):
-        if t.get("task_id") or (int(t["idx"]), int(t["attempt"])) in mine:
-            continue
-        if idempotent:
-            led.settle(q.id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
-                       evidence="never sent, as far as the record can tell: the server that queued it died first, and "
-                                "its recorded task groups list nothing for it; sent again (idempotent)")
-            ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
-            continue
-        why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
-               "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
-               "not idempotent")
-        led.settle(q.id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
-                   settled_by=f"evidence: {why}", evidence=why)
-        ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
+    return [t for t in ledger_session.ledger_of(app).tasks(q.id, states=HOLDING)
+            if t["state"] == "submit_unknown"
+            or (q.adopted and not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine)]
 
 
 async def _reconcile(app: AppCtx, q: Queue) -> None:
-    """submit_unknown rows: the batch's task group, asked for every task in it. A task the ledger does not know is
-    pulled and, once it has a result, settles the row its HPCB_RESULT names; while one is still pending, nothing is
-    sent again. With none left, an idempotent row goes back to the backlog (a new attempt); a non-idempotent one
-    never does — it keeps its slot until the user cancels."""
+    """Rows whose task the record does not name (`_unnamed`), looked for in the batch's task groups: a task the ledger
+    does not know settles, once it answers, the row its HPCB_RESULT names. While one is still pending nothing is
+    decided. With every task of the recorded groups accounted for, what is still without one never answers
+    (`_never_answered`). No group on the record (the server died before the service's first answer): nothing can be
+    reconciled — those rows are presumed in time instead (`_presume`)."""
     led = ledger_session.ledger_of(app)
-    unknown = led.tasks(q.id, states=("submit_unknown",))
-    if not unknown:
+    rows, groups = _unnamed(app, q), led.task_groups(q.id)
+    if not rows or not groups or not (_due(q.last_unsent) or any(t["state"] == "submit_unknown" for t in rows)):
         return
-    groups = led.task_groups(q.id)
-    client = lookup_client(app, q)
-    if not groups or client is None:
+    before, q.last_unsent = q.last_unsent, _now()
+    recorded = frozenset(str(t["task_id"]) for t in led.tasks(q.id) if t.get("task_id"))
+    found = await q.backend.recover(app, q, {}, groups, recorded)
+    if found is None:
+        q.last_unsent = before
         return
-    ids = await row_engine.group_tasks(client, q.id, groups)
-    if ids is None:
+    for tid, answer in found.strays:
+        rep = answer.reports[0]
+        row = led.task(q.id, rep.index)
+        if rep.duplicate or row is None or int(row["attempt"]) != rep.attempt:
+            continue
+        if row["state"] == "submit_unknown":
+            led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
+                       unheld="its copy's result came back (the batch's task group)")
+        elif row["state"] == "in_flight":
+            led.set_task_id(q.id, rep.index, rep.attempt, tid)
+        else:
+            continue
+        _settle_answer(app, q, rep.index, rep.attempt, answer)
+    if found.complete:
+        for t in _unnamed(app, q):
+            _never_answered(app, q, t)
+
+
+def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
+    """A row out that no task of the batch's recorded groups answers for. Of an idempotent batch: sent again, as a new
+    attempt. Of any other it never is on absence alone: its task may be in a group no record names (a failed POST may
+    have queued it in a group of its own; a runner rebuilt before the server died mints one at its first submit,
+    recorded only at its next pass). A submit that failed then keeps its slot until the user cancels. One a dead server
+    left is settled lost, saying so: its fate cannot be learnt, and kept in flight it was presumed lost, held its slot,
+    and the batch never finished (code review, round 2)."""
+    led = ledger_session.ledger_of(app)
+    index, attempt = int(t["idx"]), int(t["attempt"])
+    idempotent = bool(led.batch(q.id)["idempotent"])
+    if t["state"] == "submit_unknown":
+        if idempotent:
+            # its first copy may still be queued in a group we never learnt, so the row keeps holding the stop
+            # (`unknown_since`) until evidence clears it
+            led.settle(q.id, index, attempt, "backlog", only_from=("submit_unknown",),
+                       evidence="reconciled: no task of ours in the batch's known task groups answers for it; sent "
+                                "again (idempotent)")
         return
-    known = {str(t["task_id"]) for t in led.tasks(q.id) if t.get("task_id")}
-    strays = [i for i in ids if i not in known]
-    pending = False
-    if strays:
-        got = await asyncio.to_thread(row_engine.collect_rest, client, strays)
-        for tid, res in got.items():
-            if res.state == "pending":
-                pending = True
-                continue
-            if res.state != "success":
-                continue
-            rep = row_engine.parse_result(row_engine.shell_fields(res.result)[1])
-            if rep is None or rep.duplicate:
-                continue
-            row = led.task(q.id, rep.index)
-            if row is not None and row["state"] == "submit_unknown" and int(row["attempt"]) == rep.attempt:
-                led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
-                           unheld="its copy's result came back (the batch's task group)")
-                _settle_result(app, q, rep.index, rep.attempt, res.result)
-    if pending or not led.batch(q.id)["idempotent"]:
-        return   # a non-idempotent row is never sent again, nor called lost on absence: the failed POST may have
-        # queued its task in a group of its own, which no runner ever learnt
-    for t in led.tasks(q.id, states=("submit_unknown",)):
-        # idempotent: sent again. Its first copy may still be queued in a group we never learnt, so the row keeps
-        # holding the stop (`unknown_since`) until evidence clears it
-        led.settle(q.id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("submit_unknown",),
-                   evidence="reconciled: no task of ours in the batch's known task groups answers for it; sent again "
-                            "(idempotent)")
+    if idempotent:
+        led.settle(q.id, index, attempt, "backlog", only_from=("in_flight",),
+                   evidence="never sent, as far as the record can tell: the server that queued it died first, and "
+                            "its recorded task groups list nothing for it; sent again (idempotent)")
+        ledger_session.event(q.id, "batch.settle", index, attempt, "never_sent")
+        return
+    why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
+           "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
+           "not idempotent")
+    led.settle(q.id, index, attempt, "lost", only_from=("in_flight",), settled_by=f"evidence: {why}", evidence=why)
+    ledger_session.event(q.id, "batch.settle", index, attempt, "lost")
 
 
 def _presume(app: AppCtx, q: Queue) -> None:

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-from . import dispatch, ledger_session, row_engine, session_shell
+from . import dispatch, globus_tasks, ledger_session, row_engine, session_shell
 from .context import AppCtx, facility_caps
 from .ledger import TERMINAL, LedgerError
 from .models import ShellOutcome
@@ -54,7 +54,7 @@ async def poll_uuid(app: AppCtx, task_id: str, collect: Collect | None = None) -
     it = led.itask(task_id)
     if it is None:
         return None
-    client = _client(app)
+    client = globus_tasks.lookup_client(app)
     got: row_engine.RestResult | None = None
     if client is not None:
         try:
@@ -88,15 +88,6 @@ async def poll_uuid(app: AppCtx, task_id: str, collect: Collect | None = None) -
                                    "connect_facility first, then poll_task again")
     return ShellOutcome(phase="running", block_state="warm", task_id=task_id, globus_task_id=task_id,
                         notice="the service lists the task as still pending")
-
-
-def _client(app: AppCtx) -> Any:
-    """A Globus client to look the task up with: the login or the compute shape's, whichever is up."""
-    for r in (getattr(app.shapes.get(n), "runner", None) for n in ("login", "compute")):
-        client = getattr(r, "task_client", lambda: None)() if r is not None else None
-        if client is not None:
-            return client
-    return None
 
 
 @dataclass
