@@ -257,7 +257,7 @@ PR 4 covers the pass-through, the R13 pin fix and the `worker_init` fallback.
 
 **The module, and where it hooks in:** [[envs]] has the parts. The hooks are:
 - `session_shell.wrap(…, env_sh=)`
-- `batch.task_script(…, env_sh=)`
+- `batch.task_script(…, env_sh=)` (now [[row_engine]] `task_script`)
 - the frozen job script
 - `Ledger.add_batch(…, env=)` and the job row's `env`
 

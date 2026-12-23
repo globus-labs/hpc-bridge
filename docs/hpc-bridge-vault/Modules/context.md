@@ -34,7 +34,7 @@ each is reset in one line:
   `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the
   block's identity. `warm_since` (the spend clock) stays a plain field. The record IS the block's identity (2026-12-06,
   the modelling review's M1 C2): evidence carries the record it was gathered on (`TaskHandle.block`, a batch row's
-  `_Run.sent_block`, the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
+  `Sent.note` ([[session_block]] `send`), the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
   rule for whether it is news about the shape's block. `block_epoch` (bumped by a switch) is read for wording only.
   The block also keeps what is out on it and what it answered (review round 1, 2026-12-06): `waiting` (calls in their
   sync-wait, beside the runtime's `inflight`) and `rows` (batch rows, beside `batch_inflight`). The runtime's counts

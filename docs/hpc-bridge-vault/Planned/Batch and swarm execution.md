@@ -578,7 +578,7 @@ sweep until their live proof. Where this proposal departs from the sections abov
 - **The worst case** is the handoff's rule (§8, phase 2b): `max_blocks × rate × (horizon_h × max(1, min_charge ÷
   min(idle, walltime)) + max(walltime, min_charge))`, the horizon running to the envelope's deadline. (Built: the
   shortest life also counts `drain_period` — min(idle, drain_period, walltime) — and `after` blocks end it, 2 on PBS;
-  since the 2026-12 envelope merge `pool.worst_case` is this one formula for campaigns and handoffs.) The pool's
+  since the 2026-12 envelope merge `pool.worst_case` (now in [[pool_terms]]) is this one formula for campaigns and handoffs.) The pool's
   `max_idletime` is raised to a queue's minimum charge (§7). `max_concurrent_blocks` bounds the sum of the envelope's
   pools' `max_blocks`.
 - **The pool's config**, fixed at the open: the facility's defaults, `compute: true`, the size, `init_blocks: 0`
@@ -643,7 +643,7 @@ other test change is the tool count, 17 → 18, in `test_handoff_phase2b`.
   metered, cancelled or asked about as a job, and keeps its envelope `draining` until the campaign closes.
 - **Phase 1's stop** (`batch._ledger_batch_ids`) leaves a campaign's batches to the campaign's own stop.
 - **The stop sits behind a narrow interface** (the coordinator's constraint, after a discussion with the user: the
-  stop mechanism may change): `pool.StopChannel` has `end` (the pool's user endpoint and its blocks) and `listing` (its
+  stop mechanism may change): `pool.StopChannel` (now part of [[pool_backend]] `PoolBackend`) has `end` (the pool's user endpoint and its blocks) and `listing` (its
   live blocks and processes: the evidence for `down`). Retire, the backlog, the state machine, the window, chunking,
   the drain and the envelope never depend on it. Only today's `LoginShapeChannel` exists; with no channel (a facility
   endpoint, phase 3b) a campaign is drain-only — its abort refused by name, its drain never `down`.
@@ -726,7 +726,7 @@ the checkpoint's rulings, below, and three added), `tests/test_token_store_guard
 live proof; graders in `agentic/harness/campaign_checks.py`, hermetic tests in `test_mep_campaign_scenarios.py`). The
 fake `pbs_mep` template and schema take `drain_period` (rendered only when sent), as Polaris's do: set the stack up
 again before the cells.
-- **The gate** (`pool.fit_facility_pool`, rule by rule). Known — rendered from the config, or fixed by the template:
+- **The gate** (`pool.fit_facility_pool`, now in [[mep_pool]]; rule by rule). Known — rendered from the config, or fixed by the template:
   `max_blocks` (the pool's), `min_blocks` 0, `init_blocks` 0, `walltime` (the pool's), `nodes_per_block` 1, and the
   idle release. A fixed value the pool cannot use is `not_rendered` (naming it and the fix), a computed one
   `unbounded`, a schema bound `schema`, an unreadable template `mep`, a missing required account `needs_account`.

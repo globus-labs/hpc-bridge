@@ -212,7 +212,7 @@ with no HostKeyAlias and no HostName override (`ssh_alias=None`), as before a pi
 - **`online_endpoint_named`** reads the status of every registration with the name. An error is returned only when
   none of them is online.
 
-**Campaign pools (batch phase 3a).** Both templates render the engine's `drain_period` (only when a config carries one) and `max_idletime: {{ max_idletime | default(<the endpoint's>) | float }}`; `takes_pools` reads both lines, and `SlurmFacility.takes_pools` is set by `provision` and learnt by `adopt_endpoint` as `takes_resources` is. An endpoint configured before is refused a campaign ([[pool]] `stale_template`).
+**Campaign pools (batch phase 3a).** Both templates render the engine's `drain_period` (only when a config carries one) and `max_idletime: {{ max_idletime | default(<the endpoint's>) | float }}`; `takes_pools` reads both lines, and `SlurmFacility.takes_pools` is set by `provision` and learnt by `adopt_endpoint` as `takes_resources` is. An endpoint configured before is refused a campaign ([[parsl_pool]] `takes_pools`, reason `stale_template`).
 
 > [!note] Known limits (logged, not fixed: plausible, not seen — review round 2 of #386)
 > - **P2.** `login_exec` checks that the alias's master reaches the endpoint's node (`alias_master_on_node`), then runs the command over it with no node check in the command itself: a master replaced by one on another node in between would run that read-only command there.

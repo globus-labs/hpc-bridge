@@ -225,4 +225,4 @@ _Run by the lead with `spikes/steward/tier2/a9.py` (user-approved: the user's AL
     - no ERROR traceback when a client closes.
 
 ## See also
-[[Stewards]] (the design) · [[Batch and swarm execution]] (phase 3b) · [[pool]] (`StopChannel`) · [[jobs]] (job.sh) · [[Batch spikes 2026-10-30]] · [[Batch spikes Polaris 2026-11-30]]
+[[Stewards]] (the design) · [[Batch and swarm execution]] (phase 3b) · [[pool]] (`StopChannel`; now [[pool_backend]] `PoolBackend`'s `end` and `listing`) · [[jobs]] (job.sh) · [[Batch spikes 2026-10-30]] · [[Batch spikes Polaris 2026-11-30]]

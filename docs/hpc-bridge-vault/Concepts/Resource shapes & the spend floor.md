@@ -65,7 +65,7 @@ guessed: the terms say the scheduler may give — and bill — more cores than a
 **A block derived from a batch's rows starts only on terms an answer showed** (the Anvil live test's review rounds 1
 to 3, 2026-11-05). `run_batch` with no block confirmed derives the block from the rows' size ([[batch]]); its
 `confirm_spend=True` starts that block only when an answer of this process already quoted exactly it — the same
-facility, endpoint, partition and account as well as the same size (`AppCtx.batch_quoted`, `batch._quote_key`; round
+facility, endpoint, partition and account as well as the same size (`AppCtx.batch_quoted`, [[session_block]] `quote_key`; round
 3: keyed by the size alone, a quote outlived a re-bind and a partition switch, and a yes started 65 CPUs on another
 account). A re-bind or a teardown clears the quotes (`warmth._drop_all_shapes`), and so does any real switch of the
 terms (`warmth._repoint`); a stop keeps them, as it keeps the session's choice. Otherwise the call answers

@@ -9,7 +9,7 @@ A campaign on Anvil's multi-user endpoint (2026-12-08) could not be managed. It 
 
 - **Every facility multi-user endpoint we know is compute-only, by design.** The facility's schema refuses a `LocalProvider` block, because its user endpoints run on the login node with no memory limit ([[facility-mep]]: `supported_shapes = ("compute",)`). With no login shape ([[context]] `_has_login_shape`):
   - Jobs mode is refused (`sched_jobs.submit_job`, reason `mep`).
-  - A campaign's pool is drain-only: nothing can read or end its blocks (`pool._facility_plan`, `pool.channel_for`).
+  - A campaign's pool is drain-only: nothing can read or end its blocks (`pool._facility_plan`, `pool.channel_for`; now [[mep_pool]] `plan` and `why_no_end`).
   - A swarm can't start (`swarm.open_swarm`, `no_login_shape`).
   - Discovery that is free elsewhere (`sinfo`, balances) runs on a billed block.
   - A stop drains and never cancels (`server._stop_mep`).
@@ -69,7 +69,7 @@ Each summary has `routes`: one item per route, with `route`, `can` (what works t
 
 One helper, in [[notices]], gives the pointer on a facility endpoint. When the bound facility has a personal route, it names it: "your own endpoint over SSH does this: `connect_facility('anvil', route='personal')`". When it has none, it says to bring the cluster as your own (`connect_facility(ssh_host=…)`). It is used by:
 - the facility route's connect notice;
-- a campaign's terms there (`pool._facility_plan`) and its abort refusals;
+- a campaign's terms there (`pool._facility_plan`, now [[mep_pool]] `plan`) and its abort refusals;
 - `submit_job`'s `mep` refusal, replacing its ALCF line;
 - `open_swarm`'s `no_login_shape` refusal;
 - `login_shell` and `warmth._shape_reject`.

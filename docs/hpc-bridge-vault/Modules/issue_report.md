@@ -38,7 +38,7 @@ When an agent meets what looks like a bug in hpc-bridge itself (a wrong answer, 
 
 ## How it works
 - **What a session keeps.** `server._install_recent` (installed by `_register_tools`, after the headlines) wraps the tool manager's `call_tool` and calls `remember` for every call. It keeps the tool, the answer's `summary` (the [[display]] headline, built only from structured fields) and its `notice`, in `AppCtx.recent_calls` ([[context]]): a ring of the newest `RECENT_KEPT` (20), in memory only.
-  - A tool name is kept only when it is one of ours (`_TOOL_TITLES`); any other is `<unknown tool>`.
+  - A tool name is kept only when it is one of ours (`tool_titles.TOOL_TITLES`); any other is `<unknown tool>`.
   - A call that raised keeps its error's type only. FastMCP's validation error quotes the call's arguments (pydantic's `input_value=…`).
   - report_issue's own calls are not kept.
 - **On the event loop, then in a thread.** `server.report_issue` builds `Setting` (`_report_setting`) and reads `known_values` and the recent calls on the loop: the ledger's SQLite connection belongs to its thread. Then it runs `draft` through `asyncio.to_thread`: its patterns and its file never hold up the server.
