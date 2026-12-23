@@ -995,6 +995,17 @@ def facility_uep(app: AppCtx) -> UepContract:
     """The bound facility's user endpoint template contract (facility.base.UepContract)."""
     return uep_of(app.facility)
 
+def fixed_workers(app: AppCtx) -> int | None:
+    """A facility endpoint's own worker count where its template fixes it (Delta 4, Anvil 128), else None."""
+    if facility_caps(app).owns_template:
+        return None
+    value = facility_uep(app).template_value
+    try:
+        w = value("max_workers_per_node") if value is not None else None
+    except Exception:  # noqa: BLE001 - an unread template fixes nothing we know of
+        return None
+    return w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else None
+
 def facility_ssh(app: AppCtx) -> SshGateway:
     """The bound facility's SSH side, empty where it has none (facility.base.SshGateway)."""
     return ssh_of(app.facility)

@@ -11,7 +11,6 @@ from collections.abc import Iterator
 from typing import Any, Literal, NamedTuple
 
 from . import (
-    batch,
     calls,
     connect,
     display,
@@ -27,6 +26,7 @@ from . import (
     stewards,
     warmth,
 )
+from . import sizing as sz
 from .agents import IMPLICIT, Agent
 from .config import (
     PROVISION_GRACE_S,
@@ -42,6 +42,7 @@ from .context import (
     facility_key,
     facility_meta,
     facility_uep,
+    fixed_workers,
 )
 from .cost import (
     _billable,
@@ -238,7 +239,7 @@ async def _ensure_endpoint_up(
             m = c.block_measure
             if m.workers is None and c.worker_count:
                 m = dataclasses.replace(m, workers=c.worker_count)
-            st.measured = batch.facts_of(m, workers_fixed=batch._fixed_workers(app))
+            st.measured = sz.facts_of(m, workers_fixed=fixed_workers(app))
     # `env`: the env this answer is about — the one asked for when it did not become the session's (still being built,
     # or failed: the session's own serves on, and the notice says which); else the session's (or a pending one's, while
     # one is being built). `block.env`: the env the block's commands run in now — always the session's.

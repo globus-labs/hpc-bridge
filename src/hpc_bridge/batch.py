@@ -54,6 +54,7 @@ from .context import (
     facility_meta,
     facility_ssh,
     facility_uep,
+    fixed_workers,
 )
 from .ledger import (
     HOLDING,
@@ -77,7 +78,6 @@ from .models import (
     CancelResult,
     EndpointStatus,
     ShellOutcome,
-    SizingCandidate,
     SizingProposal,
 )
 from .sched_channel import detached_context
@@ -438,38 +438,6 @@ def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -
 
 # ---- batch row sizing: the arguments, the facts, the size ------------------------------------------------------------
 
-_SIZE_MAX = 100_000
-
-
-def _sizing_args(cores: Any, memory_gb: Any, gpus: Any, concurrency: Any, pin: Any, pilot: Any) -> str | None:
-    """Why run_batch's sizing arguments are refused (named), or None."""
-    for name, v, low in (("cores", cores, 1), ("gpus", gpus, 0), ("concurrency", concurrency, 1)):
-        if v is None:
-            continue
-        if isinstance(v, bool) or not isinstance(v, int):
-            return f"{name}={v!r} is not a whole number"
-        if not low <= v <= _SIZE_MAX:
-            return f"{name}={v!r}: from {low} to {_SIZE_MAX}"
-    from .resources import MIN_MEMORY_GB
-
-    if memory_gb is not None and (isinstance(memory_gb, bool) or not isinstance(memory_gb, int | float)
-                                  or not MIN_MEMORY_GB <= float(memory_gb) <= _SIZE_MAX):
-        return f"memory_gb={memory_gb!r}: GB per row, a number above 0 (at least 1 MB)"
-    if not isinstance(pin, bool):
-        return f"pin={pin!r}: true or false"
-    if isinstance(pilot, bool) or not isinstance(pilot, int) or pilot not in (0, 1, 2):
-        return f"pilot={pilot!r}: 0, or 1 or 2 rows to run first"
-    return None
-
-
-def _asked(cores: int | None, memory_gb: float | None, gpus: int | None, concurrency: int | None,
-           pin: bool) -> sz.Sizing | None:
-    """The size the call gives its rows, or None when it gives none."""
-    if cores is None and memory_gb is None and gpus is None and concurrency is None:
-        return None
-    return sz.Sizing(cores=cores or 1, memory_mb=round(float(memory_gb) * 1024) if memory_gb is not None else None,
-                     gpus=gpus or 0, concurrency=concurrency, pin=pin)
-
 
 def _partition_shape(app: AppCtx) -> Any:
     """What discovery or the registry says of the session's compute partition (models.PartitionShape), or None."""
@@ -479,61 +447,6 @@ def _partition_shape(app: AppCtx) -> Any:
     uec = rt.user_endpoint_config if rt is not None else warmth._seed_uec(app, "compute")
     parts = facility_meta(app).partitions or facility_ssh(app).profile_partitions
     return resources.shape_of(parts, uec.get("partition"))
-
-
-def _fixed_workers(app: AppCtx) -> int | None:
-    """A facility endpoint's own worker count where its template fixes it (Delta 4, Anvil 128), else None."""
-    if facility_caps(app).owns_template:
-        return None
-    value = facility_uep(app).template_value
-    try:
-        w = value("max_workers_per_node") if value is not None else None
-    except Exception:  # noqa: BLE001 - an unread template fixes nothing we know of
-        return None
-    return w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else None
-
-
-def _gb(mb: float | None) -> float | None:
-    return None if mb is None else round(mb / 1024, 2)
-
-
-def facts_of(measure: sz.BlockMeasure | None, shape: Any = None, *, workers_fixed: int | None = None) -> BlockFacts:
-    """What a block is (measured), or what one node of its partition would be (the registry's or discovery's)."""
-    if measure is not None:
-        return BlockFacts(
-            source="measured", cpus=measure.cpus, physical_cores=measure.physical_cores,
-            threads_per_core=measure.threads_per_core, memory_gb=_gb(measure.mem_limit_mb),
-            idle_memory_gb=_gb(measure.idle_mb), gpus=len(measure.gpu_ids), gpu_kind=measure.gpu_kind,
-            workers=measure.workers, workers_fixed=workers_fixed is not None, nodes=measure.nodes,
-            limits={"cpus_source": measure.cpus_source, "memory_source": measure.mem_source,
-                    "rows_per_node": sz.WIDTH_CAP},
-            candidates=[SizingCandidate(**c) for c in sz.candidates(
-                measure.cpus, _gb(measure.avail_mb), len(measure.gpu_ids),
-                workers_fixed=measure.workers if workers_fixed is not None else None)])
-    if shape is None:
-        return BlockFacts(source="unknown", workers=workers_fixed, workers_fixed=workers_fixed is not None,
-                          limits={"rows_per_node": sz.WIDTH_CAP})
-    gpus = shape.node_gpus
-    limits = {k: v for k, v in (("partition", shape.name), ("kind", shape.kind),
-                                ("max_cores_per_job", shape.max_cores_per_job),
-                                ("max_cores_per_node", shape.max_cores_per_node),
-                                ("max_nodes_per_job", shape.max_nodes_per_job),
-                                ("mem_per_core_mb", shape.mem_per_core_mb), ("rows_per_node", sz.WIDTH_CAP))
-              if v is not None}
-    return BlockFacts(source="partition", cpus=shape.cores, memory_gb=shape.memory_gb, gpus=gpus,
-                      workers=workers_fixed, workers_fixed=workers_fixed is not None, limits=limits,
-                      candidates=[SizingCandidate(**c) for c in sz.candidates(shape.cores, shape.memory_gb, gpus,
-                                                                              workers_fixed=workers_fixed)])
-
-
-def _sizing_model(s: sz.Sizing | None, *, f: sz.Fit | None = None, defaulted: list[str] | None = None,
-                  missing: list[str] | None = None, derived: bool = False) -> BatchSizing:
-    mem = f.memory_mb if f is not None and f.memory_mb else (s.memory_mb if s is not None else None)
-    return BatchSizing(cores=s.cores if s is not None else None, memory_gb=_gb(mem),
-                       gpus=s.gpus if s is not None else None, concurrency=s.concurrency if s is not None else None,
-                       pin=s.pin if s is not None else True, slots=f.slots if f is not None else None,
-                       bound_by=f.bound_by if f is not None else None, defaulted=list(defaulted or []),
-                       missing=list(missing or []), derived=derived)
 
 
 _HOW_TO_SIZE = ("Size the rows the sbatch way: cores= (CPUs per row, as -c counts them), memory_gb= (per row; a row is "
@@ -549,32 +462,7 @@ def _needs_sizing(*, rows: int, missing: list[str], reason: str, facts: BlockFac
                   sizing: sz.Sizing | None = None, bid: str | None = None, recorded: bool = False) -> BatchStatus:
     lead = "" if recorded else "Nothing was recorded or started. "
     return BatchStatus(batch_id=bid, phase="needs_sizing", tasks=rows, reason=reason, facts=facts,
-                       sizing=_sizing_model(sizing, missing=missing), notice=f"{lead}{reason}. {_HOW_TO_SIZE}")
-
-
-def _would_need(s: sz.Sizing) -> str:
-    """The block a sized batch would need, said for the notice (derived as size first would)."""
-    n = s.concurrency or 1
-    try:
-        d = sz.derive_block(dataclasses.replace(s, concurrency=min(n, sz.WIDTH_CAP)))
-    except sz.SizingRefusal as exc:
-        return str(exc)
-    mem = resources.memory_words(d.memory_gb) if d.memory_gb else "the node's memory"
-    return (f"{n} row(s) at once of {s.cores} CPU(s) would need a block of {d.cores} CPUs and {mem}"
-            + (f" and {d.gpus} GPU(s)" if d.gpus else "") + " — a different block, which needs the user's yes "
-            "(stop_endpoint, then run_batch with this size asks for it; or ensure_endpoint_up(cores=…, memory_gb=…))")
-
-
-def _is_derived(block: Any, derived: sz.DerivedBlock) -> bool:
-    """The terms are the derived block: a whole node where it is one, else its cores per node (a size the facility
-    refused leaves the terms on the block before it) — the cores asked, where its memory raised them to its per-core
-    share (`BlockTerms.cores_asked`: the Anvil live test of 2026-11-10)."""
-    if block is None:
-        return False
-    if derived.whole_node:
-        return block.whole_node is True
-    asked = block.cores_asked if block.cores_asked is not None else block.cores_per_node
-    return asked == derived.cores
+                       sizing=sz.model_of(sizing, missing=missing), notice=f"{lead}{reason}. {_HOW_TO_SIZE}")
 
 
 def _multi_node(rt: ShapeRuntime, measure: sz.BlockMeasure | None) -> str | None:
@@ -645,7 +533,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         row_engine.wrapper_code()   # the row wrapper's file: missing, refused here, before a record or a block
     except (ValueError, RuntimeError) as exc:
         return refused(str(exc))
-    if (why := _sizing_args(cores, memory_gb, gpus, concurrency, True if pin is None else pin, pilot)) is not None:
+    if (why := sz.args_why_not(cores, memory_gb, gpus, concurrency, True if pin is None else pin, pilot)) is not None:
         return refused(why)
     if campaign_id is not None:   # batch phase 3a: the rows go to the campaign's own pool (hpc_bridge.pool)
         from . import pool
@@ -665,7 +553,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                                    ("concurrency", concurrency), ("pin", pin)) if v is not None}
         return await _resume(app, batch_id, ensure_up=ensure_up, confirm_spend=confirm_spend, resize=named or None)
     pin = True if pin is None else pin
-    asked = _asked(cores, memory_gb, gpus, concurrency, pin)
+    asked = sz.asked_size(cores, memory_gb, gpus, concurrency, pin)
     try:
         command, rows, wall, _names = row_engine.validate(command, rows, task_walltime_s)
     except row_engine.BatchRefusal as exc:
@@ -681,15 +569,15 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     if not approved and not pilot:
         # SIZE FIRST, the sbatch way: with no block, its size comes from the rows, before any spend question
         shape_ = _partition_shape(app)
-        fixed = _fixed_workers(app)
+        fixed = fixed_workers(app)
         if asked is None:
             return _needs_sizing(rows=len(rows), missing=["cores", "memory_gb", "concurrency"],
                                  reason="no block is confirmed yet, and its size comes from the rows",
-                                 facts=facts_of(None, shape_, workers_fixed=fixed))
+                                 facts=sz.facts_of(None, shape_, workers_fixed=fixed))
         if not asked.concurrency:
             return _needs_sizing(rows=len(rows), missing=["concurrency"], sizing=asked,
                                  reason="a block derived from the rows needs a concurrency: how many rows at once",
-                                 facts=facts_of(None, shape_, workers_fixed=fixed))
+                                 facts=sz.facts_of(None, shape_, workers_fixed=fixed))
         try:
             derived = sz.derive_block(asked, shape=shape_, workers_fixed=fixed,
                                       whole_gb=facility_caps(app).whole_gb_memory)
@@ -702,7 +590,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     unseen = derived is not None and confirm_spend and _quote_key(app, derived) not in app.batch_quoted
     st = await ensure_up(app, confirm_spend and not unseen, size=derived)
     if (derived is not None and st.status in ("needs_confirmation", "needs_account")
-            and not _is_derived(st.block, derived)):
+            and not sz.is_derived(st.block, derived)):
         # the facility would not take the derived size (a partition's caps, a facility template that renders none
         # of it): its own refusal, never a spend question about another block — nor one the yes could not answer
         return refused("the block derived from the rows cannot be asked for here", notice=st.notice)
@@ -717,8 +605,8 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
             if out.block is not None:
                 out.block.derived_from = words
                 app.batch_quoted.add(_quote_key(app, derived))   # these terms are now shown: the next yes starts them
-            fixed = _fixed_workers(app)
-            out.sizing = _sizing_model(asked, derived=True)
+            fixed = fixed_workers(app)
+            out.sizing = sz.model_of(asked, derived=True)
             out.sizing.slots = asked.concurrency
             mem = resources.memory_words(derived.memory_gb) if derived.memory_gb else "the node's memory"
             unsaid = (" This yes was for a block no answer had shown yet, so nothing started: these are its terms — "
@@ -769,7 +657,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
             return _needs_sizing(rows=len(rows), missing=["cores", "gpus", "memory_gb"],
                                  reason=f"this block has {len(measure.gpu_ids)} GPU(s): say how many each row takes "
                                         "(gpus=0 for none), and its cores and memory",
-                                 facts=facts_of(measure, workers_fixed=_fixed_workers(app)))
+                                 facts=sz.facts_of(measure, workers_fixed=fixed_workers(app)))
         sized = sz.Sizing(cores=1, pin=pin)
         defaulted = ["cores", "memory_gb", "concurrency"]
     elif asked is None:
@@ -784,15 +672,15 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
         # block with fewer GPUs sat `admitting`, silent)
         f = sz.fit(measure, dataclasses.replace(asked, concurrency=None))
         if f.why_not:
-            return refused(f.why_not, notice=_would_need(asked))
+            return refused(f.why_not, notice=sz.would_need(asked))
     if measure is not None and not pilot:
         f = sz.fit(measure, sized)
         if f.why_not:
-            return refused(f.why_not, notice=_would_need(sized))
+            return refused(f.why_not, notice=sz.would_need(sized))
         memory_mb = f.memory_mb
         if sized.concurrency and f.slots < sized.concurrency:
             capped = (f" At most {f.slots} at once fit this block (bound by its {f.bound_by}), not the "
-                      f"{sized.concurrency} asked: {_would_need(sized)}.")
+                      f"{sized.concurrency} asked: {sz.would_need(sized)}.")
     bid = new_id()
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
     if not row_engine.RESULTS_DIR_RE.match(row_engine.batch_dir(rd, bid)):
@@ -894,7 +782,7 @@ def _rederive(app: AppCtx, b: dict[str, Any], pre: ShapeRuntime | None) -> tuple
                   memory_mb=None if "memory_gb" in defaulted else base.get("memory_mb"),
                   gpus=int(base.get("gpus") or 0), concurrency=int(base["concurrency"]), pin=bool(b.get("pin", 1)))
     try:
-        return sz.derive_block(s, shape=_partition_shape(app), workers_fixed=_fixed_workers(app),
+        return sz.derive_block(s, shape=_partition_shape(app), workers_fixed=fixed_workers(app),
                                whole_gb=facility_caps(app).whole_gb_memory), s
     except sz.SizingRefusal:
         return None
@@ -996,7 +884,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
                 return refused(why, bid=bid, notice=_MULTI_NODE_NOTE)
             f = sz.fit(m, merged)
             if f.why_not:
-                return refused(f.why_not, bid=bid, notice=_would_need(merged))
+                return refused(f.why_not, bid=bid, notice=sz.would_need(merged))
         led.update_batch(bid, cores=merged.cores, memory_mb=merged.memory_mb, gpus=merged.gpus,
                          concurrency=merged.concurrency, pin=int(merged.pin), sized=1, pilot=0, proposal=None,
                          pilot_saved=None, size_owed=0,
@@ -1043,7 +931,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         # showed (review round 1: after a restart, a new size and the yes in one call had started a 65-CPU block
         # nobody saw) — a yes for another, or for none shown, is answered with the terms
         st0 = await ensure_up(app, False, size=derived)
-        if st0.block is None or not _is_derived(st0.block, derived):
+        if st0.block is None or not sz.is_derived(st0.block, derived):
             return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
                             notice=st0.notice)
         app.batch_quoted.add(_quote_key(app, derived))
@@ -1068,7 +956,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         # the new block, given knowing the old one is gone — the first call to find the reap was the batch's
         pre.reap.told = True
     st = await ensure_up(app, confirm_spend, size=derived)
-    if derived is not None and st.status in ("needs_confirmation", "needs_account") and not _is_derived(st.block,
+    if derived is not None and st.status in ("needs_confirmation", "needs_account") and not sz.is_derived(st.block,
                                                                                                        derived):
         return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
                         notice=st.notice)
@@ -1774,7 +1662,7 @@ def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
                          gpus=int(saved.get("gpus") or 0), pin=bool(b.get("pin", 1)))
         if (f := sz.fit(measure, user)).why_not:   # the rows the pilot sizes cannot fit this block at all
             _restore_pilot(led, bid, saved)
-            pause_sizing(app, bid, f"{f.why_not}: {_would_need(user)}")
+            pause_sizing(app, bid, f"{f.why_not}: {sz.would_need(user)}")
             return None
         tasks = led.tasks(bid)
         # run = out or settled; a row sent back (a busy slot, a reap's requeue) runs again (review F5a)
@@ -1804,7 +1692,7 @@ def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
                       concurrency=b.get("concurrency"), pin=bool(b.get("pin", 1)))
     f = sz.fit(measure, sized)
     if f.why_not:
-        pause_sizing(app, bid, f"{f.why_not}: {_would_need(sized)}; or size the rows to fit it: "
+        pause_sizing(app, bid, f"{f.why_not}: {sz.would_need(sized)}; or size the rows to fit it: "
                                f"{_resize_call(bid, sized.gpus)}")
         return None
     if sized.memory_mb is None and f.memory_mb:
@@ -2843,7 +2731,7 @@ def _sizing_of(app: AppCtx, run: _Run | None, b: dict[str, Any]) -> BatchSizing 
                   concurrency=b.get("concurrency"), pin=bool(b.get("pin", 1)))
     m = measure_of(app, run.rt if run is not None else app.shapes.get("compute"), run)
     f = sz.fit(m, s) if m is not None else None
-    return _sizing_model(s, f=f if f is not None and not f.why_not else None,
+    return sz.model_of(s, f=f if f is not None and not f.why_not else None,
                          defaulted=json.loads(b.get("sizing_defaulted") or "[]"))
 
 
