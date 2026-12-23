@@ -363,6 +363,32 @@ def test_a_launch_on_a_machine_with_no_venv_starts_nothing_and_names_both_archit
 
 
 @needs_bash
+@pytest.mark.parametrize("sh", ["/bin/dash", str(BASH)], ids=["dash", "bash"])
+def test_two_ranks_of_a_job_on_one_host_each_leave_their_own_refusal(tmp_path, sh):
+    """A record's name carries the node index (`--node`) where the launch names one, so neither rank writes over the
+    other's: the server reads both (`swarm_nodes.REFUSED`), and a launch with no index."""
+    from hpc_bridge import node_install, swarm_nodes
+
+    if not shutil.which(sh):
+        pytest.skip(f"needs {sh}")
+    home, stubs = _home(tmp_path)
+    node_home.stage(home)
+    node_home.uname_stub(stubs, "x86_64")
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    node_home.uname_stub(stubs, "aarch64")
+    job = tmp_path / "a job"
+    job.mkdir()
+    cp, host = node_home.root(home), os.uname().nodename
+    for rank in ("--node 1", "--node 2", ""):
+        p = _sh(f'{sh} "{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" {rank}', home, stubs, str(job))
+        assert p.returncode == node_install.NO_VENV_EXIT, p
+    records = {f.name: json.loads(f.read_text()) for f in job.glob(swarm_nodes.REFUSED)}
+    assert {name: r["node"] for name, r in records.items()} == {
+        f"refused.{host}.1.json": 1, f"refused.{host}.2.json": 2, f"refused.{host}.json": None}
+    assert all(node_install.refusal(r) for r in records.values()) and len(list(job.iterdir())) == 3
+
+
+@needs_bash
 def test_a_launch_where_the_venvs_python_is_not_on_this_node_says_so_not_that_the_home_has_no_venv(tmp_path):
     """The venv for this architecture was built with a Python the login node has and this node does not (`bin/python`
     points to nothing here): its own reason, and which of the job's nodes it was (`--node`)."""

@@ -307,8 +307,12 @@ async def test_a_swarm_whose_nodes_have_no_venv_closes_with_both_architectures_n
                        env={**w.login.env(), "PBS_JOBID": f"{job['id']}.pbsserver", "PBS_NODEFILE": str(nodefile)})
     assert p.returncode == node_install.NO_VENV_EXIT, (p.returncode, p.stderr[-400:])   # the job ends: nothing bills on
     assert not (w.home / "counterparts.started").exists()                      # no other venv's python was tried
-    said = [json.loads(f.read_text()) for f in script.parent.glob("refused.*.json")]
-    assert said and all((r["refused"], r["machine"], r["built"]) == ("no_venv", node_home.ARCH, node_home.OTHER)
+    till = time.monotonic() + 20                                               # (node 0 ends the job; the others are nohup'd)
+    while len(left := list(script.parent.glob(swarm_nodes.REFUSED))) < len(HOSTS) and time.monotonic() < till:
+        time.sleep(0.05)
+    said = [json.loads(f.read_text()) for f in left]
+    assert sorted(r["node"] for r in said) == list(range(len(HOSTS)))          # (here all of them run on one host)
+    assert all((r["refused"], r["machine"], r["built"]) == ("no_venv", node_home.ARCH, node_home.OTHER)
                         for r in said), said
     w.sched.set(str(job["id"]), state="FAILED", start_time=w.clock.t, end_time=w.clock.t + 2)
     w.clock.advance(60)
@@ -322,7 +326,7 @@ def _refused(w, node: int) -> None:
     """The record `node-python` leaves in the job's directory where the home has no venv for the node (what it writes:
     tests/test_node_roles.py)."""
     said = {"refused": "no_venv", "host": HOSTS[node], "machine": node_home.ARCH, "built": node_home.OTHER, "node": node}
-    (Path(swarm_job(w)["script_path"]).parent / f"refused.{HOSTS[node]}.json").write_text(json.dumps(said) + "\n")
+    (Path(swarm_job(w)["script_path"]).parent / f"refused.{HOSTS[node]}.{node}.json").write_text(json.dumps(said) + "\n")
 
 
 async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_billed_with_its_job(tmp_path,
