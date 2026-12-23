@@ -326,9 +326,10 @@ async def _asked(world, *, fate: dict | None = None):  # noqa: F811
 
 
 def _sent_check(runner) -> Future:
-    """The check `runner` sent, as the SDK holds it: registered, and no worker has answered it."""
+    """The check `runner` sent, as the SDK holds it: registered, and no worker has answered it. It keeps its task id:
+    the record on disk may name it already, and one check under two ids is two checks to a stop, one of them queued."""
     fut = Future()
-    fut.task_id = "0c0c0c0c-0000-4000-8000-000000000001"
+    fut.task_id = runner.checks[-1].task_id
     client = SimpleNamespace(get_task=runner.lookup)
     runner.sent_checks = lambda: [] if fut.done() else [(fut, client, time.time() - 60)]
     return fut
