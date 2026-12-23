@@ -567,12 +567,13 @@ class DroppedConfigError(RuntimeError):
 @dataclass
 class SentCheck:
     """A task of ours sent to a COMPUTE user endpoint that has not been seen to finish — #24's evidence: a check
-    (canary) no worker has answered, or a command whose result the client lost (its future failed on the client's side
-    alone, e.g. the SDK's result watcher quitting, while the task lives on). While it is queued the endpoint can start a
-    block to run it: after a stop cancelled one, parsl submits another for a task still outstanding (live 2026-10-16,
-    `queued_check_relaunch`). So a stop answers `down` only once every one has resolved (warmth._check_states). Kept
-    past its runner's close and the shape's drop, per endpoint, in `AppCtx.sent_checks`, and on disk by task id
-    (state.SentCheckStore), so a restarted server still sees it."""
+    (canary) no worker has answered, a command whose result the client lost (its future failed on the client's side
+    alone, e.g. the SDK's result watcher quitting, while the task lives on), or a batch row settled on the scheduler's
+    word that its block ended, which parsl counts until it gives that block up. While it is queued the endpoint can
+    start a block to run it: after a stop cancelled one, parsl submits another for a task still outstanding (live
+    2026-10-16, `queued_check_relaunch`). So a stop answers `down` only once every one has resolved
+    (warmth._check_states). Kept past its runner's close and the shape's drop, per endpoint, in `AppCtx.sent_checks`,
+    and on disk by task id (state.SentCheckStore), so a restarted server still sees it."""
 
     future: Any                  # the SDK's future (`task_id` once registered); None: read back from disk
     client: Any = None           # the SDK Client that looks it up (get_task / get_batch_result); None: any of ours
@@ -580,9 +581,10 @@ class SentCheck:
     dead: DeadPilot | None = None  # a pilot that died before it ran this check, to name
     task_id: str | None = None   # as registered (the future's, or the one read back from disk)
     sent_at: float = 0.0         # when it was sent (wall clock, time.time())
-    what: Literal["check", "command"] = "check"
+    what: Literal["check", "command", "row"] = "check"
     # a command's: past this (wall clock: its ceiling — it is killed at its walltime once running — plus the grace a
-    # queued one gets) it can no longer make a stop refuse; None: unknown, or a check
+    # queued one gets) it can no longer make a stop refuse; a batch row's: past this a stop no longer waits for it
+    # (batch.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
     ceiling_at: float | None = None
     # the key of its row on disk when it has no task id (read back from a record: the submit's row, written before the
     # service answered with an id)

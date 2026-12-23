@@ -311,8 +311,9 @@ class _Unreadable(Exception):
 
 class SentCheckStore:
     """The tasks of ours an SSH endpoint's compute user endpoints may still hold (#24's evidence: a check no worker has
-    answered, or a command whose result the client lost), by task id, so a server that restarts — Claude Code relaunched
-    — still sees them: a new process bound to the same endpoint must not answer a stop `down` while one is queued.
+    answered, a command whose result the client lost, or a batch row whose block ended), by task id, so a server that
+    restarts — Claude Code relaunched — still sees them: a new process bound to the same endpoint must not answer a
+    stop `down` while one is queued.
     One small file per endpoint, `~/.hpc-bridge/sent-checks/<endpoint id>.json`, 0600, holding only
     `{task_id, no_id, partition, account, sent_at, what, ceiling_at, block, taken_at}` rows (`block`: a check's
     block-request number, by which a stop finds its user endpoint on the login node; `taken_at`: when its task id was

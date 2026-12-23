@@ -57,6 +57,7 @@ from .notices.phrases import (
     _idle_window_text,
     _scheduler_cmds,
     _skipped_end,
+    _wall_clock,
 )
 from .notices.stop import (
     _check_pending_notice,
@@ -908,7 +909,8 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # check up (bad state) within one scheduler status poll: worth waiting for, so one call usually ends `down`. An
         # endpoint of an earlier plugin keeps one user endpoint, where a cancel is followed by another block instead.
         fresh = facility_uep(app).fresh_ueps
-        wait = config.stop_check_wait_s() if fresh else 0.0
+        # A batch row whose block ended is given up on either (parsl gives the block's manager up, S8).
+        wait = config.stop_check_wait_s() if fresh or any(c.what == "row" for c in checks) else 0.0
         # an earlier scheduler command of ours already occupying the internal login session (the cancel would wait)
         internal_before = app.login_channel.busy(app)
     finally:
@@ -979,7 +981,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         return _draining(app, eid, _unconfirmed_notice("came_up", detail=detail))
     pending = [c for c, st in zip(checks, states, strict=True) if st in ("pending", "unknown")] + late
     unknown = "unknown" in states
-    gave_up = [c for c, st in zip(checks, states, strict=True) if st == "failed"]
+    gave_up = [c for c, st in zip(checks, states, strict=True) if st == "failed" and c.what != "row"]
     lost = [(c, ev.uep or "", ev.bad_at or "") for c, st in zip(checks, states, strict=True)
             if st == "lost" and (ev := evidence.get(warmth._check_key(c))) is not None]
     if confirmed and not pending and store_problem:  # fail closed: a task we cannot see may still be queued
@@ -1094,6 +1096,11 @@ _UNCONFIRMED: dict[str, str] = {
                        "it is offline. If the endpoint comes back first, a stop cancels what it finds and looks "
                        "again, and the user can find such a block with `{listing}` and end it by its job id with "
                        "`{cancel}`, in their own terminal on the facility."),
+    # the same, and only batch rows whose block ended are left: they end by themselves, so no teardown is advised
+    "offline_rows": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
+                     "dispatched through it (ORPHANED), and {what} may still count there, which can start a block to "
+                     "run {it} until {until} at the latest.{job} Call stop_endpoint again after {until}; "
+                     "connect_facility stands the endpoint up afresh."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
@@ -1282,13 +1289,16 @@ async def _release_until_settled(app: AppCtx, eid: str, checks: list[SentCheck],
                                  deadline: float, *, fresh: bool = False) -> _Settled:
     """Release this endpoint's blocks, and — for up to `wait_s` while a task of ours is still queued — release again
     and look again every `_SETTLE_STEP_S`: a pilot that lands is cancelled, and a fresh user endpoint whose first pilot
-    was cancelled (or died) gives our check up. A check that RAN meanwhile ran on a block that came up for it: one more
-    release cancels that block. Everything — releases and lookups — within the call's `deadline`."""
+    was cancelled (or died) gives our check up. A check that RAN meanwhile ran on a block that came up for it, and a
+    batch row whose block had ended may have had one started just before it was given up: one more release cancels that
+    block. Everything — releases and lookups — within the call's `deadline`."""
     run_login = commands._login_runner(app)
     wait_until = min(time.monotonic() + wait_s, deadline - _SETTLE_RESERVE_S)
     cancelled: list[str] = []
     ran = False
     released_at: float | None = None
+    rows = {warmth._check_key(c) for c in checks if c.what == "row" and not warmth._locally_resolved(c)
+            and warmth._check_key(c) not in app.resolved_checks}   # still counted when the first release begins
     while True:
         began = time.monotonic()
         confirmed, detail = await _bounded_release(app, eid, run_login, deadline)
@@ -1298,11 +1308,13 @@ async def _release_until_settled(app: AppCtx, eid: str, checks: list[SentCheck],
         states = await warmth._check_states(checks, _lookup_client(app),
                                             min(warmth._LOOKUP_TIMEOUT_S, deadline - time.monotonic()),
                                             known=app.resolved_checks, drop_no_id=fresh)
-        ran = ran or "ok" in states
+        ran = ran or any(st == "ok" and c.what != "row" for c, st in zip(checks, states, strict=True))
         if not confirmed or not any(st in ("pending", "unknown") for st in states) or time.monotonic() >= wait_until:
             break
         await _sleep(min(_SETTLE_STEP_S, max(0.0, wait_until - time.monotonic())))
-    if ran and confirmed:  # a block came up for a check during the stop: it ran it, and is cancelled now
+    given_up = any(st not in ("pending", "unknown") and warmth._check_key(c) in rows
+                   for c, st in zip(checks, states, strict=True))
+    if (ran or given_up) and confirmed:  # a block came up for a check during the stop, or may have for a row
         began = time.monotonic()
         confirmed, detail = await _bounded_release(app, eid, run_login, deadline)
         if confirmed:
@@ -1400,6 +1412,7 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
                       "— so a check of an earlier session may still be queued there")
     if (unknown_batch := batch.unknown_note(app)) is not None:
         queued.append(unknown_batch)
+    rows_only = len(queued) == 1 and bool(pending) and all(c.what == "row" for c in pending)
     if not queued:
         return EndpointStatus(
             status="down", block_state="cold", endpoint_id=eid,
@@ -1412,7 +1425,10 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
     on_record = (f" The block hpc-bridge started there before, job {job}, may still be listed: the user checks it with "
                  f"`{check.format(job=job)}` and ends it with `{cancel.format(job=job)}` in their own terminal on the "
                  "facility." if job else "")
+    until = max((c.ceiling_at or 0.0 for c in pending), default=0.0)
     st = _draining(app, eid, _unconfirmed_notice(
+        "offline_rows", what=what, it="them" if plural else "it", until=_wall_clock(until), job=on_record)
+        if rows_only and until else _unconfirmed_notice(
         "offline_queued", what="; and ".join(queued),
         it="them" if plural or len(queued) > 1 or unknown_batch is not None else "it", job=on_record,
         listing=by_user.format(user="$USER"), cancel=cancel.format(job="<job>")))

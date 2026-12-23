@@ -1924,9 +1924,16 @@ def _check_key(c: SentCheck) -> str:
 # the same pid), so another process's never collides with this one's.
 _OWN_NO_ID = f"no-id-{secrets.token_hex(6)}-"
 
+def _counted_out(c: SentCheck) -> bool:
+    """A batch row past `SentCheck.ceiling_at`: parsl gives a dead manager's tasks up well before it, and a user
+    endpoint that ended with its block never reports their end, so a stop waits no longer, whatever the service says."""
+    return c.what == "row" and c.ceiling_at is not None and time.time() >= c.ceiling_at
+
 def _locally_resolved(c: SentCheck) -> bool:
     """Known resolved without asking the service: a worker answered it, the service failed it (TaskExecutionFailed is
-    the service's own verdict), or it was certainly never sent."""
+    the service's own verdict), it was certainly never sent, or its time is over (`_counted_out`)."""
+    if _counted_out(c):
+        return True
     f = c.future
     if f is None or not f.done():
         return False
@@ -2006,8 +2013,9 @@ def _persist_checks(app: AppCtx, eid: str) -> None:
     rows: dict[str, dict] = {}
     for c in [*app.sent_checks.get(eid, []), *current, *inflight]:
         key = _check_key(c)
-        if c.future is None or _locally_resolved(c) or key in app.resolved_checks:
-            continue  # (one read back from the record is on it already: the process that sent it removes it)
+        if (c.future is None and c.what != "row") or _locally_resolved(c) or key in app.resolved_checks:
+            continue  # (one read back from the record is on it already: the process that sent it removes it; a batch
+            # row may have no future and be on no record: one sent before a restart, or whose result watcher quit)
         # a task with no id yet (just submitted, or a submit that may have been taken) is written too, under a key of
         # its own: a server that restarts reads it as unknown (fail closed) — replaced by its id once the SDK has one
         rows[key] = {"task_id": key, "no_id": c.tid is None, "partition": c.terms[0], "account": c.terms[1],
@@ -2358,7 +2366,7 @@ def _row_check(row: dict) -> SentCheck:
                                          account if isinstance(account, str) else None),
                      task_id=None if no_id else row["task_id"], row_key=row["task_id"] if no_id else None,
                      sent_at=_row_number(row.get("sent_at")) or 0.0,
-                     what="command" if row.get("what") == "command" else "check",
+                     what="command" if row.get("what") == "command" else "row" if row.get("what") == "row" else "check",
                      ceiling_at=_row_number(row.get("ceiling_at")), block=_block_number(row.get("block")),
                      taken_at=_row_number(row.get("taken_at")))
 
@@ -2380,7 +2388,8 @@ def _unresolved_count(app: AppCtx, eid: str | None, disk: tuple[list[dict], str 
     rows, problem = disk
     return (sum(1 for c in kept if not _locally_resolved(c) and _check_key(c) not in app.resolved_checks)
             + (1 if problem else 0)
-            + sum(1 for row in rows if row["task_id"] not in known and row["task_id"] not in app.resolved_checks))
+            + sum(1 for row in rows if row["task_id"] not in known and row["task_id"] not in app.resolved_checks
+                  and not _counted_out(_row_check(row))))
 
 def _keep_lost_command(app: AppCtx, shape: str, rt: ShapeRuntime | None, fut: Any, client: Any, *,
                        ceiling_s: float | None = None, sent_at: float | None = None) -> None:
@@ -2426,6 +2435,8 @@ _DROPPED_NO_ID: set[int] = set()
 def _local_state(c: SentCheck, now: float, *, drop_no_id: bool = True) -> CheckState | None:
     """What a task's own future says, or None when the service must be asked (by task id). `drop_no_id`: an id-less task
     whose submit may have been taken is dropped after `_NO_ID_BOUND_S` (a fresh-user-endpoint endpoint only)."""
+    if _counted_out(c):
+        return "failed"
     f = c.future
     if f is not None and f.done() and not f.cancelled():
         exc = f.exception()

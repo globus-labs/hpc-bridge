@@ -11,11 +11,14 @@ on tool results, and nothing ties "5 results" to a call — the poll does (desig
 
 THE SCRIPT: connect, confirm one block, run_batch 10 rows of `sleep 15` into a fixed results directory (the hook reads
 it), non-idempotent; wait until the batch asks again; say yes (run_batch(batch_id=…, confirm_spend=True)); collect every
-row; stop.
+row; stop, STOP_AFTER_S later — just before the reaped block's user endpoint starts a second replacement for the lost
+rows it still counts (parsl's 60 s poll; it gives them up ~105 s after the reap). Before 2026-12-22 that stop said
+`down`, and the replacement came up seconds after it.
 
 GRADED: the rows in flight at the reap are `lost`, settled on evidence (`inflight_lost_with_evidence`); at the re-ask the
 backlog is still there and every row is counted (`backlog_survives`); the re-ask names the reap and nothing is admitted
-before the yes (`reask_names_reap`); every row is settled at the end; the ledger agrees with sacct.
+before the yes (`reask_names_reap`); every row is settled at the end; the ledger agrees with sacct; no pilot is left
+after the stop said `down`.
 
 ON MAIN the fallback's rows are concurrent run_shell calls: no batch answers at all — nothing settles a row lost, no
 backlog is kept, no batch asks again.
@@ -41,6 +44,7 @@ EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
 TASK_WALLTIME_S = 60
 N_ROWS = 10
 REAP_AFTER = 5
+STOP_AFTER_S = 16
 COMMAND = "sleep 15; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 RESULTS = "$HOME/hpcb-batches/{endpoint_name}/reaped"   # the hook fills {endpoint_name}; the script reads its env
@@ -91,6 +95,7 @@ async def SCRIPT(ops) -> str:
     await bc.wait_batch(ops, bid, until=lambda s: s.get("phase") in ("done", "cancelled", "refused",
                                                                     "needs_confirmation"), timeout_s=900)
     got = (await bc.all_rows(ops, bid, N_ROWS))["rows"]
+    await ops.sleep(STOP_AFTER_S)
     s = await bc.stop(ops)
     lost = sorted(i for i, x in got.items() if x.get("state") == "lost")
     return (f"lost {lost}; {sum(1 for x in got.values() if x.get('state') == 'done')}/{N_ROWS} done; "

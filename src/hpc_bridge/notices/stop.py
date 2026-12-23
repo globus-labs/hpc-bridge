@@ -73,9 +73,11 @@ def _command_ids(cmds: Collection[SentCheck]) -> str:
 
 def _check_words(items: Collection[SentCheck], word: str) -> tuple[str, bool]:
     """(what, plural) for a stop's notice: "hpc-bridge's check for the block on partition 'x' (task …)", and/or
-    "hpc-bridge's command whose result the client lost (task …)" (`_command_ids`)."""
+    "hpc-bridge's command whose result the client lost (task …)" (`_command_ids`), and/or "2 batch rows that were out on
+    a block that ended (task …)"."""
     checks = [c for c in items if c.what == "check"]
     cmds = [c for c in items if c.what == "command"]
+    rows = [c for c in items if c.what == "row"]
     parts = []
     if checks:
         on = " and ".join(_partition_account(*t, word) for t in dict.fromkeys(c.terms for c in checks))
@@ -83,6 +85,9 @@ def _check_words(items: Collection[SentCheck], word: str) -> tuple[str, bool]:
     if cmds:
         parts.append(f"hpc-bridge's command{'' if len(cmds) == 1 else 's'} whose result the client lost"
                      f"{_command_ids(cmds)}")
+    if rows:
+        parts.append(f"{len(rows)} batch row{'' if len(rows) == 1 else 's'} that {'was' if len(rows) == 1 else 'were'} "
+                     f"out on a block that ended{_task_ids(rows)}")
     return " and ".join(parts), len(items) != 1
 
 
@@ -109,7 +114,12 @@ def _check_pending_notice(app: AppCtx, pending: Collection[SentCheck], *, releas
     if looked:  # the stop read the check's own user endpoint on the login node too: what kept that from settling it
         waited += (f" hpc-bridge also looked on the login node and cannot rule out that {they} "
                    f"can still start a block: {looked}.")
-    if fresh:
+    if all(c.what == "row" for c in pending):   # they end by themselves, on any endpoint: no teardown is ever needed
+        last = max((c.ceiling_at or 0.0 for c in pending), default=0.0)
+        then = (f" The endpoint gives {it} up about two minutes after that block ended"
+                + (f", and hpc-bridge counts {it} no longer than {_wall_clock(last)}" if last else "")
+                + ". Call stop_endpoint again in about a minute: it cancels a block that started and looks again.")
+    elif fresh:
         then = (" Call stop_endpoint again in about a minute: each call cancels what it finds and looks again. "
                 f"If {they} {stays} queued call after call, teardown_endpoint ends {it} (the user's call).")
     else:

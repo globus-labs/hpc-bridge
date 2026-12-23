@@ -189,6 +189,19 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   defines nor reads the name, or a name another module copied with `from … import`. Public tool names and fields are
   unchanged.
 
+### Fixed
+
+- **A stop soon after a block was cancelled from outside no longer says `down` too early** (vault `Modules/batch.md`,
+  `stopping.md`). When a block ends under a batch (an admin's scancel, a preemption), its rows out are settled `lost` on
+  the scheduler's word, but the endpoint counts them for about two minutes more and can start a billed block for them.
+  A stop in that window answered `down`, and such a block came up seconds later (it idled out by itself). Now the stop
+  waits for the Globus service's word on those rows, releasing whatever lands, and usually still ends `down` in one
+  call — about a minute longer than before, in that window only; otherwise it is `draining`, naming the rows and until
+  when they can count (five minutes at most). A server restarted in between sees them too, and a stop on an endpoint
+  that has gone offline says when to call again. Proof: `tests/test_batch_phase1.py` (four tests, each failing first)
+  and the scripted fake-cluster cell `batch_block_reaped_midrun`, whose stop now comes 16 s later, where the old code
+  failed.
+
 ## 0.1.39 — 2026-12-21 — the swarm, ledger and counterpart review fixes; Intel GPUs via xpu-smi; a sampler on every node; venv_dir; a flat 3 min charge allowance; commands past 128 KiB; a safer issue report
 
 Format change: `ShellOutcome.phase` gains `no_answer` (a swarm node's missed answer, `failed` before).

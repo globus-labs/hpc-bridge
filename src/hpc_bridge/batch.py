@@ -47,6 +47,7 @@ from .context import (
     AppCtx,
     Block,
     LetGoRow,
+    SentCheck,
     ShapeRuntime,
     _no_facility_bound,
     facility_caps,
@@ -2716,7 +2717,9 @@ def _presume(app: AppCtx, run: _Run) -> None:
             event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
 
 
-RELEASE_OLD_UEP_S = 300.0   # how long the reaped block's user endpoint is watched for a relaunched pilot
+# how long the reaped block's user endpoint is watched for a relaunched pilot, and its rows hold a stop
+# (`_keep_counted`)
+RELEASE_OLD_UEP_S = 300.0
 RELEASE_EVERY_S = 15.0
 
 
@@ -2834,6 +2837,25 @@ async def _evidence(app: AppCtx, run: _Run) -> None:
         await _evidence_for(app, run, job, keys, now)
 
 
+def _keep_counted(app: AppCtx, run: _Run, keys: list[tuple[int, int]], now: float) -> None:
+    """The tasks of rows about to be settled on their block's end go on the endpoint's evidence (`AppCtx.sent_checks`):
+    parsl counts a task out on a dead block until it gives the block's manager up (~105 s: S8), and each 60 s poll until
+    then can start a block for it — so a stop waits for the service's word on them, never for the rows' alone (fake
+    cluster 2026-12-22: `down`, and a block for them 10 s later). Nothing is awaited between this and the settling, so
+    no stop finds the rows settled and their tasks not kept."""
+    if app.state.endpoint_id is None or not facility_caps(app).can_cancel_blocks:
+        return
+    led, client = ledger_of(app), lookup_client(app, run)
+    kept = []
+    for key in keys:
+        fut, row = run.futures.get(key), led.task(run.batch_id, key[0]) or {}
+        tid = getattr(fut, "task_id", None) or row.get("task_id")
+        if fut is not None or tid:
+            kept.append(SentCheck(future=fut, client=client, task_id=str(tid) if tid else None, what="row",
+                                  sent_at=float(row.get("admitted_at") or now), ceiling_at=now + RELEASE_OLD_UEP_S))
+    warmth._keep_checks(app, app.state.endpoint_id, kept)
+
+
 async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, int]], now: float) -> None:
     led = ledger_of(app)
     q = shlex.quote(job)
@@ -2866,6 +2888,7 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
     if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == run.block_job:
         run.old_uep, run.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
         run.old_uep_hash = run.runner_hash or (uec_hash(rt) if rt is not None else None)
+    _keep_counted(app, run, keys, now)
     for key in keys:
         index, attempt = key
         _drop(run, key)
