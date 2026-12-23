@@ -11,6 +11,10 @@ counterpart (finding 2); a node reached over ssh started every command with HUP,
 These run REAL Academy (its own exchange server on 127.0.0.1: tests/test_exchange_cut.py's CuttingExchange) and the
 SHIPPED counterpart.py as a node runs it (`main()`), its constants lowered in the copy where a test says so. The guard's
 own reopening is also tested in this process, against a stand-in for Academy's listen. Synthetic ids only.
+
+Section (5), the consolidation's Stage 10b: the exchange refusing the node's credential (a 403), or the credential
+rewritten under it. The node waits for a newer one and runs again as the same agent, its commands untouched, as a
+steward does; its own clock ends it if none comes.
 """
 from __future__ import annotations
 
@@ -29,6 +33,7 @@ import pytest
 from aiohttp import web
 
 from tests.test_exchange_cut import CuttingExchange, _counterpart_home, _until
+from tests.test_steward_exchange import TapExchange, _credential, _events, _hash
 
 SWARM = "swm-0123456789ab"
 
@@ -54,11 +59,13 @@ class FlakyExchange(CuttingExchange):
 
 
 class Run:
-    """One shipped counterpart, started as its job script starts it (`launch`: what goes before its command line)."""
+    """One shipped counterpart, started as its job script starts it (`launch`: what goes before its command line).
+    `mailbox`: the swarm's; `cfg`: more of counterpart.json; `credential`: the one its facility home holds."""
 
     def __init__(self, tmp_path: Path, url: str, *, node: int = 0, dead_man_s: float = 900,
                  deadline: float | None = None, lower: dict[str, str] | None = None,
-                 launch: list[str] | None = None) -> None:
+                 launch: list[str] | None = None, mailbox: str | None = None, cfg: dict | None = None,
+                 credential: str | None = None) -> None:
         self.tmp_path, self.node = tmp_path, node
         self.detached = launch is not None   # its launch line returns at once (`nohup … &`): only its record says up
         self.home, self.job = _counterpart_home(tmp_path, url)
@@ -67,16 +74,25 @@ class Run:
         for a, b in (lower or {}).items():   # a constant this build may not have is left (the red run's build)
             text = text.replace(a, b)
         p.write_text(text)
+        (p.parent / "counterpart.json").write_text(json.dumps({"exchange": url, **(cfg or {})}))
+        if credential is not None:
+            _credential(self.home, credential)
         self.log_path = tmp_path / f"counterpart{node}.log"
         argv = [sys.executable, "-I", str(p), "--swarm", SWARM, "--job", f"job-made-up-{node}", "--node", str(node),
                 "--dir", str(self.job), "--dead-man-s", str(dead_man_s),
                 "--deadline", str(int(time.time()) + 3600 if deadline is None else deadline),
-                "--native", "9000001.made-up"] + (["--lead"] if node == 0 else [])
+                "--native", "9000001.made-up"] + (["--lead"] if node == 0 else []) + (
+                    ["--mailbox", mailbox] if mailbox else [])
         self.log = self.log_path.open("w")
         env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         self.proc = subprocess.Popen((launch or []) + argv, env=env, stdout=self.log, stderr=subprocess.STDOUT,
                                      cwd=str(self.job))
         self.clients: list = []
+
+    def rotate(self, tok: str) -> None:
+        """A newer credential in the facility home, as a rotation leaves it."""
+        t = time.time() + 1
+        os.utime(_credential(self.home, tok), (t, t))
 
     def text(self) -> str:
         return self.log_path.read_text()
@@ -426,7 +442,7 @@ async def test_an_outage_beginning_at_the_runtimes_start_never_ends_the_lead(tmp
 
 async def test_a_counterpart_whose_runtime_ends_unplanned_leaves_no_command_running(tmp_path):
     """A NON-lead (node 1) whose Runtime ends unplanned — here the exchange answers its listen with 404, the mailbox
-    gone; a credential refused or a loop that raises end it the same way — exited without its wind-down: the command it
+    gone; a loop that raises ends it the same way — exited without its wind-down: the command it
     started ran on with no lease and no counterpart (its output to /dev/null, under both launchers). Now its end is the
     dead-man switch's, at once: its commands, and what they detached, killed."""
     ex = FlakyExchange()
@@ -513,6 +529,322 @@ async def test_a_counterpart_started_by_the_ssh_launch_line_starts_commands_with
             os.kill(cp_pid, signal.SIGKILL)
         await run.close()
         await ex.stop()
+
+
+# ---- (5) the exchange refuses its credential, or the credential is rewritten (Stage 10b) ------------------------------
+
+REFUSED = "the exchange refused its credential"
+
+
+async def _started(run: Run, call, command: str) -> tuple[str, int]:
+    """`command` started on the node (its pid in a file it writes): its ticket and its pid."""
+    pidfile = run.tmp_path / "cmd.pid"
+    got = await call("run", {"session": "s1", "request": "r1", "command": f"echo $$ > {pidfile}; {command}"})
+    assert "ticket" in got, got
+    await _until(lambda: pidfile.exists() and pidfile.read_text().strip(), s=10, what="the command never started")
+    return str(got["ticket"]), int(pidfile.read_text())
+
+
+@pytest.mark.slow
+async def test_a_refused_credential_never_ends_the_node_and_a_newer_one_brings_it_back_as_the_same_agent(tmp_path):
+    """Its token refused with none newer in the file: the lead ended, its job and its command with it. Now the node
+    stays up and its command runs on; once a rotation puts a newer one there, it answers as the SAME agent, with the
+    command's ticket, its request and its samples' `seq` as they were."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-A"})
+    url = await ex.start()
+    reader = AcademyExchange(url, "reader")
+    box = await reader.new_mailbox()
+    run = Run(tmp_path, url, credential="tok-A", mailbox=box, cfg={"telemetry_s": 0.4},
+              lower={"TELEMETRY_MIN_S = 30.0": "TELEMETRY_MIN_S = 0.2"})
+    pid = None
+    try:
+        cp = await run.up()
+
+        async def call(name: str, args: dict | None = None) -> dict:
+            return await reader.call(cp, name, args or {}, timeout=20)
+
+        ticket, pid = await _started(run, call, "echo first; exec sleep 300")
+        before: list[dict] = []
+        while not any(e["kind"] == "sample" for e in before):
+            before += await _events(ex, reader, box)
+        ex.allowed = {"reader"}                                                  # refused, and none newer
+        ex.cut(cp)                                                               # its listen stream reopens: 403
+        await _until(lambda: REFUSED in run.text() or run.proc.poll() is not None, s=60, what="never refused")
+        await asyncio.sleep(2.5)
+        assert run.proc.poll() is None, f"the lead EXITED (rc {run.proc.returncode}): {run.tail()}"
+        assert _alive(pid)
+        beside = run.home / ".hpc-bridge" / "counterpart" / "credential.for"     # so the next one written replaces it
+        assert beside.read_text().strip() == "refused"
+        before += await _events(ex, reader, box)
+        run.rotate("tok-B")
+        ex.allowed = {"reader", "tok-B"}
+        await _until(lambda: f"agent {cp} goes on" in run.text(), s=30, what=f"it never went on: {run.tail()}")
+
+        status = await call("status")
+        assert (status["node"], status["sessions"], status["winding"]) == (0, {"s1": {"running": [ticket]}}, None)
+        polled = await call("poll", {"ticket": ticket, "wait_s": 0})
+        assert (polled["state"], polled["request"], polled["tail"].strip()) == ("running", "r1", "first"), polled
+        again = await call("run", {"session": "s1", "request": "r1", "command": "exit 9"})   # asked again: the same
+        assert again["ticket"] == ticket, again
+        assert _alive(pid) and json.loads(run.record.read_text())["counterpart"] == cp
+        after: list[dict] = []
+        while not any(e["kind"] == "sample" for e in after):
+            after += await _events(ex, reader, box)
+        assert {e["agent"] for e in before + after if e["kind"] == "sample"} == {cp}
+        assert (min(e["seq"] for e in after if e["kind"] == "sample")
+                > max(e["seq"] for e in before if e["kind"] == "sample"))
+    finally:
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        await run.close()
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await ex.stop()
+
+
+@pytest.mark.slow
+async def test_what_was_sent_to_a_refused_node_waits_in_its_mailbox_for_it(tmp_path):
+    """The refused run never closes its mailbox (Academy's default for an error), so the same agent runs again in it:
+    a call made meanwhile is answered once it is back. Here only its listen is refused, so a close would get through."""
+    ex = FlakyExchange()
+    url = await ex.start()
+    run = Run(tmp_path, url, credential="tok-A")
+    try:
+        cp = await run.up()
+        h = await run.handle(url, cp)
+        assert (await _call(h, "status"))["node"] == 0
+        ex.down = 403
+        ex.cut(cp)
+        await _until(lambda: REFUSED in run.text() or run.proc.poll() is not None, s=30, what="never refused")
+        ex.down = None
+        asked = asyncio.ensure_future(_call(h, "renew", s=40))
+        await asyncio.sleep(2.5)
+        assert run.proc.poll() is None and not asked.done(), run.tail()   # no newer credential: still waiting
+        run.rotate("tok-B")
+        assert "lease_until" in await asked, run.tail()
+    finally:
+        await run.close()
+        await ex.stop()
+
+
+@pytest.mark.slow
+async def test_a_node_refused_as_it_registers_registers_once_a_newer_credential_is_in(tmp_path):
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-B"})
+    url = await ex.start()
+    reader = AcademyExchange(url, "reader")
+    run = Run(tmp_path, url, credential="tok-A")
+    try:
+        await _until(lambda: REFUSED in run.text() or run.proc.poll() is not None, s=60, what="never refused")
+        await asyncio.sleep(2.5)
+        assert run.proc.poll() is None, f"the lead EXITED (rc {run.proc.returncode}): {run.tail()}"
+        assert not run.record.exists()                                           # not registered: nothing announced
+        run.rotate("tok-B")
+        cp = await run.up()
+        assert (await reader.call(cp, "status", {}, timeout=20))["node"] == 0
+    finally:
+        await run.close()
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await ex.stop()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("ends_by", ["dead-man switch", "deadline"])
+async def test_a_refused_node_no_newer_credential_reaches_ends_on_time_its_command_stopped_once(tmp_path, ends_by):
+    """It hears no renewal while it is refused, and its clock ticks on: its dead-man switch (or its deadline) ends it
+    as it ends any node, a TERM, the grace, then the kill. One clock: one TERM."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-A"})
+    url = await ex.start()
+    reader = AcademyExchange(url, "reader")
+    t0, ends_in = time.monotonic(), 10.0
+    run = Run(tmp_path, url, credential="tok-A", lower={"GRACE_S = 120.0 ": "GRACE_S = 2.0 "},
+              **({"dead_man_s": ends_in} if ends_by == "dead-man switch" else {"deadline": time.time() + ends_in}))
+    pid = None
+    try:
+        cp = await run.up()
+        terms = tmp_path / "terms"
+
+        async def call(name: str, args: dict | None = None) -> dict:
+            return await reader.call(cp, name, args or {}, timeout=20)
+
+        _, pid = await _started(run, call, f"trap 'echo term >> {terms}' TERM; while :; do sleep 0.1; done")
+        ex.allowed = {"reader"}
+        ex.cut(cp)
+        await _until(lambda: REFUSED in run.text() or run.proc.poll() is not None, s=8, what="never refused")
+        assert run.proc.poll() is None and _alive(pid), run.tail()
+        await _until(lambda: run.proc.poll() is not None, s=30, what=f"the refused node never ended: {run.tail()}")
+        took = time.monotonic() - t0
+        assert ends_in <= took < ends_in + 2.0 + 10.0, took
+        assert run.proc.returncode == 0 and terms.read_text().split() == ["term"], run.tail()
+        await _until(lambda: not _alive(pid), s=5, what="its command still runs")
+    finally:
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        await run.close()
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await ex.stop()
+
+
+@pytest.mark.slow
+async def test_a_node_refused_before_it_ever_registered_ends_at_its_dead_man_time_with_no_grace(tmp_path):
+    """It has no command to give a grace: it never holds its node past its dead-man time for one."""
+    ex = TapExchange(allowed=set())
+    url = await ex.start()
+    run = Run(tmp_path, url, credential="tok-A", dead_man_s=6)
+    try:
+        t0 = time.monotonic()
+        await _until(lambda: run.proc.poll() is not None, s=40, what=f"the node never gave up: {run.tail()}")
+        assert 5.0 <= time.monotonic() - t0 < 20 and run.proc.returncode == 0, run.tail()
+        assert REFUSED in run.text()
+    finally:
+        await run.close()
+        await ex.stop()
+
+
+@pytest.mark.slow
+async def test_a_credential_rewritten_under_a_running_node_is_used_with_no_new_run(tmp_path):
+    """A rotation before the old token lapses: the node reads the file again within CRED_POLL_S, so the 403 that the
+    old token then gets is answered with the new one (Academy's one retry), and the node never notices."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-A"})
+    url = await ex.start()
+    reader = AcademyExchange(url, "reader")
+    run = Run(tmp_path, url, credential="tok-A")
+    pid = None
+    try:
+        cp = await run.up()
+
+        async def call(name: str, args: dict | None = None) -> dict:
+            return await reader.call(cp, name, args or {}, timeout=20)
+
+        ticket, pid = await _started(run, call, "exec sleep 300")
+        run.rotate("tok-B")
+        await asyncio.sleep(3.0)                                                 # looked at every 2 s
+        ex.allowed = {"reader", "tok-B"}
+        revoked = time.time()
+        ex.cut(cp)
+        status = await call("status")
+        assert status["sessions"] == {"s1": {"running": [ticket]}}, status
+        assert run.proc.poll() is None and REFUSED not in run.text(), run.tail()
+        late = {(h, refused) for t, _, h, refused in ex.seen if t > revoked}
+        assert {(_hash("tok-A"), True), (_hash("tok-B"), False)} <= late, late
+        assert _alive(pid)
+    finally:
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        await run.close()
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await ex.stop()
+
+
+async def test_academys_heartbeat_of_a_swarm_node_is_started_again_after_an_outage(tmp_path):
+    """The steward's upkeep (hpc-bridge#343), the swarm role's too: Academy's heartbeat every 0.5 s and one retry here,
+    so two failed POSTs end its task as a long outage would."""
+    ex = TapExchange()
+    url = await ex.start()
+    run = Run(tmp_path, url, lower={"EXCHANGE_HB_S = 30.0": "EXCHANGE_HB_S = 0.5", "RETRIES = 6 ": "RETRIES = 1 "})
+    try:
+        cp = await run.up()
+        await _until(lambda: ex.hb_ok.get(cp, 0) >= 1, what="no heartbeat of Academy's")
+        ex.hb_cut[cp] = 2
+        await _until(lambda: ex.hb_cut[cp] == 0, what="the heartbeat never failed")
+        n = ex.hb_ok[cp]
+        await _until(lambda: ex.hb_ok[cp] > n, s=15, what="Academy's heartbeat never came back")
+        assert "started again (hpc-bridge#343)" in run.text() and run.proc.poll() is None
+    finally:
+        await run.close()
+        await ex.stop()
+
+
+async def test_on_the_hosted_exchange_a_node_with_no_credential_waits_for_one_and_never_logs_in(tmp_path):
+    """The hosted exchange (its address, in this copy, is the local one's) with no usable credential in the home: the
+    node made Academy start a Globus login, on a compute node, and ended. It waits for one, as a steward does."""
+    from hpc_bridge.exchange import AcademyExchange
+
+    ex = TapExchange(allowed={"reader", "tok-B"})
+    url = await ex.start()
+    reader = AcademyExchange(url, "reader")
+    hosted = "from academy.exchange.cloud import client as _c; _c.DEFAULT_EXCHANGE_URL = "
+    run = Run(tmp_path, url, lower={'if __name__ == "__main__":': f'{hosted}{url!r}\nif __name__ == "__main__":'})
+    try:
+        await _until(lambda: "no usable credential at" in run.text() or run.proc.poll() is not None, s=60,
+                     what="it said nothing")
+        assert run.proc.poll() is None, run.tail()
+        assert ex.seen == [], ex.seen                                            # nothing asked with no credential
+        run.rotate("tok-B")
+        cp = await run.up()
+        assert (await reader.call(cp, "status", {}, timeout=20))["node"] == 0
+    finally:
+        await run.close()
+        if reader._client is not None:
+            await asyncio.gather(asyncio.wait_for(reader._client.close(), 5), return_exceptions=True)
+        await ex.stop()
+
+
+def test_the_nodes_clock_ticks_until_the_node_stops_and_a_tick_that_raises_ends_it(monkeypatch):
+    """`keep_time` is the only thing that ticks a node: every second, whatever its agent is doing."""
+    from hpc_bridge import counterpart
+
+    ended: list[float] = []
+    monkeypatch.setattr(counterpart.time, "sleep", lambda s: None)
+    monkeypatch.setattr(counterpart, "exit_within", ended.append)
+
+    class Ticked:
+        def __init__(self, raises: bool) -> None:
+            self.ticks, self.stopped, self.raises = 0, False, raises
+
+        def tick(self) -> None:
+            self.ticks += 1
+            if self.raises:
+                raise OSError("made-up")
+            self.stopped = self.ticks == 3
+
+        def stop_now(self) -> None:
+            self.stopped = True
+
+    ok, bad = Ticked(False), Ticked(True)
+    counterpart.keep_time(ok)   # type: ignore[arg-type]
+    counterpart.keep_time(bad)   # type: ignore[arg-type]
+    assert (ok.ticks, bad.ticks, bad.stopped) == (3, 1, True)
+    assert ended == [counterpart.SHUTDOWN_S] * 2   # and then the process never outlasts its node by more
+
+
+async def test_only_a_heartbeat_task_that_died_of_an_error_is_started_again():
+    import types
+
+    from academy.exception import ForbiddenError, UnauthorizedError
+
+    from hpc_bridge import counterpart
+
+    async def ends(exc: BaseException | None = None) -> None:
+        if exc is not None:
+            raise exc
+
+    async def restarted(task: asyncio.Task | None) -> bool:
+        again: list[int] = []
+        if task is not None:
+            await asyncio.wait([task], timeout=0.05)
+        counterpart.keep_heartbeat(types.SimpleNamespace(_heartbeat_task=task, _start_heartbeat=lambda: again.append(1)))
+        return again == [1]
+
+    spawn = asyncio.ensure_future
+    assert await restarted(spawn(ends(_response_error(503)))) and await restarted(spawn(ends(OSError("made-up"))))
+    assert not await restarted(spawn(ends()))                                    # its mailbox closed: a clean end
+    assert not await restarted(spawn(ends(ForbiddenError("made-up"))))           # refused: the agent runs again
+    assert not await restarted(spawn(ends(UnauthorizedError("made-up"))))
+    going = spawn(asyncio.sleep(30))
+    assert not await restarted(going)
+    going.cancel()
+    assert not await restarted(going) and not await restarted(None)
 
 
 # ---- the guard's reopening, in this process (a stand-in for Academy's listen) ----------------------------------------
