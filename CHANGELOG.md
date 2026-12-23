@@ -80,6 +80,24 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   rotation writes the new login's at its next look. Without a new login, a token revoked early (more than 28 h left) is
   not replaced by the rotation: sign in again, or restart hpc-bridge, to replace it.
 - A swarm none of whose nodes could start (all `refused`) no longer makes hpc-bridge rebuild its exchange client.
+- **The node program can do what a personal block does** (consolidation Stage 10c, PR 2.2c, Gate C; vault
+  `Modules/counterpart.md`, "What a caller may ask for"). Groundwork for running personal compute on it: no tool uses
+  it yet, and a swarm's job script and answers are as before. A server may ask for each of these; an older node program
+  ignores a new argument of a call, and does not start with a new flag.
+  - A command may run in run_shell's own session, composed by the server (`run(wrapped=true)`,
+    `node_install.shell_command`): the same directory, environment and session env on either transport.
+  - Its stderr may be kept apart (`run(separate=true)`: `stderr_tail`, `stderr_truncated` in `poll`).
+  - Its full output may go to a file (`run(result=<path>)`: `result` in `poll`, with its size and sha256, or why it
+    could not be written), under the job's directory or the scratch root (`--scratch`), up to the last 4 MB of each
+    stream. `node_install.read_result` reads it back, checked, and sends nothing for a size no node program says.
+    `poll` alone answers the last 8,000 characters, which cut the result lines of a large campaign chunk. `open` says
+    that processes the command left in the background could still write when the file was made. Of two nodes that write
+    one path, the second is told `exists`. A node that takes no command (no shell, stopping) makes no directory for one.
+  - A job may give its allocation back once no command has run for a while (`--idle-s`). A process the node cannot read
+    counts as work, unless it is older than the node program. A job that ended for idleness has `"ended": "idle"` in
+    `counterparts/node0.json`, in its directory.
+  - A job on a share of a node reports only its own GPUs (`--no-whole-node`).
+  - A job of several nodes that one agent holds may have one shell, the lead's (`--lead-only`).
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.

@@ -33,6 +33,7 @@ import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -934,3 +935,243 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
     cmd = re.search(r'^__hpcb_cmd="(.*)"$', text, re.M).group(1)
     assert cmd.startswith("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm "), cmd
     assert "--role" not in text                                    # a missing role: the swarm's, as before
+
+
+def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None, scheduler: str = "pbs",
+                  options: str | None = None, nodes_per_agent: int = 1, **asked) -> str:
+    """A job's script as `swarm_sched.job_script` writes it, for a job of `nodes` nodes (its request: a swarm's own,
+    whole nodes, unless given; `options`: the facility's own scheduler directives)."""
+    from hpc_bridge import swarm, swarm_sched
+    from hpc_bridge.models import SwarmTerms
+
+    req = request or swarm._request_line(scheduler, nodes, "01:00:00", "workq", "MyProject")
+    terms = SwarmTerms(scheduler=scheduler, coordinator="agent-a", agents=nodes // nodes_per_agent, jobs=1,
+                       nodes_per_agent=nodes_per_agent, nodes_per_job=nodes, walltime="01:00:00", queue="workq",
+                       request=req, hours_per_agent=1, deadline_hours=1, cap=10, rate=1, worst_case=10)
+    app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler_options=options)),
+                          scratch_root=str(tmp_path / "scratch"))
+    row = {"id": "swm-0123456789ab", "terms": json.dumps(terms.model_dump(mode="json"))}
+    return swarm_sched.job_script(app, row, job_id="job-0123456789ab", envelope_id="env-0123456789ab",
+                                  mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9, **asked)
+
+
+def _node_args(script: str) -> list[str]:
+    """What a script adds to a swarm's node command, after the arguments every one has."""
+    cmd = re.search(r'^__hpcb_cmd="(.*)"$', script, re.M).group(1)
+    every = ("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm swm-0123456789ab --job job-0123456789ab "
+             "--dir '$__hpcb_dir' --dead-man-s 3600 --deadline 2000000000 "
+             "--mailbox 0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7 --native $__hpcb_job --scheduler ")
+    assert cmd.startswith(every), cmd
+    return cmd[len(every):].split()[1:]
+
+
+@pytest.mark.parametrize("nodes", [1, 3])
+@pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
+def test_a_swarms_nodes_are_asked_for_nothing_new(tmp_path, scheduler, nodes):
+    assert _node_args(_swarm_script(tmp_path, nodes=nodes, scheduler=scheduler)) == []
+
+
+def test_a_job_of_one_node_may_be_told_to_stop_once_idle_and_one_the_lead_does_not_run_alone_may_not(tmp_path):
+    from hpc_bridge import counterpart
+
+    args = _node_args(_swarm_script(tmp_path, idle_s=900))
+    assert args == ["--idle-s", "900"]
+    assert counterpart.parse_args([*SWARM_ARGV, *args])["idle_s"] == 900.0
+    with pytest.raises(ValueError, match="idle"):   # the lead cannot see that another node's agent has work
+        _swarm_script(tmp_path, nodes=2, idle_s=900)
+
+
+@pytest.mark.parametrize(("scheduler", "request_line", "options", "whole"), [
+    ("slurm", "sbatch --nodes=1 --exclusive --time=01:00:00", None, True),
+    ("slurm", "sbatch --nodes=1 --cpus-per-task=4 --mem=16G --time=01:00:00", None, False),
+    ("slurm", "sbatch --nodes=1 --cpus-per-task=4 --time=01:00:00", "#SBATCH --exclusive", True),
+    ("pbs", "qsub -l select=1 -l place=scatter:excl -l walltime=01:00:00", None, True),
+    ("pbs", "qsub -l select=1:ncpus=4 -l walltime=01:00:00", "#PBS -l filesystems=home", False),
+])
+def test_a_job_that_shares_its_nodes_says_so_to_its_node_programs(tmp_path, scheduler, request_line, options, whole):
+    """Read from the request the user confirmed (and the facility's own directives beside it), never asked for."""
+    from hpc_bridge import counterpart
+
+    args = _node_args(_swarm_script(tmp_path, scheduler=scheduler, request=request_line, options=options))
+    assert args == ([] if whole else ["--no-whole-node"])
+    assert counterpart.parse_args([*SWARM_ARGV, *args])["whole_node"] is whole
+
+
+# ---- one shell for a job of several nodes (--lead-only) ---------------------------------------------------------------
+
+def _job_node(tmp_path: Path, *argv: str):
+    """The node program of a job, told what its job script says (`argv`)."""
+    from hpc_bridge import counterpart
+
+    base = [*SWARM_ARGV]
+    base[base.index("--dir") + 1] = str(tmp_path)
+    base[base.index("--deadline") + 1] = str(time.time() + 3600)
+    return counterpart.Node(**counterpart.parse_args([*base, *argv]))
+
+
+@pytest.mark.slow
+def test_only_the_lead_of_a_lead_only_job_has_a_shell_and_the_other_nodes_are_still_there(tmp_path):
+    lead, other = _job_node(tmp_path, "--node", "0", "--lead", "--lead-only"), _job_node(tmp_path, "--lead-only")
+    got = other.act("run", {"session": "a", "command": "echo here"})
+    assert got == {"refused": "lead_only"} and not (tmp_path / "node1").exists()
+    assert other.act("status", {})["shell"] is False
+    assert "lease_until" in other.act("renew", {})                               # its lease, and its samples, go on
+    assert other.sample_event({"period_s": 60.0})["node"] == 1
+    ticket = lead.act("run", {"session": "a", "command": "echo here"})["ticket"]
+    assert lead.act("poll", {"ticket": ticket, "wait_s": 10})["tail"] == "here\n"
+    assert "shell" not in lead.act("status", {})
+
+
+@pytest.mark.slow
+def test_without_the_word_every_node_has_a_shell_as_a_swarms_agents_do(tmp_path):
+    n = _job_node(tmp_path)
+    ticket = n.act("run", {"session": "a", "command": "echo here"})["ticket"]
+    assert n.act("poll", {"ticket": ticket, "wait_s": 10})["tail"] == "here\n" and "shell" not in n.act("status", {})
+
+
+def test_a_job_whose_one_agent_works_from_the_lead_says_so_and_may_then_stop_once_idle(tmp_path):
+    """One agent's job of 3 nodes: every node's program is still started, by today's lines; the lead runs every command,
+    so its idleness is the job's. Never a job whose other nodes are other agents'."""
+    one = {"nodes": 3, "nodes_per_agent": 3}
+    today, asked = _swarm_script(tmp_path, **one), _swarm_script(tmp_path, lead_only=True, **one)
+    assert _node_args(today) == [] and _node_args(asked) == ["--lead-only"]
+    assert asked.replace(" --lead-only", "") == today
+    assert _node_args(_swarm_script(tmp_path, lead_only=True, idle_s=900, **one)) == ["--idle-s", "900", "--lead-only"]
+    with pytest.raises(ValueError, match="idle"):
+        _swarm_script(tmp_path, idle_s=900, **one)
+    with pytest.raises(ValueError, match="lead_only"):
+        _swarm_script(tmp_path, nodes=3, lead_only=True)
+
+
+# ---- results past a poll's tail (--scratch, `result`, node_install.read_result) ---------------------------------------
+
+def test_a_jobs_nodes_are_told_the_scratch_root_only_where_their_results_go_there(tmp_path):
+    from hpc_bridge import counterpart
+
+    today, asked = _swarm_script(tmp_path), _swarm_script(tmp_path, results_in_scratch=True)
+    assert "__hpcb_scratch" not in today and counterpart.parse_args(SWARM_ARGV)["scratch"] is None
+    assert _node_args(asked) == ["--scratch", "'$__hpcb_scratch'"]
+    line = f"__hpcb_scratch={tmp_path}/scratch\n"
+    assert line in asked and asked.replace(" --scratch '$__hpcb_scratch'", "").replace(line, "") == today
+    assert counterpart.parse_args([*SWARM_ARGV, "--scratch", "/x/y"])["scratch"] == "/x/y"
+
+
+class _LoginTasks:
+    """The free login shape as the reader uses it: each function task run from its source, as an endpoint runs it."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple] = []
+
+    def submit_function(self, fn, *args):
+        self.sent.append((fn.__name__, args))
+        done: Future = Future()
+        done.set_result(_as_sent(fn)(*args))
+        return done
+
+
+@pytest.fixture
+def login(monkeypatch):
+    from hpc_bridge import warmth
+
+    runner = _LoginTasks()
+    monkeypatch.setattr(warmth, "_runner_for", lambda app, shape: {"login": runner}[shape])
+    return runner
+
+
+@pytest.mark.slow
+async def test_every_row_of_a_64_row_chunk_comes_back_through_its_result_file(tmp_path, login):
+    """A campaign's chunk (pool.chunk_script), sent to a node in its session as the server composes it, its output kept
+    in a file and read back: every row's HPCB_RESULT line, whole, by the parser campaigns use. What `poll` alone says
+    is the last few rows."""
+    from hpc_bridge import node_install, pool
+    from hpc_bridge.session_shell import Session
+
+    root = tmp_path / "scratch"
+    root.mkdir()
+    session, rows = Session("default", str(root)), [(i, 1, {"x": f"v{i}"}) for i in range(pool.CHUNK_MAX)]
+    script = pool.chunk_script("printf '%s-' {x}; printf 'o%.0s' $(seq 1500); echo said {x} >&2; "
+                               "bash -c 'exit $(($1 % 3))' _ {index}", rows, results_dir=str(root / "batches"), batch_id="batch-0123456789ab",
+                               task_walltime_s=60, span_s=600, session=session, chunk="c0123456789abcdef")
+    node = _job_node(tmp_path, "--scratch", str(root), "--lead")
+    wrapped, _nonce = node_install.shell_command(script, session)
+    ticket = node.act("run", {"session": "default", "command": wrapped, "wrapped": True, "separate": True,
+                              "result": str(root / "batches" / "batch-0123456789ab" / "chunks" / "c0")})["ticket"]
+    until = time.time() + 240
+    while (got := node.act("poll", {"ticket": ticket, "wait_s": 30}))["state"] == "running" and time.time() < until:
+        pass
+    got = json.loads(json.dumps(got))                                                       # as it crosses the exchange
+    assert got["state"] == "exited" and got["truncated"] and got["result"]["size"] > 10 * len(got["tail"]), got
+    assert len(pool.parse_chunk(got["tail"]).reports) < 10                                  # why the file is needed
+    back = pool.parse_chunk(await node_install.read_result(object(), got["result"]))
+    assert back.chunk == "c0123456789abcdef" and back.failed is None and back.unstarted == []
+    assert [(r.index, r.attempt, r.rc, r.tail, r.stderr_tail) for r in back.reports] == [
+        (i, 1, i % 3, f"v{i}-" + "o" * 1500, f"said v{i}\n") for i, _a, _r in rows]
+    assert [name for name, _args in login.sent] == ["result_file"]
+
+
+def _kept(path: Path, body: bytes, **said) -> dict:
+    """What a node says of a file it wrote: `body` at `path`."""
+    path.write_bytes(body)
+    return {"path": str(path), "size": len(body), "sha256": hashlib.sha256(body).hexdigest(), "truncated": False, **said}
+
+
+async def test_a_result_is_read_back_whole_whatever_its_bytes(tmp_path, login):
+    from hpc_bridge import node_install
+
+    for text in ("", "plain\n", "two \u00e9\u4e16\n" * 5000):
+        assert await node_install.read_result(object(), _kept(tmp_path / "r", text.encode())) == text
+    assert await node_install.read_result(object(), _kept(tmp_path / "r", b"a\xffb\n")) == "a\ufffdb\n"
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"sha256": "0" * 64}, "differs"), ({"size": 3}, "differs"), ({"size": 9}, "differs"), ({"path": "{gone}"}, "ENOENT"),
+    ({"path": "{dir}"}, "EISDIR")])
+async def test_a_result_that_is_not_the_one_the_node_wrote_is_said_never_returned(tmp_path, login, monkeypatch, change,
+                                                                                  why):
+    from hpc_bridge import node_install
+
+    monkeypatch.setattr(node_install, "RESULT_SEEN_S", 0.0)
+    kept = _kept(tmp_path / "r", b"rows\n")
+    kept.update({k: v.format(gone=tmp_path / "gone", dir=tmp_path) if isinstance(v, str) else v
+                 for k, v in change.items()})
+    with pytest.raises(node_install.ResultUnread) as err:
+        await node_install.read_result(object(), kept)
+    assert err.value.why == why
+
+
+async def test_a_file_the_node_could_not_write_is_unread_with_the_nodes_own_reason_and_no_task(tmp_path, login):
+    from hpc_bridge import node_install
+
+    with pytest.raises(node_install.ResultUnread) as err:
+        await node_install.read_result(object(), {"path": "/x/r", "error": "ENOSPC"})
+    assert err.value.why == "ENOSPC" and login.sent == []
+
+
+async def test_a_size_no_node_program_says_is_unread_and_no_task_is_sent(tmp_path, login, monkeypatch):
+    """`result_file` reads as many bytes as it is told, and -2 would be the whole file, whatever is there."""
+    from hpc_bridge import counterpart, node_install
+
+    monkeypatch.setattr(counterpart, "RESULT_MAX_BYTES", 5)
+    kept = _kept(tmp_path / "r", b"rows\n")
+    for size in (-2, -1, 6, 5.0, "5", True, None):
+        with pytest.raises(node_install.ResultUnread) as err:
+            await node_install.read_result(object(), {**kept, "size": size})
+        assert (err.value.why, login.sent) == ("size", []), size
+    assert await node_install.read_result(object(), kept) == "rows\n"       # the most a node keeps is read
+
+
+async def test_a_file_the_login_node_does_not_see_yet_is_waited_for(tmp_path, login, monkeypatch):
+    """A shared filesystem shows a node's new file to the login node a little later."""
+    from hpc_bridge import node_install
+
+    kept = _kept(tmp_path / "r", b"rows\n")
+    (tmp_path / "r").rename(tmp_path / "hidden")
+    real, looks = time.sleep, []
+
+    def shows(s):
+        looks.append(s)
+        (tmp_path / "hidden").rename(tmp_path / "r")
+        real(0)
+
+    monkeypatch.setattr(time, "sleep", shows)
+    assert await node_install.read_result(object(), kept) == "rows\n" and len(looks) == 1

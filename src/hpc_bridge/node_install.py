@@ -26,19 +26,27 @@ architecture's `venv` link is switched to it only once it is whole, and the node
 
 Where the command runs (which login session, or a facility endpoint's compute node) and how a lost or slow install is
 retried are the callers': hpc_bridge.swarm_sched's `install` and hpc_bridge.stewards' `_lay_down`.
+
+It also composes what the server sends a node program to run (`shell_command`): the node program is one shipped file
+that imports nothing of hpc_bridge, so whatever it runs or keeps by hpc-bridge's own rules is written here. And it
+reads back the full output a node program kept in a file for a command that asked (`read_result`).
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
 import hashlib
 import json
 import re
+import secrets
 import shlex
+from collections.abc import Mapping
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from . import envs, session_shell
 from .context import AppCtx, facility_meta
 
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
@@ -47,6 +55,8 @@ CONSTRAINTS = "node_constraints.txt"   # package data beside this module (script
 NODE_PYTHON = "node-python"   # in COUNTERPART_DIR: what every launch starts the node program with (`_NODE_PYTHON`)
 NO_VENV_EXIT = 78             # its exit status where no venv of the home runs on the node it was started on
 UPLOAD_S = 60.0               # the longest an upload's answer is waited for
+RESULT_SEEN_S = 30.0          # the login node looks this long for a result file a node says it wrote
+RESULT_READ_S = 60.0          # …and its answer is waited for this much longer
 
 
 def shipped() -> bytes:
@@ -329,3 +339,84 @@ def good_until(answer: Any, sent: float | None) -> float | None:
     if isinstance(answer, dict) and answer.get("kept"):
         return float(answer["expires"])
     return sent
+
+
+# ---- what the server sends a node to run ----------------------------------------------------------------------------
+
+def shell_command(command: str, session: session_shell.Session,
+                  env: envs.Activation | None = None) -> tuple[str, str]:
+    """`command` as a node program's `run` takes it with `wrapped`: in run_shell's own wrapper (`session_shell.wrap`)
+    and the session's env (`envs.activation_sh`), so its session is run_shell's — the same id under the same root
+    (`<scratch>/sessions/<id>`) is one shell on either transport. With it the nonce by which `envs.refusal` knows the
+    env's refusal of this command.
+
+    Two of run_shell's extras are left out, as the node has its own: no result key (a node answers a command's status
+    and output itself, by its ticket or its `request`), and no wrong-block guard (a node program's id names one node of
+    one job). A session is reset by run_shell's own command (`session_shell.reset_command`): the node's `reset` action
+    kills a wrapped session's commands and leaves its state."""
+    nonce = secrets.token_hex(8)
+    return session_shell.wrap(command, session, env_sh=envs.activation_sh(env, nonce) if env else None), nonce
+
+
+# ---- a command's full output, back from the node ---------------------------------------------------------------------
+
+class ResultUnread(Exception):
+    """A command's result file not read: `why` is the errno's name the node program or the login node met (a full
+    disk: ENOSPC), the node's `outside` or `exists` (counterpart.keep_output), `size`: the answer's size is none a node
+    program keeps, or `differs`: what is there is not what the node wrote."""
+
+    def __init__(self, path: str, why: str) -> None:
+        super().__init__(f"the result file {path} could not be read: {why}")
+        self.path, self.why = path, why
+
+
+def result_file(path: str, size: int, sha256: str, wait_s: float) -> dict[str, str]:
+    """On the login node (a function task, sent as its source: self-contained): the file at `path`, compressed, once it
+    is the one of that `size` and `sha256`. Looked at again for `wait_s`: a shared filesystem may show a compute node's
+    new file to this one a little later. Else its `error`."""
+    import base64
+    import errno
+    import gzip
+    import hashlib
+    import os
+    import time
+
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read(size + 1)
+            if len(body) == size and hashlib.sha256(body).hexdigest() == sha256:
+                return {"gz": base64.b64encode(gzip.compress(body)).decode()}
+            why = "differs"
+        except OSError as exc:
+            why = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+        if time.monotonic() >= end:
+            return {"error": why}
+        time.sleep(1.0)
+        try:
+            os.listdir(os.path.dirname(path))   # makes an NFS client ask for the directory again
+        except OSError:
+            pass
+
+
+async def read_result(app: AppCtx, kept: Mapping[str, Any]) -> str:
+    """The text of a file a node program kept a command's output in, as its `poll` says it (`kept`: the answer's
+    `result` or `stderr_result`; one marked `truncated` is the output's end), over the free login shape. One marked
+    `open` is the output up to when the file was written: processes the command left in the background could still write
+    more, which is in no file. ResultUnread where it was not kept, or is not there as the node said, or (nothing sent)
+    where the size it says is not a whole number from 0 to RESULT_MAX_BYTES; or what the task raised, or a
+    TimeoutError."""
+    from . import counterpart, warmth
+
+    path = str(kept["path"])
+    if kept.get("error"):
+        raise ResultUnread(path, str(kept["error"]))
+    size = kept.get("size")   # a node's word, and `result_file` reads that much into the login node's memory
+    if type(size) is not int or not 0 <= size <= counterpart.RESULT_MAX_BYTES:
+        raise ResultUnread(path, "size")
+    fut = warmth._runner_for(app, "login").submit_function(result_file, path, size, str(kept["sha256"]), RESULT_SEEN_S)
+    got = await asyncio.to_thread(fut.result, RESULT_SEEN_S + RESULT_READ_S)
+    if "gz" not in got:
+        raise ResultUnread(path, str(got.get("error")))
+    return gzip.decompress(base64.b64decode(got["gz"])).decode("utf-8", "replace")

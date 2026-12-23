@@ -12,20 +12,25 @@ credential the exchange refuses waiting for a newer one, then run again as the s
 
 The swarm role (swarm phase 3): the swarm's job script starts one counterpart on each of its nodes (the first one, the
 lead, in the script's foreground). It is the node's shell for the agent that holds the node: it runs the agent's
-commands in sessions that keep their working directory and environment, reports how they end, and keeps nothing else.
+commands in sessions that keep their working directory and environment, reports how they end, and keeps nothing else
+(but a command's full output, in a file on the shared filesystem, where its `run` asks: `result`, `keep_output`).
+(In a job whose one agent works from the lead, `--lead-only`, the other nodes' programs have no shell: they keep their
+leases and sample their nodes, which the agent reaches from the lead by srun or mpiexec.)
 It hears a lease renewal from hpc-bridge every minute or so; when none has come for the swarm's dead-man time (or the
 swarm's deadline passes), it sends its commands TERM, waits a grace, kills them and stops: on a clock of its own
-(`keep_time`), whatever its agent is doing. The lead stopping ends the job (the job script exits), so the swarm role
-runs no command of the scheduler's.
+(`keep_time`), whatever its agent is doing. The lead stopping ends the job: the job script exits. Told to (`--idle-s`;
+no swarm is), the lead also stops once no command has run for that long, so an idle job gives its allocation back; and
+since that is meant to save the job's hours, it backs its exit with its own job's cancel, should the job still be there
+a minute later (`cancel_if_left`): the one command of the scheduler's the swarm role runs.
 
 The steward role (vault `Planned/Stewards.md` §2, §3): one line of a job script hpc-bridge writes (or a block's
 worker_init) starts it beside the payload, as a direct child of the batch shell, never as a Globus Compute task. It
 witnesses its job and nothing else: events into the record's mailbox (`started`, a `heartbeat` every 30 s, the
 payload's `exit`, and `ending` with a reason), and three actions, `status`, `checkpoint` (a signal to the payload) and
-`end` (its own job's `scancel`/`qdel`, and only its own: `Steward.end_command`). No command shell, no dead-man
-switch: the job's walltime bounds it, and it dies with the job script (PR_SET_PDEATHSIG). A steward that cannot reach
-the exchange costs the job nothing: the payload runs regardless. Step 6 (Stewards.md §15): a JOB's steward is an agent
-of its node's ONE shared steward process (`run_attach`, `_host_main`); a block's keeps a process of its own.
+`end` (its own job's `scancel`/`qdel`, and only its own: `Steward.end_command`, `cancel_command`). No command shell, no
+dead-man switch: the job's walltime bounds it, and it dies with the job script (PR_SET_PDEATHSIG). A steward that cannot
+reach the exchange costs the job nothing: the payload runs regardless. Step 6 (Stewards.md §15): a JOB's steward is an
+agent of its node's ONE shared steward process (`run_attach`, `_host_main`); a block's keeps a process of its own.
 
 The telemetry role (vault `Planned/Node telemetry.md`) rides the steward's own process: where counterpart.json names a
 period (`telemetry_s`), each steward also pushes a bounded `sample` of its node and its job's cgroup (and the GPUs
@@ -57,7 +62,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import errno
 import glob
+import hashlib
 import itertools
 import json
 import logging
@@ -87,6 +94,12 @@ SCAN_S = 3.0              # one /proc scan, at most: an environ read can block b
 SETTLE_S = 2.0            # a reset's count of what is left, taken again for up to this (`settled_work`)
 REOPEN_S = 10.0           # a listen stream that could not be opened, opened again after this (`guard_listen`)
 DEADLINE_MARGIN_S = 0.25  # a wait that would end within this of the deadline gives up instead: a sleep wakes late
+IDLE_SCAN_S = 5.0         # a node that may stop for idleness counts what its commands detached this often (`_idle`)
+RESULT_MAX_BYTES = 4_000_000   # a command's output kept in a file (`result`) is its last this many bytes, a stream
+RESULT_NAME_BYTES = 250   # the file's name, at most (a filesystem's 255, less `.err`)
+RESULT_DEPTH = 64         # …and the directories its path may name
+RESULT_SETTLE_S = 1.0     # what a command left in its process group is waited for this long before the file is written
+IDLE_CANCEL_S = 60.0      # and its job, if it is still there this long after it stopped, is cancelled (> SHUTDOWN_S)
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
 _OWN_VARS = ("HPCB_COUNTERPART_",)   # the counterpart's own settings: never a command's
@@ -157,16 +170,41 @@ log = logging.getLogger("hpc_bridge.steward")
 # ================================================================================================================
 
 
+class Place(NamedTuple):
+    """Where a command's full output is to be kept (`Node._place`)."""
+
+    path: str   # as its caller names it: what `poll` says, since another machine may know the directory by this name
+    real: str   # its directory's links followed: what was checked, and what is written
+
+
 class _Command:
-    def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str):
-        self.ticket, self.session, self.request, self.proc, self.out = ticket, session, request, proc, out
+    def __init__(self, ticket: str, session: str, request: str | None, proc: subprocess.Popen[bytes], out: str,
+                 err: str | None = None, keep: Mapping[str, tuple[str, Place]] | None = None):
+        self.ticket, self.session, self.request, self.proc = ticket, session, request, proc
+        self.out, self.err = out, err   # its output's file, and its stderr's own where it asked for one (`separate`)
+        self.keep = dict(keep or {})    # poll's field (`result`, `stderr_result`): the file, and where it is kept
+        self.kept: dict[str, dict[str, Any]] = {}   # …and what it says there, once the command has ended (`_keep`)
+        self.over = threading.Event()   # nothing (more) of it is to be kept
+        if not self.keep:
+            self.over.set()
         self.killed = False
         self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
 
+    def live(self) -> bool:
+        """Whether its process group still has a process."""
+        if not self.gone:
+            self.proc.poll()
+            try:
+                os.killpg(self.proc.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                self.gone = True
+        return not self.gone
+
 
 class Scan(NamedTuple):
-    pids: list[int]   # carrying the marker, outside the live groups
-    unread: int       # this user's processes not read in time: unknown
+    pids: list[int]    # carrying the marker, outside the live groups
+    unread: int        # this user's processes not read in time: unknown
+    refused: int = 0   # …and those the node was refused, which may be a command's all the same (`Node._carries`)
 
 
 def read_environ(path: str) -> bytes:
@@ -174,9 +212,75 @@ def read_environ(path: str) -> bytes:
         return fh.read()
 
 
-def _pgrp(proc: str, pid: int) -> int:
+def _stat(proc: str, pid: int) -> list[str]:
+    """/proc/<pid>/stat from its third field on: its state, its parent, its group… (its name, before them, may hold
+    anything)."""
     with open(f"{proc}/{pid}/stat") as fh:
-        return int(fh.read().rsplit(")", 1)[1].split()[2])
+        return fh.read().rsplit(")", 1)[1].split()
+
+
+def make_dirs(path: str) -> None:
+    """The directory `path`, and those it lacks above it, each 0700."""
+    if not os.path.isdir(path):
+        make_dirs(os.path.dirname(path))
+        with contextlib.suppress(FileExistsError):   # (another command's, made meanwhile)
+            os.mkdir(path, 0o700)
+
+
+def keep_output(src: str, dest: str) -> dict[str, Any]:
+    """The output file `src` kept at `dest`: whole, or its last RESULT_MAX_BYTES (`truncated`). It is written 0600
+    under another name beside it, synced, then put in place (`_put`), so a file at `dest` is complete and durable.
+    Answers its `size` and `sha256`, or an `error` and nothing left there: an errno's name (a full disk: ENOSPC),
+    `outside` (a link now stands in `dest`'s directory path, which had none when it was checked) or `exists` (something
+    is there: never written over)."""
+    parent = os.path.dirname(dest)
+    new = os.path.join(parent, f".hpcb-{uuid.uuid4().hex}")
+    if os.path.realpath(parent) != parent:
+        return {"error": "outside"}
+    sha = hashlib.sha256()
+    try:
+        with open(src, "rb") as fh, open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            whole = os.fstat(fh.fileno()).st_size
+            size = left = min(whole, RESULT_MAX_BYTES)
+            fh.seek(whole - size)
+            while left and (block := fh.read(min(left, 1 << 20))):
+                out.write(block)
+                sha.update(block)
+                left -= len(block)
+            out.flush()
+            os.fsync(out.fileno())
+        _put(new, dest)
+    except FileExistsError:
+        return {"error": "exists"}
+    except OSError as exc:
+        return {"error": _errname(exc)}
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(new)
+    return {"size": size - left, "sha256": sha.hexdigest(), "truncated": size < whole}
+
+
+def _put(new: str, dest: str) -> None:
+    """The file `new` put at `dest`, in the same directory, durably. Never over what is there, another node's file that
+    came meanwhile included (FileExistsError): a hard link, which the filesystem makes only where there is nothing.
+    Where it makes none, a look and a rename. Any error leaves nothing of it there."""
+    fd = os.open(os.path.dirname(dest), os.O_RDONLY)   # first: nothing is put where it could not be synced
+    try:
+        try:
+            os.link(new, dest)
+        except OSError as exc:
+            if not os.path.lexists(dest):
+                os.replace(new, dest)
+            elif not os.path.samestat(os.lstat(new), os.lstat(dest)):   # (the same: NFS asked twice for one link)
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST)) from exc
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):   # (no directory is synced there)
+                os.unlink(dest)
+                raise
+    finally:
+        os.close(fd)
 
 
 class Node:
@@ -186,12 +290,15 @@ class Node:
     def __init__(self, *, swarm_id: str, job_id: str, node: int, dir: str, dead_man_s: float,  # noqa: A002
                  deadline: float, native: str, scheduler: str = "pbs", lead: bool = False, host: str = "",
                  proxy: str | None = None, clock: Callable[[], float] = time.time, grace_s: float = GRACE_S,
-                 mailbox: str | None = None) -> None:
+                 mailbox: str | None = None, idle_s: float = 0.0, whole_node: bool = True,
+                 lead_only: bool = False, scratch: str | None = None) -> None:
         self.id = str(uuid.uuid4())
         self.mailbox = mailbox   # the swarm's own, on the exchange: its one "started" message goes there (`started`)
         self.swarm_id, self.job_id, self.node, self.dir = swarm_id, job_id, int(node), dir
         self.dead_man_s, self.deadline = float(dead_man_s), float(deadline)
         self.native, self.scheduler, self.lead, self.host = native, scheduler, bool(lead), host
+        self.shell = self.lead or not lead_only   # it runs commands (`lead_only`: only the lead does)
+        self.scratch = scratch   # the user's scratch root, where results may be kept too (`_place`)
         self.proxy = proxy   # for the counterpart's own traffic to the exchange only
         self.own_env_keys: set[str] = set()   # variables main() set for its own client: never a command's
         self.clock = clock
@@ -199,6 +306,9 @@ class Node:
         self.last_heard = clock()
         self.began = self.last_heard   # when it came up, seconds into its job: the start hpc-bridge bills from until
         #                                it reads the scheduler's own (`started`)
+        self.idle_s = float(idle_s)    # the lead stops once no command has run for this long (`_idle`); 0: never
+        self._busy_at = self.began     # when a command was last seen running, or came
+        self._looked = self.began      # when `_idle` last counted what the commands detached
         self.stopped = False
         self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
         self.started_late = self.last_heard >= self.deadline   # it came up past the swarm's deadline
@@ -213,13 +323,14 @@ class Node:
         self._stuck_lock = threading.Lock()
         # the telemetry role (`swarm_samples`): its period (counterpart.json's: `telemetry_period`), or none; its
         # messages' seq (its `started` is 1); whose cgroup is its job's — its own process's (the lead runs in job.sh's
-        # foreground, the others under the launcher); and a swarm's job holds its nodes whole (`-l place=scatter:excl`,
-        # `--exclusive`), so every GPU of its node is the job's own (#395)
+        # foreground, the others under the launcher); and whether its job holds its nodes whole (as every swarm's does:
+        # `-l place=scatter:excl`, `--exclusive`), so every GPU of its node is the job's own (#395). A slice's node is
+        # shared: only the GPUs the scheduler gave the job are (`NodeSampler.job_gpus`)
         self.telemetry_s: float | None = None
         self.seq = 1
         self._seq_lock = threading.Lock()   # the samples' seq only: never held across anything that can block
         self.parent: int | None = os.getpid()
-        self.whole_node = True
+        self.whole_node = bool(whole_node)
 
     # ---- its start ------------------------------------------------------------------------------------------------
     def announce(self) -> None:
@@ -256,14 +367,16 @@ class Node:
                 "swarm": self.swarm_id, "node": self.node, **{k: v for k, v in body.items() if k in SAMPLE_FIELDS}}
 
     def _record(self) -> None:
-        """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it."""
+        """This counterpart's id in the job's directory (counterparts/node<i>.json): how hpc-bridge learns it. Once it
+        has stopped for idleness, that too (`ended`): why the job ended, for a reader that asks when it is over."""
+        ended = {"ended": "idle"} if self.winding is not None and self.winding[0] == "idle" else {}
         try:
             d = os.path.join(self.dir, "counterparts")
             os.makedirs(d, exist_ok=True)
             path = os.path.join(d, f"node{self.node}.json")
             with open(path + ".new", "w") as fh:
                 fh.write(json.dumps({"node": self.node, "host": self.host, "counterpart": self.id,
-                                     "lead": self.lead, "began": self.began}) + "\n")
+                                     "lead": self.lead, "began": self.began, **ended}) + "\n")
             os.replace(path + ".new", path)
         except OSError:
             pass
@@ -294,12 +407,55 @@ class Node:
         env[WORK_MARKER] = f"{self.id}/{session}"
         return env
 
-    def _run(self, session: str, command: str, request: str | None) -> dict[str, Any]:
+    def _place(self, asked: Any, separate: bool) -> Place | str:
+        """Where a `run`'s `result` is: relative to the job's directory, or absolute, under it or the scratch root the
+        server named, once every link is followed. Its directory is made (0700). Else why not: `invalid` (no path, a
+        `..`, a `~` or `$` nothing here expands, a name too long, more than RESULT_DEPTH directories), `outside`,
+        `exists` (something is there: never written over) or `unwritable`. Never with the lock held: a shared
+        filesystem may block."""
+        name = asked.rsplit("/", 1)[-1] if isinstance(asked, str) else ""
+        if (name in ("", ".") or ".." in asked.split("/") or "\0" in asked or asked[0] in "~$"
+                or len(os.fsencode(name)) > RESULT_NAME_BYTES or asked.count("/") > RESULT_DEPTH):
+            return "invalid"
+        path = os.path.normpath(os.path.join(self.dir, asked))
+        real = os.path.realpath(os.path.dirname(path))
+        roots = [os.path.realpath(r) for r in (self.dir, self.scratch) if r]
+        if not any(os.path.commonpath([root, real]) == root for root in roots):
+            return "outside"
+        try:
+            make_dirs(real)
+        except OSError:
+            return "unwritable"
+        if not (os.path.isdir(real) and os.access(real, os.R_OK | os.W_OK | os.X_OK)):   # (read: to sync it, `_put`)
+            return "unwritable"
+        place = Place(path, os.path.join(real, name))
+        if os.path.lexists(place.real) or (separate and os.path.lexists(place.real + ".err")):
+            return "exists"
+        return place
+
+    def _run(self, session: str, command: str, request: str | None, *, wrapped: bool = False,
+             separate: bool = False, result: Any = None, place: Place | str | None = None) -> dict[str, Any]:
+        """A command started in `session`. `wrapped`: the server composed it with run_shell's own session wrapper
+        (hpc_bridge.node_install.shell_command: the working directory, the kept environment, the session's env), so it
+        runs as it is, and its session's state is run_shell's (`<scratch>/sessions/<id>`), not this node's.
+        `separate`: its stderr in a file of its own; else the two are one stream, as they were written. `result`: its
+        full output kept in a file as well, at the `place` that names (`_place`'s answer), and a separate stderr beside
+        it (`.err`), once it has ended (`_keep`)."""
         if request and request in self.requests:
             return {"ticket": self.requests[request]}
         busy = next((c.ticket for c in self.commands.values() if c.session == session and c.proc.poll() is None), None)
         if busy is not None:   # one command at a time in a session: two would race on its cwd and env files
             return {"refused": "busy", "ticket": busy}
+        places: dict[str, Place] = {}   # poll's field: where that stream is kept
+        if isinstance(place, Place):
+            places = {"result": place}
+            if separate:
+                places["stderr_result"] = Place(place.path + ".err", place.real + ".err")
+        taken = {p.real for c in self.commands.values() if not c.over.is_set() for _, p in c.keep.values()}
+        if taken & {p.real for p in places.values()}:   # another command's, still to be written
+            place = "exists"
+        if isinstance(place, str):
+            return {"refused": "result_path", "why": place, "path": str(result)[:300]}
         sd = self._session_dir(session)
         self.n += 1
         ticket = str(self.n)
@@ -307,10 +463,50 @@ class Node:
         with open(cmd_file, "w") as fh:
             fh.write(command + "\n")
         out = os.path.join(sd, f"{ticket}.out")
+        err = os.path.join(sd, f"{ticket}.err") if separate else None
+        bash = shutil.which("bash") or "/bin/bash"
+        argv = [bash, cmd_file] if wrapped else [bash, "-c", self._wrapper(sd, cmd_file)]
+        with open(out, "wb") as fh, (open(err, "wb") if err else contextlib.nullcontext()) as efh:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=efh or subprocess.STDOUT,
+                                    env=self._env(session), start_new_session=True)
+        keep = {k: (err if err and k == "stderr_result" else out, p) for k, p in places.items()}
+        c = self.commands[ticket] = _Command(ticket, session, request, proc, out, err, keep)
+        self._busy_at = self.clock()
+        if request:
+            self.requests[request] = ticket
+        if keep:
+            try:   # no daemon: the process ends once its files are written (or SHUTDOWN_S after the node stopped)
+                threading.Thread(target=self._keep, args=(c,), name=f"keep-{ticket}").start()
+            except RuntimeError:   # no thread to be had: the command runs, and `poll` says its output was not kept
+                c.kept = {k: {"path": p.path, "error": "EAGAIN"} for k, (_, p) in keep.items()}
+                c.over.set()
+        return {"ticket": ticket}
+
+    @staticmethod
+    def _keep(c: _Command) -> None:
+        """The command's full output kept where its `run` asked, once it has ended (a killed one's so far). What it left
+        in its process group — a filter its output goes through, which ends just after it — has RESULT_SETTLE_S to end
+        too; past that the file is written all the same and marked `open`: they may still write to the output. A thread
+        of its own: it blocks on the command, then on the shared filesystem."""
+        c.proc.wait()
+        end = time.monotonic() + RESULT_SETTLE_S
+        while (left := c.live()) and time.monotonic() < end:
+            time.sleep(0.05)
+        for k, (src, place) in c.keep.items():
+            try:
+                said = keep_output(src, place.real)
+            except Exception as exc:  # noqa: BLE001 - said, whatever it is
+                said = {"error": type(exc).__name__}
+            c.kept[k] = {"path": place.path, **said, **({"open": True} if left and "error" not in said else {})}
+        c.over.set()
+
+    def _wrapper(self, sd: str, cmd_file: str) -> str:
+        """The node's own session wrapper around a command (one not sent `wrapped`): its state in `sd`, on this node's
+        part of the job's directory."""
         # under bash, as run_shell's commands; the session's env kept one `export NAME=<%q>` line per variable (a
         # multi-line value stays one line), in a known shell state whatever the command left (set -xaeuC, IFS,
         # nocasematch: as run_shell's), the rc's capture and `set +x` untraced
-        wrapper = (
+        return (
             f'cd "$(cat {_q(sd)}/cwd 2>/dev/null || echo {_q(self.dir)})" 2>/dev/null || cd {_q(self.dir)}; '
             f'[ -f {_q(sd)}/env ] && . {_q(sd)}/env; '
             f'. {_q(cmd_file)}; {{ __hpcb_rc=$?; set +x; }} 2>/dev/null; '
@@ -320,22 +516,15 @@ class Node:
             f'printf "export %s=%q\\n" "$__hpcb_n" "${{!__hpcb_n}}"; done > {_q(sd)}/env.new && '
             f'mv {_q(sd)}/env.new {_q(sd)}/env; '
             'exit $__hpcb_rc')
-        with open(out, "wb") as fh:
-            proc = subprocess.Popen([shutil.which("bash") or "/bin/bash", "-c", wrapper], stdin=subprocess.DEVNULL,
-                                    stdout=fh, stderr=subprocess.STDOUT, env=self._env(session),
-                                    start_new_session=True)
-        self.commands[ticket] = _Command(ticket, session, request, proc, out)
-        if request:
-            self.requests[request] = ticket
-        return {"ticket": ticket}
 
-    def _tail(self, c: _Command) -> tuple[str, bool]:
-        """The output's last TAIL_CHARS characters (not bytes), and whether it was cut: read from 4 bytes a character
-        before the end, a character the read split dropped."""
+    @staticmethod
+    def _tail(path: str) -> tuple[str, bool]:
+        """The last TAIL_CHARS characters (not bytes) of a command's output file, and whether that cut it: read from 4
+        bytes a character before the end, a character the read split dropped."""
         span = 4 * TAIL_CHARS
         try:
-            size = os.path.getsize(c.out)
-            with open(c.out, "rb") as fh:
+            size = os.path.getsize(path)
+            with open(path, "rb") as fh:
                 if size > span:
                     fh.seek(size - span)
                 data = fh.read(span)
@@ -350,39 +539,34 @@ class Node:
         return text, cut
 
     def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
-        """A command's state, waiting up to `wait_s` for its exit — the wait, read and count OUTSIDE the lock."""
+        """A command's state, waiting up to `wait_s` for its exit — the wait, read and count OUTSIDE the lock. One
+        whose output is kept in a file (`result`) runs until the file is written, or could not be."""
         with self._lock:
             c = self.commands.get(str(ticket))
         if c is None:
             return {"refused": f"no command {ticket!r} on this node"}
+        end = time.monotonic() + max(0.0, min(float(wait_s or 0), POLL_MAX_S))
         try:
-            c.proc.wait(timeout=max(0.0, min(float(wait_s or 0), POLL_MAX_S)))
+            c.proc.wait(timeout=max(0.0, end - time.monotonic()))
         except subprocess.TimeoutExpired:
             pass
+        over = c.over.wait(max(0.0, end - time.monotonic()))
         with self._lock:
-            rc = c.proc.poll()
+            rc = c.proc.poll() if over else None
             state = "running" if rc is None else ("killed" if c.killed else "exited")
-        tail, cut = self._tail(c)
+        tail, cut = self._tail(c.out)
         running, unread = self.work()   # the node's own count (every session's)
-        return {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
-                "tail": tail, "truncated": cut, "running": running, "unread": unread}
+        got = {"ticket": c.ticket, "session": c.session, "request": c.request, "state": state, "rc": rc,
+               "tail": tail, "truncated": cut, "running": running, "unread": unread}
+        if c.err is not None:   # `tail` is then the stdout alone
+            got["stderr_tail"], got["stderr_truncated"] = self._tail(c.err)
+        return {**got, **(c.kept if over else {})}
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:
         """The commands (of `session`, or every one) whose process group still has a process. A group once seen gone
         is never probed again: its pid may since be another process's."""
-        live = []
-        for c in self.commands.values():
-            if c.gone or (session is not None and c.session != session):
-                continue
-            c.proc.poll()
-            try:
-                os.killpg(c.proc.pid, 0)
-            except (ProcessLookupError, PermissionError):
-                c.gone = True
-                continue
-            live.append(c)
-        return live
+        return [c for c in self.commands.values() if (session is None or c.session == session) and c.live()]
 
     def _marked(self, session: str | None = None, groups: set[int] | None = None) -> Scan:
         """The processes carrying this counterpart's marker (of `session`) outside its commands' live groups: what a
@@ -397,7 +581,7 @@ class Node:
         try:
             pids = sorted(int(p) for p in os.listdir(self.proc) if p.isdigit())
         except OSError:
-            return Scan([], 0)
+            return Scan([], 0, int(os.path.isdir(self.proc)))   # there, and not to be read: anything may run
         with self._stuck_lock:
             stuck = {p for p in pids if p in self._stuck}
         me, uid = os.getpid(), os.getuid()
@@ -415,13 +599,24 @@ class Node:
         except OSError:
             return False
 
-    def _carries(self, pid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool:
+    def _carries(self, pid: int, groups: set[int], carries: Callable[[bytes], bool]) -> bool | None:
+        """Whether process `pid`, outside `groups`, carries the marker. None: it may, but the node was refused it (a
+        program its user may run and not read; no descriptor left), and it started after the node did, as every
+        command's processes do. One from before it — the user's own login helper, `(sd-pam)` — is none, and neither is
+        one that is gone, or over and not reaped yet."""
+        stat: list[str] = []
         try:
-            if _pgrp(self.proc, pid) in groups:
+            stat = _stat(self.proc, pid)
+            if stat[0] in "ZX" or int(stat[2]) in groups:
                 return False
             return any(carries(e) for e in self.read_environ(f"{self.proc}/{pid}/environ").split(b"\0"))
-        except (OSError, ValueError, IndexError):
+        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
             return False
+        except OSError:
+            try:
+                return None if int(stat[19]) >= int(_stat(self.proc, os.getpid())[19]) else False
+            except (OSError, ValueError, IndexError):   # when either started is not known
+                return None
 
     def _scan(self, todo: list[int], groups: set[int], carries: Callable[[bytes], bool], skipped: int) -> Scan:
         """`todo` read in a daemon thread, waited on SCAN_S at most; the rest, and `skipped`, are unread. A read still
@@ -430,6 +625,7 @@ class Node:
         done = [0]
         at: list[int | None] = [None]       # the pid being read
         blocked: list[int | None] = [None]  # the pid left blocked
+        refused = [0]
         over = threading.Event()
         guard = threading.Lock()
 
@@ -439,7 +635,7 @@ class Node:
                     return
                 with guard:
                     at[0] = pid
-                hit = False
+                hit: bool | None = False
                 try:
                     hit = self._carries(pid, groups, carries)
                 finally:
@@ -448,6 +644,7 @@ class Node:
                         done[0] += 1
                         if hit:
                             found.append(pid)
+                        refused[0] += hit is None
                         if blocked[0] == pid:
                             with self._stuck_lock:
                                 self._stuck.discard(pid)
@@ -461,7 +658,7 @@ class Node:
                 blocked[0] = at[0]
                 with self._stuck_lock:
                     self._stuck.add(at[0])
-            return Scan(list(found), len(todo) - done[0] + skipped)
+            return Scan(list(found), len(todo) - done[0] + skipped, refused[0])
 
     def _signal(self, sig: int, session: str | None = None) -> int:
         """The live groups signalled, under the lock (what they detached: `_signal_marked`)."""
@@ -517,7 +714,9 @@ class Node:
         return self.work()[0]
 
     def work(self) -> tuple[int, int]:
-        """(live groups + what they detached, the processes not read in time: unknown). Never with the lock held."""
+        """(live groups + what they detached, the processes not read in time: unknown). Never with the lock held. Those
+        it was refused are not said: nothing tells them from another job's, and hpc-bridge would hold the node for them
+        (`_idle`, which would end the job over them, counts them)."""
         with self._lock:
             groups = {c.proc.pid for c in self._groups()}
         scan = self._marked(None, groups)
@@ -560,16 +759,40 @@ class Node:
         if sig is not None:
             self._signal_marked(sig)
 
-    def tick(self, now: float | None = None) -> None:
+    def _idle(self, t: float) -> bool:
+        """Whether no command has run here for `idle_s`: since its start, or since the last one ended (its output kept
+        where it asked), what they detached counted with them (`_marked`; seen every IDLE_SCAN_S, so to within that). A
+        process not read, in time or at all (`Scan`), may be a command's: no sign of idleness, and neither is a look
+        the node could not take (no thread to be had). Only the lead asks: no other node can end the job, and it sees
+        its own node's commands only, so a job of several nodes is given `idle_s` only where the lead runs them all
+        (`swarm_sched.job_script`): an srun or mpiexec that waits for its ranks is work here, a process left behind on
+        another node is not. Never with the lock held."""
+        if not self.idle_s or not self.lead or self.stopped or self.winding is not None:
+            return False
         with self._lock:
-            sig = self._tick(now)
+            busy = bool(self._groups()) or not all(c.over.is_set() for c in self.commands.values())
+        if not busy and (t - self._looked >= IDLE_SCAN_S or t - self._busy_at >= self.idle_s):
+            self._looked = t
+            try:
+                busy = any(self._marked())   # any of the three
+            except RuntimeError:
+                busy = True
+        with self._lock:
+            if busy:
+                self._busy_at = max(self._busy_at, t)
+        return t - self._busy_at >= self.idle_s
+
+    def tick(self, now: float | None = None) -> None:
+        t = self.clock() if now is None else now
+        idle = self._idle(t)
+        with self._lock:
+            sig = self._tick(t, idle)
         if sig is not None:
             self._signal_marked(sig)
 
-    def _tick(self, now: float | None) -> int | None:
+    def _tick(self, t: float, idle: bool) -> int | None:
         if self.stopped:
             return None
-        t = self.clock() if now is None else now
         if self.started_late:
             return self._stop()
         if self.winding is not None:
@@ -578,6 +801,10 @@ class Node:
             return self._wind_down("deadline", t)
         if t - self.last_heard >= self.dead_man_s:
             return self._wind_down("dead_man", t)
+        if idle and t - self._busy_at >= self.idle_s:   # (no command came since it looked)
+            log.warning("no command for %.0f s: this job gives its allocation back", self.idle_s)
+            self.winding = ("idle", t)
+            return self._stop()   # at once: nothing runs that a grace would serve
         return None
 
     # ---- the actions --------------------------------------------------------------------------------------------
@@ -590,7 +817,8 @@ class Node:
                 s["running"].append(c.ticket)
         return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
                 "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
-                "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None}
+                "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None,
+                **({} if self.shell else {"shell": False})}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an
@@ -601,8 +829,14 @@ class Node:
         try:
             if action == "poll":       # waits outside the lock (_poll)
                 return self._poll(str(args.get("ticket")), float(args.get("wait_s") or 0))
+            place = None
+            if action == "run" and args.get("result") is not None:   # its path looked at outside the lock too
+                no = self._no_run()   # first: `_place` makes directories (`_act` looks again, with the lock held)
+                if no is not None:
+                    return no
+                place = self._place(args["result"], args.get("separate") is True)
             with self._lock:
-                got = self._act(str(action), args)
+                got = self._act(str(action), args, place)
             return self._unlocked(str(action), args, got)
         except (TypeError, ValueError, KeyError) as exc:
             return {"refused": f"{type(exc).__name__}: {exc}"[:300]}
@@ -641,7 +875,15 @@ class Node:
             raise ValueError(f"session {s!r} is not a plain name (letters, digits, - and _; at most 64)")
         return s
 
-    def _act(self, action: str, a: dict[str, Any]) -> dict[str, Any]:
+    def _no_run(self) -> dict[str, Any] | None:
+        """Why this node runs no command at all: it has no shell, or it is stopping. None: it does."""
+        if not self.shell:
+            return {"refused": "lead_only"}
+        if self.stopped or self.winding is not None:
+            return {"refused": "this counterpart is stopping: no new command"}
+        return None
+
+    def _act(self, action: str, a: dict[str, Any], place: Place | str | None = None) -> dict[str, Any]:
         if action == "status":
             return self.status()
         if action == "renew":
@@ -650,13 +892,15 @@ class Node:
             self.last_heard = self.clock()          # its own clock: never the caller's times
             return {"lease_until": self.last_heard + self.dead_man_s}   # its count: `_unlocked`, with the lock released
         if action == "run":
-            if self.stopped or self.winding is not None:
-                return {"refused": "this counterpart is stopping: no new command"}
+            no = self._no_run()
+            if no is not None:
+                return no
             session, command = self._session_of(a), a.get("command")
             if session is None or not isinstance(command, str) or not command.strip():
                 return {"refused": "run needs a session and a command"}
             request = a.get("request")
-            return self._run(session, command, str(request) if request else None)
+            return self._run(session, command, str(request) if request else None, wrapped=a.get("wrapped") is True,
+                             separate=a.get("separate") is True, result=a.get("result"), place=place)
         if action == "signal":
             sig = self._sig_of(a)
             if sig is None:
@@ -689,10 +933,15 @@ def parse_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--native", required=True)
     p.add_argument("--scheduler", default="pbs")
     p.add_argument("--lead", action="store_true")
+    p.add_argument("--idle-s", type=_positive, default=0.0)   # not passed: it never stops for idleness
+    p.add_argument("--no-whole-node", dest="whole_node", action="store_false")   # its job shares its nodes (a slice)
+    p.add_argument("--lead-only", action="store_true")   # the job's one shell is the lead's (every node is told)
+    p.add_argument("--scratch")   # the scratch root: a command's `result` may be there too, not under --dir only
     a = p.parse_args(argv)
     return {"swarm_id": a.swarm, "job_id": a.job, "node": a.node, "dir": a.dir, "dead_man_s": a.dead_man_s,
             "deadline": a.deadline, "native": a.native, "scheduler": a.scheduler, "lead": a.lead,
-            "mailbox": a.mailbox}
+            "mailbox": a.mailbox, "idle_s": a.idle_s, "whole_node": a.whole_node,
+            "lead_only": a.lead_only, "scratch": a.scratch}
 
 
 # ================================================================================================================
@@ -818,10 +1067,39 @@ def pid_alive(pid: int | None, start: str | None = None) -> bool:
     return start is None or proc_start(pid) in (None, start)
 
 
+_JOB_ID = re.compile(r"[0-9][A-Za-z0-9._\[\]-]*")   # a job's id: 1001, 1001_3 (an array's task), 1001[3].server
+
+
 def _timer(delay_s: float, fn: Callable[[], None]) -> None:
     t = threading.Timer(delay_s, fn)
     t.daemon = True
     t.start()
+
+
+def cancel_command(scheduler: str | None, native: str | None) -> list[str] | None:
+    """The cancel of the ONE job `native`, the caller's own: `scancel <id>` or `qdel <id>`; never `-u`. None where it
+    is no job id (none, or anything but digits first and an id's characters after: never an option or a second word).
+    The ONLY scheduler commands in this file (tests/test_swarm_phase3.py pins that)."""
+    if not native or not _JOB_ID.fullmatch(native):
+        return None
+    return ["scancel", native] if scheduler == "slurm" else ["qdel", native]
+
+
+def cancel_if_left(scheduler: str, native: str) -> None:
+    """The caller's own job cancelled IDLE_CANCEL_S from now, if it is still there: by a process of its own that the
+    scheduler ends with the job. For a job whose lead has stopped and whose job script does not end all the same (its
+    last write held by a filesystem that does not answer). Where a scheduler leaves the process behind, the job is over
+    and its cancel changes nothing."""
+    cmd = cancel_command(scheduler, native)
+    if cmd is None:
+        log.warning("no job id of its own to cancel, should the job stay: %r", native)
+        return
+    try:
+        subprocess.Popen(["/bin/sh", "-c", 'sleep "$1"; shift; exec "$@"', "sh", f"{IDLE_CANCEL_S:g}", *cmd],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        log.warning("its job's cancel, should the job stay, was not set: %s", exc.strerror or exc)
 
 
 def exit_within(seconds: float) -> None:
@@ -1148,12 +1426,9 @@ class Steward:
             return ()
 
     def end_command(self) -> list[str] | None:
-        """Its own job's cancel, and only its own: `scancel <its cancel id>` (an array task's own `<array>_<task>`) or
-        `qdel <its PBS_JOBID>`. Never `-u`, never another id. None with no job. The ONLY scheduler command in this file
-        (tests/test_swarm_phase3.py pins that)."""
-        if not self.cancel_id:
-            return None
-        return ["scancel", self.cancel_id] if self.scheduler == "slurm" else ["qdel", self.cancel_id]
+        """Its own job's cancel, and only its own (`cancel_command`): by its cancel id (an array task's own
+        `<array>_<task>`) or its PBS_JOBID. None with no job."""
+        return cancel_command(self.scheduler, self.cancel_id)
 
     def _end(self) -> dict[str, Any]:
         """It answers first; END_DELAY_S later it runs its own job's cancel. The SIGTERM that follows is its own
@@ -2210,11 +2485,11 @@ async def swarm_samples(node: Node | JobNode, push: Callable[[dict[str, Any]], A
     `telemetry_s` (`path`: the facility home's; read again whenever the file changes, `TelemetrySwitch` — so the
     stewards' opt-out, an install that leaves it out, stops it within a tick; none: no samples, and it looks again
     every TELEMETRY_LOOK_S), at each of the process's ticks (`until_tick`) one bounded sample of its node and its job's
-    cgroup where it can be read (`sampled`, in the process's one round; every GPU of the node is the job's: a swarm
-    holds its nodes whole), its `seq` taken (`Node.sample_event`) and pushed to the swarm's mailbox ONCE (`push`, which
-    the caller bounds), never resent: the next one supersedes it. Nothing is sampled past its wind-down; nothing here
-    holds the counterpart up (the loop ends with `shutdown`), and a sample that fails is said `unknown` or logged,
-    never raised."""
+    cgroup where it can be read (`sampled`, in the process's one round; every GPU of the node is the job's where it
+    holds its nodes whole, as a swarm's does), its `seq` taken (`Node.sample_event`) and pushed to the swarm's mailbox
+    ONCE (`push`, which the caller bounds), never resent: the next one supersedes it. Nothing is sampled past its
+    wind-down; nothing here holds the counterpart up (the loop ends with `shutdown`), and a sample that fails is said
+    `unknown` or logged, never raised."""
     switch = telemetry_switch(node.telemetry_s, path)
     sampler = sampler or node_sampler()
     primed = False
@@ -3015,7 +3290,8 @@ def keep_time(node: Node) -> None:
     so its deadline and its dead-man switch run on whatever its agent is doing: registering, up, or waiting for a newer
     credential. A tick that raises ends the node, as its Runtime ending does. Once the node has stopped, the process
     ends within SHUTDOWN_S: the exchange calls of its agent's shutdown, retried a minute when the exchange is down,
-    never hold the job."""
+    never hold the job. A node that stopped for idleness has its own job cancelled too, should it still be there
+    (`cancel_if_left`), and says why it ended in the job's directory (`Node._record`): last, as that write may block."""
     try:
         while not node.stopped:
             node.tick()
@@ -3025,6 +3301,9 @@ def keep_time(node: Node) -> None:
         node.stop_now()
     finally:
         exit_within(SHUTDOWN_S)
+        if node.winding is not None and node.winding[0] == "idle":
+            cancel_if_left(node.scheduler, node.native)
+            node._record()
 
 
 async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, name: str, *,

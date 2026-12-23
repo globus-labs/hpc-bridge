@@ -27,7 +27,7 @@ import shlex
 import time
 from typing import Any, NamedTuple, assert_never
 
-from . import batch, governance, meter, node_install, row_engine, sched_channel, sched_jobs, session_shell
+from . import batch, governance, meter, node_install, resources, row_engine, sched_channel, sched_jobs, session_shell
 from .agents import Agent
 from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
@@ -315,11 +315,23 @@ def _directives(sched: str, request: str) -> list[str]:
 
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
-               deadline_at: float) -> str:
+               deadline_at: float, idle_s: float = 0.0, lead_only: bool = False,
+               results_in_scratch: bool = False) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
     scheduler_options lines: `sched_channel.facility_directives`), the job's hosts in order, one counterpart per other
-    host (the launch line), the lead's in the foreground — when it exits, the job ends."""
+    host (the launch line), the lead's in the foreground — when it exits, the job ends.
+
+    Three that no swarm asks. `lead_only`, for a job that one agent holds: its one shell is the lead's; the other nodes'
+    programs are started as ever, for their samples, and run no commands (the agent reaches them by srun or mpiexec).
+    `idle_s`: the lead stops once no command has run for that long, and the job ends (`Node._idle`). Idleness is the
+    whole job's, and the lead sees its own node's commands only: refused (ValueError) for a job whose other nodes run
+    commands of their own. `results_in_scratch`: a command's result file (`Node._place`) may be anywhere under the
+    scratch root, not in the job's directory only."""
     t = _terms(row)
+    if lead_only and t.nodes_per_job > t.nodes_per_agent:
+        raise ValueError(f"lead_only: this job's {t.nodes_per_job} nodes are not one agent's")
+    if idle_s and t.nodes_per_job > 1 and not lead_only:
+        raise ValueError(f"idle_s: the lead of a job of {t.nodes_per_job} nodes cannot tell that the others are idle")
     sched = t.scheduler
     ad = adapter_for(sched)
     sid = row["id"]
@@ -348,12 +360,20 @@ def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: st
     cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
+    # said only where the job is not as every swarm's (whole nodes, a shell on each, held until its end), so a
+    # swarm's job.sh is the one an earlier node program reads too
+    cmd += f" --idle-s {idle_s:g}" if idle_s else ""
+    cmd += "" if resources.options_size("\n".join(head)).whole else " --no-whole-node"
+    cmd += " --lead-only" if lead_only else ""
+    cmd += " --scratch '$__hpcb_scratch'" if results_in_scratch else ""
+    scratch = [f"__hpcb_scratch={row_engine.quoted_dir(app.scratch_root)}"] if results_in_scratch else []
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     return "\n".join([
         "#!/bin/bash", *head,
         f"# hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id}): frozen when it was written; its sha256 is "
         "on the ledger",
         f"__hpcb_dir={row_engine.quoted_dir(sched_jobs.job_dir(app, job_id))}",
+        *scratch,
         'cd "$__hpcb_dir" || exit 1',
         *scrub,
         f'__hpcb_cp="$HOME/{node_install.COUNTERPART_DIR}"',

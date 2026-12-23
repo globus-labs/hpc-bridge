@@ -408,3 +408,140 @@ _M = f"{WRONG_BLOCK_MARKER} {_N}"
         "prose", "too-long", "rc0", "rc1", "no-rc", "bare-86", "same-job", "no-nonce", "other-nonce", "mid-line"])
 def test_what_counts_as_a_refusal(rc, stderr, want):
     assert refusal(rc, stderr, _g("112")) == want
+
+
+# -- the same shell through the node program ---------------------------------------------------------------------------
+# A command also goes to a job's node program (hpc_bridge.counterpart's Node), composed by the server exactly as
+# run_shell's is (node_install.shell_command: `wrap` and the env's activation) and sent `wrapped`: the node runs it as
+# it is. One session id is then one shell, whichever way its commands go.
+
+_SHELL_STEPS = {
+    "cwd and env persist": ["mkdir -p 'a dir'; cd 'a dir'; export HB_A=$'two\\nlines' HB_B=\"it's\"",
+                            'pwd; printf "%s|%s\\n" "$HB_A" "$HB_B"'],
+    "an ambient variable is kept only once changed": ["export HB_AMBIENT=changed; echo ok", 'echo "$HB_AMBIENT"'],
+    "a scheduler's variable is never kept": ["export SLURM_JOB_ID=1; export HB_C=1", 'echo "[$HB_C]"'],
+    "noclobber never stops the wrapper's own writes": ["export HB_N=1; cd /", "set -C; export HB_N=2; cd /usr",
+                                                       'echo "$HB_N"; pwd'],
+    "a command that calls exit": ["export HB_E=before; cd /usr; echo kept", "export HB_E=lost; cd /; exit 3",
+                                  'echo "$HB_E"; pwd'],
+    "a failed command keeps its state": ["export HB_F=1; cd /usr; false", 'echo "$HB_F"; pwd; (exit 7)'],
+    "strict mode": ["set -euo pipefail; export HB_S=1; cd /usr", 'echo "${HB_S:-unset}"; pwd'],
+}
+
+
+def _job_node(tmp_path, **kw):
+    import time as _time
+
+    from hpc_bridge import counterpart
+
+    d = tmp_path / "job"
+    d.mkdir(exist_ok=True)
+    (d / "job.env").write_text("SLURM_JOB_ID=424200\n")
+    return counterpart.Node(swarm_id="swm-0123456789ab", job_id="job-0123456789ab", node=0, dir=str(d),
+                            dead_man_s=3600.0, deadline=_time.time() + 86400, native="424200", scheduler="slurm",
+                            lead=True, **kw)
+
+
+def _on_node(n, command, root, env=None, **kw):
+    """One command through the node: composed by the server, run as it is, and waited for."""
+    from hpc_bridge import node_install
+
+    script, nonce = node_install.shell_command(command, Session("default", root), env)
+    got = n.act("run", {"session": "default", "command": script, "wrapped": True, **kw})
+    assert "ticket" in got, got
+    got = n.act("poll", {"ticket": got["ticket"], "wait_s": 30})
+    assert got["state"] == "exited", got
+    return got, nonce
+
+
+def _as_run_shell(command, root):
+    return subprocess.run(["bash", "-c", wrap(command, Session("default", root), result_key="ab12")],
+                          capture_output=True, text=True, env={**os.environ, "SLURM_JOB_ID": "424200"}, timeout=30)
+
+
+def _kept(root):
+    """The session's kept state, its root written out of it."""
+    kept = {}
+    for name in (".cwd", ".env"):
+        with open(f"{root}/sessions/default/{name}") as fh:
+            kept[name] = fh.read().replace(root, "ROOT")
+    return kept
+
+
+@bash_only
+@pytest.mark.parametrize("steps", _SHELL_STEPS.values(), ids=list(_SHELL_STEPS))
+def test_a_wrapped_command_on_a_node_is_run_shells_shell(tmp_path, monkeypatch, steps):
+    """Each step's status and output, and the state the session keeps, are those of the same steps through run_shell's
+    own wrapper."""
+    monkeypatch.setenv("HB_AMBIENT", "as-it-was")
+    n = _job_node(tmp_path)
+    here, there = str(tmp_path / "node"), str(tmp_path / "shell")
+    for step in steps:
+        got, _ = _on_node(n, step, here)
+        want = _as_run_shell(step, there)
+        assert (got["rc"], got["tail"].replace(here, "ROOT")) == (want.returncode, want.stdout.replace(there, "ROOT"))
+        assert _kept(here) == _kept(there)
+    kept = _kept(here)[".env"]
+    assert "SLURM_JOB_ID" not in kept and "HB_AMBIENT=as-it-was" not in kept and "HPCB_SWARM_WORK" not in kept, kept
+    own = tmp_path / "job" / "node0" / "default"
+    assert not (own / "cwd").exists() and not (own / "env").exists()   # no wrapper of the node's own beside it
+
+
+@bash_only
+def test_one_session_id_is_one_shell_on_either_transport(tmp_path):
+    root = str(tmp_path / "scratch")
+    n = _job_node(tmp_path)
+    assert _as_run_shell("mkdir -p here; cd here; export HB_FROM=run_shell", root).returncode == 0
+    got, _ = _on_node(n, 'pwd; echo "$HB_FROM $SLURM_JOB_ID"; export HB_FROM=node; cd ..', root)
+    assert got["tail"] == f"{root}/sessions/default/here\nrun_shell 424200\n"
+    back = _as_run_shell('pwd; echo "$HB_FROM"', root)
+    assert back.stdout == f"{root}/sessions/default\nnode\n"
+    subprocess.run(["bash", "-c", reset_command(Session("default", root))], check=True)   # a reset is run_shell's too
+    assert _on_node(n, 'echo "[${HB_FROM:-}]"', root)[0]["tail"] == "[]\n"
+
+
+@bash_only
+def test_a_wrapped_command_runs_in_the_sessions_env_or_is_refused_by_its_nonce(tmp_path):
+    from hpc_bridge import envs
+
+    root, n = str(tmp_path / "scratch"), _job_node(tmp_path)
+    act = envs.Activation(how="activate", key="a" * 16, line="export HB_ENV=on")
+    got, nonce = _on_node(n, 'echo "[$HB_ENV]"; export HB_OWN=1', root, act)
+    assert got["tail"] == "[on]\n" and envs.refusal(got["rc"], got["tail"], nonce) is None
+    assert _on_node(n, 'echo "[${HB_ENV:-}][$HB_OWN]"', root)[0]["tail"] == "[][1]\n"      # the env is never persisted
+    bad = envs.Activation(how="activate", key="b" * 16, line="false")
+    got, nonce = _on_node(n, "echo RAN", root, bad)
+    ref = envs.refusal(got["rc"], got["tail"], nonce)
+    assert ref is not None and ref.key == "b" * 16 and "RAN" not in got["tail"], got
+
+
+@bash_only
+def test_a_wrapped_session_still_takes_one_command_at_a_time(tmp_path):
+    from hpc_bridge import node_install
+
+    root, n = str(tmp_path / "scratch"), _job_node(tmp_path)
+
+    def run(session):
+        script, _ = node_install.shell_command("sleep 30", Session(session, root))
+        return n.act("run", {"session": session, "command": script, "wrapped": True})
+
+    try:
+        first = run("default")
+        assert run("default") == {"refused": "busy", "ticket": first["ticket"]}
+        assert "ticket" in run("other")
+    finally:
+        n.stop_now()
+
+
+@bash_only
+def test_a_node_program_that_does_not_know_wrapped_runs_the_command_the_same(tmp_path):
+    """An earlier build of the node program ignores `wrapped` and sources the command inside its own wrapper: the
+    status, the output and the session's state are the same."""
+    from hpc_bridge import node_install
+
+    root, n = str(tmp_path / "scratch"), _job_node(tmp_path)
+    for command, rc, out in (("mkdir -p d; cd d; export HB_O=1; (exit 4)", 4, ""), ('pwd; echo "$HB_O"', 0, None)):
+        script, _ = node_install.shell_command(command, Session("default", root))
+        t = n.act("run", {"session": "default", "command": script})["ticket"]
+        got = n.act("poll", {"ticket": t, "wait_s": 30})
+        assert got["rc"] == rc and got["tail"] == (out if out is not None else f"{root}/sessions/default/d\n1\n"), got
