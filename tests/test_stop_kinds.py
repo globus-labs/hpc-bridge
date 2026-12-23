@@ -669,7 +669,7 @@ def _a_campaign(app, eid: str, token: int = 4343) -> str:
     """A campaign of endpoint `eid` that can still bill (open), as the ledger holds one another session opened."""
     led = ledger_session.ledger_of(app)
     led.add_campaign(CID, facility="mine", endpoint_id=eid, scheduler="slurm", session="gone",
-                     owner=ledger_session.owner_of(app), uec={"partition": "main", "hpcb_pool": token}, uec_hash="h",
+                     owner=ledger_session.owner_of(app), uec={"partition": "main", "hpcb_block": token}, uec_hash="h",
                      pool={"max_blocks": 2}, terms={}, task_walltime_s=60.0, walltime_s=3600.0, max_blocks=2, nodes=1,
                      workers_per_node=None, drain_period_s=60.0, max_idletime_s=120.0, deadline=time.time() + 3600,
                      at_deadline="drain", envelope_id=None, job_id=None, block_request=token)

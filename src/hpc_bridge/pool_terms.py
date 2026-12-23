@@ -5,16 +5,18 @@ What it is: the rules the SSH pool and the facility pool share. The two never im
 here."""
 from __future__ import annotations
 
+import json
 import math
 import secrets
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
 from . import resources, row_engine
 from .context import AppCtx, facility_meta
 from .facility.remote import BLOCK_MAX
-from .pool_backend import PoolRefusal, PoolSpec
+from .models import CancelResult
+from .pool_backend import PoolRefusal, PoolSpec, Record
 from .sched_adapter import adapter_for
 from .terms import queue_word
 
@@ -23,10 +25,24 @@ POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
 MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
 ENGINE_IDLE_S = 120.0          # GlobusComputeEngine's job_status_kwargs max_idletime, where a template sets none (S7)
 LATE_IDLE_MARGIN_S = 30.0      # a block's idle release comes up to parsl's strategy period after max_idletime
+SEND_GRACE_S = 60.0            # an abort is `down` only this long after the last send and the abort (S5: a stray
+                               # submit revived a user endpoint and a block in ~18 s)
+NO_CHANNEL = ("no channel here can read or end this pool's blocks (a facility endpoint, or another endpoint than the "
+              "bound one): its blocks idle-release on their own — or, if that is skipped (as after an external "
+              "cancel), at the latest at their walltime")
 
 
 def _now() -> float:
     return time.time()
+
+
+def uec_of(rec: Record) -> dict[str, Any]:
+    """The config a campaign's pool was opened with, as its record keeps it; {} where that cannot be read."""
+    try:
+        out = json.loads(rec.get("uec") or "{}")
+    except ValueError:
+        return {}
+    return out if isinstance(out, dict) else {}
 
 
 def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
@@ -72,6 +88,25 @@ def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float
     factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s), min_charge_h)
     return float(max_blocks) * float(rate) * (hours * factor + after * resources.billed_hours(walltime_s,
                                                                                               min_charge_h))
+
+
+def window(max_blocks: int, workers_per_node: int | None, *, nodes_per_block: int = 1,
+           measured: int | None = None) -> int:
+    """Tasks out at once: max_blocks × nodes × workers — one worker per block until a block reported its own count
+    (`measured`, PARSL_WORKER_COUNT), never more than the config allows."""
+    if measured is None or measured < 1:
+        per = 1
+    elif workers_per_node:
+        per = min(int(measured), int(workers_per_node))
+    else:
+        per = int(measured)
+    return max(1, int(max_blocks) * max(1, int(nodes_per_block)) * per)
+
+
+def window_of(camp: dict[str, Any]) -> int:
+    seen = camp.get("workers_seen")
+    return window(int(camp["max_blocks"]), camp.get("workers_per_node"), nodes_per_block=int(camp.get("nodes") or 1),
+                  measured=int(seen) if seen else None)
 
 
 def slot_factor(life_s: float, min_charge_h: float | None) -> float:
@@ -128,3 +163,14 @@ def draw_token(taken: Collection[int]) -> int:
     while token in taken:
         token = secrets.randbelow(BLOCK_MAX - 1) + 1
     return token
+
+
+def abort_refused(cid: str, *, more: str = "") -> CancelResult:
+    """An abort of a pool nothing here can end: nothing was changed, and what can be done instead."""
+    return CancelResult(id=cid, status="refused", mode="abort", notice=(
+        f"Refused, nothing was changed: {cid} is drain-only here — {NO_CHANNEL}. cancel('{cid}', 'drain') admits "
+        f"nothing more.{more}"))
+
+
+def named(camps: Sequence[dict[str, Any]]) -> str:
+    return "; ".join(f"{c['id']} ({c['state']}, up to {c['max_blocks']} block(s))" for c in camps)

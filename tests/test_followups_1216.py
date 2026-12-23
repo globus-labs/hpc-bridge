@@ -1086,7 +1086,7 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
         slurm, monkeypatch):  # noqa: F811
     """The Jobs-mode scancel went to A and landed; the re-bind came during the envelope's campaign step. Round 3 had
     answered "nothing was cancelled … nothing was sent" and skipped `_end_unlisted`, so A's ledger kept the job live."""
-    from hpc_bridge import pool, server
+    from hpc_bridge import backends, parsl_pool, pool, server
     from hpc_bridge.models import CancelResult
 
     app = slurm.app
@@ -1106,7 +1106,7 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
         return CancelResult(id=cid, status="draining", mode=mode, notice=f"{cid}: (its answer)")
 
     monkeypatch.setattr(type(led), "campaigns", campaigns)
-    monkeypatch.setattr(pool, "_facility_pool", lambda cp: False)
+    monkeypatch.setattr(backends, "for_campaign", lambda app_, cp: parsl_pool.ParslPool(cp))
     monkeypatch.setattr(pool, "cancel_campaign", cancel_campaign)
     res = await server._cancel(app, env_id, "abort")
     words = res.notice or ""

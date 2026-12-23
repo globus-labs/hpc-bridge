@@ -448,7 +448,25 @@ class PoolBackend(RowBackend, Protocol):
         block request. (None, None): that release cannot reach it."""
         ...
 
+    def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
+        """Whether a campaign that admits nothing and holds no row is over once its deadline passes, with no listing:
+        nothing here could read its blocks."""
+        ...
+
+    def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
+        """What a campaign's status says of its pool, each sentence after a space: how its blocks end, the jobs of it
+        still `listed`."""
+        ...
+
     def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
-                      ended: Ended) -> CancelResult | None:
-        """The answer to a cancel where the slice's own differs from the queue's. None: the queue's."""
+                      ended: Ended | None) -> CancelResult | None:
+        """The answer to a cancel where the slice's own differs from the queue's. `ended`: what `end` did; None where
+        nothing here could end the pool when the cancel began (an abort of an open campaign is refused then, and nothing
+        was changed). None: the queue's."""
+        ...
+
+    def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
+                    choice: str | None) -> EndpointStatus:
+        """A stop's answer `st` with the campaigns `recs` in it that the stop only drained, since nothing here proves
+        their end (`proves_end`). `choice`: the user's answer for the campaigns, if the stop had one."""
         ...

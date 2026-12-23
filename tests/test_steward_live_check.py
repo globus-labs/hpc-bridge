@@ -600,7 +600,7 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     import dataclasses
     import json
 
-    from hpc_bridge import pool, stewards
+    from hpc_bridge import pool, pool_terms, stewards
     from tests.support.runners import _DoneFuture, _Res
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
@@ -666,7 +666,7 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     b1 = await check.run_facility_block(1)
     app.lay._canary = dataclasses.replace(app.lay._canary, worker_job="42")   # the next block: another job
     b2 = await check.run_facility_block(2)
-    monkeypatch.setattr(pool, "SEND_GRACE_S", 0.0)                           # drained at once once its row is back
+    monkeypatch.setattr(pool_terms, "SEND_GRACE_S", 0.0)                     # drained at once once its row is back
     await check.run_pool()
     names = {e["name"]: e for e in check.expectations([], False)}
     failed = {n: e["detail"] for n, e in names.items() if not e["ok"] and not e.get("info")}

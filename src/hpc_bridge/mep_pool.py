@@ -18,16 +18,20 @@ A key the template does not render is not sent (the template's own value stands)
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from . import pool_terms, resources, sched_channel, stewards, warmth
+from . import ledger_session, pool_terms, resources, sched_channel, stewards, warmth
 from .config import _parse_hhmmss
-from .context import AppCtx, facility_key, facility_meta, facility_uep, scheduler_of
-from .models import CampaignTerms
-from .notices.phrases import more_cpus_clause, personal_route_pointer
-from .pool_backend import OpenPool, PoolPlan, PoolRefusal, PoolSpec
+from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep, scheduler_of
+from .models import BlockLeft, CampaignTerms, CancelResult, EndpointStatus
+from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
+from .pool_backend import Ended, Listing, OpenPool, PoolPlan, PoolRefusal, PoolSpec, Queue, Record
+from .pool_tasks import PoolTasks
 from .pool_terms import (
     ENGINE_IDLE_S,
     drain_words,
@@ -282,8 +286,118 @@ async def _place_steward(app: AppCtx, plan: PoolPlan, token: int, cid: str,
     return fitted.wire, stewards.Prepared(stewards.Placement(None, "not_rendered"))
 
 
-class MepPool:
-    """The facility endpoint's pool: planned by reading the facility's own template back."""
+def _steward_placed(app: AppCtx, rec: Record) -> bool:
+    """The campaign's pool blocks carry a steward: its mailbox row has a mailbox, not closed (ledger read only)."""
+    try:
+        box = ledger_session.ledger_of(app).steward_box("campaign", str(rec["id"]))
+    except Exception:  # noqa: BLE001 - unread: none, drain-only as before
+        return False
+    return box is not None and bool(box.get("mailbox")) and box.get("closed_at") is None
+
+
+def _left_facility(app: AppCtx, rec: Record) -> list[BlockLeft]:
+    """A facility endpoint's pool blocks, as its rows reported them: nothing here can read or end them. Each bills at
+    the latest until its walltime from its first row's start (the block started before it) and the charge allowance a
+    facility may bill past it (resources.bill_bound_s), and the user's own qdel/scancel on the facility ends it
+    sooner."""
+    led = ledger_session.ledger_of(app)
+    wall = float(rec.get("walltime_s") or 0.0)
+    first: dict[str, float] = {}
+    for b in led.campaign_batches(rec["id"]):
+        for t in led.tasks(b["id"]):
+            job, st = t.get("job_id"), t.get("started_at")
+            if job and isinstance(st, int | float) and st > 0:
+                first[str(job)] = min(first.get(str(job), float(st)), float(st))
+    cancel = adapter_for(str(rec.get("scheduler") or "")).cancel   # the campaign's own facility's
+    out = []
+    for j in json.loads(rec.get("blocks_seen") or "[]"):
+        until = (first[str(j)] if str(j) in first else pool_terms._now()) + resources.bill_bound_s(wall)
+        out.append(BlockLeft(job_id=str(j), bill_until=iso_utc(until), how_to_end=(
+            f"`{cancel} {shlex.quote(str(j))}` on the facility ends it — once nothing of the campaign is queued or "
+            "running: a cancel while work is queued gets a replacement block (S6); nothing here can cancel it. Else it "
+            f"ends by itself after {float(rec.get('max_idletime_s') or 0):g} s idle{_skipped_end(app)}")))
+    return out
+
+
+def _blocks_words(blocks: list[BlockLeft]) -> str:
+    """The blocks a facility endpoint's campaign left, for an answer that has no blocks_left of its own."""
+    if not blocks:
+        return ""
+    return " Its block(s): " + "; ".join(f"{b.job_id}, billing at the latest until {b.bill_until} — {b.how_to_end}"
+                                          for b in blocks) + "."
+
+
+def _facility_ends(app: AppCtx, rec: Record, *, stewards: bool = False) -> str:
+    """How a facility endpoint's drained campaign ends, said plainly (the user's choice, 2026-12-02): `draining`, its
+    reservation held until its deadline; its blocks end by themselves. `stewards`: an abort through its blocks'
+    stewards, which can end a block but never read the scheduler."""
+    held = ("Its reservation ended at its deadline." if rec["state"] == "closed" else
+            f"Draining — reservation held until {iso_utc(float(rec['deadline']))}.")
+    if stewards:
+        return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler: only a block's own steward "
+                "can end it, and nothing here reads the scheduler, so this answer stays `draining`. A block no steward "
+                f"ended ends by itself, released after {float(rec.get('max_idletime_s') or 0):g} s idle"
+                f"{_skipped_end(app)}. A block still pending in the queue reported nothing and cannot be named here "
+                "(the user's own qstat/squeue lists it).")
+    return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler, so nothing here can read or end "
+            "its blocks, and this answer stays `draining`. Each block ends by itself, released after "
+            f"{float(rec.get('max_idletime_s') or 0):g} s idle{_skipped_end(app)}. A block still pending in "
+            "the queue reported nothing and cannot be named here (the user's own qstat/squeue lists it).")
+
+
+def _aborted_facility(app: AppCtx, rec: Record, holding: int, dropped: int, ended: Ended) -> CancelResult:
+    """cancel(rec, "abort") on a facility endpoint through the pool's stewards (`MepPool.end`): its config retired
+    and its backlog dropped by the queue, then — once drained — `end()` to its blocks' current stewards. The answer
+    is `draining` for good, as a facility pool's always is (closing keeps today's evidence, or its deadline): each block
+    its rows reported, the ones a steward's `end()` was accepted for said so (first-hand: its answer, `cancelling
+    <job>`; the scheduler's accounting the confirmation, the user's own qdel/scancel the fallback if it is still
+    listed), and the others with the user's own qdel/scancel, as before."""
+    from .notices.stop import _same_job, _steward_ended
+
+    cid, said = rec["id"], set()
+    cancel = adapter_for(str(rec.get("scheduler") or "")).cancel + " {job}"
+    left: list[BlockLeft] = []
+    lines: list[str] = []
+    accepted: set[str] = set()
+    for b in _left_facility(app, rec):
+        hit = next((j for j in ended.cancelled if _same_job(j, b.job_id)), None)
+        if hit is None:
+            left.append(b)
+            continue
+        said.add(hit)
+        accepted.add(str(b.job_id))
+        lines.append(_steward_ended(str(b.job_id), ended.cancelled[hit], cancel))
+        left.append(BlockLeft(job_id=b.job_id, bill_until=b.bill_until, how_to_end=(
+            f"its steward accepted end() and answered `cancelling {b.job_id}` — the scheduler's accounting is the "
+            f"confirmation; if it is still listed, `{cancel.format(job=b.job_id)}` on the facility ends it")))
+    lines += [_steward_ended(j, at, cancel) for j, at in ended.cancelled.items() if j not in said]
+    out = " ".join(lines)
+    more = "" if not holding else (f" {holding} row(s) of it are still out: once they are, cancel('{cid}', 'abort') "
+                                   "again sends end() to its blocks' stewards (a queued task would make a replacement "
+                                   "block).")
+    rest = _blocks_words([b for b in left if str(b.job_id) not in accepted])
+    return CancelResult(id=cid, status="draining", mode="abort", backlog_dropped=dropped, in_flight=holding,
+                        blocks_left=left,
+                        notice=(f"{cid} aborted: its config retired, {dropped} backlog row(s) cancelled; "
+                                f"{ended.said or 'no end() sent'}.{(' ' + out) if out else ''}{more}{rest} "
+                                f"{_facility_ends(app, rec, stewards=True)}"))
+
+
+def _drained_facility(app: AppCtx, rec: Record, holding: int, mode: str = "drain") -> CancelResult:
+    """cancel(rec, "drain") on a facility endpoint: admission stopped (the caller paused it), and the answer is
+    `draining` for good — never `down` — naming each block its rows reported and the user's own qdel/scancel."""
+    cid = rec["id"]
+    what = ("closed at its deadline" if rec["state"] == "closed" else
+            f"drained: it admits nothing more; {holding} row(s) out finish on their own (resume with "
+            f"open_campaign(campaign_id='{cid}', confirm_spend=True))")
+    return CancelResult(id=cid, status="draining", mode=mode, in_flight=holding,  # type: ignore[arg-type]
+                        blocks_left=_left_facility(app, rec), notice=f"{cid} {what}. {_facility_ends(app, rec)}")
+
+
+class MepPool(PoolTasks):
+    """The facility endpoint's pool: planned by reading the facility's own template back. No login shape reaches its
+    scheduler, so it is ended and read through its blocks' stewards, where one is placed in them (hpc_bridge.stewards;
+    vault `Planned/Stewards.md` §9), and only drained where none is."""
 
     proves_end: ClassVar[bool] = False
 
@@ -378,3 +492,95 @@ class MepPool:
         fitted = await asyncio.to_thread(fit_facility_pool, app, plan.spec, pool_token=token, min_charge_h=plan.min_h)
         wire, prep = await _place_steward(app, plan, token, campaign_id, fitted)
         return OpenPool(wire, token, prep)
+
+    def why_no_end(self, app: AppCtx, rec: Record) -> str | None:
+        """Its blocks' stewards end and read it, with stewards on and one placed in them (its mailbox open)."""
+        return None if app.stewards and _steward_placed(app, rec) else pool_terms.NO_CHANNEL
+
+    async def end(self, app: AppCtx, rec: Record) -> Ended:
+        """`end()` to each of its current stewards (several blocks may run at once; one whose `end()` was accepted is
+        never called again), concurrently, each call bounded — only once the campaign is drained: no row of it holds a
+        slot, and the last send and the abort are SEND_GRACE_S old, since a queued or in-flight task makes a
+        replacement block (A4). `Ended.cancelled`: the jobs they said they cancel."""
+        holding = len(ledger_session.ledger_of(app).campaign_holding(rec["id"]))
+        age = pool_terms._now() - max(float(rec.get("abort_at") or 0.0), float(rec.get("last_send_at") or 0.0))
+        if holding or age < pool_terms.SEND_GRACE_S:
+            why = (f"{holding} row(s) of it still hold a slot" if holding else
+                   f"the last send or the abort was {max(0.0, age):.0f} s ago")
+            return Ended(f"not drained: {why}, and a queued or running task makes a replacement block, so no end() "
+                         "was sent")
+        done = await stewards._end_calls(app, "campaign", [str(rec["id"])], once=True,
+                                         budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
+        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks",   # none answered: it may have
+                     cancelled={str(a["cancelling"]): (agent, at) for agent, a, at in done},   # run (no answer came)
+                     went="sent" if done else "maybe")
+
+    async def listing(self, app: AppCtx, rec: Record) -> Listing:
+        """Its mailbox read (`ok`: the read succeeded). `jobs`: its block jobs not ended first-hand — those of its
+        stewards still up (running, or silent), and the blocks its rows reported where no steward was heard. Never
+        `quiet`: silence, or the stewards alone, never close a campaign."""
+        cid = str(rec["id"])
+        if not app.stewards:   # (`why_no_end` says so first; a server with them off reads none)
+            return Listing(False, said="this server has stewards off: its stewards' mailbox is not read")
+        try:
+            ok = await stewards.read(app, "campaign", cid, budget_s=stewards.READ_S) is True
+            heard = ledger_session.ledger_of(app).stewards_of("campaign", cid)
+        except Exception as exc:  # noqa: BLE001 - not read: never `down`
+            return Listing(False, said=f"{type(exc).__name__}: {exc}")
+        up = [str(s["native"]) for s in heard if s["state"] == "up" and s.get("native")]
+        known = {str(s["native"]) for s in heard if s.get("native")}
+        unheard = [str(j) for j in json.loads(rec.get("blocks_seen") or "[]") if str(j) not in known]
+        jobs_ = list(dict.fromkeys([*up, *unheard]))
+        return Listing(ok, jobs=jobs_, unproven="the manager's log could not be read",   # it has none here
+                       said="" if ok else "its stewards' mailbox could not be read")
+
+    def blocks_left(self, app: AppCtx, q: Queue | None, rec: Record) -> list[BlockLeft]:
+        return _left_facility(app, rec)
+
+    def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
+        """A facility endpoint's drained campaign holds its reservation until its deadline (the user's choice,
+        2026-12-02): nothing can read its blocks there, so it closes then, by the clock — one aborted through its
+        stewards too (its listing never settles it: §13 Q4)."""
+        return rec["state"] == "paused" or (rec["state"] == "aborting" and _steward_placed(app, rec))
+
+    def spared(self, rec: Record) -> tuple[str | None, int | None]:
+        return None, None
+
+    def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
+        ends = f" {_facility_ends(app, rec)}" if rec["state"] == "paused" else ""
+        return ends + super().status_words(app, rec, listed)
+
+    def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
+                      ended: Ended | None) -> CancelResult | None:
+        """`draining` for good, whatever the stewards say (§13 Q4)."""
+        if ended is None and mode == "abort" and rec["state"] in ("open", "paused"):
+            # a facility endpoint's pool can never be aborted, whatever the session connects next: it stays on the
+            # endpoint it started on (review round 1: following the pointer left it billing, still drain-only). A
+            # campaign opened on your own endpoint can be: the pointer is for that one — and only while that same
+            # facility's endpoint is bound, since the pointer names the bound facility (review round 2: a polaris
+            # campaign was pointed at anvil's route)
+            here = facility_caps(app).facility_endpoint and rec.get("facility") == facility_key(app)
+            return pool_terms.abort_refused(str(rec["id"]), more=(
+                " It stays drain-only wherever this session connects next: a campaign stays on the endpoint it started "
+                "on. A campaign opened on your own endpoint can be aborted."
+                + (" " + personal_route_pointer(app) if here else "")))
+        if ended is None or mode == "drain":
+            return _drained_facility(app, rec, holding, mode)
+        out = _aborted_facility(app, rec, holding, dropped, ended)
+        out._went = ended.went
+        return out
+
+    def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
+                    choice: str | None) -> EndpointStatus:
+        """Drained with no question, since nothing there can be ended, and named as they are now, each with the blocks
+        its rows reported (until when each bills, at the latest, and the user's own qdel/scancel): `draining`, never
+        `down`."""
+        if st.status == "down":
+            st.status, st.spend_stopped = "draining", None
+        cannot = ("An abort cannot be done on a facility endpoint (hpc-bridge has no channel to its scheduler): "
+                  if choice == "cancel" else "")
+        blocks = "".join(_blocks_words(_left_facility(app, c)) for c in recs)
+        st.notice = (f"{cannot}Drained — nothing more is admitted: {pool_terms.named(recs)}. Each holds its "
+                     f"reservation until its deadline, and its blocks end by themselves (drain-only on a facility "
+                     f"endpoint).{blocks} The session's own block: {st.notice or 'nothing to say.'}")
+        return st

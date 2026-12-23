@@ -1,5 +1,5 @@
 """Stewards in SSH compute blocks (vault `Planned/Stewards.md`, step 4; `Modules/stewards.md`): the session's block —
-which `run_batch` rows ride — and SSH campaign pools, plus `pool.StewardChannel`.
+which `run_batch` rows ride — and SSH campaign pools, plus a facility pool's end through them (`mep_pool.MepPool`).
 
 What is pinned (the design's §1, §7, §9 and the step's must-holds):
 - the worker_init snippet: its text, the facility templates' rules (A9's `snippet_problems`, ported here), its render
@@ -14,7 +14,7 @@ What is pinned (the design's §1, §7, §9 and the step's must-holds):
 - the placement is prepared before the lock and the exchange is never called under it; an unused one's mailbox goes;
 - stop and teardown answers are identical to flag-off for the same scheduler listing; `end()` goes before the release,
   and only after a drain;
-- `StewardChannel` never makes a campaign `down` on silence or on `ending` alone; its `end()` waits for the drain;
+- a facility pool (`MepPool`) never makes a campaign `down` on silence or on `ending` alone; its `end()` waits for the drain;
 - A3 as a unit property: the steward is no worker and no task (the wire differs in worker_init only; no task more);
 - "no steward" stays first-class: a placement that answered none leaves the config as with the flag off.
 
@@ -35,7 +35,20 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import earlier, ledger_session, live_work, login, node_install, pool, server, stewards, warmth
+from hpc_bridge import (
+    backends,
+    earlier,
+    ledger_session,
+    live_work,
+    login,
+    mep_pool,
+    node_install,
+    pool,
+    pool_terms,
+    server,
+    stewards,
+    warmth,
+)
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.context import SentCheck
 from hpc_bridge.facility import remote
@@ -971,10 +984,10 @@ async def test_steward_channel_ends_only_once_drained(monkeypatch, hub, tmp_path
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     s = _Steward(hub, m, job="501")
     s.started()
-    ch = pool.StewardChannel()
+    ch = mep_pool.MepPool()
     young = await ch.end(w.app, camp)
     assert "not drained" in young.said and s.asked == []
-    camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool.SEND_GRACE_S)
+    camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     monkeypatch.setattr(Ledger, "campaign_holding", lambda self, cid: [{"batch_id": "b", "idx": 0}])
     held = await ch.end(w.app, camp)
@@ -989,7 +1002,7 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
                                                                                 no_login):
     w = _campaign_world(tmp_path)
     _on(monkeypatch, w.app, hub)
-    camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool.SEND_GRACE_S)
+    camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
     m = hub.new_mailbox("campaign")
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     if heard != "nothing":
@@ -997,9 +1010,9 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
         s.started()
         if heard == "ending":
             s.ending("end")                                           # ended first-hand, by its own end()
-    monkeypatch.setattr(pool, "channel_for", lambda app, c: pool.StewardChannel())
-    lst = await pool.StewardChannel().listing(w.app, camp)
-    assert lst.exited is None and lst.procs == 0
+    monkeypatch.setattr(backends, "for_campaign", lambda app, c: mep_pool.MepPool(c))
+    lst = await mep_pool.MepPool().listing(w.app, camp)
+    assert not lst.quiet and lst.busy == ""
     if heard == "ending":
         assert lst.ok and lst.jobs == []
     after, _lst, _ended = await pool._abort_step(w.app, camp)

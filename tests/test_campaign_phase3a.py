@@ -31,7 +31,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   envelope); `cancel("camp-…", "drain"|"abort")` → CancelResult (down only once nothing of the pool can bill).
 - `stop_endpoint(…, campaigns=None|"cancel"|"keep")` (server seam `server._stop_endpoint(app, campaigns=…)`): with a
   campaign that can still bill, a stop with no choice asks and changes nothing (as `jobs` and `handoffs` do).
-- `hpc_bridge.pool` (pure parts): STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
+- the pure parts, in `hpc_bridge.pool`, `pool_terms`, `parsl_pool` and `row_engine`: STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
   `PoolStateError`,
   `window(max_blocks, workers_per_node, *, nodes_per_block=1, measured=None)`, `next_chunk(row_walls, *, window,
   backlog)`, CHUNK_TARGET_S, CHUNK_SPAN_S, CHUNK_MAX, POOL_MARGIN_S, POOL_IDLE_S, `chunk_bound_s(task_walltime_s)`,
@@ -277,14 +277,14 @@ def test_a_paused_campaign_past_its_deadline_never_resumes():
 # ---- 2. the window and chunking (pure) ---------------------------------------------------------------------------------
 
 def test_the_window_is_the_pools_capacity_an_unknown_worker_count_counting_one_per_block():
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
-    assert pool.window(2, 4) == 2                       # nothing measured yet: one per block
-    assert pool.window(2, 4, measured=4) == 8           # max_blocks × nodes × workers
-    assert pool.window(2, 4, measured=3) == 6           # parsl capped the workers at the cores it saw: the measure wins
-    assert pool.window(2, 4, measured=9) == 8           # never above what the config allows
-    assert pool.window(3, None, measured=None) == 3
-    assert pool.window(1, 4, nodes_per_block=2, measured=4) == 8
+    assert pool_terms.window(2, 4) == 2                 # nothing measured yet: one per block
+    assert pool_terms.window(2, 4, measured=4) == 8     # max_blocks × nodes × workers
+    assert pool_terms.window(2, 4, measured=3) == 6     # parsl capped the workers at the cores it saw: the measure wins
+    assert pool_terms.window(2, 4, measured=9) == 8     # never above what the config allows
+    assert pool_terms.window(3, None, measured=None) == 3
+    assert pool_terms.window(1, 4, nodes_per_block=2, measured=4) == 8
 
 
 def test_chunks_start_at_one_row_then_follow_the_measured_rows():
@@ -692,7 +692,7 @@ def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path
     """`campaign_scoped_abort`, at the login node: SIGTERM to the pool's user endpoint (found by its block request, a
     whole-line match — token 12 is not 123), then a cancel of the jobs of THAT user endpoint's directory only. Another
     campaign's pool, the session's block and a Jobs-mode job are left running."""
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     sched, home = FakeSched(tmp_path / "sched", user="u"), tmp_path / "home"
     a, pa = _uep(home, 12)
@@ -700,7 +700,7 @@ def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path
     s, ps = _uep(home, 777)
     ja, jb, js, jj = _job(sched, home, a), _job(sched, home, b), _job(sched, home, s), _job(sched, home, None, name="j")
     try:
-        cmd = pool.abort_cmd("slurm", EID, 12)
+        cmd = parsl_pool.abort_cmd("slurm", EID, 12)
         p = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True, timeout=60,
                            env={**sched.env(), "HOME": str(home)})
         assert _gone(pa), p.stdout + p.stderr
@@ -717,12 +717,12 @@ def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path
 def test_a_stale_pid_file_never_kills_another_process(tmp_path):
     """daemon.pid outlives its process; the pid may be another program's by now: only a process whose arguments name
     the user endpoint's directory is signalled."""
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     sched, home = FakeSched(tmp_path / "sched", user="u"), tmp_path / "home"
     a, pa = _uep(home, 12, args="vim notes.txt")
     try:
-        p = subprocess.run([_BASH, "-c", pool.abort_cmd("slurm", EID, 12)], capture_output=True, text=True,
+        p = subprocess.run([_BASH, "-c", parsl_pool.abort_cmd("slurm", EID, 12)], capture_output=True, text=True,
                            timeout=60, env={**sched.env(), "HOME": str(home)})
         assert pa.poll() is None, p.stdout
         assert "stale" in p.stdout and a in p.stdout, p.stdout
@@ -732,10 +732,10 @@ def test_a_stale_pid_file_never_kills_another_process(tmp_path):
 
 @pytest.mark.parametrize("eid,token", [("not-a-uuid", 12), (EID, 0), (EID, True), (EID, "12"), (EID, 2 ** 48)])
 def test_the_abort_command_is_built_from_validated_values_only(eid, token):
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     with pytest.raises(ValueError):
-        pool.abort_cmd("slurm", eid, token)
+        parsl_pool.abort_cmd("slurm", eid, token)
 
 
 async def _with_rows(w, n=10):

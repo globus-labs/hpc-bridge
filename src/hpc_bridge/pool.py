@@ -14,16 +14,11 @@ Its config is fixed when it opens; its worst case to the deadline is reserved ag
   most CHUNK_MAX, at most the backlog's share of the window). A chunk's wrapper starts no row once it is CHUNK_SPAN_S
   old, so a task runs at most CHUNK_SPAN_S + task_walltime_s (+ the wrapper's tail): `drain_period` is the walltime
   less that and a margin. The rows a chunk never started go back to the backlog unrun.
-- **The stop is the campaign's.** An abort retires the pool's config first, drops the backlog, then — over the free
-  login shape, as run_shell(shape="login") runs any command — SIGTERMs the user endpoint whose log names the pool's
-  block request (only where that process's own arguments name its directory) and cancels the jobs of that directory
-  alone (`abort_cmd`). Other campaigns, Jobs-mode jobs and the session's own block are never touched.
-- **Facility endpoints** (batch phase 3b). On a facility's multi-user endpoint (Polaris, …) a campaign is DRAIN-ONLY:
-  hpc-bridge has no channel to that facility's scheduler, so an abort is refused by name and a drain answers
-  `draining` for good, naming each block job its rows reported and the user's own qdel/scancel; it holds its
-  reservation until its deadline. Its pool is what the facility's template renders or fixes (`fit_facility_pool`, the
-  gate a reader can follow rule by rule): keys it fixes otherwise are refused by name. Its own user endpoint comes from
-  a pool token (`hpcb_pool`): an unrendered key on an open schema (spike S3a), else the start of `worker_init`.
+- **The stop is the campaign's.** An abort retires the pool's config first, drops the backlog, then has the pool's
+  backend end it and read what is left (hpc_bridge.pool_backend). Other campaigns, Jobs-mode jobs and the session's own
+  block are never touched.
+- **The backends.** What the pool runs on answers for itself: `parsl_pool` on an endpoint hpc-bridge stood up over SSH,
+  `mep_pool` on a facility's multi-user endpoint (drain-only there, or ended through its blocks' stewards).
 """
 from __future__ import annotations
 
@@ -34,13 +29,11 @@ import json
 import math
 import re
 import secrets
-import shlex
 import statistics
 import sys
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Protocol, assert_never
+from typing import Any
 
 from . import (
     backends,
@@ -50,6 +43,7 @@ from . import (
     ledger_session,
     live_work,
     meter,
+    pool_terms,
     resources,
     row_engine,
     sched_channel,
@@ -65,10 +59,9 @@ from .context import (
     _no_facility_bound,
     facility_caps,
     facility_key,
-    sched_of,
     scheduler_of,
 )
-from .facility.remote import BLOCK_REQUEST_LOG, block_number
+from .facility.remote import block_number
 from .ledger import (
     ENVELOPE_ADMITTING,
     HOLDING,
@@ -81,11 +74,9 @@ from .ledger import (
 from .models import (
     NAME,
     NATIVE_ID,
-    UUID,
     WALLTIME,
     BatchCounts,
     BatchStatus,
-    BlockLeft,
     CampaignInfo,
     CampaignResult,
     CampaignTerms,
@@ -94,16 +85,17 @@ from .models import (
     EnvelopeInfo,
     EnvelopeRequest,
 )
-from .notices.phrases import _skipped_end, personal_route_pointer
-from .pool_backend import OpenPool, PoolBusy, PoolPlan, PoolRefusal, PoolSpec, uec_hash
+from .notices.phrases import _skipped_end
+from .pool_backend import Ended, Listing, OpenPool, PoolBusy, PoolPlan, PoolRefusal, PoolSpec, uec_hash
 from .pool_terms import (
     ENGINE_IDLE_S,
     LATE_IDLE_MARGIN_S,
     drain_period_s,
+    named,
+    uec_of,
+    window_of,
 )
-from .sched_adapter import adapter_for
 from .sched_channel import fig, iso_utc
-from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
 from .terms import (
     cost_words,
     own_columns,
@@ -126,8 +118,6 @@ MAX_IDLE_S = 86400.0
 WALLS_KEPT = 64
 TICK_S = 2.0
 IDLE_TICK_S = 10.0             # the background pass while nothing of the campaign is out (its deadline still acts)
-SEND_GRACE_S = 60.0            # an abort is `down` only this long after the last send and the abort (S5: a stray
-                               # submit revived a user endpoint and a block in ~18 s)
 REST_EVERY_S = 10.0            # how often a restarted server pulls the chunks it holds no future for
 STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
 # …within this: a real read is a round trip, then a 1 s idle listen that says the mailbox is empty, and stewards.read
@@ -199,19 +189,6 @@ def step(state: str, event: str, *, at_deadline: str = "drain", past_deadline: b
     raise PoolStateError(f"unknown campaign event {event!r}")
 
 
-def window(max_blocks: int, workers_per_node: int | None, *, nodes_per_block: int = 1,
-           measured: int | None = None) -> int:
-    """Tasks out at once: max_blocks × nodes × workers — one worker per block until a block reported its own count
-    (`measured`, PARSL_WORKER_COUNT), never more than the config allows."""
-    if measured is None or measured < 1:
-        per = 1
-    elif workers_per_node:
-        per = min(int(measured), int(workers_per_node))
-    else:
-        per = int(measured)
-    return max(1, int(max_blocks) * max(1, int(nodes_per_block)) * per)
-
-
 def next_chunk(row_walls: list[float], *, window: int, backlog: int) -> int:
     """Rows per task: 1 until enough rows were measured (the window's worth, at most CHUNK_PROBE, at least 2), then
     ⌈CHUNK_TARGET_S ÷ the median row⌉, at most CHUNK_MAX and at most the backlog's share of the window."""
@@ -223,120 +200,6 @@ def next_chunk(row_walls: list[float], *, window: int, backlog: int) -> int:
     k = CHUNK_MAX if med <= 0 else math.ceil(CHUNK_TARGET_S / med)
     share = math.ceil(max(0, int(backlog)) / max(1, int(window)))
     return max(1, min(k, CHUNK_MAX, max(1, share)))
-
-
-# ---- the login-node commands (run over the free login shape, never a fresh SSH) --------------------------------------
-
-def _checked(eid: str, token: Any) -> int:
-    if not UUID.fullmatch(eid or ""):
-        raise ValueError(f"not an endpoint id: {eid!r}")
-    n = block_number(token)
-    if n is None:
-        raise ValueError(f"not a block request hpc-bridge draws: {token!r}")
-    return n
-
-
-def abort_cmd(scheduler: str, eid: str, token: Any) -> str:
-    """Login-shape one-liner that ends a campaign's pool: SIGTERM the user endpoint whose own log names the pool's block
-    request (a whole line's end: 12 is not 123) — only where the process daemon.pid names still has that user endpoint's
-    directory in its arguments (a pid file outlives its process, and a pid is reused) — then cancel the jobs of that
-    user endpoint's directory only (`scheduler_ops._release_cmd(only=…)`): never `uep.<endpoint>` alone, which is every
-    user endpoint's. Prints `HPCB_POOL_UEP <id> <pid|-> term|stale|gone|refused` per user endpoint, then the release's
-    own line. Built from a UUID and a whole number only."""
-    n = _checked(eid, token)
-    pat = shlex.quote(BLOCK_REQUEST_LOG + str(n) + "$")
-    term = (f'e={eid}; r="{_GC_DIR}"; '
-            f'grep -lE {pat} "$r"/uep."$e".*/endpoint.log 2>/dev/null | while IFS= read -r f; do '
-            'd=${f%/endpoint.log}; i=${d##*/uep.$e.}; case "$i" in *[!0-9a-fA-F-]*|"") continue;; esac; '
-            '[ ${#i} -eq 36 ] || continue; p=$(tr -cd 0-9 < "$d/daemon.pid" 2>/dev/null); '
-            'if [ -z "$p" ]; then echo "HPCB_POOL_UEP $i - gone"; '
-            'elif a=$(ps -ww -o args= -p "$p" 2>/dev/null) && [ -n "$a" ]; then '
-            'case "$a" in *"uep.$e.$i"*) if kill -TERM "$p" 2>/dev/null; then echo "HPCB_POOL_UEP $i $p term"; '
-            'else echo "HPCB_POOL_UEP $i $p refused"; fi;; *) echo "HPCB_POOL_UEP $i $p stale";; esac; '
-            'else echo "HPCB_POOL_UEP $i $p gone"; fi; done; ')
-    return term + _release_cmd(scheduler, eid, only=((), (n,))) + "\necho HPCB_POOL_ABORT_END"   # its end marker
-
-
-def listing_cmd(scheduler: str, eid: str, token: Any) -> str:
-    """Login-shape one-liner: what of a campaign's pool the login node still shows — the processes whose arguments
-    name its user endpoint's directory (`HPCB_POOL_PROCS <n>`, the process list read before anything names one) and
-    the scheduler's jobs of that directory (`HPCB_POOL_JOBS <ids…>`; `HPCB_POOL_JOBS_FAILED` when the scheduler
-    could not be read; `HPCB_POOL_NOUEP` when no user endpoint of it was ever started)."""
-    n = _checked(eid, token)
-    m = shlex.quote(f"uep.{eid}")
-    ad = adapter_for(scheduler)
-    match ad.name:
-        case "pbs":
-            query = "qstat -f"
-            prog = ('BEGIN{RS="Job Id: "; k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) '
-                    'if(index($0, X[i] "/")) h=1; if(h) print $1}')
-            pick = f"sed ':a;N;$!ba;s/\\n\\t//g' | awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
-        case "slurm":
-            query = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024"'
-            prog = ('BEGIN{k=split(x,X," ")} index($0,m){h=0; for(i=1;i<=k;i++) if(index($0, X[i] "/")) h=1; '
-                    'if(h) print $1}')
-            pick = f"awk -v m={m} -v x=\"$x\" {shlex.quote(prog)}"
-        case _:
-            assert_never(ad.name)
-    core = shlex.quote(f"========== Core Endpoint begins: {eid}")
-    js = shlex.quote(f'"endpoint_id": "{eid}"')
-    return ('pl=$(ps -ww -U "$(id -u)" -o args= 2>/dev/null); '
-            + _scope_sh(eid, ((), (n,)))
-            + 'c=0; for u in $x; do k=$(printf "%s\\n" "$pl" | awk -v m="$u" \'index($0,m){c++} END{print c+0}\'); '
-              'c=$((c + k)); done; echo "HPCB_POOL_PROCS $c"; '
-              # the manager's own log (the directory outside the user endpoints' that names this endpoint): each user
-              # endpoint's last start and last exit, by line
-              # — as the evidence command finds it (scheduler_ops._uep_evidence_cmd): exactly one such directory (else
-              # nothing is read, and nothing is settled on it), its log read through the rotation, the older part first
-            + f'r="{_GC_DIR}"; mg=""; m1=""; nm=0; for d in "$r"/*/; do d=${{d%/}}; '
-              'case "$d" in "$r"/uep.*) continue;; esac; '
-              f'if grep -qF {js} "$d/endpoint.json" 2>/dev/null || grep -qxF {core} "$d/endpoint.log" 2>/dev/null || '
-              f'grep -qxF {core} "$d/endpoint.log.1" 2>/dev/null; then mg=$d; nm=$((nm + 1)); fi; done; '
-              '[ "$nm" -eq 1 ] && [ -r "$mg/endpoint.log" ] || mg=""; '
-              '[ -n "$mg" ] && [ -e "$mg/endpoint.log.1" ] && m1="$mg/endpoint.log.1"; '
-              'for u in $x; do if [ -n "$mg" ] && g=$(awk -v m="$u" ' + shlex.quote(_MGR_EXIT_AWK)
-            + ' ${m1:+"$m1"} "$mg/endpoint.log"); then echo "HPCB_POOL_MGR $u $g"; '
-              'else echo "HPCB_POOL_MGR_FAILED $u"; fi; done; '
-              'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then echo "HPCB_POOL_NOUEP"; echo "HPCB_POOL_JOBS"; '
-            f'elif q=$({query} 2>/dev/null); then echo "HPCB_POOL_JOBS $(printf \'%s\\n\' "$q" | {pick} | '
-              "tr '\\n' ' ')\"; else echo HPCB_POOL_JOBS_FAILED; fi")
-
-
-# The manager's log, for one user endpoint's directory `m`: the line of its last start and of its last exit (the
-# manager's own words for a child that ended: scheduler_ops._MGR_AWK's phrases).
-_MGR_EXIT_AWK = ("index($0,m){if(index($0,\"Creating new user endpoint\"))s=NR; "
-                 "if(index($0,\"Command stopped normally\")||index($0,\"Command terminated by signal\")||"
-                 "index($0,\"Command return code\")||index($0,\"Command unknown return code\"))x=NR} "
-                 "END{print (s+0)\" \"(x+0)}")
-
-
-@dataclass
-class Listing:
-    """What a stop channel reads of a pool: `jobs` still listed, `procs` of its user endpoint(s), `no_uep` (none ever
-    started), `exited` (the manager's log shows every one of them exit, with no start after: True; not: False; the log
-    unread: None)."""
-
-    ok: bool
-    jobs: list[str] = field(default_factory=list)
-    procs: int = 0
-    no_uep: bool = False
-    said: str = ""
-    exited: bool | None = None
-
-
-def parse_listing(text: str) -> Listing:
-    procs = re.search(r"^HPCB_POOL_PROCS (\d+)\s*$", text or "", re.M)
-    jobs_ = re.search(r"^HPCB_POOL_JOBS(?: (.*))?$", text or "", re.M)
-    if procs is None or jobs_ is None or "HPCB_POOL_JOBS_FAILED" in (text or ""):
-        return Listing(False, said=(text or "").strip()[-200:] or "the login shape did not answer")
-    ids = [j for j in (jobs_.group(1) or "").split() if re.fullmatch(r"[0-9]+(?:\[\d*\])?(?:\.[\w.-]+)?", j)]
-    mgr = re.findall(r"^HPCB_POOL_MGR \S+ (\d+) (\d+)\s*$", text or "", re.M)
-    exited: bool | None
-    if "HPCB_POOL_MGR_FAILED" in (text or ""):
-        exited = None
-    else:
-        exited = all(int(x) > 0 and int(x) > int(st) for st, x in mgr) if mgr else None
-    return Listing(True, ids, int(procs.group(1)), "HPCB_POOL_NOUEP" in text, exited=exited)
 
 
 # ---- the pool's spec -------------------------------------------------------------------------------------------------
@@ -448,14 +311,6 @@ def _mine(app: AppCtx, camp: dict[str, Any]) -> bool:
     return camp.get("session") == app.session_token
 
 
-def _uec(camp: dict[str, Any]) -> dict[str, Any]:
-    try:
-        out = json.loads(camp.get("uec") or "{}")
-    except ValueError:
-        return {}
-    return out if isinstance(out, dict) else {}
-
-
 def _walls(camp: dict[str, Any]) -> list[float]:
     try:
         return [float(w) for w in json.loads(camp.get("walls") or "[]")]
@@ -463,32 +318,21 @@ def _walls(camp: dict[str, Any]) -> list[float]:
         return []
 
 
-def _window_of(camp: dict[str, Any]) -> int:
-    seen = camp.get("workers_seen")
-    return window(int(camp["max_blocks"]), camp.get("workers_per_node"), nodes_per_block=int(camp.get("nodes") or 1),
-                  measured=int(seen) if seen else None)
-
-
 def _backlog(led: Any, cid: str) -> int:
     return sum(led.counts(b["id"]).get("backlog", 0) for b in led.campaign_batches(cid) if b["state"] == "admitting")
 
 
 def _chunk_now(led: Any, camp: dict[str, Any]) -> int:
-    return next_chunk(_walls(camp), window=_window_of(camp), backlog=_backlog(led, camp["id"]))
+    return next_chunk(_walls(camp), window=window_of(camp), backlog=_backlog(led, camp["id"]))
 
 
 def _runner_for(app: AppCtx, camp: dict[str, Any]) -> Any:
     """The pool's runner: for the campaign's OWN endpoint and its recorded config (never the bound endpoint's: a server
     bound elsewhere never sends a campaign's rows — `_elsewhere`)."""
-    uec = _uec(camp)
+    uec = uec_of(camp)
     ceiling = row_engine.chunk_bound_s(float(camp["task_walltime_s"])) + 60.0
     return app.runner_factory(str(camp.get("endpoint_id") or ""), user_endpoint_config=uec, walltime=ceiling,
                               timeout=min(30.0, ceiling))
-
-
-def _facility_pool(camp: dict[str, Any]) -> bool:
-    """A campaign of a facility endpoint: its config carries no block request of hpc-bridge's own SSH template."""
-    return block_number(_uec(camp).get("hpcb_block")) is None
 
 
 def _elsewhere(app: AppCtx, camp: dict[str, Any]) -> str | None:
@@ -530,8 +374,8 @@ def info_of(app: AppCtx, camp: dict[str, Any]) -> CampaignInfo:
     counts = {k: v for k, v in led.campaign_counts(camp["id"]).items() if v}
     return CampaignInfo(
         campaign_id=camp["id"], state=camp["state"], reason=camp.get("pause_reason"),
-        user_endpoint_config=_uec(camp), token=int(camp["token"]), uep_id_seen=camp.get("uep_id"),
-        window=_window_of(camp), workers_per_block=camp.get("workers_seen"), chunk=_chunk_now(led, camp),
+        user_endpoint_config=uec_of(camp), token=int(camp["token"]), uep_id_seen=camp.get("uep_id"),
+        window=window_of(camp), workers_per_block=camp.get("workers_seen"), chunk=_chunk_now(led, camp),
         batch_ids=bids, blocks_seen=json.loads(camp.get("blocks_seen") or "[]"), counts=counts,
         deadline=iso_utc(float(camp["deadline"])), drain_period_s=int(float(camp.get("drain_period_s") or 0)),
         max_idletime_s=float(camp.get("max_idletime_s") or 0.0), envelope_id=camp.get("envelope_id"))
@@ -595,13 +439,9 @@ def _refresh(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
         camp = _set_state(app, camp, "deadline", reason="deadline")
         if camp["state"] == "aborting":
             _begin_abort(app, camp)
-    aborted = camp["state"] == "aborting" and _steward_placed(app, camp)
-    if ((camp["state"] == "paused" or aborted) and _facility_pool(camp) and _now() >= float(camp["deadline"])
-            and not led.campaign_holding(camp["id"])):
-        # a facility endpoint's drained campaign holds its reservation until its deadline (the user's choice,
-        # 2026-12-02): nothing can read its blocks there, so it closes then, by the clock — one aborted through its
-        # stewards too (its listing never settles it: §13 Q4)
-        camp = _set_state(app, camp, "settled", reason="deadline")
+    if (camp["state"] in ("paused", "aborting") and _now() >= float(camp["deadline"])
+            and backends.for_campaign(app, camp).over_by_clock(app, camp) and not led.campaign_holding(camp["id"])):
+        camp = _set_state(app, camp, "settled", reason="deadline")   # nothing can read its blocks: over by the clock
     return camp
 
 
@@ -1013,7 +853,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
     if _held_until(app, camp, live) is not None:
         return 0
     cid = camp["id"]
-    win = _window_of(camp)
+    win = window_of(camp)
     row_engine.wrapper_code()   # read before a chunk is reserved: a missing file raises with nothing changed
     sent = 0
     left = PASS_MAX_BYTES
@@ -1460,7 +1300,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
     if not row_engine.RESULTS_DIR_RE.match(row_engine.batch_dir(rd, bid)):
         return batch.refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
-    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
+    led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=window_of(camp), results_dir=rd,
                   idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],
                   session_id=session_id, owner=ledger_session.owner_of(app), facility=facility_key(app),
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], sized=False, env=env_rec,
@@ -1522,7 +1362,7 @@ def _batch_status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int
         text += _short_words(app, camp, bid)
     return BatchStatus(
         batch_id=bid, phase=phase, tasks=total, chunk=_chunk_now(led, camp) if camp else 1,
-        capacity=_window_of(camp) if camp else int(b["capacity"] or 1),
+        capacity=window_of(camp) if camp else int(b["capacity"] or 1),
         counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
         results=[batch.task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
         results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
@@ -1579,201 +1419,10 @@ async def resume_batch(app: AppCtx, bid: str, *, confirm_spend: bool) -> BatchSt
 
 # ---- status and cancel of a campaign ---------------------------------------------------------------------------------
 
-def _left(app: AppCtx, jobs_: Iterable[str]) -> list[BlockLeft]:
-    cancel = sched_of(app).cancel
-    return [BlockLeft(job_id=j, bill_until=None, how_to_end=f"{cancel} {j} (it is cancelled with the campaign's pool; "
-                                                            "call cancel again to see it gone)") for j in jobs_]
-
-
-def _left_facility(app: AppCtx, camp: dict[str, Any]) -> list[BlockLeft]:
-    """A facility endpoint's pool blocks, as its rows reported them: nothing here can read or end them. Each bills at
-    the latest until its walltime from its first row's start (the block started before it) and the charge allowance a
-    facility may bill past it (resources.bill_bound_s), and the user's own qdel/scancel on the facility ends it
-    sooner."""
-    led = _led(app)
-    wall = float(camp.get("walltime_s") or 0.0)
-    first: dict[str, float] = {}
-    for b in led.campaign_batches(camp["id"]):
-        for t in led.tasks(b["id"]):
-            job, st = t.get("job_id"), t.get("started_at")
-            if job and isinstance(st, int | float) and st > 0:
-                first[str(job)] = min(first.get(str(job), float(st)), float(st))
-    cancel = adapter_for(str(camp.get("scheduler") or "")).cancel   # the campaign's own facility's
-    out = []
-    for j in json.loads(camp.get("blocks_seen") or "[]"):
-        until = (first[str(j)] if str(j) in first else _now()) + resources.bill_bound_s(wall)
-        out.append(BlockLeft(job_id=str(j), bill_until=iso_utc(until), how_to_end=(
-            f"`{cancel} {shlex.quote(str(j))}` on the facility ends it — once nothing of the campaign is queued or "
-            "running: a cancel while work is queued gets a replacement block (S6); nothing here can cancel it. Else it "
-            f"ends by itself after {float(camp.get('max_idletime_s') or 0):g} s idle{_skipped_end(app)}")))
-    return out
-
-
-def _blocks_words(blocks: list[BlockLeft]) -> str:
-    """The blocks a facility endpoint's campaign left, for an answer that has no blocks_left of its own."""
-    if not blocks:
-        return ""
-    return " Its block(s): " + "; ".join(f"{b.job_id}, billing at the latest until {b.bill_until} — {b.how_to_end}"
-                                          for b in blocks) + "."
-
-
-async def _login(app: AppCtx, cmd: str) -> str:
-    """One command over the free login shape (the product's own channel: run_shell(shape="login")), its output."""
-    out = await sched_channel._login(app, cmd)
-    return sched_channel._text(out)
-
-
-# ---- the stop channel: the one part of a campaign's stop that depends on the facility --------------------------------
-
-@dataclass
-class Ended:
-    """What a channel's `end` said: its own words, the pool's user endpoint when it found one, and whether a pid file
-    named a process that was not it (nothing was signalled there). `cancelled` (StewardChannel): each job a steward's
-    `end()` was accepted for → (the agent, our clock when it answered). `changed`: not sent at all — the session's
-    endpoint is not the one the call started on (sched_channel.EndpointChanged): the refusal, which says
-    what changed."""
-
-    said: str
-    uep_id: str | None = None
-    stale: bool = False
-    cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
-    changed: sched_channel.EndpointChanged | None = None
-    went: str = "none"   # the three states (review round 6): "sent" — its end marker came back, or a steward accepted
-    # it; "maybe" — no answer came back, so it may have run; "none" — positive evidence it was never sent
-
-
-class StopChannel(Protocol):
-    """How a campaign's pool is ended and read on its facility. Retiring the config, dropping the backlog, the state
-    machine, the window, chunking, the drain and the envelope are the pool's own and never depend on it. A facility
-    with no channel (`channel_for` → None: a facility multi-user endpoint, drain-only) can only drain: an abort there is
-    refused by name, and a drain is never `down` (nothing can read its blocks)."""
-
-    name: str
-
-    async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
-        """End the pool's user endpoint and its blocks (only its own)."""
-        ...
-
-    async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
-        """What of the pool can still bill: its blocks still listed, and its user endpoint's processes — the evidence
-        a `down` needs."""
-        ...
-
-
-class LoginShapeChannel:
-    """Today's channel, on an endpoint hpc-bridge stood up over SSH: through the endpoint's own login shape (the
-    product's channel, as run_shell(shape="login") runs any command — never a fresh SSH), SIGTERM the user endpoint
-    whose log names the pool's block request and cancel the jobs of that user endpoint's directory (`abort_cmd`); read
-    what is left (`listing_cmd`)."""
-
-    name = "login_shape"
-
-    async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
-        try:
-            out = await sched_channel._login(app, abort_cmd(scheduler_of(app), str(camp["endpoint_id"]),
-                                                            int(camp["token"])))
-            said = sched_channel._text(out)
-            # sent on its end marker; certainly not sent on positive evidence (`_sent_nothing`); else it may have run
-            went = "sent" if "HPCB_POOL_ABORT_END" in said else "none" if sched_channel._sent_nothing(out) else "maybe"
-        # not sent anywhere: the answer says so, never "SIGTERM sent" (round 3)
-        except sched_channel.EndpointChanged as exc:
-            return Ended(str(exc), changed=exc)
-        except Exception as exc:  # noqa: BLE001 - the listing says what is left; whether it went is not known
-            said, went = f"{type(exc).__name__}: {exc}", "maybe"
-        m = re.search(r"^HPCB_POOL_UEP ([0-9a-fA-F-]{36}) ", said, re.M)
-        return Ended(said, m.group(1) if m else None, bool(re.search(r"^HPCB_POOL_UEP \S+ \S+ stale$", said, re.M)),
-                     went=went)
-
-    async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
-        try:
-            return parse_listing(await _login(app, listing_cmd(scheduler_of(app), str(camp["endpoint_id"]),
-                                                               int(camp["token"]))))
-        except sched_channel.EndpointChanged as exc:   # not read: never `down`, and said as not sent
-            return Listing(False, said=str(exc))
-        except Exception as exc:  # noqa: BLE001 - not read: never `down`
-            return Listing(False, said=f"{type(exc).__name__}: {exc}")
-
-
-class StewardChannel:
-    """A campaign's pool ended and read through its blocks' stewards (hpc_bridge.stewards; vault `Planned/Stewards.md`
-    §9) — for an endpoint whose scheduler no login shape reaches: a facility endpoint's pool with a steward placed
-    (`channel_for`, step 5). On SSH `channel_for` keeps `LoginShapeChannel`, which ends the pool's user endpoint first
-    (`end()` cannot); this one was built and proven against it there (step 4).
-
-    - `end`: only once the campaign is drained — no row of it holds a slot, and the last send and the abort are
-      SEND_GRACE_S old — since a queued or in-flight task makes a replacement block (A4); then `end()` to each of its
-      current stewards (several blocks may run at once; one whose `end()` was accepted is never called again),
-      concurrently, each call bounded. `Ended.cancelled`: the jobs they said they cancel.
-    - `listing`: its mailbox read (`ok`: the read succeeded). `jobs`: its block jobs not ended first-hand — those of its
-      stewards still up (running, or silent), and the blocks its rows reported where no steward was heard. `procs` 0
-      and `exited` None (there is no manager log here), so `_abort_step` never settles `down` on this listing:
-      silence, or the stewards alone, never close a campaign."""
-
-    name = "steward"
-
-    async def end(self, app: AppCtx, camp: dict[str, Any]) -> Ended:
-        holding = len(_led(app).campaign_holding(camp["id"]))
-        age = _now() - max(float(camp.get("abort_at") or 0.0), float(camp.get("last_send_at") or 0.0))
-        if holding or age < SEND_GRACE_S:
-            why = (f"{holding} row(s) of it still hold a slot" if holding else
-                   f"the last send or the abort was {max(0.0, age):.0f} s ago")
-            return Ended(f"not drained: {why}, and a queued or running task makes a replacement block, so no end() "
-                         "was sent")
-        done = await stewards._end_calls(app, "campaign", [str(camp["id"])], once=True,
-                                         budget_s=stewards.STOP_READ_S + stewards.STOP_END_S)
-        return Ended(f"end() was accepted by {len(done)} steward(s) of its blocks",   # none answered: it may have
-                     cancelled={str(a["cancelling"]): (agent, at) for agent, a, at in done},   # run (no answer came)
-                     went="sent" if done else "maybe")
-
-    async def listing(self, app: AppCtx, camp: dict[str, Any]) -> Listing:
-        cid = str(camp["id"])
-        if not app.stewards:   # (channel_for never hands this channel out then; a server with them off reads none)
-            return Listing(False, said="this server has stewards off: its stewards' mailbox is not read")
-        try:
-            ok = await stewards.read(app, "campaign", cid, budget_s=stewards.READ_S) is True
-            heard = _led(app).stewards_of("campaign", cid)
-        except Exception as exc:  # noqa: BLE001 - not read: never `down`
-            return Listing(False, said=f"{type(exc).__name__}: {exc}")
-        up = [str(s["native"]) for s in heard if s["state"] == "up" and s.get("native")]
-        known = {str(s["native"]) for s in heard if s.get("native")}
-        unheard = [str(j) for j in json.loads(camp.get("blocks_seen") or "[]") if str(j) not in known]
-        jobs_ = list(dict.fromkeys([*up, *unheard]))
-        return Listing(ok, jobs=jobs_, procs=0, exited=None,
-                       said="" if ok else "its stewards' mailbox could not be read")
-
-
-def channel_for(app: AppCtx, camp: dict[str, Any]) -> StopChannel | None:
-    """The channel that can end and read this campaign's pool here: the login shape of the endpoint it runs on, when
-    that endpoint is the bound one and has a login shape; a facility endpoint's pool with a steward placed in its blocks
-    (its mailbox open), with stewards on: its stewards (`StewardChannel`, reached through the exchange); None otherwise
-    (drain-only)."""
-    if (facility_caps(app).has_login_channel and app.state.endpoint_id is not None
-            and camp.get("endpoint_id") == app.state.endpoint_id):
-        return LoginShapeChannel()
-    if app.stewards and _facility_pool(camp) and _steward_placed(app, camp):
-        return StewardChannel()
-    return None
-
-
-def _steward_placed(app: AppCtx, camp: dict[str, Any]) -> bool:
-    """The campaign's pool blocks carry a steward: its mailbox row has a mailbox, not closed (ledger read only)."""
-    try:
-        box = _led(app).steward_box("campaign", str(camp["id"]))
-    except Exception:  # noqa: BLE001 - unread: none, drain-only as before
-        return False
-    return box is not None and bool(box.get("mailbox")) and box.get("closed_at") is None
-
-
-_NO_CHANNEL = ("no channel here can read or end this pool's blocks (a facility endpoint, or another endpoint than the "
-               "bound one): its blocks idle-release on their own — or, if that is skipped (as after an external "
-               "cancel), at the latest at their walltime")
-
-
-async def _listing(app: AppCtx, camp: dict[str, Any]) -> Listing:
-    ch = channel_for(app, camp)
-    if ch is None:
-        return Listing(False, said=_NO_CHANNEL)
-    return await ch.listing(app, camp)
+async def _listing(app: AppCtx, b: backends.Pool, camp: dict[str, Any]) -> Listing:
+    """What is left of the campaign's pool, as its backend `b` reads it; not read where nothing here can."""
+    why = b.why_no_end(app, camp)
+    return await b.listing(app, camp) if why is None else Listing(False, said=why)
 
 
 def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
@@ -1797,35 +1446,35 @@ def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
     return dropped
 
 
-async def _abort_step(app: AppCtx, camp: dict[str, Any]) -> tuple[dict[str, Any], Listing, Ended]:
-    """The abort's facility steps, through the campaign's stop channel (`channel_for`; today the login shape): end the
-    pool's user endpoint and its blocks, then read what is left. Nothing of it listed and no process of it left: the
-    rows still out are settled on that evidence, and the campaign is closed once none is."""
+async def _abort_step(app: AppCtx, camp: dict[str, Any],
+                      b: backends.Pool | None = None) -> tuple[dict[str, Any], Listing, Ended]:
+    """The abort's facility steps, through the campaign's backend (`b`, else its own): end the pool, then read what is
+    left. Nothing of it listed and the pool quiet: the rows still out are settled on that evidence, and the campaign is
+    closed once none is."""
     led = _led(app)
-    ch = channel_for(app, camp)
-    if ch is None:
-        return camp, Listing(False, said=_NO_CHANNEL), Ended("")
-    ended = await ch.end(app, camp)
+    b = b or backends.for_campaign(app, camp)
+    if (no := b.why_no_end(app, camp)) is not None:
+        return camp, Listing(False, said=no), Ended("")
+    ended = await b.end(app, camp)
     if ended.uep_id and not camp.get("uep_id"):
         led.update_campaign(camp["id"], uep_id=ended.uep_id)
-    lst = await ch.listing(app, camp)
+    lst = await b.listing(app, camp)
     camp = led.campaign(camp["id"]) or camp
     seen = json.loads(camp.get("blocks_seen") or "[]")
     if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: never taken for the
         led.update_campaign(camp["id"], blocks_seen=json.dumps([*seen, *new]))   # REPL's block (governance.unclaimed)
-    # `down` needs the manager's own word that the pool's user endpoint exited with no start after it (or that none
-    # ever started) AND the last send and the abort SEND_GRACE_S old: a send still in flight — the SDK sends later than
-    # the submit returns — revives a user endpoint within ~18 s (S5), its log or not (review round 1)
+    # `down` needs the backend's word that the pool is quiet (nothing of it can start a block again) AND the last send
+    # and the abort SEND_GRACE_S old: a send still in flight — the SDK sends later than the submit returns — revives a
+    # user endpoint within ~18 s (S5), its log or not (review round 1)
     last = max(float(camp.get("abort_at") or 0.0), float(camp.get("last_send_at") or 0.0))
-    young = _now() - last < SEND_GRACE_S
-    exit_ok = lst.no_uep or lst.exited is True
+    young = _now() - last < pool_terms.SEND_GRACE_S
     if lst.ok and young:
         lst.said = (f"the last send or the abort was {max(0.0, _now() - last):.0f} s ago; a send still in flight can "
-                    f"start its user endpoint again, so nothing is settled before {SEND_GRACE_S:g} s")
-    elif lst.ok and not exit_ok and not lst.jobs and lst.procs == 0:
-        lst.said = ("its user endpoint's exit is not in the manager's log" if lst.exited is False else
-                    "the manager's log could not be read")
-    if lst.ok and not lst.jobs and lst.procs == 0 and exit_ok and not young:
+                    "start its user endpoint again, so nothing is settled before "
+                    f"{pool_terms.SEND_GRACE_S:g} s")
+    elif lst.ok and lst.unproven and not lst.jobs:
+        lst.said = lst.unproven
+    if lst.ok and not lst.jobs and lst.quiet and not young:
         why = ("the campaign's abort ended its user endpoint, and the scheduler lists none of its blocks")
         for t in led.campaign_holding(camp["id"]):
             led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "cancelled" if t["state"] == "in_flight"
@@ -1849,14 +1498,15 @@ async def status_campaign(app: AppCtx, cid: str) -> BatchStatus:
         return batch.refused(f"no campaign {cid} in the ledger")
     camp = await tick(app, cid) or camp
     lst: Listing | None = None
+    b = backends.for_campaign(app, camp)
     if camp["state"] == "aborting":
-        camp, lst, _ended = await _abort_step(app, camp)
+        camp, lst, _ended = await _abort_step(app, camp, b)
     elif camp["state"] == "paused" and _now() >= float(camp["deadline"]) and not led.campaign_holding(cid):
-        lst = await _listing(app, camp)   # past its deadline, drained: over once nothing of its pool is listed
+        lst = await _listing(app, b, camp)   # past its deadline, drained: over once nothing of its pool is listed
         if lst.ok and not lst.jobs:
             camp = _set_state(app, camp, "settled", reason="deadline")
     _start_loop(app, cid)
-    return _campaign_status(app, camp, lst)
+    return _campaign_status(app, b, camp, lst)
 
 
 def _held_until(app: AppCtx, camp: dict[str, Any], live: _Live) -> float | None:
@@ -1937,7 +1587,7 @@ def _short_words(app: AppCtx, camp: dict[str, Any], bid: str | None = None) -> s
     return out
 
 
-def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = None) -> BatchStatus:
+def _campaign_status(app: AppCtx, b: backends.Pool, camp: dict[str, Any], lst: Listing | None) -> BatchStatus:
     led = _led(app)
     info = info_of(app, camp)
     c = led.campaign_counts(camp["id"])
@@ -1952,10 +1602,7 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None = No
     if camp["state"] == "paused":
         text += (f" It admits nothing until the user says yes again: open_campaign(campaign_id='{cid}', "
                  "confirm_spend=True).")
-        if _facility_pool(camp):
-            text += " " + _facility_ends(app, camp)
-    if lst is not None and lst.jobs:
-        text += f" Still listed by the scheduler: {' '.join(lst.jobs)}."
+    text += b.status_words(app, camp, lst.jobs if lst is not None else ())
     text += _row_check_words(app, camp) + _short_words(app, camp)
     return BatchStatus(kind="campaign", phase=PHASE[camp["state"]], tasks=sum(c.values()),  # type: ignore[arg-type]
                        chunk=info.chunk, capacity=info.window,
@@ -1993,22 +1640,12 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     if camp is None:
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"no campaign {cid} in the ledger")
-    ch = channel_for(app, camp)
-    if mode == "abort" and camp["state"] in ("open", "paused") and ch is None:
-        # a facility endpoint's pool can never be aborted, whatever the session connects next: it stays on the endpoint
-        # it started on (review round 1: following the pointer left it billing, still drain-only). A campaign opened on
-        # your own endpoint can be: the pointer is for that one — and only while that same facility's endpoint is bound,
-        # since the pointer names the bound facility (review round 2: a polaris campaign was pointed at anvil's route)
-        stays = (" It stays drain-only wherever this session connects next: a campaign stays on the endpoint it "
-                 "started on. A campaign opened on your own endpoint can be aborted." if _facility_pool(camp) else "")
-        here = camp.get("facility") == facility_key(app)
-        lifted = (" " + personal_route_pointer(app)
-                  if _facility_pool(camp) and facility_caps(app).facility_endpoint and here else "")
+    pool = backends.for_campaign(app, camp)
+    can = pool.why_no_end(app, camp) is None   # something here can end it, and read what is left of it
+    if mode == "abort" and camp["state"] in ("open", "paused") and not can:
         if sched_channel.call_changed(app) is not None:   # no channel because the session moved: THE answer (round 6)
             return _moved_campaign(app, cid, mode, "none", 0, 0)
-        return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
-                            notice=(f"Refused, nothing was changed: {cid} is drain-only here — {_NO_CHANNEL}. "
-                                    f"cancel('{cid}', 'drain') admits nothing more.{stays}{lifted}"))
+        return pool.cancel_answer(app, camp, mode, 0, 0, None) or pool_terms.abort_refused(cid)
     dropped = 0
     async with app.lock:   # admission stops FIRST, under the lock, before anything is released (§5)
         camp = led.campaign(cid) or camp
@@ -2024,22 +1661,18 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
             await _reconcile(app, camp, live_)
         camp = led.campaign(cid) or camp
     if camp["state"] == "aborting":
-        camp, lst, ended = await _abort_step(app, camp)
-    elif mode == "abort" and camp["state"] == "closed" and isinstance(ch, StewardChannel):
+        camp, lst, ended = await _abort_step(app, camp, pool)
+    elif mode == "abort" and camp["state"] == "closed" and can and not pool.proves_end:
         # its last row's return closed it past its deadline, and a block of it may still be up, idle until the facility
         # releases it (the Anvil live check, 2026-12-14): its steward is the one channel that ends it, as an open
-        # campaign's abort would, under the same drained rule (`StewardChannel.end`); the campaign stays closed
-        ended = await ch.end(app, camp)
-        lst = await ch.listing(app, camp)
+        # campaign's abort would, under the same drained rule (`MepPool.end`); the campaign stays closed
+        ended = await pool.end(app, camp)
+        lst = await pool.listing(app, camp)
     else:
-        lst, ended = await _listing(app, camp), Ended("")
+        lst, ended = await _listing(app, pool, camp), Ended("")
     holding = len(led.campaign_holding(cid))
-    if _facility_pool(camp) and (ch is None or not isinstance(ch, StewardChannel) or mode == "drain"):
-        return _drained_facility(app, camp, holding, mode)
-    if _facility_pool(camp):   # an abort through the pool's stewards: never `down` on what they say (§13 Q4)
-        out = _aborted_facility(app, camp, holding, dropped, ended)
-        out._went = ended.went
-        return out
+    if (own := pool.cancel_answer(app, camp, mode, holding, dropped, ended if can else None)) is not None:
+        return own
     down = camp["state"] == "closed" or (lst.ok and not lst.jobs and holding == 0 and mode == "drain")
     over = False
     if down and mode == "drain" and camp["state"] == "paused":
@@ -2071,85 +1704,28 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
             bits.append(f"{holding} row(s) still out")
         if lst.jobs:
             bits.append(f"its job(s) {' '.join(lst.jobs)} still listed")
-        if lst.procs and camp["state"] == "aborting":
-            bits.append("its user endpoint's process is still there")
+        if lst.busy and camp["state"] == "aborting":
+            bits.append(lst.busy)
         if not lst.ok:
             bits.append(f"what is left of it could not be read ({lst.said})")
         elif lst.said:
             bits.append(lst.said)
         tail = f" Not down yet: {'; '.join(bits) or 'its end is not confirmed'} — call cancel('{cid}', '{mode}') again."
     out = CancelResult(id=cid, status="down" if down else "draining", mode=mode,  # type: ignore[arg-type]
-                       backlog_dropped=dropped, in_flight=holding, blocks_left=_left(app, lst.jobs),
+                       backlog_dropped=dropped, in_flight=holding, blocks_left=pool.blocks_left(app, None, camp),
                        notice=f"{cid} {word}.{tail}")
     out._went = ended.went   # sent only on its end marker or a steward's acceptance: never inferred from silence
     return out
 
 
-def _facility_ends(app: AppCtx, camp: dict[str, Any], *, stewards: bool = False) -> str:
-    """How a facility endpoint's drained campaign ends, said plainly (the user's choice, 2026-12-02): `draining`, its
-    reservation held until its deadline; its blocks end by themselves. `stewards`: an abort through its blocks'
-    stewards, which can end a block but never read the scheduler."""
-    held = ("Its reservation ended at its deadline." if camp["state"] == "closed" else
-            f"Draining — reservation held until {iso_utc(float(camp['deadline']))}.")
-    if stewards:
-        return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler: only a block's own steward "
-                "can end it, and nothing here reads the scheduler, so this answer stays `draining`. A block no steward "
-                f"ended ends by itself, released after {float(camp.get('max_idletime_s') or 0):g} s idle"
-                f"{_skipped_end(app)}. A block still pending in the queue reported nothing and cannot be named here "
-                "(the user's own qstat/squeue lists it).")
-    return (f"{held} A facility endpoint gives hpc-bridge no channel to its scheduler, so nothing here can read or end "
-            "its blocks, and this answer stays `draining`. Each block ends by itself, released after "
-            f"{float(camp.get('max_idletime_s') or 0):g} s idle{_skipped_end(app)}. A block still pending in "
-            "the queue reported nothing and cannot be named here (the user's own qstat/squeue lists it).")
-
-
-def _aborted_facility(app: AppCtx, camp: dict[str, Any], holding: int, dropped: int, ended: Ended) -> CancelResult:
-    """cancel(camp, "abort") on a facility endpoint through the pool's stewards (`StewardChannel`): its config retired
-    and its backlog dropped (`_begin_abort`), then — once drained — `end()` to its blocks' current stewards. The answer
-    is `draining` for good, as a facility pool's always is (closing keeps today's evidence, or its deadline): each block
-    its rows reported, the ones a steward's `end()` was accepted for said so (first-hand: its answer, `cancelling
-    <job>`; the scheduler's accounting the confirmation, the user's own qdel/scancel the fallback if it is still
-    listed), and the others with the user's own qdel/scancel, as before."""
-    from .notices.stop import _same_job, _steward_ended
-
-    cid, said = camp["id"], set()
-    cancel = adapter_for(str(camp.get("scheduler") or "")).cancel + " {job}"
-    left: list[BlockLeft] = []
-    lines: list[str] = []
-    accepted: set[str] = set()
-    for b in _left_facility(app, camp):
-        hit = next((j for j in ended.cancelled if _same_job(j, b.job_id)), None)
-        if hit is None:
-            left.append(b)
-            continue
-        said.add(hit)
-        accepted.add(str(b.job_id))
-        lines.append(_steward_ended(str(b.job_id), ended.cancelled[hit], cancel))
-        left.append(BlockLeft(job_id=b.job_id, bill_until=b.bill_until, how_to_end=(
-            f"its steward accepted end() and answered `cancelling {b.job_id}` — the scheduler's accounting is the "
-            f"confirmation; if it is still listed, `{cancel.format(job=b.job_id)}` on the facility ends it")))
-    lines += [_steward_ended(j, at, cancel) for j, at in ended.cancelled.items() if j not in said]
-    out = " ".join(lines)
-    more = "" if not holding else (f" {holding} row(s) of it are still out: once they are, cancel('{cid}', 'abort') "
-                                   "again sends end() to its blocks' stewards (a queued task would make a replacement "
-                                   "block).")
-    rest = _blocks_words([b for b in left if str(b.job_id) not in accepted])
-    return CancelResult(id=cid, status="draining", mode="abort", backlog_dropped=dropped, in_flight=holding,
-                        blocks_left=left,
-                        notice=(f"{cid} aborted: its config retired, {dropped} backlog row(s) cancelled; "
-                                f"{ended.said or 'no end() sent'}.{(' ' + out) if out else ''}{more}{rest} "
-                                f"{_facility_ends(app, camp, stewards=True)}"))
-
-
-def _drained_facility(app: AppCtx, camp: dict[str, Any], holding: int, mode: str = "drain") -> CancelResult:
-    """cancel(camp, "drain") on a facility endpoint: admission stopped (the caller paused it), and the answer is
-    `draining` for good — never `down` — naming each block its rows reported and the user's own qdel/scancel."""
-    cid = camp["id"]
-    what = ("closed at its deadline" if camp["state"] == "closed" else
-            f"drained: it admits nothing more; {holding} row(s) out finish on their own (resume with "
-            f"open_campaign(campaign_id='{cid}', confirm_spend=True))")
-    return CancelResult(id=cid, status="draining", mode=mode, in_flight=holding,  # type: ignore[arg-type]
-                        blocks_left=_left_facility(app, camp), notice=f"{cid} {what}. {_facility_ends(app, camp)}")
+async def cancel_in_envelope(app: AppCtx, camp: dict[str, Any], mode: str) -> tuple[CancelResult, bool]:
+    """A campaign of an envelope that is cancelled (`sched_jobs.cancel`'s `cancel_campaign`): its answer, and whether
+    `draining` is that answer's last word — a pool whose end nothing here proves. One of those that nothing here can
+    end is drained, whatever the envelope's cancel is."""
+    pool = backends.for_campaign(app, camp)
+    if not pool.proves_end and pool.why_no_end(app, camp) is not None:
+        mode = "drain"
+    return await cancel_campaign(app, camp["id"], mode), not pool.proves_end
 
 
 async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResult:
@@ -2171,7 +1747,7 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
     if mode == "abort" and b.get("results_dir") and here and facility_caps(app).has_login_channel:
         d = row_engine.quoted_dir(row_engine.batch_dir(str(b["results_dir"]), bid))
         try:
-            await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
+            await sched_channel._login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
         except Exception:  # noqa: BLE001 - its rows run to their own end then: said below
             pass
     if camp is not None and cid in app.campaigns:
@@ -2195,8 +1771,11 @@ def live(app: AppCtx) -> list[dict[str, Any]]:
     return live_work.read(app).campaigns_on(app.state.endpoint_id)
 
 
-def _named(camps: list[dict[str, Any]]) -> str:
-    return "; ".join(f"{c['id']} ({c['state']}, up to {c['max_blocks']} block(s))" for c in camps)
+def split_ends(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """`camps` in two: those a stop can end, and asks about, and those it can only drain, with no question — nothing
+    here can prove their pool's end (`proves_end`)."""
+    ends = [c for c in camps if backends.for_campaign(app, c).proves_end]
+    return ends, [c for c in camps if c not in ends]
 
 
 def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop") -> EndpointStatus:
@@ -2211,7 +1790,7 @@ def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop")
             "teardown_endpoint(campaigns=\"cancel\") aborts them first. To keep a campaign, do not tear down: "
             "stop_endpoint(campaigns=\"keep\").")
     st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                        notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {_named(camps)}. "
+                        notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {named(camps)}. "
                                 f"{what} Ask the user, then call {call}."))
     st._asks = ("campaigns",)
     return st
@@ -2225,14 +1804,15 @@ def _room(deadline: float | None) -> float | None:
     return room if room > 0.5 else 0.0
 
 
-def keep_scope(camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:
+def keep_scope(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]]:
     """What a stop that keeps the campaigns must spare: each one's user endpoint, by its block request (and by its id,
     once an abort recorded one). Nothing is read here: the release finds them in the very command that cancels
     (scheduler_ops._scope_sh), and one that never started a user endpoint has no block there and spares nothing — so
     the session's own block is released all the same (review round 1). The branch's review round 4: a read here, of
     whether each had started one, shared the swarms' and aborts' time, and one not read in time made the release
     refuse while the session's block billed on."""
-    return (tuple(str(c["uep_id"]) for c in camps if c.get("uep_id")), tuple(int(c["token"]) for c in camps))
+    own = [backends.for_campaign(app, c).spared(c) for c in camps]
+    return tuple(uep for uep, _token in own if uep is not None), tuple(t for _uep, t in own if t is not None)
 
 
 async def stop_cancel(app: AppCtx, camps: list[dict[str, Any]], *,
@@ -2259,25 +1839,6 @@ def stop_keep(app: AppCtx, camps: list[dict[str, Any]]) -> None:
             _set_state(app, c, "stop", reason="stop_endpoint")
 
 
-def after_stop_facility(app: AppCtx, st: EndpointStatus, camps: list[dict[str, Any]],
-                        choice: str | None) -> EndpointStatus:
-    """A stop or teardown on a facility endpoint drained its campaigns first (`stop_keep`: nothing more is admitted) —
-    with no question, since nothing there can be ended — and its answer names them as they are now, each with the
-    blocks its rows reported (until when each bills, at the latest, and the user's own qdel/scancel): `draining`,
-    never `down`."""
-    if st.status == "down":
-        st.status, st.spend_stopped = "draining", None
-    led = _led(app)
-    now = [led.campaign(c["id"]) or c for c in camps]   # read after the pause (fix round 1: it said "open")
-    cannot = ("An abort cannot be done on a facility endpoint (hpc-bridge has no channel to its scheduler): "
-              if choice == "cancel" else "")
-    blocks = "".join(_blocks_words(_left_facility(app, c)) for c in now)
-    st.notice = (f"{cannot}Drained — nothing more is admitted: {_named(now)}. Each holds its reservation until its "
-                 f"deadline, and its blocks end by themselves (drain-only on a facility endpoint).{blocks} "
-                 f"The session's own block: {st.notice or 'nothing to say.'}")
-    return st
-
-
 def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
                results: list[CancelResult] | None = None) -> EndpointStatus:
     """The stop's answer with this endpoint's campaigns in it: `keep` and `cancel`, the user's answer; `late`, campaigns
@@ -2294,7 +1855,7 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
             rest = [c for c in camps if c not in paused]
             st.notice = ((f"Paused first (nothing more is admitted): campaign(s) {', '.join(c['id'] for c in paused)}"
                           " — open_campaign(campaign_id=…, confirm_spend=True) resumes one. " if paused else "")
-                         + (f"Left as they were (nothing more is admitted): {_named(rest)}. " if rest else "")
+                         + (f"Left as they were (nothing more is admitted): {named(rest)}. " if rest else "")
                          + (st.notice or ""))
             return st
     elif choice in ("late", "keep"):
@@ -2303,7 +1864,7 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
                   "never cancels their blocks")
         if choice == "late":
             st.status, st.spend_stopped = "draining", False
-            st.notice = (f"Not ended: campaign(s) {_named(camps)} were not in this stop's question (one turned up "
+            st.notice = (f"Not ended: campaign(s) {named(camps)} were not in this stop's question (one turned up "
                          f"after it, or its read failed), so it kept them — {spared} (nothing more is admitted). "
                          "stop_endpoint(campaigns=\"cancel\") or "
                          + ", ".join(f"cancel('{c['id']}', 'abort')" for c in camps) + " ends one. "
@@ -2311,7 +1872,7 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
             return st
         if st.status == "down":
             st.status, st.spend_stopped = "draining", None
-        st.notice = (f"Kept running, as asked: {_named(camps)} — {spared} (nothing more is admitted; "
+        st.notice = (f"Kept running, as asked: {named(camps)} — {spared} (nothing more is admitted; "
                      "open_campaign(campaign_id=…, confirm_spend=True) resumes one). " + (st.notice or ""))
         return st
     got = {r.id for r in results or []}
@@ -2329,8 +1890,15 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
                  "abort was done; it admits nothing more, but what it has out can still bill: "
                  + ", ".join(f"cancel('{c['id']}', 'abort')" for c in short) + " ends it. ")
     if done:
-        words += (f"Aborted, as asked: {_named(done)}"
+        words += (f"Aborted, as asked: {named(done)}"
                   + (f" — not all ended yet ({'; '.join(r.notice or r.id for r in left)})" if left else
                      " — nothing of their pools is out or listed") + ". ")
     st.notice = words + (st.notice or "")
     return st
+
+
+def after_stop_drained(app: AppCtx, st: EndpointStatus, camps: list[dict[str, Any]],
+                       choice: str | None) -> EndpointStatus:
+    """The stop's answer with the campaigns it could only drain in it (`split_ends`), as their pool says it."""
+    now = [_led(app).campaign(c["id"]) or c for c in camps]   # read after the pause (fix round 1: it said "open")
+    return backends.for_campaign(app, camps[0]).stop_answer(app, st, now, choice)

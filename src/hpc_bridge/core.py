@@ -327,7 +327,7 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
     if isinstance(id, str) and id.startswith("hnd-"):   # a node given back (exactly a handle: never a task id)
         return await swarm_nodes.release(app, agent, id, mode)
     if isinstance(id, str) and id.startswith(("job-", "env-")):
-        return await sched_jobs.cancel(app, id, mode)
+        return await sched_jobs.cancel(app, id, mode, cancel_campaign=poolmode.cancel_in_envelope)
     if isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
         return await poolmode.cancel_campaign(app, id, mode)
     return await batch.cancel(app, id, mode=mode)

@@ -16,7 +16,7 @@ What is pinned (the user's decisions of 2026-12-14):
   of a command, an answer or a log;
 - the facility stop: drain first, then `end()`; "cancel it yourself" goes ONLY for the block an `end()` was accepted
   for; `draining` stays final, never `down`; no drain or no steward: the answer of today;
-- `StewardChannel` is a facility pool's stop: an abort is no longer refused, and never `down` on what stewards say;
+- a placed steward is a facility pool's stop (`MepPool.end`): an abort is no longer refused, and never `down` on what stewards say;
 - flag off: configs and wire hashes byte-identical, nothing written, nothing sent.
 
 Nothing reaches a network, Globus or a real scheduler: the exchange is tests/swarm_world.py's FakeExchange, the
@@ -39,7 +39,19 @@ import uuid
 
 import pytest
 
-from hpc_bridge import counterpart, earlier, ledger_session, login, mep_pool, node_install, pool, stewards, warmth
+from hpc_bridge import (
+    backends,
+    counterpart,
+    earlier,
+    ledger_session,
+    login,
+    mep_pool,
+    node_install,
+    pool,
+    pool_terms,
+    stewards,
+    warmth,
+)
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger
@@ -1067,12 +1079,13 @@ async def test_a_facility_pool_with_a_steward_gets_steward_channel_and_flag_off_
                                                                                                     no_login):
     app = await _mep(monkeypatch, hub, on=True)
     camp = _facility_campaign(app)
-    assert pool.channel_for(app, camp) is None                                # no steward placed: drain-only
+    assert backends.for_campaign(app, camp).why_no_end(app, camp)             # no steward placed: drain-only
     ledger_session.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=hub.new_mailbox("campaign"),
                                                   why_none=None, exchange=hub.url)
-    assert isinstance(pool.channel_for(app, camp), pool.StewardChannel)
+    ch = backends.for_campaign(app, camp)
+    assert isinstance(ch, mep_pool.MepPool) and ch.why_no_end(app, camp) is None
     app.stewards = False
-    assert pool.channel_for(app, camp) is None
+    assert backends.for_campaign(app, camp).why_no_end(app, camp)
 
 
 async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_once_drained(monkeypatch, hub,
@@ -1087,7 +1100,7 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     first = await pool.cancel_campaign(app, camp["id"], "abort")
     assert first.status == "draining" and "Refused" not in first.notice
     assert "not drained" in first.notice and s.asked == []                    # the abort just now: SEND_GRACE_S first
-    ledger_session.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * pool.SEND_GRACE_S)
+    ledger_session.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
     again = await pool.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and again.status == "draining"            # never `down` on stewards' word
     assert ("Its steward accepted `end()` for scheduler job 501 and answered `cancelling 501` (first-hand: its "
