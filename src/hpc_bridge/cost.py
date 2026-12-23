@@ -5,7 +5,8 @@ import time
 from collections.abc import Iterable
 
 from . import shapes
-from .context import DEFAULT_SHAPE, AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
+from .context import AppCtx, BlockClock, ShapeRuntime, facility_caps, facility_key
+from .runner import CanaryResult
 
 
 def node_hours(elapsed_s: float, nodes: int) -> float:
@@ -137,23 +138,41 @@ def end_block(rt: ShapeRuntime, app: AppCtx, how: str, *, queued: bool = False) 
     """This runtime lets go of its block for good (a stop, a reap, a switch, a refused submission), its clock already
     banked: `how` (`BlockClock.ended`) is what its reservation's row is settled by (spend_view.write_clocks). Said once:
     a block already let go of keeps its first word. Its scheduler job, which the accounting settles it by: the one its
-    worker named, else the pilot its own user endpoint told of (never a guess: `SeenPilots.exact`). Neither: the
-    releases of its endpoint say it (`offer_cancelled`), once one of them saw everything there gone (`all_gone`)."""
+    worker named — in an answer nobody waited for, too: that block ran — else the pilot its own user endpoint told of.
+    A pilot a probe only guessed (`SeenPilots.exact`) may be its own, as may any a release of its endpoint cancels
+    (`offer_cancelled`): asked once everything there is gone (`all_gone`)."""
     clock = clock_of(app, rt.block.reservation)
     if clock is not None and clock.ended is None:
-        told = rt.pilots.subject if rt.pilots is not None and rt.pilots.exact else None
+        late, pilots = late_answer(rt), rt.pilots
         clock.ended, clock.queued, clock.until = how, queued, rt.block.clock_stopped_at
-        clock.job = rt.block.job or clock.job or told
+        clock.seen = clock.seen or late is not None
+        clock.job = rt.block.job or clock.job or (late.worker_job if late is not None else None)
+        if pilots is not None and pilots.subject and clock.job is None:
+            if pilots.exact:
+                clock.job = pilots.subject
+            else:
+                clock.maybe = (*clock.maybe, pilots.subject)
         clock.endpoint_id = clock.endpoint_id or app.state.endpoint_id
 
 
+def late_answer(rt: ShapeRuntime) -> CanaryResult | None:
+    """An ok answer, dated, of a check that answered after its caller stopped waiting (the runner's `canary_answer`:
+    read, never waited on): the block it ran on was up then. None when there is none."""
+    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
+    return late if isinstance(late, CanaryResult) and late.ok and late.answered_at is not None else None
+
+
+def place_clocks(app: AppCtx) -> None:
+    """A block asked for before its endpoint's id was known is on that endpoint, once it is."""
+    for on in app.views():
+        for rt in on.shapes.values():
+            if (clock := clock_of(app, rt.block.reservation)) is not None and clock.endpoint_id is None:
+                clock.endpoint_id = on.state.endpoint_id
+
+
 def _unsettled_on(app: AppCtx, endpoint_id: str) -> list[BlockClock]:
-    """The clocks of the session's blocks on `endpoint_id` whose row does not say yet how they ended: those let go of
-    there, and the compute shape's own (asked for before the endpoint's id was known, it may not carry it)."""
-    rt = app.shapes.get(DEFAULT_SHAPE)
-    own = clock_of(app, rt.block.reservation) if rt is not None and app.state.endpoint_id == endpoint_id else None
-    if own is not None and own.endpoint_id is None:
-        own.endpoint_id = endpoint_id
+    """The clocks of the session's blocks on `endpoint_id` whose row does not say yet how they ended."""
+    place_clocks(app)
     return [c for c in app.block_clocks.values() if c.endpoint_id == endpoint_id and not c.settled]
 
 
@@ -162,14 +181,23 @@ def offer_cancelled(app: AppCtx, endpoint_id: str, jobs: Iterable[str]) -> None:
     answered on may be one of them: kept on its clock until its row can be settled (spend_view)."""
     jobs = list(jobs)
     for clock in _unsettled_on(app, endpoint_id):
-        clock.cancelled = tuple(dict.fromkeys((*clock.cancelled, *jobs)))
+        clock.maybe = tuple(dict.fromkeys((*clock.maybe, *jobs)))
 
 
-def all_gone(app: AppCtx, endpoint_id: str) -> None:
-    """A confirmed stop, or a teardown's confirmed release: no block of `endpoint_id` is left, and nothing queued there
-    can start one. What each of the session's own there came to can now be said."""
+def release_unread(app: AppCtx, endpoint_id: str) -> None:
+    """A release of `endpoint_id` may have gone out, and its answer never came: a job it cancelled has no name here, so
+    a later one that finds nothing left there does not show that no block came (spend_view)."""
     for clock in _unsettled_on(app, endpoint_id):
-        clock.gone = clock.ended is not None
+        clock.unread = True
+
+
+def all_gone(app: AppCtx, endpoint_id: str, *, queued: bool = False) -> None:
+    """No block of `endpoint_id` is left: a confirmed stop, a teardown's confirmed release. What each of the session's
+    own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
+    endpoint is deleted), that no block will come of it."""
+    for clock in _unsettled_on(app, endpoint_id):
+        if clock.ended is not None:
+            clock.gone, clock.queued = True, queued
 
 
 def _bank_warm_interval(rt: ShapeRuntime, app: AppCtx, *, until: float | None = None) -> None:

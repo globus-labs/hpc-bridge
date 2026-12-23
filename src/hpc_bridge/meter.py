@@ -765,14 +765,15 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
     if clock is not None and (reading is None or clock > reading + 1e-9):
         return Billed(clock, CLOCK, read_at, reading, clock)
     if reading is None:
-        return _unread(j) if j.get("released_at") is not None and j.get("native_id") else Billed(None, WORST_CASE)
+        return _unread(j) if j.get("released_at") is not None else Billed(None, WORST_CASE)
     return Billed(reading, SCHEDULER, read_at, reading, clock)
 
 
 def _unread(j: Mapping[str, Any]) -> Billed:
-    """A row that is over and that no accounting read: not known — but a compute block's yes was asked for by the
-    session itself, whose spend never reads nothing for it: at most what the row holds."""
-    return Billed(job_hold(dict(j)) if j.get("source") == "pool_block" else None, WORST_CASE)
+    """A row that is over and that no accounting read: not known — but a compute block whose scheduler job is known
+    did come, so the session's spend never reads nothing for it: at most what the row holds."""
+    came = j.get("source") == "pool_block" and j.get("native_id")
+    return Billed(job_hold(dict(j)) if came else None, WORST_CASE)
 
 
 def _let_go(j: Mapping[str, Any], now: float) -> float:

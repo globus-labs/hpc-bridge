@@ -15,10 +15,22 @@ from dataclasses import replace
 
 import pytest
 
-from hpc_bridge import batch, display, governance, sched_channel, scheduler_ops, server, spend_view, warmth
-from hpc_bridge.context import FacilityContext
+from hpc_bridge import (
+    batch,
+    commands,
+    display,
+    governance,
+    meter,
+    sched_channel,
+    scheduler_ops,
+    server,
+    spend_view,
+    stopping,
+    warmth,
+)
+from hpc_bridge.context import FacilityContext, SeenPilots
 from hpc_bridge.ledger import Ledger, LedgerError, Owner, job_hold
-from hpc_bridge.models import AllocationUnits, PartitionShape, ShellOutcome
+from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
 from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
     _app,
@@ -152,7 +164,7 @@ async def test_a_pbs_jobs_billing_units_are_the_sessions(pbs):  # noqa: F811
 
 async def test_a_pbs_blocks_spend_is_its_clock_while_it_runs_and_its_stops_reading_after(pbs, monkeypatch):  # noqa: F811
     """A compute block on PBS, on the same queue: its clock's 15 minutes while it runs, then the 20 that qstat says the
-    job its stop cancelled ran. (The release is a stand-in: the fake's `qstat -f` lists no Output_Path to find it by.)"""
+    job its stop cancelled ran. (The release's command is a stand-in: the fake's `qstat -f` lists no Output_Path.)"""
     app = pbs.app
     assert (await _block(app, partition="workq")).status == "up"
     _held(app, 900)
@@ -162,11 +174,11 @@ async def test_a_pbs_blocks_spend_is_its_clock_while_it_runs_and_its_stops_readi
     began = time.time() - 1200
     blk = pbs.sched.add_job(name="parsl.pbs.1", state="RUNNING", elapsed=1200, start_time=began, timelimit_min=60)
 
-    async def release(*_a, **_k):
+    def release(*_a):
         pbs.sched.set(blk, state="CANCELLED", end_time=began + 1200)
-        return True, f"released {blk}.pbsserver"
+        return f"echo released {blk}.pbsserver"
 
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    monkeypatch.setattr(scheduler_ops, "_release_cmd_for", release)
     out = await server._stop_endpoint(app)
     assert (out.status, out.session_spend_unit, out.session_spend_basis) == ("down", "billing units", "scheduler"), out
     assert out.session_spend == pytest.approx(4 * 1200 / 3600, abs=1e-3), out
@@ -363,6 +375,163 @@ async def test_a_check_that_answered_with_nobody_waiting_names_its_blocks_job(wo
     await server._stop_endpoint(app, jobs="cancel")
     _said(app)
     assert [r["native_id"] for r in _rows(app)] == [job], _rows(app)
+
+
+# ---- which job was the block's, and when it can be said that none was ------------------------------------------------
+
+@pytest.mark.parametrize("known", ["told", "late"])
+async def test_a_blocks_own_job_is_never_taken_for_an_earlier_blocks(world, known):  # noqa: F811
+    """A CPU block nobody answered on, let go of for a GPU block of another account, whose job is known — its user
+    endpoint told of it, or its worker answered with nobody waiting. One stop ends both: the job is the GPU block's, at
+    its rate, on its account's budget. (The older block had taken it: 2 CPU-hours on the wrong account.)"""
+    app = world.app
+    app.facility.partitions = [*app.facility.partitions, GPU.model_copy(update={"cores": 4})]
+    app.facility.allocation_units = AllocationUnits(billing_per_unit=1000, gpu="GPU-hours", cpu="CPU-hours")
+    check = await _asked(world)
+    assert (await _block(app, partition="gpuA", account="gpu-acct")).status == "provisioning"
+    job = _pilot(world, ran_s=1800)
+    world.sched.set(job, billing=4000)
+    if known == "told":
+        app.shapes["compute"].pilots = SeenPilots(jobs=((job, "R", "", ""),), at=time.monotonic(), subject=job,
+                                                  exact=True)
+    else:
+        check.canary_answer = lambda: replace(_ok(job), answered_at=time.monotonic() - 60)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    await governance.tick(app)
+    said = _said(app)
+    assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(2.0, abs=0.01), "GPU-hours"), said
+    assert {r["account"]: (r["native_id"], job_hold(r)) for r in _rows(app)} == {
+        None: (None, 0.0), "gpu-acct": (job, pytest.approx(2000.0, abs=5))}, _rows(app)
+
+
+@pytest.mark.parametrize("first,billed,basis", [
+    ("running", 4.2, "worst_case"),       # it went out: what it cancelled is not known
+    ("cold_start", 0.0, None),            # it never did
+])
+async def test_a_release_whose_answer_was_lost_is_no_proof_that_no_block_came(world, monkeypatch, first, billed,  # noqa: F811
+                                                                              basis):
+    """The release's first attempt got no answer; the next finds nothing left. A block it may have cancelled is charged
+    its worst case, said to be that, and frees its budget. (It had read "no block came of it", 0.)"""
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    app, real, sent = world.app, commands._login_runner, []
+    await _asked(world)
+
+    def runner(a):
+        async def run(cmd):
+            sent.append(cmd)
+            out = await real(a)(cmd)
+            return ShellOutcome(phase=first, block_state="warm") if len(sent) == 1 else out
+        return run
+
+    with monkeypatch.context() as m:
+        m.setattr(commands, "_login_runner", runner)
+        out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(billed), basis), out
+    [row] = _rows(app)
+    assert (row["state"], job_hold(row)) == (("done", pytest.approx(4.2)) if billed else ("refused", 0.0)), row
+    assert not batch.ledger_of(app).envelopes(facility=governance.facility_key(app), states=("open", "draining"))
+
+
+async def test_a_job_one_release_named_is_known_whatever_the_next_one_says(world, monkeypatch):  # noqa: F811
+    """One stop releases again and again while its check is queued: the first pass names the job it cancelled, the last
+    goes unanswered. The next stop, which finds nothing, still knows it."""
+    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "8")
+    monkeypatch.setenv("HPC_BRIDGE_RELEASE_ATTEMPTS", "1")
+    monkeypatch.setattr(stopping, "_SETTLE_STEP_S", 0.05)
+    monkeypatch.setattr(stopping, "_SETTLE_RESERVE_S", 0.0)
+    app, real, sent = world.app, commands._login_runner, []
+    app.facility.fresh_ueps = True
+    check = await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+    job = _pilot(world, ran_s=1800)
+
+    def runner(a):
+        async def run(cmd):
+            sent.append(cmd)
+            return await real(a)(cmd) if len(sent) == 1 else ShellOutcome(phase="cold_start", block_state="cold")
+        return run
+
+    with monkeypatch.context() as m:
+        m.setattr(commands, "_login_runner", runner)
+        assert (await server._stop_endpoint(app, jobs="cancel")).status == "draining"
+    assert len(sent) > 1
+    check.fate = None
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    await governance.tick(app)
+    assert [(r["native_id"], job_hold(r)) for r in _rows(app)] == [(job, pytest.approx(2.0, abs=0.01))], _rows(app)
+
+
+@pytest.mark.parametrize("seen", ["answered", "guessed"])
+async def test_a_block_that_ended_by_itself_is_never_free_once_its_job_was_seen(world, seen):  # noqa: F811
+    """Its worker answered with nobody waiting, and the user switched partition; or a probe saw its pilot, unable to
+    tell it for this block's. The job ran 40 minutes and ended, so the stop's release finds nothing."""
+    app = world.app
+    check = await _asked(world)
+    job = _pilot(world, ran_s=1800)
+    if seen == "answered":
+        check.canary_answer = lambda: replace(_ok(job), answered_at=time.monotonic() - 60)
+        assert (await _block(app, partition="shared", yes=False)).status == "needs_confirmation"
+    else:
+        app.shapes["compute"].pilots = SeenPilots(jobs=((job, "R", "", ""),), at=time.monotonic(), subject=job)
+    world.sched.set(job, state="COMPLETED", elapsed=2400)
+    assert (await server._stop_endpoint(app, jobs="cancel")).status == "down"
+    await governance.tick(app)
+    said = _said(app)
+    assert (said["session_spend"], said["session_spend_basis"]) == (pytest.approx(2.667, abs=0.01), "scheduler"), said
+    assert [r["native_id"] for r in _rows(app)] == [job], _rows(app)
+
+
+async def test_a_facility_block_that_answered_with_nobody_waiting_is_billed_by_its_clock(monkeypatch):
+    """The stop's answer names its job as still billing, so its row says what its clock does, to the latest it can live.
+    (The same answer had closed its budget at 0: "no block came of it".)"""
+    app, runner = await _attached(monkeypatch, canary=_TIMEOUT)
+    assert (await _block(app, partition=None, wall=None)).status == "provisioning"
+    runner.canary_answer = lambda: replace(_ok("555"), answered_at=time.monotonic() - 300)
+    out = await server._stop_endpoint(app)
+    assert (out.block_state, out.block_job_id, out.spend_stopped) == ("warm", "555", False), out
+    [row] = _rows(app)
+    assert (row["state"], row["meter_source"]) == ("ended", "clock") and job_hold(row) == pytest.approx(
+        out.session_spend) and out.session_spend > 300 / 3600, row
+
+
+@pytest.mark.parametrize("job,billed", [(None, None), ("1001", 4.2)])
+def test_a_worst_case_is_what_a_block_that_came_billed_at_most(job, billed):
+    """A row ended at its bound, never read: with its job known a block came, and billed at most what the row holds;
+    with none known it may still wait in the queue, and what it billed is not known. (It had read as 4.2 spent, for a
+    job cancelled before it ran.)"""
+    row = {"id": "job-1", "source": "pool_block", "state": "ended", "meter_source": "released", "worst_case": 4.2,
+           "charged": 0.0, "committed": 4.2, "native_id": job, "released_at": 1.0}
+    assert (meter.billed(row, 9e9).amount, meter.billed(row, 9e9).basis) == (billed, "worst_case")
+
+
+async def test_a_teardown_that_stops_halfway_does_not_say_that_no_block_came(world, monkeypatch):  # noqa: F811
+    """Its release finds nothing, then it waits for a one-time code: the endpoint is still up, the check queued there
+    starts a block, and the next teardown cancels it. (The first had given the block's row up as free.)"""
+    app, asked = world.app, []
+    await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+
+    async def gate(app_, eid, *, fac=None):
+        asked.append(eid)
+        if len(asked) > 1:
+            return None
+        app_.teardown_asked_code = True
+        return EndpointStatus(status="up", block_state="cold", endpoint_id=eid, notice="the one-time code, please")
+
+    monkeypatch.setattr(stopping, "_teardown_preauth_gate", gate)
+    assert (await server._teardown_endpoint(app, jobs="cancel")).status == "up"
+    assert [job_hold(r) for r in _rows(app)] == [pytest.approx(4.2)], _rows(app)
+    job = _pilot(world, ran_s=1800)
+    out = await server._teardown_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(2.0, abs=0.01),
+                                                                       "scheduler"), out
+    assert [r["native_id"] for r in _rows(app)] == [job], _rows(app)
+
+
+async def test_a_teardown_that_deleted_the_endpoint_says_that_no_block_came(world):  # noqa: F811
+    """Its check was still queued there, and went with the endpoint: nothing can start one now."""
+    await _asked(world, fate={"pending": True, "status": "waiting-for-nodes"})
+    out = await server._teardown_endpoint(world.app, jobs="cancel")
+    assert (out.status, out.session_spend) == ("down", 0.0), out
+    assert [r["state"] for r in _rows(world.app)] == ["refused"], _rows(world.app)
 
 
 async def test_a_campaigns_block_is_never_taken_for_the_sessions(tmp_path):

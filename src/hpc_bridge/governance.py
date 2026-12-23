@@ -592,16 +592,16 @@ def end_gone_blocks(app: AppCtx, endpoint_id: str) -> None:
     by their own clocks (spend_view.write_clocks); an earlier server's whose job is linked, by the accounting. One whose
     job was never known holds nothing more: charged its worst case, so it frees the ceiling now, not a walltime later.
     Only what was let go of before the release (`released_at`: `close_admission`), never a block a yes asks for since;
-    and never another endpoint's, whose blocks this stop did not reach."""
+    and never another endpoint's, whose blocks this stop did not reach (its row names its own, else its envelope's)."""
     try:
         led, now = _ledger(app), sched_channel._now()
         for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining")):
-            if e.get("endpoint_id") != endpoint_id or (
-                    e.get("approved_by") != app.session_token and _owner_alive(app, e)):
+            if e.get("approved_by") != app.session_token and _owner_alive(app, e):
                 continue   # (another live session's: its server settles them)
             for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE):
                 if (j.get("source") == "pool_block" and j.get("released_at") is not None and not j.get("native_id")
-                        and j["id"] not in app.block_clocks):
+                        and j["id"] not in app.block_clocks
+                        and (j.get("endpoint_id") or e.get("endpoint_id")) == endpoint_id):
                     charge_worst_case(led, j, now, "its endpoint's blocks were released, its own job never known")
     except (LedgerError, sqlite3.Error):   # the stop is done and says so: its bound still ends them (`released_by`)
         pass

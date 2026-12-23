@@ -87,6 +87,7 @@ from .cost import (
     accrue,
     clock_of,
     end_block,
+    late_answer,
     node_hours,
     start_clock,
 )
@@ -970,20 +971,14 @@ def _last_activity(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     or the end of a task nobody has polled yet (`done_at`), whichever is latest. One source for the presumption and the
     billing bound — the bound used to read the confirmation alone, and billed a block short after a long task; and a
     voided confirmation used to stop the idle presumption for good. A check that answered after its caller stopped
-    waiting is proof too (`_late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
+    waiting is proof too (`late_answer`; review round 6, N2: a block it showed up during a stop was banked from the
     old last activity, short by up to the idle window). So is the ceiling of a command whose result this process cannot
     fetch (`_lost_ceilings`: past it, the last that command may have run — review round 7, F1)."""
     ends = [h.done_at for h in app.tasks.values() if h.shape == shape]
-    late = _late_answer(rt)
+    late = late_answer(rt)
     stamps = [t for t in (rt.block.warm_confirmed_at, rt.block.last_proof_at, *ends, *_lost_ceilings(app, shape),
                           late.answered_at if late is not None else None) if t is not None]
     return max(stamps) if stamps else None
-
-def _late_answer(rt: ShapeRuntime) -> CanaryResult | None:
-    """An ok answer, dated, of a check that answered after its caller stopped waiting (the runner's `canary_answer`:
-    read, never waited on): the block it ran on was up then. None when there is none."""
-    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
-    return late if isinstance(late, CanaryResult) and late.ok and late.answered_at is not None else None
 
 def _no_idle_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
     """No confirmed block to presume about, or work may be on it: a task still running (or its end not yet stamped),
@@ -1029,7 +1024,7 @@ def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     """The latest a block with no task of ours could have lived: its last activity, plus its idle window, plus
     _RELEASE_BOUND_S — and never past its walltime's end and the charge allowance after it (`_bill_end`). An upper
     bound, the honest side of a spend estimate. None when either is unknown (bill to now). A late answer from another
-    job than the block's (`_late_answer`) is another block, which started before it answered: its walltime ends no
+    job than the block's (`late_answer`) is another block, which started before it answered: its walltime ends no
     later than that answer plus the walltime."""
     idle, last = _idle_window(app), _last_activity(app, shape, rt)
     if not idle or last is None:
@@ -1039,7 +1034,7 @@ def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
     if not wall or rt.block.since is None:
         return bound
     start = rt.block.since
-    if (late := _late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
+    if (late := late_answer(rt)) is not None and late.answered_at is not None and late.worker_job != rt.block.job:
         start = max(start, late.answered_at)
     return min(bound, _bill_end(start, wall))
 
@@ -3132,9 +3127,6 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     kept in `AppCtx.ssh_left`, for a re-bind, a stop of another facility and a refusal to name: one nothing was seen of
     yet, too (it was asked for, and may come up)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
-    if compute is not None and (clock := clock_of(app, compute.block.reservation)) is not None and not clock.job:
-        late = getattr(compute.runner, "canary_answer", lambda: None)()   # a check that answered with nobody waiting
-        clock.job = late.worker_job if isinstance(late, CanaryResult) and late.ok else None
     if compute is not None and not released:
         asked = SshLeft(up=False) if _billable(compute) and compute.spend_confirmed else None
         if app.state.endpoint_id is not None and (left := _ssh_left(compute) or asked) is not None:

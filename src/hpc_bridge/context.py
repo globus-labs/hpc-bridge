@@ -144,8 +144,11 @@ class BlockClock:
     ended: str | None = None
     until: float | None = None   # when its hours end (monotonic): it idled out before anyone looked, say
     endpoint_id: str | None = None   # the endpoint it was asked for on, once known: whose releases may have ended it
-    cancelled: tuple[str, ...] = ()  # every job a release there has cancelled since the yes: its own may be among them
-    gone: bool = False           # a stop saw nothing of it left there, nor able to start: its last word can be said
+    # The scheduler jobs its own may be among: every one a release there has cancelled since the yes, and the pilot a
+    # probe saw there but could not tell for its own (`SeenPilots.exact`)
+    maybe: tuple[str, ...] = ()
+    unread: bool = False         # a release there may have gone out, its answer lost: it may have cancelled one unnamed
+    gone: bool = False           # a stop, or a teardown's release, saw nothing of it left there
     queued: bool = False         # let go of with our check still queued there: a block may yet start for it
     settled: bool = False        # its row says how it ended: nothing more is written
 

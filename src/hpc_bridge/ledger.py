@@ -969,6 +969,8 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # many hours the session's evidence says it has been held, and while it still is, when that
                           # was (this machine's clock; null: stopped)
                           ("clock_h", "real"), ("clock_at", "real"),
+                          # the endpoint a compute block was asked for on: whose stop ends it
+                          ("endpoint_id", "text"),
                           # the unit its allocation counts in, and how many of them one of its envelope's units is, as
                           # the terms it was approved on said (terms.own_unit; null: the envelope's own unit)
                           ("own_unit", "text"), ("own_rate", "real"),

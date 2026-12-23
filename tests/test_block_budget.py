@@ -470,14 +470,24 @@ async def test_a_block_is_not_held_up_by_a_campaigns_budget_past_its_deadline(tm
     assert led.envelope(out.envelope.envelope_id)["state"] in ("draining", "closed")
 
 
-async def test_a_stop_frees_the_ceiling_of_a_gone_servers_block_nobody_read(world, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("budgets_endpoint", ["this", "none yet", "an earlier one"])
+async def test_a_stop_frees_the_ceiling_of_a_gone_servers_block_nobody_read(world, monkeypatch,  # noqa: F811
+                                                                            budgets_endpoint):
     """Its job was never known: once a stop has released every block of the endpoint, it holds nothing. (Its hold had
-    stood for a walltime after the stop said "released".) The refusal before it names the stop."""
+    stood for a walltime after the stop said "released".) The refusal before it names the stop. The block's row names
+    its endpoint: its budget may have been opened before any was bound, or on one since made again."""
     from tests.test_batch_phase2a import _new_session
 
     monkeypatch.setenv(CEILING, "5")
-    await _block(world.app)
+    app = world.app
+    if budgets_endpoint == "none yet":
+        app.state.endpoint_id = None
+    await _block(app)
+    if budgets_endpoint == "an earlier one":
+        led = batch.ledger_of(app)
+        led.update_envelope(led.envelopes(facility=governance.facility_key(app))[0]["id"], endpoint_id="earlier-eid")
     app2 = _new_session(world)
+    app2.state.endpoint_id = app.state.endpoint_id
     out = await _block(app2)
     assert (out.status, out.reason) == ("refused", "envelope_ceiling") and "stop_endpoint" in out.notice, out
     assert (await server._stop_endpoint(app2, jobs="cancel")).status == "down"

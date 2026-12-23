@@ -44,9 +44,11 @@ _WEAKEST: tuple[BilledBasis, ...] = ("worst_case", "clock", "scheduler")
 # ---- the block's clock, on its row -----------------------------------------------------------------------------------
 
 def write_clocks(app: AppCtx) -> None:
-    """Each compute block's clock (`AppCtx.block_clocks`) on its ledger row, and the row of one let go of settled
-    (`_settle`). A row that already says it is not written again. A ledger that cannot be written now is written at the
-    next answer: the clock is in memory still."""
+    """Each compute block's clock (`AppCtx.block_clocks`) on its ledger row, then the rows of those let go of settled
+    (`_settle`): once every block whose own job is known has it on its row, so none is taken for another's. A row that
+    already says it is not written again. A ledger that cannot be written now is written at the next answer: the clock
+    is in memory still."""
+    cost.place_clocks(app)
     open_ = [(rid, c) for rid, c in app.block_clocks.items() if not c.settled]
     if not open_:
         return
@@ -55,19 +57,25 @@ def write_clocks(app: AppCtx) -> None:
         if led is None:
             return
         mono, now = time.monotonic(), sched_channel._now()
-        for rid, clock in open_:
-            _write_clock(app, led, rid, clock, mono, now)
+        for row, clock in [(_write_clock(app, led, rid, c, mono, now), c) for rid, c in open_]:
+            if row is not None and clock.ended is not None:
+                _settle(led, row, clock, mono, now)
     except _UNREADABLE:
         return
 
 
-def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: float, now: float) -> None:
+def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: float,
+                 now: float) -> dict[str, Any] | None:
+    """What `clock` knows of its block, on row `rid`: its endpoint, its scheduler job, its hours. Returns the row, or
+    None when it stands for the block no more."""
     row = led.job(rid)
     if row is None or row.get("state") not in JOB_LIVE:   # settled by a reading, a refusal or another stop
         clock.settled = row is None or clock.ended is not None
-        return
+        return None
     if _same_block_again(app, led, rid, clock):
-        return
+        return None
+    if clock.endpoint_id and row.get("endpoint_id") != clock.endpoint_id:   # whose stop ends it, in any server
+        led.update_job(rid, endpoint_id=clock.endpoint_id)
     job = clock.job or _job_of(app, rid)
     if clock.metered and job and not row.get("native_id") and governance.unclaimed(led, row, [job]):
         led.update_job(rid, native_id=job)   # its block's own scheduler job: the meter reads what it bills
@@ -84,8 +92,7 @@ def _write_clock(app: AppCtx, led: Ledger, rid: str, clock: BlockClock, mono: fl
             upd["state"] = "running"
         led.update_job(rid, **upd)
         row.update(upd)
-    if clock.ended is not None:
-        _settle(led, row, clock, mono, now)
+    return row
 
 
 def _job_of(app: AppCtx, rid: str) -> str | None:
@@ -123,15 +130,18 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
     - its scheduler job is linked: the accounting settles it — `released_at`, when its hours ended (it may have idled
       out long before anyone looked), bounds how long that is waited for (governance.released_by) and how far the
       accounting's last reading runs on (meter.billed);
-    - a stop has seen everything on its endpoint gone (`BlockClock.gone`), and the releases there cancelled jobs that
-      nothing else counts: they came of it, and the accounting settles each;
+    - a stop has seen everything on its endpoint gone (`BlockClock.gone`), and nothing else counts some of the jobs its
+      own may be among (`BlockClock.maybe`): they came of it, and the accounting settles each;
     - it ran: it is charged what its clock says, to the latest it can have lived;
+    - all is gone there, but a release's answer was lost (`BlockClock.unread`): it may have cancelled the block, and
+      nothing can say what that billed, so it is charged its worst case, said to be that;
     - no job of it is left that could start or run (the scheduler refused it, it was never sent, such a stop found
       nothing of it): no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
     - else it may still be queued, or run: its hold stands, and this is asked again, until such a stop or that bound."""
     rid, linked = str(row["id"]), bool(row.get("native_id"))
-    jobs = governance.unclaimed(led, row, clock.cancelled) if clock.gone and not linked else []
-    none_came = clock.gone or clock.ended == "refused" or not (clock.metered or clock.queued)
+    jobs = governance.unclaimed(led, row, clock.maybe) if clock.gone and not linked else []
+    over = clock.gone and not clock.queued   # nothing of it is left, nor of ours to start it
+    none_came = over or clock.ended == "refused" or not (clock.metered or clock.queued)
     if jobs:
         governance.link_block_jobs(led, row, jobs, now)
     elif not linked and clock.seen:
@@ -140,6 +150,9 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
                        meter_source=meter.CLOCK, ended_at=now, clock_at=None,
                        reason="its block was let go of: billed by the session's own clock")
         governance.close_settled(led, {str(row["envelope_id"])}, now)
+    elif not linked and over and clock.unread:
+        governance.charge_worst_case(led, row, now, "a stop's cancel there went unanswered, so whether its block ran "
+                                                    "is not known")
     elif not linked and none_came:
         led.drop_reservation(rid, reason="no block came of it")
     elif row.get("released_at") is None:
@@ -147,13 +160,14 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
     clock.settled = linked or clock.seen or none_came
 
 
-def settle_released(app: AppCtx, endpoint_id: str) -> bool:
+def settle_released(app: AppCtx, endpoint_id: str, *, queued: bool) -> bool:
     """A teardown's release is confirmed: nothing is left on `endpoint_id`, and its login node still answers. The rows
-    of the blocks there are settled (`_settle`); True: a block no worker had answered on got its scheduler job only
-    now, so the accounting is still to say what it billed."""
+    of the blocks there are settled (`_settle`) — `queued`: less that no block came of one, while a check of ours still
+    there may start it. True: a block no worker had answered on got its scheduler job only now, so the accounting is
+    still to say what it billed."""
     unnamed = [rid for rid, c in app.block_clocks.items()
                if c.endpoint_id == endpoint_id and not c.settled and not c.seen]
-    cost.all_gone(app, endpoint_id)
+    cost.all_gone(app, endpoint_id, queued=queued)
     write_clocks(app)
     try:
         led = batch.ledger_if_any(app)

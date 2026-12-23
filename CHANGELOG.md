@@ -68,7 +68,7 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   answers are the same (`jobs=`, `campaigns=`, `swarms=`). The question now names the session's own compute block as it
   stands and says the stop releases it (it had said `cold` with a block up).
 - **New ledger columns** (added in place, no migration): `envelope.opened_for`; `job.clock_h`, `clock_at`, `own_unit`,
-  `own_rate`, `cap_added`.
+  `own_rate`, `cap_added`, `endpoint_id`.
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.
@@ -226,7 +226,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A block no worker ever answered on is charged what it ran** (Stage 8). It had been charged its whole worst case.
   Every job the stops of its endpoint cancelled that nothing else counts is read in the scheduler's accounting, on a row
   of its own, once a stop has seen nothing left there; until then its worst case is held. A teardown reads it before the
-  endpoint is deleted.
+  endpoint is deleted. It is free only when nothing says that it may have run: where a release's answer was lost, so what
+  it cancelled is not known, the block is charged its worst case, and the answer says so (`worst_case`).
 - **A state directory that cannot be written no longer fails the call** (Stage 8). With no ledger there, a session works
   as on a network filesystem: a block starts on its own yes, counted by the in-memory clock.
 - **A batch whose next block is refused pauses and says why** (Stage 8). A `refused` or `busy` answer had been taken for

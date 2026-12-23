@@ -953,7 +953,6 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     started = time.monotonic()
     settled = await _release_until_settled(app, eid, checks, wait, call_deadline, fresh=fresh)
     confirmed, detail, states, ran = settled.confirmed, settled.detail, settled.states, settled.ran
-    cost.offer_cancelled(app, eid, scheduler_ops._released_jobs(detail))   # (at once, whatever this stop then says)
     if confirmed:
         said.append(detail)
     waited = time.monotonic() - started
@@ -2021,15 +2020,16 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
         await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
         # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
-        confirmed, detail = await scheduler_ops._release_blocks_over_login(app, eid, commands._login_runner(app))
+        confirmed, _detail = await scheduler_ops._release_blocks_over_login(app, eid, commands._login_runner(app))
         app.teardown_release = bool(confirmed)
         # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
         # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
         # stays in the session total (app.released_spend) — to the block's latest end when the release is not
         # confirmed: it may run on to its idle-release or its walltime (review round 6), and is named as the stop's is
-        cost.offer_cancelled(app, eid, scheduler_ops._released_jobs(detail))
         await warmth._drop_compute_shape(app, released=bool(confirmed))
-        if confirmed and spend_view.settle_released(app, eid):
+        # (until the endpoint is deleted, a check of ours still queued there may start one more block)
+        queued = warmth._unresolved_count(app, eid, ([], None)) > 0
+        if confirmed and spend_view.settle_released(app, eid, queued=queued):
             # a block no worker answered on: what its job billed is read now, while the login node still answers
             with contextlib.suppress(Exception):   # (unread: its row says at most what it was confirmed for)
                 await asyncio.wait_for(governance.tick(app), TEARDOWN_READ_S)
@@ -2185,6 +2185,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> Endpoin
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
+            cost.all_gone(app, eid)
             governance.end_gone_blocks(app, eid)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
             for b in app.left_behind:
