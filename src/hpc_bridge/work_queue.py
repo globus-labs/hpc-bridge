@@ -878,7 +878,7 @@ async def _run_in_campaign(app: AppCtx, cid: str, *, command: Any, rows: Any, ta
     async with app.lock:
         admitted = _admit(app, _live(app, camp))
     _start_loop(app, app.campaigns.get(cid))
-    out = _status_of_in_campaign(app, bid)
+    out = _status_of(app, bid)
     out.admitted = admitted
     out.notice = (f"{bid}: {len(rows)} row(s) accepted into {cid}; {admitted} task(s) sent now, at most {out.capacity} "
                   f"out at once ({out.chunk} row(s) a task; the window grows as its blocks report their workers). "
@@ -1133,7 +1133,7 @@ async def _resume_in_campaign(app: AppCtx, bid: str, *, confirm_spend: bool) -> 
     if camp is None:
         return refused(f"{bid}'s campaign {cid} is not in the ledger", bid=bid)
     if camp["state"] != "open" or not _mine(app, camp):
-        out = _status_of_in_campaign(app, bid)
+        out = _status_of(app, bid)
         out.notice = (f"{bid} runs in {cid}, which is {camp['state']}"
                       + (f" ({camp.get('pause_reason')})" if camp.get("pause_reason") else "")
                       + (f": resume the campaign, on the user's yes — open_campaign(campaign_id='{cid}', "
@@ -1142,7 +1142,7 @@ async def _resume_in_campaign(app: AppCtx, bid: str, *, confirm_spend: bool) -> 
         return out
     if b["state"] == "needs_confirmation":
         if not confirm_spend:
-            out = _status_of_in_campaign(app, bid)
+            out = _status_of(app, bid)
             out.notice = (f"{bid} was drained: it admits again only on the user's yes — run_batch(batch_id='{bid}', "
                           "confirm_spend=True).")
             return out
@@ -1150,7 +1150,7 @@ async def _resume_in_campaign(app: AppCtx, bid: str, *, confirm_spend: bool) -> 
         async with app.lock:
             _admit(app, _live(app, camp))
         _start_loop(app, app.campaigns.get(cid))
-    return _status_of_in_campaign(app, bid)
+    return _status_of(app, bid)
 
 
 # ---- open_campaign: the pool asked for -------------------------------------------------------------------------------
@@ -2816,25 +2816,45 @@ async def _status_in_campaign(app: AppCtx, bid: str, *, detail: str = "summary",
         await asyncio.sleep(1.0)
         await tick(app, cid)
     _start_loop(app, app.campaigns.get(cid))
-    return _status_of_in_campaign(app, bid, detail=detail, offset=offset, limit=limit)
+    return _status_of(app, bid, detail=detail, offset=offset, limit=limit)
 
 
 def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0, limit: int = 50) -> BatchStatus:
+    """The answer about one batch, from the ledger: its counts, its rows and where they ran are read alike; its phase,
+    its reason and what to do next are its own (`_said_alone`) or its campaign's (`_said_in_campaign`)."""
     led = _led(app)
     b = led.batch(bid)
     c = led.counts(bid)
-    q = app.batches.get(bid)
     total = sum(c.values())
     limit = max(1, min(int(limit or 50), 500))
     offset = max(0, int(offset or 0))
+    rows: list[dict[str, Any]] = []
+    nxt = None
     if detail == "page":
         rows = led.tasks(bid, offset=offset, limit=limit)
         nxt = offset + len(rows) if offset + len(rows) < total else None
     elif detail == "failed":
         rows = led.tasks(bid, states=("failed", "lost", "presumed_lost", "submit_unknown"), offset=offset, limit=limit)
         nxt = offset + len(rows) if len(rows) == limit else None
-    else:
-        rows, nxt = [], None
+    said = (_said_in_campaign if b.get("campaign_id") else _said_alone)(app, b, c, detail)
+    return BatchStatus(
+        batch_id=bid, tasks=total, counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
+        results=[task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
+        results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
+        blocks_seen=json.loads(b.get("blocks_seen") or "[]"), **said)
+
+
+def _failed_words(bid: str, c: dict[str, int], detail: str) -> str:
+    return (f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
+            if c.get("failed") and detail == "summary" else "")
+
+
+def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) -> dict[str, Any]:
+    """What `_status_of` says of a batch on the session's block: `BatchStatus` fields."""
+    led = _led(app)
+    bid = b["id"]
+    q = app.batches.get(bid)
+    total = sum(c.values())
     state = str(b["state"])
     phase: Any
     if state in ("done", "cancelled", "needs_confirmation", "needs_sizing"):
@@ -2892,41 +2912,24 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
                  "on this block): a size for the next batch.")
     if owner:
         text += f" Another hpc-bridge server holds this batch ({owner}): this is a read of the ledger."
-    if c.get("failed") and detail == "summary":
-        text += f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
+    text += _failed_words(bid, c, detail)
     if q is not None and q.held_by and state == "admitting" and c.get("backlog", 0):
         text += q.held_by
     if q is not None and q.waiting and phase == "admitting" and c.get("backlog", 0) and not q.held_by:
         text += f" Not admitting now: {q.waiting}."
     text += _home_warning(b.get("results_dir"))
-    return BatchStatus(
-        batch_id=bid, phase=phase, tasks=total, chunk=int(b.get("chunk") or 1), capacity=int(b["capacity"] or 1),
-        counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
-        results=[task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
-        sizing=_sizing_of(app, q, b), proposal=_proposal_of(b),
-        results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
-        blocks_seen=json.loads(b.get("blocks_seen") or "[]"), owner=owner, reason=reason, notice=text,
-        env=env_mod.info_of_record(app, rec))
+    return {"phase": phase, "reason": reason, "notice": text, "chunk": int(b.get("chunk") or 1),
+            "capacity": int(b["capacity"] or 1), "sizing": _sizing_of(app, q, b), "proposal": _proposal_of(b),
+            "owner": owner, "env": env_mod.info_of_record(app, rec)}
 
 
-def _status_of_in_campaign(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0,
-                           limit: int = 50) -> BatchStatus:
+def _said_in_campaign(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) -> dict[str, Any]:
+    """What `_status_of` says of a campaign's batch: `BatchStatus` fields. Its window, its pause and its resume are the
+    campaign's."""
     led = _led(app)
-    b = led.batch(bid)
-    camp = led.campaign(b.get("campaign_id") or "") or {}
-    c = led.counts(bid)
-    total = sum(c.values())
-    limit = max(1, min(int(limit or 50), 500))
-    offset = max(0, int(offset or 0))
-    if detail == "page":
-        rows = led.tasks(bid, offset=offset, limit=limit)
-        nxt = offset + len(rows) if offset + len(rows) < total else None
-    elif detail == "failed":
-        rows = led.tasks(bid, states=("failed", "lost", "presumed_lost", "submit_unknown"), offset=offset, limit=limit)
-        nxt = offset + len(rows) if len(rows) == limit else None
-    else:
-        rows, nxt = [], None
-    held = sum(c.get(s, 0) for s in HOLDING)
+    bid = b["id"]
+    camp = led.campaign(b["campaign_id"]) or {}
+    held = _held(c)
     reason = None
     phase: Any
     if b["state"] in ("done", "cancelled"):
@@ -2941,7 +2944,7 @@ def _status_of_in_campaign(app: AppCtx, bid: str, *, detail: str = "summary", of
         phase = "admitting" if held or c.get("done") or c.get("failed") else "waiting"
     cid = camp.get("id")
     text = (f"{bid} (campaign {cid}): {c.get('done', 0)} done, {c.get('failed', 0)} failed, {held} out, "
-            f"{c.get('backlog', 0)} in the backlog of {total}")
+            f"{c.get('backlog', 0)} in the backlog of {sum(c.values())}")
     for k in ("lost", "cancelled"):
         if c.get(k):
             text += f", {c[k]} {k}"
@@ -2949,18 +2952,11 @@ def _status_of_in_campaign(app: AppCtx, bid: str, *, detail: str = "summary", of
     if phase == "needs_confirmation":
         text += (f" Paused ({reason}): it resumes when its campaign does — open_campaign(campaign_id='{cid}', "
                  "confirm_spend=True), on the user's yes.")
-    if c.get("failed") and detail == "summary":
-        text += f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
-    if camp:
-        text += _short_words(app, camp, bid)
-    return BatchStatus(
-        batch_id=bid, phase=phase, tasks=total, chunk=_chunk_now(led, camp) if camp else 1,
-        capacity=window_of(camp) if camp else int(b["capacity"] or 1),
-        counts=BatchCounts(**{k: c.get(k, 0) for k in BatchCounts.model_fields}),
-        results=[task_result(t, b) for t in rows], offset=offset, next_offset=nxt,
-        results_dir=row_engine.batch_dir(str(b["results_dir"]), bid) if b.get("results_dir") else None,
-        blocks_seen=json.loads(b.get("blocks_seen") or "[]"), reason=reason, notice=text,
-        campaign=campaign_info(app, camp) if camp else None)
+    text += _failed_words(bid, c, detail)
+    if not camp:
+        return {"phase": phase, "reason": reason, "notice": text, "capacity": int(b["capacity"] or 1)}
+    return {"phase": phase, "reason": reason, "notice": text + _short_words(app, camp, bid),
+            "chunk": _chunk_now(led, camp), "capacity": window_of(camp), "campaign": campaign_info(app, camp)}
 
 
 def _over(t: dict[str, Any], b: dict[str, Any] | None) -> list[str]:
