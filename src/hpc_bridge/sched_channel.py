@@ -36,7 +36,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any, ParamSpec, TypeVar, assert_never, cast
 
-from . import batch, meter, resources
+from . import meter, resources, runner
 from .config import SYNC_WAIT_S, _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_ssh, sched_of, scheduler_of
 from .facility.base import ssh_of
@@ -103,8 +103,8 @@ _NO_ANSWER_PHASES = ("cold_start", "running", "env_building")
 def _no_answer(out: Any) -> bool:
     """Whether a login-shape outcome is no answer at all, so the same call later may get one: a phase of
     `_NO_ANSWER_PHASES`, a dispatch that timed out (`failed`, exit 124: dispatch.failure_outcome), a task that lost its
-    worker or manager (`failed`, a WorkerLost / ManagerLost: batch's `_LOST`, the rule a batch row retries by — it
-    usually clears, review round 2), or hpc-bridge's own login session held by an earlier command (the busy-session
+    worker or manager (`failed`, a WorkerLost / ManagerLost: `runner.LOST_WORKER`, the rule a batch row retries by —
+    it usually clears, review round 2), or hpc-bridge's own login session held by an earlier command (the busy-session
     refusal: notices.phrases' BUSY_* heads). Anything else — no login stored, one Globus will not renew, a Globus API
     error, a task that failed to execute — will not clear by waiting: a verdict, said in its own words (review round 1:
     every such outcome had been `busy`, and an open envelope's next job met it again every time)."""
@@ -112,7 +112,8 @@ def _no_answer(out: Any) -> bool:
     if phase in _NO_ANSWER_PHASES:
         return True
     notice = str(getattr(out, "notice", None) or "")
-    return phase == "failed" and (getattr(out, "exit_code", None) == 124 or batch._LOST.search(_text(out)) is not None
+    return phase == "failed" and (getattr(out, "exit_code", None) == 124
+                                  or runner.LOST_WORKER.search(_text(out)) is not None
                                   or notice.startswith((BUSY_INTERNAL_HEAD, BUSY_IN_CALL_HEAD)))
 
 
@@ -176,7 +177,7 @@ def _unanswered_words(out: Any) -> str:
         return "an earlier command of hpc-bridge's own still holds its login session"
     if phase == "failed" and getattr(out, "exit_code", None) == 124:
         return f"{LOGIN_CHANNEL} timed out"
-    if phase == "failed" and batch._LOST.search(_text(out)) is not None:
+    if phase == "failed" and runner.LOST_WORKER.search(_text(out)) is not None:
         return "the login worker was lost under it"
     return notice[:300] or f"the login channel answered {phase}"
 

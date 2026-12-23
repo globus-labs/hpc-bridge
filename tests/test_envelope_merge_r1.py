@@ -74,7 +74,7 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
     """BEFORE: ledger.ceiling_share read the envelope row's spent / committed, written only by a tick; the hand submit's
     adoption ticks BEFORE it reserves, so an envelope of cap 10 holding 44 still counted 10 against a ceiling of 60,
     and an envelope of 20 elsewhere was admitted (64 > 60). AFTER: its holds, read from its jobs."""
-    from hpc_bridge import batch, governance, sched_channel, server
+    from hpc_bridge import governance, ledger_session, sched_channel, server
     from hpc_bridge.ledger import EnvelopeCeiling
 
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "60")
@@ -90,7 +90,7 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
     with pytest.raises(EnvelopeCeiling):   # the transaction's own check: the same count
         world.app.ledger.add_envelope("env-0000000000aa", facility=sched_channel.facility_key(world.app), account=None,
                                       unit="billing units", cap=20.0, deadline=time.time() + 3600,
-                                      approved_by="another", owner=batch.owner_of(world.app), ceiling=60.0)
+                                      approved_by="another", owner=ledger_session.owner_of(world.app), ceiling=60.0)
 
 
 # ---- 2. a transient channel or read failure answers `busy`, never a refusal ------------------------------------------

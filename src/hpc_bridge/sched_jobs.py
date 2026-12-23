@@ -39,8 +39,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, assert_never
 
 from . import (
-    batch,
     earlier,
+    ledger_session,
     live_work,
     meter,
     node_install,
@@ -1058,7 +1058,7 @@ def rebind_on_yes(app: AppCtx, e: dict[str, Any], cap: float | None) -> JobStatu
         return over
     top, top_unit = (ceiling(), ceiling_unit()) if cap is not None else (None, None)
     try:
-        _ledger(app).rebind_envelope(e["id"], session=app.session_token, owner=batch.owner_of(app), cap=cap,
+        _ledger(app).rebind_envelope(e["id"], session=app.session_token, owner=ledger_session.owner_of(app), cap=cap,
                                      ceiling=top, ceiling_unit=top_unit)
     except EnvelopeCeiling as exc:
         return _ceiling_refusal(exc.ceiling, exc.open_caps, cap or 0.0, unit, exc.clash)
@@ -1474,7 +1474,7 @@ async def _env_refusal_of(app: AppCtx, row: dict[str, Any]) -> str:
     believed only with the job's nonce, says it ran nothing and why — never an ordinary failed job — and is believed as
     run_shell's refusal is (`envs.believe_refusal`), so a resubmit checks or rebuilds the env first, never a 24 h cache
     hit sending the same billed job to fail again. Read once: the reason is kept on the ledger."""
-    rec = batch.env_rec(row)
+    rec = env_mod.record_of(row)
     if rec is None or row.get("exit_code") != env_mod.ENV_RC or not _can_reach(app):
         return ""
     said = (f" Exit {env_mod.ENV_RC} is the env's, never the command's: the job ran nothing. A resubmit checks (or "
@@ -2502,7 +2502,7 @@ def _block_left(app: AppCtx, eid: str) -> str | None:
     if lb := [b for b in app.left_blocks if b.endpoint_id == eid and b.kind == "block" and b.job
               and (b.ends_by is None or b.ends_by > now)]:
         return lb[-1].job
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     try:
         recs = [r for r in led.open_blocks(eid) if r.get("job") and earlier._whose(app, r) in ("mine", "earlier")
                 ] if led is not None else []
@@ -2522,7 +2522,7 @@ def reachable(app: AppCtx) -> bool:
 def open_hands(app: AppCtx) -> int:
     """How many approved hand submits of this facility are still open (a command still running, or not read since),
     from the ledger alone — no read of the login node, no await. 0 with no ledger, or one that cannot be read."""
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if led is None:
         return 0
     try:

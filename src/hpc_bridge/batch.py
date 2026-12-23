@@ -28,7 +28,6 @@ import copy
 import dataclasses
 import hashlib
 import json
-import os
 import re
 import secrets
 import shlex
@@ -39,7 +38,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from . import cost, dispatch, resources, row_engine, session_shell, warmth
+from . import cost, dispatch, ledger_session, resources, row_engine, runner, session_shell, warmth
 from . import envs as env_mod  # block environments (`envs` is a local name below: the ledger's envelopes)
 from . import sizing as sz
 from .config import _parse_hhmmss, _task_ceiling_s
@@ -63,7 +62,6 @@ from .ledger import (
     Ledger,
     LedgerBusy,
     LedgerError,
-    NoLedgerHere,
     NotLeaseHolder,
     Owner,
     RetiredConfig,
@@ -84,6 +82,7 @@ from .models import (
     SizingCandidate,
     SizingProposal,
 )
+from .sched_channel import detached_context
 
 MARGIN_S = 30.0                        # a row is admitted only with task_walltime_s + this left on its block
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
@@ -113,8 +112,6 @@ SLOT_BUSY_BACKOFF_S = 15.0             # a row a busy slot sent back waits this 
 SLOT_BUSY_PAUSE = 3                    # consecutive busy rows on the block: the batch pauses, naming why
 
 _ID = re.compile(r"^batch-[0-9a-f]{12}$")
-_LOST =re.compile(r"ManagerLost|WorkerLost|lost its worker|worker died|manager .*lost", re.I)
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 def _now() -> float:
@@ -222,61 +219,6 @@ class _Run:
         return None if self.block_end_at is None else self.block_end_at - _now()
 
 
-def ledger_of(app: AppCtx) -> Ledger:
-    if app.ledger is None:
-        app.ledger = Ledger.open()
-    led: Ledger = app.ledger
-    return led
-
-
-def ledger_if_any(app: AppCtx) -> Ledger | None:
-    """The ledger, only to LOOK in it (is a swarm open?): the app's own, else the state dir's when it exists. None means
-    nothing was recorded: there is none (it is never created just to look), or none can be kept here (`NoLedgerHere`: a
-    network filesystem). Raises LedgerError where one is there but will not open (another process holds it, the file is
-    damaged): what it holds is not known, and the caller must not take that for nothing."""
-    if app.ledger is not None:
-        return app.ledger
-    from .state import _state_dir
-
-    if not (_state_dir() / "ledger.sqlite3").exists():
-        return None
-    try:
-        return ledger_of(app)
-    except NoLedgerHere:
-        return None
-
-
-def ledger_if_it_opens(app: AppCtx) -> Ledger | None:
-    """`ledger_if_any`, for what an answer only adds (a steward's mailbox, a hint, a list to show): None too where the
-    ledger will not open now. Never for a decision about spend, or about what of ours a stop would end."""
-    try:
-        return ledger_if_any(app)
-    except LedgerError:
-        return None
-
-
-def owner_of(app: AppCtx) -> Owner:
-    if app.batch_owner is None:
-        app.batch_owner = Owner.here()
-    own: Owner = app.batch_owner
-    return own
-
-
-def journal(record: dict[str, Any]) -> None:
-    """An event row in the server's journal (HPC_BRIDGE_JOURNAL): `event`, no `tool` — what the harness grades the
-    window and the gate from."""
-    path = os.environ.get("HPC_BRIDGE_JOURNAL", "").strip()
-    if not path:
-        return
-    row = {"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ts": round(_now(), 6), "pid": os.getpid(), **record}
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a") as fh:
-            fh.write(json.dumps(row, default=str) + "\n")
-    except OSError as exc:
-        print(f"hpc-bridge: journal write failed ({exc})", file=sys.stderr)
-
-
 def _note_block_from_canary(app: AppCtx, run: _Run, rt: ShapeRuntime) -> None:
     """What the shape's last check said of the block, from inside it: its job, its remaining walltime (aged by when
     it answered), its worker count — a first evidence a block started."""
@@ -295,7 +237,7 @@ def _note_block_from_canary(app: AppCtx, run: _Run, rt: ShapeRuntime) -> None:
         if run.block_seen_at is None:
             run.block_seen_at = _now() - age
         try:   # a block the batch runs on (or was confirmed for): on the record, as a result naming it would put it
-            ledger_of(app).add_block_seen(run.batch_id, c.worker_job)
+            ledger_session.ledger_of(app).add_block_seen(run.batch_id, c.worker_job)
         except LedgerError:
             pass
     if c.worker_count:
@@ -307,7 +249,8 @@ def _note_block_from_canary(app: AppCtx, run: _Run, rt: ShapeRuntime) -> None:
             m = dataclasses.replace(m, workers=c.worker_count)
         run.measure = m
         try:
-            ledger_of(app).learn_measure(app.state.endpoint_id, uec_hash(rt), c.worker_job, m.to_dict(), now=_now())
+            ledger_session.ledger_of(app).learn_measure(app.state.endpoint_id, uec_hash(rt), c.worker_job, m.to_dict(),
+                                                        now=_now())
         except LedgerError:
             pass
 
@@ -335,7 +278,7 @@ def _measured(app: AppCtx, rt: ShapeRuntime | None, run: _Run | None) -> sz.Bloc
         m = c.block_measure
         return dataclasses.replace(m, workers=c.worker_count) if m.workers is None and c.worker_count else m
     try:
-        d = ledger_of(app).block_measure(app.state.endpoint_id, uec_hash(rt), rt.block.job)
+        d = ledger_session.ledger_of(app).block_measure(app.state.endpoint_id, uec_hash(rt), rt.block.job)
     except LedgerError:
         return None
     return sz.BlockMeasure.from_dict(d)
@@ -349,7 +292,7 @@ def _learn_workers(app: AppCtx, run: _Run, job: str | None, workers: int, *, uec
     if not uec:
         return
     try:
-        ledger_of(app).learn_workers(app.state.endpoint_id, uec, job, int(workers), now=_now())
+        ledger_session.ledger_of(app).learn_workers(app.state.endpoint_id, uec, job, int(workers), now=_now())
     except (LedgerError, ValueError, TypeError):
         pass
 
@@ -425,7 +368,7 @@ def pause(app: AppCtx, bid: str, reason: str) -> None:
     the ledger's `size_owed`) stays at needs_sizing — a reap, a wrong-block refusal, a drain or a restart never turns
     it into a plain yes, which would resume it at the size that was the problem (review R2-B) — and owes the yes too
     (`needs_yes`, with this reason): its resize then moves it to needs_confirmation, never straight to admitting."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     b = led.batch(bid)
     if b["state"] in ("done", "cancelled"):
         return
@@ -437,11 +380,11 @@ def pause(app: AppCtx, bid: str, reason: str) -> None:
         if old != reason or b["state"] != "needs_sizing":
             led.update_batch(bid, state="needs_sizing", needs_yes=reason, pause_reason=base + _yes_too(reason))
             led.event(bid, "batch.pause", {"reason": reason, "sizing": True})
-            journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
+            ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     elif b["state"] != "needs_confirmation" or b["pause_reason"] != reason:
         led.update_batch(bid, state="needs_confirmation", pause_reason=reason)
         led.event(bid, "batch.pause", {"reason": reason})
-        journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
+        ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     run = app.batches.get(bid)
     if run is not None:
         run.next_block = False   # any pause withdraws the user's yes for the next block: it is asked for again
@@ -454,7 +397,7 @@ def pause_all(app: AppCtx, reason: str) -> list[str]:
     out = []
     for bid in list(app.batches):
         try:
-            if ledger_of(app).batch(bid)["state"] == "admitting":
+            if ledger_session.ledger_of(app).batch(bid)["state"] == "admitting":
                 pause(app, bid, reason)
                 out.append(bid)
         except LedgerBusy:
@@ -469,7 +412,7 @@ def retire_all(app: AppCtx, rt: ShapeRuntime | None, why: str) -> None:
     if rt is None or app.state.endpoint_id is None or not app.batches:
         return
     try:
-        ledger_of(app).retire(app.state.endpoint_id, uec_hash(rt), why=why)
+        ledger_session.ledger_of(app).retire(app.state.endpoint_id, uec_hash(rt), why=why)
     except LedgerBusy:
         raise   # never a skipped retire: a released block's config must admit nothing more (RV4 F3)
     except LedgerError:
@@ -486,7 +429,7 @@ def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", pause
     for bid in _ledger_batch_ids(app):
         run = app.batches.get(bid)
         try:
-            c = _counts(ledger_of(app), bid)
+            c = _counts(ledger_session.ledger_of(app), bid)
         except LedgerError:
             continue
         out = c.get("in_flight", 0)   # the ledger's: a presumed-lost row keeps its future, never the stop
@@ -502,7 +445,7 @@ def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", pause
 def at_work(app: AppCtx) -> list[str]:
     """The batches on this facility's block that admit rows or have some out, for an answer to show: none where the
     ledger will not open now."""
-    if (led := ledger_if_it_opens(app)) is None:
+    if (led := ledger_session.ledger_if_it_opens(app)) is None:
         return []
     out = []
     for bid in _ledger_batch_ids(app):
@@ -518,7 +461,8 @@ def _ledger_batch_ids(app: AppCtx) -> list[str]:
     ids = list(app.batches)
     if app.state.endpoint_id is not None:
         try:
-            ids += [b["id"] for b in ledger_of(app).batches(endpoint_id=app.state.endpoint_id, states=ACTIVE_STATES)
+            ids += [b["id"] for b in ledger_session.ledger_of(app).batches(endpoint_id=app.state.endpoint_id,
+                                                                           states=ACTIVE_STATES)
                     if b["id"] not in app.batches and not b.get("campaign_id")]   # a campaign's: its own stop
         except LedgerError:
             pass
@@ -535,7 +479,7 @@ def unknown_note(app: AppCtx) -> str | None:
     ssh = facility_caps(app).can_meter_scheduler
     for bid in _ledger_batch_ids(app):
         try:
-            rows = ledger_of(app).unknown_holding(bid)
+            rows = ledger_session.ledger_of(app).unknown_holding(bid)
         except LedgerError:
             continue
         if rows:
@@ -933,7 +877,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
     rd = results_dir or f"{app.scratch_root.rstrip('/')}/batches"
     if not row_engine.RESULTS_DIR_RE.match(row_engine.batch_dir(rd, bid)):
         return refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     # the block's config retired (a stop released it, a reap found it gone) is decided HERE, before anything is recorded
     # (review round 3: the batch was recorded on a block this call's yes had just built, then paused to ask for a
     # second yes while the block billed). The yes counts for the config, as ensure_endpoint_up's yes after a stop
@@ -946,7 +890,7 @@ async def run_batch(app: AppCtx, *, ensure_up: EnsureUp, command: str | None = N
                                notice=f"The block's config was retired ({retired}): a new batch runs on it only with "
                                       "the user's yes — the same call with confirm_spend=True. Nothing was recorded.")
         led.unretire(app.state.endpoint_id, uec_hash(rt))
-    owner = owner_of(app)
+    owner = ledger_session.owner_of(app)
     run = _Run(bid, rt, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt), ensure_up=ensure_up)
     _note_block_from_canary(app, run, rt)
     cap = capacity_for(run.workers_seen or workers_of(rt))
@@ -1049,7 +993,7 @@ def _pilot_done_proposal(app: AppCtx, run: _Run, b: dict[str, Any]) -> None:
     """A pilot batch that ran to its end with its pilot never closed (the pilot was every row): the user's own size
     restored, and the size its rows' use suggests recorded as its `proposal` — the done answer carries it, as a pilot's
     pause does (sizing.pilot_proposal)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     saved = json.loads(b.get("pilot_saved") or "null")
     if saved:
@@ -1083,14 +1027,14 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
                   resize: dict[str, Any] | None = None) -> BatchStatus:
     if not _ID.match(bid):
         return refused(f"{bid!r} is not a batch id (batch-<12 hex>)", bid=bid)
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     if not led.has_batch(bid):
         return refused(f"no batch {bid} in the ledger", bid=bid)
     if led.batch(bid).get("campaign_id"):   # batch phase 3a: a campaign's batch resumes with its campaign
         from . import pool
 
         return await pool.resume_batch(app, bid, confirm_spend=confirm_spend)
-    owner = owner_of(app)
+    owner = ledger_session.owner_of(app)
     if bid not in app.batches:
         if (why := _elsewhere(app, bid)) is not None:
             return refused(why, bid=bid)
@@ -1111,7 +1055,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
             return refused(f"{bid} is {b['state']}: it has no rows left to run, so a size changes nothing there — "
                             f"start a new batch with it: run_batch(command=…, rows=…, {sizes})", bid=bid)
         return _status_of(app, bid)
-    if (rec := env_rec(b)) is not None:
+    if (rec := env_mod.record_of(b)) is not None:
         if rec.get("unbuildable"):   # never another yes that cannot work (review S1): only another env mends it
             return refused(f"{bid}'s env cannot be used ({rec['unbuildable']}): a yes cannot mend it — the user must "
                             f"change the env: cancel('{bid}', 'abort'), then run the batch again with a working env",
@@ -1263,7 +1207,7 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
     led.update_batch(bid, state="admitting", pause_reason=None, uec_hash=h, endpoint_id=app.state.endpoint_id,
                      cancel_requested=None, needs_yes=None)
     led.event(bid, "batch.resume", {"by": str(owner)})
-    journal({"event": "batch.resume", "batch_id": bid})
+    ledger_session.journal({"event": "batch.resume", "batch_id": bid})
     wall = float(led.batch(bid)["task_walltime_s"])
     if confirm_spend and run.remaining() is not None and not admit_ok(run.remaining(), wall):
         run.next_block = True   # the block in front cannot take a row: the yes is for the next one
@@ -1288,7 +1232,7 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
     if detail not in ("summary", "failed", "page"):
         return refused(f"detail must be summary, failed or page, not {detail!r}", bid=bid)
     try:
-        led = ledger_of(app)
+        led = ledger_session.ledger_of(app)
     except LedgerError as exc:
         return refused(str(exc), bid=bid)
     if not led.has_batch(bid):
@@ -1347,7 +1291,7 @@ async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
     it), or nothing more can happen (`_settled`), or `wait` is up — rows that complete cleanly are reported, never
     waited on. The background loop does the passes when it runs; otherwise this call does, as the loop would. Returns
     whether a pass was found busy (the answer says so)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     if before is None:
         before = change_key(led, bid)
@@ -1375,7 +1319,7 @@ def _elsewhere(app: AppCtx, bid: str) -> str | None:
     """Why the batch is not for `app`'s facility to run, or None: another facility of the session runs it — this process
     holds its lease already, so a second run would get it too —, or its record names another facility and endpoint. With
     nothing connected yet it may be taken up, to collect what came back (`let_go_elsewhere` once something is)."""
-    b = ledger_of(app).batch(bid)
+    b = ledger_session.ledger_of(app).batch(bid)
     here, fac, eid = facility_key(app), b.get("facility"), b.get("endpoint_id")
     if (runs := next((facility_key(v) for v in app.views() if v.here is not app.here and bid in v.batches),
                      None)) is not None:
@@ -1401,8 +1345,8 @@ def _adopt(app: AppCtx, bid: str) -> _Run | None:
     another server holds it, or it is another facility's to run (`_elsewhere`)."""
     if _elsewhere(app, bid) is not None:
         return None
-    led = ledger_of(app)
-    lease = led.take_lease(bid, owner_of(app), now=_now())
+    led = ledger_session.ledger_of(app)
+    lease = led.take_lease(bid, ledger_session.owner_of(app), now=_now())
     if not lease.ok:
         return None
     b = led.batch(bid)
@@ -1423,7 +1367,7 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
     if not isinstance(bid, str) or not _ID.match(bid):
         return CancelResult(id=str(bid), status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"{bid!r} is no batch id (batch-<12 hex>)")
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     if not led.has_batch(bid):
         return CancelResult(id=bid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"no batch {bid} in the ledger")
@@ -1480,13 +1424,14 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
 def _runs_in_another_server(app: AppCtx, b: dict[str, Any]) -> bool:
     """Whether the batch's lease is a live server's other than this one."""
     host, pid, started = str(b.get("owner_host") or ""), int(b.get("owner_pid") or 0), b.get("owner_start")
-    return not owner_of(app).same_as(host, pid, started) and ledger_of(app).holder_alive(Owner(host, pid, started))
+    return (not ledger_session.owner_of(app).same_as(host, pid, started)
+            and ledger_session.ledger_of(app).holder_alive(Owner(host, pid, started)))
 
 
 async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | None = None) -> tuple[int, str | None]:
     """Apply a drain or an abort. Returns (backlog rows dropped, why the CANCELLED marker was not written — None when
     it was, or when nothing was out to need it)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     b = led.batch(bid)
     led.update_batch(bid, cancel_requested=None)
@@ -1498,7 +1443,7 @@ async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | 
     dropped = led.cancel_backlog(bid, now=_now())
     led.update_batch(bid, state="cancelled", pause_reason="aborted by cancel")
     led.event(bid, "batch.abort", {"backlog_dropped": dropped})
-    journal({"event": "batch.pause", "batch_id": bid, "reason": "abort"})
+    ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": "abort"})
     if _out_now(_counts(led, bid)) or run.futures:
         ok, why = await write_cancel_marker(app, run, row_engine.batch_dir(str(b["results_dir"]), bid),
                                             deadline=deadline)
@@ -1518,8 +1463,9 @@ def _marker_block_why_not(app: AppCtx, run: _Run) -> str | None:
         return "the block's spend is no longer confirmed" + (f" (reaped: {rt.reap.why})" if rt.reap.why else "")
     if hold := warmth.held_block(rt):   # #212
         return hold
-    if run.runner_hash != uec_hash(rt) or (app.state.endpoint_id is not None
-                                           and ledger_of(app).retired(app.state.endpoint_id, uec_hash(rt))):
+    if run.runner_hash != uec_hash(rt) or (
+            app.state.endpoint_id is not None
+            and ledger_session.ledger_of(app).retired(app.state.endpoint_id, uec_hash(rt))):
         return "the block's config was retired"
     rem = run.remaining()
     if rem is None or rem < MARKER_MIN_REMAINING_S:
@@ -1637,8 +1583,6 @@ def _blocks_left(app: AppCtx, run: _Run) -> list[BlockLeft]:
 def _start_loop(app: AppCtx, run: _Run) -> None:
     if not app.batch_autoloop or (run.loop is not None and not run.loop.done()):
         return
-    from .sched_channel import detached_context  # (sched_channel imports this module)
-
     # never the starting call's ride list: what the loop reads later is said by no answer
     # (sched_channel.SSH_RIDES, r2 S4)
     run.loop = app.reconciler.start_or_none("batch", _loop(app, run.batch_id), key=run.batch_id,
@@ -1652,7 +1596,7 @@ async def _loop(app: AppCtx, bid: str) -> None:
             return
         try:
             await tick(app, bid)
-            b = ledger_of(app).batch(bid)
+            b = ledger_session.ledger_of(app).batch(bid)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a pass that fails is logged; the next one tries again
@@ -1679,8 +1623,9 @@ def _still_settling(app: AppCtx, run: _Run) -> bool:
     if run.old_uep and _now() < run.old_uep_until:
         return True
     try:
-        c = _counts(ledger_of(app), run.batch_id)
-        holding = bool(facility_caps(app).personal_route and ledger_of(app).unknown_holding(run.batch_id))
+        led = ledger_session.ledger_of(app)
+        c = _counts(led, run.batch_id)
+        holding = bool(facility_caps(app).personal_route and led.unknown_holding(run.batch_id))
     except LedgerError:
         return False
     return bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
@@ -1731,8 +1676,8 @@ async def _no_login(app: AppCtx) -> bool:
 
 
 async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None) -> int:
-    led = ledger_of(app)
-    if not led.heartbeat(bid, owner_of(app)):
+    led = ledger_session.ledger_of(app)
+    if not led.heartbeat(bid, ledger_session.owner_of(app)):
         _let_go(app, bid)   # another process took the lease: this one reads, never admits
         return 0
     b = led.batch(bid)
@@ -1768,7 +1713,7 @@ async def _tick(app: AppCtx, bid: str, run: _Run, deadline: float | None = None)
 
 def _admit_locked(app: AppCtx, run: _Run) -> int:
     """Admit what may go now (callers hold app.lock: a stop, a switch, a teardown cannot interleave)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     b = led.batch(bid)
     if b["state"] != "admitting" or run.switching:
@@ -1794,7 +1739,7 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
         _note_block_from_canary(app, run, rt)
     if not led.counts(bid).get("backlog", 0):
         return 0   # nothing left to admit: the gate has nothing to hold back, and asks for no block
-    if (rec := env_rec(b)) is not None:   # block environments: rows go only once their env is there
+    if (rec := env_mod.record_of(b)) is not None:   # block environments: rows go only once their env is there
         if rec.get("unbuildable"):
             pause(app, bid, f"the batch's env {rec.get('key')} cannot be used: {rec['unbuildable']}")
             return 0
@@ -1859,8 +1804,9 @@ def _admit_locked(app: AppCtx, run: _Run) -> int:
     row_engine.wrapper_code()   # read before a row is reserved: a missing file raises with nothing changed
     try:
         # on a facility endpoint a gone server's row can still be delivered late and run: it holds its slot there
-        rows = led.reserve(bid, owner_of(app), cap, uec_hash=uec_hash(rt), now=_now(), block_job=run.block_job,
-                           margin_s=HOLD_MARGIN_S, by_sender=facility_caps(app).personal_route)
+        rows = led.reserve(bid, ledger_session.owner_of(app), cap, uec_hash=uec_hash(rt), now=_now(),
+                           block_job=run.block_job, margin_s=HOLD_MARGIN_S,
+                           by_sender=facility_caps(app).personal_route)
     except RetiredConfig as exc:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
@@ -1889,7 +1835,7 @@ def _sized_now(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any],
     nodes (refused), a row that cannot fit (needs_sizing, with the numbers), a defaulted size on a block with GPUs
     (asks), a pilot whose rows have all run (needs_sizing, with the proposal). A pilot's rows run with the whole block;
     a default memory is the block's share, resolved here once."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     if (why := _multi_node(rt, measure)) is not None:
         pause_sizing(app, bid, f"{why}. {_MULTI_NODE_NOTE}")
@@ -1970,7 +1916,7 @@ def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | 
     out run to their end. No spend is involved: the block stays the confirmed one — unless the batch already waited for
     the user's yes (paused, adopted after a restart): that is owed still (`needs_yes`). The size owed is the ledger's
     (`size_owed`), cleared only by a resize."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     b = led.batch(bid)
     if b["state"] in ("done", "cancelled"):
         return
@@ -1985,7 +1931,7 @@ def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | 
     if b["state"] != "needs_sizing" or b["pause_reason"] != fields["pause_reason"] or not b.get("size_owed"):
         led.update_batch(bid, **fields)
         led.event(bid, "batch.pause", {"reason": reason, "sizing": True})
-        journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
+        ledger_session.journal({"event": "batch.pause", "batch_id": bid, "reason": reason})
     run = app.batches.get(bid)
     if run is not None:
         run.next_block = False
@@ -2020,12 +1966,12 @@ def _held_by_note(led: Ledger, holders: dict[str, int], *, ssh: bool) -> str | N
 def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: int, attempt: int, row: Any,
           names: set[str], session: session_shell.Session, remaining: float, need: float, *,
           slot: row_engine.Slot | None = None) -> bool:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     guard = warmth._new_guard(rt)
     env_sh = None
     nonce = None
-    if (rec := env_rec(b)) is not None:   # block environments: the batch's own env, activated in the row
+    if (rec := env_mod.record_of(b)) is not None:   # block environments: the batch's own env, activated in the row
         nonce = _env_nonce(bid, rec, index, attempt)
         env_sh = env_mod.activation_sh(env_mod.activation_of(rec), nonce)
     script = row_engine.task_script(row_engine.substitute(str(b["command"]), row, index, names),
@@ -2062,22 +2008,13 @@ def _send(app: AppCtx, run: _Run, rt: ShapeRuntime, b: dict[str, Any], index: in
     except RuntimeError:
         pass
     c = _counts(led, bid)
-    journal({"event": "batch.admit", "batch_id": bid, "index": index, "attempt": attempt, "task_id": tid,
-              "in_flight": _held(c), "capacity": int(led.batch(bid)["capacity"] or 1),
-              "remaining_s": round(remaining, 1), "need_s": round(need, 1), "job_id": run.block_job,
-              # batch row sizing: what the row holds of the block's pool (None: an unsized row, a worker)
-              "cores": slot.cores if slot else None, "memory_mb": slot.memory_mb if slot else None,
-              "gpus": slot.gpus if slot else None})
+    ledger_session.journal({"event": "batch.admit", "batch_id": bid, "index": index, "attempt": attempt, "task_id": tid,
+                            "in_flight": _held(c), "capacity": int(led.batch(bid)["capacity"] or 1),
+                            "remaining_s": round(remaining, 1), "need_s": round(need, 1), "job_id": run.block_job,
+                            # batch row sizing: what the row holds of the block's pool (None: an unsized row, a worker)
+                            "cores": slot.cores if slot else None, "memory_mb": slot.memory_mb if slot else None,
+                            "gpus": slot.gpus if slot else None})
     return True
-
-
-def env_rec(b: dict[str, Any]) -> dict[str, Any] | None:
-    """The batch's env as the ledger records it (block environments: envs.record), or None."""
-    try:
-        rec = json.loads(b.get("env") or "null")
-    except ValueError:
-        return None
-    return rec if isinstance(rec, dict) and rec.get("key") else None
 
 
 def _env_nonce(bid: str, rec: dict[str, Any], index: int, attempt: int) -> str:
@@ -2098,7 +2035,7 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
     last minutes on its own — no task of ours left on it) and confirm a fresh one (a new user endpoint, a new block).
     Returns the confirming answer (its receipt), or None when nothing was switched."""
     rt = app.shapes.get("compute")
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     b = led.batch(run.batch_id)
     rem = run.remaining()
     c = led.counts(run.batch_id)
@@ -2142,7 +2079,8 @@ async def _maybe_switch(app: AppCtx, run: _Run) -> EndpointStatus | None:
         _note_block_from_canary(app, run, new)
         led.update_batch(run.batch_id, uec_hash=uec_hash(new))
     led.event(run.batch_id, "batch.next_block", {"after": old_job})
-    journal({"event": "batch.resume", "batch_id": run.batch_id, "reason": f"the next block, after job {old_job}"})
+    ledger_session.journal({"event": "batch.resume", "batch_id": run.batch_id,
+                            "reason": f"the next block, after job {old_job}"})
     return st
 
 
@@ -2152,7 +2090,8 @@ async def _maybe_warm(app: AppCtx, run: _Run) -> None:
     if run.futures or run.remaining() is not None or _now() - run.last_warm < 10.0:
         return
     rt = app.shapes.get("compute")
-    if rt is None or not rt.spend_confirmed or ledger_of(app).batch(run.batch_id)["state"] != "admitting":
+    if (rt is None or not rt.spend_confirmed
+            or ledger_session.ledger_of(app).batch(run.batch_id)["state"] != "admitting"):
         return
     run.last_warm = _now()
     async with app.lock:
@@ -2197,7 +2136,7 @@ def _let_go(app: AppCtx, bid: str) -> None:
 
 
 def _collect(app: AppCtx, run: _Run) -> None:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     for r in [run.runner, *run.old_runners]:
         tg = getattr(r, "task_group_id", None) if r is not None else None
         if tg and str(tg) not in run.groups_recorded:
@@ -2236,7 +2175,7 @@ def _client_side(exc: BaseException) -> bool:
     """A future's exception that is the SDK's own (its AMQP result watcher gave up and failed every open future: "SDK
     thread quit unexpectedly.", a connection it could not reopen, a channel it could not keep) — not the task's result,
     which a TaskExecutionFailed is (a ManagerLost / WorkerLost included)."""
-    return not (type(exc).__name__ == "TaskExecutionFailed" or _LOST.search(str(exc)))
+    return not (type(exc).__name__ == "TaskExecutionFailed" or runner.LOST_WORKER.search(str(exc)))
 
 
 def _runner_broken(run: _Run, exc: BaseException) -> None:
@@ -2249,39 +2188,35 @@ def _runner_broken(run: _Run, exc: BaseException) -> None:
 
 
 def _settle_failure(app: AppCtx, run: _Run, index: int, attempt: int, exc: BaseException | str, *, sent: bool) -> None:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     text = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
     if not sent:   # the submit itself failed: the POST may still have reached the service (S4)
         led.settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",),
                    evidence=f"the submit failed: {text[:300]}", unknown_since=_now(), unheld=None)
-        event(bid, "batch.settle", index, attempt, "submit_unknown")
+        ledger_session.event(bid, "batch.settle", index, attempt, "submit_unknown")
         return
     holding = list(HOLDING)
-    if _LOST.search(text):
+    if runner.LOST_WORKER.search(text):
         if led.batch(bid)["idempotent"]:
             led.settle(bid, index, attempt, "backlog", only_from=holding,
                        evidence=f"retry on evidence: {text[:300]}")
-            event(bid, "batch.settle", index, attempt, "retry")
+            ledger_session.event(bid, "batch.settle", index, attempt, "retry")
         else:
             led.settle(bid, index, attempt, "lost", only_from=holding, settled_by="evidence: " + text[:200],
                        evidence=text[:1000])
-            event(bid, "batch.settle", index, attempt, "lost")
+            ledger_session.event(bid, "batch.settle", index, attempt, "lost")
         return
     led.settle(bid, index, attempt, "failed", only_from=holding, settled_by="result", tail=text[-4000:],
                evidence=text[:1000])
-    event(bid, "batch.settle", index, attempt, "failed")
-
-
-def event(bid: str, kind: str, index: int, attempt: int, state: str, **extra: Any) -> None:
-    journal({"event": kind, "batch_id": bid, "index": index, "attempt": attempt, "state": state, **extra})
+    ledger_session.event(bid, "batch.settle", index, attempt, "failed")
 
 
 def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, guard: Any,
                    sent_block: Block | None = None) -> None:
     """A row's result. `sent_block`: the `Block` it went out on, from its future (None: pulled by REST, or after a
     restart — which block it ran on is not known here, so it vouches for none)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     rc, out, err = row_engine.shell_fields(res)
     holding = list(HOLDING)
@@ -2301,7 +2236,8 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
             # known here (pulled by REST after a restart): that block's end is known already, or is not this block's
             # to say. The block confirmed now is not the one it was sent to: it is left alone (review round 4 of the
             # spend clock, N10: it was reaped, the user's yes withdrawn and D9's clock banked)
-            event(bid, "batch.settle", index, attempt, "backlog", reason="refused on a block it was not sent to")
+            ledger_session.event(bid, "batch.settle", index, attempt, "backlog",
+                                 reason="refused on a block it was not sent to")
             return
         job = "job " + wrong_block.job if wrong_block.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {run.block_job or '?'}) is gone: a task of {bid} reached another block "
@@ -2316,10 +2252,10 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         led.settle(bid, index, attempt, "failed", only_from=holding, rc=rc, settled_by="result",
                    tail=(out or "")[-row_engine.TAIL_BYTES:], stderr_tail=(err or "")[-row_engine.STDERR_TAIL_BYTES:],
                    evidence="the task's wrapper printed no result line")
-        event(bid, "batch.settle", index, attempt, "failed")
+        ledger_session.event(bid, "batch.settle", index, attempt, "failed")
         return
     _learn_block(app, run, rep, sent_block)
-    if rep.rc == env_mod.ENV_RC and (rec := env_rec(led.batch(bid))) is not None:
+    if rep.rc == env_mod.ENV_RC and (rec := env_mod.record_of(led.batch(bid))) is not None:
         nonce = _env_nonce(bid, rec, index, attempt)
         ref = env_mod.refusal(rep.rc, rep.stderr_tail or err, nonce) or env_mod.refusal_mark(rep.env_refused, nonce)
         if ref is not None:   # its env refused it on its node, before its command: it ran nothing
@@ -2371,7 +2307,8 @@ def _settle_result(app: AppCtx, run: _Run, index: int, attempt: int, res: Any, g
         state, by = "backlog", (f"retry at the size the user picks: killed at the "
                                 f"{'pilot' if pilot_kill else 'default'} memory (rc {row_engine.MEMORY_RC})")
     led.settle(bid, index, attempt, state, only_from=holding, settled_by=by, **fields)
-    event(bid, "batch.settle", index, attempt, state, rc=rep.rc, job_id=rep.job, remaining_s=rep.remaining_s)
+    ledger_session.event(bid, "batch.settle", index, attempt, state, rc=rep.rc, job_id=rep.job,
+                         remaining_s=rep.remaining_s)
     if pilot_kill:
         _pilot_killed(app, run, index, b, rep)
     elif default_kill and "memory_gb" in json.loads(b.get("sizing_defaulted") or "[]"):
@@ -2382,13 +2319,13 @@ def _slot_busy(app: AppCtx, run: _Run, index: int, attempt: int) -> None:
     """The row found no free slot on its node and ran nothing: back to the backlog, after a backoff that grows with the
     block's busy streak (never a spin); the third in a row pauses the batch, saying why — a slot the server does not
     know of is held (a row an earlier server left, a process left running)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     run.busy_streak += 1
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence="no free slot on its node within the claim wait: it ran nothing",
                not_before=_now() + SLOT_BUSY_BACKOFF_S * run.busy_streak)
-    event(bid, "batch.settle", index, attempt, "slot_busy")
+    ledger_session.event(bid, "batch.settle", index, attempt, "slot_busy")
     if run.busy_streak >= SLOT_BUSY_PAUSE:
         job = f" (job {run.block_job})" if run.block_job else ""
         pause(app, bid, f"{run.busy_streak} rows in a row found no free slot on the block's node{job}, though the "
@@ -2407,11 +2344,11 @@ def _env_refused(app: AppCtx, run: _Run, index: int, attempt: int, rec: dict[str
     mend — built only for another architecture than the node's, the user's line failing there, a directory not the
     user's alone, a record whose text this server does not hold — pauses the batch for good, saying the env must change
     (`_env_unusable`)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence=f"its env {ref.key} refused it on its node ({ref.why}): it ran nothing")
-    event(bid, "batch.settle", index, attempt, "env_refused")
+    ledger_session.event(bid, "batch.settle", index, attempt, "env_refused")
     # what the node said is believed as run_shell's refusal is (review R2-S2: one path) — a `.failed` mark makes the
     # env failed here, so the user's yes sends the build once
     env_mod.believe_refusal(app, env_mod._known_of(app, rec), ref.why)
@@ -2443,7 +2380,7 @@ def _env_refused(app: AppCtx, run: _Run, index: int, attempt: int, rec: dict[str
 def _env_unusable(app: AppCtx, bid: str, rec: dict[str, Any], why: str) -> None:
     """The batch's env cannot be used, and a yes cannot mend it (review S1: never ask for a yes that cannot work): the
     record says so (`unbuildable`), the batch pauses, and its status tells the agent the user must change the env."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     led.update_batch(bid, env=json.dumps({**rec, "unbuildable": env_mod.said(why, 600)}))
     pause(app, bid, f"the batch's env {rec.get('key')} cannot be used: {why}")
 
@@ -2454,12 +2391,12 @@ def _lock_dir_refused(app: AppCtx, run: _Run, index: int, attempt: int, rep: row
     batch pauses naming the directory and the cause, as a busy slot's pause does — every row sent to that node would be
     refused the same way until someone fixes it (review R2-C). The same for a node whose TMPDIR cannot hold the row's
     output pipes (`why: tmpdir`: a `mktemp -d` or `mkfifo` that failed — review round 2)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     what = "its output pipes in the node's TMPDIR" if rep.why == "tmpdir" else "its node's slot lock directory"
     led.settle(bid, index, attempt, "backlog", only_from=list(HOLDING),
                evidence=f"refused by {what}, it ran nothing: {rep.error or 'no reason given'}")
-    event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
+    ledger_session.event(bid, "batch.settle", index, attempt, rep.why or "lock_dir")
     on = f" on {rep.host}" if rep.host else ""
     job = f" (job {rep.job or run.block_job})" if (rep.job or run.block_job) else ""
     act = "make its output pipes" if rep.why == "tmpdir" else "claim its slot"
@@ -2482,7 +2419,7 @@ def _pilot_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any], rep: ro
     """A pilot row killed at its memory — the WHOLE block's: the pilot is over, as a pilot ends (`_sized_now`): the
     user's own size restored (a resize merges over it), the batch at needs_sizing with a proposal from that row
     (review R2-A2)."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     bid = run.batch_id
     saved = json.loads(b.get("pilot_saved") or "null") or {}
     _restore_pilot(led, bid, saved)
@@ -2525,7 +2462,7 @@ def _default_memory_killed(app: AppCtx, run: _Run, index: int, b: dict[str, Any]
 
 
 def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport, sent_block: Block | None = None) -> None:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     if rep.remaining_s is not None:
         # remaining_s held when the wrapper wrote its result (`ended`): a result delivered late (REST after the laptop
         # slept, a restart) never reads as fresh, and a worker clock ahead of ours adds no time (code review C2)
@@ -2545,7 +2482,7 @@ def _learn_block(app: AppCtx, run: _Run, rep: row_engine.TaskReport, sent_block:
 
 
 def _maybe_done(app: AppCtx, run: _Run) -> None:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     c = _counts(led, run.batch_id)
     if c.get("backlog", 0) == 0 and _held(c) == 0 and not run.futures:
         b = led.batch(run.batch_id)
@@ -2568,7 +2505,7 @@ def lookup_client(app: AppCtx, run: _Run | None = None) -> Any:
 
 async def _rest_pull(app: AppCtx, run: _Run) -> None:
     """Rows in flight whose future this process does not hold (a restart): pulled by REST, results first."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     held = {t for (t, _a) in run.futures}
     rows = [t for t in led.tasks(run.batch_id, states=HOLDING) if t.get("task_id") and t["idx"] not in held]
     if not rows or (run.last_rest and _now() - run.last_rest < REST_EVERY_S):
@@ -2603,7 +2540,7 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
     so: kept in flight it was presumed lost, held its slot, and the batch never finished (code review, round 2)."""
     if not run.adopted:
         return
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     mine = set(run.futures)   # this process's own sends: their ids come with the service's answer
     unsent = [t for t in led.tasks(run.batch_id, states=("in_flight",))
               if not t.get("task_id") and (int(t["idx"]), int(t["attempt"])) not in mine]
@@ -2642,14 +2579,14 @@ async def _reconcile_unsent(app: AppCtx, run: _Run) -> None:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "backlog", only_from=("in_flight",),
                        evidence="never sent, as far as the record can tell: the server that queued it died first, and "
                                 "its recorded task groups list nothing for it; sent again (idempotent)")
-            event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
+            ledger_session.event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent")
             continue
         why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
                "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "
                "not idempotent")
         led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "lost", only_from=("in_flight",),
                    settled_by=f"evidence: {why}", evidence=why)
-        event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
+        ledger_session.event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "lost")
 
 
 async def _reconcile(app: AppCtx, run: _Run) -> None:
@@ -2657,7 +2594,7 @@ async def _reconcile(app: AppCtx, run: _Run) -> None:
     pulled and, once it has a result, settles the row its HPCB_RESULT names; while one is still pending, nothing is
     sent again. With none left, an idempotent row goes back to the backlog (a new attempt); a non-idempotent one
     never does — it keeps its slot until the user cancels."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     unknown = led.tasks(run.batch_id, states=("submit_unknown",))
     if not unknown:
         return
@@ -2709,7 +2646,7 @@ def _presume(app: AppCtx, run: _Run) -> None:
     sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its admission, holds
     nothing (its wrapper has ended), whoever holds the lease now. On a facility endpoint it holds its slot for the
     batch's own window whoever sent it, as before the sender was recorded: a late delivery there can still run."""
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     wall = float(led.batch(run.batch_id)["task_walltime_s"])
     seen = run.block_seen_at
     held = set(run.futures)
@@ -2727,7 +2664,7 @@ def _presume(app: AppCtx, run: _Run) -> None:
             led.settle(run.batch_id, int(t["idx"]), int(t["attempt"]), "presumed_lost", only_from=("in_flight",),
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
                                                           "was seen; it keeps its slot and is never retried")
-            event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
+            ledger_session.event(run.batch_id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
 
 
 # how long the reaped block's user endpoint is watched for a relaunched pilot, and its rows hold a stop
@@ -2762,12 +2699,12 @@ async def _release_old_uep(app: AppCtx, run: _Run) -> None:
         return
     _, _, ids = (res.stdout or "").partition("HPCB_RELEASED")   # (squeue's lines: an id on each)
     jobs = [j for j in ids.split() if session_shell._JOB_ID.fullmatch(j)]
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     cost.offer_cancelled(app, str(app.state.endpoint_id), jobs)   # a block ran there: the session's spend counts it
     for j in jobs:
         led.add_block_seen(run.batch_id, j)
         led.event(run.batch_id, "batch.release", {"job": j, "uep": run.old_uep})
-        journal({"event": "batch.release", "batch_id": run.batch_id, "job_id": j, "uep": run.old_uep})
+        ledger_session.journal({"event": "batch.release", "batch_id": run.batch_id, "job_id": j, "uep": run.old_uep})
 
 
 async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
@@ -2782,7 +2719,7 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
     now = _now()
     if now - run.last_unknown_look < EVIDENCE_EVERY_S:
         return
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     rows = [r for r in led.unknown_holding(run.batch_id)
             if r.get("unknown_since") and now - float(r["unknown_since"]) >= UNKNOWN_SETTLE_S
             and r.get("sent_uec") and led.retired(app.state.endpoint_id, str(r["sent_uec"]))]
@@ -2815,7 +2752,8 @@ async def _unknown_evidence(app: AppCtx, run: _Run) -> None:
                "that config would), so this submit can neither run nor start a block")
         for r in group:
             led.settle(run.batch_id, int(r["idx"]), int(r["attempt"]), str(r["state"]), unheld=why)
-            event(run.batch_id, "batch.unheld", int(r["idx"]), int(r["attempt"]), str(r["state"]), reason=why)
+            ledger_session.event(run.batch_id, "batch.unheld", int(r["idx"]), int(r["attempt"]), str(r["state"]),
+                                 reason=why)
 
 
 _ENDED = ("CANCELLED", "TIMEOUT", "FAILED", "COMPLETED", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY", "BOOT_FAIL",
@@ -2830,7 +2768,7 @@ async def _evidence(app: AppCtx, run: _Run) -> None:
     if not facility_caps(app).can_meter_scheduler:
         return
     now = _now()
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     out_rows = led.tasks(run.batch_id, states=("in_flight",))
     if not out_rows:
         return
@@ -2859,7 +2797,7 @@ def _keep_counted(app: AppCtx, run: _Run, keys: list[tuple[int, int]], now: floa
     no stop finds the rows settled and their tasks not kept."""
     if app.state.endpoint_id is None or not facility_caps(app).can_cancel_blocks:
         return
-    led, client = ledger_of(app), lookup_client(app, run)
+    led, client = ledger_session.ledger_of(app), lookup_client(app, run)
     kept = []
     for key in keys:
         fut, row = run.futures.get(key), led.task(run.batch_id, key[0]) or {}
@@ -2871,7 +2809,7 @@ def _keep_counted(app: AppCtx, run: _Run, keys: list[tuple[int, int]], now: floa
 
 
 async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, int]], now: float) -> None:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     q = shlex.quote(job)
     cmd = (f"s=$(squeue -h -j {q} -o %T 2>/dev/null | head -n 1); "
            f"a=$(sacct -X -n -P -j {q} -o State 2>/dev/null | head -n 1 | awk '{{print $1}}'); "
@@ -2912,7 +2850,7 @@ async def _evidence_for(app: AppCtx, run: _Run, job: str, keys: list[tuple[int, 
         else:
             led.settle(run.batch_id, index, attempt, "lost", only_from=list(HOLDING), settled_by=f"evidence: {why}",
                        evidence=why)
-        event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
+        ledger_session.event(run.batch_id, "batch.settle", index, attempt, "lost", reason=why)
     full = f"the block (job {job}) ended under the batch — {why}"
     if not on_bound:
         return
@@ -3022,7 +2960,7 @@ def _over_note(led: Ledger, bid: str, b: dict[str, Any]) -> str:
 
 
 def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 0, limit: int = 50) -> BatchStatus:
-    led = ledger_of(app)
+    led = ledger_session.ledger_of(app)
     b = led.batch(bid)
     c = led.counts(bid)
     run = app.batches.get(bid)
@@ -3073,7 +3011,7 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         text += (" On a facility endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
                  "the wait.")
-    rec = env_rec(b)
+    rec = env_mod.record_of(b)
     if phase == "needs_confirmation" and rec is not None and rec.get("unbuildable") and not gone:
         # block environments: a yes cannot mend it — never ask for one that cannot work (review S1)
         text += (f" Paused: {reason}. A yes cannot mend this: the user must change the env — cancel('{bid}', 'abort'), "
@@ -3160,7 +3098,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
     never starts work, and a record that looks abandoned is said to be (`stale`), never changed. `blocks` False: without
     the compute blocks' reservations and the budgets their yeses opened (hpc_bridge.reach, which names the rest)."""
     try:
-        led = ledger_of(app)
+        led = ledger_session.ledger_of(app)
     except LedgerError as exc:
         return refused(str(exc))
     now = _now()
@@ -3176,7 +3114,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             id=b["id"], kind="batch", facility=b.get("facility"), state=str(b["state"]), active=active,
             created_at=_iso(float(b["created_at"])) or "", tasks=sum(c.values()), counts=counts,
             command=_preview(b.get("command")), stale=_batch_stale(app, led, b, now) if active else None,
-            env=env_mod.label(env_rec(b)))))
+            env=env_mod.label(env_mod.record_of(b)))))
     from .governance import envelope_spend, is_block_budget  # (governance imports this module)
 
     envs = {e["id"]: e for e in led.envelopes()}
@@ -3237,7 +3175,7 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             tasks=int(j.get("tasks") or 1), counts=json.loads(j.get("array_counts") or "{}"),
             command=_preview(", ".join(what)),
             stale=_reading_stale(j.get("metered_at"), now) if active and not block else None,
-            env=env_mod.label(env_rec(j)))))
+            env=env_mod.label(env_mod.record_of(j)))))
     rows = [e for _at, e in sorted(out, key=lambda x: (not x[1].active, -x[0]))
             if (facility is None or e.facility == facility) and (e.active or not active_only)]
     limit = max(1, min(int(limit or 50), LIST_MAX))
@@ -3260,15 +3198,11 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
 
 # ---- poll_task by Globus task id -------------------------------------------------------------------------------------
 
-def is_task_uuid(task_id: str) -> bool:
-    return bool(_UUID.match(str(task_id or "")))
-
-
 async def poll_uuid(app: AppCtx, task_id: str) -> ShellOutcome | None:
     """poll_task with a Globus task id: a batch row (this process's future, else the ledger), or an interactive task
     the ledger recorded at send — its result by REST. None when the ledger knows nothing of it."""
     try:
-        led = ledger_of(app)
+        led = ledger_session.ledger_of(app)
     except LedgerError:
         return None
     t = led.task_by_tid(task_id)
@@ -3374,9 +3308,9 @@ def record_interactive(app: AppCtx, task_id: str | None, *, shape: str, session_
     if not task_id:
         return
     try:
-        ledger_of(app).record_itask(str(task_id), endpoint_id=app.state.endpoint_id, shape=shape,
-                                    session_id=session_id, result_key=result_key, state_dir=app.scratch_root,
-                                    handle=handle)
+        ledger_session.ledger_of(app).record_itask(str(task_id), endpoint_id=app.state.endpoint_id, shape=shape,
+                                                   session_id=session_id, result_key=result_key,
+                                                   state_dir=app.scratch_root, handle=handle)
     except LedgerError:
         pass
 

@@ -216,9 +216,9 @@ def jobs_world(tmp_path):
 
 
 def _envelopes(app) -> list[dict]:
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    return batch.ledger_of(app).envelopes()
+    return ledger_session.ledger_of(app).envelopes()
 
 
 @pytest.mark.parametrize("confirm", [False, True])
@@ -263,21 +263,21 @@ async def test_submit_job_refuses_a_size_that_is_not_a_finite_number(jobs_world,
 @pytest.mark.parametrize("cap", NON_FINITE, ids=NON_FINITE_IDS)
 async def test_open_campaign_refuses_an_envelope_cap_that_is_not_a_finite_number(tmp_path, cap, confirm):
     """Red on main: the call raised while its figures were said — no refusal in words."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.test_campaign_phase3a import _open, _world
 
     w = _world(tmp_path)
     out = await _open(w.app, envelope={"deadline_hours": 24, "cap": cap}, confirm_spend=confirm)
     assert out.phase == "refused" and out.reason == "invalid", out
     _says_finite(out.notice, "cap")
-    assert _envelopes(w.app) == [] and batch.ledger_of(w.app).campaigns() == [] and w.compute == []
+    assert _envelopes(w.app) == [] and ledger_session.ledger_of(w.app).campaigns() == [] and w.compute == []
 
 
 @pytest.mark.parametrize("key", ["task_walltime_s", "max_idletime", "memory_gb"])
 @pytest.mark.parametrize("v", NON_FINITE, ids=NON_FINITE_IDS)
 async def test_open_campaign_refuses_a_pool_figure_that_is_not_a_finite_number(tmp_path, key, v):
     """Red on main for task_walltime_s inf (an OverflowError from the drain period); the rest were already refused."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.test_campaign_phase3a import POOL, _open, _world
 
     w = _world(tmp_path)
@@ -286,7 +286,7 @@ async def test_open_campaign_refuses_a_pool_figure_that_is_not_a_finite_number(t
         pool.pop("whole_node")
     out = await _open(w.app, pool, envelope={"deadline_hours": 24, "cap": 1000}, confirm_spend=True)
     assert out.phase == "refused" and key in out.notice, out
-    assert _envelopes(w.app) == [] and batch.ledger_of(w.app).campaigns() == []
+    assert _envelopes(w.app) == [] and ledger_session.ledger_of(w.app).campaigns() == []
 
 
 # ================================================================================================================
@@ -296,14 +296,14 @@ async def test_open_campaign_refuses_a_pool_figure_that_is_not_a_finite_number(t
 @pytest.mark.parametrize("v", NON_FINITE, ids=NON_FINITE_IDS)
 async def test_run_batch_refuses_task_walltime_s_that_is_not_a_finite_number(v):
     """Red on main for inf: a batch whose block's walltime is not known recorded rows that may run for ever."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from tests.test_batch_phase1 import _batch_app
 
     app, _rt, runner = await _batch_app()
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}, {"x": 2}], task_walltime_s=v)
     assert out.phase == "refused" and out.batch_id is None, out
     _says_finite(out.notice or out.reason, "task_walltime_s")
-    assert runner.commands == [] and batch.ledger_of(app).batches() == []
+    assert runner.commands == [] and ledger_session.ledger_of(app).batches() == []
 
 
 @pytest.mark.parametrize("arg", ["memory_gb", "cores", "gpus", "concurrency"])
@@ -657,15 +657,15 @@ def test_the_swarms_ceiling_refusal_never_writes_exponents(tmp_path, monkeypatch
     """`{open_caps:g}` and `{top:g}` wrote 2e+06 and 3e+06. Red on 2816d9c."""
     import time
 
-    from hpc_bridge import batch, sched_channel, swarm_sched
+    from hpc_bridge import ledger_session, sched_channel, swarm_sched
     from hpc_bridge.ledger import Owner
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app
 
     app = _app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
-    batch.ledger_of(app).add_envelope("env-0000000000aa", facility=sched_channel.facility_key(app), account=None,
-                                      unit="billing units", cap=2000000.25, deadline=time.time() + 3600,
-                                      approved_by="s", owner=Owner.here())
+    ledger_session.ledger_of(app).add_envelope("env-0000000000aa", facility=sched_channel.facility_key(app), account=None,
+                                               unit="billing units", cap=2000000.25, deadline=time.time() + 3600,
+                                               approved_by="s", owner=Owner.here())
     monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", "3000000")
     why = swarm_sched.ceiling_refusal(app, _swarm_terms(1500000.5))
     assert why is not None and "e+" not in why, why
@@ -703,21 +703,21 @@ async def test_submit_job_refuses_an_envelope_cap_beyond_any_allocation(jobs_wor
 
 @pytest.mark.parametrize("cap", [1e307, 1e10], ids=["1e307", "1e10"])
 async def test_open_campaign_refuses_an_envelope_cap_beyond_any_allocation(tmp_path, cap):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.test_campaign_phase3a import _open, _world
 
     w = _world(tmp_path)
     out = await _open(w.app, envelope={"deadline_hours": 24, "cap": cap}, confirm_spend=True)
     assert out.phase == "refused" and out.reason == "invalid" and BOUND in out.notice, out
-    assert _envelopes(w.app) == [] and batch.ledger_of(w.app).campaigns() == [] and w.compute == []
+    assert _envelopes(w.app) == [] and ledger_session.ledger_of(w.app).campaigns() == [] and w.compute == []
 
 
 def _infinite_cap(app, eid: str, **more) -> None:
     import math
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    batch.ledger_of(app).update_envelope(eid, cap=math.inf, **more)   # as main's cap-raise yes stored it
+    ledger_session.ledger_of(app).update_envelope(eid, cap=math.inf, **more)   # as main's cap-raise yes stored it
 
 
 @pytest.mark.parametrize("ceiling", [None, "1000"])
@@ -726,7 +726,7 @@ async def test_an_envelope_left_with_an_infinite_cap_admits_nothing_and_says_how
     """On main a yes raising an open envelope's cap to inf stored it; from then on each submit_job was sbatch'd and
     THEN raised OverflowError, so an agent that retried submitted again (two extra jobs in the review's probe). Red on
     2816d9c, which still admitted against inf."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.test_batch_phase2a import _confirmed, _submit
 
     if ceiling is None:
@@ -740,7 +740,7 @@ async def test_an_envelope_left_with_an_infinite_cap_admits_nothing_and_says_how
         out = await _submit(jobs_world.app, command=f"sleep {61 + i}", confirm_spend=True)
         assert out.phase in ("needs_confirmation", "refused"), out
         assert "not a finite number" in out.notice and f"cancel('{eid}'" in out.notice, out.notice
-    assert len(jobs_world.sched.calls("sbatch")) == 1 and len(batch.ledger_of(jobs_world.app).jobs()) == 1
+    assert len(jobs_world.sched.calls("sbatch")) == 1 and len(ledger_session.ledger_of(jobs_world.app).jobs()) == 1
 
 
 async def test_a_ceiling_summed_with_an_envelope_of_infinite_cap_refuses_in_words(jobs_world, monkeypatch):
@@ -761,7 +761,7 @@ async def test_an_envelope_of_infinite_cap_offered_again_is_never_taken_at_it(jo
     """An earlier session's envelope at cap inf, met by a new session: its question says the cap is not a finite
     number, a yes at its own cap is refused with how to close it, and a yes naming a cap takes it over at that cap.
     Red on 2816d9c (the question raised in `envelope_info`)."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.test_batch_phase2a import _confirmed, _new_session, _submit
 
     first = await _confirmed(jobs_world.app, command="sleep 60", envelope={"cap": 10})
@@ -776,7 +776,7 @@ async def test_an_envelope_of_infinite_cap_offered_again_is_never_taken_at_it(jo
     assert len(jobs_world.sched.calls("sbatch")) == 1
     capped = await _submit(app2, command="sleep 70", envelope={"cap": 50}, confirm_spend=True)
     assert capped.phase in ("queued", "running"), capped
-    assert batch.ledger_of(app2).envelope(eid)["cap"] == 50.0
+    assert ledger_session.ledger_of(app2).envelope(eid)["cap"] == 50.0
 
 
 async def test_the_question_for_an_envelope_offered_again_rounds_its_cap_up(jobs_world):
@@ -853,13 +853,13 @@ def test_a_partition_figure_beyond_any_machine_is_dropped(v):
 @pytest.mark.parametrize("v", [1e300, 1e8], ids=["1e300", "1e8"])
 async def test_run_batch_refuses_a_task_walltime_beyond_any_block(v):
     """A row's kill time goes into its wrapper as a whole number of seconds: 1e300 is no walltime. Red on 2816d9c."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from tests.test_batch_phase1 import _batch_app
 
     app, _rt, runner = await _batch_app()
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=v)
     assert out.phase == "refused" and "task_walltime_s" in (out.notice or "") and WALL_BOUND in out.notice, out
-    assert runner.commands == [] and batch.ledger_of(app).batches() == []
+    assert runner.commands == [] and ledger_session.ledger_of(app).batches() == []
 
 
 async def test_open_campaign_refuses_a_task_walltime_beyond_any_block(tmp_path):

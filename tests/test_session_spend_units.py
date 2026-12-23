@@ -246,14 +246,14 @@ async def test_a_pinned_server_whose_ledger_is_locked_still_boots(monkeypatch):
     (sqlite's `database is locked`) crashed the startup, and an agent sees no tools at all. Booting opens no ledger."""
     import sqlite3
 
-    from hpc_bridge import batch, context, ledger
+    from hpc_bridge import context, ledger, ledger_session
 
     ledger.Ledger.open().close()                                   # a ledger exists in the state dir
 
     def locked(_app):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(batch, "ledger_of", locked)
+    monkeypatch.setattr(ledger_session, "ledger_of", locked)
     _globus1_pin(monkeypatch)
     async with server.lifespan(server.mcp) as session:
         app = session.app
@@ -269,7 +269,7 @@ async def test_a_connect_by_any_spelling_is_keyed_by_its_catalog_id(spelling, mo
     another live server's records. A connect rewrites nothing, and opens no ledger."""
     import sqlite3
 
-    from hpc_bridge import batch, context, ledger
+    from hpc_bridge import context, ledger, ledger_session
     from tests.fakes import fake_entry
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
@@ -280,7 +280,7 @@ async def test_a_connect_by_any_spelling_is_keyed_by_its_catalog_id(spelling, mo
     def locked(_app):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(batch, "ledger_of", locked)
+    monkeypatch.setattr(ledger_session, "ledger_of", locked)
     async with app.lock:
         await connect._rebind(app, spelling, fake_entry(id="anvil", facility_key="access"), FakeFacility())
     assert context.facility_key(app) == "anvil" and app.terms_origin is not None   # bound whole
@@ -583,7 +583,7 @@ async def test_a_cold_stop_reaches_this_versions_records_by_the_catalog_id(monke
 async def test_a_batch_is_recorded_under_the_facilitys_catalog_id(monkeypatch, how):
     """N3's sibling writers: a batch row recorded `app.machine` — None under a pin, the typed spelling under a connect —
     so `status(facility=…)`, which lists envelopes by the catalog id, split one facility's records."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.fakes import fake_entry
     from tests.test_batch_phase1 import _batch_app, _start
 
@@ -594,11 +594,11 @@ async def test_a_batch_is_recorded_under_the_facilitys_catalog_id(monkeypatch, h
     else:
         app.machine, app.bound_entry = "access:anvil", fake_entry(id="anvil", facility_key="access")
     out = await _start(app)
-    assert batch.ledger_of(app).batch(out.batch_id)["facility"] == "anvil"
+    assert ledger_session.ledger_of(app).batch(out.batch_id)["facility"] == "anvil"
 
 
 async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(tmp_path):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from tests.fakes import fake_entry
     from tests.test_campaign_phase3a import _opened, _rows, _world
 
@@ -607,7 +607,7 @@ async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(tmp_
     c = (await _opened(w.app)).campaign
     assert c is not None
     b = await _rows(w.app, c.campaign_id, 4)
-    assert b.batch_id and batch.ledger_of(w.app).batch(b.batch_id)["facility"] == "anvil"
+    assert b.batch_id and ledger_session.ledger_of(w.app).batch(b.batch_id)["facility"] == "anvil"
 
 
 @_FACTORS

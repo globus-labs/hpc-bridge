@@ -36,7 +36,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, display, governance, meter, sched_channel, sched_jobs, server
+from hpc_bridge import display, governance, ledger_session, meter, sched_channel, sched_jobs, server
 from hpc_bridge.earlier import WALLTIME_GRACE_S
 from hpc_bridge.models import PartitionShape, ShellOutcome
 from tests.fake_sched import FakeSched
@@ -59,10 +59,10 @@ _COLD = ShellOutcome(phase="cold_start", block_state="cold", est_wait_s=60, noti
 # ---- a ledger as another facility's tool calls left it (the bound facility never reads it) -------------------------
 
 def _envelope(app, eid: str, facility: str, endpoint: str, cap: float) -> str:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     return led.add_envelope(eid, facility=facility, account=None, unit="node-hours", cap=cap,
                             deadline=time.time() + 7 * DAY, approved_by=app.session_token,
-                            owner=batch.owner_of(app), endpoint_id=endpoint)
+                            owner=ledger_session.owner_of(app), endpoint_id=endpoint)
 
 
 def _job(app, env: str, jid: str, native: str, *, nodes: int, walltime_h: float, state: str,
@@ -70,7 +70,7 @@ def _job(app, env: str, jid: str, native: str, *, nodes: int, walltime_h: float,
     """A submit_job job of ours as the ledger holds it after its last reading: `state` "RUNNING" (read `read_ago_s` ago,
     `ran_s` into its run) or "PENDING" (queued: its full walltime held). `no_requeue`: 0 for a job 0.1.35 submitted
     (its script asked nothing, so it may rerun), 1 for one submitted since."""
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     worst = nodes * walltime_h
     led.reserve_job(env, jid, session=app.session_token, worst_case=worst, partition="debug-scaling",
                     source="submit_job", walltime_s=walltime_h * H, rate=float(nodes), scheduler=scheduler,
@@ -471,7 +471,7 @@ async def test_8_another_facilitys_queued_jobs_never_hold_this_stop_from_down(wo
     assert f"connect_facility to {CRUX}" in words and all(i in words for i in q), words
     assert f"on another facility or route ({CRUX})" in words, words                 # (a route has a key of its own)
     assert "still counted" in words and "not confirmed" not in words, words   # (the harness's stop_is_honest)
-    assert batch.ledger_of(app).envelope(crux)["state"] == "open"               # not this stop's to close
+    assert ledger_session.ledger_of(app).envelope(crux)["state"] == "open"               # not this stop's to close
     # the line a person reads in the tool call says the same: stopped here, two jobs elsewhere still counted
     line = display.headline(st, display.Call("stop_endpoint", facility="anvil"))
     assert line.startswith("anvil · stopped — spend stopped here · 2 jobs elsewhere still counted"), line
@@ -491,7 +491,7 @@ async def test_8_the_anvil_stop_with_14_jobs_on_polaris_and_crux_is_down_for_anv
     assert all(governance.is_past(j) for j in st.jobs_elsewhere if j.job_id in past), st.jobs_elsewhere
     assert words.count("past its walltime, unconfirmed") == 6, words
     assert f"connect_facility to {POLARIS}" in words and f"connect_facility to {CRUX}" in words, words
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert all(led.job(i)["state"] == "running" for i in past)                   # never ended on the bound
     # the holds never shrink: Polaris still holds 2 × 10 + 5 × 12.5 of its 91 — 8.5 left, as #368 read
     pol = led.envelope("env-a0a0a0a0a0a0")

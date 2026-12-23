@@ -111,14 +111,14 @@ async def test_a_jobs_proposal_on_pbs_counts_none_of_the_users_history(pbs):  # 
 async def test_on_slurm_a_later_envelope_is_not_charged_for_a_job_that_ended_before_it_opened(world):  # noqa: F811
     """Slurm's sacct window starts at the EARLIEST envelope a reading covers. Red on aa1782e: a job of the user's that
     ended between two envelopes' opens was counted in the later one too."""
-    from hpc_bridge import batch, governance
+    from hpc_bridge import governance, ledger_session
     from hpc_bridge.ledger import Ledger
 
     led = Ledger.open()
     now = time.time()
     for eid, opened in (("env-0000000000a1", now - 3 * 3600), ("env-0000000000a2", now)):
         led.add_envelope(eid, facility="fakehpc", account=None, unit="billing units", cap=20.0, deadline=now + 3600,
-                         approved_by="s", owner=batch.owner_of(world.app), now=opened)
+                         approved_by="s", owner=ledger_session.owner_of(world.app), now=opened)
     theirs = world.sched.add_job(name="theirs", state="COMPLETED", elapsed=3600, billing=4, timelimit_min=60,
                                  end_time=now - 3600)
     t = await governance.tick(world.app, envelope_ids=["env-0000000000a1", "env-0000000000a2"])

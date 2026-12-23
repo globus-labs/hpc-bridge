@@ -19,7 +19,7 @@ import uuid
 
 import pytest
 
-from hpc_bridge import batch, config, exchange, login, login_gate, stewards
+from hpc_bridge import config, exchange, ledger_session, login, login_gate, stewards
 from hpc_bridge.context import AppCtx
 from hpc_bridge.credentials import _required_scopes
 from hpc_bridge.login import LoginFlow
@@ -284,7 +284,7 @@ async def test_with_stewards_off_the_exchange_is_never_asked(tmp_path, monkeypat
 async def test_a_read_with_no_consent_says_why_and_never_asks(tmp_path, monkeypatch, store):
     store.hold(core=True)
     w = _world_with_login(tmp_path, monkeypatch, on=True)
-    led = batch.ledger_of(w.app)
+    led = ledger_session.ledger_of(w.app)
     led.add_steward_box("job", "job-0123456789ac", mailbox=str(uuid.uuid4()), why_none=None, now=time.time(),
                         exchange=exchange.DEFAULT_URL)
     assert await stewards.read(w.app, "job", "job-0123456789ac") is False

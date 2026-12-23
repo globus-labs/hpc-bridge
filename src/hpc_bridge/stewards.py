@@ -81,7 +81,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import batch, exchange, login, node_install, telemetry
+from . import batch, exchange, ledger_session, login, node_install, telemetry
 from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_meta, facility_uep
 from .facility.base import UepContract, uep_of
@@ -391,8 +391,8 @@ async def place(app: AppCtx, kind: str, ref: str, *, walltime_s: float, footprin
     if not app.stewards:
         return got
     try:
-        batch.ledger_of(app).add_steward_box(kind, ref, mailbox=got.mailbox, why_none=got.why_none, now=_now(),
-                                             exchange=exchange.exchange_of(app).url if got.mailbox else None)
+        ledger_session.ledger_of(app).add_steward_box(kind, ref, mailbox=got.mailbox, why_none=got.why_none, now=_now(),
+                                                      exchange=exchange.exchange_of(app).url if got.mailbox else None)
     except Exception:  # noqa: BLE001 - a row that could not be written: no steward, as the record says nothing of one
         return Placement(None, "mailbox") if got.mailbox else got
     if got.mailbox:
@@ -641,7 +641,7 @@ def _credential_in_use(app: AppCtx) -> bool:
     if not eid:
         return False
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
         return led is not None and (bool(app.stewards and led.open_steward_records(eid)) or _swarm_up(led, eid))
     except Exception:  # noqa: BLE001 - never raises: the rotation's next look, or start, reads it again
         return False
@@ -978,14 +978,14 @@ def home_ready(app: AppCtx) -> bool:
     if got is not None and got[1] == "ready":
         return True
     try:
-        return batch.ledger_of(app).steward_home_ready(eid, home_build())
+        return ledger_session.ledger_of(app).steward_home_ready(eid, home_build())
     except Exception:  # noqa: BLE001 - not read: not known ready
         return False
 
 
 def _mark_home_ready(app: AppCtx, eid: str) -> None:
     try:
-        batch.ledger_of(app).mark_steward_home(eid, home_build(), now=_now())
+        ledger_session.ledger_of(app).mark_steward_home(eid, home_build(), now=_now())
     except Exception:  # noqa: BLE001 - not written: a later block checks again
         pass
 
@@ -1091,8 +1091,8 @@ def keep_box(app: AppCtx, kind: str, ref: str, prep: Prepared) -> None:
     if got.mailbox is None and got.why_none is None:
         return
     try:
-        batch.ledger_of(app).add_steward_box(kind, ref, mailbox=got.mailbox, why_none=got.why_none, now=_now(),
-                                             exchange=prep.exchange if got.mailbox else None)
+        ledger_session.ledger_of(app).add_steward_box(kind, ref, mailbox=got.mailbox, why_none=got.why_none, now=_now(),
+                                                      exchange=prep.exchange if got.mailbox else None)
     except Exception:  # noqa: BLE001 - no row: no steward to speak of
         return
     if got.mailbox:
@@ -1261,7 +1261,7 @@ def facility_reattach(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> tuple[bo
     from . import earlier
 
     try:
-        led = batch.ledger_of(app)
+        led = ledger_session.ledger_of(app)
         rows = led.open_blocks(eid)
     except Exception:  # noqa: BLE001 - no record to read: nothing to take over
         return False, None
@@ -1553,7 +1553,7 @@ def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -
     if f"{eid}/{job}" in loc.checked:
         return
     try:
-        row = batch.ledger_of(app).steward_box("block", facility_ref(app, str(eid), uec))
+        row = ledger_session.ledger_of(app).steward_box("block", facility_ref(app, str(eid), uec))
     except Exception:  # noqa: BLE001 - its record unread: nothing to check for
         return
     if row is None or row.get("why_none") != "small_install":
@@ -1613,7 +1613,7 @@ def facility_box(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> str | None:
         return None
     try:
         ref = facility_ref(app, eid, uec)
-        box = batch.ledger_of(app).steward_box("block", ref)
+        box = ledger_session.ledger_of(app).steward_box("block", ref)
     except Exception:  # noqa: BLE001 - not read: no steward to call
         return None
     return ref if box is not None and box.get("mailbox") and box.get("closed_at") is None else None
@@ -1680,7 +1680,7 @@ async def _end_calls(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: f
     facility pool's abort, by its loop every few seconds — or a facility stop): a steward whose `end()` this process saw
     accepted is never called again (`Local.ended`: its job is being cancelled, which kills it with no `ending` on Slurm,
     so a repeat would only wait on it)."""
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if led is None or budget_s <= 0.1:
         return []
     boxes = [led.steward_box(kind, r) for r in refs]
@@ -1731,7 +1731,7 @@ async def end_blocks(app: AppCtx, eid: str, *, keep: Iterable[int] = (),
         return []
     kept = {str(n) for n in keep}
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
         if led is None:
             return []
         refs = [b["ref"] for b in led.open_steward_boxes("block")
@@ -1821,7 +1821,7 @@ async def _read(app: AppCtx, kind: str, ref: str, *, budget_s: float) -> str:
     under READ_FAIR_S — what was left of its caller's time: a telemetry pass's limit, a slow token refresh —, which
     proves nothing of the mailbox: nothing recorded), or "none" (no open mailbox to read). A read cancelled from
     outside records nothing either (the cancel goes on)."""
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if led is None:
         return "none"
     box = led.steward_box(kind, ref)
@@ -1880,7 +1880,7 @@ async def ask(app: AppCtx, kind: str, ref: str, *, budget_s: float | None = None
     say (a read after a gap hands over old heartbeats at read time). No answer in time, or an error: absent. Only its
     `host`, `rc` and `ending` are ever read from an answer (`evidence`)."""
     budget = ASK_S if budget_s is None else budget_s
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if led is None:
         return {}
     box = led.steward_box(kind, ref)
@@ -2151,7 +2151,7 @@ async def look(app: AppCtx, kind: str, ref: str, *, live: bool, running: bool, b
         return deadline - time.monotonic()
 
     answers: Answers = {}
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if app.stewards and live and led is not None and led.steward_box(kind, ref) is not None:
         try:
             await asyncio.wait_for(read(app, kind, ref, budget_s=min(READ_S, left())), max(0.1, left()))
@@ -2176,7 +2176,7 @@ async def close_ended(app: AppCtx, *, budget_s: float = CLOSE_BUDGET_S) -> int:
     left: a box whose last read or terminate failed, or was cut off, waits for the next sweep, as does what the budget
     did not reach. Idempotent, and safe after a restart: it reads only the ledger and the exchange. Returns how many it
     closed."""
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if led is None or budget_s <= 0:
         return 0
     try:

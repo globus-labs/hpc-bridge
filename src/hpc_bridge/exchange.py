@@ -46,6 +46,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Protocol
 
+from . import ledger_session
 from .context import AppCtx
 
 DEFAULT_URL = "https://exchange.academy-agents.org/v1"
@@ -206,10 +207,8 @@ def exchange_of(app: AppCtx) -> Any:
     client takes it whenever it holds no token or one that expires within an hour: the same identity and scope as a
     swarm's, so a swarm's calls are not affected."""
     if app.exchange is None:
-        from . import batch
-
         app.exchange = AcademyExchange.connect()
-        got = batch.ledger_of(app).newest_exchange_token()
+        got = ledger_session.ledger_of(app).newest_exchange_token()
         if got is not None:
             app.exchange.adopt_token(*got)
     login_token = getattr(app.steward_local, "token", None)

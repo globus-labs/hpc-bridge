@@ -36,6 +36,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import ledger_session
 from .ledger import JOB_LIVE, job_hold
 from .resources import BILLING_UNITS, CHARGE_ALLOWANCE_S, NODE_HOURS
 from .runner import SNIPPET_LINES
@@ -945,7 +946,5 @@ def unledgered(view: SchedView, known: set[str], excluded: set[str], *, accounts
 
 def journal_tick(*, envelope_id: str | None, jobs: int, sacct_calls: int, source: str) -> None:
     """The journal's `meter.tick` row (HPC_BRIDGE_JOURNAL): the harness grades one scheduler read per tick from it."""
-    from .batch import journal
-
-    journal({"event": "meter.tick", "envelope_id": envelope_id, "jobs": jobs, "sacct_calls": sacct_calls,
-              "source": source})
+    ledger_session.journal({"event": "meter.tick", "envelope_id": envelope_id, "jobs": jobs, "sacct_calls": sacct_calls,
+                           "source": source})

@@ -1071,7 +1071,7 @@ async def test_the_installs_printed_tail_is_marked_as_data(tmp_path, monkeypatch
 async def test_a_stop_with_nothing_bound_closes_a_waiting_swarm_on_the_recorded_endpoint(monkeypatch):
     import time
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from hpc_bridge.agents import Agent
     from tests.support.sessions import _scripted_login
     from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
@@ -1080,11 +1080,11 @@ async def test_a_stop_with_nothing_bound_closes_a_waiting_swarm_on_the_recorded_
     await _session_1(monkeypatch, fac)                                         # an earlier server's block on EID
     s2 = _server(monkeypatch, fac, bound=False)                                # a restart: nothing bound
     _scripted_login(monkeypatch, releases=["released 40\n"])
-    led = batch.ledger_of(s2)
+    led = ledger_session.ledger_of(s2)
     sid = "swm-00000000beef"
     led.ask_swarm(sid, facility="mine", endpoint_id=EID, root_id=None, coordinator="coord",
                   identity="user@example.org", terms={"coordinator": "coord", "deadline_hours": 2},
-                  digest="d", owner=batch.owner_of(s2))
+                  digest="d", owner=ledger_session.owner_of(s2))
     led.update_swarm(sid, state="open", opened_at=time.time())               # confirmed, its job not submitted yet
     st = await server._stop_endpoint(s2, agent=Agent(id="coord"))
     row = led.swarm(sid)

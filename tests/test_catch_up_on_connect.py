@@ -22,7 +22,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, commands, connect, governance, sched_channel, sched_jobs, server, stewards, swarm_nodes
+from hpc_bridge import (
+    commands,
+    connect,
+    governance,
+    ledger_session,
+    sched_channel,
+    sched_jobs,
+    server,
+    stewards,
+    swarm_nodes,
+)
 from hpc_bridge.models import ConnectFacilityResult, PartitionShape
 from tests.fake_sched import FakeSched
 from tests.test_batch_phase2a import _app, _confirmed
@@ -320,7 +330,7 @@ async def test_a_facility_endpoint_is_never_caught_up(tmp_path, binds):
     led = governance._ledger(app)
     env = led.add_envelope("env-0a0a0a0a0a0a", facility=sched_channel.facility_key(app), account=None, unit="node-hours",
                            cap=50.0, deadline=time.time() + DAY, approved_by="an-earlier-session",
-                           owner=batch.owner_of(app), endpoint_id=app.state.endpoint_id)
+                           owner=ledger_session.owner_of(app), endpoint_id=app.state.endpoint_id)
     led.reserve_job(env, "job-0b0b0b0b0b0b", session="an-earlier-session", worst_case=6.0, partition="workq",
                     source="adopt", native_id="4242", state="running", walltime_s=6 * H, rate=1.0,
                     scheduler="pbs", ignore_owner=True)
@@ -546,7 +556,7 @@ async def test_over_the_cap_the_stalest_envelopes_are_read_and_the_rest_named_un
     app = _later_session(pbs)
     led = governance._ledger(app)
     old = led.add_envelope("env-0c0c0c0c0c0c", facility=FACILITY, account=None, unit="node-hours", cap=50.0,
-                           deadline=time.time() + DAY, approved_by="another-session", owner=batch.owner_of(app),
+                           deadline=time.time() + DAY, approved_by="another-session", owner=ledger_session.owner_of(app),
                            endpoint_id=app.state.endpoint_id)
     native = pbs.sched.add_job(name="mine", state="RUNNING", start_time=time.time() - H, timelimit_min=600)
     led.reserve_job(old, "job-0d0d0d0d0d0d", session="another-session", worst_case=10.0, partition="workq",

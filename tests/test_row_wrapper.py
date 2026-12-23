@@ -171,14 +171,14 @@ def _no_wrapper(monkeypatch):
 
 
 async def test_a_missing_wrapper_refuses_run_batch_with_nothing_recorded_or_sent(tmp_path, _no_wrapper):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from tests.test_batch_phase1 import _batch_app
 
     app, _rt, runner = await _batch_app()
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}], task_walltime_s=60,
                                   results_dir=str(tmp_path / "out"))
     assert out.phase == "refused" and "no-such.sh" in out.notice and "reinstall" in out.notice, out
-    assert batch.ledger_of(app).batches() == [] and not any(row_engine.RESULT_MARK in c for c in runner.commands)
+    assert ledger_session.ledger_of(app).batches() == [] and not any(row_engine.RESULT_MARK in c for c in runner.commands)
 
 
 async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reserved(tmp_path, monkeypatch):

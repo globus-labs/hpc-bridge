@@ -68,12 +68,12 @@ async def test_a_teardown_on_a_facility_endpoint_drains_its_campaigns_and_names_
     """Red on 924ec2a: the detach answered `down` ("No block of ours is known to be running there") and left the
     campaign open. Now: the campaign is drained first, the answer is `draining`, and it names the block job the rows
     reported, at the latest until when it bills, and the user's own qdel."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     app, cid = await _with_block_seen(tmp_path, monkeypatch)
     st = await server._teardown_endpoint(app)
     assert st.status == "draining" and st.spend_stopped is not True, st
-    assert batch.ledger_of(app).campaign(cid)["state"] == "paused"
+    assert ledger_session.ledger_of(app).campaign(cid)["state"] == "paused"
     notice = st.notice or ""
     assert cid in notice and JOB in notice and f"qdel {JOB}" in notice and "at the latest" in notice, notice
     # the detach's own words are about the session's own block, and say so (fix round 2: composed, not patched)
@@ -90,10 +90,10 @@ async def test_an_envelopes_cancel_on_a_facility_endpoint_is_final_and_pauses_th
     left the campaign open ("nothing was cancelled"). Now `draining` is final: the campaign paused at once, the answer
     naming its block, until when it bills and the reservation held to the deadline; an abort says it cannot be done
     there."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     app, cid = await _with_block_seen(tmp_path, monkeypatch)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     eid = led.campaign(cid)["envelope_id"]
     for _ in range(2):
         r = await server._cancel(app, eid, mode)

@@ -600,7 +600,7 @@ async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(
     it went — was taken by block 2, confirmed on an account the envelope does not hold (16/h). Every reservation is
     bound to the block it was made for (`Block.reservation`): block 2's is its own, in a budget of that account's (the
     one spend system, step 4)."""
-    from hpc_bridge import batch, warmth
+    from hpc_bridge import ledger_session, warmth
     from tests.test_batch_phase2a_r1 import _pool_rows
 
     eid, rt = await _confirmed_in_envelope(world, monkeypatch)   # R1: 4
@@ -621,7 +621,7 @@ async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(
     assert first["native_id"] != j2 and first["envelope_id"] == eid, first
     own = (await server._status(world.app, second["envelope_id"])).envelope
     assert second["envelope_id"] != eid and own.account == "other", own
-    assert batch.ledger_of(world.app).job(second["id"])["native_id"] == j2
+    assert ledger_session.ledger_of(world.app).job(second["id"])["native_id"] == j2
     assert own.spent == pytest.approx(8.0, abs=0.05) and own.spent + own.committed >= 16, own   # 30 min at 16/h
 
 

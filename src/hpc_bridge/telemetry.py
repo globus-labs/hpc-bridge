@@ -39,6 +39,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import ledger_session
 from .context import AppCtx
 from .ledger import JOB_ENDED, Ledger, job_hold
 from .meter import CLOCK, Billed
@@ -185,14 +186,14 @@ async def housekeep(app: AppCtx) -> None:
     """`prune_async`, at most every PRUNE_EVERY_S in this process — ONLY from the telemetry loop's own task (never at
     a placement, under app.lock, nor on the bind's path), which runs with telemetry on, or with it off while the ledger
     still keeps samples (they expire on a timer either way). Never raises."""
-    from . import batch, stewards
+    from . import stewards
 
     loc = stewards.local(app)
     mono = time.monotonic()
     if loc.pruned_at is not None and mono - loc.pruned_at < PRUNE_EVERY_S:
         return
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
     except Exception:  # noqa: BLE001 - no ledger here: nothing to prune
         return
     if led is not None:
@@ -272,12 +273,12 @@ async def read_once(app: AppCtx, *, budget_s: float = READ_BUDGET_S) -> int:
     The swarms this process owns are read in the same pass (`_swarms_to_read`: their counterparts' samples, through
     swarm_nodes.read_box), keyed ("swarm", its id) in the backoff. Returns how many reads succeeded. Never under
     app.lock; never raises."""
-    from . import batch, exchange, stewards, swarm_nodes
+    from . import exchange, stewards, swarm_nodes
 
     if not on(app):
         return 0
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
         boxes = _to_read(app, led) if led is not None else []
         swarms = _swarms_to_read(app, led) if led is not None else []
     except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing to read
@@ -318,13 +319,13 @@ def ensure_reads(app: AppCtx) -> None:
     while the ledger still keeps samples — so they expire — and ends once none is left. `batch_autoloop` off (tests
     drive `read_once` and `housekeep` themselves): never started. It reads the exchange only: it never reaches a block.
     Cancelled at the server's shutdown (core.Core.close)."""
-    from . import batch, stewards
+    from . import stewards
 
     if not app.batch_autoloop:
         return
     if not on(app):
         try:
-            led = batch.ledger_if_any(app)
+            led = ledger_session.ledger_if_any(app)
             if led is None or not led.has_samples():   # one indexed row looked up: nothing to expire, no loop
                 return
         except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing to prune from it
@@ -340,7 +341,7 @@ def ensure_reads(app: AppCtx) -> None:
                     await read_once(app)
                 await housekeep(app)
                 if not on(app):
-                    led = batch.ledger_if_any(app)
+                    led = ledger_session.ledger_if_any(app)
                     if led is None or not led.has_samples():
                         return   # telemetry off and every sample gone: nothing left to do
             except Exception:  # noqa: BLE001 - a failed pass is the next one's

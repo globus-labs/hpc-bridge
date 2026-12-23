@@ -208,7 +208,7 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     """`retried` outlived the retry that worked: the next first failure was said final at once. Cleared once the env is
     ready again. (Adapted: four builds are sent — the first, the purge's rebuild, the yes's retry, the second purge's
     rebuild — where the reproduction counted three.)"""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import batch, envs, ledger_session
     from tests.test_block_envs_r1 import _batch_with_a_purged_env
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
@@ -219,14 +219,14 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     await batch.tick(app, bid)
     again = [c for c in runner.commands if row_engine.RESULT_MARK in c][-1]
     assert "HPCB_ENV_REFUSED" in again                          # row 0 sent again, in the rebuilt env
-    assert "retried" not in batch.env_rec(batch.ledger_of(app).batch(bid))   # the retry is spent
+    assert "retried" not in envs.record_of(ledger_session.ledger_of(app).batch(bid))   # the retry is spent
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # a later purge…
     _refuse_row(runner, again, 0, "gone", attempt=2)
     await batch.tick(app, bid)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # …whose rebuild fails for the first time
     await batch.tick(app, bid)
     st = await server._status(app, bid)
-    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
+    rec = envs.record_of(ledger_session.ledger_of(app).batch(bid))
     assert not rec.get("unbuildable"), rec.get("unbuildable")
     assert "confirm_spend=True" in (st.notice or ""), st.notice  # the one retry this failure is owed
     assert sum(envs.BUILD_TAG in c for c in runner.commands) == 4
@@ -333,7 +333,7 @@ async def test_r2_s6_an_env_call_still_waiting_on_its_build_never_overrides_a_la
 
 
 async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(tmp_path):
-    from hpc_bridge import batch
+    from hpc_bridge import envs, ledger_session
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"activate": "export HPCB_TAG=old"})
@@ -342,7 +342,7 @@ async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(
     app.runners.release()                                        # the new env's build answers: it is ready
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
     assert out.batch_id, out
-    rec = batch.env_rec(batch.ledger_of(app).batch(out.batch_id))
+    rec = envs.record_of(ledger_session.ledger_of(app).batch(out.batch_id))
     assert rec is not None and rec.get("key") == _key(), (rec, app.env_spec)
 
 
@@ -437,7 +437,7 @@ def test_r2_s8_an_activate_lines_credentials_are_redacted_in_the_journal_too():
 # ---- SS2: a job its env refused ---------------------------------------------------------------------------------------
 
 async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env_first(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, ledger_session
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app, _confirmed
 
@@ -446,7 +446,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
     app = _app(tmp_path, sched)
     out = await _confirmed(app, command="echo RAN", env={"requirements": REQS})
     job = out.job
-    rec = batch.env_rec(batch.ledger_of(app).job(job.job_id))
+    rec = envs.record_of(ledger_session.ledger_of(app).job(job.job_id))
     assert rec.get("nonce_key"), rec                                               # the job's own secret, kept
     _purge(Path(job.env.path))                                                     # purged before the job ran
     p = subprocess.run([_BASH, job.script_path], capture_output=True, text=True, timeout=60,
@@ -464,7 +464,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
 
 
 async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, ledger_session
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app, _confirmed
 
@@ -478,7 +478,7 @@ async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
     sched.set(job.native_id, state="FAILED", exit="88:0")
     st = await server._status(app, job.job_id)
     assert "its env refused it" not in f"{st.job.reason or ''} {st.notice or ''}", st.notice
-    assert batch.env_rec(batch.ledger_of(app).job(job.job_id)) is not None
+    assert envs.record_of(ledger_session.ledger_of(app).job(job.job_id)) is not None
 
 
 # ---- SS4 / SS5 / SS6 / SS7 ---------------------------------------------------------------------------------------------

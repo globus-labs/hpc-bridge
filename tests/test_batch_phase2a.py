@@ -431,7 +431,7 @@ async def test_unledgered_jobs_count_and_are_named(world):
 async def test_jobs_the_user_says_are_not_theirs_are_never_counted_again(world):
     """One unrelated job of the user's must not exhaust an envelope: `exclude_jobs` on a confirming call records them
     as the user's own, and the meter never counts them again (the notice names what it does count)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 10})
     stray = world.sched.add_job(name="mine", state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
@@ -442,7 +442,7 @@ async def test_jobs_the_user_says_are_not_theirs_are_never_counted_again(world):
     assert yes.phase in ("queued", "running"), yes
     env = await server._status(world.app, out.envelope.envelope_id)
     assert env.envelope.unledgered == [] and env.envelope.spent + env.envelope.committed == pytest.approx(8.4), env
-    assert stray in batch.ledger_of(world.app).excluded_jobs(out.envelope.envelope_id)
+    assert stray in ledger_session.ledger_of(world.app).excluded_jobs(out.envelope.envelope_id)
 
 
 async def test_the_meter_is_one_sacct_call_per_tick(world):
@@ -633,13 +633,13 @@ async def test_a_later_sessions_stop_asks_about_an_earlier_servers_jobs(world):
 async def test_a_held_job_a_dead_server_never_released_is_ours_listed_and_cancelled(world):
     """D2: the server died between the hold and the release — the held job is ledgered (ours): a later session's stop
     lists it, and a cancel of it ends it."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     first = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20})
     held = world.sched.add_job(name="hand", state="PENDING", held=True, reason="JobHeldUser", timelimit_min=60)
-    batch.ledger_of(world.app).reserve_job(first.envelope.envelope_id, "job-00000000beef", session="dead-session",
-                                           worst_case=4.0, source="adopt", native_id=held, state="held",
-                                           ignore_owner=True)
+    ledger_session.ledger_of(world.app).reserve_job(first.envelope.envelope_id, "job-00000000beef", session="dead-session",
+                                                    worst_case=4.0, source="adopt", native_id=held, state="held",
+                                                    ignore_owner=True)
     app2 = _new_session(world)
     st = await server._stop_endpoint(app2)
     assert st.status == "needs_confirmation" and held in (st.notice or "") and "held" in (st.notice or "").lower(), st
@@ -718,14 +718,14 @@ async def test_the_index_placeholder_follows_the_batch_template_rules(world):
 
 
 async def test_job_sh_is_written_once_and_its_hash_is_on_the_record(world):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     out = await _confirmed(world.app, command="echo frozen")
     path = Path(out.job.script_path)
     assert path.is_file() and path.parent.parent == Path(world.app.scratch_root) / "jobs", path
     assert hashlib.sha256(path.read_bytes()).hexdigest() == out.job.script_hash
     assert world.sched.job(out.job.native_id)["script_path"] == str(path)
-    row = batch.ledger_of(world.app).job(out.job.job_id)
+    row = ledger_session.ledger_of(world.app).job(out.job.job_id)
     assert row["script_hash"] == out.job.script_hash
     from hpc_bridge import sched_channel, sched_jobs
 
@@ -883,7 +883,7 @@ async def test_the_envelope_spends_its_rows_billed_figures_labelled_and_says_whe
     when the meter last read the accounting; a job running past that reading counts its clock (D4) — `spent_clock` says
     how much — and spent + committed + remaining stays the cap. Red on 6e32375 (spent was the accounting's alone, and
     nothing said when it was read or which figure it was)."""
-    from hpc_bridge import batch, governance, sched_channel, server
+    from hpc_bridge import governance, ledger_session, sched_channel, server
 
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 20})
     world.sched.set(out.job.native_id, state="RUNNING", elapsed=900, billing=4)
@@ -893,14 +893,14 @@ async def test_the_envelope_spends_its_rows_billed_figures_labelled_and_says_whe
     assert (j.billed, j.billed_basis) == (pytest.approx(1.0), "scheduler") and j.read_at is not None, j
     later = time.time() + 1800                                   # 30 min on, and nothing has read it since
     monkeypatch.setattr(sched_channel, "_now", lambda: later)
-    e = governance.envelope_info(world.app, batch.ledger_of(world.app).envelope(out.envelope.envelope_id))
+    e = governance.envelope_info(world.app, ledger_session.ledger_of(world.app).envelope(out.envelope.envelope_id))
     [j] = e.jobs
     assert (j.billed, j.billed_basis, j.charged) == (pytest.approx(3.0), "clock", pytest.approx(1.0)), j
     assert e.spent == pytest.approx(3.0) and e.spent_clock == pytest.approx(2.0), e
     assert e.spent + e.committed + e.remaining == pytest.approx(e.cap), e
     # for an instant the caller names, its jobs' figures are for that instant too: they sum to its spent (red on
     # c6fdee72: each job's was for now)
-    e = governance.envelope_info(world.app, batch.ledger_of(world.app).envelope(out.envelope.envelope_id), now=later - 900)
+    e = governance.envelope_info(world.app, ledger_session.ledger_of(world.app).envelope(out.envelope.envelope_id), now=later - 900)
     assert e.spent == pytest.approx(2.0) and [j.billed for j in e.jobs] == [pytest.approx(e.spent)], e
 
 
@@ -909,7 +909,7 @@ async def test_an_unread_tick_never_stops_a_running_array_s_clock(world, monkeyp
     task: it keeps the array's counts as last read, as it keeps what it charged and when it was read — so its clock
     (D4: the tasks running at the last reading) runs on. Red on c6fdee72: the counts were overwritten with none, the
     clock stopped, and `spent` fell back to the last reading's figure."""
-    from hpc_bridge import batch, governance, meter, sched_channel, server
+    from hpc_bridge import governance, ledger_session, meter, sched_channel, server
 
     out = await _confirmed(world.app, command="sleep 3600", array="0-3", envelope={"cap": 100})
     native = out.job.native_id
@@ -919,7 +919,7 @@ async def test_an_unread_tick_never_stops_a_running_array_s_clock(world, monkeyp
     world.sched.set(native, tasks=tasks, billing=4)
     first = (await server._status(world.app, out.job.job_id)).job
     assert first.billed == pytest.approx(4.0) and first.array_counts == {"RUNNING": 4}, first      # 4 × 4/h × 0.25 h
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
     at = time.time() + 1800
     monkeypatch.setattr(sched_channel, "_now", lambda: at)
     for view in (meter.SchedView(source="sacct", error="the accounting did not answer"),
@@ -958,9 +958,9 @@ async def _block_in_envelope(world, monkeypatch, *, linked: bool):
 
 
 def _reservation(world) -> dict:
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    [r] = [j for j in batch.ledger_of(world.app).jobs() if j.get("source") == "pool_block"]
+    [r] = [j for j in ledger_session.ledger_of(world.app).jobs() if j.get("source") == "pool_block"]
     return r
 
 
@@ -1022,7 +1022,7 @@ async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_drain
     still live: its envelope stays `draining` — never `closed` while it holds a live reservation (`governance.keeps_open`) —
     and what still bills names it. A later reading that finds it ended settles it at what it ran, and the envelope
     closes. Red on 6e32375 (its worst case charged at the stop, `closed`) and on 2c54d41 (`closed` while it ran)."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     out, blk = await _block_in_envelope(world, monkeypatch, linked=True)
     await server._status(world.app, out.envelope.envelope_id)               # linked and read: running 15 min
@@ -1030,7 +1030,7 @@ async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_drain
     world.sched.knob(cancel_lag=3)                                          # a scancel'd job stays listed a while
     await server._stop_endpoint(world.app, jobs="cancel")
     assert any(blk in call for call in world.sched.calls("scancel")), world.sched.calls("scancel")   # released
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
     r = _reservation(world)
     assert (r["state"], r["sched_state"], r["meter_source"]) == ("running", "COMPLETING", "sacct"), r
     assert led.envelope(out.envelope.envelope_id)["state"] == "draining"

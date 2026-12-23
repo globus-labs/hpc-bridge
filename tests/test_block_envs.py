@@ -1001,7 +1001,7 @@ async def test_the_env_says_its_users_own_index_lines_its_root_and_installings_c
 
 
 async def test_run_batch_takes_its_own_env_without_a_new_block_records_and_shows_it(tmp_path):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     app = await _ssh(tmp_path)
     rt = app.shapes["compute"]
@@ -1012,7 +1012,7 @@ async def test_run_batch_takes_its_own_env_without_a_new_block_records_and_shows
     key = _key()
     assert out.batch_id and out.env is not None and (out.env.key, out.env.how) == (key, "login"), out
     assert rt.spend_confirmed and rt.block_epoch == epoch                 # the session's block, unchanged
-    rec = json.loads(batch.ledger_of(app).batch(out.batch_id)["env"])
+    rec = json.loads(ledger_session.ledger_of(app).batch(out.batch_id)["env"])
     assert (rec["kind"], rec["how"], rec["key"]) == ("built", "login", key) and rec["python"].startswith(PY)
     assert rec["path"] == str(_home_env(tmp_path, key))
     st = await server._status(app, out.batch_id)

@@ -2441,7 +2441,7 @@ def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network
 
     from invariants import steward_evidence_first_hand as inv
 
-    from hpc_bridge import batch, config, core, stewards
+    from hpc_bridge import config, core, ledger_session, stewards
 
     tried: list[object] = []
 
@@ -2464,7 +2464,7 @@ def test_with_the_flag_as_this_run_sets_it_a_job_and_its_status_reach_no_network
 
     asked, out, st = asyncio.run(go())
     assert out.phase == "queued" and st.phase == "running", (out.notice, st.notice)
-    box = batch.ledger_of(w.app).steward_box("job", out.job.job_id)
+    box = ledger_session.ledger_of(w.app).steward_box("job", out.job.job_id)
     if on:
         assert box is not None and (box["mailbox"], box["why_none"]) == (None, "no_exchange_consent"), box
     else:
@@ -2487,7 +2487,7 @@ def test_the_steward_invariant_grades_the_answers_status_writes_while_a_steward_
 
     from invariants import steward_evidence_first_hand as inv
 
-    from hpc_bridge import batch, core, login, stewards
+    from hpc_bridge import core, ledger_session, login, stewards
 
     w = _steward_world(tmp_path, True)
     monkeypatch.setattr(stewards, "_now", w.clock)
@@ -2501,7 +2501,7 @@ def test_the_steward_invariant_grades_the_answers_status_writes_while_a_steward_
         out = await core._submit_job(w.app, confirm_spend=True, **kw)
         jid, native = out.job.job_id, out.job.native_id
         w.sched.set(native, state="RUNNING", reason="None", elapsed=10)
-        box = batch.ledger_of(w.app).steward_box("job", jid)
+        box = ledger_session.ledger_of(w.app).steward_box("job", jid)
         sw = w.exchange.steward(box["mailbox"], host="a017", job=native, record=jid)
         sw.started()
         running = await core._status(w.app, jid)

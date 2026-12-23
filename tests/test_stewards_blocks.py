@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import batch, earlier, login, node_install, pool, server, stewards, warmth
+from hpc_bridge import batch, earlier, ledger_session, login, node_install, pool, server, stewards, warmth
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.context import SentCheck
 from hpc_bridge.facility import remote
@@ -804,7 +804,7 @@ async def test_end_blocks_reaches_only_this_endpoints_session_blocks_within_its_
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.state.endpoint_id = EID
     _on(monkeypatch, app, hub)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
 
     def box(kind, ref, *, answers=True, job="1"):
         m = hub.new_mailbox(kind)
@@ -827,7 +827,7 @@ async def test_end_blocks_reaches_only_this_endpoints_session_blocks_within_its_
     assert await stewards.end_blocks(app, EID, keep=(22,), budget_s=1.5) == [mine.agent]
     assert time.monotonic() - t0 < 3.0
     app.stewards = False
-    monkeypatch.setattr(batch, "ledger_if_any", lambda a: (_ for _ in ()).throw(AssertionError("read")))
+    monkeypatch.setattr(ledger_session, "ledger_if_any", lambda a: (_ for _ in ()).throw(AssertionError("read")))
     assert await stewards.end_blocks(app, EID) == []                  # stewards off: not even the ledger is read
 
 
@@ -841,7 +841,7 @@ async def test_end_goes_only_to_current_stewards_a_silent_one_costs_the_stop_not
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.state.endpoint_id = EID
     _on(monkeypatch, app, hub)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
 
     def box(ref: str) -> _Steward:
         m = hub.new_mailbox("block")
@@ -882,7 +882,7 @@ async def test_a_live_steward_on_a_node_whose_clock_runs_behind_is_still_current
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.state.endpoint_id = EID
     _on(monkeypatch, app, hub)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     for n, behind in ((90, 300), (91, 600)):                          # the node's clock 5 and 10 min behind ours
         m = hub.new_mailbox("block")
         led.add_steward_box("block", f"{EID}/{n}", mailbox=m, why_none=None, exchange=hub.url)
@@ -914,9 +914,9 @@ async def test_a_campaigns_pool_blocks_carry_its_steward_and_flag_off_its_config
             w.app.stewards = False   # off, explicitly: the default is on (2026-12-16)
         out = await _opened(w.app)
         cid = out.campaign.campaign_id
-        camp = batch.ledger_of(w.app).campaign(cid)
+        camp = ledger_session.ledger_of(w.app).campaign(cid)
         wires[on] = json.loads(camp["uec"])
-        box = batch.ledger_of(w.app).steward_box("campaign", cid)
+        box = ledger_session.ledger_of(w.app).steward_box("campaign", cid)
         if not on:
             assert box is None and stewards.KEY not in wires[on]
             continue
@@ -952,10 +952,10 @@ async def test_a_campaign_not_recorded_discards_its_stewards_mailbox(tmp_path, m
 
 
 def _campaign_row(app, *, state="aborting", abort_at=0.0, blocks_seen=()) -> dict:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     cid = "camp-" + uuid.uuid4().hex[:12]
     led.add_campaign(cid, facility="fakehpc", endpoint_id=EID, scheduler="slurm", session=app.session_token,
-                     owner=batch.owner_of(app), uec={"compute": True}, uec_hash="h", pool={}, terms={},
+                     owner=ledger_session.owner_of(app), uec={"compute": True}, uec_hash="h", pool={}, terms={},
                      task_walltime_s=60.0, walltime_s=600.0, max_blocks=2, nodes=1, workers_per_node=1,
                      drain_period_s=300.0, max_idletime_s=120.0, deadline=time.time() + 3600, at_deadline="drain",
                      envelope_id=None, job_id=None, block_request=7)
@@ -968,14 +968,14 @@ async def test_steward_channel_ends_only_once_drained(monkeypatch, hub, tmp_path
     _on(monkeypatch, w.app, hub)
     camp = _campaign_row(w.app, abort_at=time.time())                 # the abort just now: not drained
     m = hub.new_mailbox("campaign")
-    batch.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     s = _Steward(hub, m, job="501")
     s.started()
     ch = pool.StewardChannel()
     young = await ch.end(w.app, camp)
     assert "not drained" in young.said and s.asked == []
     camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool.SEND_GRACE_S)
-    batch.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     monkeypatch.setattr(Ledger, "campaign_holding", lambda self, cid: [{"batch_id": "b", "idx": 0}])
     held = await ch.end(w.app, camp)
     assert "not drained" in held.said and "hold a slot" in held.said and s.asked == []
@@ -991,7 +991,7 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
     _on(monkeypatch, w.app, hub)
     camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool.SEND_GRACE_S)
     m = hub.new_mailbox("campaign")
-    batch.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     if heard != "nothing":
         s = _Steward(hub, m, job="501")
         s.started()
@@ -1012,7 +1012,7 @@ async def test_a_campaigns_stewards_are_read_by_its_own_server_at_most_every_ten
     _on(monkeypatch, w.app, hub)
     camp = _campaign_row(w.app, state="open")
     m = hub.new_mailbox("campaign")
-    batch.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     live = pool._Live(camp["id"], None, "h")
     await pool._read_stewards(w.app, camp, live)
     await pool._read_stewards(w.app, camp, live)
@@ -1053,7 +1053,7 @@ async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its
     w.app.exchange = _RealTimingRead(w.app.exchange)
     camp = _campaign_row(w.app, state="open")
     m = hub.new_mailbox("campaign")
-    led = batch.ledger_of(w.app)
+    led = ledger_session.ledger_of(w.app)
     led.add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     t0 = time.monotonic()
     await pool._read_stewards(w.app, camp, pool._Live(camp["id"], None, "h"))

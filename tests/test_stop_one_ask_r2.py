@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, config, sched_channel, sched_jobs, server, stopping, swarm_sched, warmth
+from hpc_bridge import config, ledger_session, sched_channel, sched_jobs, server, stopping, swarm_sched, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -318,7 +318,7 @@ async def test_red_n8b_a_teardown_that_failed_after_its_cancel_never_says_the_en
 
 async def test_red_b_a_facility_endpoint_stop_names_the_users_cancel_and_never_loops(tmp_path, monkeypatch):
     app = await _polaris(tmp_path, monkeypatch)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     env = _an_envelope(app, app.state.endpoint_id)
     led.reserve_job(env, JID, session=app.session_token, worst_case=1.0, partition=None, ignore_owner=True,
                     source="submit_job", walltime_s=3600.0, rate=1.0, deadline=(led.envelope(env) or {}).get("deadline"))
@@ -335,7 +335,7 @@ async def _elsewhere(app) -> str:
     led = Ledger.open()
     other = led.add_envelope("env-feedfacefeed", facility="elsewhere", account=None, unit="node-hours", cap=10.0,
                              deadline=time.time() + 86400, approved_by=app.session_token,
-                             owner=batch.owner_of(app), endpoint_id=OTHER)
+                             owner=ledger_session.owner_of(app), endpoint_id=OTHER)
     return _a_job(app, other, "777", jid=JID2)
 
 

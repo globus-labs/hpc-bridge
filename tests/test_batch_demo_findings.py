@@ -171,12 +171,12 @@ def test_pool_a_waiter_that_stopped_asking_does_not_hold_slots_back(tmp_path):
 
 async def test_pool_a_second_run_batch_on_the_block_shares_its_window():
     """Through the tool: two batches on the session's one block never have more out than the block's window."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     app, _rt, runner = await _batch_app(workers=3)          # a window of 2
     first = await _start(app, n=6)
     second = await _start(app, n=6)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     out = sum(led.counts(b).get("in_flight", 0) for b in (first.batch_id, second.batch_id))
     assert first.admitted == 2 and second.admitted == 0 and out == 2, (first.admitted, second.admitted, out)
     assert len(runner.futures) == 2
@@ -266,7 +266,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     session's batch on the same endpoint and config is told which batch holds the block's window (status / cancel).
     The row holds until evidence says its task can no longer run (round 2's ruling; round 1 had let it expire after
     task_walltime_s + a margin) — then the later batch admits."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, ledger_session, server
 
     async def no_marker(*_a, **_k):
         return True, ""
@@ -296,7 +296,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     later = time.time() + 60 + batch.HOLD_MARGIN_S + 1                   # task_walltime_s 60 past its submit
     monkeypatch.setattr(batch, "_now", lambda: later)
     await batch.tick(app2, second.batch_id)
-    led = batch.ledger_of(app2)
+    led = ledger_session.ledger_of(app2)
     assert led.counts(second.batch_id)["in_flight"] == 0                  # no evidence yet: still held, still named
     assert first.batch_id in ((await server._status(app2, second.batch_id)).notice or "")
     [row] = led.tasks(first.batch_id)
@@ -344,14 +344,14 @@ def test_r1_2_a_batch_refused_by_its_own_window_does_not_ask(tmp_path):
 async def test_r1_3_a_second_batch_overfills_the_window_the_first_learned():
     """Two batches on ONE block: the first learnt from its results that the block has 3 workers (a window of 2); a
     second batch started now reads the config's 8 — the block's window is the smaller."""
-    from hpc_bridge import batch
+    from hpc_bridge import batch, ledger_session
 
     app, _rt, runner = await _batch_app(workers=8)       # the config says 8 workers; the canary names no count
     first = await _start(app, n=20)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))                          # each result: workers 3 (PARSL_WORKER_COUNT on the node)
     await batch.tick(app, first.batch_id)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert int(led.batch(first.batch_id)["capacity"]) == 2, led.batch(first.batch_id)["capacity"]
     second = await _start(app, n=20)
     out = sum(led.counts(b).get("in_flight", 0) for b in (first.batch_id, second.batch_id))
@@ -364,14 +364,14 @@ async def test_r2_a_drained_batch_with_rows_out_still_bounds_the_window_it_learn
     """r1_3's case, one step on: the first batch learnt from its results that the block has 3 workers (a window of 2)
     and has 2 rows out; the user drains it. A second batch reads the config's 8 workers (a window of 7): the learnt
     count is the BLOCK's (on the ledger), and a batch with rows on the block bounds the window, admitting or not."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, ledger_session, server
 
     app, _rt, runner = await _batch_app(workers=8)       # the config says 8 workers; the canary names no count
     first = await _start(app, n=20)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))                          # each result: workers 3 (PARSL_WORKER_COUNT on the node)
     await batch.tick(app, first.batch_id)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert int(led.batch(first.batch_id)["capacity"]) == 2
     assert led.counts(first.batch_id).get("in_flight", 0) == 2
     c = await server._cancel(app, first.batch_id, "drain")
@@ -385,14 +385,14 @@ async def test_r2_a_drained_batch_with_rows_out_still_bounds_the_window_it_learn
 async def test_r2_the_learnt_count_outlives_the_batch_that_learnt_it():
     """The first batch finished (done: no rows out, not admitting); the block's 3 workers it learnt still bound the
     next batch, which reads the config's 8."""
-    from hpc_bridge import batch
+    from hpc_bridge import batch, ledger_session
 
     app, _rt, runner = await _batch_app(workers=8)
     first = await _start(app, n=2)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))
     await batch.tick(app, first.batch_id)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert led.batch(first.batch_id)["state"] == "done"
     second = await _start(app, n=20)
     assert second.admitted == 2, second.admitted

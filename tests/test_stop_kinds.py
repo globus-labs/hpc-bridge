@@ -30,7 +30,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, earlier, meter, reach, sched_channel, sched_jobs, server, stopping, swarm_sched
+from hpc_bridge import earlier, ledger_session, meter, reach, sched_channel, sched_jobs, server, stopping, swarm_sched
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger, LedgerError
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -50,10 +50,10 @@ _BASH = shutil.which("bash")
 
 def _a_swarm(app, eid: str, *, coordinator: str = "coord", sid: str = SID) -> str:
     """A swarm whose job can still bill on endpoint `eid`, as the ledger holds an open one."""
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     led.ask_swarm(sid, facility="mine", endpoint_id=eid, root_id=None, coordinator=coordinator,
                   identity="user@example.org", terms={"coordinator": coordinator, "deadline_hours": 2},
-                  digest="d", owner=batch.owner_of(app))
+                  digest="d", owner=ledger_session.owner_of(app))
     led.update_swarm(sid, state="open", job_id="job-5eed5eed5eed", opened_at=time.time())
     return sid
 
@@ -77,15 +77,15 @@ def _swarm_ends(monkeypatch) -> list[str]:
 
 
 def _an_envelope(app, eid: str) -> str:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     return led.add_envelope("env-0123456789ab", facility=sched_channel.facility_key(app), account=None, unit="node-hours",
                             cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
-                            owner=batch.owner_of(app), endpoint_id=eid)
+                            owner=ledger_session.owner_of(app), endpoint_id=eid)
 
 
 def _a_job(app, envelope_id: str, native: str, *, jid: str = JID) -> str:
     """A submit_job job of ours in `envelope_id`, as the ledger holds one once submitted (queued as `native`)."""
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     led.reserve_job(envelope_id, jid, session=app.session_token, worst_case=4.0, partition="main",
                     source="submit_job", walltime_s=3600.0, rate=4.0,
                     deadline=(led.envelope(envelope_id) or {}).get("deadline"))
@@ -595,7 +595,7 @@ async def test_f6_a_teardown_says_which_envelopes_still_admit(monkeypatch):
     _a_job(s1, here, "4242")
     led = Ledger.open()
     there = led.add_envelope("env-bbbbbbbbbbbb", facility="elsewhere-fac", account=None, unit="node-hours", cap=10.0,
-                             deadline=time.time() + 86400, approved_by=s1.session_token, owner=batch.owner_of(s1),
+                             deadline=time.time() + 86400, approved_by=s1.session_token, owner=ledger_session.owner_of(s1),
                              endpoint_id=OTHER_EID)
     _a_job(s1, there, "777", jid="job-feedfacefeed")
     monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
@@ -667,9 +667,9 @@ CID = "camp-0123456789ab"
 
 def _a_campaign(app, eid: str, token: int = 4343) -> str:
     """A campaign of endpoint `eid` that can still bill (open), as the ledger holds one another session opened."""
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     led.add_campaign(CID, facility="mine", endpoint_id=eid, scheduler="slurm", session="gone",
-                     owner=batch.owner_of(app), uec={"partition": "main", "hpcb_pool": token}, uec_hash="h",
+                     owner=ledger_session.owner_of(app), uec={"partition": "main", "hpcb_pool": token}, uec_hash="h",
                      pool={"max_blocks": 2}, terms={}, task_walltime_s=60.0, walltime_s=3600.0, max_blocks=2, nodes=1,
                      workers_per_node=None, drain_period_s=60.0, max_idletime_s=120.0, deadline=time.time() + 3600,
                      at_deadline="drain", envelope_id=None, job_id=None, block_request=token)

@@ -282,11 +282,11 @@ def test_a_checkpoint_never_signals_hpc_bridge_s_own_sampler_launcher(tmp_path):
 
 @pytest.mark.parametrize("nodes", [2, 1])
 async def test_a_submitted_multi_node_job_records_its_samplers_and_its_script_parses(on, nodes):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     out = await _submit(on.app, nodes=nodes, command="srun hostname")
     text = _script(on, out.job.job_id)
-    assert batch.ledger_of(on.app).job(out.job.job_id)["node_samplers"] == (nodes > 1)
+    assert ledger_session.ledger_of(on.app).job(out.job.job_id)["node_samplers"] == (nodes > 1)
     assert ("--role sampler" in text) == (nodes > 1) and TOKEN not in text
     p = subprocess.run([BASH, "-n"], input=text, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
@@ -294,9 +294,9 @@ async def test_a_submitted_multi_node_job_records_its_samplers_and_its_script_pa
 
 async def test_a_multi_node_slice_too_small_to_carry_a_node_process_starts_no_sampler(on):
     out = await _submit(on.app, partition="shared", nodes=2, cores=1, memory_gb=0.5)
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    assert batch.ledger_of(on.app).job(out.job.job_id)["node_samplers"] == 0
+    assert ledger_session.ledger_of(on.app).job(out.job.job_id)["node_samplers"] == 0
     assert "--role sampler" not in _script(on, out.job.job_id)
 
 

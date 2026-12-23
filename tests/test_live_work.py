@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import batch, ledger, live_work, pool, reach, sched_jobs, server
+from hpc_bridge import ledger, ledger_session, live_work, pool, reach, sched_jobs, server
 from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner
 from hpc_bridge.models import JobInfo
 from tests.fake_sched import FakeSched
@@ -43,7 +43,7 @@ def test_every_kind_of_row_has_the_answer_that_ends_it():
 
 
 def test_the_ledgers_live_rows_by_kind_whichever_session_made_them(world):  # noqa: F811
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
     job, adopted, block = (_reserve(led, i, s) for i, s in enumerate(("submit_job", "adopt", "pool_block"), 1))
     _reserve(led, 4, "submit_job", state="done")
     other = _reserve(led, 5, "submit_job", session="another")
@@ -60,7 +60,7 @@ def test_no_ledger_is_no_work_and_a_busy_one_is_never_taken_for_none(world, monk
     def held(*_a, **_k):
         raise LedgerError("another process holds it")
 
-    monkeypatch.setattr(batch, "ledger_if_any", held)
+    monkeypatch.setattr(ledger_session, "ledger_if_any", held)
     with pytest.raises(LedgerError):
         live_work.read(world.app)                                       # a stop never says "nothing" on this
     assert live_work.seen(world.app) == live_work.LiveWork()            # an answer naming what is elsewhere goes on
@@ -79,35 +79,35 @@ def _will_not_open(monkeypatch, app, *, opens: int | None = None) -> None:
             raise LedgerBusy("another hpc-bridge process holds the ledger")
         return real(*a, **k)
 
-    batch.ledger_of(app).close()
+    ledger_session.ledger_of(app).close()
     app.ledger = None
     monkeypatch.setattr(Ledger, "open", open_)
 
 
 def test_only_a_ledger_that_is_not_there_is_none(world, monkeypatch, tmp_path):  # noqa: F811
     app = world.app
-    assert batch.ledger_if_any(app) is None and app.ledger is None                     # no file: none, and none is made
-    batch.ledger_of(app).close()
+    assert ledger_session.ledger_if_any(app) is None and app.ledger is None                     # no file: none, and none is made
+    ledger_session.ledger_of(app).close()
     app.ledger = None
     with monkeypatch.context() as m:
         m.setattr(Ledger, "open", _no_ledger)                                          # none can be kept here
-        assert batch.ledger_if_any(app) is None and live_work.read(app) == live_work.LiveWork()
+        assert ledger_session.ledger_if_any(app) is None and live_work.read(app) == live_work.LiveWork()
     path = Path(os.environ["HPC_BRIDGE_STATE_DIR"]) / "ledger.sqlite3"
     kept = tmp_path / "ledger-as-it-was"
     path.rename(kept)
     path.write_text("not a database\n" * 100)                                          # there, and damaged
     with pytest.raises(LedgerError):
-        batch.ledger_if_any(app)
+        ledger_session.ledger_if_any(app)
     path.unlink()
     kept.rename(path)
     _will_not_open(monkeypatch, app)                                                   # there, and another process has it
-    for look in (batch.ledger_if_any, live_work.read, pool.live):
+    for look in (ledger_session.ledger_if_any, live_work.read, pool.live):
         with pytest.raises(LedgerError):
             look(app)
 
 
 def test_a_read_that_fails_is_one_error_whatever_sqlite_calls_it(world, monkeypatch):  # noqa: F811
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
 
     def fails(*_a, **_k):
         raise sqlite3.OperationalError("disk I/O error")
@@ -122,7 +122,7 @@ def test_a_read_that_fails_is_one_error_whatever_sqlite_calls_it(world, monkeypa
 def _unread(app, monkeypatch, why: str, *, opened: bool):
     """The server's ledger file `locked` by another connection, or `damaged`, as SQLite itself meets it: when the server
     opens the ledger, or (`opened`) at the first read of one it has open. As it was, afterwards."""
-    path = batch.ledger_of(app).path
+    path = ledger_session.ledger_of(app).path
     app.ledger.close()
     app.ledger = None
     as_it_was = path.read_bytes()
@@ -197,7 +197,7 @@ async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, o
         return
     ask = st if st.status == "needs_confirmation" else await end(app)
     assert ask.status == "needs_confirmation" and cid in ask.notice, ask
-    assert batch.ledger_of(app).campaign(cid)["state"] == "open"
+    assert ledger_session.ledger_of(app).campaign(cid)["state"] == "open"
 
 
 async def test_a_stop_with_nothing_bound_that_cannot_open_the_ledger_ends_nothing(monkeypatch):
@@ -212,7 +212,7 @@ async def test_a_stop_with_nothing_bound_that_cannot_open_the_ledger_ends_nothin
             st = await end(app)
             assert st.status == "draining" and st.spend_stopped is not True and "ledger" in st.notice, st
     assert log == [] and len(_open(EID)) == 1
-    batch.ledger_of(app).pid_alive = lambda pid: False                       # opened afresh: the earlier server is gone
+    ledger_session.ledger_of(app).pid_alive = lambda pid: False                       # opened afresh: the earlier server is gone
     st = await server._stop_endpoint(app)
     assert st.status == "down" and log and _open() == [], st
 
@@ -275,7 +275,7 @@ async def test_an_open_campaign_is_its_own_kind_beside_a_job_and_the_question_as
     app = _world(tmp_path).app
     cid = (await _opened(app)).campaign.campaign_id
     job = (await _confirmed(app, command="sleep 3600", envelope={"cap": 20})).job.job_id
-    assert [r["source"] for r in batch.ledger_of(app).jobs(states=JOB_LIVE)] == ["campaign", "submit_job"]
+    assert [r["source"] for r in ledger_session.ledger_of(app).jobs(states=JOB_LIVE)] == ["campaign", "submit_job"]
     work = live_work.read(app)
     assert ([c["id"] for c in work.campaigns], [j["id"] for j in work.jobs]) == ([cid], [job]), work
     assert (work.swarms, work.blocks) == ([], []), work
@@ -293,7 +293,7 @@ async def test_a_swarms_job_is_its_own_kind_beside_a_job_and_the_question_asks_e
     g, w = _fake_globus(monkeypatch), pbs_world(tmp_path)
     sid = (await _open(w, g)).swarm.swarm_id
     job = (await _confirmed(w.app, command="sleep 3600", partition="capacity", envelope={"cap": 20})).job.job_id
-    assert [r["source"] for r in batch.ledger_of(w.app).jobs(states=JOB_LIVE)] == ["swarm", "submit_job"]
+    assert [r["source"] for r in ledger_session.ledger_of(w.app).jobs(states=JOB_LIVE)] == ["swarm", "submit_job"]
     work = live_work.read(w.app)
     assert ([s["id"] for s in work.swarms], [j["id"] for j in work.jobs]) == ([sid], [job]), work
     assert (work.campaigns, work.blocks) == ([], []), work
@@ -314,7 +314,7 @@ async def test_what_reach_work_is_left_open_never_counts_a_blocks_budget(world):
     app = world.app
     await _block(app)
     assert reach.open_work(app) == ([], 0)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     _reserve(led, 9, "submit_job", session="another")
     names, n = reach.open_work(app)
     assert n >= 1 and all(_rows(app)[0]["envelope_id"] not in name for name in names), names

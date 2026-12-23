@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import batch
+from . import ledger_session
 from .context import AppCtx
 from .ledger import JOB_LIVE, LedgerError, _busy
 
@@ -53,7 +53,7 @@ def read(app: AppCtx) -> LiveWork:
     """Every kind, in one look at the ledger. No ledger (none yet, or none can live on this state dir) means nothing of
     ours: a single agent's stop never makes one to look. Raises LedgerError where there is one that could not be opened
     or read now (`LedgerBusy` while another process holds it): a stop never takes that for no work."""
-    led = batch.ledger_if_any(app)
+    led = ledger_session.ledger_if_any(app)
     if led is None:
         return LiveWork()
     try:

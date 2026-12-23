@@ -665,7 +665,7 @@ async def test_poll_task_by_uuid_falls_back_to_the_session_dir_once_rest_cannot_
     """What reads those files: poll_task with the task's Globus id, once the service cannot answer for it (a result past
     its window, the service unreachable, a restart that lost the handle), returns the rc and tail the session dir kept —
     read over the free login shape."""
-    from hpc_bridge import batch, server, session_shell
+    from hpc_bridge import ledger_session, server, session_shell
 
     root = tmp_path / "root"
     s = session_shell.Session("default", str(root))
@@ -678,8 +678,8 @@ async def test_poll_task_by_uuid_falls_back_to_the_session_dir_once_rest_cannot_
     _login_through(monkeypatch, _local_login(tmp_path))
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
-    batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
-                                      result_key="k1", state_dir=str(root), handle=None)
+    ledger_session.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
+                                               result_key="k1", state_dir=str(root), handle=None)
     got = await server._poll_task(app, tid, 0)                         # the service lists it as nothing it knows
     assert got.phase == "complete" and got.exit_code == 5 and "out" in (got.stdout or ""), got
     assert "session dir" in (got.notice or ""), got.notice
@@ -1125,7 +1125,7 @@ async def test_a_next_block_the_ceiling_refuses_pauses_the_batch_saying_so(monke
     """The yes was given, and HPC_BRIDGE_ENVELOPE_MAX has no room for a second block while the first one's hold stands:
     the batch waits, naming the ceiling. It had carried on as if the block were asked for, and then said its block "was
     released" and asked for the same yes again."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import batch, ledger_session, server
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     rt.spend_confirmed = False
@@ -1138,7 +1138,7 @@ async def test_a_next_block_the_ceiling_refuses_pauses_the_batch_saying_so(monke
     await batch.tick(app, out.batch_id)
     st = await server._status(app, out.batch_id)
     assert st.phase == "needs_confirmation" and "HPC_BRIDGE_ENVELOPE_MAX" in str(st), st
-    assert batch.ledger_of(app).batch(out.batch_id)["state"] == "needs_confirmation"
+    assert ledger_session.ledger_of(app).batch(out.batch_id)["state"] == "needs_confirmation"
 
 
 async def test_a_drain_withdraws_the_next_block():

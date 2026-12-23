@@ -35,7 +35,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import batch, earlier, meter, resources, sched_channel, shapes
+from . import earlier, ledger_session, meter, resources, sched_channel, shapes
 from . import envs as env_mod
 from .agents import yes_covers
 from .context import AppCtx, facility_caps, facility_key, facility_meta, scheduler_of
@@ -332,7 +332,7 @@ def ceiling_unit() -> str:
 
 
 def _ledger(app: AppCtx) -> Ledger:
-    return batch.ledger_of(app)
+    return ledger_session.ledger_of(app)
 
 
 # ---- the meter's tick ------------------------------------------------------------------------------------------------
@@ -1007,14 +1007,14 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
     if not facility_caps(app).can_meter_scheduler:
         # a facility endpoint (MEP) has no free login channel: its every read rides a billed block, and a catch-up
         # never spends one. Skipped (a later step may read on the first billed block's own reading).
-        batch.journal({"event": "meter.catch_up", "facility": fac, "outcome": "skipped: a facility endpoint has no "
-                                                                              "free login channel"})
+        ledger_session.journal({"event": "meter.catch_up", "facility": fac,
+                                "outcome": "skipped: a facility endpoint has no free login channel"})
         return None
     last = app.catch_ups.get(fac)
     if last is not None and ((last.task is not None and not last.task.done())
                              or (last.read_at is not None and time.monotonic() - last.read_at < CATCH_UP_EVERY_S)):
         return None
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     stale = _stale_envelopes(led, fac, sched_channel._now()) if led is not None else []
     if not stale:
         return None
@@ -1049,8 +1049,8 @@ async def catch_up(app: AppCtx, c: CatchUp) -> None:
         c.outcome = f"not read: no quiet login channel, or no answer, within {CATCH_UP_TIMEOUT_S:.0f} s"
     except Exception as exc:  # noqa: BLE001 - a background read: what it did not read is unread, never raised
         c.outcome = f"not read: {type(exc).__name__}: {exc}"
-    batch.journal({"event": "meter.catch_up", "facility": c.facility, "envelopes": c.envelopes,
-                   "skipped": c.skipped, "outcome": c.outcome})
+    ledger_session.journal({"event": "meter.catch_up", "facility": c.facility, "envelopes": c.envelopes,
+                            "skipped": c.skipped, "outcome": c.outcome})
 
 
 async def _catch_up_read(app: AppCtx, c: CatchUp) -> str:
@@ -1152,7 +1152,7 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None, *, led: Ledger | None
                    partition=j.get("partition"), account=j.get("account"), walltime=_hms(j.get("walltime_s")),
                    deadline=iso_utc(j.get("deadline")), script_path=j.get("script_path"),
                    script_hash=j.get("script_hash"), session_id=j.get("session_id"), unheld=bool(j.get("unheld")),
-                   env=env_mod.info_of_record(app, batch.env_rec(j)),
+                   env=env_mod.info_of_record(app, env_mod.record_of(j)),
                    billed=round(b.amount, 4) if b.amount is not None else None,
                    billed_basis=b.basis,  # type: ignore[arg-type]
                    read_at=iso_utc(b.read_at) if b.read_at is not None else None)
@@ -1616,7 +1616,7 @@ def _account_ok(e: dict[str, Any], account: str | None) -> bool:
 def _owner_alive(app: AppCtx, e: dict[str, Any]) -> bool:
     led = _ledger(app)
     owner = led.envelope_owner(e)
-    me = batch.owner_of(app)
+    me = ledger_session.owner_of(app)
     if (owner.host, owner.pid) == (me.host, me.pid) and e.get("approved_by") != app.session_token:
         return True   # another session in this very process (tests; a second AppCtx)
     return led.holder_alive(owner)
@@ -1973,7 +1973,8 @@ def open_envelope(app: AppCtx, req: EnvelopeRequest, p: Proposal, *, account: st
     eid = _new_id("env")
     try:
         led.add_envelope(eid, facility=facility_key(app), account=account, unit=unit, cap=p.cap, deadline=p.deadline,
-                         approved_by=app.session_token, owner=batch.owner_of(app), endpoint_id=app.state.endpoint_id,
+                         approved_by=app.session_token, owner=ledger_session.owner_of(app),
+                         endpoint_id=app.state.endpoint_id,
                          max_jobs=req.max_jobs, max_nodes_per_block=req.max_nodes_per_block,
                          accounts=p.info.accounts, partitions=req.partitions, at_deadline=req.at_deadline,
                          site_backstop=req.site_backstop, ceiling=ceiling(), ceiling_unit=ceiling_unit(),
@@ -2525,7 +2526,8 @@ def _reserve_block(app: AppCtx, e: dict[str, Any] | None, uec: dict[str, Any], b
     if e is None:
         eid, deadline = _new_id("env"), _block_deadline(b.wall)
         led.add_envelope(eid, facility=facility_key(app), account=account, unit=p.unit, cap=p.worst, deadline=deadline,
-                         approved_by=app.session_token, owner=batch.owner_of(app), endpoint_id=app.state.endpoint_id,
+                         approved_by=app.session_token, owner=ledger_session.owner_of(app),
+                         endpoint_id=app.state.endpoint_id,
                          accounts=[account] if account else None, ceiling=top, ceiling_unit=top_unit,
                          opened_for="block")
     else:

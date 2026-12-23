@@ -45,7 +45,7 @@ import time
 from pathlib import Path
 from typing import Any, assert_never
 
-from . import batch, governance, resources, sched_channel, sched_jobs
+from . import governance, ledger_session, resources, sched_channel, sched_jobs
 from .agents import MAIN_PREFIX, Agent
 from .config import _parse_hhmmss
 from .context import AppCtx, _no_facility_bound, facility_caps, facility_key, scheduler_of, view_of
@@ -390,7 +390,7 @@ def _held(app: AppCtx) -> dict[str, dict[str, Any]]:
     user's `hpc-bridge close` — lifts its roles) and its deadline the one verified when it was opened here."""
     if not app.swarms:
         return {}
-    led, now, live = batch.ledger_of(app), time.time(), {}
+    led, now, live = ledger_session.ledger_of(app), time.time(), {}
     for sid, held in list(app.swarms.items()):
         row = led.swarm(sid)
         if row is not None and row["state"] == "open" and float(held["deadline_at"]) <= now:   # D15: a drain from it
@@ -419,7 +419,7 @@ def _open_rows(app: AppCtx) -> list[dict[str, Any]]:
     one that cannot live on this state dir) means no swarm; one that is there but will not open raises LedgerError."""
     from . import swarm_sched
 
-    led, now = batch.ledger_if_any(app), time.time()
+    led, now = ledger_session.ledger_if_any(app), time.time()
     if led is None:
         return []
     out = []
@@ -436,7 +436,7 @@ def _member(app: AppCtx, agent: Agent, row: dict[str, Any]) -> bool:
     if agent.root and agent.root == row.get("root_id"):
         return True
     return bool(agent.name) and any(h.get("agent_id") == agent.name
-                                  for h in batch.ledger_of(app).swarm_handles(row["id"], live=True))
+                                  for h in ledger_session.ledger_of(app).swarm_handles(row["id"], live=True))
 
 
 def _role(app: AppCtx, agent: Agent) -> tuple[str, str] | None:
@@ -749,7 +749,7 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     swarm_nodes.ensure_loop(app)
     if (got := worker_refusal(app, agent)) is not None:
         return SwarmResult(phase="refused", reason=got[0], notice=got[1])
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     if swarm_id is not None:
         sid = str(swarm_id)
         row = led.swarm(sid) if SWARM_ID.match(sid) else None
@@ -794,5 +794,6 @@ async def open_swarm(app: AppCtx, agent: Agent, *, agents: Any = None, walltime:
     dumped = terms.model_dump(mode="json")
     row = led.ask_swarm(f"swm-{secrets.token_hex(6)}", facility=facility_key(app),
                         endpoint_id=app.state.endpoint_id, root_id=agent.root, coordinator=agent.name,
-                        identity=identity, terms=dumped, digest=terms_digest(dumped), owner=batch.owner_of(app))
+                        identity=identity, terms=dumped, digest=terms_digest(dumped),
+                        owner=ledger_session.owner_of(app))
     return await _settle(app, led, row, collect=False)   # the swarms the ask swept: the loop ends their jobs

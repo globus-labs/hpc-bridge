@@ -35,6 +35,7 @@ from . import (
     envs,
     governance,
     issue_report,
+    ledger_session,
     login_gate,
     sched_channel,
     sched_jobs,
@@ -432,7 +433,7 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
     for view in app.views():
         if ident in view.tasks or any(getattr(h.future, "task_id", None) == ident for h in view.tasks.values()):
             return view.here
-    led = batch.ledger_if_it_opens(app)
+    led = ledger_session.ledger_if_it_opens(app)
     if led is None:
         return None
     try:
@@ -444,7 +445,7 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
         elif ident.startswith(("job-", "env-")):
             job = led.job(ident) if ident.startswith("job-") else {"envelope_id": ident}
             rec = led.envelope(str(job["envelope_id"])) if job is not None else None
-        elif batch.is_task_uuid(ident):   # a Globus task id: a command's, or a batch row's
+        elif ledger_session.is_task_uuid(ident):   # a Globus task id: a command's, or a batch row's
             row = led.task_by_tid(ident)
             rec = led.batch(str(row["batch_id"])) if row is not None else led.itask(ident)
         elif ident.startswith("hnd-"):   # a swarm node's handle, or a command's on it (`hnd-….n`): its swarm's

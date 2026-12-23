@@ -425,14 +425,14 @@ class StewardApi(runs.Billed):
         return (f"{eid}/{uec['hpcb_block']}" if uec.get("hpcb_block") is not None else None), stewards.KEY in uec
 
     def box(self, app: Any, kind: str, ref: str) -> dict[str, Any] | None:
-        from hpc_bridge import batch
+        from hpc_bridge import ledger_session
 
-        return batch.ledger_of(app).steward_box(kind, ref)
+        return ledger_session.ledger_of(app).steward_box(kind, ref)
 
     def rows(self, app: Any, kind: str, ref: str) -> list[dict[str, Any]]:
-        from hpc_bridge import batch
+        from hpc_bridge import ledger_session
 
-        return [dict(r) for r in batch.ledger_of(app).stewards_of(kind, ref)]
+        return [dict(r) for r in ledger_session.ledger_of(app).stewards_of(kind, ref)]
 
     async def read(self, app: Any, kind: str, ref: str) -> Any:
         from hpc_bridge import stewards

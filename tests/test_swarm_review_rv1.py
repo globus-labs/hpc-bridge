@@ -518,7 +518,7 @@ async def test_a_teardown_whose_tries_never_reach_the_login_node_quotes_no_earli
 async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypatch):
     """Review round 3 of the PR: one answer for A ended (closed), B's qdel taken but still listed, C's qdel refused
     (this process has its words), D's qdel owed with no word of it here, E's submit not decided yet."""
-    from hpc_bridge import batch, server, swarm_sched
+    from hpc_bridge import ledger_session, server, swarm_sched
     from hpc_bridge.models import EndpointStatus
 
     g = _fake_globus(monkeypatch)
@@ -527,7 +527,7 @@ async def test_a_stop_on_a_mix_of_swarms_names_each_as_it_is(tmp_path, monkeypat
     sid, native = out.swarm.swarm_id, out.job.native_id
     _outage(w, "qdel", words="qdel: Server busy").write_text("")
     await _as(w.app, COORD, "cancel", id=sid, mode="abort")
-    real = batch.ledger_of(w.app).swarm(sid)
+    real = ledger_session.ledger_of(w.app).swarm(sid)
     assert real["stop"] == "qdel_due" and swarm_sched.QDEL_SAID.get(sid), real
     a = dict(real, id="swm-aaaaaaaaaaaa", state="closed", stop="qdel_sent")
     b = dict(real, id="swm-bbbbbbbbbbbb", state="closing", stop="qdel_sent")

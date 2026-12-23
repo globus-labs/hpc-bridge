@@ -287,13 +287,13 @@ async def test_a_function_with_a_parameter_expansion_never_submits_from_the_node
 def _envelope_with_a_running_job(w, *, facility: str, endpoint_id: str, hexid: str) -> str:
     import time
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from hpc_bridge.ledger import Ledger
 
     led = w.app.ledger or Ledger.open()
     w.app.ledger = led
     led.add_envelope(f"env-{hexid}", facility=facility, account=None, unit="node-hours", cap=4.0,
-                     deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(w.app), endpoint_id=endpoint_id)
+                     deadline=time.time() + 3600, approved_by="s", owner=ledger_session.owner_of(w.app), endpoint_id=endpoint_id)
     native = w.sched.add_job(name=f"hpcb-job-{hexid}", state="RUNNING", nodes=1, start_time=w.clock.t)
     led.reserve_job(f"env-{hexid}", f"job-{hexid}", session="s", worst_case=1.0, native_id=f"{native}.pbsserver",
                     state="running", ignore_owner=True)

@@ -180,13 +180,13 @@ async def test_the_ceiling_refuses_a_job_whose_worst_case_with_the_allowance_pas
 
 
 async def test_status_and_the_dashboard_hold_a_reserved_job_at_its_worst_case_with_the_allowance(world):
-    from hpc_bridge import batch, server, telemetry
+    from hpc_bridge import ledger_session, server, telemetry
 
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 10})
     world.sched.knob(sacct_down=True)                                 # nothing read: the reservation holds
     env = await server._status(world.app, out.envelope.envelope_id)
     assert env.envelope.spent + env.envelope.committed == pytest.approx(4.2), env.envelope
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
     rec = telemetry._record(led, "job", out.job.job_id, time.time())
     assert re.match(r"holds 4\.2 billing units", rec["billing"]), rec["billing"]
 
@@ -251,7 +251,7 @@ def _epoch(iso: str) -> float:
 
 @pytest.mark.slow
 async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allowance(tmp_path, monkeypatch):
-    from hpc_bridge import batch, resources, server
+    from hpc_bridge import ledger_session, resources, server
     from tests.test_campaign_phase3b import JOB, _opened, _polaris, _rows, _until_done
 
     app = await _polaris(tmp_path, monkeypatch)
@@ -261,7 +261,7 @@ async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allow
     assert (await _until_done(app, b.batch_id)).phase == "done"
     r = await server._cancel(app, cid, "drain")
     left = next(x for x in r.blocks_left if x.job_id == JOB)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     wall = float(led.campaign(cid)["walltime_s"])
     first = min(float(t["started_at"]) for bb in led.campaign_batches(cid) for t in led.tasks(bb["id"])
                 if t.get("job_id") == JOB and t.get("started_at"))

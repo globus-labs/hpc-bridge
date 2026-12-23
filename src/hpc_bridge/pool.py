@@ -47,6 +47,7 @@ from typing import Any, Protocol, assert_never
 from . import (
     batch,
     governance,
+    ledger_session,
     live_work,
     meter,
     resources,
@@ -57,6 +58,7 @@ from . import (
     stewards,
     warmth,
 )
+from . import envs as env_mod
 from .config import _parse_hhmmss
 from .context import (
     AppCtx,
@@ -479,7 +481,6 @@ def chunk_script(command: str, rows: list[tuple[int, int, Any]], *, results_dir:
         for _i, _a, r in rows:
             names |= set(r) if isinstance(r, dict) else {"row"}
     tag = secrets.token_hex(8)
-    from . import envs as env_mod
 
     parts = []
     for k, (index, attempt, row) in enumerate(rows):
@@ -651,7 +652,7 @@ class _Live:
 
 
 def _led(app: AppCtx) -> Any:
-    return batch.ledger_of(app)
+    return ledger_session.ledger_of(app)
 
 
 def _eid(app: AppCtx) -> str:
@@ -775,7 +776,7 @@ def _set_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason: str | N
         fields["close_reason"] = reason or event
     _led(app).update_campaign(camp["id"], **fields)
     _led(app).event(camp["id"], f"campaign.{event}", {"from": camp["state"], "to": new, "reason": reason})
-    batch.journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
+    ledger_session.journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
     if new == "closed":
         _close_reservation(app, camp)
         live = app.campaigns.pop(camp["id"], None)
@@ -1647,7 +1648,7 @@ async def _record_open(app: AppCtx, e: dict[str, Any], plan: _Plan, cid: str, to
                               notice=f"The envelope does not admit this campaign: {exc}. Nothing was opened.")
     terms = plan.terms.model_copy(update={"deadline": iso_utc(float(e["deadline"])) or plan.terms.deadline})
     led.add_campaign(cid, facility=facility_key(app), endpoint_id=eid, scheduler=scheduler_of(app),
-                     session=app.session_token, owner=batch.owner_of(app), uec=wire, uec_hash=uh,
+                     session=app.session_token, owner=ledger_session.owner_of(app), uec=wire, uec_hash=uh,
                      pool=plan.spec.asked(), terms=terms.model_dump(), task_walltime_s=plan.spec.task_walltime_s,
                      walltime_s=plan.spec.walltime_s, max_blocks=plan.spec.max_blocks, nodes=1,
                      workers_per_node=plan.workers, drain_period_s=plan.terms.drain_period_s,
@@ -1660,8 +1661,8 @@ async def _record_open(app: AppCtx, e: dict[str, Any], plan: _Plan, cid: str, to
     assert camp is not None
     _live(app, camp)
     _start_loop(app, cid)   # its deadline acts with no tool call (review round 1)
-    batch.journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
-                    "worst_case": terms.worst_case})
+    ledger_session.journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
+                            "worst_case": terms.worst_case})
     info = governance.envelope_info(app, led.envelope(e["id"]) or e)
     ends = (f"end it with cancel('{cid}', 'drain') — drain-only here: a facility endpoint gives hpc-bridge no channel "
             "to its scheduler, so an abort cannot be done" if plan.facility else
@@ -1727,7 +1728,7 @@ async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool, agent_id: str =
         sched_jobs.take_offer(app, e, None, agent_id)       # rebound at its own cap: the ceiling is not asked again
     elif e is not None:
         governance.add_agent(app, e, agent_id)              # this agent's own yes to the envelope it resumes under
-    own = batch.owner_of(app)
+    own = ledger_session.owner_of(app)
     led.update_campaign(cid, session=app.session_token, owner_host=own.host, owner_pid=own.pid,
                         owner_start=own.started, heartbeat=_now())
     camp = _set_state(app, {**camp, "session": app.session_token}, "resume", reason=None)
@@ -1786,7 +1787,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         k = next_chunk(_walls(camp), window=win, backlog=backlog)
         chunk = "c" + secrets.token_hex(8)
         try:
-            rows = led.reserve_chunk(cid, b["id"], batch.owner_of(app), k, window=win, chunk=chunk,
+            rows = led.reserve_chunk(cid, b["id"], ledger_session.owner_of(app), k, window=win, chunk=chunk,
                                      uec_hash=live.uec_hash, endpoint_id=str(camp.get("endpoint_id") or ""),
                                      session=app.session_token)
         except (CampaignNotOpen, RetiredConfig):
@@ -1800,7 +1801,7 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
         need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + batch.MARGIN_S if check else 0.0
         build = functools.partial(chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
                                   batch_id=b["id"], task_walltime_s=float(b["task_walltime_s"]), session=session,
-                                  names=_names_of(led, live, b["id"]), env_rec=batch.env_rec(b), chunk=chunk,
+                                  names=_names_of(led, live, b["id"]), env_rec=env_mod.record_of(b), chunk=chunk,
                                   need_left_s=need)
         script = build([(t.index, t.attempt, t.row) for t in rows])
         while len(script) > left and len(rows) > 1:   # over what this pass may still send: its last rows go back
@@ -1829,9 +1830,9 @@ def _admit(app: AppCtx, camp: dict[str, Any]) -> int:
             if tid:
                 led.set_task_id(b["id"], t.index, t.attempt, str(tid))
                 live.ids_seen.add(chunk)
-            batch.journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
-                            "attempt": t.attempt, "task_id": tid, "chunk": chunk, "rows": len(rows),
-                            "in_flight": led.chunks_out(cid), "capacity": win})
+            ledger_session.journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
+                                    "attempt": t.attempt, "task_id": tid, "chunk": chunk, "rows": len(rows),
+                                    "in_flight": led.chunks_out(cid), "capacity": win})
         sent += 1
     if sent:
         led.update_campaign(cid, heartbeat=_now())
@@ -1942,8 +1943,8 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
                 state = "failed"
             fields = _report_fields(rep)
             led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by="result", **fields)
-            batch.event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=camp["id"], job_id=rep.job,
-                         rc=rep.rc)
+            ledger_session.event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=camp["id"],
+                                 job_id=rep.job, rc=rep.rc)
             if rep.wall_s is not None:
                 walls.append(float(rep.wall_s))
             if rep.workers:
@@ -1976,7 +1977,7 @@ def _settle_chunk(app: AppCtx, camp: dict[str, Any], chunk: str, res: Any, err: 
             else:
                 led.settle(bid, key[0], key[1], "lost", only_from=HOLDING, settled_by=f"evidence: {why}"[:400],
                            evidence=why[:400])
-            batch.event(bid, "batch.settle", key[0], key[1], "lost", campaign_id=camp["id"], why=why[:200])
+            ledger_session.event(bid, "batch.settle", key[0], key[1], "lost", campaign_id=camp["id"], why=why[:200])
     upd: dict[str, Any] = {"walls": json.dumps(walls[-WALLS_KEPT:]), "blocks_seen": json.dumps(seen)}
     if workers:
         upd["workers_seen"] = int(workers)
@@ -2067,12 +2068,12 @@ async def _reconcile(app: AppCtx, camp: dict[str, Any], live: _Live) -> None:
                            "idempotent")
                     led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "lost", only_from=HOLDING,
                                settled_by=f"evidence: {why}", evidence=why)
-                    batch.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "lost",
-                                 campaign_id=camp["id"], why="unknown fate, not idempotent")
+                    ledger_session.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "lost",
+                                         campaign_id=camp["id"], why="unknown fate, not idempotent")
                     continue
                 led.unsend(t["batch_id"], int(t["idx"]), int(t["attempt"]), state=_ended_state(b))
-                batch.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
-                             campaign_id=camp["id"])
+                ledger_session.event(t["batch_id"], "batch.settle", int(t["idx"]), int(t["attempt"]), "never_sent",
+                                     campaign_id=camp["id"])
     _finish_batches(app, camp["id"])
 
 
@@ -2241,7 +2242,7 @@ async def run_into(app: AppCtx, cid: str, *, command: Any, rows: Any, task_wallt
         return batch.refused(f"the default results directory {rd!r} cannot be used; pass results_dir=")
     led.add_batch(bid, command=command, rows=rows, task_walltime_s=wall, capacity=_window_of(camp), results_dir=rd,
                   idempotent=idempotent, endpoint_id=camp.get("endpoint_id"), uec_hash=camp["uec_hash"],
-                  session_id=session_id, owner=batch.owner_of(app), facility=facility_key(app),
+                  session_id=session_id, owner=ledger_session.owner_of(app), facility=facility_key(app),
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], sized=False, env=env_rec,
                   campaign_id=cid)
     async with app.lock:

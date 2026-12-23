@@ -438,7 +438,7 @@ async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_neve
     never spent — against HPC_BRIDGE_ENVELOPE_MAX it counts what it holds, in the proposal's check and in the
     transaction's own; an open or exhausted one still counts its cap, and a stored cap that is not a finite number
     still fails closed. Red on c6fdee72: it counted its whole cap, and refused budgets that fit."""
-    from hpc_bridge import batch, governance, sched_channel
+    from hpc_bridge import governance, ledger_session, sched_channel
     from hpc_bridge.ledger import EnvelopeCeiling
 
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 30})   # holds 4.2 (1 h + 3 min)
@@ -448,7 +448,7 @@ async def test_a_draining_envelope_counts_what_it_holds_against_the_ceiling_neve
     def opens(new: str, cap: float) -> str:
         return led.add_envelope(new, facility=sched_channel.facility_key(world.app), account=None, unit="billing units",
                                 cap=cap, deadline=time.time() + 3600, approved_by="another",
-                                owner=batch.owner_of(world.app), ceiling=35.0)
+                                owner=ledger_session.owner_of(world.app), ceiling=35.0)
 
     for state in ("open", "exhausted"):                                            # its cap: 30 + 10 > 35
         led.update_envelope(eid, state=state)

@@ -271,7 +271,7 @@ async def test_s11_a_batch_status_never_says_its_env_is_ready_while_it_is_being_
 
 
 async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
-    from hpc_bridge import batch, envs, governance
+    from hpc_bridge import envs, governance
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})
@@ -281,7 +281,7 @@ async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
     k.info = k.info.model_copy(update={"state": "building"})
     assert governance.job_info(j, app).env.state == "building"
     assert governance.job_info(j).env.state == "ready"                                    # no server: the record's word
-    assert batch.env_rec(j)["key"] == _key()
+    assert envs.record_of(j)["key"] == _key()
 
 
 # ---- what the answers say -------------------------------------------------------------------------------------------
@@ -424,7 +424,7 @@ async def test_s7_a_runner_made_for_another_config_is_closed_and_replaced(tmp_pa
 # ---- the record a batch keeps of its env, and what its answers say ----------------------------------------------------
 
 async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows_activate(tmp_path, monkeypatch):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import batch, envs, ledger_session
     from tests.test_batch_sizing import _app_with, _measure, _report
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -441,7 +441,7 @@ async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows
                                   env={"requirements": REQS})
     finish_builds()
     bid, key = out.batch_id, _key()
-    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
+    rec = envs.record_of(ledger_session.ledger_of(app).batch(bid))
     assert key == rec["key"] and rec["python_asked"] == PY                          # the Python the key was made with
     app.env_known.clear()
     monkeypatch.setattr(envs, "default_python", lambda: "3.9")
@@ -967,7 +967,7 @@ async def test_u2_the_answer_says_which_ambient_settings_applied(tmp_path):
 async def test_u3_an_index_urls_credentials_are_never_said_back(tmp_path):
     import json
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     app = await _ssh(tmp_path)
     reqs = "--extra-index-url https://alice:s3cr3t-token@pypi.example.org/simple\nsix==1.17.0"
@@ -976,7 +976,7 @@ async def test_u3_an_index_urls_credentials_are_never_said_back(tmp_path):
     said = json.dumps(st.model_dump(mode="json"))
     assert "s3cr3t" not in said and "alice:" not in said and "***@pypi.example.org" in said, said[:400]
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
-    rec = batch.ledger_of(app).batch(out.batch_id)["env"]
+    rec = ledger_session.ledger_of(app).batch(out.batch_id)["env"]
     assert "s3cr3t" not in rec and json.loads(rec).get("redacted") is True, rec
     assert "s3cr3t" not in json.dumps((await server._status(app, out.batch_id)).model_dump(mode="json"))
     sent = [c for r in app.runners.built for c in r.commands if "HPCB_ENV_BUILD" in c][-1]
@@ -1051,14 +1051,14 @@ async def test_u7_a_batch_resumed_with_an_env_is_refused_by_name(tmp_path):
 async def test_u8_a_batchs_name_never_relabels_the_sessions_env(tmp_path):
     import json
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS, "name": "mine"})
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60,
                                   env={"requirements": REQS, "name": "theirs"})
     assert out.env.name == "theirs"
-    assert json.loads(batch.ledger_of(app).batch(out.batch_id)["env"])["name"] == "theirs"
+    assert json.loads(ledger_session.ledger_of(app).batch(out.batch_id)["env"])["name"] == "theirs"
     assert (await server._ensure_endpoint_up(app, "compute")).env.name == "mine"
 
 

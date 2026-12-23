@@ -184,7 +184,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
     import time
     from types import SimpleNamespace
 
-    from hpc_bridge import batch, login, server, stewards
+    from hpc_bridge import ledger_session, login, server, stewards
     from hpc_bridge.models import PartitionShape
     from tests.test_stewards import _world
 
@@ -213,7 +213,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
                 calls[jid] = 1
                 raise RuntimeError("the login channel broke")
             return await real_status(app, jid, *a, **k)
-        led = batch.ledger_of(app)
+        led = ledger_session.ledger_of(app)
         native = led.job(jid)["native_id"]
         if jid not in order:
             order.append(jid)
@@ -294,7 +294,7 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
     import time
     from types import SimpleNamespace
 
-    from hpc_bridge import batch, login, server, stewards
+    from hpc_bridge import ledger_session, login, server, stewards
     from hpc_bridge.facility import remote
     from hpc_bridge.facility.remote import SlurmFacility
     from hpc_bridge.models import PartitionShape, ShellOutcome
@@ -363,7 +363,7 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
             if fail_run_shell:
                 raise RuntimeError("the block's channel broke")
             uec = a.shapes["compute"].user_endpoint_config
-            box = batch.ledger_of(a).steward_box("block", f"fake-eid/{uec['hpcb_block']}")["mailbox"]
+            box = ledger_session.ledger_of(a).steward_box("block", f"fake-eid/{uec['hpcb_block']}")["mailbox"]
             world.steward = _Steward(hub, box, job="40", host="c001", record=f"blk-{uec['hpcb_block']}", log=log)
             world.steward.started()
             up = json.dumps({"agent": world.steward.agent, "t": time.time()})

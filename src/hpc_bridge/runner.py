@@ -151,6 +151,11 @@ class Look:
     completed_at: float | None = None
 
 
+# A failure's text that says the task lost its worker, or its manager: the task may never have run, and may run again
+# elsewhere (parsl's exceptions, by name or in their words)
+LOST_WORKER = re.compile(r"ManagerLost|WorkerLost|lost its worker|worker died|manager .*lost", re.I)
+
+
 def stream_broke(fut: Any) -> bool:
     """A future the SDK failed on the client's side alone, with the task registered at the service (a task id): its
     result watcher gave up ("SDK thread quit unexpectedly.", a channel it could not keep) and failed every open future

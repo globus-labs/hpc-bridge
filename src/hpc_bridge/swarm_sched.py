@@ -28,8 +28,8 @@ import time
 from typing import Any, NamedTuple, assert_never
 
 from . import (
-    batch,
     governance,
+    ledger_session,
     live_work,
     meter,
     node_install,
@@ -94,7 +94,7 @@ def launch_line(how: str) -> str:
 
 
 def _led(app: AppCtx) -> Ledger:
-    return batch.ledger_of(app)
+    return ledger_session.ledger_of(app)
 
 
 async def _maybe(v: Any) -> Any:
@@ -113,8 +113,8 @@ def _coordinator(row: dict[str, Any]) -> str:
 def _owner_is_me(app: AppCtx, row: dict[str, Any]) -> bool:
     """Whether this process owns the swarm: `Owner.same_as`, the ledger's `take_swarm` rule (RV4 F1: a process handed
     the owner's pid is not it)."""
-    return batch.owner_of(app).same_as(str(row.get("owner_host") or ""), int(row.get("owner_pid") or 0),
-                                       row.get("owner_start"))
+    return ledger_session.owner_of(app).same_as(str(row.get("owner_host") or ""), int(row.get("owner_pid") or 0),
+                                                row.get("owner_start"))
 
 
 def deadline_of(led: Ledger, row: dict[str, Any]) -> float | None:
@@ -734,7 +734,7 @@ async def ensure_job(app: AppCtx, row: dict[str, Any], deadline_at: float) -> Su
     decided by its job's full name (`_submit_failed`). It is never left claimed, its coordinator never locked out."""
     led = _led(app)
     sid = row["id"]
-    claim = led.claim_swarm_submit(sid, batch.owner_of(app), now=_now())
+    claim = led.claim_swarm_submit(sid, ledger_session.owner_of(app), now=_now())
     if claim == "done":
         return SubmitResult(_job_info(led, led.swarm(sid) or row))
     if claim == "in_flight":
@@ -819,7 +819,7 @@ async def _submit(app: AppCtx, led: Ledger, row: dict[str, Any], deadline_at: fl
     baseline = await _user_jobs(app, sched, row)
     try:   # the swarm's own facility and endpoint, never whatever is bound
         led.add_envelope(env_id, facility=t.facility or row.get("facility"), account=t.account, unit=t.unit,
-                         cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=batch.owner_of(app),
+                         cap=float(t.cap), deadline=deadline_at, approved_by=sid, owner=ledger_session.owner_of(app),
                          endpoint_id=row.get("endpoint_id"), ceiling=governance.ceiling(),
                          ceiling_unit=governance.ceiling_unit())
     # unreadable: `swarm._settle` refuses before the claim
@@ -980,11 +980,11 @@ def _record_task_id(app: AppCtx, row: dict[str, Any]) -> dict[str, Any]:
     by Compute's rate limit has none yet: this process's handle stands in) — durable, so any process can poll it by
     the REST path (`poll_task`'s interactive-task record, written here too). The row as it is now."""
     t = row.get("submit_task")
-    if not t or batch.is_task_uuid(str(t)):
+    if not t or ledger_session.is_task_uuid(str(t)):
         return row
     h = app.tasks.get(str(t))
     gid = getattr(getattr(h, "future", None), "task_id", None) if h is not None else None
-    if not (isinstance(gid, str) and batch.is_task_uuid(gid)):
+    if not (isinstance(gid, str) and ledger_session.is_task_uuid(gid)):
         return row
 
     from . import calls
@@ -1463,7 +1463,7 @@ def _end_sweeps(led: Ledger, now: float) -> None:
 def _sweeping(app: AppCtx) -> bool:
     """The loop goes on for the sweeper (a swarm's undecided submit too, until its sweep has ended: `_end_sweeps`), or
     for a closed swarm's own login session still to reset, or its mailbox still to remove."""
-    led, now = batch.ledger_if_any(app), _now()
+    led, now = ledger_session.ledger_if_any(app), _now()
     return led is not None and bool(_swept(led, now) or any(r.get("sweep") for r in led.swarms(states=("closed",)))
                                     or _resets(led, now) or _mailboxes_left(led, now))
 
@@ -1619,7 +1619,7 @@ def close_waiting(app: AppCtx, eids: set[str], op: str) -> list[dict[str, Any]]:
     open_swarm(swarm_id) would submit a job after the stop. Each is closed (`Ledger.close_unsubmitted`, only while it
     still has no job), so that collect answers that the stop closed it. The rows closed, as they are now. (PR #413
     review round 4, P2 — on main too, between the user's confirmation and the first collect.)"""
-    led = batch.ledger_if_any(app)
+    led = ledger_session.ledger_if_any(app)
     if led is None or not eids:
         return []
     closed = []

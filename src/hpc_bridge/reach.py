@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sys
 
-from . import batch
+from . import batch, ledger_session
 from .context import AppCtx
 from .ledger import LedgerError, NoLedgerHere
 from .models import EndpointStatus
@@ -28,7 +28,7 @@ def open_work(app: AppCtx) -> tuple[list[str], int]:
     named once — review round 1 of #403, when the swarms were also appended here). Never a compute block's reservation
     or the budget its yes opened: that is every session's own path, and an earlier server's block is for
     hpc_bridge.earlier to name. Returns the first page of names and how many there are in all. Raises LedgerError."""
-    batch.ledger_of(app)   # opening it is what raises: NoLedgerHere where no ledger can be kept
+    ledger_session.ledger_of(app)   # opening it is what raises: NoLedgerHere where no ledger can be kept
     listed = batch.listing(app, active_only=True, limit=batch.LIST_MAX, blocks=False)
     if listed.phase == "refused":
         raise LedgerError(listed.notice or listed.reason or "the ledger could not be read")

@@ -841,7 +841,7 @@ class Check:
     async def submit(self, which: str, command: str) -> dict[str, Any]:
         """One job through submit_job: the terms checked against the plan before the first yes (an envelope that
         holds both jobs, at most the plan's SU and MAX_JOBS jobs); recorded the moment hpc-bridge names it."""
-        from hpc_bridge import batch, core
+        from hpc_bridge import core, ledger_session
 
         p = self.plan
         if len(self.jobs) >= MAX_JOBS or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
@@ -871,7 +871,7 @@ class Check:
         rec["terms_problem"] = self._terms_problem(st.terms)
         if st.phase not in ("queued", "running") or st.job is None or not st.job.native_id:
             raise Failed(f"submit_job answered {st.phase} ({st.reason}): {_short(st.notice, 400)}")
-        box = batch.ledger_of(self.app).steward_box("job", st.job.job_id)
+        box = ledger_session.ledger_of(self.app).steward_box("job", st.job.job_id)
         rec["placement"] = {"mailbox": (box or {}).get("mailbox"), "why_none": (box or {}).get("why_none")}
         placed = f"a steward placed (mailbox {rec['placement']['mailbox']})" if rec["placement"]["mailbox"] else \
             f"NO steward placed ({rec['placement']['why_none']})"
@@ -938,10 +938,10 @@ class Check:
     async def closed(self, rec: dict[str, Any]) -> None:
         """The record's mailbox, closed by the sweep each status runs once the scheduler says the job ended; asked
         twice more (POLL_S apart) when the first status after the end did not close it."""
-        from hpc_bridge import batch
+        from hpc_bridge import ledger_session
 
         for _ in range(2):
-            box = batch.ledger_of(self.app).steward_box("job", rec["job_id"]) or {}
+            box = ledger_session.ledger_of(self.app).steward_box("job", rec["job_id"]) or {}
             if not box.get("mailbox") or box.get("closed_at") is not None:
                 return
             await asyncio.sleep(POLL_S)
@@ -973,9 +973,9 @@ class Check:
                  f"(elapsed {alloc.get('Elapsed', '?')})")
 
     def ledger_rows(self, rec: dict[str, Any]) -> None:
-        from hpc_bridge import batch
+        from hpc_bridge import ledger_session
 
-        led = batch.ledger_of(self.app)
+        led = ledger_session.ledger_of(self.app)
         rec["steward_box"] = led.steward_box("job", rec["job_id"])
         rec["stewards"] = led.stewards_of("job", rec["job_id"])
 
@@ -1018,7 +1018,7 @@ class Check:
         before the one yes — then its steward's placement, the block warm (at most QUEUE_WAIT_S from the yes), one
         command on it, its steward's `started` read and a live status() answer, and stop_endpoint (`stop_block`). A
         block with no steward placed says why and is stopped at once."""
-        from hpc_bridge import batch, bring_up, commands, stewards
+        from hpc_bridge import bring_up, commands, ledger_session, stewards
 
         p = self.plan
         if not p.block or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
@@ -1039,7 +1039,7 @@ class Check:
         st = await self.call(bring_up._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
         self._block_status(rec, st, "yes")
         self.step("block.yes", started, status=st.status, notice=st.notice, terms=rec["terms"])
-        led = batch.ledger_of(self.app)
+        led = ledger_session.ledger_of(self.app)
         uec = self.app.shapes["compute"].user_endpoint_config
         rec["ref"] = ref = f"{self.app.state.endpoint_id}/{uec.get('hpcb_block')}"
         box = led.steward_box("block", ref) or {}
@@ -1105,7 +1105,7 @@ class Check:
         whether the scheduler still lists the block's job, and the record's mailbox (the stop's own sweep closes it
         once `down`; one more sweep is asked when it did not). Never a job's cancel: a job of the check's still listed
         is kept by this stop (jobs="keep") — its cancel is by its own id."""
-        from hpc_bridge import batch, commands, exchange, stewards, stopping
+        from hpc_bridge import commands, exchange, ledger_session, stewards, stopping
 
         log: list[dict[str, Any]] = []
         inner = exchange.exchange_of(self.app)
@@ -1135,7 +1135,7 @@ class Check:
             rec["squeue_after_stop"] = (out.stdout or "").strip()
         ref = rec.get("ref")
         if ref:
-            led = batch.ledger_of(self.app)
+            led = ledger_session.ledger_of(self.app)
             box = led.steward_box("block", ref) or {}
             rec["closed_by"] = "the stop" if box.get("closed_at") is not None else None
             if box.get("mailbox") and box.get("closed_at") is None and rec["stopped_down"]:
@@ -1149,7 +1149,7 @@ class Check:
         """Every job submitted and not seen ended: cancelled by its own id through hpc-bridge, then followed (at most
         a minute) until the scheduler says it ended. A job the check's own ledger holds that it never got an answer
         for (a submit that timed out) is one of them: the state dir is the check's alone."""
-        from hpc_bridge import batch, core
+        from hpc_bridge import core, ledger_session
         from hpc_bridge.ledger import JOB_LIVE
 
         b = self.block
@@ -1161,7 +1161,7 @@ class Check:
                 self.say(f"  cleanup: stop_endpoint did not finish ({type(exc).__name__})")
         try:
             known = {r.get("job_id") for r in self.jobs.values()}
-            for j in batch.ledger_of(self.app).jobs(states=JOB_LIVE):
+            for j in ledger_session.ledger_of(self.app).jobs(states=JOB_LIVE):
                 if j["id"] not in known:
                     self.jobs[f"unanswered-{len(self.jobs) + 1}"] = {
                         "which": "unanswered", "job_id": j["id"], "native_id": j.get("native_id"), "statuses": [],
@@ -1391,7 +1391,7 @@ class FacilityCheck(Check):
         """One session block through ensure_endpoint_up: its terms checked against the plan before the yes; its
         steward key and mailbox; warm; its lay-down task answered; its steward's `started` read (the first block on a
         facility home waits for the install); one command on it; a live status() answer; then the stop."""
-        from hpc_bridge import batch, bring_up, commands, earlier, stewards
+        from hpc_bridge import bring_up, commands, earlier, ledger_session, stewards
 
         p = self.plan
         if len(self.blocks) >= p.blocks or p.cores > MAX_CORES or p.walltime_s > MAX_WALLTIME_S:
@@ -1422,7 +1422,7 @@ class FacilityCheck(Check):
         st = await self.call(bring_up._ensure_endpoint_up(self.app, confirm_spend=True, **kw), "ensure_endpoint_up (yes)")
         self._block_status(rec, st, "yes")
         self.step(f"{rec['which']}.yes", started, status=st.status, notice=st.notice, terms=rec["terms"])
-        led = batch.ledger_of(self.app)
+        led = ledger_session.ledger_of(self.app)
         eid = str(self.app.state.endpoint_id)
         uec = self.app.shapes["compute"].user_endpoint_config
         rec["ref"] = ref = stewards.facility_ref(self.app, eid, uec)
@@ -1516,7 +1516,7 @@ class FacilityCheck(Check):
     async def stop_facility_block(self, rec: dict[str, Any]) -> None:
         """stop_endpoint, with the steward `end()` answers it gets recorded (`EndRecorder`): on a facility endpoint it
         drains, then sends `end()` to the block's current steward; its answer stays `draining`."""
-        from hpc_bridge import batch, exchange, stopping
+        from hpc_bridge import exchange, ledger_session, stopping
 
         log: list[dict[str, Any]] = []
         inner = exchange.exchange_of(self.app)
@@ -1538,7 +1538,7 @@ class FacilityCheck(Check):
         self.say(f"  +{self.t():.0f}s stop_endpoint: {st.status}; its steward's end(): {said or 'not sent'} — "
                  f"{_short(st.notice, 240)}")
         if rec.get("ref"):
-            led = batch.ledger_of(self.app)
+            led = ledger_session.ledger_of(self.app)
             rec["steward_box"] = led.steward_box("block", rec["ref"])
             rec["heard"] = led.stewards_of("block", rec["ref"])
 
@@ -1546,7 +1546,7 @@ class FacilityCheck(Check):
         """A campaign pool on the facility endpoint: its terms checked against the plan before the yes (an envelope
         whose cap is the plan's bound and whose max_jobs counts every block of the run), one row, its pool block's
         steward heard, then cancel(<it>, 'abort') through its stewards — again once drained."""
-        from hpc_bridge import batch, core, exchange, stewards
+        from hpc_bridge import core, exchange, ledger_session, stewards
 
         p = self.plan
         spec = {"max_blocks": 1, "walltime": p.pool_walltime, "task_walltime_s": POOL_TASK_S, "partition": p.partition,
@@ -1572,7 +1572,7 @@ class FacilityCheck(Check):
             raise Failed(f"pool: open_campaign answered {res.phase} ({res.reason}): {_short(res.notice, 300)}")
         rec["campaign_id"] = cid = res.campaign.campaign_id
         rec["confirmed_at"] = time.time()
-        box = batch.ledger_of(self.app).steward_box("campaign", cid) or {}
+        box = ledger_session.ledger_of(self.app).steward_box("campaign", cid) or {}
         rec["placement"] = {"mailbox": box.get("mailbox"), "why_none": box.get("why_none")}
         self.say(f"  +{self.t():.0f}s pool {cid}: " + (f"a steward in its blocks (mailbox {box['mailbox']})"
                                                       if box.get("mailbox") else f"NO steward ({box.get('why_none')})"))
@@ -1586,11 +1586,11 @@ class FacilityCheck(Check):
         while box.get("mailbox") and time.monotonic() < heard_by:
             st = await self.call(core._status(self.app, cid), "status (campaign)")
             await stewards.read(self.app, "campaign", cid, budget_s=stewards.READ_S)
-            heard = [r for r in batch.ledger_of(self.app).stewards_of("campaign", cid) if r.get("started_at")]
+            heard = [r for r in ledger_session.ledger_of(self.app).stewards_of("campaign", cid) if r.get("started_at")]
             if heard and (st.counts is None or not (st.counts.in_flight or st.counts.backlog)):
                 break
             await asyncio.sleep(POLL_S)
-        rec["heard"] = batch.ledger_of(self.app).stewards_of("campaign", cid)
+        rec["heard"] = ledger_session.ledger_of(self.app).stewards_of("campaign", cid)
         if earlier_job and b.batch_id:   # the row's own read of block 1's job (its tail): the scheduler's truth
             row = await self.call(core._status(self.app, b.batch_id), "status (the pool's row)")
             tail = "\n".join(r.tail for r in getattr(row, "results", None) or [])

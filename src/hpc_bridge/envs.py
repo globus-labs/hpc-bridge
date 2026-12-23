@@ -1624,6 +1624,15 @@ def info_from_record(rec: dict[str, Any] | None) -> EnvInfo | None:
         return None
 
 
+def record_of(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The env a ledger row (a batch or a job) was recorded with (`record`), or None."""
+    try:
+        rec = json.loads(row.get("env") or "null")
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) and rec.get("key") else None
+
+
 def info_of_record(app: AppCtx | None, rec: dict[str, Any] | None) -> EnvInfo | None:
     """The env as its record says, its state as this server knows it — building while it is rebuilt, failed when its
     rebuild failed (review S11): a status never says `ready` for an env that is not."""

@@ -23,6 +23,7 @@ from . import (
     earlier,
     footprint,
     governance,
+    ledger_session,
     live_work,
     resources,
     sched_channel,
@@ -246,7 +247,7 @@ def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> End
 
 
 def _swarm_native(app: AppCtx, row: dict) -> str | None:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
     return str(j["native_id"]) if j and j.get("native_id") else None
 
@@ -340,7 +341,7 @@ def _submit_undecided(row: dict) -> str:
 
 def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],
                   short: list[dict] | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
 
     def named(rows: list[dict]) -> list:   # these swarms, and any the answer already names (a refusal's not reached)
         ids = {r["id"] for r in rows}
@@ -519,7 +520,7 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
     jobs="cancel" for another facility's job, or any on a facility endpoint, and its answer looped on "again until
     down"): the rest is named in the question and after the stop, with how each ends. Its reads take from the stop's
     one `deadline`."""
-    if batch.ledger_if_any(app) is None:
+    if ledger_session.ledger_if_any(app) is None:
         return None
 
     def room(cap: float) -> float:
@@ -1902,7 +1903,7 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
             f"teardown was under way), and endpoint {now or 'nothing'} is bound now (a connect_facility meanwhile), "
             "which no question asked about. Call teardown_endpoint again: it asks first."))
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
-    rows = [batch.ledger_of(app).swarm(r["id"]) or r for r in act.short]
+    rows = [ledger_session.ledger_of(app).swarm(r["id"]) or r for r in act.short]
     short = (" " + _short_swarms(rows, act.agent, "the re-bind came before its end") if rows else "")
     return EndpointStatus(status="up", endpoint_id=act.eid, spend_stopped=False,
                           **sched_jobs.session_block(app, act.eid), swarms=[swarm_sched.info_of(r) for r in rows],
@@ -1987,7 +1988,7 @@ def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
     if app.ledger is None and not (_state_dir() / "ledger.sqlite3").exists():
         return False, None
     try:
-        batch.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
+        ledger_session.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
         governance.close_admission(app)
     except NoLedgerHere:
         return False, None

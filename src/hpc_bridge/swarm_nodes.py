@@ -24,7 +24,7 @@ import shlex
 import time
 from typing import Any, Literal, NamedTuple
 
-from . import batch, governance, live_work, meter, node_install, sched_channel, sched_jobs, scheduler_ops
+from . import governance, ledger_session, live_work, meter, node_install, sched_channel, sched_jobs, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
@@ -961,7 +961,7 @@ async def tick(app: AppCtx) -> None:
     leases, keep the account, and apply the deadline and the coordinator-gone rule; end what is owed."""
     led = _led(app)
     now = _now()
-    me = batch.owner_of(app)
+    me = ledger_session.owner_of(app)
     for row in led.swarms(states=("open", "closing")):
         if not row.get("job_id"):
             continue
@@ -1288,11 +1288,11 @@ async def reconcile(app: AppCtx) -> None:
     """When the loop starts (any swarm call, a bind): every swarm on any facility whose owner is gone is taken over —
     one past its deadline drained from then (D15: its job ends by the drain's steps), a live one's counterparts asked
     at once (bounded) and adopted. No ledger: nothing to take over."""
-    led = batch.ledger_if_any(app)
+    led = ledger_session.ledger_if_any(app)
     if led is None:
         return
     now = _now()
-    me = batch.owner_of(app)
+    me = ledger_session.owner_of(app)
     for row in led.swarms(states=("open", "closing")):
         if not row.get("job_id") or not led.take_swarm(row["id"], me, now=now, stale_s=STALE_S):
             continue

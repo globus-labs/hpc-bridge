@@ -570,7 +570,7 @@ async def test_a_size_on_a_template_unread_for_want_of_a_login_asks_for_the_logi
 async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
     """With the login gone mid-run, the batch loop's own next-block ensure and block check would reach Globus; a login
     armed from there opens a browser with nobody asking. The tick pauses the batch instead, saying how to go on."""
-    from hpc_bridge import batch, login_gate
+    from hpc_bridge import batch, ledger_session, login_gate
     from tests.test_batch_phase1 import _batch_app
     from tests.test_batch_phase1 import _start as _start_batch
 
@@ -586,7 +586,7 @@ async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
     app.login_flow = _flow(_Store(present=False))
     await batch._tick(app, out.batch_id, app.batches[out.batch_id])   # the background loop's tick: no deadline
     assert armed == []
-    b = batch.ledger_of(app).batch(out.batch_id)
+    b = ledger_session.ledger_of(app).batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "authenticate()" in b["pause_reason"], b
 
 

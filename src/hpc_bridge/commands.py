@@ -17,6 +17,7 @@ from . import (
     earlier,
     envs,
     footprint,
+    ledger_session,
     login_gate,
     sched_channel,
     sched_jobs,
@@ -469,7 +470,7 @@ async def _dispatch_counted(
                                          from_start=rt.block.scheduler_start is not None,
                                          kills=getattr(runner, "kills_at_ceiling", True)), sub, shape)
                     gid = getattr(fut, "task_id", None)
-                    if isinstance(gid, str) and batch.is_task_uuid(gid):
+                    if isinstance(gid, str) and ledger_session.is_task_uuid(gid):
                         out.globus_task_id = gid
                         batch.record_interactive(app, gid, shape=shape, session_id=session_id,
                                                  result_key=result_key, handle=task_id)
@@ -884,7 +885,7 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
     notice says so and what, for its shape, can abandon it. A client-cancelled login-shape command whose stop is still
     on its way is read only once the stop has its verdict (within the stop's own bound: `_stop_verdict_first`)."""
     wait = max(0.0, min(wait, 600.0))  # a bounded courtesy wait; never an unbounded tool hang
-    if task_id not in app.tasks and batch.is_task_uuid(task_id):
+    if task_id not in app.tasks and ledger_session.is_task_uuid(task_id):
         # a Globus task id: the live handle that carries it, else a batch row or an interactive task in the ledger —
         # which a new server answers too (batch phase 1)
         handle_id = next((tid for tid, h in app.tasks.items() if getattr(h.future, "task_id", None) == task_id), None)

@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, commands, earlier, sched_jobs, scheduler_ops, server, swarm_sched, warmth
+from hpc_bridge import commands, earlier, ledger_session, sched_jobs, scheduler_ops, server, swarm_sched, warmth
 from hpc_bridge import pool as poolmode
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
@@ -226,7 +226,7 @@ async def test_red_d_a_cancel_cut_short_names_the_jobs_no_cancel_here_reaches(wo
     _running(world)
     other = Ledger.open().add_envelope("env-feedfacefeed", facility="elsewhere", account=None, unit="node-hours",
                                        cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
-                                       owner=batch.owner_of(app), endpoint_id=OTHER)
+                                       owner=ledger_session.owner_of(app), endpoint_id=OTHER)
     _a_job(app, other, "777", jid=JID2)
     monkeypatch.setattr("hpc_bridge.stopping.STOP_PRE_S", 2.0)
     monkeypatch.setattr("hpc_bridge.stopping.STOP_JOBS_S", 2.0)

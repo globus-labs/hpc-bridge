@@ -520,14 +520,14 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
     # review round 2 (N2): the run was let go with its rows' counts still up, and nothing here ticks it again — after a
     # reap they read as earlier work for good, and D9's clock never ended. Its rows still out are the ledger's, which the
     # lease holder collects.
-    from hpc_bridge import batch, ledger
+    from hpc_bridge import batch, ledger, ledger_session
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, rt, runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=6)
     assert rt.batch_inflight > 0 and rt.block.rows == rt.batch_inflight
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     if lost_at == "heartbeat":
         monkeypatch.setattr(type(led), "heartbeat", lambda self, *a, **k: False)
         await batch.tick(app, out.batch_id)
@@ -557,13 +557,13 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
 async def _let_go_world(monkeypatch):
     """A confirmed batch block runs two rows, and another server takes the batch's lease: this one lets the run go
     (batch._let_go) with both rows still running on the endpoint. Returns (app, rt, runner)."""
-    from hpc_bridge import batch
+    from hpc_bridge import batch, ledger_session
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, rt, runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
-    monkeypatch.setattr(type(batch.ledger_of(app)), "heartbeat", lambda self, *a, **k: False)
+    monkeypatch.setattr(type(ledger_session.ledger_of(app)), "heartbeat", lambda self, *a, **k: False)
     await batch.tick(app, out.batch_id)
     monkeypatch.undo()
     assert out.batch_id not in app.batches and rt.batch_inflight == 0
@@ -577,7 +577,7 @@ async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monk
     # until they end. Review round 4 (N8): round 3 also ended them at a guessed bound (walltime + hold margin from the
     # let-go), which a row queued behind a relaunch passes while it still runs. They end on evidence only: their own
     # future, or the ledger's row settled by the server that holds the batch now.
-    from hpc_bridge import batch, ledger
+    from hpc_bridge import ledger, ledger_session
 
     app, rt, runner = await _let_go_world(monkeypatch)
     async with app.lock:
@@ -589,7 +589,7 @@ async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monk
     app.state = dataclasses.replace(app.state, endpoint_id="another-eid")   # bound elsewhere: they run there, not here
     assert not warmth._earlier_block_work(app, "compute", rt)
     app.state = dataclasses.replace(app.state, endpoint_id="fake-eid")
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     (bid,) = {t["batch_id"] for t in led._con.execute("select batch_id from task").fetchall()}
     first, second = led.tasks(bid, states=ledger.HOLDING)
     led._con.execute("update task set attempt = attempt + 1 where batch_id = ? and idx = ?",   # the holder sent it
