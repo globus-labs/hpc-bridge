@@ -2518,7 +2518,7 @@ async def _pull(app: AppCtx, q: Queue) -> None:
     if not known or not _due(q.last_recover):
         return
     before, q.last_recover = q.last_recover, _now()
-    found = await q.backend.recover(app, q, known, (), frozenset())
+    found = await q.backend.recover(app, q, known, (), frozenset)   # no group, so nothing recorded to tell apart
     if found is None:   # nothing to ask with yet: the next pass tries again
         q.last_recover = before
         return
@@ -2556,7 +2556,10 @@ async def _reconcile(app: AppCtx, q: Queue) -> None:
     if not rows or not groups or not now:
         return
     before, q.last_unsent = q.last_unsent, _now()
-    recorded = frozenset(str(t["task_id"]) for b in _batches(led, q) for t in led.tasks(b["id"]) if t.get("task_id"))
+
+    def recorded() -> frozenset[str]:
+        return frozenset(str(t["task_id"]) for b in _batches(led, q) for t in led.tasks(b["id"]) if t.get("task_id"))
+
     found = await q.backend.recover(app, q, {}, groups, recorded)
     if found is None:
         q.last_unsent = before

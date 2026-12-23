@@ -372,9 +372,10 @@ class RowBackend(Protocol):
         ...
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
-                      recorded: frozenset[str]) -> Recovered | None:
+                      recorded: Callable[[], frozenset[str]]) -> Recovered | None:
         """Tasks this process holds no handle for: by the service's ids (`known`: id -> key), then those in the queue's
-        task `groups` whose id is not `recorded`. Only reads. None: it had nothing to look with, and asked nothing."""
+        task `groups` whose id is not `recorded` — asked once the groups are listed, since a call of the user's may
+        record one meanwhile. Only reads. None: it had nothing to look with, and asked nothing."""
         ...
 
     def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:

@@ -29,7 +29,7 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -551,7 +551,7 @@ class SessionBlock:
         live_work.retire_all(app, self.rt, why)
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
-                      recorded: frozenset[str]) -> Recovered | None:
+                      recorded: Callable[[], frozenset[str]]) -> Recovered | None:
         client = globus_tasks.lookup_client(app, self.runner)
         if client is None:
             return None

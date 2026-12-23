@@ -191,3 +191,26 @@ async def test_a_row_says_why_it_ended_whichever_record_it_is_on(world, said, st
     for led, bid in ((world.app.ledger, in_campaign.batch_id), (app.ledger, alone.batch_id)):
         [t] = led.tasks(bid)
         assert (t["state"], t["settled_by"]) == (state, by), (bid, t["evidence"])
+
+
+# ---- tasks found by their task group ---------------------------------------------------------------------------------
+
+async def test_a_task_recorded_while_its_group_is_listed_is_not_a_stray():
+    """The ids on the record are read once the groups are listed: a call of the user's may record a send of this
+    process's while the service answers, and that task is no dead server's."""
+    from hpc_bridge import globus_tasks
+    from hpc_bridge.pool_backend import Answer, Queue
+
+    recorded = {"task-old"}
+
+    class _Service:
+        class v2:
+            @staticmethod
+            def get_task_group(group):
+                recorded.add("task-new")   # noted by the user's cancel, beside this read
+                return {"tasks": [{"id": "task-old"}, {"id": "task-new"}]}
+
+    client = SimpleNamespace(_compute_web_client=_Service)   # any pull of a task would raise: nothing is a stray
+    found = await globus_tasks.recover(client, "campaign x", Queue("camp-000000000000", None), {}, ["group-1"],
+                                       lambda: frozenset(recorded), read=lambda r: Answer(), names_its_rows=bool)
+    assert found.complete and not found.strays and not found.failed, found

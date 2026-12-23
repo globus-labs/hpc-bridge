@@ -11,7 +11,7 @@ comes back and is found again the same way on both:
 from __future__ import annotations
 
 import sys
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, ClassVar
 
 from . import globus_tasks, pool_terms, row_engine, stewards
@@ -112,7 +112,7 @@ class PoolTasks(RowBackend):
         pass
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
-                      recorded: frozenset[str]) -> Recovered | None:
+                      recorded: Callable[[], frozenset[str]]) -> Recovered | None:
         who = f"campaign {q.id}"
         client = globus_tasks.reading_client(app, self._runner(app), who)
         if client is None:
