@@ -11,6 +11,7 @@ The user's decisions of 2026-12-22, one section each:
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 import threading
@@ -20,6 +21,7 @@ import pytest
 
 from hpc_bridge import batch, earlier, governance, server, spend_view, warmth
 from hpc_bridge.agents import Agent
+from hpc_bridge.context import SeenPilots
 from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
 from hpc_bridge.models import EndpointStatus
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
@@ -100,6 +102,15 @@ async def test_a_job_still_asks_for_a_budget_of_its_own_beside_the_blocks(world)
     assert out.envelope.envelope_id != _rows(world.app)[0]["envelope_id"], out.envelope
 
 
+async def test_the_listing_tells_the_blocks_budget_from_the_jobs_envelope(world):  # noqa: F811
+    await _block(world.app)
+    jobs = (await _confirmed(world.app, envelope={"cap": 10})).envelope.envelope_id
+    listed = {e.id: e for e in (await server._status(world.app)).entries if e.kind == "envelope"}
+    blocks = listed.pop(_rows(world.app)[0]["envelope_id"])
+    assert (listed[jobs].facility, listed[jobs].state) == (blocks.facility, blocks.state) and len(listed) == 1, listed
+    assert "compute blocks" in (blocks.command or "") and listed[jobs].command is None, (blocks, listed)
+
+
 async def test_no_ledger_no_budget_and_the_block_still_starts(world, monkeypatch):  # noqa: F811
     """The state dir cannot hold a ledger (a network filesystem) and no ceiling is set: the block's own yes is enough,
     as it always was, and its hours are the in-memory clock's."""
@@ -173,6 +184,19 @@ async def test_the_ceiling_bounds_what_a_block_can_add(world, monkeypatch):  # n
     assert [(e["state"], e["cap"]) for e in _envelopes(world.app)] == [("open", 4.2)] and _rows(world.app) == []
 
 
+async def test_the_question_gives_the_ceilings_room_on_every_account_the_yes_is_held_to(world, monkeypatch):  # noqa: F811
+    """The block goes into a budget for two accounts, and the ceiling is short on the other one: the question's figures
+    are the refusal's (they had left room for the block)."""
+    monkeypatch.setenv(CEILING, "9")
+    app = world.app
+    await _confirmed(app, account="other", envelope={"cap": 4.2})
+    await _confirmed(app, account="hpcb", envelope={"cap": 4.2, "accounts": ["hpcb", "other"]})
+    asked, out = await _block(app, yes=False, account="hpcb"), await _block(app, account="hpcb")
+    assert (asked.status, out.reason) == ("needs_confirmation", "envelope_ceiling"), (asked, out)
+    why = out.notice.removeprefix("Refused: ").removesuffix(" Nothing was started.")
+    assert why in asked.notice, (asked.notice, out.notice)
+
+
 def test_two_servers_blocks_at_once_never_pass_the_ceiling_together(tmp_path):
     """The ceiling is checked in the transaction that raises the cap: of eight sessions' blocks at once, each fitting
     alone, only as many are admitted as fit together."""
@@ -215,18 +239,24 @@ async def test_a_block_the_scheduler_refuses_takes_back_what_its_yes_added(world
     assert _rows(app)[0]["state"] == "refused" and _envelopes(app)[0]["cap"] == pytest.approx(before)
 
 
-async def _idled_out(world, *, ran_s: int = 900) -> str:  # noqa: F811
-    """The session's block, its job read running, then idle-released after `ran_s` with nobody looking for 3 hours."""
+def _running(world, *, ran_s: int = 900) -> str:  # noqa: F811
+    """The session's block's job, running, a worker's answer having named it."""
     app = world.app
     uep = f"/home/u/.globus_compute/uep.{app.state.endpoint_id}.0123/submit_scripts"
     job = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=ran_s, timelimit_min=60, billing=4,
                               stdout=f"{uep}/parsl.slurm.1.submit.stdout")
     rt, now = app.shapes["compute"], time.monotonic()
     rt.block.job, rt.block.since, rt.block.warm_confirmed_at, rt.warm_since = job, now, now, now
+    return job
+
+
+async def _idled_out(world, *, ran_s: int = 900) -> str:  # noqa: F811
+    """The session's block, its job read running, then idle-released after `ran_s` with nobody looking for 3 hours."""
+    app, job = world.app, _running(world, ran_s=ran_s)
     spend_view.write_clocks(app)
     await governance.tick(app)
     world.sched.set(job, state="COMPLETED", elapsed=ran_s)
-    _age(rt, 3 * 3600)
+    _age(app.shapes["compute"], 3 * 3600)
     return job
 
 
@@ -625,6 +655,144 @@ async def test_a_block_is_not_held_up_by_a_campaigns_budget_past_its_deadline(tm
     up = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, **kw)
     assert up.status in ("up", "provisioning"), up
     assert led.envelope(out.envelope.envelope_id)["state"] in ("draining", "closed")
+
+
+@pytest.mark.parametrize("ceiling", [None, "9"])
+@pytest.mark.parametrize("passes", ["before the question", "before the yes", "while the yes reads"])
+async def test_a_yes_never_meets_a_jobs_budget_past_its_deadline(passes, ceiling, world, monkeypatch):  # noqa: F811
+    """Whenever that budget's deadline passes, the block's yes starts the block, in a budget of its own. What is left
+    under the passed budget's cap is no longer anyone's to spend: the ceiling counts only what its job holds."""
+    from hpc_bridge import sched_channel
+
+    if ceiling is not None:
+        monkeypatch.setenv(CEILING, ceiling)
+    app = world.app
+    eid = (await _confirmed(app, envelope={"cap": 8})).envelope.envelope_id    # its job holds 4.2
+    led, login = batch.ledger_of(app), sched_channel._login
+
+    def runs_out(in_s: float) -> float:
+        led.update_envelope(eid, deadline=(at := time.time() + in_s))
+        return at
+
+    if passes == "before the question":
+        runs_out(-1)
+    asked = await _block(app, yes=False)
+    assert asked.status == "needs_confirmation", asked
+    if passes == "before the question":
+        assert asked.envelope.state == "proposed" and CEILING not in asked.notice, asked
+    else:
+        assert asked.envelope.envelope_id == eid, asked
+    if passes == "before the yes":
+        runs_out(-1)
+    elif passes == "while the yes reads":
+        at = runs_out(1.0)
+
+        async def slow(*a, **k):
+            await asyncio.sleep(max(0.0, at + 0.01 - time.time()))
+            return await login(*a, **k)
+
+        monkeypatch.setattr(sched_channel, "_login", slow)
+    up = await _block(app)
+    assert up.status == "up", up
+    [row] = _rows(app)
+    assert row["envelope_id"] != eid and governance.is_block_budget(led.envelope(row["envelope_id"])), row
+
+
+async def test_a_block_budget_nothing_fits_beside_is_closed_by_the_step_its_answers_name(world, monkeypatch):  # noqa: F811
+    """What the budget holds cannot be read as a figure, so it admits no block and leaves a job no room under the
+    ceiling. No answer sends the user to a cancel of it, which refuses a block's budget: they name the stop."""
+    from hpc_bridge import sched_jobs
+
+    monkeypatch.setenv(CEILING, "100")
+    app = world.app
+    await _block(app)
+    await _idled_out(world, ran_s=600)
+    led, [row] = batch.ledger_of(app), _rows(app)
+    led.update_job(row["id"], meter_source="sacct", charged=float("inf"), state="ended")
+    asked, yes, job = await _block(app, yes=False), await _block(app), await _submit(app, envelope={"cap": 9})
+    assert (asked.status, yes.status) == ("needs_confirmation", "needs_confirmation") and len(_rows(app)) == 1, yes
+    assert (job.phase, job.reason) == ("refused", "envelope_ceiling"), job
+    assert (await sched_jobs.cancel(app, row["envelope_id"], "drain")).status == "refused"
+    for notice in (asked.notice, yes.notice, job.notice):
+        assert row["envelope_id"] not in " ".join(re.findall(r"cancel\([^)]*\)", notice)), notice
+        assert "stop_endpoint" in notice, notice
+    await server._stop_endpoint(app)
+    assert led.envelope(row["envelope_id"])["state"] == "closed"
+    assert (await _submit(app, envelope={"cap": 9})).phase == "needs_confirmation"
+    assert (await _block(app)).status == "up"
+
+
+def _counted_against_the_ceiling(app) -> float:
+    led = batch.ledger_of(app)
+    return sum(led.ceiling_share(e) for e in _envelopes(app) if e["state"] != "closed")
+
+
+@pytest.mark.parametrize("named_by", ["a worker", "a probe"])
+async def test_a_job_proposed_beside_a_block_no_reading_has_met_counts_the_job_alone(
+        named_by, world, monkeypatch):  # noqa: F811
+    """The block's own budget holds it from its yes on, so a job beside it is asked for, and let in, under a ceiling
+    with room for the two."""
+    monkeypatch.setenv(CEILING, "9")                                      # 4.2 for the block and 4.2 for the job
+    app = world.app
+    await _block(app)
+    job, rt = _running(world), app.shapes["compute"]
+    if named_by == "a probe":                                             # it starts: no worker has answered on it
+        rt.block.job, rt.block.warm_confirmed_at = None, None
+        rt.pilots = SeenPilots(jobs=((job, "R", "None", "RUNNING"),), at=time.monotonic(), subject=job, exact=True)
+    asked = await _submit(app)
+    assert asked.phase == "needs_confirmation" and asked.envelope.unledgered == [], asked
+    assert asked.envelope.cap == pytest.approx(4.2), asked.envelope
+    await _confirmed(app)
+    assert _rows(app)[0]["native_id"] == job and _counted_against_the_ceiling(app) == pytest.approx(8.4)
+
+
+async def test_a_job_is_still_asked_about_while_the_blocks_row_cannot_be_written(world, monkeypatch):  # noqa: F811
+    """Another process holds the ledger's write lock: the block is counted twice in the question, never left out."""
+    await _block(world.app)
+    job = _running(world)
+    monkeypatch.setattr(Ledger, "update_job", _cannot_write)
+    asked = await _submit(world.app)
+    assert asked.phase == "needs_confirmation" and [u.native_id for u in asked.envelope.unledgered] == [job], asked
+
+
+@pytest.mark.parametrize("jobs_budget", ["open already", "asked for later"])
+async def test_a_block_that_outlives_its_budgets_deadline_is_counted_there_until_it_ends(
+        jobs_budget, world, monkeypatch):  # noqa: F811
+    """A block runs on past its budget's deadline, and that budget goes on holding it: a jobs' budget counts it only
+    once its row there is settled."""
+    monkeypatch.setenv(CEILING, "9")
+    app, led = world.app, batch.ledger_of(world.app)
+    await _block(app)
+    job, [row] = _running(world), _rows(app)
+    await governance.tick(app)
+    jobs = (await _confirmed(app)).envelope.envelope_id if jobs_budget == "open already" else None
+    led.update_envelope(row["envelope_id"], deadline=time.time() - 1)
+    await governance.tick(app)
+    assert led.envelope(row["envelope_id"])["state"] == "draining"
+    if jobs is None:
+        jobs = (await _confirmed(app)).envelope.envelope_id
+    await governance.tick(app)
+
+    def unledgered() -> list[str]:
+        return [u["native_id"] for u in json.loads(led.envelope(jobs)["unledgered"] or "[]")]
+
+    assert unledgered() == [] and _counted_against_the_ceiling(app) == pytest.approx(8.4, abs=0.01)
+    world.sched.set(job, state="COMPLETED", elapsed=1800)
+    await governance.tick(app)
+    assert led.envelope(row["envelope_id"])["state"] == "closed" and unledgered() == [job], _envelopes(app)
+
+
+async def test_a_block_that_outlives_its_budget_is_counted_by_another_sessions_jobs(world):  # noqa: F811
+    from tests.test_batch_phase2a import _new_session
+
+    app = world.app
+    await _block(app)
+    job, [row] = _running(world), _rows(app)
+    await governance.tick(app)
+    batch.ledger_of(app).update_envelope(row["envelope_id"], deadline=time.time() - 1)
+    await governance.tick(app)
+    asked = await _submit(_new_session(world, owner_gone=False))
+    assert [u.native_id for u in asked.envelope.unledgered] == [job], asked.envelope
 
 
 @pytest.mark.parametrize("budgets_endpoint", ["this", "none yet", "an earlier one"])

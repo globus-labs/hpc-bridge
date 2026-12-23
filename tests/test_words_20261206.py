@@ -457,14 +457,21 @@ async def test_a_block_over_the_envelopes_max_jobs_names_how_to_close_it(tmp_pat
     assert seen.get("confirm") is True, seen
 
 
-async def test_a_block_past_the_envelopes_deadline_names_how_to_go_on(tmp_path, monkeypatch):
-    import time
-
+async def test_a_block_whose_envelope_is_closed_while_it_is_read_names_how_to_go_on(tmp_path, monkeypatch):
+    """The user closed the budget between the choice and the reservation: the block asks again. (One whose deadline
+    passed is chosen again on the same yes: test_block_budget.)"""
+    from hpc_bridge import sched_channel
     from tests.test_batch_phase2a_r1 import _capture_provision
 
     w = _sliced_world(tmp_path)
     first = await _confirmed(w.app, command="sleep 3600", envelope={"cap": 100})
-    Ledger.open().update_envelope(first.envelope.envelope_id, deadline=time.time() - 1)   # its deadline passed
+    login = sched_channel._login
+
+    async def closed_meanwhile(*a, **k):
+        Ledger.open().update_envelope(first.envelope.envelope_id, state="draining", close_reason="cancel")
+        return await login(*a, **k)
+
+    monkeypatch.setattr(sched_channel, "_login", closed_meanwhile)
     st = await _block(w.app)
     assert st.status == "needs_confirmation" and st.reason == "envelope_limit", st
     assert "admits nothing more" in (st.notice or ""), st.notice

@@ -1097,8 +1097,10 @@ class LedgerEntry(BaseModel):
     """One record of the ledger, as status() with no id lists it — read from the ledger alone (nothing is ticked or
     collected). `counts`: a batch's rows (done, failed, cancelled, in_flight), a job's array tasks by state, a swarm's
     nodes by state (starting, free, assigned, draining, lost, ended). An envelope's `spent` / `committed` / `cap` are
-    its meter's last reading. `stale`: why an ACTIVE record looks abandoned (its server gone, its block's config
-    retired, its last reading old) — status(id) or cancel(id) acts on it."""
+    its meter's last reading. `command`: a record's command or what it is made of, in a few words; an envelope has one
+    when it is the budget of a session's compute blocks, and none when jobs and campaigns run in it. `stale`: why an
+    ACTIVE record looks abandoned (its server gone, its block's config retired, its last reading old) — status(id) or
+    cancel(id) acts on it."""
 
     id: str
     kind: Literal["batch", "job", "envelope", "campaign", "swarm"]

@@ -93,7 +93,7 @@ The rule in one line: **an envelope admits a reservation only on the kind of yes
 
 ## 5. What changes for a user and for an agent
 
-**For a user, little.** A compute block asks the same question in the same words, plus at most one clause: "this opens your session's budget at X" or "adds X to it". `status()` shows one budget per facility and account, with its two numbers. `session_spend` keeps its name and meaning. `stop_endpoint` does what it does today. Every figure says where it came from.
+**For a user, little.** A compute block asks the same question in the same words, plus at most one clause: "this opens your session's budget at X" or "adds X to it". A session can hold a budget for its compute blocks beside an envelope for its jobs and campaigns, on one facility and account. `status()` shows each with its two numbers, and says which is the blocks'. Both count against `HPC_BRIDGE_ENVELOPE_MAX`, and one block is counted in one of them only. `session_spend` keeps its name and meaning. `stop_endpoint` does what it does today. Every figure says where it came from.
 
 **For an agent, almost nothing.** The single-agent path gets no new tool and no new argument. A block's answer carries `envelope`, as a job's does. A block that doesn't fit gets the reasons blocks inside an envelope already get (`envelope_exhausted`, `envelope_limit`, `envelope_unit`). The skill changes by one line at most. Swarms and fleets stay opt-in reach (`HPC_BRIDGE_REACH`).
 
@@ -123,7 +123,7 @@ Each step is shippable alone, tested hermetically and on the fake cluster. No st
 > [!note] Ratified 2026-12-21: D1 = A, D2 = B, D3 = B, D4 = A; D5 moot (the handoff is gone); D6 sequenced — steps 1–3 in consolidation Stage 4, steps 4–5 in its Stage 8 ([[Consolidation blueprint 2026-12]] Part 2, item 5).
 
 > [!note] After Stage 4
-> - **G2, decided 2026-12-22 (the user): a `draining` envelope counts what it holds against `HPC_BRIDGE_ENVELOPE_MAX`, not its cap** (`ledger.ceiling_share`; Jobs-mode drains too). An envelope whose deadline passes while its compute block runs stays `draining` (`governance.keeps_open`) for the rest of the block's life; it admits nothing more and never reopens, so the rest of its cap is never spent, and it must not refuse the blocks step 4 opens envelopes for. An open or exhausted one still counts its cap (or what it holds, when more); a stored cap that is not a finite number still fails closed, in any state.
+> - **G2, decided 2026-12-22 (the user): a `draining` envelope counts what it holds against `HPC_BRIDGE_ENVELOPE_MAX`, not its cap** (`ledger.ceiling_share`; Jobs-mode drains too). An envelope whose deadline passes while its compute block runs stays `draining` (`governance.keeps_open`) for the rest of the block's life; it admits nothing more and never reopens, so the rest of its cap is never spent, and it must not refuse the blocks step 4 opens envelopes for. An open or exhausted one still counts its cap (or what it holds, when more) until its deadline, and then what it holds; a stored cap that is not a finite number still fails closed, in any state.
 > - *Logged, not changed (n1):* a running PBS job's start comes from its `stime` only on a read whose times are shown true (`meter.SchedView.verified`, which every running job of the user's decides); a verified read and then an unverified one move its billed figure from its clock back to the lagging used walltime — never below the reading, and what the base said.
 
 - **D1. What a compute block's yes opens when no envelope is open.**
