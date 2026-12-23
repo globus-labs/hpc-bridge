@@ -606,8 +606,8 @@ async def test_a_refused_credential_never_ends_the_node_and_a_newer_one_brings_i
 
 @pytest.mark.slow
 async def test_what_was_sent_to_a_refused_node_waits_in_its_mailbox_for_it(tmp_path):
-    """The refused run never closes its mailbox (Academy's default for an error), so the same agent runs again in it:
-    a call made meanwhile is answered once it is back. Here only its listen is refused, so a close would get through."""
+    """The refused run leaves its mailbox open, so the same agent runs again in it: a call made meanwhile is answered
+    once it is back. Here only its listen is refused, so a close would get through."""
     ex = FlakyExchange()
     url = await ex.start()
     run = Run(tmp_path, url, credential="tok-A")

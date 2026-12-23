@@ -3013,16 +3013,9 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
     from academy.runtime import Runtime, RuntimeConfig
     from academy.serialize import SerializationStrategy
 
-    class NodeRuntime(Runtime):
-        """Academy's, but a run that ends refused leaves its mailbox open: the same agent runs again in it."""
-
-        def signal_shutdown(self, *, expected: bool = True, terminate: bool | None = None) -> None:
-            if not expected and str(self.agent_id.uid) in _REFUSED:
-                terminate = False
-            super().signal_shutdown(expected=expected, terminate=terminate)
-
     JSON = SerializationStrategy.JSON
-    config = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON)
+    # an error end never closes its own mailbox (a clean one does): the same agent runs again in it
+    config = RuntimeConfig(allowed_deserializers={JSON}, default_serializer=JSON, terminate_on_error=False)
     cls = swarm_agent(node, watch)
     reg: Any = None   # its registration, kept: every run is the same agent's
 
@@ -3045,7 +3038,7 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
             uid = str(reg.agent_id.uid)
             _REFUSED.discard(uid)
             while True:
-                rt = NodeRuntime(cls(), exchange_factory=factory, registration=reg, config=config)
+                rt = Runtime(cls(), exchange_factory=factory, registration=reg, config=config)
                 try:
                     await rt.run_until_complete()
                     return "refused" if uid in _REFUSED and not node.stopped else "over"
