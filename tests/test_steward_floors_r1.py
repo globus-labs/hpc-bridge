@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import re
@@ -403,6 +404,13 @@ def test_home_ready_checks_and_writes_nothing(tmp_path, monkeypatch):
     assert node_install.home_ready(rel, tag) == {"ready": True}
 
 
+def _builds(sent: tuple) -> bool:
+    """Whether the lay-down task `sent` (its function, its arguments) may build the venv."""
+    bound = inspect.signature(sent[0]).bind(*sent[1])
+    bound.apply_defaults()
+    return bound.arguments["build"]
+
+
 async def _settled(app) -> None:
     loc = stewards.local(app)
     for fut in list(loc.laid.values()) + list(loc.checked.values()):
@@ -459,6 +467,8 @@ async def test_a_session_of_small_blocks_alone_reaches_ready_once_the_home_is_bu
     box = _box(app)
     assert box["mailbox"] and box["why_none"] is None and isinstance(_uec(app).get(stewards.KEY), dict)
     assert names()[-1] == "lay_down"                                           # its lay-down finds the venv ready
+    assert _builds(lay.functions[-1]) is False   # …and builds none where this block's nodes are of an architecture the
+    #                                              home has no venv for: the block is too small for it
 
     app.steward_local = None                                                  # a new server: no process memory
     assert stewards.home_ready(app) is True                                   # the ledger says so, for this build

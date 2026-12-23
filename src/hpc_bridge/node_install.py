@@ -33,6 +33,7 @@ import asyncio
 import gzip
 import hashlib
 import json
+import re
 import shlex
 from importlib import resources
 from pathlib import Path
@@ -44,7 +45,7 @@ COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
 ACADEMY = "academy-py==1.0.0"
 CONSTRAINTS = "node_constraints.txt"   # package data beside this module (scripts/node_constraints.py writes it)
 NODE_PYTHON = "node-python"   # in COUNTERPART_DIR: what every launch starts the node program with (`_NODE_PYTHON`)
-NO_VENV_EXIT = 78             # its exit status where the home has no venv that runs on the node it was started on
+NO_VENV_EXIT = 78             # its exit status where no venv of the home runs on the node it was started on
 UPLOAD_S = 60.0               # the longest an upload's answer is waited for
 
 
@@ -111,14 +112,15 @@ def shipped_files() -> dict[str, bytes]:
             for name, body in (("counterpart.py", shipped()), ("constraints.txt", constraints()))}
 
 
-async def upload(app: AppCtx) -> None:
+async def upload(app: AppCtx, wait: float) -> None:
     """`shipped_files` staged in the facility home over the free login shape, by one function task
     (counterpart.lay_down, given the files alone). Sent when an install answered HPCB_CP_NEEDS_FILES: a home that holds
-    them already costs no upload. Raises what the task raised, or TimeoutError after UPLOAD_S."""
+    them already costs no upload. Raises what the task raised, or TimeoutError after `wait` seconds (UPLOAD_S at the
+    most)."""
     from . import counterpart, warmth
 
     fut = warmth._runner_for(app, "login").submit_function(counterpart.lay_down, COUNTERPART_DIR, shipped_files())
-    await asyncio.to_thread(fut.result, UPLOAD_S)
+    await asyncio.to_thread(fut.result, min(UPLOAD_S, wait))
 
 
 # The most install_cmd may return. It carries no file, only their hashes, so the node program's size never shows in it:
@@ -133,25 +135,58 @@ KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it)
 # What every launch starts the node program with: `<home>/node-python counterpart.py --role …`, a small script, so the
 # venv is chosen on the machine that runs it — a job's other nodes, reached by ssh, srun or mpiexec, included — and
 # never on the one that built it or wrote the job script. It runs the venv of its machine's architecture in its own
-# place (`exec`: the same process, so the node program is still the launcher's direct child). Where the home has none
-# that runs here it starts nothing, says which architectures the home has one for and what to do, leaves the same as
-# `refused.<host>.json` in the job's directory (its `--dir` argument), and exits NO_VENV_EXIT.
+# place (`exec`: the same process, so the node program is still the launcher's direct child). Where that cannot run
+# here it starts nothing, says why and what to do, leaves the same as `refused.<host>.json` in the job's directory (its
+# `--dir` argument; `node`: its `--node`), and exits NO_VENV_EXIT. Why is one of:
+# - no_venv: the home has none for this architecture (`built`: those it has one for);
+# - no_python: it has one, but the Python it was built with is not on this node.
 _NODE_PYTHON = f'''#!/bin/sh
 [ -x "${{0%/*}}/$(uname -m)/venv/bin/python" ] && exec "${{0%/*}}/$(uname -m)/venv/bin/python" "$@"
-d=${{0%/*}}; m=$(uname -m); h=$(uname -n); b=
+d=${{0%/*}}; m=$(uname -m); h=$(uname -n); b=; j=; i=null
 for r in "$d"/*/venv/.ready; do
   [ -e "$r" ] && r=${{r%/venv/.ready}} && b="$b${{b:+ }}${{r##*/}}"
 done
-echo "hpc-bridge: $h is $m, and the facility home has no node program venv that runs on $m (it has one for: \
-${{b:-none}}). Nothing was started. Use nodes of an architecture it has one for, or have hpc-bridge install on a $m \
-machine: a login node, or a facility endpoint's compute node." >&2
+if [ -e "$d/$m/venv/.ready" ]; then
+  w=no_python
+  t="the facility home has a node program venv for $m, but the Python it was built with is not on this node. Nothing \
+was started. Use nodes that have that Python, or put one in the home (uv python install 3.12) and remove $d/$m: the \
+next install builds the venv again."
+else
+  w=no_venv
+  t="$h is $m, and the facility home has no node program venv that runs on $m (it has one for: ${{b:-none}}). \
+Nothing was started. Use nodes of an architecture it has one for, or have hpc-bridge install on a $m machine: a login \
+node, or a facility endpoint's compute node."
+fi
+echo "hpc-bridge on $h: $t" >&2
 while [ $# -gt 1 ]; do
-  [ "$1" = --dir ] && printf '{{"refused": "no_venv", "host": "%s", "machine": "%s", "built": "%s"}}\\n' \\
-    "$h" "$m" "$b" > "$2/refused.$h.json"
+  case "$1" in --dir) j=$2;; --node) i=$2;; esac
   shift
 done
+[ -z "$j" ] || printf '{{"refused": "%s", "host": "%s", "machine": "%s", "built": "%s", "node": %s}}\\n' \\
+  "$w" "$h" "$m" "$b" "$i" > "$j/refused.$h.json"
 exit {NO_VENV_EXIT}
 '''
+
+
+def refusal(record: Any) -> str | None:
+    """What a `refused.<host>.json` that `node-python` left says, in words. None for anything else: the file is data,
+    whoever wrote it, so only plain names of it are repeated."""
+    if not isinstance(record, dict):
+        return None
+    host, machine = str(record.get("host")), str(record.get("machine"))
+    built = str(record.get("built") or "").split()
+    if not all(re.fullmatch(r"[\w.-]{1,64}", x) for x in (host, machine, *built)):
+        return None
+    if record.get("refused") == "no_python":
+        return (f"the facility home has a node program venv for {machine}, but the Python it was built with is not on "
+                f"{host}. Ask for nodes that have that Python, or put one in the home (`uv python install 3.12` on the "
+                f"login node) and remove ~/{COUNTERPART_DIR}/{machine}: the next install builds the venv again")
+    if record.get("refused") == "no_venv":
+        return (f"{host} is {machine}, and the facility home has no node program venv that runs on {machine} (it has "
+                f"one for: {', '.join(built) or 'none'}). Ask for nodes of an architecture it has one for, or have "
+                f"hpc-bridge install it on a {machine} machine (a login node, or a facility endpoint's compute node)")
+    return None
+
 
 # The install command's own functions: `fail` ends it with a reason; `is` checks a file by its sha256 (GNU sha256sum,
 # else BSD shasum); `put` writes its input to a file of a given mode, whole or not at all (a temporary file in staged/,

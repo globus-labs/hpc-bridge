@@ -521,7 +521,7 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
     STEWARD_KEEP_MAX_S — slept in slices of STEWARD_KEEP_S, each looking that the job script still runs, so the keeper
     outlives it by one slice at most; an attach that says none can run here (ATTACH_STOP: no spool, or a home that
     takes no lock) ends its looks, and so does `node-python` finding no venv in the facility home that runs on this
-    node (node_install.NO_VENV_EXIT: which architectures the home has one for is in steward.log). Without `host_ok` the
+    node (node_install.NO_VENV_EXIT: why is in steward.log). Without `host_ok` the
     keeper attaches once and is gone: the job's steward runs once a job that may carry the node's process starts one
     there.
     The keeper ignores TERM and INT (the node's process may serve other jobs) and ends with the job script, or once the

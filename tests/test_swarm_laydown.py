@@ -26,13 +26,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from hpc_bridge import config
 from tests.support import node_home
 from tests.support.runners import _DoneFuture, _PendingFuture
 from tests.swarm_world import BASH, HOSTS, counterpart_dir, pbs_world, swarm_job
 from tests.test_swarm_phase2 import COORD, _fake_globus, _ledger, _user_confirms
-from tests.test_swarm_phase3 import _as, _ask, _open
+from tests.test_swarm_phase3 import _as, _ask, _clocked, _node_env, _open
 from tests.test_swarm_phase3 import pytestmark as _phase3_marks
 
 pytestmark = _phase3_marks
@@ -54,14 +59,14 @@ def _install_never_runs(monkeypatch, times: int, notice: str = "X") -> list[str]
     real = swarm_sched._login_shell
     sends: list[str] = []
 
-    async def flaky(app, cmd, session):
+    async def flaky(app, cmd, session, wait=None):
         if INSTALL not in cmd:
-            return await real(app, cmd, session)
+            return await real(app, cmd, session, wait)
         if len(sends) < times:
             sends.append("failed")
             return ShellOutcome(phase="failed", block_state="warm", notice=notice)
         sends.append("ran")
-        return await real(app, cmd, session)
+        return await real(app, cmd, session, wait)
 
     monkeypatch.setattr(swarm_sched, "_login_shell", flaky)
     return sends
@@ -220,6 +225,55 @@ async def test_an_upload_still_running_leaves_the_swarm_open_and_the_next_collec
     assert len(w.sched.calls("qsub")) == 1, w.sched.calls("qsub")
 
 
+@pytest.mark.parametrize("first_s,upload_s,steps", [
+    (70.0, 45.0, [("command", None), ("upload", 50.0), ("command", 5.0)]),    # each step: what the ones before left
+    (120.0, 45.0, [("command", None), ("upload", 1.0)]),                       # used up: the upload is only sent
+], ids=["the second command waits for the rest", "the upload is not waited for"])
+async def test_a_first_installs_steps_share_one_sync_wait(tmp_path, monkeypatch, first_s, upload_s, steps):
+    """The command, the upload, the command again: one call waits for them no longer, together, than one sync-wait
+    (a harness gives a call 180 s), and what still runs then is `running`."""
+    from hpc_bridge import node_install, swarm_sched
+    from hpc_bridge.models import ShellOutcome
+
+    monkeypatch.setattr(config, "SYNC_WAIT_S", 120.0)
+    now = [1000.0]
+    monkeypatch.setattr(swarm_sched, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))
+    took: list[tuple[str, float | None]] = []
+
+    async def shell(app, cmd, session, wait=None):
+        took.append(("command", wait))
+        now[0] += first_s if wait is None else wait
+        if wait is None:
+            return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=swarm_sched.NEEDS_FILES)
+        return ShellOutcome(phase="running", block_state="warm", task_id="t-2")
+
+    async def upload(app, wait):
+        took.append(("upload", wait))
+        now[0] += min(upload_s, wait)
+        if wait < upload_s:
+            raise TimeoutError
+
+    monkeypatch.setattr(swarm_sched, "_login_shell", shell)
+    monkeypatch.setattr(node_install, "upload", upload)
+    got = await swarm_sched.install(pbs_world(tmp_path).app, "https://exchange.example", "s-1")
+    assert got is not None and got[0] == "running", got
+    assert took == steps and now[0] - 1000.0 <= 121.0, (took, now)
+
+
+async def test_a_first_install_cut_at_any_step_is_gone_on_with_by_the_next_collect(tmp_path, monkeypatch):
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    sid = await _confirmed(w, g, staged=False)
+    late = _install_runs_long(w, monkeypatch)
+    for sent in (1, 2):                                                        # the command; the upload, and again
+        out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+        assert out.phase == "open" and out.job is None and len(late) == sent, (out, late)
+        late[-1].answer()
+    out = await _as(w.app, COORD, "open_swarm", swarm_id=sid)
+    assert out.phase == "open" and out.job is not None, out
+    assert (_installs(w), _uploads(w)) == (2, 1)                               # nothing sent twice
+
+
 async def test_files_uploaded_to_another_home_than_the_installs_are_never_sent_round_and_round(tmp_path, monkeypatch):
     """The upload ran, and the install still finds nothing staged (its login node has a home of its own): said, after
     one upload, never a loop."""
@@ -264,6 +318,78 @@ async def test_a_swarm_whose_nodes_have_no_venv_closes_with_both_architectures_n
     row = _ledger().swarm(sid)
     assert row["state"] == "closed", row
     assert f"is {node_home.ARCH}" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row
+
+
+def _refused(w, node: int) -> None:
+    """The record `node-python` leaves in the job's directory where the home has no venv for the node (what it writes:
+    tests/test_node_roles.py)."""
+    said = {"refused": "no_venv", "host": HOSTS[node], "machine": node_home.ARCH, "built": node_home.OTHER, "node": node}
+    (Path(swarm_job(w)["script_path"]).parent / f"refused.{HOSTS[node]}.json").write_text(json.dumps(said) + "\n")
+
+
+async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_billed_with_its_job(tmp_path,
+                                                                                                  monkeypatch):
+    """One node of a job is of another architecture: its launch refused, the others run. The swarm's status says so of
+    that node, with why, and counts its hours as lost; its handle's command says so too; and it is given to no one."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    handles = [(await _as(w.app, COORD, "assign_node", swarm_id=sid, worker=f"w{i}")).handle for i in range(4)]
+    w.exchange.start(w, skip=(3,))
+    _refused(w, 3)
+    await swarm_nodes.tick(w.app)
+    reads: list[str] = []
+    login_run = swarm_nodes._login_run
+
+    async def counted(app, cmd, *a, **kw):
+        reads.append(cmd)
+        return await login_run(app, cmd, *a, **kw)
+
+    monkeypatch.setattr(swarm_nodes, "_login_run", counted)
+    w.clock.advance(60)
+    await swarm_nodes.tick(w.app)
+    assert not [c for c in reads if "HPCB_CP_BEGIN" in c]                      # it is looked for no more
+    out = await _as(w.app, COORD, "status", id=sid)
+    by = {n.node: n for n in out.swarm.nodes}
+    assert [by[i].state for i in range(4)] == ["assigned"] * 3 + ["refused"], by
+    assert by[3].reason and HOSTS[3] in by[3].reason and node_home.OTHER in by[3].reason, by[3]
+    assert by[3].host == HOSTS[3]                      # the reason names it: an issue report knows hosts from here
+    assert [by[i].reason for i in range(3)] == [None] * 3
+    assert by[3].lost_node_hours == pytest.approx(60 / 3600, abs=0.002) and by[3].starting_node_hours < 0.002, by[3]
+    assert by[3].reason in out.notice and "bill" in out.notice.split(by[3].reason)[1], out.notice
+
+    ran = await _as(w.app, "worker-3", "run_shell", node=handles[3], command="true")
+    assert (ran.phase, ran.reason) == ("refused", "node_refused"), ran
+    back = await _as(w.app, COORD, "cancel", id=handles[3])
+    assert back.status == "down" and "can be given again" not in back.notice, back
+    again = await _as(w.app, COORD, "assign_node", swarm_id=sid, worker="w4")
+    assert (again.phase, again.reason) == ("refused", "swarm_full"), again
+
+
+async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_its_others_ran(tmp_path, monkeypatch):
+    """The job ends with its lead node: where only that one refused, the close names it, not a job that just ended."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    w.exchange.start(w, skip=(0,))
+    await swarm_nodes.tick(w.app)
+    assert [bool(n["counterpart"]) for n in _ledger().swarm_nodes(sid)] == [False, True, True, True]
+    _refused(w, 0)
+    w.sched.set(str(swarm_job(w)["id"]), state="FAILED", end_time=w.clock.t + 2)
+    w.clock.advance(60)
+    await swarm_nodes.tick(w.app)
+    row = _ledger().swarm(sid)
+    assert row["state"] == "closed" and HOSTS[0] in row["close_reason"], row
+    assert "lead node" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row
+    assert _ledger().swarm_nodes(sid)[0]["host"] == HOSTS[0]   # the close names it: an issue report knows it from here
 
 
 # ---- (f): the credential, and its rotation while the swarm runs ----------------------------------------------------------
