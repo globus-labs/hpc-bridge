@@ -40,7 +40,7 @@ async def test_the_teardown_gate_keeps_the_pinned_connection_it_rides(monkeypatc
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     fac = SimpleNamespace(cli=SimpleNamespace(target=_pinned_target()), auth_method="mfa-otp")
     monkeypatch.setattr(connect, "_master_alive", lambda target: target == _pinned_target())
-    assert await server._login_gate(app, fac, "polaris") is None        # open: the teardown rides it
+    assert await server._login_gate(app, fac) is None        # open: the teardown rides it
     assert app.pinned_masters == {_ALIAS: _pinned_target()}
 
 
@@ -48,7 +48,7 @@ async def test_the_teardown_gate_keeps_nothing_for_an_unpinned_alias(monkeypatch
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     fac = SimpleNamespace(cli=SimpleNamespace(target=_alias_target()), auth_method="mfa-otp")
     monkeypatch.setattr(connect, "_master_alive", lambda target: True)
-    assert await server._login_gate(app, fac, "polaris") is None
+    assert await server._login_gate(app, fac) is None
     assert app.pinned_masters == {}
 
 

@@ -405,12 +405,63 @@ describe('the band above the prompt: the bound facility, the compute block while
     ])
   })
 
+  test('a status word at the head of an answer is never taken for a facility', async ($, on) => {
+    // the server was restarted, so it is bound to none and its answers name none: the block shown is the one meant
+    const { answer } = await session($, on)
+    const up = 'hpc-bridge · polaris · compute block warm · session 0.42 NH'
+    const said = (name: Name, summary: string, block_state: string) => changed(name, { summary, block_state })
+    await answer('connectNeedsAccount')
+    for (const [name, summary, input] of [
+      ['stopDown', 'stopped · session 0.42 NH', {}],
+      ['stopDown', 'stopped', {}],
+      ['ensureUp', 'refused · no facility is connected', {}],
+      ['ensureUp', 'busy · another call is still running', {}],
+      ['runShellExit0', 'refused', { command: 'hostname' }],
+    ] as [Name, string, Record<string, unknown>][]) {
+      expect((await answer('ensureUp')).row).toBe(up)
+      expect((await answer(name, said(name, summary, 'warm'), input)).row).toBe(up) // no `refused: block warm` beside it
+      expect((await answer(name, said(name, summary, 'cold'), input)).row).toBe('hpc-bridge · polaris · session 0.42 NH')
+    }
+    // a call that named a facility the server does not have was refused: nothing changed on the one shown
+    await answer('ensureUp')
+    expect((await answer('stopDown', said('stopDown', 'refused · not connected', 'cold'), { facility: 'delta' })).row).toBe(up)
+  })
+
+  test('before any connect was seen, a block is its facility\'s, as the answer names it', async ($, on) => {
+    // a facility pinned at startup (HPC_BRIDGE_MACHINE), or the mod reloaded with a block up
+    const { answer } = await session($, on)
+    const rows = [
+      (await answer('ensureUp')).row,
+      (await answer('connectAnvil')).row, // its block still bills
+      (await answer('stopDown', undefined, { facility: 'polaris' })).row,
+    ]
+    expect(rows).toEqual([
+      'hpc-bridge · polaris: block warm · session 0.42 NH',
+      'hpc-bridge · anvil · polaris: block warm · session 0.42 NH',
+      'hpc-bridge · anvil · session 0.42 NH',
+    ])
+  })
+
+  test('a call that named its facility another way: the answer\'s own name for it counts', async ($, on) => {
+    const { answer } = await session($, on)
+    await answer('ensureUp', undefined, { facility: 'alcf:polaris' })
+    expect((await answer('connectAnvil')).row).toBe('hpc-bridge · anvil · polaris: block warm · session 0.42 NH')
+    expect((await answer('stopDown', undefined, { facility: 'alcf:polaris' })).row).toBe('hpc-bridge · anvil · session 0.42 NH')
+  })
+
+  test('a server bound to nothing: its block has no name, and the first connect takes its place', async ($, on) => {
+    const { answer } = await session($, on)
+    const up = changed('ensureUp', { summary: 'compute block up · job 1.pbsserver' })
+    expect((await answer('ensureUp', up)).row).toBe('hpc-bridge · compute block warm · session 0.42 NH')
+    expect((await answer('connectAnvil')).row).toBe('hpc-bridge · anvil · session 0.42 NH')
+  })
+
   test('a dim row of its own, on any surface that draws the band; no warning, no second name', async ($, on) => {
     const { bands, answer } = await session($, on, ALL)
     await answer('ensureUp')
     for (const band of bands) {
       const text = await band.find({ type: 'Text' })
-      expect(text?.text).toBe('hpc-bridge · compute block warm · session 0.42 NH')
+      expect(text?.text).toBe('hpc-bridge · polaris: block warm · session 0.42 NH')
       expect(text?.props.dimColor).toBe(true)
     }
   })
@@ -429,13 +480,23 @@ describe('the band above the prompt: the bound facility, the compute block while
       (await answer('resetSessionCold')).row,
     ]
     expect(rows).toEqual([
-      'hpc-bridge · compute block warm · session 0.42 NH',
-      'hpc-bridge · compute block warm · session 0.42 NH',
-      'hpc-bridge · compute block warm · session 0.42 NH',
+      'hpc-bridge · polaris: block warm · session 0.42 NH',
+      'hpc-bridge · polaris: block warm · session 0.42 NH',
+      'hpc-bridge · polaris: block warm · session 0.42 NH',
       'hpc-bridge · session 0.42 NH',
-      'hpc-bridge · compute block warm · session 0.42 NH',
+      'hpc-bridge · polaris: block warm · session 0.42 NH',
       'hpc-bridge · session 0.42 NH',
     ])
+  })
+
+  test('a command on a swarm\'s node says nothing of the facility\'s own block', async ($, on) => {
+    const { answer } = await session($, on)
+    await answer('connectNeedsAccount')
+    const rows = [
+      (await answer('runShellExit0', undefined, { command: 'hostname', node: 'hnd-0123456789ab' })).row,
+      (await answer('pollRunning', undefined, { task_id: 'hnd-0123456789ab.1' })).row,
+    ]
+    expect(rows).toEqual(['hpc-bridge · polaris · session 0.42 NH', 'hpc-bridge · polaris · session 0.42 NH'])
   })
 
   test('no row while nothing is bound, up or spent, or while a survey holds the band', async ($, on) => {

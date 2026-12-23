@@ -902,11 +902,19 @@ def stop_endpoints(app: AppCtx) -> set[str]:
     return {r["endpoint_id"] for r in rows} - held
 
 
-def on_record(app: AppCtx) -> tuple[list[EarlierBlock], str | None]:
+def on_record(app: AppCtx) -> tuple[list[EarlierBlock], list[EndpointStatus], str | None]:
     """Every block the record names that may still bill, any endpoint's and any session's, unverified — for a teardown
-    with nothing bound, which reaches none of them and names them. (blocks, why the record could not be read)."""
-    rows, _, problem = _to_stop(app)
-    return [_block(r, verified=False) for r in rows], problem
+    with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here goes to; what is
+    said of each endpoint it leaves alone, where another server that runs holds one; why the record could not be
+    read.)"""
+    rows, whose, problem = _to_stop(app)
+    held: dict[str, list[dict]] = {}
+    for r in rows:
+        if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere"):
+            held.setdefault(r["endpoint_id"], []).append(r)
+    kept = [_held_part(eid, [r for r in rows if r["endpoint_id"] == eid], its, whose, op="teardown")
+            for eid, its in held.items()]
+    return [_block(r, verified=False) for r in rows if r["endpoint_id"] not in held], kept, problem
 
 
 async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
@@ -1018,14 +1026,14 @@ def _not_reached(eid: str, recs: list[dict], whose: dict, why: str) -> EndpointS
     return _unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid, _host(recs), why)
 
 
-def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict,
-               problem: str | None = None) -> EndpointStatus:
+def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict, problem: str | None = None, *,
+               op: str = "stop") -> EndpointStatus:
     """An endpoint's records that another server holds (`held`, of its records `recs`), named and left alone: one of
     this machine that still runs — its own stop releases them; another machine's — the user can end them by their id.
     `problem`: why the record could not be read again."""
     here = all(whose[(eid, r["request"])] == "live" for r in held)
     blocks = [_block(r, verified=False) for r in held]
-    notice = _earlier_live_stop(blocks, here=here)
+    notice = _earlier_live_stop(blocks, here=here, op=op)
     if not here:   # another machine's: the user can still end it by its id
         notice += _earlier_user_cancel(blocks, recs[-1].get("scheduler"), _host(recs))
     if problem is not None:

@@ -47,6 +47,15 @@ class Reconciler:
         task.add_done_callback(self._ended_quietly if awaited else self._ended)
         return task
 
+    def start_or_none(self, kind: str, work: Coroutine[Any, Any, _T], *, key: str = "",
+                      context: contextvars.Context | None = None) -> asyncio.Task[_T] | None:
+        """`start`, for work a call does without: None where nothing can be started (the server is closing, or a
+        synchronous caller has no running event loop), so the call still gives its own answer."""
+        try:
+            return self.start(kind, work, key=key, context=context)
+        except RuntimeError:
+            return None
+
     def running(self, kind: str | None = None, key: str | None = None) -> list[asyncio.Task[Any]]:
         """The tasks still running: all of them, those of a `kind`, or the one of a kind and `key`."""
         return [t for t, (k, of) in self._tasks.items()

@@ -70,6 +70,7 @@ from .context import (
     _left_state,
     _supported_shapes,
     ask_preauth,
+    call_words,
     facility_caps,
     facility_key,
     facility_meta,
@@ -560,7 +561,8 @@ def note_wake(app: AppCtx) -> float | None:
     if last is None or now - last < SLEEP_GAP_S:
         return None
     slept = now - last
-    if any([_wake(on) for on in app.views()]):   # (a list: every facility's, never only up to the first)
+    # (lists: every facility's, never only up to the first; then the login runners of the swarms elsewhere)
+    if any([*[_wake(on) for on in app.views()], *[_renew_after_sleep(r) for r in app.swarm_logins.values()]]):
         app.wake_note = (f"This machine was asleep for about {display.ago(slept)} since the last call: hpc-bridge "
                          "renewed its result connections to Globus Compute (a sleep can end them without a word), "
                          "looks up by task id any result they missed, and checks each billed block again before its "
@@ -568,14 +570,18 @@ def note_wake(app: AppCtx) -> float | None:
     return slept
 
 
+def _renew_after_sleep(runner: Any) -> bool:
+    renew = getattr(runner, "renew", None)
+    if callable(renew):
+        renew("this machine slept")
+    return callable(renew)
+
+
 def _wake(app: AppCtx) -> bool:
     """`note_wake` on one facility: whether anything there was renewed or is to be checked again."""
     renewed = False
     for runner in [getattr(rt, "runner", None) for rt in app.shapes.values()] + [app.env_runner]:
-        renew = getattr(runner, "renew", None)
-        if callable(renew):
-            renew("this machine slept")
-            renewed = True
+        renewed = _renew_after_sleep(runner) or renewed
     # a login runner kept for a reconnect (#379): its worker may have idle-released in the sleep, which monotonic time
     # does not count — its proof of life carries over to none (review round 1 of #391, F2); the node's wait stands
     app.check_learning = {eid: replace(t, proof=None) for eid, t in app.check_learning.items()}
@@ -1680,9 +1686,8 @@ def _repair_handoff(app: AppCtx, shape: str, eid: str, cause: str, said: str) ->
     if target is None or not getattr(target, "control_dir", None) or not (
             key_accepted_second_factor_pending(said) or is_interactive_auth_failure(255, said)):
         return False
-    facility = app.machine or app.pinned_machine or "the facility"
-    resume = f"ensure_endpoint_up(shape={shape!r})"
-    ask_preauth(app, facility, target, resume=resume)
+    resume = call_words(app, "ensure_endpoint_up", f"shape={shape!r}")
+    ask_preauth(app, facility_key(app), target, resume=resume)
     cmd = target.preauth_command()
     # the user's own terminal leads, as in every login handoff (`_needs_preauth_result`); the code in chat: a fallback
     code = (" (Only if they cannot run it and the facility takes a ONE-TIME CODE: the CURRENT code goes to "
@@ -3084,9 +3089,14 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
     drop it in ONE locked step, so no dispatch can be counted in between. `released` False: an SSH stop or teardown
     that could not confirm the block gone (a cold channel, a refused cancel, out of time, or a block that came up
     after the stop's last cancel), so the block may idle on — banked to its latest end, beyond now when that is still
-    ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant)."""
+    ahead, as a re-bind banks the block it leaves (`_leave_block`; review round 6: it was banked to that instant) — and
+    kept in `AppCtx.ssh_left`, for a re-bind, a stop of another facility and a refusal to name: one nothing was seen of
+    yet, too (it was asked for, and may come up)."""
     compute = app.shapes.get(DEFAULT_SHAPE)
     if compute is not None and not released:
+        asked = SshLeft(up=False) if _billable(compute) and compute.spend_confirmed else None
+        if app.state.endpoint_id is not None and (left := _ssh_left(compute) or asked) is not None:
+            app.ssh_left[app.state.endpoint_id] = left
         _leave_block(app, DEFAULT_SHAPE, compute, how="stop", remember=False)
     until = _presumed_release_at(app, DEFAULT_SHAPE, compute) if compute is not None else None
     _drain_shape_tasks(app, DEFAULT_SHAPE)  # the released block's poll handles are now dead
@@ -3114,6 +3124,9 @@ def _forget_identity_verdicts(app: AppCtx) -> None:
                 rt.last_canary = None
             rt.runner_stale = True
         envs.drop_runner(on)   # the build runner's Executor too (block environments: review S7)
+    for runner in app.swarm_logins.values():   # …and the login runners of the swarms elsewhere: made again when needed
+        runner.close()
+    app.swarm_logins.clear()
 
 async def _ensure_warm_runner(app: AppCtx, shape: str) -> ProvisionResult | None:
     """Ensure a worker is live and the shape's runner is bound to it; returns the block state

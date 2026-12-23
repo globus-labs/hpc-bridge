@@ -293,6 +293,14 @@ class UnknownFacility(ValueError):
                          "first, or leave facility= out for the facility you connected last.")
 
 
+class OtherFacility(ValueError):
+    """A call named one facility, and by its id something that is on another. Nothing ran."""
+
+    def __init__(self, ident: str, home: str, named: str) -> None:
+        super().__init__(f"{ident} is on {home}, not on {named}, so nothing ran. Make the call again with "
+                         f"facility={home!r}, or without facility=: an id says which facility it is on.")
+
+
 class FacilityManager:
     """The facilities one session is bound to, in the order they were bound."""
 

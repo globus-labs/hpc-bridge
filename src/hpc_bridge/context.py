@@ -982,10 +982,17 @@ def facility_key(app: AppCtx) -> str:
     """The bound facility, as the envelopes (jobs) and the session's spend (cost) key it (FacilityContext.key)."""
     return app.here.key
 
+def call_words(app: AppCtx, tool: str, *args: str) -> str:
+    """The call of `tool` for the facility `app` is on, as the agent has to write it: with `facility=` where its calls
+    that name none are for another one."""
+    named = [] if default_facility(app) is app.here else [f"facility={facility_key(app)!r}"]
+    return f"{tool}({', '.join([*args, *named])})"
+
 def ask_preauth(app: AppCtx, facility: str, target: Any, resume: str) -> None:
     """The user is asked for a one-time login to `facility`'s `target` (needs_preauth): kept for this conversation's
-    complete_preauth(code), with the call to make again once it is open (`resume`). A later ask for the same facility
-    replaces it."""
+    complete_preauth(code), with the call to make again once it is open (`resume`). `facility`: its key
+    (`facility_key`), the name every answer gives it; the name asked for while nothing of it is bound. A later ask for
+    the same facility replaces it."""
     app.pending_preauth.pop((app.call.agent_scope, facility), None)
     app.pending_preauth[app.call.agent_scope, facility] = PendingPreauth(target, resume)
 
@@ -993,9 +1000,11 @@ def preauths(app: AppCtx) -> dict[str, PendingPreauth]:
     """The one-time logins this conversation was asked for and has not made, by facility, the oldest ask first."""
     return {fac: p for (scope, fac), p in app.pending_preauth.items() if scope == app.call.agent_scope}
 
-def forget_preauth(app: AppCtx, facility: str) -> None:
-    """This conversation's one-time login to `facility` is made, or no longer needed."""
-    app.pending_preauth.pop((app.call.agent_scope, facility), None)
+def forget_preauth(app: AppCtx, *names: str) -> None:
+    """This conversation's one-time login to a facility (`names`: every name it may have been asked under) is made, or
+    no longer needed."""
+    for name in names:
+        app.pending_preauth.pop((app.call.agent_scope, name), None)
 
 def default_facility(app: AppCtx) -> FacilityContext:
     """The facility of this agent's calls that name none (`SessionState.default_of`): its own, else its

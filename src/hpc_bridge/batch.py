@@ -48,6 +48,7 @@ from .context import (
     Block,
     LetGoRow,
     ShapeRuntime,
+    _no_facility_bound,
     facility_caps,
     facility_key,
     facility_meta,
@@ -1078,6 +1079,8 @@ async def _resume(app: AppCtx, bid: str, *, ensure_up: EnsureUp, confirm_spend: 
         return await pool.resume_batch(app, bid, confirm_spend=confirm_spend)
     owner = owner_of(app)
     if bid not in app.batches:
+        if (why := _elsewhere(app, bid)) is not None:
+            return refused(why, bid=bid)
         # a batch this process does not run: taken over as a restart's is (`_adopt`) — one that was admitting is paused
         # first, so only the user's yes (confirm_spend) resumes it (rule 4: its spend lived in the dead process)
         if _adopt(app, bid) is None:
@@ -1303,7 +1306,10 @@ async def status(app: AppCtx, bid: str, *, detail: str = "summary", offset: int 
         if busy:
             out.notice = (out.notice or "") + _BUSY_NOTE
         return out
-    return _status_of(app, bid, detail=detail, offset=offset, limit=limit)
+    out = _status_of(app, bid, detail=detail, offset=offset, limit=limit)
+    if led.batch(bid)["state"] in ACTIVE_STATES and (why := _elsewhere(app, bid)) is not None:
+        out.notice = f"{out.notice or ''} This is its record; nothing was collected: {why}.".strip()
+    return out
 
 
 def change_key(led: Ledger, bid: str) -> tuple[Any, ...]:
@@ -1352,9 +1358,36 @@ async def _wait_for_change(app: AppCtx, run: _Run, wait: float, deadline: float,
     return False
 
 
+def _elsewhere(app: AppCtx, bid: str) -> str | None:
+    """Why the batch is not for `app`'s facility to run, or None: another facility of the session runs it — this process
+    holds its lease already, so a second run would get it too —, or its record names another facility and endpoint. With
+    nothing connected yet it may be taken up, to collect what came back (`let_go_elsewhere` once something is)."""
+    b = ledger_of(app).batch(bid)
+    here, fac, eid = facility_key(app), b.get("facility"), b.get("endpoint_id")
+    if (runs := next((facility_key(v) for v in app.views() if v.here is not app.here and bid in v.batches),
+                     None)) is not None:
+        return f"{bid} runs on {runs}, not on {here}: make the call again with facility={runs!r}"
+    if fac in (None, here) or _no_facility_bound(app) or (eid is not None and eid == app.state.endpoint_id):
+        return None
+    return f"{bid} is on {fac}, not on {here}: connect_facility({fac!r}) first"
+
+
+def let_go_elsewhere(app: AppCtx) -> None:
+    """The batches taken up while nothing was connected (`_elsewhere`) that are not of the facility just connected in
+    that place: no longer run here — a pass would ask this one's scheduler about their jobs. Their own takes them up."""
+    for bid, run in list(app.batches.items()):
+        if _elsewhere(app, bid) is not None:
+            if run.loop is not None:
+                run.loop.cancel()
+            _let_go(app, bid)
+
+
 def _adopt(app: AppCtx, bid: str) -> _Run | None:
     """A batch this process does not run: take its lease when the holder is gone (a stale heartbeat, a dead pid on
-    this host) — to collect, never to admit: a batch that was admitting asks again (spend lived in that process)."""
+    this host) — to collect, never to admit: a batch that was admitting asks again (spend lived in that process). None:
+    another server holds it, or it is another facility's to run (`_elsewhere`)."""
+    if _elsewhere(app, bid) is not None:
+        return None
     led = ledger_of(app)
     lease = led.take_lease(bid, owner_of(app), now=_now())
     if not lease.ok:
@@ -1387,6 +1420,9 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
         return await pool.cancel_batch(app, bid, mode)
     run = app.batches.get(bid) or _adopt(app, bid)
     b = led.batch(bid)
+    if run is None and (why := _elsewhere(app, bid)) is not None and not _runs_in_another_server(app, b):
+        return CancelResult(id=bid, status="refused", mode=mode,  # type: ignore[arg-type]
+                            notice=f"Refused, nothing was changed: {why}.")
     if run is None:   # another live server holds it: ask it (any process may — a cancel only lowers spend)
         led.update_batch(bid, cancel_requested=mode)
         c = _counts(led, bid)
@@ -1426,6 +1462,12 @@ async def cancel(app: AppCtx, bid: str, *, mode: str = "drain") -> CancelResult:
     return CancelResult(id=bid, status="draining" if out else "down", mode=mode,  # type: ignore[arg-type]
                         backlog_dropped=dropped, in_flight=out, blocks_left=left,
                         notice=f"{bid} {word}.{tail}" + (_BUSY_NOTE if busy else ""))
+
+
+def _runs_in_another_server(app: AppCtx, b: dict[str, Any]) -> bool:
+    """Whether the batch's lease is a live server's other than this one."""
+    host, pid, started = str(b.get("owner_host") or ""), int(b.get("owner_pid") or 0), b.get("owner_start")
+    return not owner_of(app).same_as(host, pid, started) and ledger_of(app).holder_alive(Owner(host, pid, started))
 
 
 async def _apply_cancel(app: AppCtx, run: _Run, mode: str, *, deadline: float | None = None) -> tuple[int, str | None]:
@@ -1586,7 +1628,8 @@ def _start_loop(app: AppCtx, run: _Run) -> None:
 
     # never the starting call's ride list: what the loop reads later is said by no answer
     # (sched_channel.SSH_RIDES, r2 S4)
-    run.loop = app.reconciler.start("batch", _loop(app, run.batch_id), key=run.batch_id, context=detached_context())
+    run.loop = app.reconciler.start_or_none("batch", _loop(app, run.batch_id), key=run.batch_id,
+                                            context=detached_context())
 
 
 async def _loop(app: AppCtx, bid: str) -> None:
@@ -3053,7 +3096,7 @@ def _preview(text: Any) -> str | None:
 def _batch_stale(app: AppCtx, led: Ledger, b: dict[str, Any], now: float) -> str | None:
     """Why an active batch looks abandoned, from the ledger alone: its server is gone (the lease's pid dead, its
     heartbeat stale), or its block's config was retired (a stop or a reap). Never acted on here."""
-    if b["id"] in app.batches:
+    if any(b["id"] in view.batches for view in app.views()):
         return None   # this server runs it
     why = []
     beat = float(b.get("heartbeat") or 0.0)

@@ -26,18 +26,35 @@ def others(app: AppCtx) -> list[AppCtx]:
     return [view for view in app.views() if view.here is not app.here and not view.here.implicit]
 
 
+def _may_start_one(app: AppCtx, eid: str | None) -> bool:
+    """Whether endpoint `eid` may still hold a task of ours it would start a block for, after a stop that could not say
+    `down`: a check or a command not known to have ended, or a batch row the service may have queued."""
+    return eid is not None and (warmth._unresolved_count(app, eid, ([], None)) > 0
+                                or batch.unknown_note(app) is not None)
+
+
 def _held(app: AppCtx) -> Elsewhere | None:
     """What the facility `app` is on has up or running, as this process last knew it, and as the ledger has it for what
     another server or conversation left there; None when nothing."""
     now = time.monotonic()
+    key = facility_key(app)
+    stop = f"stop_endpoint(facility={key!r})"
     rt, eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
     state, job = calls._standing_block(app, DEFAULT_SHAPE), calls._standing_job(rt)
     left = warmth._prune_left(app, now)   # a facility endpoint's blocks a stop or a switch let go of
-    kept = app.ssh_left.get(eid) if eid is not None else None   # an SSH endpoint's, by a connect
+    kept = app.ssh_left.get(eid) if eid is not None else None   # an SSH endpoint's, by a connect or a stop
+    warmth._settle_left_behind(app)
+    counted = app.left_behind[-1] if app.left_behind else None  # let go of, and still counted in the session's spend
     if state == "cold" and left:
         state, job = warmth._left_block_state(left, now), warmth._left_job(left, now)
     if state == "cold" and kept is not None:
         state, job = ("warm" if kept.up else "provisioning"), kept.job
+    if state == "cold" and counted is not None:
+        state, job = "warm", counted.job
+        if counted.no_stop:   # its endpoint was torn down, or is the facility's: the user's own cancel
+            stop = warmth._cancel_words(counted.job, counted.scheduler)
+    if state == "cold" and _may_start_one(app, eid):
+        state = "provisioning"
     commands = len(warmth._live_task_handles(app, DEFAULT_SHAPE))
     commands += sum(r.inflight for r in ([rt] if rt is not None else []) + warmth._released_waiting(app))
     batches = batch.at_work(app)
@@ -46,10 +63,9 @@ def _held(app: AppCtx) -> Elsewhere | None:
     swarms = [str(r["id"]) for r in swarm_sched.live(app) if eid is not None and r.get("endpoint_id") == eid]
     if state == "cold" and not (before or commands or batches or campaigns or swarms):
         return None
-    key = facility_key(app)
     return Elsewhere(facility=key, endpoint_id=eid, block_state=state, block_job_id=job, earlier_blocks=before,
                      commands=commands, batches=batches, campaigns=campaigns, swarms=swarms,
-                     stop=f"stop_endpoint(facility={key!r})")
+                     stop=stop)
 
 
 def held(app: AppCtx) -> list[Elsewhere]:

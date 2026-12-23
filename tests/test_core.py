@@ -26,8 +26,8 @@ from tests.support.sessions import _facilities, _unbound_app
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
-LAYERS = ("facility_manager", "reconciler", "calls", "bring_up", "commands", "stopping", "core")   # bottom to top;
-# server.py is above them all
+# bottom to top; server.py is above them all
+LAYERS = ("facility_manager", "reconciler", "calls", "elsewhere", "bring_up", "commands", "stopping", "core")
 
 
 def _tree(name: str) -> ast.Module:
@@ -115,10 +115,16 @@ def test_a_call_is_for_the_facility_it_names_else_the_one_connected_last():
     assert core.current_call() is None
 
 
-def test_a_conversation_stays_on_its_facility_when_anothers_connect_moves_the_default():
+async def _ran_on(session: Core, agent: Agent) -> str:
+    """The facility a call of `agent`'s that names none acts on: the one its first yes would be for."""
+    return (await session.call(agent).ensure_endpoint_up()).block.facility
+
+
+async def test_a_conversation_stays_on_its_facility_when_anothers_connect_moves_the_default():
     session, bound = _facilities("anvil", "delta")
     mine, theirs = Agent("mine"), Agent("theirs")
     call = session.call(mine)
+    assert await _ran_on(session, mine) == "delta"
     session.app.facility_manager.bind(bound["anvil"])          # what another conversation's connect_facility does
     assert call.app.here is bound["delta"] and session.call(mine).app.here is bound["delta"]
     assert session.call(theirs).app.here is bound["anvil"]     # one that has made no call yet: the one bound last
@@ -131,16 +137,16 @@ def _connect(session: Core, agent: Agent, context) -> None:
     connected(call.app.on(context))
 
 
-def test_each_agent_of_a_conversation_stays_on_the_facility_it_connected():
+async def test_each_agent_of_a_conversation_stays_on_the_facility_it_connected():
     """Two sub-agents, two machines: one's yes had started the other's block, on the other's facility."""
     session, bound = _facilities("anvil", "delta")
     one, two, three = (Agent(name, root="chat") for name in ("one", "two", "three"))
     main = Agent(root="chat", main=True)
     _connect(session, one, bound["anvil"])
-    assert session.call(three).app.here is bound["anvil"]        # it connected nothing: its conversation's
+    assert await _ran_on(session, three) == "anvil"              # it connected nothing: its conversation's
     _connect(session, two, bound["delta"])
     assert session.call(one).app.here is bound["anvil"] and session.call(two).app.here is bound["delta"]
-    assert session.call(three).app.here is bound["anvil"]        # …which stays its own once it has made a call there
+    assert session.call(three).app.here is bound["anvil"]        # …which stays its own once a call of its own ran there
     assert session.call(main).app.here is bound["delta"]         # its first call: the one connected last
     _connect(session, one, bound["delta"])
     assert session.call(one).app.here is bound["delta"]          # its own connect moves its own calls
@@ -199,11 +205,14 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
     for name, context in bound.items():
         context.state.endpoint_id = f"ep-{name}"
         _shape_runtime(session.app.on(context), "compute").runner = Runner(name)
+        context.env_runner = Runner(f"{name}'s builds")
         context.tasks["compute-1"] = TaskHandle(future=_PendingFuture(), shape="compute", session_id="default",
                                                 command="sleep 60", submitted_at=0.0, ceiling_s=60.0)
+    session.app.swarm_logins["ep-far"] = Runner("a swarm's")          # its facility is not connected here
     ran = session.app.reconciler.start("batch", asyncio.sleep(3600))
     await session.close()
-    assert sorted(closed) == ["anvil", "delta"] and sorted(written) == ["ep-anvil", "ep-delta"]
+    assert sorted(closed) == ["a swarm's", "anvil", "anvil's builds", "delta", "delta's builds"]
+    assert sorted(written) == ["ep-anvil", "ep-delta"]
     assert ran.cancelled() and not any(c.tasks for c in bound.values())
 
 

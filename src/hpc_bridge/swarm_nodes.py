@@ -28,7 +28,7 @@ from . import batch, governance, meter, sched_channel, sched_jobs, scheduler_ops
 from .agents import Agent
 from .context import AppCtx
 from .exchange import exchange_of
-from .ledger import JOB_LIVE, Ledger
+from .ledger import JOB_LIVE, Ledger, LedgerError
 from .models import (
     BatchStatus,
     BlockLeft,
@@ -61,10 +61,10 @@ from .swarm_sched import (
     _terms,
     _unconfirmed,
     _undecided_at_deadline,
+    billing,
     deadline_of,
     end_job,
     end_mailboxes,
-    live,
     on_its_facility,
     reset_sessions,
     run_stops,
@@ -1256,6 +1256,15 @@ async def reconcile(app: AppCtx) -> None:
     await end_mailboxes(app)
 
 
+def _looping(app: AppCtx) -> bool:
+    """Whether the loop has a swarm left to look after. A ledger that could not be read now ends nothing: it looks
+    again."""
+    try:
+        return bool(billing(app)) or _sweeping(app)
+    except LedgerError:
+        return True
+
+
 def ensure_loop(app: AppCtx) -> None:
     """This process's background loop — started by any swarm call and at bind (`batch_autoloop`): reconcile once,
     then a tick every LOOP_S while a swarm on any facility can bill, its name is swept, or its own login session is
@@ -1273,7 +1282,7 @@ def ensure_loop(app: AppCtx) -> None:
             await reconcile(app)
         except Exception:  # noqa: BLE001 - a failed look is the next one's
             pass
-        while live(app) or _sweeping(app):
+        while _looping(app):
             try:
                 await tick(app)
             except Exception:  # noqa: BLE001 - a failed tick is the next one's; the dead-man switch is the backstop
@@ -1281,7 +1290,5 @@ def ensure_loop(app: AppCtx) -> None:
             app.swarm_ticks += 1
             await asyncio.sleep(LOOP_S)
 
-    try:
-        app.swarm_loop = app.reconciler.start("swarm loop", run(), context=sched_channel.detached_context())
-    except RuntimeError:   # no running loop (a synchronous caller): the next async call starts it
-        app.swarm_loop = None
+    # (None from a synchronous caller: the next async call starts it)
+    app.swarm_loop = app.reconciler.start_or_none("swarm loop", run(), context=sched_channel.detached_context())

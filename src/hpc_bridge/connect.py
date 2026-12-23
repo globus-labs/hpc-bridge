@@ -28,7 +28,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-from . import binding, config, earlier, elsewhere, login_gate, reach, sched_channel, stewards, warmth
+from . import batch, binding, config, earlier, elsewhere, login_gate, reach, sched_channel, stewards, warmth
 from .catalog.entry import CatalogEntry, facility_id_problem, route_limits, shown
 from .catalog.parsers import PARSERS
 from .context import (
@@ -271,7 +271,7 @@ def _preauth_handoff(app: AppCtx, facility: str, target, entry: CatalogEntry, *,
     """The bring-up was denied in a way an interactive login completes: hand it to the user (`_needs_preauth_result`),
     resumed by `connect_facility(<id>)`. A config read from facilities.json is re-read then (`_drop_cached_config`)."""
     _drop_cached_config(app, facility, entry)
-    ask_preauth(app, facility, target, resume=f"connect_facility({facility!r})")
+    ask_preauth(app, facility_key(app), target, resume=f"connect_facility({facility!r})")
     return _needs_preauth_result(facility, target, otp_ok=otp_ok)
 
 
@@ -526,16 +526,15 @@ def target_key(app: AppCtx, facility: str, ssh_host: str | None, details: Facili
 
 def renews(app: AppCtx, facility: str, route: str | None) -> FacilityContext | None:
     """The facility of the session a connect of `facility` would renew, by its name and route alone (in memory: nothing
-    is read) — the only one that answers to both —, else the local default nothing chose, whose place the first connect
-    takes. None: one new to the session, or not to be told yet: a call in flight on another facility never holds this
-    connect off (`_home` finds the one it renews before it binds anything)."""
+    is read): the only one that answers to both. None: one new to the session, or not to be told yet — a call in flight
+    on another facility never holds this connect off (`_home` finds the one it renews before it binds anything). None
+    too with nothing connected: of several first connects at once only one takes the local default's place, so none of
+    them holds that before it binds (its calls, all refused with nothing connected, hold no connect off either)."""
     manager = app.facility_manager
     asked = route or app.route_chosen.get(facility)
     named = [c for c in manager.contexts if not c.implicit and facility in c.names
              and asked in (None, "facility" if capabilities_of(c.facility).facility_endpoint else "personal")]
-    if len(named) == 1:
-        return named[0]
-    return manager.default if manager.default.implicit else None
+    return named[0] if len(named) == 1 else None
 
 
 def _home(app: AppCtx, entry: CatalogEntry, fac) -> FacilityContext | None:
@@ -676,6 +675,8 @@ async def _connect(
     if home is None or placeholder is not None:
         context.facility, context.machine, context.bound_entry = fac, facility, entry
     view = app.on(context)
+    if placeholder is not None:
+        batch.let_go_elsewhere(view)
     try:
         with sched_channel.rebind_guard(view, "connect_facility", facility) as other:
             if other is not None:
@@ -1026,7 +1027,8 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     facilities are left as they are. `new`: the session was not bound to this one, so nothing is let go of. Callers
     hold app.lock, once no teardown is running."""
     app.teardown_task = None  # a FINISHED teardown's result belongs to the endpoint this connect replaces
-    forget_preauth(app, facility)   # this connect got past the one-time login it was asked for, if any
+    # this connect got past the one-time login it was asked for, if any, however the facility was spelled then
+    forget_preauth(app, facility, entry.id, entry.subject, *entry.facility_names())
     compute, old_eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
     old_mep = facility_caps(app).facility_endpoint
     left = None
@@ -1103,7 +1105,7 @@ async def _bring_up_login(
             and not await asyncio.to_thread(_master_alive, target):
         online = await _online_endpoint(fac)
         if online is None and not await _ride_pinned_master(app, fac, target):
-            ask_preauth(app, facility, target, resume=f"connect_facility({facility!r})")
+            ask_preauth(app, facility_key(app), target, resume=f"connect_facility({facility!r})")
             return _needs_preauth_result(facility, target, otp_ok=True)
         if online is not None:
             app.state = EndpointState(endpoint_id=online, reused=True)  # _provision then skips the bootstrap

@@ -853,6 +853,27 @@ async def test_a_block_left_behind_earlier_work_ends_with_its_endpoints_blocks(e
         runner.settle()
 
 
+@pytest.mark.usefixtures("released")
+async def test_a_block_that_came_up_during_the_stop_leaves_the_ones_left_behind_counted(monkeypatch):
+    # The release was confirmed, but a worker answered after its last cancel: a block is up there still, so nothing says
+    # the one left behind earlier work ended — the answer is `draining`, and its clock had stopped all the same.
+    from hpc_bridge import stopping
+    from hpc_bridge.context import LeftBehind, TaskHandle
+    from tests.support.runners import _PendingFuture
+
+    app, rt, runner = _app()
+    try:
+        rt.block.warm_confirmed_at = time.monotonic()
+        handle = TaskHandle(future=_PendingFuture(), shape="compute", session_id="default", command="sleep 60",
+                            submitted_at=time.monotonic(), ceiling_s=60)
+        app.left_behind.append(LeftBehind(since=time.monotonic(), nodes=1, work=[handle], endpoint_id="fake-eid"))
+        monkeypatch.setattr(stopping, "_answered_since", lambda *_a: True)
+        st = await server._stop_endpoint(app)
+        assert st.status == "draining" and len(app.left_behind) == 1, st
+    finally:
+        runner.settle()
+
+
 async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_that_block_alone():
     # N10 (R4C): a row sent on job 101, which a check then found gone, reached the block the user confirmed next (job
     # 102) and refused there, as its guard must — and the batch's refusal path reaped that new block, the confirmed one:

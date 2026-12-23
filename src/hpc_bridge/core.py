@@ -63,7 +63,7 @@ from .context import (
     scheduler_of,
     view_of,
 )
-from .facility_manager import FacilityContext, FacilityManager
+from .facility_manager import FacilityContext, FacilityManager, OtherFacility, UnknownFacility
 from .ledger import LedgerError
 from .lifecycle import EndpointState
 from .login import LoginFlow, LoginMode
@@ -131,12 +131,16 @@ async def _list_facilities(query: str = "") -> list[CatalogSummary]:
 
 async def _complete_preauth(app: AppCtx, code: str, facility: str | None = None) -> PreauthStatus:
     """The login this conversation was asked for (context.ask_preauth), opened with the user's one-time code:
-    `facility`'s, else the only one waiting. Two waiting and none named: asked which — a code sent to the wrong
-    facility is spent there, and counts as a failed login."""
+    `facility`'s (any name it answers to), else the only one waiting. Two waiting and none named: asked which — a code
+    sent to the wrong facility is spent there, and counts as a failed login."""
     from . import preauth as _pre
     from .state import _state_dir
 
     waiting = preauths(app)
+    if facility is not None and facility not in waiting:
+        names = {n for c in app.facility_manager.contexts if facility in c.names for n in c.names}
+        meant = [key for key in waiting if key in names]
+        facility = meant[0] if len(meant) == 1 else facility
     if not waiting or (facility is not None and facility not in waiting):
         others = f" (waiting for one: {', '.join(waiting)})" if waiting else ""
         return PreauthStatus(phase="failed", waiting=list(waiting),
@@ -198,9 +202,9 @@ async def _connect_facility(
     with guard as other:
         if other is not None and renewed is not None:
             key = connect.target_key(app, facility, ssh_host, details, route)   # local, no await: never stale
-            if key is not None and (key == renewed.key or renewed.implicit):
+            if key == renewed.key:
                 sched_channel.hold_new_calls(app.on(renewed), "connect_facility", facility)
-            if key in (None, renewed.key) or renewed.implicit:   # (else for another one after all: it goes on)
+            if key in (None, renewed.key):   # (else for another one after all: it goes on)
                 return connect.busy(facility, other)
         warmth.note_wake(app)
         res = await connect._connect_facility(app, facility, ssh_host, details, route=route, run_login=run_login)
@@ -297,8 +301,14 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     if id is None or id == "":   # no id: the ledger's listing — a read, which starts nothing
         # …and, the login node up on an endpoint hpc-bridge stood up over SSH, what of hpc-bridge's runs there (one
         # read on the free login shape, reused for a minute; never brought up for it)
-        return await commands._with_footprint(app, batch.listing(app, offset=offset, limit=limit, facility=facility,
-                                                        active_only=active_only), wait=False)
+        # (one facility's listing: its own login node, never another's)
+        out = batch.listing(app, offset=offset, limit=limit, facility=facility, active_only=active_only)
+        if facility is not None:
+            try:
+                app = app.on(app.facility_manager.find(facility))
+            except UnknownFacility:   # not connected: only its records are known
+                return out
+        return await commands._with_footprint(app, out, wait=False)
     if isinstance(id, str) and id.startswith("swm-"):   # swarm phase 3: its job and its nodes
         return await swarm_nodes.status(app, agent, id)
     if isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
@@ -416,8 +426,9 @@ def new_request() -> None:
 
 def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
     """The facility of the session that something of ours with this id is on: a task (by our id or Globus's) by the
-    facility that holds its handle, else, as a batch, job, envelope, campaign or swarm, by the endpoint and facility of
-    its record. None: no such id, or its facility is not connected."""
+    facility that holds its handle, else, as a batch, job, envelope, campaign, swarm or swarm node, by the endpoint and
+    facility of its record — a batch's, else by who runs it (its facility was renamed, its endpoint is gone). None: no
+    such id, or its facility is not connected."""
     for view in app.views():
         if ident in view.tasks or any(getattr(h.future, "task_id", None) == ident for h in view.tasks.values()):
             return view.here
@@ -436,12 +447,24 @@ def _home_of(app: AppCtx, ident: str) -> FacilityContext | None:
         elif batch.is_task_uuid(ident):   # a Globus task id: a command's, or a batch row's
             row = led.task_by_tid(ident)
             rec = led.batch(str(row["batch_id"])) if row is not None else led.itask(ident)
+        elif ident.startswith("hnd-"):   # a swarm node's handle, or a command's on it (`hnd-….n`): its swarm's
+            node = led.swarm_handle(ident.partition(".")[0])
+            rec = led.swarm(str(node["swarm_id"])) if node is not None else None
         else:
             rec = led.batch(ident) if led.has_batch(ident) else None
     except LedgerError:
         return None
     home = view_of(app, rec.get("endpoint_id"), rec.get("facility")) if rec is not None else None
+    home = home or next((view for view in app.views() if ident in view.batches), None)
     return home.here if home is not None else None
+
+
+def _failure(tool: str, exc: Exception) -> tuple[str, str]:
+    """(reason, notice) of a tool call that failed: one sent to the wrong facility is refused in its own words."""
+    if isinstance(exc, OtherFacility):
+        return "other_facility", f"Refused: {exc}"
+    why = f"{type(exc).__name__}: {exc}"
+    return why, f"{tool} failed: {why}"
 
 
 def _says_its_facility(tool: _Tool) -> _Tool:
@@ -468,14 +491,33 @@ class ToolCall:
         self.agent = agent
 
     def _on(self, *idents: object) -> AppCtx:
-        """The session on the facility that the first of `idents` we know (a task, batch, job, envelope, campaign or
-        swarm id) is on, for a call that named none: an id says which facility it means."""
-        if self.app.call.named is None:
-            home = next((h for i in idents if isinstance(i, str) and (h := _home_of(self.app, i)) is not None), None)
-            if home is not None and home is not self.app.here:
-                self.app.call.named = home.key
+        """The session on the facility this call acts on: the one that the first of `idents` we know (a task, batch,
+        job, envelope, campaign, swarm or node id) is on — an id says which facility a call that names none means —,
+        else the one it named, else its agent's default, which that agent's calls then stay on when another agent
+        connects elsewhere. Raises OtherFacility for a call that named another facility than its id's."""
+        for ident in idents:
+            home = _home_of(self.app, ident) if isinstance(ident, str) else None
+            if home is None:
+                continue
+            if home is not self.app.here:
+                if self.app.call.named is not None:
+                    raise OtherFacility(str(ident), home.key, self.app.here.key)
                 self.app = self.app.on(home)
+                self.app.call.named = home.key
+            break
+        call, here = self.app.call, self.app.here
+        # (nothing chosen yet: the first connect's, whoever makes it; an agent nobody named: always the last connect's)
+        if call.named is None and call.agent and not here.implicit:
+            self.app.default_of[call.agent] = here
+            self.app.default_of.setdefault(call.agent_scope, here)
         return self.app
+
+    def _shell_failure(self, tool: str, exc: Exception) -> ShellOutcome:
+        """The answer of a shell tool that raised: refused where its id was sent to the wrong facility, else failed."""
+        if isinstance(exc, OtherFacility):
+            reason, notice = _failure(tool, exc)
+            return calls._refused_shell(self.app, DEFAULT_SHAPE, notice, reason)
+        return _error_outcome(exc)
 
     # -- signing in and connecting
 
@@ -507,7 +549,7 @@ class ToolCall:
         nodes: int | None = None, whole_node: bool | None = None, walltime: str | None = None,
         env: EnvRequest | None = None, wait_s: float = 0.0,
     ) -> EndpointStatus:
-        app, agent = self.app, self.agent
+        app, agent = self._on(), self.agent
         if shape == DEFAULT_SHAPE and (got := await calls._swarm_refusal(app, agent)) is not None:
             # a swarm is open: a billed block is not this agent's to start
             return calls._refused_endpoint(app, got[1], got[0])
@@ -528,7 +570,7 @@ class ToolCall:
 
     @_says_its_facility
     async def _stopped(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
-        app = self.app
+        app = self._on()
         t0, began = time.monotonic(), time.time()
         st = await stopping._stop_endpoint(app, jobs, campaigns, swarms, agent=self.agent)
         if st.status not in ("down", "draining"):
@@ -550,20 +592,21 @@ class ToolCall:
 
     @_says_its_facility
     async def _torn_down(self, jobs: Ending, campaigns: Ending, swarms: Ending) -> EndpointStatus:
-        return await stopping._teardown_endpoint(self.app, jobs, campaigns, swarms, agent=self.agent)
+        return await stopping._teardown_endpoint(self._on(), jobs, campaigns, swarms, agent=self.agent)
 
     # -- commands
 
     @_says_its_facility
     async def login_shell(self, command: str) -> LoginShellResult:
-        return dispatch.for_agent(await commands._login_shell(self.app, command, self.agent))
+        return dispatch.for_agent(await commands._login_shell(self._on(), command, self.agent))
 
     @calls._fills_spend
     @_says_its_facility
     async def run_shell(self, command: str, session_id: str = "default", shape: str = DEFAULT_SHAPE,
                         confirm_spend: bool = False, node: str | None = None) -> ShellOutcome:
-        app, agent = self.app, self.agent
+        agent = self.agent
         try:
+            app = self._on(node)
             if node is not None:
                 return await swarm_nodes.node_shell(app, agent, node, command, session_id, shape, confirm_spend)
             if (got := await calls._swarm_door(app, agent, command, shape, confirm_spend)) is not None:
@@ -575,22 +618,23 @@ class ToolCall:
                 app, command, calls._agent_session(agent, session_id), shape, agent_call=True,
                 confirm_spend=confirm_spend, agent=agent))
         except Exception as exc:  # noqa: BLE001
-            return _error_outcome(exc)
+            return self._shell_failure("run_shell", exc)
 
     @calls._fills_spend
     @_says_its_facility
     async def poll_task(self, task_id: str, wait: float = 0.0) -> ShellOutcome:
         try:
+            app = self._on(task_id)
             if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
-                return await swarm_nodes.poll(self.app, self.agent, task_id, wait)
-            return dispatch.for_agent(await commands._poll_task(self._on(task_id), task_id, wait))
+                return await swarm_nodes.poll(app, self.agent, task_id, wait)
+            return dispatch.for_agent(await commands._poll_task(app, task_id, wait))
         except Exception as exc:  # noqa: BLE001
-            return _error_outcome(exc)
+            return self._shell_failure("poll_task", exc)
 
     @calls._fills_spend
     @_says_its_facility
     async def reset_session(self, session_id: str = "default", shape: str = DEFAULT_SHAPE) -> ShellOutcome:
-        app, agent = self.app, self.agent
+        app, agent = self._on(), self.agent
         try:
             if shape == DEFAULT_SHAPE and (got := await calls._swarm_refusal(app, agent)) is not None:
                 # the block's session needs the block: refused at once
@@ -613,8 +657,8 @@ class ToolCall:
         memory_gb: float | None = None, gpus: int | None = None, concurrency: int | None = None,
         pin: bool | None = None, pilot: int = 0, env: EnvRequest | None = None, campaign_id: str | None = None,
     ) -> BatchStatus:
-        app, agent = self._on(batch_id, campaign_id), self.agent
         try:
+            app, agent = self._on(batch_id, campaign_id), self.agent
             if (got := await calls._swarm_refusal(app, agent)) is not None:
                 return BatchStatus(phase="refused", reason=got[0], notice=got[1])
             if agent.foreign(session_id):
@@ -624,8 +668,8 @@ class ToolCall:
                 idempotent, confirm_spend, batch_id, cores, memory_gb, gpus, concurrency, pin, pilot, env, campaign_id,
                 agent=agent)
         except Exception as exc:  # noqa: BLE001
-            return BatchStatus(phase="refused", reason=f"{type(exc).__name__}: {exc}",
-                               notice=f"run_batch failed: {type(exc).__name__}: {exc}")
+            reason, notice = _failure("run_batch", exc)
+            return BatchStatus(phase="refused", reason=reason, notice=notice)
 
     @_says_its_facility
     async def submit_job(
@@ -636,7 +680,7 @@ class ToolCall:
         adopt: str | None = None, envelope: EnvelopeRequest | None = None, confirm_spend: bool = False,
         exclude_jobs: list[str] | None = None, env: EnvRequest | None = None,
     ) -> JobStatus:
-        app, agent = self.app, self.agent
+        app, agent = self._on(), self.agent
         try:
             if (got := await calls._swarm_refusal(app, agent)) is not None:
                 return JobStatus(phase="refused", reason=got[0], notice=got[1])
@@ -658,14 +702,14 @@ class ToolCall:
             return await _status(self._on(id), id, detail, offset, limit, wait_s, facility, active_only,
                                  agent=self.agent)
         except Exception as exc:  # noqa: BLE001
-            return BatchStatus(batch_id=id, phase="refused", reason=f"{type(exc).__name__}: {exc}",
-                               notice=f"status failed: {type(exc).__name__}: {exc}")
+            reason, notice = _failure("status", exc)
+            return BatchStatus(batch_id=id, phase="refused", reason=reason, notice=notice)
 
     async def cancel(self, id: str, mode: str = "drain") -> CancelResult:  # noqa: A002
         try:
             return await _cancel(self._on(id), id, mode, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
-            return CancelResult(id=str(id), status="refused", notice=f"cancel failed: {type(exc).__name__}: {exc}")
+            return CancelResult(id=str(id), status="refused", notice=_failure("cancel", exc)[1])
 
     @_says_its_facility
     async def open_campaign(self, pool: CampaignPool | None = None, envelope: EnvelopeRequest | None = None,
@@ -680,23 +724,23 @@ class ToolCall:
                 envelope.model_dump(exclude_none=True) if envelope is not None else None, confirm_spend, campaign_id,
                 exclude_jobs, agent=self.agent)
         except Exception as exc:  # noqa: BLE001
-            return CampaignResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                                  notice=f"open_campaign failed: {type(exc).__name__}: {exc}"[:400])
+            reason, notice = _failure("open_campaign", exc)
+            return CampaignResult(phase="refused", reason=reason.partition(":")[0][:80], notice=notice[:400])
 
     @_says_its_facility
     async def open_swarm(self, **request: Any) -> SwarmResult:
         try:
             return await swarm.open_swarm(self._on(request.get("swarm_id")), self.agent, **request)
         except Exception as exc:  # noqa: BLE001
-            return SwarmResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                               notice=f"open_swarm failed: {type(exc).__name__}: {exc}"[:400])
+            reason, notice = _failure("open_swarm", exc)
+            return SwarmResult(phase="refused", reason=reason.partition(":")[0][:80], notice=notice[:400])
 
     async def assign_node(self, swarm_id: str, worker: str) -> NodeResult:
         try:
-            return await swarm_nodes.assign(self.app, self.agent, swarm_id, worker)
+            return await swarm_nodes.assign(self._on(swarm_id), self.agent, swarm_id, worker)
         except Exception as exc:  # noqa: BLE001
-            return NodeResult(phase="refused", reason=f"{type(exc).__name__}"[:80],
-                              notice=f"assign_node failed: {type(exc).__name__}: {exc}"[:400])
+            reason, notice = _failure("assign_node", exc)
+            return NodeResult(phase="refused", reason=reason.partition(":")[0][:80], notice=notice[:400])
 
     async def report_issue(self, *, tools: tuple[str, ...], **report: Any) -> IssueDraft:
         """`tools`: the names of the server's tools, which a report may show."""
@@ -771,10 +815,6 @@ class Core:
         chat, who = agent.consent, agent.name or agent.consent
         context = (default_facility(self.app.for_call(chat, agent=who)) if facility is None
                    else self.app.facility_manager.find(facility))
-        # (nothing chosen yet: the first connect's, whoever makes it; an agent nobody named: always the last connect's)
-        if facility is None and who and not context.implicit:
-            self.app.default_of[who] = context
-            self.app.default_of.setdefault(chat, context)
         call = ToolCall(self.app.for_call(chat, context, agent=who), agent)
         call.app.call.named = context.key if facility is not None else None
         _CURRENT.set(call)
@@ -794,6 +834,7 @@ class Core:
         for view in bound:
             view.tasks.clear()  # drop any live poll handles — their blocks are going away with the process
         held = [rt.runner for view in bound for rt in view.shapes.values()]
+        held += [*(view.env_runner for view in bound), *app.swarm_logins.values()]
         held += [work.runner for view in bound for work in (*view.batches.values(), *view.campaigns.values())]
         for runner in held:
             if runner is not None:

@@ -707,10 +707,24 @@ def _elsewhere(app: AppCtx, camp: dict[str, Any]) -> str | None:
 
 
 def _live(app: AppCtx, camp: dict[str, Any]) -> _Live:
-    live = app.campaigns.get(camp["id"])
-    if live is None:
-        live = _Live(camp["id"], _runner_for(app, camp), str(camp["uec_hash"]))
-        app.campaigns[camp["id"]] = live
+    """This process's live part of the campaign: one, whichever facility of the session asks. One that was only read on
+    another facility, its own not connected then, moves here once this is its own."""
+    cid = camp["id"]
+    live = app.campaigns.get(cid)
+    if live is not None:
+        return live
+    there = next((v for v in app.views() if cid in v.campaigns), None)
+    if there is None:
+        live = _Live(cid, _runner_for(app, camp), str(camp["uec_hash"]))
+    else:
+        live = there.campaigns[cid]
+        if _elsewhere(app, camp) is not None:
+            return live
+        del there.campaigns[cid]
+        if live.loop is not None:
+            live.loop.cancel()
+            live.loop = None
+    app.campaigns[cid] = live
     return live
 
 
@@ -1668,6 +1682,8 @@ async def _resume(app: AppCtx, cid: str, *, confirm_spend: bool, agent_id: str =
         return _refused("closed", f"{cid} is {camp['state']}: it cannot be resumed. Open a new campaign.",
                         campaign=info_of(app, camp), terms=terms)
     if camp["state"] == "open" and _mine(app, camp):
+        if (why := _elsewhere(app, camp)) is not None:   # before anything of it is made here
+            return _refused("elsewhere", f"Refused: {why}.", campaign=info_of(app, camp), terms=terms)
         _live(app, camp)
         return CampaignResult(phase="open", campaign=info_of(app, camp), terms=terms, envelope=_envelope_of(app, camp),
                               notice=f"{cid} is open: nothing to resume.")
@@ -2137,10 +2153,8 @@ def _start_loop(app: AppCtx, cid: str) -> None:
     live = app.campaigns.get(cid)
     if live is None or not app.batch_autoloop or (live.loop is not None and not live.loop.done()):
         return
-    try:
-        live.loop = app.reconciler.start("campaign", _loop(app, cid), key=cid, context=sched_channel.detached_context())
-    except RuntimeError:
-        live.loop = None
+    live.loop = app.reconciler.start_or_none("campaign", _loop(app, cid), key=cid,
+                                             context=sched_channel.detached_context())
 
 
 async def _loop(app: AppCtx, cid: str) -> None:
@@ -2916,14 +2930,16 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
             led.update_batch(bid, state="cancelled", cancel_requested="abort")
         elif b["state"] == "admitting":
             led.update_batch(bid, state="needs_confirmation", pause_reason="drained")
-    if mode == "abort" and b.get("results_dir") and facility_caps(app).has_login_channel:
+    cid = str(b.get("campaign_id") or "")
+    camp = led.campaign(cid)
+    # its marker goes to its campaign's own facility, never to the login node of another one
+    here = camp is not None and _elsewhere(app, camp) is None
+    if mode == "abort" and b.get("results_dir") and here and facility_caps(app).has_login_channel:
         d = row_engine.quoted_dir(row_engine.batch_dir(str(b["results_dir"]), bid))
         try:
             await _login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
         except Exception:  # noqa: BLE001 - its rows run to their own end then: said below
             pass
-    cid = str(b.get("campaign_id") or "")
-    camp = led.campaign(cid)
     if camp is not None and cid in app.campaigns:
         _collect(app, camp)
     c = led.counts(bid)
@@ -2931,8 +2947,10 @@ async def cancel_batch(app: AppCtx, bid: str, mode: str = "drain") -> CancelResu
     return CancelResult(id=bid, status="draining" if out else "down", mode=mode,  # type: ignore[arg-type]
                         backlog_dropped=dropped, in_flight=out,
                         notice=f"{bid} ({'aborted' if mode == 'abort' else 'drained'}) in campaign {cid}: {out} row(s) "
-                               "still out" + (", each ends within a few seconds (its CANCELLED marker)"
-                                              if mode == "abort" and out else "") + ". The campaign runs on.")
+                               "still out" + ("" if mode != "abort" or not out else
+                                              ", each ends within a few seconds (its CANCELLED marker)" if here else
+                                              ", each to its own end (its facility is not connected: nothing told "
+                                              "them to stop)") + ". The campaign runs on.")
 
 
 # ---- the stop (stop_endpoint / teardown_endpoint) --------------------------------------------------------------------

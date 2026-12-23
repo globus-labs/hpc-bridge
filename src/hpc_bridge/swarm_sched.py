@@ -31,7 +31,7 @@ from . import batch, governance, meter, node_install, row_engine, sched_channel,
 from .agents import Agent
 from .context import AppCtx, facility_meta, view_of
 from .exchange import exchange_of, exchange_scope
-from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
+from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger, LedgerError
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
 from .sched_adapter import adapter_for
 
@@ -1532,11 +1532,20 @@ async def end_mailboxes(app: AppCtx) -> None:
 
 # ---- the stop's question ---------------------------------------------------------------------------------------------
 
-def live(app: AppCtx) -> list[dict[str, Any]]:
+def billing(app: AppCtx) -> list[dict[str, Any]]:
     """The swarms whose job can still bill, on ANY facility. No ledger (none yet, or one that cannot live on this
-    state dir) means none: a single agent's stop never fails on a look for swarms."""
+    state dir) means none: a single agent's stop never fails on a look for swarms. Raises LedgerError where there is
+    one that could not be read now (another process holds it): a stop never takes that for no swarm."""
     led = batch.ledger_if_any(app)
     return [] if led is None else [r for r in led.swarms(states=("open", "closing")) if r.get("job_id")]
+
+
+def live(app: AppCtx) -> list[dict[str, Any]]:
+    """`billing`, for what an answer names beside its own work: none where the ledger could not be read now."""
+    try:
+        return billing(app)
+    except LedgerError:
+        return []
 
 
 def callers(agent: Agent, row: dict[str, Any]) -> bool:
@@ -1589,4 +1598,4 @@ def for_stop(app: AppCtx, agent: Agent) -> list[dict[str, Any]]:
     question says whose), and the caller's own (`callers`), whatever facility is bound now. Never another session's
     swarm elsewhere. With nothing bound: the caller's own alone."""
     eid = app.state.endpoint_id
-    return [r for r in live(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]
+    return [r for r in billing(app) if (eid is not None and r.get("endpoint_id") == eid) or callers(agent, r)]

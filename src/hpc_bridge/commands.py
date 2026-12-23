@@ -553,9 +553,11 @@ def _start_stop(app: AppCtx, task_id: str, session_id: str, key: str) -> None:
     if handle is None:
         return
     handle.stop = "sending"
-    handle.stop_task = app.reconciler.start(
+    handle.stop_task = app.reconciler.start_or_none(
         "stop of a cancelled command", _stop_cancelled(app, handle, session_id, key), key=task_id,
         context=sched_channel.detached_context())
+    if handle.stop_task is None:
+        handle.stop = "unsent: the server is closing"
 
 
 async def _stop_verdict_first(app: AppCtx, task_id: str) -> None:
@@ -687,8 +689,8 @@ def _footprint_soon(app: AppCtx) -> None:
     busy = app.footprint_task is not None and not app.footprint_task.done()
     if eid is None or _footprint_held(app, eid)[0] or busy:
         return
-    app.footprint_task = app.reconciler.start("login footprint read", _login_footprint(app), key=eid,
-                                              context=sched_channel.detached_context())
+    app.footprint_task = app.reconciler.start_or_none("login footprint read", _login_footprint(app), key=eid,
+                                                      context=sched_channel.detached_context())
 
 
 _AnswerT = TypeVar("_AnswerT", EndpointStatus, ConnectFacilityResult, BatchStatus)

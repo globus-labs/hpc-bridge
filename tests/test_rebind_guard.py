@@ -372,7 +372,7 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     app, go = slurm.app, asyncio.Event()
 
-    async def run(ap, fac, machine, eid):   # the SSH teardown's task: its state-clearing re-bind comes last
+    async def run(ap, fac, eid):   # the SSH teardown's task: its state-clearing re-bind comes last
         await go.wait()
         async with ap.lock:
             if ap.state.endpoint_id in (eid, None):

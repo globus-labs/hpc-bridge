@@ -766,7 +766,11 @@ async def complete_login(code: str, ctx: Context, stewards: bool | None = None) 
     return await _call(ctx).complete_login(code, stewards)
 
 
-async def complete_preauth(code: str, ctx: Context, facility: _OnFacility = None) -> PreauthStatus:
+async def complete_preauth(
+    code: str, ctx: Context,
+    facility: Annotated[str | None, Field(description=(
+        "The facility the code is for. Default: the one waiting for a code; name it when several are."))] = None,
+) -> PreauthStatus:
     """Open the shared SSH connection to a facility that asked for a ONE-TIME CODE (TOTP / Duo passcode) — the
     FALLBACK after connect_facility returned needs_preauth with preauth_code_ok=true: the user's own terminal comes
     first (the preauth_command); use this only if they cannot run it. Ask the USER for the current code from their

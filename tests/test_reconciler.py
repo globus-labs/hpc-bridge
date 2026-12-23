@@ -8,7 +8,11 @@ from pathlib import Path
 import pytest
 
 import hpc_bridge
+from hpc_bridge import batch, commands
+from hpc_bridge.context import TaskHandle
 from hpc_bridge.reconciler import Reconciler
+from tests.support.runners import _PendingFuture
+from tests.support.sessions import _facilities
 
 SRC = Path(hpc_bridge.__file__).parent
 
@@ -77,6 +81,25 @@ async def test_a_failure_nobody_waits_for_is_logged(capsys):
 def test_with_no_running_loop_nothing_is_started():
     with pytest.raises(RuntimeError):
         Reconciler().start("loop", _forever())
+
+
+async def test_work_left_undone_at_the_shutdown_never_fails_the_call_that_wanted_it(monkeypatch):
+    """A call that ends while the server does — cancelled on its way out above all — keeps its own answer: what it would
+    have started is not started, and says so where it is said at all."""
+    session, _bound = _facilities("anvil")
+    app = session.app
+    app.tasks["login-1"] = TaskHandle(future=_PendingFuture(), shape="login", session_id="default", command="sleep 60",
+                                      submitted_at=0.0, ceiling_s=60.0, client_cancelled=True)
+    monkeypatch.setattr(commands, "_footprint_eligible", lambda _app: "ep-anvil")
+    await app.reconciler.close()
+    assert app.reconciler.start_or_none("loop", _forever()) is None
+    commands._start_stop(app, "login-1", "default", "k")
+    assert app.tasks["login-1"].stop.startswith("unsent: ") and app.tasks["login-1"].stop_task is None
+    commands._footprint_soon(app)
+    assert app.footprint_task is None
+    app.batch_autoloop, run = True, batch._Run("b-1", None)
+    batch._start_loop(app, run)
+    assert run.loop is None
 
 
 def test_only_the_reconciler_starts_background_tasks():

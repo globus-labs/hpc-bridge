@@ -251,7 +251,7 @@ async def test_red_n5_a_stale_teardown_never_tears_down_what_was_never_asked(wor
     app.teardown_task, app.teardown_eid = t, OTHER             # a finished teardown of another endpoint, never seen
     started: list[str] = []
 
-    async def run(ap, fac, machine, eid):
+    async def run(ap, fac, eid):
         started.append(eid)
         return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, notice="torn down")
 
@@ -268,7 +268,7 @@ async def test_red_n5b_a_teardown_that_asked_nothing_starts_none(world, monkeypa
     app.state.endpoint_id = None
     started: list[str] = []
 
-    async def run(ap, fac, machine, eid):
+    async def run(ap, fac, eid):
         started.append(eid)
         return EndpointStatus(status="down", block_state="cold", endpoint_id=eid, notice="torn down")
 

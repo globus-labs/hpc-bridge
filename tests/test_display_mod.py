@@ -9,10 +9,13 @@ import importlib.util
 import json
 import re
 from pathlib import Path
+from typing import get_args
 
 from mcp.server.fastmcp import FastMCP
 
 from hpc_bridge import server
+from hpc_bridge.display import Call, headline
+from hpc_bridge.models import ConnectFacilityResult, EndpointStatus, ShellOutcome
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -59,3 +62,22 @@ async def test_the_recorded_answers_are_what_the_server_answers_today():
     assert (ROOT / "hooks" / "display.fixtures.ts").read_text() == want, (
         "hooks/display.fixtures.ts is stale: run `PYTHONPATH=src python scripts/display_mod_fixtures.py`, then "
         "`claude plugin test .`")
+
+
+def test_the_band_knows_every_status_word_the_server_leads_with():
+    """An answer of a server bound to no facility leads with what happened, and a one-word head has the shape of a
+    facility's id: the band took `stopped` and `refused` for facilities, and the real one's block stayed `warm`. Every
+    such word the headlines can start with is in the mod's list, and no other."""
+    answers = [(tool, EndpointStatus(status=s, block_state="cold", spend_stopped=stopped, notice="n"))
+               for tool in ("ensure_endpoint_up", "stop_endpoint", "teardown_endpoint")
+               for s in get_args(EndpointStatus.model_fields["status"].annotation) for stopped in (None, True, False)]
+    answers += [(tool, ShellOutcome(phase=p, block_state="cold"))
+                for tool in ("run_shell", "poll_task", "reset_session")
+                for p in get_args(ShellOutcome.model_fields["phase"].annotation)]
+    answers += [("connect_facility", ConnectFacilityResult(phase=p, facility="polaris", notice="n"))
+                for p in get_args(ConnectFacilityResult.model_fields["phase"].annotation)]
+    heads = {headline(answer, Call(tool)).split(" · ")[0] for tool, answer in answers}
+    found = re.search(r"^export const STATUS_HEADS: readonly string\[\] = \[(.+)\]$",
+                      (ROOT / "hooks" / "answer.ts").read_text(), re.MULTILINE)
+    assert found, "hooks/answer.ts: STATUS_HEADS"
+    assert sorted(re.findall(r"'([a-z]+)'", found.group(1))) == sorted(h for h in heads if " " not in h)

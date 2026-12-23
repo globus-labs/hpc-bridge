@@ -36,6 +36,7 @@ from .context import (
     SentCheck,
     ShapeRuntime,
     ask_preauth,
+    call_words,
     facility_caps,
     facility_key,
     facility_meta,
@@ -714,7 +715,7 @@ def _cold_swarms(app: AppCtx, agent: Agent) -> list[dict]:
     settles its endpoint's and the caller's own, never per recorded endpoint (the branch's review round 1: two
     endpoints' stops each ended the caller's swarm)."""
     eids = earlier.stop_endpoints(app)
-    return [r for r in swarm_sched.live(app) if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
+    return [r for r in swarm_sched.billing(app) if r.get("endpoint_id") in eids or swarm_sched.callers(agent, r)]
 
 
 async def _stop_endpoint_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None = None) -> EndpointStatus:
@@ -957,15 +958,13 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # the block's scheduler job, read before its shape goes: an offline endpoint's answer names it
         rt_now = app.shapes.get(DEFAULT_SHAPE)
         job_before = rt_now.block.job if rt_now is not None else None
-        kept = None if confirmed and not up_late else warmth._ssh_left(rt_now)   # what a cancel did not confirm ended
-        # its spend stays in the session total (to its latest end where the block may still be up), its checks with
-        # the endpoint
-        warmth._drop_compute_shape_locked(app, released=confirmed and not up_late)
-        if confirmed:  # the release cancelled every pilot of this endpoint: a re-bind names none (an unconfirmed one —
-            app.ssh_left.pop(eid, None)  # a cold channel, a refused qdel, out of time — may have left a held one)
-            warmth._end_left_behind(app, eid)   # …and a block left there behind earlier work ended with them
-        if kept is not None:   # may bill on: a re-bind, a stop of another facility and a refusal here name it
-            app.ssh_left[eid] = kept
+        # its spend stays in the session total (to its latest end where the block may still be up, which is then kept
+        # to be named), its checks with the endpoint
+        ended = confirmed and not up_late
+        warmth._drop_compute_shape_locked(app, released=ended)
+        if ended:   # the release cancelled every pilot of this endpoint: nothing left there to name, and a block left
+            app.ssh_left.pop(eid, None)         # there behind earlier work ended with them (never on an unconfirmed
+            warmth._end_left_behind(app, eid)   # one, nor while a block that came up since runs)
         warmth._settle_checks(app, eid, checks, states)
         # a check sent while the release ran (a concurrent ensure_endpoint_up), or a command on the record that no live
         # handle holds since (`warmth._unheld_commands`: its result lost, never polled), was not looked at: what its
@@ -1567,13 +1566,13 @@ def _teardown_late(app: AppCtx, campaigns: str | None) -> EndpointStatus | None:
 def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> EndpointStatus:
     """A teardown with nothing bound tears nothing down ("no endpoint was up"), but is never `down` while work of ours
     can still bill (the branch's review round 1): the caller's own swarms, wherever they run, and every block
-    hpc-bridge's record names (`earlier.on_record`: an earlier session's, unverified) are named with the call that ends
+    hpc-bridge's record names (`earlier.on_record`: another session's, unverified) are named with the call that ends
     them — stop_endpoint, which reaches recorded endpoints with nothing bound, or the coordinator's cancel("swm-…"). It
     ends none of them. (Its Jobs-mode jobs: `sched_jobs.after_teardown`.)"""
     if st.status != "down" and st.status != "draining":
         return st
     rows = swarm_sched.for_stop(app, agent)   # nothing bound: the caller's own
-    blocks, problem = earlier.on_record(app)
+    blocks, kept, problem = earlier.on_record(app)
     words: list[str] = []
     if rows:
         st.swarms = [swarm_sched.info_of(r) for r in rows]
@@ -1585,6 +1584,9 @@ def _teardown_unbound(app: AppCtx, st: EndpointStatus, agent: Agent) -> Endpoint
     if blocks:
         words.append(_earlier_teardown_unbound(blocks))
         st.block_job_id = st.block_job_id or next((b.job for b in blocks if b.job), None)
+    for part in kept:
+        words.append(part.notice or "")
+        st.block_job_id = st.block_job_id or part.block_job_id
     if problem is not None:
         words.append(_earlier_unread_stop(problem))
     if not words:
@@ -1621,7 +1623,7 @@ async def _teardown_seeded_store(app: AppCtx, st: EndpointStatus) -> EndpointSta
         else:
             if not ours:
                 return st
-            gate = await _login_gate(app, app.facility, app.machine)
+            gate = await _login_gate(app, app.facility)
             try:
                 report = await remove() if gate is None else {"host": host, "gate": gate}
             except OSError as exc:
@@ -1935,7 +1937,7 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # teardown task waits for it to unwind before the login-node ops (review round 2, 2026-10-31)
             warmth._abandon_env_repairs(app)
             task = app.teardown_task = app.reconciler.start(
-                "teardown", _run_teardown(app, app.facility, app.machine, eid), key=eid, awaited=True,
+                "teardown", _run_teardown(app, app.facility, eid), key=eid, awaited=True,
                 context=sched_channel.detached_context())   # (no rides: r2 S4)
     return await _await_teardown(app, task)
 
@@ -1966,7 +1968,7 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
         and app.state.endpoint_id == app.teardown_eid
 
 
-async def _run_teardown(app: AppCtx, fac: Any, machine: str | None, eid: str) -> EndpointStatus:
+async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
     """The SSH teardown, start to finish, as ONE task on the facility/endpoint snapshotted when it was claimed:
     release the block, stop its spend clock, gate on a one-time code if needed, then the login-node ops. Never
     raises — _await_teardown returns its result to whichever call is waiting."""
@@ -1979,9 +1981,13 @@ async def _run_teardown(app: AppCtx, fac: Any, machine: str | None, eid: str) ->
         # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
         # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
         # stays in the session total (app.released_spend) — to the block's latest end when the release is not
-        # confirmed: it may run on to its idle-release or its walltime (review round 6)
+        # confirmed: it may run on to its idle-release or its walltime (review round 6), and is named as the stop's is
         await warmth._drop_compute_shape(app, released=bool(confirmed))
-        gate = await _teardown_preauth_gate(app, eid, fac=fac, machine=machine)
+        if confirmed:
+            async with app.lock:
+                app.ssh_left.pop(eid, None)
+                warmth._end_left_behind(app, eid)
+        gate = await _teardown_preauth_gate(app, eid, fac=fac)
         if gate is not None:
             return gate
         return await _finish_teardown(app, eid, fac=fac)
@@ -2155,19 +2161,17 @@ def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = Fals
 
     fac = fac if fac is not None else app.facility
     target = ssh_of(fac).target
-    facility = app.machine or app.pinned_machine or "the facility"
     head = ("TEARDOWN NOT CONFIRMED — nothing was removed: the manager may or may not have stopped, so its endpoint "
             "and any token copy hpc-bridge placed there are still in place. "
             if unconfirmed else
             "TEARDOWN FAILED — nothing was removed: the login-node manager is STILL RUNNING and any token copy "
             "hpc-bridge placed there is still in place. ")
     if ssh_denial and target is not None and key_accepted_second_factor_pending(why):
-        ask_preauth(app, facility, target, resume="teardown_endpoint()")
+        handoff = _ask_teardown_code(app, target)
         app.teardown_asked_code = True
-        handoff = _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint")
         # the handoff itself says to call teardown_endpoint again once the user's own connection is open
         return EndpointStatus(status="up", block_state="cold", endpoint_id=eid, notice=(
-            head + f"The SSH connection to the login node needs its one-time code again. {handoff.notice}"))
+            head + f"The SSH connection to the login node needs its one-time code again. {handoff}"))
     # (a cause that ends its own sentence, as NO_LOGIN does, is not ended twice)
     detail = (_explain_provision_error(RuntimeError(why), fac) + " " if ssh_denial
               else why.rstrip().removesuffix(".") + ". ")
@@ -2199,15 +2203,14 @@ async def _probe_login_node(target: Any) -> tuple[int, str]:
     return rc, (err or "").strip()
 
 
-async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac: Any = None, machine: str | None = None,
-                                 ) -> EndpointStatus | None:
+async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac: Any = None) -> EndpointStatus | None:
     """Teardown is the one post-bootstrap op that MUST SSH the login node (`gce stop` + delete run there).
     On a one-time-code facility with no shared connection open, ask for the code BEFORE any SSH — the same
     handoff connect_facility uses — instead of letting `stop`/`delete` fail their BatchMode logins and then
     reporting "DELETE FAILED" about an endpoint that is in fact still running. The block release above has
     already gone over AMQP, so spend is halted before the user is asked for anything. None = proceed."""
     fac = fac if fac is not None else app.facility
-    gate = await _login_gate(app, fac, machine)
+    gate = await _login_gate(app, fac)
     if gate is None:
         return None
     kind, words = gate
@@ -2235,7 +2238,16 @@ def _keep_pinned_master(app: AppCtx, target: Any) -> None:
         app.pinned_masters[alias] = target
 
 
-async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, str] | None:
+def _ask_teardown_code(app: AppCtx, target: Any) -> str:
+    """The user is asked for the one-time login a teardown's SSH to `target` needs, and the teardown is the call to make
+    again after it. Returns the words for the answer."""
+    resume = call_words(app, "teardown_endpoint")
+    ask_preauth(app, facility_key(app), target, resume=resume)
+    said = _needs_preauth_result(facility_key(app), target, otp_ok=True, resume=resume.removesuffix("()"))
+    return said.notice or ""
+
+
+async def _login_gate(app: AppCtx, fac: Any) -> tuple[str, str] | None:
     """Whether a teardown's SSH may go to the login node now — the bound teardown's (`_teardown_preauth_gate`) and the
     store a failed bring-up left (`_teardown_seeded_store`, review round 1 of #219: it had sent a BatchMode login to a
     one-time-code node whose sign-in was closed — a failing attempt, a fail2ban strike — and its retry another). First
@@ -2266,6 +2278,4 @@ async def _login_gate(app: AppCtx, fac: Any, machine: str | None) -> tuple[str, 
 
         if not key_accepted_second_factor_pending(err):
             return "denied", err or "ssh failed"
-    facility = machine or app.machine or app.pinned_machine or "the facility"
-    ask_preauth(app, facility, target, resume="teardown_endpoint()")
-    return "code", _needs_preauth_result(facility, target, otp_ok=True, resume="teardown_endpoint").notice or ""
+    return "code", _ask_teardown_code(app, target)

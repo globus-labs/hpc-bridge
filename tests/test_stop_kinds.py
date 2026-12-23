@@ -512,6 +512,19 @@ async def test_f1_a_teardown_with_nothing_bound_names_a_block_on_record_never_do
     assert sent == [] and len(_open(EID)) == 1, sent         # nothing reached, nothing released
 
 
+async def test_f1_a_teardown_with_nothing_bound_sends_nobody_to_stop_a_running_servers_block(monkeypatch):
+    """stop_endpoint leaves another server's block alone while that server runs: the teardown had said it releases it."""
+    fac = _Slurm()
+    await _session_1(monkeypatch, fac)
+    s2 = _server(monkeypatch, fac, bound=False, earlier_dead=False)
+    _login(monkeypatch)
+    st = await server._teardown_endpoint(s2, agent=Agent(id="coord"))
+    assert st.status == "draining" and st.spend_stopped is None and st.block_job_id == "40", st
+    assert "block job 40" in st.notice and "another hpc-bridge session that is still running" in st.notice, st.notice
+    assert "this teardown leaves" in st.notice and "earlier" not in st.notice, st.notice
+    assert "releases what of ours" not in st.notice, st.notice
+
+
 async def test_f2_a_cold_stop_that_reaches_no_endpoint_still_asks_about_the_callers_swarm(monkeypatch):
     fac = _Slurm()
     await _session_1(monkeypatch, fac)

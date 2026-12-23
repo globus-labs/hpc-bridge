@@ -878,7 +878,7 @@ class Elsewhere(BaseModel):
     asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `earlier_blocks`: blocks
     another hpc-bridge server left there that may still bill, each by its scheduler job (its block request where no job
     is known). `commands`: commands of ours still running on it. `batches`, `campaigns`, `swarms`: the ids of those
-    still at work. `stop`: the call that stops it."""
+    still at work. `stop`: the call that stops it, or the user's own cancel where none of ours can."""
 
     facility: str
     endpoint_id: str | None = None

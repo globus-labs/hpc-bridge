@@ -394,16 +394,17 @@ class _Renewing:
 
 def test_a_sleep_renews_every_shape_runner_and_the_env_runner_and_is_said_once(monkeypatch):
     app = AppCtx(facility=FakeFacility(), profile=Profile())
-    login, compute, env = _Renewing(), _Renewing(), _Renewing()
+    login, compute, env, swarm = _Renewing(), _Renewing(), _Renewing(), _Renewing()
     server._shape_runtime(app, "login").runner = login
     server._shape_runtime(app, "compute").runner = compute
     app.env_runner = env
+    app.swarm_logins["ep-far"] = swarm            # the login node of a swarm whose facility is not connected
     clock = iter([1000.0, 1030.0, 1030.0 + 600.0, 1030.0 + 600.0 + 5.0])
     monkeypatch.setattr(warmth, "sleep_counter", lambda: next(clock))
     assert warmth.note_wake(app) is None            # the first look only marks the clocks
     assert warmth.note_wake(app) is None            # 30 s: a stall, not a sleep
     assert warmth.note_wake(app) == pytest.approx(600.0)
-    assert login.renewed and compute.renewed and env.renewed
+    assert login.renewed and compute.renewed and env.renewed and swarm.renewed
     note = warmth.take_wake_note(app)
     assert note and "asleep for about 10 min" in note and warmth.take_wake_note(app) is None
     assert warmth.note_wake(app) is None and len(login.renewed) == 1

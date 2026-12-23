@@ -349,10 +349,8 @@ def ensure_reads(app: AppCtx) -> None:
                 return
             await asyncio.sleep(READ_EVERY_S)
 
-    try:
-        loc.telemetry = app.reconciler.start("telemetry reads", run())
-    except RuntimeError:   # no running loop (a synchronous caller): the next placement or bind starts it
-        loc.telemetry = None
+    # (None from a synchronous caller: the next placement or bind starts it)
+    loc.telemetry = app.reconciler.start_or_none("telemetry reads", run())
 
 
 # ---- the view: the samples joined with the ledger, and the rule flags ----------------------------------------------

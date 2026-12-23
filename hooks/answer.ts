@@ -228,12 +228,18 @@ type Block = 'warm' | 'provisioning'
 
 /**
  * What the line above the prompt says, kept between answers: the facility connected last, the compute block of each
- * connected facility (undefined: none up), and the session's spend above 0 (the session's, across facilities). A block
- * seen before any connect was (the mod was reloaded) is under NOT_SEEN.
+ * connected facility (undefined: none up), and the session's spend above 0 (the session's, across facilities). The block
+ * of a server bound to nothing, whose answers name no facility, is under NOT_SEEN until a connect.
  */
 export type Bound = { facility?: string; blocks?: Readonly<Record<string, Block | undefined>>; spend?: string }
 
 const NOT_SEEN = ''
+
+/**
+ * The one-word heads the server starts a summary with when it names no facility (display.py; test_display_mod.py checks
+ * the two against each other). They have the shape of a facility's id and are none.
+ */
+export const STATUS_HEADS: readonly string[] = ['busy', 'connected', 'refused', 'stopped']
 
 /** What `bound` becomes after a successful answer to `tool`, called with `input`. */
 export function nextBound(bound: Bound, tool: string, input: unknown, answer: Answer): Bound {
@@ -242,8 +248,7 @@ export function nextBound(bound: Bound, tool: string, input: unknown, answer: An
   // connect_facility names the facility first in its summary only once it bound it (needs_account, provisioning);
   // its `facility` field echoes what the call typed and is never read. The other facilities keep their blocks.
   if (tool === 'connect_facility' && (f.phase === 'needs_account' || f.phase === 'provisioning')) {
-    const lead = leadOf(answer)
-    next.facility = lead === 'connected' ? undefined : lead
+    next.facility = leadOf(answer)
     const { [NOT_SEEN]: _, ...blocks } = bound.blocks ?? {}
     next.blocks = next.facility === undefined || Object.hasOwn(blocks, next.facility)
       ? blocks
@@ -252,8 +257,8 @@ export function nextBound(bound: Bound, tool: string, input: unknown, answer: An
   // Every answer that says the block's state (ensure_endpoint_up, stop_endpoint, teardown_endpoint, run_shell,
   // poll_task, reset_session), on the compute shape: the default, and a stop's or teardown's.
   const state = f.block_state
-  const on = facilityOf(next, input, answer)
-  if (on !== undefined && !onLogin(input) && (state === 'warm' || state === 'provisioning' || state === 'cold')) {
+  const on = leadOf(answer) ?? (isFacilityNamed(input) ? undefined : next.facility ?? NOT_SEEN)
+  if (on !== undefined && isForBlock(input) && (state === 'warm' || state === 'provisioning' || state === 'cold')) {
     next.blocks = { ...next.blocks, [on]: state === 'cold' ? undefined : state }
   }
   if (typeof f.session_spend === 'number') {
@@ -262,34 +267,30 @@ export function nextBound(bound: Bound, tool: string, input: unknown, answer: An
   return next
 }
 
-/** The summary's first part when it has the shape of a facility's id (the server puts the facility there), else undefined. */
+/**
+ * The facility an answer is about: the server puts it first in the summary, before what it has to say, whichever way
+ * the call was placed (the facility it named, the one a task's id is on, the default). Undefined when it named none.
+ */
 function leadOf(answer: Answer): string | undefined {
-  const lead = answer.summary.split(' · ')[0]
-  return lead !== undefined && SLUG.test(lead) && lead.length <= 32 ? lead : undefined
+  const [lead, said] = answer.summary.split(' · ', 2)
+  return lead !== undefined && said !== undefined && SLUG.test(lead) && !STATUS_HEADS.includes(lead) ? lead : undefined
+}
+
+/** Whether the call named a facility. An answer that then names none refused it: it says nothing of another's block. */
+function isFacilityNamed(input: unknown): boolean {
+  return isObject(input) && typeof input.facility === 'string'
 }
 
 /**
- * Which facility's block an answer is about: the one its summary leads with, when that is a connected one or the one
- * the call named, and for a call that named none once a connect was seen (from then on the server leads with it: one
- * not seen here was connected before the mod was loaded, and a task's id says it ran there); else the one connected
- * last. Undefined for a call that named one this cannot place: its block is not taken for another's.
+ * Whether the call was for the facility's compute block: not one on the login shape (its `shape`, or a poll of a
+ * `login-N` task), nor one on a swarm's node (its `node`, or a poll of an `hnd-….n` task). Compared, never shown.
  */
-function facilityOf(bound: Bound, input: unknown, answer: Answer): string | undefined {
-  const lead = leadOf(answer)
-  const named = isObject(input) && typeof input.facility === 'string' ? input.facility : undefined
-  const isPlaced = named === undefined ? bound.facility !== undefined : lead === named
-  if (lead !== undefined && (isPlaced || Object.hasOwn(bound.blocks ?? {}, lead))) {
-    return lead
-  }
-  return named === undefined ? bound.facility ?? NOT_SEEN : undefined
-}
-
-/** Whether the call ran on the login shape: its `shape`, or a poll of a `login-N` task (compared, never shown). */
-function onLogin(input: unknown): boolean {
+function isForBlock(input: unknown): boolean {
   if (!isObject(input)) {
-    return false
+    return true
   }
-  return input.shape === 'login' || (typeof input.task_id === 'string' && input.task_id.startsWith('login-'))
+  const task = typeof input.task_id === 'string' ? input.task_id : ''
+  return input.shape !== 'login' && typeof input.node !== 'string' && !/^(login|hnd)-/.test(task)
 }
 
 /**

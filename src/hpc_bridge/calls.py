@@ -25,6 +25,7 @@ from .context import (
     AppCtx,
     ShapeRuntime,
     facility_caps,
+    facility_key,
 )
 from .cost import (
     _billable,
@@ -89,13 +90,26 @@ def _fills_spend(tool: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R
                 warmth._settle_left_behind(on)
             with_session_spend(app, out)
             outer = not any(isinstance(a, AppCtx) for a in (*args, *kwargs.values()))   # a ToolCall's own
-            if (outer and (note := warmth._behind_note(app, stop_refused=lambda: _stop_would_refuse(app))) is not None
-                    and note not in (out.notice or "")):
-                out.notice = f"{out.notice} {note}" if out.notice else note
+            for note in _behind_notes(app) if outer else []:
+                if note not in (out.notice or ""):
+                    out.notice = f"{out.notice} {note}" if out.notice else note
             if outer and (woke := warmth.take_wake_note(app)) is not None:   # said once, at the head of the answer
                 out.notice = f"{woke} {out.notice}" if out.notice else woke
         return out
     return answered
+
+
+def _behind_notes(app: AppCtx) -> list[str]:
+    """Why the session's spend grows on blocks nothing has answered on (warmth._behind_note), on any of its facilities:
+    another one's says which it is, since the calls it suggests are for that one."""
+    out = []
+    for on in app.views():
+        note = warmth._behind_note(on, stop_refused=functools.partial(_stop_would_refuse, on))
+        if note is not None:
+            key = facility_key(on)
+            out.append(note if on.here is app.here else
+                       f"On {key} (give each call this suggests facility={key!r}): {note}")
+    return out
 
 
 def _stop_would_refuse(app: AppCtx) -> bool:

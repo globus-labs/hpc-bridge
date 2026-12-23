@@ -682,10 +682,8 @@ def ensure_rotation(app: AppCtx) -> None:
                 return
             await asyncio.sleep(max(1.0, ROTATE_TICK_S * _scale()))
 
-    try:
-        loc.rotation = app.reconciler.start("steward rotation", run())
-    except RuntimeError:   # no running loop (a synchronous caller): the next placement or bind starts it
-        loc.rotation = None
+    # (None from a synchronous caller: the next placement or bind starts it)
+    loc.rotation = app.reconciler.start_or_none("steward rotation", run())
 
 
 def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
@@ -708,8 +706,11 @@ def rotate_soon(app: AppCtx, shape: str, rt: Any) -> None:
     loc = local(app)
     loc.rotating.add(eid)
     until = time.monotonic() + ROTATE_RIDE_S   # from the block's answer: the ride never goes later than this
-    fut = app.reconciler.start("steward credential write",
-                               _rotate_facility(app, shape, rt, eid, str(job), until), key=eid)
+    fut = app.reconciler.start_or_none("steward credential write",
+                                       _rotate_facility(app, shape, rt, eid, str(job), until), key=eid)
+    if fut is None:   # the server is closing
+        loc.rotating.discard(eid)
+        return
     fut.add_done_callback(lambda _f: loc.rotating.discard(eid))
 
 
