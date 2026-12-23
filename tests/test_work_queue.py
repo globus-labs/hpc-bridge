@@ -4,12 +4,15 @@ tested here on both, on hpc-bridge's fakes: no network, no cluster."""
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
+from hpc_bridge import row_engine
+from tests.test_batch_phase1 import _batch_app, _start
 from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
     POOL,
     _BlockRunner,
@@ -153,3 +156,38 @@ async def test_a_campaigns_task_that_failed_is_not_waited_for(world, sent, exc):
     runner.futures[0].fail(exc)
     st = await server._status(world.app, b.batch_id)
     assert st.counts.lost == 1, st.counts
+
+
+# ---- why a row ended -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("said, state, by", [
+    ({"rc": 0}, "done", "result"),
+    ({"rc": 3}, "failed", "result"),
+    ({"rc": 124, "why": "timeout"}, "failed", "result: the wrapper's own timeout (rc 124)"),
+    ({"rc": 124}, "failed", "result"),                                       # the command's own 124
+    ({"rc": row_engine.MEMORY_RC, "why": "memory"}, "failed",
+     f"result: killed at its memory (rc {row_engine.MEMORY_RC})"),
+    ({"rc": row_engine.NO_SPACE_RC, "no_space": True}, "failed",
+     "result: too little free space in the results directory"),
+    ({"rc": 1, "error": "its folder could not be made"}, "failed", "result: its folder could not be made"),
+    ({"rc": row_engine.CANCEL_RC, "why": "cancelled"}, "cancelled",
+     f"evidence: the {row_engine.CANCEL_MARKER} marker (cancel abort)")])
+async def test_a_row_says_why_it_ended_whichever_record_it_is_on(world, said, state, by):  # noqa: F811
+    from hpc_bridge import server
+
+    line = "HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "job": "101", "host": "c1", **said}) + "\n"
+    c = (await _opened(world.app)).campaign
+    in_campaign = await _rows(world.app, c.campaign_id, 1)
+    [runner] = _pool_runners(world, c.token)
+    [row] = world.app.ledger.tasks(in_campaign.batch_id)
+    runner.futures[0].finish(_Res(0, f"HPCB_CHUNK {row['chunk']}\n{line}", ""))
+    await server._status(world.app, in_campaign.batch_id)
+
+    app, _rt, on_block = await _batch_app()
+    alone = await _start(app, n=1)
+    on_block.futures[0].finish(_Res(0, line, ""))
+    await server._status(app, alone.batch_id)
+
+    for led, bid in ((world.app.ledger, in_campaign.batch_id), (app.ledger, alone.batch_id)):
+        [t] = led.tasks(bid)
+        assert (t["state"], t["settled_by"]) == (state, by), (bid, t["evidence"])

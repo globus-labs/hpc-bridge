@@ -2157,6 +2157,21 @@ def _settle(app: AppCtx, q: Queue, key: str, answer: Answer, sent: Sent | None =
         _settle_row(app, q, index, attempt, answer, sent)
 
 
+def _outcome(rep: row_engine.TaskReport) -> tuple[str, str]:
+    """How a row that ran ended, and what says so (`settled_by`)."""
+    if rep.cancelled:
+        return "cancelled", f"evidence: the {row_engine.CANCEL_MARKER} marker (cancel abort)"
+    if rep.no_space:
+        return "failed", "result: too little free space in the results directory"
+    if rep.error:
+        return "failed", f"result: {rep.error}"
+    if rep.why == "memory":
+        return "failed", f"result: killed at its memory (rc {row_engine.MEMORY_RC})"
+    if rep.timed_out:
+        return "failed", "result: the wrapper's own timeout (rc 124)"
+    return "done" if rep.rc == 0 else "failed", "result"
+
+
 def _report_fields(rep: row_engine.TaskReport) -> dict[str, Any]:
     """A row's own result as the ledger keeps it, its use measured inside its block among it."""
     return {"rc": rep.rc, "tail": rep.tail[-row_engine.TAIL_BYTES:],
@@ -2209,14 +2224,8 @@ def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent 
                            evidence="a duplicate attempt (a retried send ran it twice): its first copy's result is "
                                     "still to come")
                 continue
-            if rep.cancelled:
-                state = "cancelled"
-            elif rep.rc == 0:
-                state = "done"
-            else:
-                state = "failed"
-            led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by="result",
-                       **_report_fields(rep))
+            state, why = _outcome(rep)
+            led.settle(bid, rep.index, rep.attempt, state, only_from=HOLDING, settled_by=why, **_report_fields(rep))
             ledger_session.event(bid, "batch.settle", rep.index, rep.attempt, state, campaign_id=q.id,
                                  job_id=rep.job, rc=rep.rc)
             if rep.wall_s is not None:
@@ -2308,17 +2317,7 @@ def _settle_row(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer,
               "threads": rep.threads, "oom_kills": rep.oom_kills,   # batch row sizing
               "pinned": None if rep.pinned is None else int(rep.pinned), "r_samples": rep.r_samples,
               "r_over": rep.r_over, "srun": None if rep.srun is None else int(rep.srun)}
-    if rep.cancelled:
-        state, by = "cancelled", f"evidence: the {row_engine.CANCEL_MARKER} marker (cancel abort)"
-    elif rep.no_space:
-        state, by = "failed", "result: too little free space in the results directory"
-    elif rep.error:
-        state, by = "failed", f"result: {rep.error}"
-    elif rep.why == "memory":
-        state, by = "failed", f"result: killed at its memory (rc {row_engine.MEMORY_RC})"
-    else:
-        state = "done" if rep.rc == 0 else "failed"
-        by = "result: the wrapper's own timeout (rc 124)" if rep.timed_out else "result"
+    state, by = _outcome(rep)
     b = led.batch(bid)
     # whether THIS attempt's memory was the default is its own record (review F6: a row still out at the default when
     # the user resized was judged by the batch's new flags, and failed for good)
