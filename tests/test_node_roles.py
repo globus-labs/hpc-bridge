@@ -33,6 +33,7 @@ import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -828,3 +829,124 @@ def test_a_job_whose_one_agent_works_from_the_lead_says_so_and_may_then_stop_onc
         _swarm_script(tmp_path, idle_s=900, **one)
     with pytest.raises(ValueError, match="lead_only"):
         _swarm_script(tmp_path, nodes=3, lead_only=True)
+
+
+# ---- results past a poll's tail (--scratch, `result`, node_install.read_result) ---------------------------------------
+
+def test_a_jobs_nodes_are_told_the_scratch_root_only_where_their_results_go_there(tmp_path):
+    from hpc_bridge import counterpart
+
+    today, asked = _swarm_script(tmp_path), _swarm_script(tmp_path, results_in_scratch=True)
+    assert "__hpcb_scratch" not in today and counterpart.parse_args(SWARM_ARGV)["scratch"] is None
+    assert _node_args(asked) == ["--scratch", "'$__hpcb_scratch'"]
+    line = f"__hpcb_scratch={tmp_path}/scratch\n"
+    assert line in asked and asked.replace(" --scratch '$__hpcb_scratch'", "").replace(line, "") == today
+    assert counterpart.parse_args([*SWARM_ARGV, "--scratch", "/x/y"])["scratch"] == "/x/y"
+
+
+class _LoginTasks:
+    """The free login shape as the reader uses it: each function task run from its source, as an endpoint runs it."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple] = []
+
+    def submit_function(self, fn, *args):
+        self.sent.append((fn.__name__, args))
+        done: Future = Future()
+        done.set_result(_as_sent(fn)(*args))
+        return done
+
+
+@pytest.fixture
+def login(monkeypatch):
+    from hpc_bridge import warmth
+
+    runner = _LoginTasks()
+    monkeypatch.setattr(warmth, "_runner_for", lambda app, shape: {"login": runner}[shape])
+    return runner
+
+
+@pytest.mark.slow
+async def test_every_row_of_a_64_row_chunk_comes_back_through_its_result_file(tmp_path, login):
+    """A campaign's chunk (pool.chunk_script), sent to a node in its session as the server composes it, its output kept
+    in a file and read back: every row's HPCB_RESULT line, whole, by the parser campaigns use. What `poll` alone says
+    is the last few rows."""
+    from hpc_bridge import node_install, pool
+    from hpc_bridge.session_shell import Session
+
+    root = tmp_path / "scratch"
+    root.mkdir()
+    session, rows = Session("default", str(root)), [(i, 1, {"x": f"v{i}"}) for i in range(pool.CHUNK_MAX)]
+    script = pool.chunk_script("printf '%s-' {x}; printf 'o%.0s' $(seq 1500); echo said {x} >&2; "
+                               "bash -c 'exit $(($1 % 3))' _ {index}", rows, results_dir=str(root / "batches"), batch_id="batch-0123456789ab",
+                               task_walltime_s=60, span_s=600, session=session, chunk="c0123456789abcdef")
+    node = _job_node(tmp_path, "--scratch", str(root), "--lead")
+    wrapped, _nonce = node_install.shell_command(script, session)
+    ticket = node.act("run", {"session": "default", "command": wrapped, "wrapped": True, "separate": True,
+                              "result": str(root / "batches" / "batch-0123456789ab" / "chunks" / "c0")})["ticket"]
+    until = time.time() + 240
+    while (got := node.act("poll", {"ticket": ticket, "wait_s": 30}))["state"] == "running" and time.time() < until:
+        pass
+    got = json.loads(json.dumps(got))                                                       # as it crosses the exchange
+    assert got["state"] == "exited" and got["truncated"] and got["result"]["size"] > 10 * len(got["tail"]), got
+    assert len(pool.parse_chunk(got["tail"]).reports) < 10                                  # why the file is needed
+    back = pool.parse_chunk(await node_install.read_result(object(), got["result"]))
+    assert back.chunk == "c0123456789abcdef" and back.failed is None and back.unstarted == []
+    assert [(r.index, r.attempt, r.rc, r.tail, r.stderr_tail) for r in back.reports] == [
+        (i, 1, i % 3, f"v{i}-" + "o" * 1500, f"said v{i}\n") for i, _a, _r in rows]
+    assert [name for name, _args in login.sent] == ["result_file"]
+
+
+def _kept(path: Path, body: bytes, **said) -> dict:
+    """What a node says of a file it wrote: `body` at `path`."""
+    path.write_bytes(body)
+    return {"path": str(path), "size": len(body), "sha256": hashlib.sha256(body).hexdigest(), "truncated": False, **said}
+
+
+async def test_a_result_is_read_back_whole_whatever_its_bytes(tmp_path, login):
+    from hpc_bridge import node_install
+
+    for text in ("", "plain\n", "two \u00e9\u4e16\n" * 5000):
+        assert await node_install.read_result(object(), _kept(tmp_path / "r", text.encode())) == text
+    assert await node_install.read_result(object(), _kept(tmp_path / "r", b"a\xffb\n")) == "a\ufffdb\n"
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"sha256": "0" * 64}, "differs"), ({"size": 3}, "differs"), ({"size": 9}, "differs"), ({"path": "{gone}"}, "ENOENT"),
+    ({"path": "{dir}"}, "EISDIR")])
+async def test_a_result_that_is_not_the_one_the_node_wrote_is_said_never_returned(tmp_path, login, monkeypatch, change,
+                                                                                  why):
+    from hpc_bridge import node_install
+
+    monkeypatch.setattr(node_install, "RESULT_SEEN_S", 0.0)
+    kept = _kept(tmp_path / "r", b"rows\n")
+    kept.update({k: v.format(gone=tmp_path / "gone", dir=tmp_path) if isinstance(v, str) else v
+                 for k, v in change.items()})
+    with pytest.raises(node_install.ResultUnread) as err:
+        await node_install.read_result(object(), kept)
+    assert err.value.why == why
+
+
+async def test_a_file_the_node_could_not_write_is_unread_with_the_nodes_own_reason_and_no_task(tmp_path, login):
+    from hpc_bridge import node_install
+
+    with pytest.raises(node_install.ResultUnread) as err:
+        await node_install.read_result(object(), {"path": "/x/r", "error": "ENOSPC"})
+    assert err.value.why == "ENOSPC" and login.sent == []
+
+
+async def test_a_file_the_login_node_does_not_see_yet_is_waited_for(tmp_path, login, monkeypatch):
+    """A shared filesystem shows a node's new file to the login node a little later."""
+    from hpc_bridge import node_install
+
+    kept = _kept(tmp_path / "r", b"rows\n")
+    (tmp_path / "r").rename(tmp_path / "hidden")
+    real, looks = time.sleep, []
+
+    def shows(s):
+        looks.append(s)
+        (tmp_path / "hidden").rename(tmp_path / "r")
+        real(0)
+
+    monkeypatch.setattr(time, "sleep", shows)
+    assert await node_install.read_result(object(), kept) == "rows\n" and len(looks) == 1

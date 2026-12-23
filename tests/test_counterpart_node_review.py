@@ -11,13 +11,18 @@
 (8) a command that asks for it (`separate`) keeps its stdout and stderr apart; one that does not has one stream, and
     `poll` the fields it always had;
 (9) a node told to (`idle_s`) gives the job's allocation back once no command has run for that long, and cancels its
-    own job if the job is still there a short while later.
+    own job if the job is still there a short while later;
+(10) a command that asks for it (`result`) has its full output in a file on the shared filesystem by the time `poll`
+    says it ended: whole or marked cut, 0600, its size and sha256 said; a path outside the job's directory and the
+    scratch root is refused, and a file that could not be written is said.
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`). Synthetic ids and values only.
 """
 from __future__ import annotations
 
+import errno
+import hashlib
 import os
 import shutil
 import subprocess
@@ -437,3 +442,212 @@ def test_an_idle_job_still_there_a_short_while_later_is_cancelled_by_its_own_id(
         os.killpg(pids[0], 9)                   # as the scheduler does when the job ends
     time.sleep(2.5)
     assert (said.read_text().splitlines() if said.exists() else []) == [f"qdel {i}" for i in calls]
+
+
+# ---- (10) a command's full output in a file --------------------------------------------------------------------------
+
+PAST = cp.TAIL_CHARS * 5   # characters: far past what `poll` answers
+
+
+def _asked(n: cp.Node, command: str, result: object, session: str = "s1", **kw) -> dict:
+    return n.act("run", {"session": session, "command": command, "result": result, **kw})
+
+
+def _says(path: Path) -> dict:
+    """What a poll says of the file at `path`, whole."""
+    body = path.read_bytes()
+    return {"path": str(path), "size": len(body), "sha256": hashlib.sha256(body).hexdigest(),
+            "truncated": False}
+
+
+def _left(d: Path) -> list[str]:
+    return sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_commands_full_output_is_in_the_file_it_asked_for_once_it_ended(tmp_path, wrapped):
+    n = _node(tmp_path)
+    got = _done(n, _asked(n, f"echo first; seq {PAST // 4}; echo last >&2; (exit 3)", "out/chunk-1",
+                          wrapped=wrapped)["ticket"])
+    kept = tmp_path / "job" / "out" / "chunk-1"
+    assert got["rc"] == 3 and got["truncated"] and got["result"] == _says(kept)
+    text = kept.read_text()
+    assert text == "first\n" + "".join(f"{i}\n" for i in range(1, PAST // 4 + 1)) + "last\n" and len(text) > PAST
+    assert kept.stat().st_mode & 0o777 == 0o600 and kept.parent.stat().st_mode & 0o777 == 0o700
+    assert _left(kept.parent) == ["chunk-1"]                  # nothing half-written beside it
+    assert "stderr_result" not in got
+
+
+def test_each_stream_has_a_file_of_its_own_where_they_are_apart(tmp_path):
+    n = _node(tmp_path)
+    got = _done(n, _asked(n, f"seq {PAST // 5}; seq 7 {PAST // 5} >&2", "r1", separate=True)["ticket"])
+    job = tmp_path / "job"
+    assert got["result"] == _says(job / "r1") and got["stderr_result"] == _says(job / "r1.err")
+    assert (job / "r1").read_text().startswith("1\n2\n") and (job / "r1.err").read_text().startswith("7\n8\n")
+    quiet = _done(n, _asked(n, "true", "r2", separate=True)["ticket"])     # an empty stream is a file too
+    assert (quiet["result"]["size"], quiet["stderr_result"]["size"]) == (0, 0) and (job / "r2.err").read_bytes() == b""
+
+
+def test_a_file_may_be_anywhere_under_the_scratch_root_the_server_named(tmp_path):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    n = _node(tmp_path, scratch=str(root))
+    got = _done(n, _asked(n, "echo here", str(root / "batches" / "b1" / "chunk"))["ticket"])
+    assert got["result"] == _says(root / "batches" / "b1" / "chunk")
+    got = _done(n, _asked(n, "echo there", str(tmp_path / "job" / "x"))["ticket"])      # the job's directory still
+    assert got["result"] == _says(tmp_path / "job" / "x")
+
+
+def test_a_file_is_named_as_the_job_knows_its_directory_not_by_where_a_link_there_leads(tmp_path):
+    """A home that is a link on the node may be reached by that name alone from the login node."""
+    n = _node(tmp_path)
+    (tmp_path / "home").symlink_to(tmp_path / "job")
+    n.dir = str(tmp_path / "home")
+    got = _done(n, _asked(n, "echo here", "out/r")["ticket"])
+    assert got["result"] == _says(tmp_path / "home" / "out" / "r") and (tmp_path / "job" / "out" / "r").exists()
+
+
+@pytest.mark.parametrize(("asked", "why"), [
+    ("../elsewhere", "invalid"), ("out/../../elsewhere", "invalid"), ("", "invalid"), ("out/", "invalid"),
+    ("a\0b", "invalid"), ("~/x", "invalid"), ("$HOME/x", "invalid"), (7, "invalid"), (["x"], "invalid"),
+    ("n" * 300, "invalid"), ("/tmp/elsewhere", "outside"), ("{job}-other/x", "outside"), ("link/x", "outside"),
+    ("link/new/x", "outside"), ("dangling/x", "outside"), ("there", "exists"), ("to-file", "exists"),
+    ("dir", "exists"), ("there/x", "unwritable"), ("ro/x", "unwritable"), ("ro/new/x", "unwritable")])
+def test_a_path_the_node_may_not_write_is_refused_and_nothing_runs(tmp_path, asked, why):
+    n = _node(tmp_path)
+    job, away = tmp_path / "job", tmp_path / "away"
+    away.mkdir()
+    (job / "link").symlink_to(away)
+    (job / "dangling").symlink_to(tmp_path / "not-there")
+    (job / "there").write_text("mine")
+    (job / "to-file").symlink_to(away / "f")                  # a link where the file would go, its target not there
+    (job / "dir").mkdir()
+    (job / "ro").mkdir(mode=0o500)
+    if why == "unwritable" and os.getuid() == 0:
+        pytest.skip("root writes anywhere")
+    if isinstance(asked, str):
+        asked = asked.replace("{job}", str(job))
+    got = _asked(n, "echo RAN > ran", asked)
+    assert (got.pop("refused"), got.pop("why"), got.pop("path")) == ("result_path", why, str(asked)[:300]) and not got
+    assert not n.commands and not (job / "ran").exists()
+    assert not list(away.iterdir()) and not (tmp_path / "not-there").exists() and (job / "there").read_text() == "mine"
+
+
+def test_a_file_is_one_commands(tmp_path):
+    """A path another command is to write is taken, its stderr's too; the same request again is the same command."""
+    n = _node(tmp_path)
+    try:
+        first = _asked(n, "sleep 30", "r", separate=True, request="q1")
+        assert _asked(n, "sleep 30", "r", separate=True, request="q1") == first
+        for path in ("r", "r.err", "./r"):
+            got = _asked(n, "echo x", path, session="s2")
+            assert (got["refused"], got["why"]) == ("result_path", "exists"), (path, got)
+    finally:
+        n.stop_now()
+
+
+def test_a_repeated_request_whose_file_is_there_is_its_command_not_a_refusal(tmp_path):
+    n = _node(tmp_path)
+    first = _asked(n, "echo once >> ran; cat ran", "r", request="q1")
+    assert _done(n, first["ticket"])["result"]["size"] == 5
+    assert _asked(n, "echo once >> ran; cat ran", "r", request="q1") == first
+    assert (tmp_path / "job" / "ran").read_text() == "once\n"
+
+
+def test_poll_says_a_command_runs_until_its_file_is_there(tmp_path, monkeypatch):
+    n = _node(tmp_path)
+    slow = threading.Event()
+    real = cp.keep_output
+    monkeypatch.setattr(cp, "keep_output", lambda *a: slow.wait(20) and real(*a))
+    ticket = _asked(n, "echo out", "r")["ticket"]
+    n.commands[ticket].proc.wait(20)
+    got = n.act("poll", {"ticket": ticket, "wait_s": 0.2})
+    assert (got["state"], got["rc"], got["tail"]) == ("running", None, "out\n") and "result" not in got
+    assert not (tmp_path / "job" / "r").exists()
+    slow.set()
+    assert _done(n, ticket)["result"] == _says(tmp_path / "job" / "r")
+
+
+@pytest.mark.parametrize("err", [errno.ENOSPC, errno.EIO])
+def test_a_file_that_could_not_be_written_is_said_and_leaves_nothing_at_its_path(tmp_path, monkeypatch, err):
+    n = _node(tmp_path)
+
+    def full(fd):
+        raise OSError(err, os.strerror(err), "/a/path/never/said")
+
+    monkeypatch.setattr(cp.os, "fsync", full)
+    got = _done(n, _asked(n, "echo out; echo err >&2", "out/r", separate=True)["ticket"])
+    job = tmp_path / "job"
+    assert (got["state"], got["rc"], got["tail"]) == ("exited", 0, "out\n")          # the command's own end stands
+    assert got["result"] == {"path": f"{job}/out/r", "error": errno.errorcode[err]}
+    assert got["stderr_result"] == {"path": f"{job}/out/r.err", "error": errno.errorcode[err]}
+    assert _left(tmp_path / "job" / "out") == []
+
+
+@pytest.mark.parametrize(("command", "error"), [
+    ("rm -rf out", "ENOENT"), ("rm -rf out; ln -s ../away out", "outside"), ("echo mine > out/r", "exists")])
+def test_what_the_command_did_to_its_files_place_is_seen(tmp_path, command, error):
+    """The place is looked at again when the file is written: never through a link the command left there, never over
+    a file it wrote."""
+    n = _node(tmp_path)
+    (tmp_path / "away").mkdir()
+    got = _done(n, _asked(n, command, "out/r")["ticket"])
+    assert got["rc"] == 0 and got["result"] == {"path": f"{tmp_path}/job/out/r", "error": error}
+    assert not list((tmp_path / "away").iterdir())
+    if error == "exists":
+        assert _left(tmp_path / "job" / "out") == ["r"] and (tmp_path / "job/out/r").read_text() == "mine\n"
+
+
+def test_a_file_keeps_the_last_of_an_output_past_its_bound_and_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, "RESULT_MAX_BYTES", 1000)
+    n = _node(tmp_path)
+    got = _done(n, _asked(n, "seq 1 2000", "r")["ticket"])
+    kept = tmp_path / "job" / "r"
+    assert got["result"] == {**_says(kept), "truncated": True} and got["result"]["size"] == 1000
+    assert kept.read_text().endswith("\n1999\n2000\n")
+    whole = _done(n, _asked(n, "printf 'x%.0s' $(seq 1000)", "r2")["ticket"])
+    assert whole["result"]["size"] == 1000 and whole["result"]["truncated"] is False
+
+
+def test_a_killed_commands_output_so_far_is_kept(tmp_path):
+    n = _node(tmp_path)
+    ticket = _asked(n, "echo row 1; sleep 30; echo row 2", "r")["ticket"]
+    until = time.time() + 20
+    while "row 1" not in n.act("poll", {"ticket": ticket})["tail"] and time.time() < until:
+        time.sleep(0.05)
+    n.act("reset", {"session": "s1"})
+    got = _done(n, ticket)
+    assert got["state"] == "killed" and got["result"] == _says(tmp_path / "job" / "r")
+    assert (tmp_path / "job" / "r").read_text() == "row 1\n"
+
+
+def test_a_node_whose_command_ended_is_not_idle_until_its_file_is_there(tmp_path, monkeypatch):
+    n, clock = _idle_node(tmp_path)
+    slow = threading.Event()
+    real = cp.keep_output
+    monkeypatch.setattr(cp, "keep_output", lambda *a: slow.wait(30) and real(*a))
+    ticket = _asked(n, "echo out", "r")["ticket"]
+    n.commands[ticket].proc.wait(20)
+    assert _later(n, clock, 1200, step=60)                    # twice idle_s, the file not written yet
+    slow.set()
+    assert _done(n, ticket)["result"]["size"] == 4
+    assert _later(n, clock, 540, step=60) and not _later(n, clock, 120, step=60)      # idle from then on
+
+
+def test_a_command_whose_file_no_thread_can_write_runs_and_says_so(tmp_path, monkeypatch):
+    n = _node(tmp_path)
+
+    def none(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(cp.threading.Thread, "start", none)
+    got = _asked(n, "echo out", "r")
+    monkeypatch.undo()
+    got = _done(n, got["ticket"])
+    assert got["rc"] == 0 and got["result"] == {"path": f"{tmp_path}/job/r", "error": "EAGAIN"}
+
+
+def test_a_command_that_asks_for_no_file_has_none_and_todays_fields(tmp_path):
+    n = _node(tmp_path)
+    assert set(_run(n, "echo one")) == POLL_FIELDS
+    assert _left(tmp_path / "job") == ["node1/s1/1.out", "node1/s1/1.sh", "node1/s1/cwd", "node1/s1/env"]
