@@ -40,18 +40,25 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **The node program is uploaded by a function task, and its venv is per architecture** (consolidation Stage 10a, PR
   2.2a, Gate A; vault `Modules/node_install.md`). The install used to carry `counterpart.py` and its constraints inside
   one shell command (~83 KB, near Linux's 128 KiB limit for one argument once wrapped), so the node program could not
-  grow. The files now go as a function task's arguments (`counterpart.lay_down`) into `~/.hpc-bridge/counterpart/staged/`,
-  each under its own sha256, and the command is ~4 KB whatever their size (`MAX_CMD_BYTES` 8 KiB, was 83 KiB). A home
-  that is ready still answers in one round trip; one without this version's files says so (`HPCB_CP_NEEDS_FILES`), and
-  they are uploaded once. A facility endpoint's block takes the files, the credential and the install in its one task, as
-  before. **Architectures:** a venv is built in `<uname -m>/` and every launch goes through `node-python` there, which
-  picks the venv of the machine it runs on. A home shared by x86_64 and arm64 nodes holds both; before, whichever was
-  built first was used on both. On a node whose architecture has none, nothing starts: the reason, naming both
-  architectures and what to do, is in the job's `steward.log` or output and in `refused.<host>.json`, and a swarm closes
-  with it. A `uv` that does not run on the machine is no longer picked. **On upgrade:** the first install on each
-  facility home builds its venv once more, in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in
-  `~/.hpc-bridge/counterpart/` are not used or removed (an older hpc-bridge on that home may still run from them):
-  delete them by hand once none does.
+  grow. The files now go as a function task's arguments (`counterpart.lay_down`) into
+  `~/.hpc-bridge/counterpart/staged/`, each under its own sha256, and the command is ~4 KB whatever their size
+  (`MAX_CMD_BYTES` 8 KiB, was 83 KiB). A home that is ready still answers in one round trip; one without this version's
+  files says so (`HPCB_CP_NEEDS_FILES`), and they are uploaded once. A facility endpoint's block takes the files, the
+  credential and the install in its one task, as before. **Architectures:** a venv is built in `<uname -m>/` and every
+  launch goes through `node-python` there, which picks the venv of the machine it runs on. A home shared by x86_64 and
+  arm64 nodes holds both; before, whichever was built first was used on both. On a node whose architecture has none
+  (`no_venv`), or where the Python its venv was built with is missing (`no_python`), nothing starts: the reason and what
+  to do are in the job's `steward.log` or output and in `refused.<host>.json`. In a swarm, such a node's state is
+  `refused`, with the `reason`, in `status("swm-…")`: no worker is given it, a command on it is refused
+  (`node_refused`), and it is billed with its job, counted as `lost` hours. Where it is the lead node the job ends, and
+  the swarm's close says why. A `uv` that does not run on the machine is no longer picked. A facility block too small to
+  build a venv in (under 4 GB) builds none where its nodes are of an architecture the home has no venv for: it has no
+  steward. A first install's steps in one call (command, upload, command) share one sync-wait; past it the call says
+  that the install is still running, and the next call goes on from there. **On upgrade:** stop, or let idle out, a
+  block that an older version started, before you upgrade. This version does not pick it up again (the text its steward
+  starts from changed), and it bills until it ends. The first install on each facility home builds its venv once more,
+  in the new place. The earlier `venv`, `venv-*` and `constraints.txt` in `~/.hpc-bridge/counterpart/` are not used or
+  removed (an older hpc-bridge on that home may still run from them): delete them by hand once none does.
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.

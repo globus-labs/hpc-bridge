@@ -786,8 +786,8 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
       workers' end and the steward's report), and at kill_delay after its walltime at the latest;
     - the steward, ONE simple command before `&`, so it is a direct child of the batch shell (PDEATHSIG:
       `node-python` execs its node's venv's Python); the text ends with `& :`, so the `; ` and the config's own
-      worker_init after it parse (A4). On a node of an architecture the facility home has no venv for it starts
-      nothing: steward.log says which it has, and `refused.<host>.json` beside it (node_install).
+      worker_init after it parse (A4). On a node none of the facility home's venvs runs on it starts nothing:
+      steward.log says why, and `refused.<host>.json` beside it (node_install).
 
     A plain Slurm scancel gives no TERM first: it kills the step's processes at once (live on Anvil, 2026-12-14; it is
     how parsl idle-releases a block, how a stop's release cancels it, and what a steward's own `end()` runs). Then the
@@ -812,12 +812,15 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
     for whatever install or credential a facility home already holds (an older version's counterpart.py, an earlier
     session's credential or exchange). A pool block (its record the campaign's id) sends no task of its own, so it
     waits for the home's, `$__hpcb_nh/laid`, which every lay-down writes the same way (and a pool is placed only once
-    this process's lay-down on that home landed: `_landed_covers`). The text names no version, so the config sent —
-    and the user endpoint it reaches — is the same across builds. Then it `exec`s the steward — the
-    same process, so the steward is still a direct child of the batch shell (PDEATHSIG) — with `--cred-wait-s <the
-    walltime>`: the steward waits for a credential of known, unexpired age before it registers. A sleeping shell is all
-    it costs while it waits; it dies with the job, as everything of the job does. A lay-down that never lands (or a
-    worker that cannot name the job's directory) leaves no steward, and the payload unharmed."""
+    this process's lay-down on that home landed: `_landed_covers`), and for `node-python`, which this line starts the
+    node program with: a home whose mark an older version left has none until this version's install there has built
+    its venv. The text names no version, so the config sent — and the user endpoint it reaches — is the same across
+    builds as long as this text is unchanged. A change to this text is a new config: a block started under the earlier
+    text is not picked up again, so say so in the CHANGELOG. Then it `exec`s the steward — the same process, so the
+    steward is still a direct child of the batch shell (PDEATHSIG) — with `--cred-wait-s <the walltime>`: the steward
+    waits for a credential of known, unexpired age before it registers. A sleeping shell is all it costs while it
+    waits; it dies with the job, as everything of the job does. A lay-down that never lands (or a worker that cannot
+    name the job's directory) leaves no steward, and the payload unharmed."""
     box = str(uuid.UUID(str(mailbox)))
     if not isinstance(record, str) or not _RECORD.match(record):
         raise ValueError(f"a steward's record is a plain label, not {record!r}")
@@ -836,8 +839,9 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
     if not wait:
         return f"{head}{run} --dir $__hpcb_sd {out}"
     own = record == facility_label(box)   # a session block: its own lay-down's marker; a pool block: the home's
-    marker = f"$__hpcb_sd/{LAID}" if own else f"$__hpcb_nh/{LAID}"
-    return (f"{head}__hpcb_s() if true; then while [ ! -e {marker} ]; do sleep 5; "
+    unlaid = (f"[ ! -e $__hpcb_sd/{LAID} ]" if own else
+              f"[ ! -e $__hpcb_nh/{LAID} ] || [ ! -x $__hpcb_nh/{node_install.NODE_PYTHON} ]")
+    return (f"{head}__hpcb_s() if true; then while {unlaid}; do sleep 5; "
             f"done; exec {run} --cred-wait-s {secs} --dir $__hpcb_sd; fi; __hpcb_s {out}")
 
 
@@ -967,8 +971,13 @@ def facility_builds_ok(app: AppCtx, uec: Mapping[str, Any]) -> bool:
     would build academy-py's venv (~100–300 MB while it runs) inside the block's own allocation: no steward
     (`small_install`) — and that block sends a check-only lay-down instead (`lay_down_soon`), so once the home is
     built the next fresh placement on the endpoint carries one."""
-    if home_ready(app):
-        return True
+    return home_ready(app) or _may_build(app, uec)
+
+
+def _may_build(app: AppCtx, uec: Mapping[str, Any]) -> bool:
+    """Whether a block of config `uec` has the memory to build the node program's venv in. Its lay-down is told
+    (counterpart.lay_down's `build`): a home known ready is known so for one architecture, and a small block's nodes
+    may be of another, whose venv the install would build there."""
     whole, mb = _block_memory(app, uec)
     return whole or (mb is not None and mb >= BUILD_MIN_MEM_MB)
 
@@ -1460,7 +1469,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
     task on the block to ask whether the home has them already would cost more than it saves) sent at an idle moment
     (`_send_when_idle`), its Compute future kept (`Local.sent`: what `lay_down_done` reads) and its answer awaited at
     most LAY_DOWN_S. Returns the install's answer ("ready",
-    "started"), or why not (`no_exchange_consent`, `token_short`, `not_sent`, `install_failed`, `pending` — none in
+    "started"), or why not (`no_exchange_consent`, `token_short`, `not_sent`, `install_failed`, `needs_build` — its
+    nodes' architecture has no venv there and the block is too small to build one (`_may_build`) —, `pending` — none in
     time: the task may still be queued); what landed is kept (`Local.landed`), for a pool's placement. Never raises; the
     token is never shown."""
     from . import counterpart
@@ -1476,7 +1486,8 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         cmd = node_install.install_cmd(node_install.node_config(app, exchange.exchange_of(app).url), python=True)
         fut = await _send_when_idle(app, shape, rt, job, counterpart.lay_down,
                                     (node_install.COUNTERPART_DIR, node_install.shipped_files(), tok or "", exp, cmd,
-                                     shipped_sha(), LAID, node_install.venv_tag()),
+                                     shipped_sha(), LAID, node_install.venv_tag(),
+                                     _may_build(app, rt.user_endpoint_config or {})),
                                     time.monotonic() + walltime_s,
                                     keep=f"{eid}/{job}")
     except Exception:  # noqa: BLE001 - never sent: nothing of it is out (a send that raised kept nothing)
@@ -1489,13 +1500,15 @@ async def _lay_down(app: AppCtx, shape: str, rt: Any, eid: str, job: str, wallti
         return "pending"   # no answer in time: the task may still be queued — `lay_down_done` stays False
     except Exception:  # noqa: BLE001 - the task failed: it is done, nothing of it is out
         return "install_failed"
-    if isinstance(got, dict) and got.get("install") in ("ready", "started"):
-        loc.landed[eid] = (exp, str(got["install"]))
-        loc.written[eid] = (_now(), exp)   # the rotation counts from it (`rotation_due`)
-        if got["install"] == "ready":
-            _mark_home_ready(app, eid)
-        return str(got["install"])
-    return "install_failed"
+    said = str(got.get("install")) if isinstance(got, dict) else ""
+    if said not in ("ready", "started", "needs_build"):
+        return "install_failed"
+    loc.written[eid] = (_now(), exp)   # the rotation counts from it (`rotation_due`)
+    if said != "needs_build":
+        loc.landed[eid] = (exp, said)
+    if said == "ready":
+        _mark_home_ready(app, eid)
+    return said
 
 
 def _check_home_soon(app: AppCtx, shape: str, rt: Any, uec: Mapping[str, Any]) -> None:

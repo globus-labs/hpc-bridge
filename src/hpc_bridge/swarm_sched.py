@@ -137,10 +137,12 @@ def _session_task(app: AppCtx, session: str) -> tuple[str, Any] | None:
     return next(((tid, h) for tid, h in app.tasks.items() if h.session_id == session), None)
 
 
-async def _login_shell(app: AppCtx, cmd: str, session: str) -> Any:
+async def _login_shell(app: AppCtx, cmd: str, session: str, wait: float | None = None) -> Any:
+    """`cmd` on the login shape, in login session `session`. `wait`: less than one sync-wait, for a caller that has
+    spent some of its own already."""
     from . import commands
 
-    return await commands._run_shell(app, cmd, session_id=session, shape="login")
+    return await commands._run_shell(app, cmd, session_id=session, shape="login", sync_wait=wait)
 
 
 def on_its_facility(app: AppCtx, row: dict[str, Any]) -> AppCtx:
@@ -221,25 +223,32 @@ NEEDS_FILES = "HPCB_CP_NEEDS_FILES"   # the install's word that what it puts in 
 async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, str] | None:
     """The node program's install (node_install.install_cmd) on the facility home, over the login shape in login
     session `session` (a swarm's own; the stewards' own). None when ready; else (what, why): "running" — it still runs
-    on the login node past the sync-wait, or its files' upload does (retryable: nothing is decided, the next call reads
-    that same task, or sends the install again); "failed" — why not, in the outcome's own words (`_install_why`; an
-    HPCB_CP_FAILED's own reason); "no_login" — no Globus login works (`sched_channel._login_words`: the words say how
-    to sign in), so only the user's sign-in helps. (The stewards read all but "running" as a failed install.)
+    on the login node when this call's time is up, or its files' upload does (retryable: nothing is decided, the next
+    call reads that same task, or sends the install again); "failed" — why not, in the outcome's own words
+    (`_install_why`; an HPCB_CP_FAILED's own reason); "no_login" — no Globus login works (`sched_channel._login_words`:
+    the words say how to sign in), so only the user's sign-in helps. (The stewards read all but "running" as a failed
+    install.)
 
     The command goes first, alone: a home that is ready answers it in one round trip. HPCB_CP_NEEDS_FILES — this
     version's files are not staged there, and nothing was changed — has them uploaded (node_install.upload), once, and
-    the command sent again.
+    the command sent again. All the steps of a call share one sync-wait: each waits only for what the ones before it
+    left (a second at least, so that what is sent is there for the next call to go on with).
 
-    A call reads the install an earlier call left in that session (`_session_task`, at once: a call spends at most one
-    sync-wait) instead of sending a second copy beside it — within this process (a restart loses the task; the
-    install's lock then keeps two from racing). One past its task's ceiling (counted from its submit) may only be queued
+    A call reads the install an earlier call left in that session (`_session_task`, at once) instead of sending a
+    second copy beside it — within this process (a restart loses the task; the install's lock then keeps two from
+    racing). One past its task's ceiling (counted from its submit) may only be queued
     behind other login work, and is still being set up, as `_poll_task` says of any task; past the ceiling and the grace
     for a lost task (`warmth._overdue`, the same rule) it has failed. The install is idempotent, so one that did not
     run (`failed` with no marker: never sent, or lost on its way) is sent once more at once. An HPCB_CP_FAILED is a real
     failure (the venv build): never retried. A task presumed lost is let go of (its handle dropped from `app.tasks`):
     the next call sends the install afresh — its flock keeps it from racing a lost one that still runs — and the
     session it held is free for the qsub (review round 1 of #413, C1: kept, it failed every later call the same way)."""
-    from . import commands, warmth
+    from . import commands, config, warmth
+
+    ends = time.monotonic() + config.SYNC_WAIT_S
+
+    def left() -> float:
+        return max(1.0, ends - time.monotonic())
 
     cmd = node_install.install_cmd(node_install.node_config(app, exchange_url))
     earlier = _session_task(app, session)
@@ -250,17 +259,17 @@ async def install(app: AppCtx, exchange_url: str, session: str) -> tuple[str, st
                           "it again)")
     out = await commands._poll_task(app, earlier[0]) if earlier else await _login_shell(app, cmd, session)
     if out.phase == "failed" and "HPCB_CP_" not in sched_channel._text(out):
-        out = await _login_shell(app, cmd, session)
+        out = await _login_shell(app, cmd, session, left())
     if NEEDS_FILES in sched_channel._text(out):
         try:
-            await node_install.upload(app)
+            await node_install.upload(app, left())
         except TimeoutError:
             return "running", "its files are still being uploaded there"
         except Exception as exc:  # noqa: BLE001 - whatever it raised, the answer says so
             if (signin := sched_channel._login_words(exc=exc)) is not None:
                 return "no_login", signin
             return "failed", f"its files could not be uploaded: {type(exc).__name__}: {exc}"[:300]
-        out = await _login_shell(app, cmd, session)
+        out = await _login_shell(app, cmd, session, left())
     if out.phase == "running":
         return "running", f"its install, task {out.task_id}, is still running there"
     text = sched_channel._text(out)

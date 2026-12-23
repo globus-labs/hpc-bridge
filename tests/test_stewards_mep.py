@@ -103,8 +103,8 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_b
     for never in ("token", "credential", "Bearer", "proxy", "export "):
         assert never not in s                           # ids and paths only: never a value
     pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, wait=True)   # a pool block: no task of its own
-    assert "while [ ! -e $__hpcb_nh/laid ]" in pool and "rm -f" not in pool.split("__hpcb_s()")[0].split(
-        "steward.up;")[1] and snippet_problems(pool) == []
+    assert "while [ ! -e $__hpcb_nh/laid ] || [ ! -x $__hpcb_nh/node-python ]; do" in pool
+    assert "rm -f" not in pool.split("__hpcb_s()")[0].split("steward.up;")[1] and snippet_problems(pool) == []
     ssh = stewards.snippet(MAILBOX, LABEL, 300)
     assert s.startswith(ssh[:ssh.index("$__hpcb_nh/node-python")])   # the same traps and directory as step 4's
     assert f"blk-{uuid.UUID(MAILBOX).hex[:12]}" == LABEL
@@ -195,6 +195,42 @@ def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_dow
         ppid, script, *argv = ran.read_text().split()   # at once: no lay-down needed again
         assert int(ppid) == shell.pid and script == str(nh / "counterpart.py")
         assert argv[:2] == ["--role", "steward"] and "--cred-wait-s" in argv
+    finally:
+        os.killpg(shell.pid, signal.SIGKILL)
+        shell.wait()
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_a_pool_block_waits_for_a_node_program_its_launch_line_can_run_not_an_older_installs_mark(tmp_path):
+    """A pool block sends no lay-down of its own: it waits for the home's mark. A home an older version installed on
+    has that mark and no `node-python` yet, so a block that starts while this version's first install there still runs
+    waits for `node-python` too (put in place after the venv and counterpart.py), rather than exec'ing a file that is
+    not there and losing its steward for the block's life."""
+    nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
+    nh.mkdir(parents=True)
+    for older in ("counterpart.py", "laid"):
+        (nh / older).write_text("{}")
+    looks = tmp_path / "looks"
+    looks.write_text("")
+    node_home.program(tmp_path / "bin" / "sleep", f'#!/bin/sh\necho >> "{looks}"\nexec /bin/sleep 0.05\n')
+    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, wait=True)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "SLURM_JOB_ID": "4242"}
+    shell = subprocess.Popen([BASH, "-c", f"{s}; /bin/sleep 60"], env=env, start_new_session=True)
+    ran = nh / "jobs" / "4242" / "ran"
+
+    def wait_for(done) -> None:
+        deadline = time.monotonic() + 10
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    try:
+        wait_for(lambda: len(looks.read_text()) >= 3)
+        assert len(looks.read_text()) >= 3 and not ran.exists()       # still waiting, past its first look
+        node_home.program(nh / node_install.NODE_PYTHON, _RAN_STUB)   # this version's install puts it in place
+        wait_for(ran.exists)
+        ppid, script, *argv = ran.read_text().split()
+        assert int(ppid) == shell.pid and script == str(nh / "counterpart.py")
+        assert argv[argv.index("--record") + 1] == "camp-0123456789ab"
     finally:
         os.killpg(shell.pid, signal.SIGKILL)
         shell.wait()
@@ -711,7 +747,8 @@ async def test_the_lay_down_is_one_function_task_on_the_block_the_token_its_argu
     await _landed(app)
     (fn, args), = app.lay.functions
     assert fn is counterpart.lay_down
-    rel, files, tok, exp, cmd, sha, laid, tag = args
+    rel, files, tok, exp, cmd, sha, laid, tag, build = args
+    assert build is True                                                      # a block with room for its venv's build
     assert files == node_install.shipped_files()                              # the files, in this one task too
     assert sha == stewards.shipped_sha() and laid == stewards.LAID
     assert tag == node_install.venv_tag() and f"t={shlex.quote(tag)};" in cmd   # its `ready`: this build's venv

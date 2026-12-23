@@ -889,11 +889,11 @@ async def test_no_globus_login_at_the_install_or_the_qsub_says_the_user_signs_in
     real, real_qsub = swarm_sched._login_shell, swarm_sched._qsub
     at_install, at_qsub = [1, 1], [1]                                          # (the install's one resend too)
 
-    async def no_login(app, cmd, session):
+    async def no_login(app, cmd, session, wait=None):
         if INSTALL in cmd and at_install:
             at_install.pop()
             return _refused(NO_LOGIN)
-        return await real(app, cmd, session)
+        return await real(app, cmd, session, wait)
 
     async def qsub_no_login(*a, **kw):
         if at_qsub:

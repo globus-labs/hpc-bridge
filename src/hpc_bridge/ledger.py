@@ -933,8 +933,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             ("read_at", "real")],
                   # (slice 7 review r3) the counterpart ids read for a node from the swarm's mailbox and not yet
                   # confirmed (JSON [{counterpart, host, began, read_at}]): a read takes a message off the exchange, so
-                  # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`)
-                  "swarm_node": [("said", "text")],
+                  # what it read is kept here until its counterpart answers (`swarm_nodes._adopt`); and why the node
+                  # program could not start on it (state `refused`: `swarm_nodes._mark_refused`)
+                  "swarm_node": [("said", "text"), ("refused", "text")],
                   # (the Aurora pilot, 2026-12-08) when a command still recorded on a node — its outcome never reached
                   # its agent — was settled as ended with its swarm's job (`finish_swarm`): its poll says so, no result
                   "swarm_request": [("ended_at", "real")],

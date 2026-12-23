@@ -189,10 +189,11 @@ async def test_the_upload_is_one_function_task_on_the_login_shape_of_the_files_a
 
     shapes: list[str] = []
     monkeypatch.setattr(warmth, "_runner_for", lambda app, shape: shapes.append(shape) or _Runner())
-    await node_install.upload(object())
-    assert shapes == ["login"]
-    assert sent == [(counterpart.lay_down, (node_install.COUNTERPART_DIR, node_install.shipped_files())),
-                    ("waited", node_install.UPLOAD_S)]
+    await node_install.upload(object(), 5.0)
+    await node_install.upload(object(), 500.0)
+    assert shapes == ["login"] * 2
+    upload = (counterpart.lay_down, (node_install.COUNTERPART_DIR, node_install.shipped_files()))
+    assert sent == [upload, ("waited", 5.0), upload, ("waited", node_install.UPLOAD_S)]
 
 
 @needs_bash
@@ -355,10 +356,33 @@ def test_a_launch_on_a_machine_with_no_venv_starts_nothing_and_names_both_archit
     assert p.returncode == node_install.NO_VENV_EXIT and not (home / "ran").exists()
     host = os.uname().nodename
     assert [json.loads(f.read_text()) for f in job.iterdir()] == [
-        {"refused": "no_venv", "host": host, "machine": "aarch64", "built": "x86_64"}]
+        {"refused": "no_venv", "host": host, "machine": "aarch64", "built": "x86_64", "node": None}]
     assert "aarch64" in p.stderr and "x86_64" in p.stderr
     p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --lead', home, stubs)          # no directory named: words alone
     assert p.returncode == node_install.NO_VENV_EXIT and "aarch64" in p.stderr
+
+
+@needs_bash
+def test_a_launch_where_the_venvs_python_is_not_on_this_node_says_so_not_that_the_home_has_no_venv(tmp_path):
+    """The venv for this architecture was built with a Python the login node has and this node does not (`bin/python`
+    points to nothing here): its own reason, and which of the job's nodes it was (`--node`)."""
+    from hpc_bridge import node_install
+
+    home, stubs = _home(tmp_path)
+    python = node_home.whole_venv(home, "x86_64") / "bin" / "python"
+    node_home.stage(home)
+    node_home.uname_stub(stubs, "x86_64")
+    assert _install(home, stubs) == "HPCB_CP_READY"
+    python.unlink()
+    python.symlink_to(tmp_path / "opt" / "python3.12")                                # not on this node
+    job = tmp_path / "job"
+    job.mkdir()
+    cp = node_home.root(home)
+    p = _sh(f'"{cp}/node-python" "{cp}/counterpart.py" --swarm swm-1 --dir "$1" --node 3', home, stubs, str(job))
+    assert p.returncode == node_install.NO_VENV_EXIT
+    assert [json.loads(f.read_text()) for f in job.iterdir()] == [
+        {"refused": "no_python", "host": os.uname().nodename, "machine": "x86_64", "built": "x86_64", "node": 3}]
+    assert "has no node program venv" not in p.stderr and "python" in p.stderr
 
 
 @needs_bash

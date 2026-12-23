@@ -235,6 +235,24 @@ def test_a_facility_lay_down_says_ready_only_for_this_builds_venv(tmp_path, monk
     assert got["install"] == said
 
 
+def test_a_lay_down_told_not_to_build_starts_no_install_where_the_home_has_no_venv_for_this_node(tmp_path,
+                                                                                                monkeypatch):
+    """A block too small to build the venv, on a home known ready for another architecture: the token lands, and
+    nothing is started. Where the venv is there, its install (which then builds nothing) runs as ever."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SLURM_JOB_ID", "77")
+    monkeypatch.delenv("PBS_JOBID", raising=False)
+    started: list = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: started.append(a))
+    node_home.whole_venv(tmp_path, node_home.OTHER)
+    args = (NH, {}, "example", None, "true", "0" * 64, stewards.LAID, node_install.venv_tag())
+    got = counterpart.lay_down(*args, build=False)
+    assert (got["install"], got["laid"], got["credential"]) == ("needs_build", "", "0600") and not started
+    node_home.whole_venv(tmp_path)
+    got = counterpart.lay_down(*args, build=False)
+    assert (got["install"], got["laid"]) == ("ready", "77") and len(started) == 1
+
+
 def test_a_home_known_ready_in_the_ledger_is_known_for_this_venv_build_only(tmp_path, monkeypatch, no_login):
     """The ledger's `steward_home` (a facility home known ready, for a server started later) is per build of the node
     program AND of its venv: a new academy pin or dependency set is checked again."""

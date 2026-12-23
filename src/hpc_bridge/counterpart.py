@@ -2390,7 +2390,7 @@ def write_secret(rel: str, text: str, expires_at: float | None = None) -> dict[s
 
 
 def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: float | None = None, cmd: str = "",
-             sha: str = "", laid: str = "", tag: str = "") -> dict[str, str]:
+             sha: str = "", laid: str = "", tag: str = "", build: bool = True) -> dict[str, str]:
     """What the node program needs on the facility home, by ONE function task, sent as its SOURCE
     (runner.submit_function): `files` and the token are its arguments, never in a shell's text, an environment variable
     or the config. The login shape sends it the files alone (hpc_bridge.node_install.upload, before the install's own
@@ -2415,8 +2415,9 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
     Every file is 0600 in a 0700 directory, written whole beside its place and then renamed into it: a reader never
     finds one empty or half written. Returns what it did (`install`: "ready" — this node's architecture's venv was
     there already, its `.ready` marker saying it was built for `tag`, the server's node_install.venv_tag(); any other
-    is built again by the install — or "started"; `laid`: the marker's job, or "" when none will be written), never
-    the token."""
+    is built again by the install — or "started", or, where `build` is false — a block too small to build a venv in —
+    "needs_build": no install started, so no marker either; `laid`: the marker's job, or "" when none will be written),
+    never the token."""
     import gzip
     import hashlib
     import os
@@ -2475,6 +2476,8 @@ def lay_down(rel: str, files: dict[str, bytes], text: str = "", expires_at: floa
         ready = ready and os.access(os.path.join(venv, "bin", "python"), os.X_OK)
     except OSError:
         ready = False
+    if not (ready or build):
+        return {**out, "laid": "", "install": "needs_build"}
     script = os.path.join(d, "install.sh")
     put(script, (cmd + "\n").encode())
     plain = bool(laid and sha and "/" not in laid and laid not in (".", ".."))
