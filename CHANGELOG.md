@@ -265,6 +265,9 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   yes another call gives once the stop has let go of its own block is a yes to a new one: that block and its budget
   stay. The answer is then `draining`, `spend_stopped` false, names the new block, and says to call again for it. Where
   the answer is `down`, no yes given before it can still start a block.
+- **A slow login node does not keep a stop from `down`** (Stage 8) when all that was live here is the block it released.
+  If the scheduler's accounting does not answer in the stop's time, `session_spend` is the block's clock or its worst
+  case, as `session_spend_basis` says, and the notice names the budget whose `status` reads the scheduler's figure.
 - **A stop on a state directory that can hold no ledger can answer `down`** (Stage 8), as a teardown there already did.
 - **The spend question says when a yes would be refused under `HPC_BRIDGE_ENVELOPE_MAX`** because the ledger cannot be
   used or the block's walltime is not known, and why (Stage 8). `run_shell`'s question about a block another conversation

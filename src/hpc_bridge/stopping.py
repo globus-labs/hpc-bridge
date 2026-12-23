@@ -894,10 +894,9 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
         sched_jobs.keep_for_stop(app, live if choice == "keep" else sched_jobs.cancellable(app, live))
     st = await release()
     try:   # the ledger is read again before the answer: an admission that raced the stop is never left out of it
-        return await asyncio.wait_for(sched_jobs.after_stop(app, st, choice if live else None, cancel, notes),
-                                      max(0.5, min(STOP_AFTER_S, _stop_by(t0, "after") - time.monotonic())))
-    except TimeoutError:
-        return sched_jobs.unconfirmed(st, "what of ours can still bill was not read again after the release")
+        return await sched_jobs.after_stop(
+            app, st, choice if live else None, cancel, notes,
+            within=max(0.5, min(STOP_AFTER_S, _stop_by(t0, "after") - time.monotonic())))
     except Exception as exc:  # noqa: BLE001
         print(f"hpc-bridge: the stop's Jobs-mode answer failed ({type(exc).__name__}: {exc})", file=sys.stderr)
         return sched_jobs.ledger_unreadable(st, exc)
