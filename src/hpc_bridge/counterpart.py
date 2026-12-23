@@ -294,7 +294,10 @@ class Node:
         env[WORK_MARKER] = f"{self.id}/{session}"
         return env
 
-    def _run(self, session: str, command: str, request: str | None) -> dict[str, Any]:
+    def _run(self, session: str, command: str, request: str | None, *, wrapped: bool = False) -> dict[str, Any]:
+        """A command started in `session`. `wrapped`: the server composed it with run_shell's own session wrapper
+        (hpc_bridge.node_install.shell_command: the working directory, the kept environment, the session's env), so it
+        runs as it is, and its session's state is run_shell's (`<scratch>/sessions/<id>`), not this node's."""
         if request and request in self.requests:
             return {"ticket": self.requests[request]}
         busy = next((c.ticket for c in self.commands.values() if c.session == session and c.proc.poll() is None), None)
@@ -307,10 +310,23 @@ class Node:
         with open(cmd_file, "w") as fh:
             fh.write(command + "\n")
         out = os.path.join(sd, f"{ticket}.out")
+        bash = shutil.which("bash") or "/bin/bash"
+        argv = [bash, cmd_file] if wrapped else [bash, "-c", self._wrapper(sd, cmd_file)]
+        with open(out, "wb") as fh:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                                    env=self._env(session), start_new_session=True)
+        self.commands[ticket] = _Command(ticket, session, request, proc, out)
+        if request:
+            self.requests[request] = ticket
+        return {"ticket": ticket}
+
+    def _wrapper(self, sd: str, cmd_file: str) -> str:
+        """The node's own session wrapper around a command (one not sent `wrapped`): its state in `sd`, on this node's
+        part of the job's directory."""
         # under bash, as run_shell's commands; the session's env kept one `export NAME=<%q>` line per variable (a
         # multi-line value stays one line), in a known shell state whatever the command left (set -xaeuC, IFS,
         # nocasematch: as run_shell's), the rc's capture and `set +x` untraced
-        wrapper = (
+        return (
             f'cd "$(cat {_q(sd)}/cwd 2>/dev/null || echo {_q(self.dir)})" 2>/dev/null || cd {_q(self.dir)}; '
             f'[ -f {_q(sd)}/env ] && . {_q(sd)}/env; '
             f'. {_q(cmd_file)}; {{ __hpcb_rc=$?; set +x; }} 2>/dev/null; '
@@ -320,14 +336,6 @@ class Node:
             f'printf "export %s=%q\\n" "$__hpcb_n" "${{!__hpcb_n}}"; done > {_q(sd)}/env.new && '
             f'mv {_q(sd)}/env.new {_q(sd)}/env; '
             'exit $__hpcb_rc')
-        with open(out, "wb") as fh:
-            proc = subprocess.Popen([shutil.which("bash") or "/bin/bash", "-c", wrapper], stdin=subprocess.DEVNULL,
-                                    stdout=fh, stderr=subprocess.STDOUT, env=self._env(session),
-                                    start_new_session=True)
-        self.commands[ticket] = _Command(ticket, session, request, proc, out)
-        if request:
-            self.requests[request] = ticket
-        return {"ticket": ticket}
 
     def _tail(self, c: _Command) -> tuple[str, bool]:
         """The output's last TAIL_CHARS characters (not bytes), and whether it was cut: read from 4 bytes a character
@@ -656,7 +664,7 @@ class Node:
             if session is None or not isinstance(command, str) or not command.strip():
                 return {"refused": "run needs a session and a command"}
             request = a.get("request")
-            return self._run(session, command, str(request) if request else None)
+            return self._run(session, command, str(request) if request else None, wrapped=a.get("wrapped") is True)
         if action == "signal":
             sig = self._sig_of(a)
             if sig is None:

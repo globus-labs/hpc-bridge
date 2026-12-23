@@ -26,6 +26,9 @@ architecture's `venv` link is switched to it only once it is whole, and the node
 
 Where the command runs (which login session, or a facility endpoint's compute node) and how a lost or slow install is
 retried are the callers': hpc_bridge.swarm_sched's `install` and hpc_bridge.stewards' `_lay_down`.
+
+It also composes what the server sends a node program to run (`shell_command`): the node program is one shipped file
+that imports nothing of hpc_bridge, so whatever it runs or keeps by hpc-bridge's own rules is written here.
 """
 from __future__ import annotations
 
@@ -34,11 +37,13 @@ import gzip
 import hashlib
 import json
 import re
+import secrets
 import shlex
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from . import envs, session_shell
 from .context import AppCtx, facility_meta
 
 COUNTERPART_DIR = ".hpc-bridge/counterpart"   # in the facility home
@@ -326,3 +331,20 @@ def good_until(answer: Any, sent: float | None) -> float | None:
     if isinstance(answer, dict) and answer.get("kept"):
         return float(answer["expires"])
     return sent
+
+
+# ---- what the server sends a node to run ----------------------------------------------------------------------------
+
+def shell_command(command: str, session: session_shell.Session,
+                  env: envs.Activation | None = None) -> tuple[str, str]:
+    """`command` as a node program's `run` takes it with `wrapped`: in run_shell's own wrapper (`session_shell.wrap`)
+    and the session's env (`envs.activation_sh`), so its session is run_shell's — the same id under the same root
+    (`<scratch>/sessions/<id>`) is one shell on either transport. With it the nonce by which `envs.refusal` knows the
+    env's refusal of this command.
+
+    Two of run_shell's extras are left out, as the node has its own: no result key (a node answers a command's status
+    and output itself, by its ticket or its `request`), and no wrong-block guard (a node program's id names one node of
+    one job). A session is reset by run_shell's own command (`session_shell.reset_command`): the node's `reset` action
+    kills a wrapped session's commands and leaves its state."""
+    nonce = secrets.token_hex(8)
+    return session_shell.wrap(command, session, env_sh=envs.activation_sh(env, nonce) if env else None), nonce
