@@ -312,7 +312,7 @@ async def test_one_admission_pass_sends_at_most_its_bytes_and_the_rest_waits(tmp
     sent_rows = 48 - counts.get("backlog", 0)
     assert 1 < sent_rows < 16 and counts.get("in_flight", 0) == sent_rows, counts   # the rest went back, unclaimed
     async with w.app.lock:
-        assert work_queue._admit_campaign(w.app, w.app.ledger.campaign(c.campaign_id)) == 1   # the next pass sends the next chunk
+        assert work_queue._admit(w.app, w.app.campaigns[c.campaign_id]) == 1   # the next pass sends the next chunk
     assert len(r.commands) == 2 and len(r.commands[1]) <= budget
 
 

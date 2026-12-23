@@ -43,8 +43,8 @@ async def test_20_a_failed_campaign_pass_is_reported_on_stderr_never_stdout(tmp_
     async def unreachable(app, cid):
         raise RuntimeError("service unreachable")
 
-    monkeypatch.setattr(work_queue, "tick_campaign", unreachable)
-    await asyncio.wait_for(work_queue._campaign_loop(app, "camp-0123456789ab"), 10)   # one failed pass; the campaign is not recorded
+    monkeypatch.setattr(work_queue, "tick", unreachable)
+    await asyncio.wait_for(work_queue._loop(app, "camp-0123456789ab"), 10)   # one failed pass; the campaign is not recorded
     out, err = capsys.readouterr()
     assert out == "", out
     assert "campaign camp-0123456789ab pass failed (RuntimeError: service unreachable)" in err, err

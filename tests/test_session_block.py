@@ -142,7 +142,7 @@ async def test_a_refused_row_is_settled_before_its_block_is_marked_gone(monkeypa
     sent = q.sent["0.1"]
     sent.handle.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {sent.note.guard.nonce} 102\n"))
     with pytest.raises(LedgerBusy):
-        await work_queue.tick_batch(app, q.id)
+        await work_queue.tick(app, q.id)
     row = ledger_session.ledger_of(app).task(q.id, 0)
     assert row["state"] == "backlog" and "0.1" not in q.sent
 
@@ -191,7 +191,7 @@ async def test_no_call_sees_a_lost_row_whose_task_is_not_kept_as_evidence(monkey
 
     other = asyncio.create_task(anyone_else())
     try:
-        await work_queue.tick_batch(app, q.id)
+        await work_queue.tick(app, q.id)
         await asyncio.sleep(0)
     finally:
         other.cancel()
@@ -221,5 +221,5 @@ async def test_a_runner_that_will_not_close_does_not_fail_the_loop_of_a_batch_th
         raise RuntimeError("already shut down")
 
     runner.close = refuses
-    await asyncio.wait_for(work_queue._batch_loop(app, out.batch_id), timeout=10)          # returns, and raises nothing
+    await asyncio.wait_for(work_queue._loop(app, out.batch_id), timeout=10)          # returns, and raises nothing
     assert ledger_session.ledger_of(app).batch(out.batch_id)["state"] == "done"

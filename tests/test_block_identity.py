@@ -361,7 +361,7 @@ async def test_a_batch_rows_result_from_an_ended_block_vouches_for_nothing():
     async with app.lock:
         warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
     runner.futures[0].finish(_ok_report(0))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.block.warm_confirmed_at is None   # the row's result, but no news about the block after it
 
 
@@ -478,7 +478,7 @@ async def _batch_reaped_by_a_refusal():
     assert len(runner.futures) == 2 and rt.batch_inflight == 2
     guard = app.batches[out.batch_id].sent["0.1"].note.guard
     runner.futures[0].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 102\n"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.reap.why is not None and rt.batch_inflight == 1    # its last check, still job 101's, refreshed by no one
     assert rt.last_canary is not None and rt.last_canary.worker_job == "101"
     runner._canary = _TIMEOUT
@@ -507,7 +507,7 @@ async def test_a_batch_row_collected_no_longer_vouches_for_its_block():
     out = await _start(app, n=2)
     for i, f in enumerate(runner.futures[:2]):
         f.finish(_ok_report(i))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.batch_inflight == 0 and rt.block.rows == 0
     rt.block.warm_confirmed_at = None                            # past its freshness: the next call checks
     runner._canary, before = _TIMEOUT, runner.canaries
@@ -530,13 +530,13 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
     led = ledger_session.ledger_of(app)
     if lost_at == "heartbeat":
         monkeypatch.setattr(type(led), "heartbeat", lambda self, *a, **k: False)
-        await work_queue.tick_batch(app, out.batch_id)
+        await work_queue.tick(app, out.batch_id)
     elif lost_at == "admission":
         def taken(self, *_a, **_k):
             raise ledger.NotLeaseHolder(out.batch_id)
 
         monkeypatch.setattr(type(led), "reserve", taken)
-        await work_queue.tick_batch(app, out.batch_id)
+        await work_queue.tick(app, out.batch_id)
     else:
         monkeypatch.setattr(type(led), "take_lease", lambda self, bid, owner, **_k: ledger.Lease(False, owner, 0.0))
         await server._run_batch(app, batch_id=out.batch_id)
@@ -564,7 +564,7 @@ async def _let_go_world(monkeypatch):
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
     monkeypatch.setattr(type(ledger_session.ledger_of(app)), "heartbeat", lambda self, *a, **k: False)
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     monkeypatch.undo()
     assert out.batch_id not in app.batches and rt.batch_inflight == 0
     assert len(runner.futures) == 2 and not any(f.done() for f in runner.futures)
@@ -894,7 +894,7 @@ async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_
     assert rt.warm_since == rt.confirmed_at                            # D9: the rows are earlier work
     runner.futures[0].finish(_Res(session_shell.WRONG_BLOCK_EXIT, "",
                                   f"{session_shell.WRONG_BLOCK_MARKER} {guard.nonce} 102\n"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
     assert rt.warm_since == rt.confirmed_at
     st = await work_queue.status(app, out.batch_id, detail="page")
@@ -929,7 +929,7 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
     confirmed = rt.block
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id, detail="page")
     assert {r.state for r in st.results} <= {"lost", "backlog"}         # job 101's rows: settled on its evidence
     assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
@@ -964,7 +964,7 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
         run.backend.block_job = "099"
     app.ledger._con.execute("update task set sent_job = '101', admitted_at = admitted_at - 600 where batch_id = ? "
                             "and state = 'in_flight'", (out.batch_id,))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.reap.why is not None and "101" in rt.reap.why
     b = app.ledger.batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"]   # paused: the user's yes is owed

@@ -1104,7 +1104,7 @@ def test_r2_s4_the_loops_a_call_starts_are_detached(monkeypatch):
 
     from hpc_bridge import server, swarm_nodes, work_queue
 
-    for fn in (work_queue._start_batch_loop, work_queue._start_campaign_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
+    for fn in (work_queue._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
         assert "detached_context()" in inspect.getsource(fn), fn
 
 

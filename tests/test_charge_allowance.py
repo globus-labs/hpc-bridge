@@ -113,7 +113,7 @@ async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_t
     out, _run, runner = await _at_next_block(app)
     before = app.released_spend
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.shapes["compute"] is not rt                             # switched
     assert app.released_spend - before >= (60 + 180) / 3600, (before, app.released_spend)
 
@@ -289,7 +289,7 @@ async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_al
     out, run, runner = await _at_next_block(app)
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
     before = work_queue._now()
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     (_job, end), = run.backend.switched_left
     assert end >= before + 60 + 180 - 1, (end - before)      # its ~70 s left and the 3 min, as the bank counts it
 

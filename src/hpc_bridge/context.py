@@ -835,7 +835,7 @@ class SessionState:
     sleep_mark: float | None = None
     wake_note: str | None = None
     # Batch phase 1 (work_queue): the durable ledger (opened on first use), this process's lease identity, and
-    # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick_batch` themselves).
+    # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick` themselves).
     ledger: Any = None
     batch_owner: Any = None
     batch_autoloop: bool = True

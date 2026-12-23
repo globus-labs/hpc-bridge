@@ -40,7 +40,7 @@ async def _restarted(*, size_owed: bool):
     app = _sized_app(canary)
     out = await _yes(app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (review r2)
     work_queue.pause(app, out.batch_id, "the block ended (its walltime)")
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     if size_owed:
         work_queue.pause_sizing(app, out.batch_id, "rows were killed at their memory")
     app.ledger.close()

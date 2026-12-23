@@ -40,7 +40,7 @@ async def test_1_a_running_batch_never_sends_a_row_to_a_block_that_became_held()
     held = await _ensure_endpoint_up(app, recheck=True)
     assert held.status == "provisioning" and rt.block.may_be_queued is not None
     sent, checks = len(runner.commands), runner.canaries
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     st = work_queue._status_of(app, bid)
     assert len(runner.commands) == sent and runner.canaries == checks, "a row or a check went to the held block"
     assert "Paused: the compute block is held" in (st.notice or ""), (st.phase, st.notice)

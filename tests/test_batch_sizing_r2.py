@@ -58,7 +58,7 @@ async def _needs_sizing(n: int = 8):
     app, rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=n)
     runner.futures[0].finish(_kill(0, cpu_s=1.0))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
     return app, rt, runner, out.batch_id
 
@@ -90,7 +90,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     assert out.sizing.defaulted and len(runner.commands) == 4
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     assert app.ledger.batch(bid)["state"] == "needs_sizing"
     # the block is reaped under rows 1-3 (sacct: CANCELLED), found by the batch's own evidence pass
     run = app.batches[bid]
@@ -98,7 +98,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
         s.note.job = "13"
     run.backend.block_job = "13"
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (bid,))
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     b = app.ledger.batch(bid)
     assert "reaped" in (b["pause_reason"] or ""), b["pause_reason"]
     assert b["state"] == "needs_sizing"                         # the reap's pause never overwrites it
@@ -106,7 +106,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     res = await server._run_batch(app, batch_id=bid, confirm_spend=True)
     for _ in range(3):                                          # the new block's first check
         app.batches[bid].backend.last_warm = 0.0
-        await work_queue.tick_batch(app, bid)
+        await work_queue.tick(app, bid)
     again = [t for t in app.ledger.tasks(bid) if t["state"] == "in_flight" and t.get("req_mem_default")]
     assert len(runner.commands) == sent and not again, (
         f"the yes alone resumed the needs_sizing batch: {len(runner.commands) - sent} row(s) sent again at the default "
@@ -166,7 +166,7 @@ async def test_r2c_rows_refused_by_the_lock_dir_ran_nothing_and_are_not_failed_f
         for cmd, f in list(zip(runner.commands, runner.futures, strict=True)):
             if not f.done():
                 f.finish(_lock_dir_result(cmd, err))
-        await work_queue.tick_batch(app, bid)
+        await work_queue.tick(app, bid)
     c = app.ledger.counts(bid)
     assert not c.get("failed"), (
         f"rows that ran nothing (lock_dir refusal) were failed for good: counts={c}, state="
@@ -266,7 +266,7 @@ async def test_r2a2_a_pilot_row_killed_at_a_default_memory_restores_the_users_si
     assert not app.ledger.task(out.batch_id, 0)["req_mem_default"]              # the whole block: no default memory
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=4.0, wall_s=2.0,
                                      peak_rss_kb=16000 * 1024, nproc=8, cpus="0-7"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id)
     b = app.ledger.batch(out.batch_id)
     assert st.phase == "needs_sizing", st
@@ -324,7 +324,7 @@ async def test_r2e_a_partition_switch_after_a_derived_block_does_not_carry_its_w
     app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
     out = await _yes(app, n=1, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
     assert out.batch_id and app.built[-1]["max_workers_per_node"] == 5
-    await work_queue.tick_batch(app, out.batch_id)                          # its row settles: nothing of the batch is out
+    await work_queue.tick(app, out.batch_id)                          # its row settles: nothing of the batch is out
     assert not app.ledger.counts(out.batch_id)["in_flight"]
     app.batches.clear()                                          # the batch is done with; only the block remains
     st = await server._ensure_endpoint_up(app, "compute", partition="capped", confirm_spend=True)
@@ -464,7 +464,7 @@ async def test_r2i_an_adopted_needs_sizing_batch_resumes_only_on_the_users_yes()
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     for i in (1, 2, 3):
         runner.futures[i].finish(_report(i))
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     assert app.ledger.batch(bid)["state"] == "needs_sizing" and not app.ledger.counts(bid)["in_flight"]
     app.ledger.close()
     app2, _rt2, runner2 = _app_with(m)                      # the new process: its block confirmed for other work

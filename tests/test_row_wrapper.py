@@ -193,7 +193,7 @@ async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reser
         runner.futures[0].finish(_ok_report(0))                         # a slot frees: the next pass would admit
         before = len(runner.commands)
         with pytest.raises(RuntimeError, match=r"no-such\.sh"):
-            await work_queue.tick_batch(app, out.batch_id)
+            await work_queue.tick(app, out.batch_id)
         assert len(runner.commands) == before
         assert app.ledger.counts(out.batch_id).get("backlog") == 4, app.ledger.counts(out.batch_id)
     finally:

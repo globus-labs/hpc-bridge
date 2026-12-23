@@ -192,12 +192,12 @@ async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_pa
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     _refuse_row(runner, rows[0], 0, "failed")
     _refuse_row(runner, rows[1], 1, "failed")
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     assert st.phase == "needs_confirmation" and "tries the build once more" in (st.notice or ""), st.notice
     builds = sum(envs.BUILD_TAG in c for c in runner.commands)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)          # the user's yes, as the pause asks
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     sent = sum(envs.BUILD_TAG in c for c in runner.commands) - builds
     resent_rows = len([c for c in runner.commands if row_engine.RESULT_MARK in c]) - len(rows)
     assert sent == 1, (f"the yes sent {sent} builds and re-sent {resent_rows} rows to the block, where the same mark "
@@ -213,18 +213,18 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the rebuild fails, once
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes: tried once more…
     finish_builds()                                              # …and it works
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     again = [c for c in runner.commands if row_engine.RESULT_MARK in c][-1]
     assert "HPCB_ENV_REFUSED" in again                          # row 0 sent again, in the rebuilt env
     assert "retried" not in envs.record_of(ledger_session.ledger_of(app).batch(bid))   # the retry is spent
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # a later purge…
     _refuse_row(runner, again, 0, "gone", attempt=2)
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # …whose rebuild fails for the first time
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     rec = envs.record_of(ledger_session.ledger_of(app).batch(bid))
     assert not rec.get("unbuildable"), rec.get("unbuildable")
@@ -248,7 +248,7 @@ async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_bui
         if envs.BUILD_TAG in cmd and not fut.done():
             p = _bash(cmd, env, cwd=tmp_path)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     assert rows and f"__hb_eb={ARCH}" in rows[0], rows[:1]
 

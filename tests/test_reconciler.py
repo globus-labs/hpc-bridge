@@ -99,7 +99,7 @@ async def test_work_left_undone_at_the_shutdown_never_fails_the_call_that_wanted
     commands._footprint_soon(app)
     assert app.footprint_task is None
     app.batch_autoloop, run = True, Queue("b-1", backend=object())
-    work_queue._start_batch_loop(app, run)
+    work_queue._start_loop(app, run)
     assert run.loop is None
 
 

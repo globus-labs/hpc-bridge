@@ -584,7 +584,7 @@ async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", record)
     app.login_flow = _flow(_Store(present=False))
-    await work_queue._batch_pass(app, out.batch_id, app.batches[out.batch_id])   # the background loop's tick: no deadline
+    await work_queue._pass(app, app.batches[out.batch_id], None)   # the background loop's tick: no deadline
     assert armed == []
     b = ledger_session.ledger_of(app).batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "authenticate()" in b["pause_reason"], b

@@ -36,7 +36,7 @@ async def _looping(app, out):
     from hpc_bridge import work_queue
 
     app.batch_autoloop = True
-    work_queue._start_batch_loop(app, app.batches[out.batch_id])
+    work_queue._start_loop(app, app.batches[out.batch_id])
     await asyncio.sleep(0.05)
 
 
@@ -247,7 +247,7 @@ async def test_a_holder_of_unknown_fate_on_ssh_is_named_with_what_frees_it():
     app, _rt, runner = await _batch_app(workers=2)                       # SSH (a login shape); a window of 1
     runner.fail_submit_of = {0}
     first = await _start(app, n=1)
-    await work_queue.tick_batch(app, first.batch_id)
+    await work_queue.tick(app, first.batch_id)
     second = await _start(app, n=2)
     st = await server._status(app, second.batch_id)
     said = " ".join(x or "" for x in (second.notice, st.notice))
@@ -276,7 +276,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     app, rt, runner = await _batch_app(workers=2, mep=True)              # a window of 1
     runner.fail_submit_of = {0}
     first = await _start(app, n=1)
-    await work_queue.tick_batch(app, first.batch_id)
+    await work_queue.tick(app, first.batch_id)
     assert (await server._status(app, first.batch_id)).counts.submit_unknown == 1
     await server._cancel(app, first.batch_id, "abort")
     assert (await server._status(app, first.batch_id)).phase == "cancelled"
@@ -285,7 +285,7 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     assert pool_backend.uec_hash(rt2) == pool_backend.uec_hash(rt)
     second = await _start(app2, n=4)
     for _ in range(3):
-        await work_queue.tick_batch(app2, second.batch_id)
+        await work_queue.tick(app2, second.batch_id)
     st = await server._status(app2, second.batch_id)
     said = " ".join(x or "" for x in (second.notice, st.notice, st.reason))
     assert st.counts.in_flight >= 1 or first.batch_id in said, (
@@ -296,14 +296,14 @@ async def test_r1_1_an_aborted_batchs_unknown_submit_holds_the_window_until_evid
     assert "cancel('<id>', 'abort')" not in said, said
     later = time.time() + 60 + work_queue.HOLD_MARGIN_S + 1                   # task_walltime_s 60 past its submit
     batch_clock(monkeypatch, lambda: later)
-    await work_queue.tick_batch(app2, second.batch_id)
+    await work_queue.tick(app2, second.batch_id)
     led = ledger_session.ledger_of(app2)
     assert led.counts(second.batch_id)["in_flight"] == 0                  # no evidence yet: still held, still named
     assert first.batch_id in ((await server._status(app2, second.batch_id)).notice or "")
     [row] = led.tasks(first.batch_id)
     assert led.settle(first.batch_id, int(row["idx"]), int(row["attempt"]), "submit_unknown",
                       unheld="evidence: its copy cannot run")
-    await work_queue.tick_batch(app2, second.batch_id)
+    await work_queue.tick(app2, second.batch_id)
     assert led.counts(second.batch_id)["in_flight"] == 1
 
 
@@ -351,7 +351,7 @@ async def test_r1_3_a_second_batch_overfills_the_window_the_first_learned():
     first = await _start(app, n=20)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))                          # each result: workers 3 (PARSL_WORKER_COUNT on the node)
-    await work_queue.tick_batch(app, first.batch_id)
+    await work_queue.tick(app, first.batch_id)
     led = ledger_session.ledger_of(app)
     assert int(led.batch(first.batch_id)["capacity"]) == 2, led.batch(first.batch_id)["capacity"]
     second = await _start(app, n=20)
@@ -371,7 +371,7 @@ async def test_r2_a_drained_batch_with_rows_out_still_bounds_the_window_it_learn
     first = await _start(app, n=20)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))                          # each result: workers 3 (PARSL_WORKER_COUNT on the node)
-    await work_queue.tick_batch(app, first.batch_id)
+    await work_queue.tick(app, first.batch_id)
     led = ledger_session.ledger_of(app)
     assert int(led.batch(first.batch_id)["capacity"]) == 2
     assert led.counts(first.batch_id).get("in_flight", 0) == 2
@@ -392,7 +392,7 @@ async def test_r2_the_learnt_count_outlives_the_batch_that_learnt_it():
     first = await _start(app, n=2)
     for i, f in enumerate(list(runner.futures)):
         f.finish(_ok_report(i))
-    await work_queue.tick_batch(app, first.batch_id)
+    await work_queue.tick(app, first.batch_id)
     led = ledger_session.ledger_of(app)
     assert led.batch(first.batch_id)["state"] == "done"
     second = await _start(app, n=20)
@@ -557,7 +557,7 @@ async def test_r1_4_wait_s_ends_once_a_cancelled_batch_has_nothing_left_out(monk
     c = await server._cancel(app, out.batch_id, mode)
     assert c.in_flight == 2, c
     app.batch_autoloop = True
-    work_queue._start_batch_loop(app, app.batches[out.batch_id])
+    work_queue._start_loop(app, app.batches[out.batch_id])
     rep = _ok_report if mode == "drain" else _cancelled_report
     loop = asyncio.get_running_loop()
     loop.call_later(0.3, lambda: [runner.futures[i].finish(rep(i)) for i in (0, 1)])

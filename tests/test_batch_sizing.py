@@ -757,7 +757,7 @@ async def test_a_block_measured_late_that_cannot_fit_pauses_at_needs_sizing():
     out = await _run(app, cores=4)
     assert out.batch_id and out.phase in ("waiting", "admitting") and runner.commands == []
     rt.last_canary = _canary(_measure(cpus=2, cpu_ids=(0, 1)))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id)
     assert st.phase == "needs_sizing" and "4" in st.reason and "2" in st.reason, st
     assert runner.commands == []
@@ -769,7 +769,7 @@ async def test_a_resize_at_needs_sizing_applies_to_the_backlog():
     app, rt, runner = _app_with(None)
     out = await _run(app, n=4, cores=4)
     rt.last_canary = _canary(_measure(cpus=2, cpu_ids=(0, 1), workers=3))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     again = await server._run_batch(app, batch_id=out.batch_id, cores=1)
     assert again.phase == "admitting" and again.sizing.cores == 1 and len(runner.commands) == 2, again
 
@@ -782,7 +782,7 @@ async def test_a_pilot_runs_rows_alone_with_the_whole_block_then_proposes_a_size
     assert out.admitted == 1 and len(runner.commands) == 1, out
     assert app.ledger.task(out.batch_id, 0)["req_cores"] == 4                    # the whole block: the row shows its use
     runner.futures[0].finish(_report(0, cpu_s=3.9, wall_s=2.0, peak_rss_kb=400 * 1024, nproc=4, cpus="0,1,2,3"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id)
     assert st.phase == "needs_sizing" and st.proposal is not None, st
     assert (st.proposal.cores, st.proposal.memory_gb, st.proposal.concurrency) == (2, 0.5, 2)
@@ -829,7 +829,7 @@ async def test_results_carry_their_use_and_status_flags_rows_over_their_size():
     runner.futures[1].finish(_report(1, rc=row_engine.MEMORY_RC, why="memory", cpu_s=0.5, wall_s=1.0,
                                      peak_rss_kb=520 * 1024, nproc=4, cpus="1"))
     runner.futures[2].finish(_report(2, cpu_s=0.9, wall_s=1.0, peak_rss_kb=50 * 1024, nproc=4, cpus="2"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id, detail="page")
     rows = {r.index: r for r in st.results}
     assert rows[0].over_size == ["cores"] and rows[0].cpu_s == 7.6 and rows[0].peak_rss_mb == 100
@@ -847,7 +847,7 @@ async def test_a_pinned_row_with_more_runnable_threads_than_cores_is_flagged():
     out = await _run(app, n=1, cores=2)
     runner.futures[0].finish(_report(0, cpu_s=3.9, wall_s=2.0, peak_rss_kb=1024, nproc=2, cpus="0,1", threads=16,
                                      r_samples=10, r_over=9))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id, detail="page")
     assert st.results[0].over_size == ["cores"]
 
@@ -862,7 +862,7 @@ async def test_a_kill_at_a_default_memory_pauses_the_batch_with_a_size_from_that
     assert out.sizing.defaulted and len(runner.commands) == 4
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id)
     assert st.phase == "needs_sizing" and st.proposal is not None, st
     # 1.25 × 900 MB, up to a quarter GB; a killed row's CPU time is no evidence (review R2-G): the cores are asked for
@@ -871,7 +871,7 @@ async def test_a_kill_at_a_default_memory_pauses_the_batch_with_a_size_from_that
     assert app.ledger.task(out.batch_id, 0)["state"] == "failed"          # not idempotent: not run again by itself
     for i in (1, 2, 3):                                                   # the rows out run to their end meanwhile
         runner.futures[i].finish(_report(i, cpu_s=0.5, wall_s=1.0, peak_rss_kb=100 * 1024, nproc=1, cpus=str(i)))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert len(runner.commands) == 4                                      # nothing more admitted
     resumed = await work_queue.run_batch(app, ensure_up=_ensure(app), batch_id=out.batch_id, cores=1, memory_gb=1.25)
     assert resumed.phase == "admitting" and resumed.sizing.memory_gb == 1.25 and len(runner.commands) > 4, resumed
@@ -884,7 +884,7 @@ async def test_an_explicit_memory_keeps_the_plain_kill_and_the_batch_runs_on():
     out = await _run(app, n=8, cores=1, memory_gb=0.5)
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=520 * 1024, nproc=1, cpus="0"))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id)
     assert st.phase == "admitting" and st.counts.failed == 1 and len(runner.commands) == 5, st
 
@@ -907,13 +907,13 @@ async def test_a_busy_slot_backs_off_and_three_in_a_row_pause_the_batch_saying_w
     busy = _Res(0, "HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "rc": row_engine.NO_SLOT_RC, "slot_busy": True,
                                                 "ran": False, "job": "101", "remaining_s": 800}) + "\n", "")
     runner.futures[0].finish(busy)
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     t0 = app.ledger.task(out.batch_id, 0)
     assert t0["state"] == "backlog" and t0["not_before"] > time.time() + 5
     assert len(runner.commands) == 2 and _row_of(runner.commands[-1]) == (1, 1)    # row 1 went; row 0 waits
     for k, idx in ((1, 1), (2, 2)):
         runner.futures[k].finish(_Res(0, busy.stdout.replace('"index": 0', f'"index": {idx}'), ""))
-        await work_queue.tick_batch(app, out.batch_id)
+        await work_queue.tick(app, out.batch_id)
     st = await work_queue.status(app, out.batch_id)
     assert st.phase == "needs_confirmation" and "no free slot" in st.reason and "ps -eo" in st.reason, st
 

@@ -222,7 +222,7 @@ async def _batch_with_a_purged_env(tmp_path):
     runner.futures[runner.commands.index(rows[0])].finish(
         _report(0, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
     runner.futures[runner.commands.index(rows[1])].finish(_report(1))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     return app, runner, out.batch_id, finish_builds
 
 
@@ -231,12 +231,12 @@ async def test_s1_a_batch_paused_by_one_failed_rebuild_resumes_on_the_users_yes(
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the rebuild fails, once
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     assert st.phase == "needs_confirmation" and "confirm_spend=True" in (st.notice or ""), st
     builds = sum(envs.BUILD_TAG in c for c in runner.commands)
     out = await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes, as the status asks
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     assert sum(envs.BUILD_TAG in c for c in runner.commands) > builds, (out.phase, out.reason, out.notice)
 
 
@@ -247,10 +247,10 @@ async def test_s1_a_second_failure_never_asks_for_a_yes_that_cannot_work(tmp_pat
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the retry fails as well
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     notice = st.notice or ""
     assert st.phase == "needs_confirmation" and "confirm_spend=True" not in notice, notice
@@ -446,13 +446,13 @@ async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows
     app.env_known.clear()
     monkeypatch.setattr(envs, "default_python", lambda: "3.9")
     _purge(tmp_path / "scratch" / "envs" / f"{key}-{ARCH}")
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     nonce = re.search(envs.REFUSED + r" ([0-9a-f]{16})", rows[-1]).group(1)
     gone = f"{envs.REFUSED} {nonce} gone {key} {ARCH}\n"
     runner.futures[runner.commands.index(rows[-1])].finish(
         _report(0, attempt=1, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
-    await work_queue.tick_batch(app, bid)
+    await work_queue.tick(app, bid)
     rebuilt = [c for c in runner.commands if envs.BUILD_TAG in c][-1]
     assert f"{envs.BUILD_TAG} {key}" in rebuilt, f"the rebuild after the refusal built another env: {rebuilt[:60]!r}"
 

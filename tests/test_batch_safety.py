@@ -232,7 +232,7 @@ async def test_r2_a_row_whose_pipes_could_not_be_made_goes_back_and_the_batch_pa
                        "rc": row_engine.NO_SPACE_RC, "why": "tmpdir", "ran": False,
                        "error_b64": base64.b64encode(err.encode()).decode()}
                 f.finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
-        await work_queue.tick_batch(app, bid)
+        await work_queue.tick(app, bid)
     c = app.ledger.counts(bid)
     assert not c.get("failed"), c
     b = app.ledger.batch(bid)
@@ -333,7 +333,7 @@ async def test_c2_a_late_result_never_overstates_the_blocks_remaining_walltime()
            "started": int(now) - 860, "ended": int(now) - 850}
     runner.futures[0].finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
     sent_before = len(runner.futures)
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     run = app.batches[out.batch_id]
     assert run.backend.remaining() is not None and run.backend.remaining() < 60, run.backend.remaining()
     assert len(runner.futures) == sent_before, "a row was admitted into a block that is ending"
@@ -353,7 +353,7 @@ async def test_c2_a_fresh_result_still_admits_and_a_worker_clock_ahead_adds_no_t
            "started": int(now) + 290, "ended": int(now) + 300}
     runner.futures[0].finish(_Res(0, "HPCB_RESULT " + json.dumps(rep) + "\n", ""))
     sent_before = len(runner.futures)
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     left = app.batches[out.batch_id].backend.remaining()
     assert left is not None and 890 <= left <= 900, left
     assert len(runner.futures) == sent_before + 1                    # the next row went out
@@ -389,12 +389,12 @@ async def test_c4_a_non_idempotent_row_in_an_unrecorded_group_never_runs_twice()
 
     app, _rt, r1 = await _batch_app(workers=3)                         # capacity 2
     out = await _start(app, n=4, idempotent=False)                    # rows 0, 1 out on runner 1 (group G1)
-    await work_queue.tick_batch(app, out.batch_id)                               # G1 on the record
+    await work_queue.tick(app, out.batch_id)                               # G1 on the record
     r2 = _BatchRunner(canary=None)                                    # the rebuilt runner: group G2
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
     app.batches[out.batch_id].backend.runner = None                           # as _runner_broken leaves it
     r1.futures[0].finish(_ok_report(0))
-    await work_queue.tick_batch(app, out.batch_id)                               # row 0 settles; row 2 goes out on runner 2
+    await work_queue.tick(app, out.batch_id)                               # row 0 settles; row 2 goes out on runner 2
     assert len(r2.futures) == 1, len(r2.futures)
     tid = r2.futures[0].task_id                                       # the service has it, in G2 ...
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
@@ -427,12 +427,12 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
 
     app, _rt, r1 = await _batch_app(workers=3)                         # capacity 2
     out = await _start(app, n=4, idempotent=False)
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     r2 = _BatchRunner(canary=None)                                     # a rebuilt runner: a group no record names
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r2
     app.batches[out.batch_id].backend.runner = None
     r1.futures[0].finish(_ok_report(0))
-    await work_queue.tick_batch(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     tid1 = r1.futures[1].task_id
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
     app.ledger.close()
@@ -447,15 +447,15 @@ async def test_c4_a_non_idempotent_row_of_unknown_fate_never_strands_its_batch(m
     await server._status(app2, out.batch_id, detail="page")
     assert (await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)).phase == "admitting"
     for _ in range(4):                                                 # row 3 goes out and finishes
-        await work_queue.tick_batch(app2, out.batch_id)
+        await work_queue.tick(app2, out.batch_id)
         for f in r3.futures:
             if not f.done():
                 f.finish(_ok_report(3))
-        await work_queue.tick_batch(app2, out.batch_id)
+        await work_queue.tick(app2, out.batch_id)
     real = work_queue._now
     batch_clock(monkeypatch, lambda: real() + 3600)          # an hour on: presumed, had it stayed in flight
     for _ in range(3):
-        await work_queue.tick_batch(app2, out.batch_id)
+        await work_queue.tick(app2, out.batch_id)
     st = await server._status(app2, out.batch_id, detail="page")
     assert {r.index: r.state for r in st.results} == {0: "done", 1: "done", 2: "lost", 3: "done"}, st.results
     assert st.phase == "done", st.phase
@@ -469,7 +469,7 @@ async def test_c4_an_idempotent_row_absent_from_every_group_is_still_sent_again(
     app, _rt, runner = await _batch_app(workers=4)                    # capacity 3
     out = await _start(app, n=6, idempotent=True)
     runner.futures[0].finish(_ok_report(0))
-    await work_queue.tick_batch(app, out.batch_id)                               # the group id is on the record
+    await work_queue.tick(app, out.batch_id)                               # the group id is on the record
     app.ledger._con.execute("update task set task_id = null where batch_id = ? and idx = 2", (out.batch_id,))
     runner.group_tasks.remove(runner.futures[2].task_id)               # row 2 never reached the service
     app2, _rt2, runner2 = await _restart(app, workers=4)
