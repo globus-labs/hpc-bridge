@@ -706,6 +706,32 @@ def test_a_lock_that_is_never_let_go_of_holds_a_writer_up_only_so_long(tmp_path)
     assert not cred.with_name("credential.lock").exists()                  # there only while one holds it
 
 
+def test_a_lock_file_that_is_already_gone_fails_no_write_that_succeeded(lay, monkeypatch):
+    """Someone cleaned the directory while a writer held its lock: the write is good, and its lock is let go of."""
+    replace, close, removed, closed = os.replace, os.close, [], []
+
+    def cleaned_up_just_then(src, dst):
+        replace(src, dst)
+        if str(dst).endswith("/credential.exp"):                           # (the write's last step)
+            os.remove(lay.cred.with_name("credential.lock"))
+            removed.append(os.stat(dst).st_size)
+
+    monkeypatch.setattr(os, "replace", cleaned_up_just_then)
+    monkeypatch.setattr(os, "close", lambda fd: (closed.append(fd), close(fd))[1])
+    until = _in(40.0)
+    assert "kept" not in lay("tok-new", until, IDA)
+    assert removed and lay.cred.read_text() == "tok-new\n" and float(_beside(lay.cred, ".exp")) == until
+
+    from hpc_bridge import counterpart
+
+    monkeypatch.setattr(os, "replace", replace)
+    mine = counterpart.lock_credential(str(lay.cred), 5.0)
+    os.remove(lay.cred.with_name("credential.lock"))
+    closed.clear()
+    counterpart.unlock_credential(str(lay.cred), mine)
+    assert closed == [mine]
+
+
 _WRITER = """
 import os, sys, time
 {source}
@@ -773,6 +799,41 @@ def test_a_token_the_exchange_refused_is_marked_only_while_it_is_the_one_in_plac
     counterpart.mark_refused(str(cred), "Bearer tok-1")
     assert _beside(cred, ".for") == "refused" and cred.read_text() == "tok-1\n"
     counterpart.mark_refused(str(tmp_path / "none" / "credential"), "Bearer tok-1")   # nothing there: nothing done
+
+
+def test_the_refusals_mark_is_written_through_a_private_file_of_a_name_no_one_can_plant(tmp_path):
+    """Never through a file, or a link, that was at a name made of the process's number."""
+    from hpc_bridge import counterpart
+
+    cred, others = tmp_path / "credential", tmp_path / "others"
+    node_home.at_home(tmp_path, _as_sent(counterpart.write_secret), "credential", "tok-1", _in(40.0), IDA)
+    others.write_text("another's\n")
+    planted = tmp_path / f"credential.for.{os.getpid()}.new"
+    planted.symlink_to(others)
+    counterpart.mark_refused(str(cred), "Bearer tok-1")
+    assert _beside(cred, ".for") == "refused" and others.read_text() == "another's\n" and planted.is_symlink()
+    mark = cred.with_name("credential.for")
+    assert not mark.is_symlink() and mark.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("step", ["fdopen", "replace"])
+def test_a_refusals_mark_that_cannot_be_written_leaves_nothing_behind(tmp_path, monkeypatch, step):
+    from hpc_bridge import counterpart
+
+    cred = tmp_path / "credential"
+    node_home.at_home(tmp_path, _as_sent(counterpart.write_secret), "credential", "tok-1", _in(40.0), IDA)
+    there = sorted(p.name for p in tmp_path.iterdir())
+    fdopen = os.fdopen
+
+    def full(first, *args, **kw):
+        if step == "fdopen":                                               # it opens, and the write finds no space
+            fdopen(first, *args, **kw).close()
+        raise OSError("no space left on the device")
+
+    monkeypatch.setattr(os, step, full)
+    with pytest.raises(OSError, match="no space"):
+        counterpart.mark_refused(str(cred), "Bearer tok-1")
+    assert sorted(p.name for p in tmp_path.iterdir()) == there and _beside(cred, ".for") == IDA
 
 
 def test_the_refused_token_written_again_stays_marked_refused(lay):
