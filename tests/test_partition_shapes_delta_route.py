@@ -465,7 +465,7 @@ async def test_r5_the_personal_route_has_its_own_account_hint():
 # Q5. a whole node's terms say the GPUs it holds; the curator refuses `defaults.gpus_per_node` where nothing reads it.
 
 def _pool_spec(**kw):
-    from hpc_bridge.pool import PoolSpec
+    from hpc_bridge.pool_backend import PoolSpec
 
     base = {"max_blocks": 1, "walltime": "00:30:00", "walltime_s": 1800.0, "task_walltime_s": 60.0,
             "drain_period_s": 60, "account": DELTA_ACCOUNT}

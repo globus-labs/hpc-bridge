@@ -68,7 +68,7 @@ from .context import (
     sched_of,
     scheduler_of,
 )
-from .facility.remote import BLOCK_MAX, BLOCK_REQUEST_LOG, block_number
+from .facility.remote import BLOCK_REQUEST_LOG, block_number
 from .ledger import (
     ENVELOPE_ADMITTING,
     HOLDING,
@@ -95,6 +95,20 @@ from .models import (
     EnvelopeRequest,
 )
 from .notices.phrases import _skipped_end, more_cpus_clause, personal_route_pointer
+from .pool_backend import PoolRefusal, PoolSpec
+from .pool_terms import (
+    ENGINE_IDLE_S,
+    LATE_IDLE_MARGIN_S,
+    POOL_IDLE_S,
+    drain_period_s,
+    drain_words,
+    draw_token,
+    shortest_life_s,
+    size_refusal,
+    slot_factor,
+    slot_words,
+    worst_case,
+)
 from .sched_adapter import adapter_for
 from .sched_channel import fig, iso_utc
 from .scheduler_ops import _GC_DIR, _release_cmd, _scope_sh
@@ -105,7 +119,6 @@ from .terms import (
     cost_words,
     gpu_line_refusal,
     own_columns,
-    queue_word,
     with_default_gpus,
 )
 
@@ -119,9 +132,6 @@ CHUNK_PROBE = 4                # rows measured before chunks grow (at most this 
 # scripts). 2 MiB leaves room for two passes that meet. A chunk over what is left gives its last rows back to the
 # backlog until it fits; a pass's first chunk always goes (one row, at least), and the next pass sends the rest.
 PASS_MAX_BYTES = 2 * 1024 * 1024
-POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
-POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
-MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
 MAX_BLOCKS = 64
 MAX_WORKERS = 1024
 MIN_IDLE_S = 30.0
@@ -153,14 +163,6 @@ _SERVERS = {
 class PoolStateError(ValueError):
     """A campaign event its state does not allow (nothing admits unless open; nothing brings back an aborting or closed
     campaign; only a stop with its evidence settles one)."""
-
-
-class PoolRefusal(ValueError):
-    """A pool that cannot be opened: `reason` (invalid, unbounded, …) and the text."""
-
-    def __init__(self, msg: str, reason: str = "invalid") -> None:
-        super().__init__(msg)
-        self.reason = reason
 
 
 def _now() -> float:
@@ -234,74 +236,6 @@ def next_chunk(row_walls: list[float], *, window: int, backlog: int) -> int:
     k = CHUNK_MAX if med <= 0 else math.ceil(CHUNK_TARGET_S / med)
     share = math.ceil(max(0, int(backlog)) / max(1, int(window)))
     return max(1, min(k, CHUNK_MAX, max(1, share)))
-
-
-def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
-    """parsl's drain_period for the pool: a manager takes no task this long after it starts, so the block has a whole
-    task's bound (and a margin that also covers the manager's start after its job's) left for any task it took."""
-    d = int(float(walltime_s) - row_engine.chunk_bound_s(task_walltime_s) - POOL_MARGIN_S)
-    if d < MIN_DRAIN_S:
-        need = math.ceil(row_engine.chunk_bound_s(task_walltime_s) + POOL_MARGIN_S + MIN_DRAIN_S)
-        raise PoolRefusal(f"a block's walltime of {int(walltime_s)} s leaves no room for a task of task_walltime_s "
-                          f"{float(task_walltime_s):g} s (a task runs at most "
-                          f"{row_engine.chunk_bound_s(task_walltime_s):g} s, and a block needs a "
-                          f"{POOL_MARGIN_S:g} s margin): ask for a walltime of at least {need} s or a shorter "
-                          "task_walltime_s")
-    return d
-
-
-def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float, min_charge_h: float | None,
-               horizon_s: float, drain_s: float | None = None, scheduler: str = "slurm",
-               after: int | None = None) -> float:
-    """The most a campaign's pool can bill to its deadline. Each of its `max_blocks` slots
-    holds one block at a time (parsl counts a draining block among them), back to back. `rate`: one block's billing
-    per hour. A block holds its slot from its submission to its end — its slot time, queued and running — and is
-    charged max(its run + A, the queue's minimum), A the charge allowance a facility may bill a job past its end
-    (resources.CHARGE_ALLOWANCE_S); one that never runs is charged nothing. Its slot time is at least
-    `shortest_life_s` — min(idle release, drain_period, walltime): its idle clock starts no earlier than its
-    submission (parsl submits a block only for work queued), so even a block idle-released soon after it starts has
-    held its slot that long; a busy one drains at its drain_period and parsl starts the next for the work queued
-    (review round 1); walltime counts from its start. So its charge is at most its slot time × max(life + A, minimum)
-    ÷ that life: the allowance and the minimum weigh most on the shortest block. In a slot, every block submitted
-    before the deadline but the last had ended before the last was submitted, so their slot times sum to at most the
-    horizon (review 2026-12, round 1: slot time, not run time — a run alone can be shorter than the life); the last,
-    and on PBS (no --deadline) one more submitted after it for rows already out — `after` blocks in all — are charged
-    at most max(walltime + A, minimum) each:
-
-        per slot = horizon × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)
-
-    With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The pool's own bound, with
-    drain_period counted — review 2026-12 — and, the allowance aside, never above round 2's min(n × max(minimum,
-    walltime), horizon + after × walltime + n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
-    hours = max(0.0, float(horizon_s)) / 3600
-    if after is None:   # a facility endpoint's blocks never carry --deadline: two there (the caller says so)
-        after = adapter_for(scheduler).pool_overrun_blocks
-    factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s), min_charge_h)
-    return float(max_blocks) * float(rate) * (hours * factor + after * resources.billed_hours(walltime_s,
-                                                                                              min_charge_h))
-
-
-def slot_factor(life_s: float, min_charge_h: float | None) -> float:
-    """How many times its slot time a pool block can bill at most (`worst_case`): max(life + the charge allowance, the
-    queue's minimum) ÷ life, `life_s` its shortest life (`shortest_life_s`)."""
-    return max(resources.bill_bound_s(life_s), float(min_charge_h or 0.0) * 3600) / life_s
-
-
-def slot_words(life_s: float, min_charge_h: float | None, walltime: str) -> tuple[str, str]:
-    """How a pool's terms say what one block is charged (`worst_case`): (a block inside the horizon, one after it) —
-    "its run + 3 min a facility may bill past it" or "max(…, the queue's 2 h minimum)"; "01:00:00 walltime + 3 min" or
-    "max(…, 2 h minimum)"."""
-    run = f"its run + {resources.ALLOWANCE_WORDS}"
-    last = f"{walltime} walltime + {resources.CHARGE_ALLOWANCE_MIN} min"
-    if min_charge_h:
-        return (f"max({run}, the queue's {float(min_charge_h):g} h minimum)",
-                f"max({last}, {float(min_charge_h):g} h minimum)")
-    return run, last
-
-
-def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float) -> float:
-    """The shortest a pool block lives: its idle release, its drain_period (none: its walltime), or its walltime."""
-    return max(1.0, min(float(idle_s), float(drain_s or walltime_s), float(walltime_s)))
 
 
 # ---- the login-node commands (run over the free login shape, never a fresh SSH) --------------------------------------
@@ -419,27 +353,6 @@ def parse_listing(text: str) -> Listing:
 
 
 # ---- the pool's spec -------------------------------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class PoolSpec:
-    max_blocks: int
-    walltime: str
-    walltime_s: float
-    task_walltime_s: float
-    drain_period_s: int
-    partition: str | None = None
-    account: str | None = None
-    nodes: int = 1
-    cores: int | None = None
-    memory_gb: float | None = None
-    gpus: int | None = None
-    whole_node: bool | None = None
-    workers_per_node: int | None = None
-    max_idletime: float | None = None
-
-    def asked(self) -> dict[str, Any]:
-        return {k: v for k, v in self.__dict__.items() if v is not None}
-
 
 def _num(v: Any) -> float | None:
     """A number the pool takes: finite (an infinity had reached the drain period's int() and raised), else None."""
@@ -727,25 +640,6 @@ async def _deadline_local(app: AppCtx, deadline: float) -> tuple[str | None, tup
     return None, ("deadline_unread", "the login node did not say the deadline in its own local time just now")
 
 
-def _size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any]) -> None:
-    """A pool size its partition cannot give — a slice of a whole-node partition, more cores, memory or GPUs than a node
-    has, whole_node with fewer cores than a node — refused by name, as ensure_endpoint_up's is (resources.refusal on
-    the pool's runtime config `uec`): never sent as another size (the Anvil field report of 2026-12-09: `cores: 8` on
-    `wholenode` was accepted, and the 8 dropped at the wire). `gpus` is a size on hpc-bridge's own SSH template only
-    (its `--gpus-per-node`); on a facility endpoint it pins workers, and `_facility_plan` checks it against the node's
-    GPUs. Raises PoolRefusal."""
-    ssh = facility_caps(app).owns_template
-    words = ("cores", "memory_gb", "whole_node", "gpus") if ssh else ("cores", "memory_gb", "whole_node")
-    named = {resources.ARG_KEYS[w] for w in words if getattr(spec, w) is not None}
-    if not named:
-        return
-    parts = facility_meta(app).partitions
-    why = resources.refusal(uec, resources.shape_of(parts, uec.get("partition")), named=named, word=queue_word(app),
-                            partitions=parts, channel="ssh" if ssh else "mep")
-    if why is not None:
-        raise PoolRefusal(why)
-
-
 def _pool_uec(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float) -> dict[str, Any]:
     """The pool's runtime config (hpc-bridge's names; `dispatch_uec` maps it to the wire): the facility's compute
     defaults with the session's partition and account, never the session's block size."""
@@ -798,7 +692,7 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
     if not facility_caps(app).owns_template:
         return _facility_plan(app, spec, deadline, backstop)
     probe = _pool_uec(app, spec, workers=None, idle_s=POOL_IDLE_S)
-    _size_refusal(app, spec, probe)
+    size_refusal(app, spec, probe, words=("cores", "memory_gb", "whole_node", "gpus"), channel="ssh")
     size, shape = block_size(app, probe)
     sched = scheduler_of(app)
     got = resources.rate_of(size, shape, sched)
@@ -857,8 +751,6 @@ def _plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) ->
 # - The facility's schema bounds every value sent (`schema`); a required account is asked for (`needs_account`).
 # A key the template does not render is not sent (the template's own value stands); only `hpcb_pool` goes unrendered.
 
-ENGINE_IDLE_S = 120.0          # GlobusComputeEngine's job_status_kwargs max_idletime, where a template sets none (S7)
-LATE_IDLE_MARGIN_S = 30.0      # a block's idle release comes up to parsl's strategy period after max_idletime
 _MEP_UNREAD = ("this facility endpoint's template could not be read, so what a pool there would render — its blocks, "
                "walltime and idle release — is not known (a campaign there is shaped by it). Try again; if it "
                "persists, use run_batch on the session's block")
@@ -933,7 +825,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         rt["account"] = spec.account
     upd, _why = resources.requested(cores=spec.cores, memory_gb=spec.memory_gb, whole_node=spec.whole_node)
     rt.update({k: v for k, v in upd.items() if v is not None})
-    _size_refusal(app, spec, rt)
+    size_refusal(app, spec, rt, words=("cores", "memory_gb", "whole_node"), channel="mep")
     rt.update({"compute": True, "nodes_per_block": 1, "max_blocks": spec.max_blocks, "init_blocks": 0,
                "min_blocks": 0, "walltime": spec.walltime})
     if renders("drain_period"):
@@ -1101,7 +993,7 @@ def _facility_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str |
              + _usable_words(app, spec, size, partition, fit.usable_cpus, fit.workers))
     binds = (FACILITY_BINDS + " Drain-only: a facility endpoint gives hpc-bridge no channel to its scheduler, so it "
              "cannot read or end this pool's blocks — a drain stops admission and each block ends by itself; "
-             + _drain_words(fit.drain_s) + ". " + personal_route_pointer(app))
+             + drain_words(fit.drain_s) + ". " + personal_route_pointer(app))
     account = fit.runtime.get("account") or None
     line = cost_line(app, billing_cost(worst, unit, basis, shape), shape)   # the one writer (terms.cost_line)
     terms = CampaignTerms(
@@ -1150,17 +1042,9 @@ FACILITY_BINDS = ("The envelope binds what hpc-bridge starts: this campaign's po
                   "dedicated account.")
 
 
-def _drain_words(drain_s: int) -> str:
-    """The pool's drain_period, by its name (a campaign's own drain — cancel(…, "drain") — is another thing)."""
-    if drain_s:
-        return f"drain_period {drain_s} s: a block takes no new row that long after it starts"
-    return ("no drain_period (the template renders none), so each row checks its block's remaining walltime: it starts "
-            "only while its block has the row's task_walltime_s left")
-
-
 def _pool_life(app: AppCtx, plan: _Plan) -> str:
     """How each block of the pool lives and ends, as the answers say it."""
-    words = f"{_drain_words(plan.terms.drain_period_s)}; released after {plan.idle_s:g} s idle"
+    words = f"{drain_words(plan.terms.drain_period_s)}; released after {plan.idle_s:g} s idle"
     if plan.facility:   # the terms' basis already says how a facility's block ends
         return words
     return words + _skipped_end(app)
@@ -1434,9 +1318,7 @@ async def _open_in(app: AppCtx, e: dict[str, Any], plan: _Plan, *, limit_blocks:
     rt = app.shapes.get("compute")
     if rt is not None and block_number(rt.user_endpoint_config.get("hpcb_block")) is not None:
         used.add(int(rt.user_endpoint_config["hpcb_block"]))
-    token = secrets.randbelow(BLOCK_MAX - 1) + 1
-    while token in used:
-        token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    token = draw_token(used)
     cid = "camp-" + secrets.token_hex(6)
     prep: stewards.Prepared | None = None
     if plan.facility:   # a facility endpoint: its pool token (`hpcb_pool`) where its template lets one ride

@@ -311,15 +311,15 @@ def test_drain_period_leaves_every_task_its_whole_bound_before_the_walltime():
     """parsl's manager stops taking tasks `drain_period` seconds after it starts (a block's job starts a little before
     its manager): what is left of the block then is at least a task's whole bound — its rows' span plus one more row's
     task_walltime_s — plus a margin."""
-    from hpc_bridge import batch, pool, row_engine
+    from hpc_bridge import batch, pool_backend, pool_terms, row_engine
 
     bound = row_engine.chunk_bound_s(300)
     assert bound >= 300 + row_engine.CHUNK_SPAN_S
-    d = pool.drain_period_s(3600, 300)
-    assert isinstance(d, int) and d == int(3600 - bound - pool.POOL_MARGIN_S)
+    d = pool_terms.drain_period_s(3600, 300)
+    assert isinstance(d, int) and d == int(3600 - bound - pool_terms.POOL_MARGIN_S)
     assert 3600 - d >= 300 + row_engine.CHUNK_SPAN_S + batch.MARGIN_S
-    with pytest.raises(pool.PoolRefusal, match="walltime"):
-        pool.drain_period_s(600, 500)                      # a block of 10 min cannot carry a 500 s row and its margin
+    with pytest.raises(pool_backend.PoolRefusal, match="walltime"):
+        pool_terms.drain_period_s(600, 500)                      # a block of 10 min cannot carry a 500 s row and its margin
 
 
 def test_the_worst_case_never_understates():
@@ -327,17 +327,17 @@ def test_the_worst_case_never_understates():
     (the handoff's rule, §3; a server's deadline is soft under stdio and PBS has no --deadline). Each block may bill 3
     min past its end (the charge allowance, 2026-12-20): a block that idles out after 120 s bills up to 300 s, so the
     horizon bills at most 2.5× its hours, and the last block its walltime and 3 min."""
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
     day = 24 * 3600
-    assert pool.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=120, min_charge_h=None,
+    assert pool_terms.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=120, min_charge_h=None,
                            horizon_s=day) == pytest.approx(2 * 4 * (24 * 2.5 + 1.05))
     # a 2 h minimum charge on 1 h blocks: each block bills 2 h for 1 h of the horizon
-    assert pool.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0,
+    assert pool_terms.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0,
                            horizon_s=day) == pytest.approx(2 * 4 * (24 * 2 + 2))
     # an idle release shorter than the minimum charge pays it again on every new block (the last: its 2 h walltime and
     # 3 min, over the minimum)
-    assert pool.worst_case(max_blocks=1, rate=4.0, walltime_s=7200, idle_s=600, min_charge_h=2.0,
+    assert pool_terms.worst_case(max_blocks=1, rate=4.0, walltime_s=7200, idle_s=600, min_charge_h=2.0,
                            horizon_s=day) == pytest.approx(1 * 4 * (24 * (2 / (600 / 3600)) + 2.05))
 
 

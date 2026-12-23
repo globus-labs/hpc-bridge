@@ -1262,7 +1262,7 @@ class CampaignTerms(BaseModel):
     max(walltime + A, min_charge)), life = min(idle, drain_period, walltime) and A the charge allowance a facility may
     bill each block past its end (resources.CHARGE_ALLOWANCE_MIN): blocks back to back until the deadline, each charged
     at least the queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no
-    --deadline reaches) — `pool.worst_case`. `binds`: what the envelope can and cannot bind.
+    --deadline reaches) — `pool_terms.worst_case`. `binds`: what the envelope can and cannot bind.
     `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
     one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
     states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in

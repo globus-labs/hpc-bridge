@@ -185,12 +185,12 @@ def _simulated(lives_s: list[float], *, horizon_s: float, min_charge_h: float, r
     (3600, 300, 120, 0.0, "pbs"),
 ])
 def test_the_worst_case_bounds_a_simulated_block_cycle(wall, tw, idle, mc, sched):
-    from hpc_bridge import pool, row_engine
+    from hpc_bridge import pool_terms, row_engine
 
     day = 24 * 3600.0
-    d = pool.drain_period_s(wall, tw)
+    d = pool_terms.drain_period_s(wall, tw)
     shortest = min(idle, d)
-    bound = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
+    bound = pool_terms.worst_case(max_blocks=1, rate=4.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
                             horizon_s=day, drain_s=d, scheduler=sched)
     rng = random.Random(7)
     extra = 1 if sched == "pbs" else 0

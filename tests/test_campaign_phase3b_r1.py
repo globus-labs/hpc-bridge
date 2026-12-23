@@ -197,7 +197,7 @@ async def test_a_block_that_sent_rows_back_is_named_in_status_and_the_drain_on_p
 
 def _worst_floor(*, slots: int, rate: float, horizon_s: float, life_s: float, min_charge_h: float) -> float:
     """An honest bound is at least this schedule's bill: each slot runs blocks back to back, each living `life_s` (it
-    idle-releases, or drains, that soon), each charged the queue's minimum — computed here, not by pool.worst_case."""
+    idle-releases, or drains, that soon), each charged the queue's minimum — computed here, not by pool_terms.worst_case."""
     blocks = math.ceil(horizon_s / life_s)
     return slots * rate * blocks * max(min_charge_h, life_s / 3600)
 
