@@ -6,7 +6,8 @@ in it is a job's own: a job's settings are in its job script's command line. It 
 
     counterpart.py             the node program, as this package ships it
     counterpart.json           the exchange it reaches, and the facility's `node_proxy`
-    credential                 the exchange credential (0600, written by a function task: never in a shell's text)
+    credential                 the exchange credential (0600, written by a function task: never in a shell's text);
+                               beside it its expiry (`.exp`), whose it is (`.for`), a writer's lock (`.lock`)
     node-python                what every launch starts the node program with: this node's own venv's Python
     <uname -m>/venv            a link to the venv in use on nodes of that architecture: `venv-<id>` beside it
     staged/<sha256>-<name>     the files an install puts in place, as they were uploaded
@@ -306,15 +307,25 @@ def home_ready(rel: str, tag: str) -> dict[str, bool]:
     return {"ready": marked and os.access(os.path.join(venv, "bin", "python"), os.X_OK)}
 
 
-async def write_credential(app: AppCtx, tok: str, expires_at: float | None = None) -> None:
+async def write_credential(app: AppCtx, tok: str, expires_at: float | None = None) -> float | None:
     """The exchange token into the node program's 0600 file (`credential`, in a 0700 directory), by a FUNCTION task
     on the login shape: never in a shell's text (another user's `ps` on the login node would show it). The function
     (counterpart.write_secret) goes as its source (`runner.submit_function`), the secret as its argument: the endpoint
-    has no hpc_bridge, and Python 3.14's dill cannot pickle code. Its expiry, when known, goes beside it
-    (`credential.exp`); unknown, an older one is removed — a steward then tries the token
-    (counterpart.usable_credential)."""
-    from . import counterpart, warmth
+    has no hpc_bridge, and Python 3.14's dill cannot pickle code. Its expiry, when known, and whose it is
+    (exchange.token_owner) go with it: one in place that expires later is kept. Returns until when the credential now
+    in the home is good (`good_until`; None: not known)."""
+    from . import counterpart, exchange, warmth
 
     runner = warmth._runner_for(app, "login")
-    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok, expires_at)
-    await asyncio.to_thread(fut.result, 120)
+    fut = runner.submit_function(counterpart.write_secret, f"{COUNTERPART_DIR}/credential", tok, expires_at,
+                                 await exchange.token_owner(app))
+    return good_until(await asyncio.to_thread(fut.result, 120), expires_at)
+
+
+def good_until(answer: Any, sent: float | None) -> float | None:
+    """The expiry of the credential in the facility home after a write of one that expires at `sent`, by the writer's
+    `answer` (counterpart.write_secret's or lay_down's): the one it kept in place instead (`kept`), else the one
+    sent."""
+    if isinstance(answer, dict) and answer.get("kept"):
+        return float(answer["expires"])
+    return sent

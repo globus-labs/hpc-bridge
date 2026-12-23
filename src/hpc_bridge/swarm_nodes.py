@@ -897,8 +897,9 @@ CONFIRM_GRACE_S = 2 * RENEW_S   # a job run this long with no counterpart confir
 
 def _none_confirmed(row: dict[str, Any], nodes: list[dict[str, Any]], now: float) -> bool:
     """The swarm's job has run CONFIRM_GRACE_S — its start read, or a "started" message kept (`_hear_started`) — and
-    none of its counterparts is confirmed: every confirm's answer may be lost to this process's dead listener."""
-    if any(n.get("counterpart") for n in nodes):
+    none of its counterparts is confirmed: every confirm's answer may be lost to this process's dead listener. A
+    refused node has none to confirm (`_missing`): a swarm of those alone says nothing of the listener."""
+    if any(n.get("counterpart") for n in nodes) or all(n["state"] == "refused" for n in nodes):
         return False
     seen = [float(row["started_at"])] if row.get("started_at") else []
     seen += [float(s.get("read_at") or now) for n in nodes for s in _kept(n)]

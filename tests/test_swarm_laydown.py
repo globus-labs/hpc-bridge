@@ -18,10 +18,14 @@ What it pins (each written failing first: (a)-(c) against e6be57f, (d) as revise
 (e) the files the install puts in place go by a function task of their own, only when it answers that they are not on
     the facility home (HPCB_CP_NEEDS_FILES): a first install is the command, the upload, the command; a ready home is
     one command. An upload that fails, or is still running, or lands in another home, leaves the swarm open.
+(f) the credential the submit writes goes with its expiry, never in place of one that expires later, and the submit
+    starts the rotation of the home's credential, which counts a running swarm like an open steward.
 (a)-(d) are about the command alone: their facility home has the files already (`_confirmed`).
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import subprocess
 import time
@@ -372,6 +376,27 @@ async def test_a_node_that_could_not_start_is_refused_in_the_swarms_status_and_b
     assert (again.phase, again.reason) == ("refused", "swarm_full"), again
 
 
+async def test_nodes_that_could_not_start_are_no_sign_that_hpc_bridge_hears_nothing(tmp_path, monkeypatch):
+    """None of a swarm's nodes confirmed, though its job has run a while, has hpc-bridge build its exchange client again
+    (every other job's too): not when each of them said that it could not start."""
+    from hpc_bridge import swarm_nodes
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    _clocked(w, monkeypatch)
+    _node_env(w, monkeypatch)
+    sid = (await _open(w, g)).swarm.swarm_id
+    w.exchange.start(w, skip=(0, 1, 2, 3))
+    for node in range(4):
+        _refused(w, node)
+    for _ in range(3):
+        await swarm_nodes.tick(w.app)
+        w.clock.advance(swarm_nodes.CONFIRM_GRACE_S)
+    assert {n["state"] for n in _ledger().swarm_nodes(sid)} == {"refused"} and _ledger().swarm(sid)["started_at"]
+    assert w.exchange.reconnects == 0
+    assert not [c for c in w.exchange.calls if c[1] == "renew"]
+
+
 async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_its_others_ran(tmp_path, monkeypatch):
     """The job ends with its lead node: where only that one refused, the close names it, not a job that just ended."""
     from hpc_bridge import swarm_nodes
@@ -392,3 +417,100 @@ async def test_a_swarm_whose_lead_node_could_not_start_closes_with_why_though_it
     assert row["state"] == "closed" and HOSTS[0] in row["close_reason"], row
     assert "lead node" in row["close_reason"] and f"one for: {node_home.OTHER}" in row["close_reason"], row
     assert _ledger().swarm_nodes(sid)[0]["host"] == HOSTS[0]   # the close names it: an issue report knows it from here
+
+
+# ---- (f): the credential, and its rotation while the swarm runs ----------------------------------------------------------
+
+async def test_a_swarms_submit_writes_its_credential_with_its_expiry_and_starts_the_rotation(tmp_path, monkeypatch):
+    from hpc_bridge import node_install, stewards
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.stewards = True
+    started: list[str] = []
+    monkeypatch.setattr(stewards, "ensure_rotation", lambda app: started.append(app.state.endpoint_id))
+    sid = (await _open(w, g)).swarm.swarm_id
+    tok, exp = _ledger().swarm_exchange_token(sid)
+    (args,) = [a for name, a, _kw in w.login.functions if name == "write_secret"]
+    assert args[:3] == (f"{node_install.COUNTERPART_DIR}/credential", tok, exp) and exp is not None
+    assert (counterpart_dir(w) / "credential.exp").read_text().strip() == repr(exp)
+    eid = w.app.state.endpoint_id
+    assert stewards.local(w.app).written[eid][1] == exp and not stewards.rotation_due(w.app, eid)
+    assert started == [eid]
+
+
+async def test_a_swarms_submit_keeps_a_credential_in_the_home_that_expires_later(tmp_path, monkeypatch):
+    """Its own token outlives it, and so does the later one kept: the nodes run on either."""
+    import time
+
+    from hpc_bridge import node_install, stewards
+
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    later = time.time() + 400 * 3600.0
+    await node_install.write_credential(w.app, "a-later-one", later)
+    out = await _open(w, g)
+    assert out.job is not None, out
+    assert (counterpart_dir(w) / "credential").read_text() == "a-later-one\n"
+    assert stewards.local(w.app).written[w.app.state.endpoint_id][1] == later
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_a_running_swarm_alone_keeps_the_rotation_going_until_it_is_closed(tmp_path, monkeypatch, on):
+    """Whatever the stewards' flag: its token is the login's, and nothing is asked for it."""
+    from hpc_bridge import login, stewards, warmth
+
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("a-fresh-one", 4_000_000_000.0))
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.stewards = on
+    sid = (await _open(w, g)).swarm.swarm_id
+    eid = w.app.state.endpoint_id
+    warmth._runner_for(w.app, "login")
+    monkeypatch.setattr(stewards, "_login_up", lambda app, eid: True)
+    assert _ledger().open_steward_records(eid) == []                 # no steward: the swarm alone
+    assert await stewards.rotate(w.app) == "fresh"
+    stewards.local(w.app).written[eid] = (0.0, 0.0)                    # due
+    assert await stewards.rotate(w.app) == "rotated"
+    assert (counterpart_dir(w) / "credential").read_text() == "a-fresh-one\n"
+    assert stewards.local(w.app).written[eid][1] == 4_000_000_000.0
+    assert not w.app.exchange_asked and w.app.exchange_note == ""
+    _ledger().update_swarm(sid, state="closed")
+    stewards.local(w.app).written[eid] = (0.0, 0.0)
+    assert await stewards.rotate(w.app) == "none"                      # nothing left to rotate for
+
+
+async def test_with_stewards_off_a_swarms_submit_and_a_later_bind_start_the_rotation(tmp_path, monkeypatch):
+    """The loop itself: it runs while the swarm does, and with the swarm closed nothing starts."""
+    from hpc_bridge import stewards
+
+    real = stewards.ensure_rotation
+
+    def ensure(app):   # the tests' switch for background loops, on for this one alone
+        app.batch_autoloop = True
+        try:
+            real(app)
+        finally:
+            app.batch_autoloop = False
+
+    monkeypatch.setattr(stewards, "ensure_rotation", ensure)
+    g = _fake_globus(monkeypatch)
+    w = pbs_world(tmp_path)
+    w.app.stewards = False
+    stewards.ensure_rotation(w.app)
+    assert stewards.local(w.app).rotation is None                       # no swarm yet
+    sid = (await _open(w, g)).swarm.swarm_id
+    for again in (False, True):
+        if again:   # a restarted server's bind, the swarm still running
+            stewards.ensure_rotation(w.app)
+        loop = stewards.local(w.app).rotation
+        assert loop is not None
+        await asyncio.sleep(0.1)
+        assert not loop.done()                                          # its look found the swarm
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        stewards.local(w.app).rotation = None
+    _ledger().update_swarm(sid, state="closed")
+    stewards.ensure_rotation(w.app)
+    assert stewards.local(w.app).rotation is None
