@@ -246,6 +246,7 @@ from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.
     _torn_down,
     _whole_call,
 )
+from .tool_titles import TOOL_TITLES
 from .warmth import (  # noqa: F401 - re-exported for imports; PATCH warmth._provision / warmth._drop_compute_shape
     _apply_account,
     _apply_partition,
@@ -511,10 +512,10 @@ def _install_recent(server: FastMCP) -> None:
             out = await inner(name, arguments, *args, **kwargs)
         except Exception as exc:
             if (session := _core(context)) is not None:
-                issue_report.remember(session.app, name, error=exc, ours=_TOOL_TITLES)
+                issue_report.remember(session.app, name, error=exc, ours=TOOL_TITLES)
             raise
         if (session := _core(context)) is not None:
-            issue_report.remember(session.app, name, out, ours=_TOOL_TITLES)
+            issue_report.remember(session.app, name, out, ours=TOOL_TITLES)
         return out
 
     tm.call_tool = call_tool  # type: ignore[method-assign]
@@ -792,36 +793,11 @@ _LOCAL_DRAFT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWo
 _HINTS = {"list_facilities": _READ_ONLY, "poll_task": _READ_ONLY, "teardown_endpoint": _DESTRUCTIVE,
           "report_issue": _LOCAL_DRAFT}
 
-# Each tool's title: what a host shows a person in place of its name ("Run a shell command", not run_shell). MCP's
-# display order is `title`, then `annotations.title`, then the name; `_register_tools` sets both, with the hints above.
-_TOOL_TITLES = {
-    "list_facilities": "List facilities",
-    "connect_facility": "Connect to a facility",
-    "authenticate": "Sign in to Globus",
-    "complete_login": "Finish the Globus sign-in",
-    "complete_preauth": "Open the SSH login with a one-time code",
-    "ensure_endpoint_up": "Bring up the endpoint",
-    "run_shell": "Run a shell command",
-    "poll_task": "Check on a running command",
-    "reset_session": "Reset the shell session",
-    "stop_endpoint": "Stop the block (stop spending)",
-    "teardown_endpoint": "Tear down the endpoint",
-    "login_shell": "Run a command on the login node over SSH",
-    "status": "Check a batch, job or campaign",
-    "cancel": "Cancel a batch, job or campaign",
-    "run_batch": "Run a batch of tasks",
-    "submit_job": "Submit a scheduler job",
-    "open_campaign": "Open a campaign",
-    "open_swarm": "Open an agent swarm",
-    "assign_node": "Assign a swarm node",
-    "report_issue": "Draft a bug report for hpc-bridge",
-}
-
 
 def _shown(name: str) -> dict[str, Any]:
     """A tool's title and annotations as `add_tool` takes them: its title on the tool and in its annotations, with the
     read-only or destructive hint it has (`_HINTS`) and no other."""
-    title = _TOOL_TITLES[name]
+    title = TOOL_TITLES[name]
     hints = _HINTS.get(name)
     extra = hints.model_dump(exclude_none=True, exclude={"title"}) if hints is not None else {}
     return {"title": title, "annotations": ToolAnnotations(title=title, **extra)}
@@ -1301,7 +1277,7 @@ async def report_issue(ctx: Context, doing: str, expected: str, happened: str, f
     here-document (`--body-file - <<'HPCB_BODY'`), so the shell expands nothing in it."""
     return await _call(ctx).report_issue(
         doing=doing, expected=expected, happened=happened, facility=facility, title=title,
-        include_log_excerpt=include_log_excerpt, tools=tuple(_TOOL_TITLES))
+        include_log_excerpt=include_log_excerpt, tools=tuple(TOOL_TITLES))
 
 
 # ---- the tool surface ---------------------------------------------------------------------------------------------

@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from hpc_bridge import server
+from hpc_bridge.tool_titles import TOOL_TITLES
 
 
 async def _listed(reach: bool):
@@ -52,7 +53,7 @@ async def test_the_read_only_and_destructive_hints_are_kept():
 def test_every_tool_named_in_the_titles_is_registered():
     srv = FastMCP("endpoint")
     server._register_tools(srv, reach=True)
-    assert set(server._TOOL_TITLES) == {t.name for t in srv._tool_manager.list_tools()}
+    assert set(TOOL_TITLES) == {t.name for t in srv._tool_manager.list_tools()}
 
 
 @pytest.mark.parametrize("reach", [False, True])

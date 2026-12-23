@@ -21,6 +21,7 @@ from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
 from hpc_bridge.issue_report import Known, RecentCall, Scrubber
 from hpc_bridge.profile import Profile
+from hpc_bridge.tool_titles import TOOL_TITLES
 from tests.fakes import FakeFacility, fake_entry
 
 # ---- the corpus: (label, text, the private parts that must be gone) — pattern rules alone, nothing known -------------
@@ -379,7 +380,7 @@ async def test_the_search_terms_are_only_hpc_bridge_s_own_words(fake_machine):
     sc = await _report(_app(), title="fakeprivate words about stop_endpoint", doing="stop_endpoint()",
                        happened="stop_endpoint answered draining forever, fakesecretproject")
     terms = sc["search_command"].split('"')[1].split()
-    assert terms and set(terms) <= set(server._TOOL_TITLES) | report.vocabulary(), terms
+    assert terms and set(terms) <= set(TOOL_TITLES) | report.vocabulary(), terms
     assert "stop_endpoint" in terms and "draining" in terms, terms
     notice = sc["notice"]
     assert notice.index("Show the user the whole draft") < notice.index("search_command"), notice
