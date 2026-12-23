@@ -507,6 +507,19 @@ class WatchMoved(Exception):   # a wait's own signal, not an error
     (bring_up._wait_for_block)."""
 
 
+class YesSpent(Exception):   # a call's own signal, not an error
+    """This call's yes covers another block than the one that would start now: its block was let go of while the yes
+    waited (`check_not_let_go`), another call found it gone, or another call changed terms the yes did not name. It
+    starts nothing (bring_up._ensure_endpoint_up answers the call as one with no yes); the message says which."""
+
+
+def check_not_let_go(app: AppCtx, stops: int) -> None:
+    """Raise YesSpent when a stop, a teardown or a re-bind has let go of the compute block since `stops` was read
+    (`AppCtx.compute_stops`)."""
+    if app.compute_stops != stops:
+        raise YesSpent("a stop or a new connection let go of the block it was for")
+
+
 def check_out(app: AppCtx, shape: str) -> Any | None:
     """The check still out on the shape's current runner (`GlobusRunner.pending_check`), or None: what a wait watches,
     read without building or rebuilding anything."""
@@ -895,7 +908,9 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
     connect re-bind's copy silently dropped a warm block's interval (found in review). A block the clock presumes
     released is banked to that time, not to now. The binding's blocks stay in the session's spend
     (`app.released_spend`): a re-bind, a teardown or a detach never starts it again at 0 (the user's decision of
-    2026-12-06). Returns the session's spend (`_total_session_spend`). Callers hold app.lock."""
+    2026-12-06). A yes that waits meanwhile was for a block of this binding: spent (`AppCtx.compute_stops`).
+    Returns the session's spend (`_total_session_spend`). Callers hold app.lock."""
+    app.compute_stops += 1
     untils = {name: _presumed_release_at(app, name, rt) for name, rt in app.shapes.items()} if bank else {}
     _abandon_env_repairs(app)   # the binding ends: a repair of its endpoint never starts a manager after it
     app.tasks.clear()
@@ -1307,11 +1322,13 @@ async def _provision(
     yes is recorded, by the block it confirms and no other (`start_clock`); the caller drops one not taken.
 
     The answers that only state terms (needs_confirmation, needs_account) need no Globus login; past them, with none
-    stored, it raises LoginNeededError (`_require_login`) before anything reaches Globus or a yes is recorded."""
+    stored, it raises LoginNeededError (`_require_login`) before anything reaches Globus or a yes is recorded. A yes
+    whose block a stop let go of on the way there is not recorded either: YesSpent."""
     if (app.state.endpoint_id is None and app.dropped_binding is not None
             and app.dropped_binding[0] is app.facility):
         raise DroppedConfigError(app.dropped_binding[1])
     rt = _shape_runtime(app, shape)
+    stops = app.compute_stops   # a stop with no endpoint up counts without this call's lock, while it waits below
     await warm_template_reads(app)
     _check_reaped(app, shape, rt)
     if rt.reap.why is not None and not rt.reap.told:
@@ -1340,6 +1357,7 @@ async def _provision(
     # check, a check — and records a yes: a login must be stored first, or the SDK runs its own login on stdin.
     await _require_login(app)
     if _billable(rt) and not rt.spend_confirmed:
+        check_not_let_go(app, stops)   # …it may have answered `down`; from here on it reads the yes, and does not
         # a replacement already up — on these terms: a kick met before a switch is the other terms' block
         kicked_up = (rt.reap.kicked and rt.last_canary is not None and rt.last_canary.ok
                      and (rt.switch.reap_terms is None or rt.switch.reap_terms == block_key(app, rt)))

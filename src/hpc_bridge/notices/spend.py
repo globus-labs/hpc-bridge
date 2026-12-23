@@ -280,11 +280,11 @@ def _needs_confirmation_notice(app: AppCtx, rt: ShapeRuntime, terms: BlockTerms 
 
 
 def _yes_spent_notice(why: str, *, kept: bool = False) -> str:
-    """What an answer opens with when its call's yes started nothing (bring_up._YesSpent): `why`, what changed while it
+    """What an answer opens with when its call's yes started nothing (warmth.YesSpent): `why`, what changed while it
     waited. `kept`: another call's block is up, and stays as it is."""
     out = f"This call's confirm_spend started nothing: {why} while it waited, and a yes covers only its own block."
-    return out + (" The terms this call named were not set: the block below is the one another call confirmed."
-                  if kept else "")
+    return out + (" Nothing this call named was set, neither its terms nor its env: the block below is the one another "
+                  "call confirmed." if kept else "")
 
 
 def _budget_clause(app: AppCtx, uec: dict[str, Any], agent_id: str | None = None) -> str:

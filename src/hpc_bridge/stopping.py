@@ -50,7 +50,8 @@ from .context import (
     scheduler_of,
 )
 from .facility.base import meta_of, ssh_of
-from .ledger import LedgerError, NoLedgerHere
+from .ledger import LedgerBusy, LedgerError, NoLedgerHere
+from .ledger import _busy as _ledger_busy
 from .login import NO_LOGIN, LoginNeededError
 from .models import (
     CancelResult,
@@ -565,12 +566,15 @@ async def _stop_endpoint(app: AppCtx, jobs: str | None = None, campaigns: str | 
 
 def _ledger_unread(app: AppCtx, op: Literal["stop", "teardown"], exc: LedgerError | sqlite3.Error) -> EndpointStatus:
     """A stop or a teardown that could not read hpc-bridge's ledger: `draining`, with the block as this process last
-    knew it. Which work is ours is not known, so nothing more is released, and it is never `down`."""
+    knew it. Which work is ours is not known, so nothing more is released, and it is never `down`. The notice names the
+    block's job where it is known, and tells a ledger another process holds (call again soon) from one that cannot be
+    read (tell the user)."""
     state = calls._standing_block(app, DEFAULT_SHAPE)
-    return EndpointStatus(status="draining", block_state=state,
-                          block_job_id=calls._standing_job(app.shapes.get(DEFAULT_SHAPE)),
+    job = calls._standing_job(app.shapes.get(DEFAULT_SHAPE))
+    busy = isinstance(exc, LedgerBusy) or _ledger_busy(exc) is not None
+    return EndpointStatus(status="draining", block_state=state, block_job_id=job,
                           endpoint_id=app.state.endpoint_id, spend_stopped=False if state != "cold" else None,
-                          notice=_ledger_unread_notice(app, op, exc))
+                          notice=_ledger_unread_notice(app, op, exc, busy=busy, job=job))
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
@@ -1533,7 +1537,6 @@ def _torn_down(app: AppCtx) -> None:
     """A teardown's (or a facility endpoint's detach's) state clear: every shape dropped, its spend banked
     (`_drop_all_shapes`). Callers hold app.lock."""
     _drop_all_shapes(app, bank=True)
-    app.compute_stops += 1
 
 
 def _awaits_teardown(app: AppCtx) -> bool:

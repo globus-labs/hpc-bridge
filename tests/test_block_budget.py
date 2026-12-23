@@ -16,18 +16,20 @@ import re
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from hpc_bridge import batch, earlier, governance, server, spend_view, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SeenPilots
+from hpc_bridge.facility.base import EndpointHandle
 from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
 from hpc_bridge.models import EndpointStatus
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_identity import _REJECTED
-from tests.test_mep_stop_names_block import _age, _attached
+from tests.test_mep_stop_names_block import _age, _attached, _reconnect
 
 pytestmark = _phase2a_marks
 
@@ -438,6 +440,72 @@ async def test_a_stop_beside_a_first_bring_up_is_never_down(world, monkeypatch, 
         return
     assert (out.status, out.spend_stopped) == ("draining", False), out
     assert (await server._stop_endpoint(app)).status == "down" and not app.shapes["compute"].spend_confirmed
+
+
+@pytest.mark.parametrize("how", ["stop", "teardown"])
+@pytest.mark.parametrize("at", ["warm_template_reads", "_require_login",   # …then the yes is recorded
+                                "check_stored_login", "bootstrap", "ensure_warm", "adopt_endpoint", "_confirm_worker"])
+async def test_no_block_is_up_after_a_stop_that_answered_down(world, monkeypatch, at, how):  # noqa: F811
+    """The confirmed bring-up of a session with no endpoint up, held at each step it waits on in turn: a stop or a
+    teardown beside it ends the yes, and nothing starts, or ends the block, or does not answer `down`."""
+    from hpc_bridge import stopping
+
+    app, held, go, loop = world.app, asyncio.Event(), asyncio.Event(), asyncio.get_running_loop()
+    app.state.endpoint_id = None
+
+    async def reached(step):
+        if step == at and app.lock.locked() and not held.is_set():
+            held.set()
+            await go.wait()
+
+    async def bootstrap(*_a, **_k):
+        await reached("bootstrap")
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    async def adopt(_eid):
+        await reached("adopt_endpoint")
+
+    def check_stored_login(**_k):   # (asked in a thread)
+        asyncio.run_coroutine_threadsafe(reached("check_stored_login"), loop).result(20)
+        return "works", None
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    monkeypatch.setattr(app.facility, "adopt_endpoint", adopt, raising=False)
+    app.login_flow = SimpleNamespace(login_required=lambda: False, check_stored_login=check_stored_login)
+
+    def waits(step, real):
+        async def first(*a, **k):
+            await reached(step)
+            return await real(*a, **k)
+        return first
+
+    for step in ("warm_template_reads", "_require_login", "ensure_warm", "_confirm_worker"):
+        monkeypatch.setattr(warmth, step, waits(step, getattr(warmth, step)))
+    if how == "stop":
+        yes = asyncio.create_task(_block(app))
+        await asyncio.wait_for(held.wait(), 20)
+        end = asyncio.create_task(server._stop_endpoint(app))
+    else:   # it found nothing up just before the bring-up took its turn, and reads our jobs beside it
+        found, jobs = asyncio.Event(), stopping._teardown_jobs
+
+        async def beside(*a, **k):
+            found.set()
+            await held.wait()
+            return await jobs(*a, **k)
+
+        monkeypatch.setattr(stopping, "_teardown_jobs", beside)
+        yes, turn = await _waits(monkeypatch, app, wall="01:00:00")
+        end = asyncio.create_task(server._teardown_endpoint(app))
+        await asyncio.wait_for(found.wait(), 20)
+        turn.set()
+        await asyncio.wait_for(held.wait(), 20)
+    await asyncio.wait({end}, timeout=0.3)
+    go.set()
+    ended, out = await asyncio.wait_for(end, 20), await asyncio.wait_for(yes, 20)
+    up = "compute" in app.shapes and app.shapes["compute"].spend_confirmed
+    assert ended.status == ("draining" if up else "down"), (ended, out)
+    if at in ("warm_template_reads", "_require_login"):
+        assert out.status == "needs_confirmation" and [r["state"] for r in _rows(app)] == ["refused"], (out, _rows(app))
 
 
 def _cannot_write(*_a, **_k):
@@ -909,7 +977,7 @@ async def _waits(monkeypatch, app, **ask):
         return await real(*a, **k)
 
     monkeypatch.setattr(bring_up, "_prepare_steward", placed)
-    yes = asyncio.create_task(_block(app, wall=None, **ask))
+    yes = asyncio.create_task(_block(app, **{"wall": None, **ask}))
     await asyncio.wait_for(admitted.wait(), 20)
     return yes, go
 
@@ -978,6 +1046,39 @@ async def test_a_yes_is_spent_by_a_stop_that_ended_its_block(world, monkeypatch)
     assert (await _block(app)).status == "up"                                       # the user's yes to that question
 
 
+async def test_a_yes_is_spent_by_a_stop_made_while_its_terms_are_checked(world, monkeypatch):  # noqa: F811
+    """The stop found nothing up and answered `down`, before the yes was admitted: the block may not start after it."""
+    from hpc_bridge import bring_up
+
+    app, stopped, real = world.app, [], bring_up._template_refusal
+
+    async def check(*a, **k):
+        if not stopped:
+            stopped.append(await server._stop_endpoint(app))
+        return await real(*a, **k)
+
+    monkeypatch.setattr(bring_up, "_template_refusal", check)
+    out = await _block(app)
+    assert (stopped[0].status, out.status) == ("down", "needs_confirmation"), out
+    assert not app.shapes["compute"].spend_confirmed and app.block_confirming == set()
+
+
+@pytest.mark.parametrize("up", [False, True])
+async def test_a_yes_is_spent_by_a_connect_that_binds_its_facility_again(up, monkeypatch):
+    """The yes was for a block of the binding that went, new or already up. On the new one it is a new question."""
+    app, _runner = await _attached(monkeypatch)
+    if up:
+        assert (await _block(app, wall=None, partition=None)).status == "up"
+    yes, go = await _waits(monkeypatch, app, partition=None)
+    await _reconnect(app)
+    go.set()
+    out = await yes
+    assert out.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed, out
+    spend_view.write_clocks(app)
+    assert len(_rows(app)) == 1 and app.block_confirming == set(), _rows(app)
+    assert (await _block(app, wall=None, partition=None)).status == "up"            # the user's yes to that question
+
+
 async def test_a_yes_is_spent_by_a_reap_another_call_was_told_of(world, monkeypatch):  # noqa: F811
     """The block idled out: the command sent beside the poll is told so and asks. The poll carries the old block's yes,
     so it asks too (it had started a new block)."""
@@ -1008,6 +1109,20 @@ async def test_a_spent_yes_leaves_the_block_another_call_started(world, monkeypa
     assert (out.status, out.partition) == ("up", "shared") and rt.user_endpoint_config == before, out
     spend_view.write_clocks(app)
     assert rt.spend_confirmed and [r["state"] for r in _rows(app)][-2:] == ["refused", "reserved"], _rows(app)
+
+
+async def test_a_spent_yes_leaves_the_env_another_calls_block_runs_in(world, monkeypatch):  # noqa: F811
+    """The env a call names is the whole session's: set by a call that started nothing, it would move the commands of
+    the block another call confirmed to it."""
+    app = world.app
+    await _block(app)
+    yes, go = await _waits(monkeypatch, app, partition=None, nodes=2, env={"activate": "export HPCB_TAG=late"})
+    up = await _block(app, partition="shared", env={"activate": "export HPCB_TAG=in-use"})
+    assert up.status == "up" and app.env_spec.activate == "export HPCB_TAG=in-use", up
+    go.set()
+    out = await yes
+    assert (out.status, out.partition) == ("up", "shared"), out
+    assert app.env_spec.activate == "export HPCB_TAG=in-use" and out.env == up.env is not None, out
 
 
 async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # noqa: F811

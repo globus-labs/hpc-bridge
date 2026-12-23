@@ -240,21 +240,24 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A yes covers the block terms it was admitted for, and nothing else** (Stage 8). A `confirm_spend=True` waits its turn
   behind the session's other calls, and one of them could change or end the block meanwhile. The yes then started a block
   its user had not seen, or one no budget and no ceiling counted.
-  - A stop or a teardown came between, another call was told that the block is gone, or a parallel call changed terms
-    the yes did not name: nothing starts, and the answer is `needs_confirmation` with the block's terms as they are now —
-    or the block another call has up, left as it is.
+  - A stop, a teardown or a connect that bound the facility again came between, another call was told that the block is
+    gone, or a parallel call changed terms the yes did not name: nothing starts, and the answer is `needs_confirmation`
+    with the block's terms as they are now — or the block another call has up, left as it is. The env the call names is
+    then not set either: the other block's commands would have moved to it.
   - The call names its own terms: it is admitted again and goes on, as if the calls had come one after the other,
     `refused` `envelope_ceiling` included.
 - **A ledger that is there but cannot be read is never taken for "nothing recorded"** (Stage 8).
-  - `stop_endpoint` and `teardown_endpoint` then release nothing and answer `draining`, never `down`: the notice names
-    the problem and gives the user the scheduler's own commands. The block bills on until the call can be made again.
+  - `stop_endpoint` and `teardown_endpoint` then release nothing and answer `draining`, never `down`. The notice says
+    whether another process holds the ledger (call again soon) or it cannot be opened or read (tell the user), and gives
+    the scheduler's own commands, with the block's job id where it is known. The block bills on until the call can be
+    made again.
   - Calls that can bill are `refused`, reason `ledger_unreadable`: whether a swarm is open is not known.
   - `status` and `session_spend` still answer.
 - **A ledger write that fails while a yes is given up no longer blocks every later yes** (Stage 8). The call answers, and
   the reservation is given back at the next yes or stop.
 - **A stop or a teardown that finds no endpoint up ends an unused yes** (Stage 8) whatever else it ends, and also where no
   ledger is kept: the next command had started a billed block on a yes whose bring-up had failed. While a confirmed
-  block's bring-up is still running, it answers `draining`, never `down`.
+  block's bring-up is still running, it answers `draining`; where it answers `down`, that bring-up starts nothing.
 - **A stop on a state directory that can hold no ledger can answer `down`** (Stage 8), as a teardown there already did.
 - **The spend question says when a yes would be refused under `HPC_BRIDGE_ENVELOPE_MAX`** because the ledger cannot be
   used or the block's walltime is not known, and why (Stage 8). `run_shell`'s question about a block another conversation
