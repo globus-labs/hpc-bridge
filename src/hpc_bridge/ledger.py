@@ -2691,8 +2691,8 @@ class Ledger:
     def open_steward_records(self, endpoint_id: str) -> list[tuple[str, str]]:
         """The records of endpoint `endpoint_id` that carry a steward and are still open (their mailbox open, the record
         not ended): a job of an envelope on that endpoint not in JOB_ENDED, a block record of it with no `ended_at`, a
-        campaign on it not closed — what the stewards' rotation rewrites the facility home's credential for
-        (hpc_bridge.stewards.rotate). (kind, ref), oldest first."""
+        campaign on it not closed — what the rotation rewrites the facility home's credential for with stewards on, as
+        it does for a swarm's job (hpc_bridge.stewards.rotate). (kind, ref), oldest first."""
         ended = ", ".join(repr(s) for s in JOB_ENDED)
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
             "select b.kind, b.ref from steward_box b where b.closed_at is null and b.mailbox is not null and ("

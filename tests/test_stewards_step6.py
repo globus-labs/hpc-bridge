@@ -162,12 +162,19 @@ async def test_a_restarted_server_rotates_at_its_first_look(ssh, monkeypatch):
     assert await stewards.rotate(ssh.app) == "rotated"
 
 
-async def test_with_stewards_off_nothing_rotates(tmp_path, monkeypatch, no_login):
-    w = _world(tmp_path, on=False)
-    _login_up(w)
-    assert await stewards.rotate(w.app) == "none" and w.login.functions == []
-    stewards.ensure_rotation(w.app)
-    assert stewards.local(w.app).rotation is None
+async def test_with_stewards_off_nothing_rotates_for_a_steward(ssh):
+    """An earlier process's stewards left their record open: with stewards off now, it is no reason to rotate (a swarm
+    is: tests/test_swarm_laydown.py (f))."""
+    assert (await _submit(ssh.app)).job
+    ssh.app.stewards = False
+    ssh.app.batch_autoloop = True
+    stewards.local(ssh.app).written.clear()                                # (due, were anything to rotate for)
+    _login_up(ssh)
+    sent = len(ssh.login.functions)
+    assert _led(ssh).open_steward_records(ssh.app.state.endpoint_id)
+    assert await stewards.rotate(ssh.app) == "none" and len(ssh.login.functions) == sent
+    stewards.ensure_rotation(ssh.app)
+    assert stewards.local(ssh.app).rotation is None
 
 
 async def test_the_rotation_loop_starts_with_a_mailbox_and_ends_with_nothing_open(ssh, monkeypatch):

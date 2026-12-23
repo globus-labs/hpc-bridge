@@ -66,8 +66,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   no renewal while it waits, so the swarm's dead-man time and its deadline bound the wait as they bound any silence.
   Renewals sent meanwhile count from when it runs again, so a swarm let go of during the wait can last up to one more
   dead-man time, within its deadline. A swarm's nodes also read a rewritten credential without a restart, and Academy's
-  heartbeat is started again after an outage ended it. While a swarm's job runs, the stewards' rotation keeps the
-  facility home's credential fresh for it (stewards on, an SSH route, the login shape up).
+  heartbeat is started again after an outage ended it. While a swarm's job runs, hpc-bridge keeps the facility
+  home's credential fresh for it as it does for stewards, with `HPC_BRIDGE_STEWARDS=0` too: on an SSH route, while the
+  login shape is up, where you gave the exchange consent that stewards ask for. Without that consent a swarm runs on
+  its own sign-in's token, which lasts longer than the swarm.
 - **An exchange credential on a facility home is never replaced by one that expires sooner** (same stage). A facility
   home has one credential file for all of a user's work there, and a swarm submitted by one server could overwrite a
   later-expiring token another server's stewards were using. Every writer now compares the two on the facility, under a

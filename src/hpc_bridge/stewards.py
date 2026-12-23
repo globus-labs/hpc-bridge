@@ -49,10 +49,10 @@ This module, for Jobs-mode jobs on SSH routes:
   facility pool's stop is `pool.StewardChannel`.
 
 …and step 6 (vault `Planned/Stewards.md` §15):
-- `rotate` / `ensure_rotation` / `rotate_soon`: while a record that carries a steward is open, the facility home's
-  credential is rewritten once the one this process wrote there has under ROTATE_LEFT_S left — over the free login
-  shape on SSH, by one task riding right behind a facility block's own answer — so `token_short` is lifted where it
-  rotates (`_cover`). Never a block started, held or extended to rotate.
+- `rotate` / `ensure_rotation` / `rotate_soon`: while a record that carries a steward is open, or a swarm's job is up
+  (whatever the stewards' flag), the facility home's credential is rewritten once the one this process wrote there has
+  under ROTATE_LEFT_S left — over the free login shape on SSH, by one task riding right behind a facility block's own
+  answer — so `token_short` is lifted where it rotates (`_cover`). Never a block started, held or extended to rotate.
 - a job's steward is an agent of its node's ONE shared steward process (hpc_bridge.counterpart `--attach`): `place`
   gives a job `Placement.may_host` (whether it may carry that process) in place of `small`, and arrays get stewards,
   their evidence per task (`evidence(…, array=True)`).
@@ -575,16 +575,18 @@ def wrote(app: AppCtx, until: float | None) -> None:
 
 # ---- rotation: the facility home's credential rewritten within every 24 h (step 6) ---------------------------------
 #
-# The nodes' credential is ONE access token for the exchange, 48 h, with no refresh token on the node. While a record
-# that carries a steward is open (a job, a block, a campaign: its mailbox open), or a swarm's job is submitted and the
-# swarm not closed, hpc-bridge rewrites the facility home's 0600 credential and its `credential.exp` once the one it
-# last saw there has less than ROTATE_LEFT_S left — with a fresh 48 h token, every ~20 h — and what runs on the nodes
-# reads the rewritten file (counterpart.CredentialWatch); an agent whose token lapsed meanwhile (a laptop asleep past
-# its life) is refused by the exchange, waits, and goes on as the same agent once the new one is in place
-# (counterpart.run_through_refusals): silent in between, never `down`. Never a block started, held or extended to
-# rotate:
+# The nodes' credential is ONE access token for the exchange, 48 h, with no refresh token on the node. While something
+# up uses it (`_credential_in_use`: with stewards on, a record that carries a steward — a job, a block, a campaign, its
+# mailbox open; whatever the flag, a swarm whose job is submitted and that is not closed), hpc-bridge rewrites the
+# facility home's 0600 credential and its `credential.exp` once the one it last saw there has less than ROTATE_LEFT_S
+# left — with a fresh 48 h token, every ~20 h — and what runs on the nodes reads the rewritten file
+# (counterpart.CredentialWatch); an agent whose token lapsed meanwhile (a laptop asleep past its life) is refused by
+# the exchange, waits, and goes on as the same agent once the new one is in place (counterpart.run_through_refusals):
+# silent in between, never `down`. The fresh token is the login's (`_token`: the optional consent the user gave), and
+# the rotation never asks for it. Without one a look answers `no_exchange_consent`: a swarm then runs on its own
+# sign-in's token, which outlives it (swarm_sched._token_for). Never a block started, held or extended to rotate:
 # - an SSH route: a function task on the free login shape (node_install.write_credential), by this process's loop
-#   (`ensure_rotation`: every ROTATE_TICK_S while one of them is open), only while the login shape is up (it never
+#   (`ensure_rotation`: every ROTATE_TICK_S while one of them is up), only while the login shape is up (it never
 #   brings it up);
 # - a facility endpoint (no login shape): a function task to the session's block, riding at most ROTATE_RIDE_S behind
 #   the block's own answer to a command of ours (`rotate_soon`, from commands._dispatch_counted): the block is up then
@@ -631,21 +633,28 @@ def _swarm_up(led: Any, eid: str) -> bool:
                for r in led.swarms(states=("open", "closing")))
 
 
-async def rotate(app: AppCtx) -> str:
-    """One look of the SSH rotation (`ensure_rotation`): `none` — nothing to rotate for (stewards off, no endpoint
-    bound, a facility endpoint, no token applies, and on the bound endpoint neither a record with an open mailbox nor a
-    swarm's job: the loop ends); `fresh` — the credential in the home is not due (`rotation_due`); `rotated` — a fresh
-    token sent (one in place good for longer is kept); or why not now (`down`: the login shape is not up;
-    `no_exchange_consent`, `token_short`: no token to write; `failed`): tried again at the next look. Never under
-    app.lock; never raises."""
+def _credential_in_use(app: AppCtx) -> bool:
+    """Something up on the bound endpoint reaches the exchange with its facility home's credential: a swarm's job,
+    whatever the stewards' flag; with stewards on, a record that carries a steward (with them off, one an earlier
+    process left open is no reason). A ledger that cannot be read here: nothing known."""
     eid = app.state.endpoint_id
-    if not app.stewards or not eid or not facility_caps(app).has_login_channel or not _needs_token():
-        return "none"
+    if not eid:
+        return False
     try:
         led = batch.ledger_if_any(app)
-        if led is None or not (led.open_steward_records(eid) or _swarm_up(led, eid)):
-            return "none"
-    except Exception:  # noqa: BLE001 - a ledger that cannot be read here: nothing known to rotate for
+        return led is not None and (bool(app.stewards and led.open_steward_records(eid)) or _swarm_up(led, eid))
+    except Exception:  # noqa: BLE001 - never raises: the rotation's next look, or start, reads it again
+        return False
+
+
+async def rotate(app: AppCtx) -> str:
+    """One look of the SSH rotation (`ensure_rotation`): `none` — nothing to rotate for (no endpoint bound, a facility
+    endpoint, no token applies, or nothing up there uses the credential, `_credential_in_use`: the loop ends); `fresh`
+    — the credential in the home is not due (`rotation_due`); `rotated` — a fresh token sent (one in place good for
+    longer is kept); or why not now (`down`: the login shape is not up; `no_exchange_consent`, `token_short`: no token
+    to write; `failed`): tried again at the next look. Never under app.lock; never raises."""
+    eid = app.state.endpoint_id
+    if not eid or not facility_caps(app).has_login_channel or not _needs_token() or not _credential_in_use(app):
         return "none"
     if not rotation_due(app, eid):
         return "fresh"
@@ -674,12 +683,13 @@ def cancel_requested() -> bool:
 def ensure_rotation(app: AppCtx) -> None:
     """This process's SSH rotation loop — started by a placement that made a mailbox, by a swarm's submit
     (swarm_sched), and at bind (server connect_facility): `rotate` on every facility of the session, every
-    ROTATE_TICK_S (scaled by the test knob), until each answers `none` (nothing open to rotate for; the next placement
-    or swarm starts it again). Stewards off, or `batch_autoloop` off (tests drive `rotate` themselves): never started.
+    ROTATE_TICK_S (scaled by the test knob), until each answers `none` (nothing up to rotate for; the next placement
+    or swarm starts it again). Never started with stewards off and no swarm's job up on them (`_credential_in_use`), nor
+    with `batch_autoloop` off (tests drive `rotate` themselves).
     Its callers start the telemetry's reads too (`telemetry.ensure_reads`: with telemetry on, every live record's
     mailbox read once a minute), on the same occasions."""
     telemetry.ensure_reads(app)
-    if not app.stewards or not app.batch_autoloop:
+    if not app.batch_autoloop or not (app.stewards or any(_credential_in_use(on) for on in app.views())):
         return
     loc = local(app)
     if loc.rotation is not None and not loc.rotation.done():
