@@ -208,6 +208,7 @@ class Server:
         self._service = service
         self.exchange, self._container = exchange, container
         self.answered: set[int] = set()
+        self.answers: list[str] = []   # the done file's lines: written whole each time (admin_tap.publish)
         self.pending_undo: dict[str, str] = {}   # host -> the action that gives it back
         self.undo_args: dict[str, str] = {}      # host -> the arg that undo takes (a queue action's queue)
 
@@ -276,6 +277,8 @@ class Server:
         return rc, out
 
     def answer_new(self) -> int:
+        from admin_tap import publish
+
         n = 0
         for row in _lines(self.req):
             rid = row.get("id")
@@ -284,8 +287,10 @@ class Server:
             self.answered.add(rid)
             arg = row.get("arg")
             rc, out = self.act(str(row.get("action")), str(row.get("host")), arg if isinstance(arg, str) else None)
-            with done_path(self.req).open("a") as fh:
-                fh.write(json.dumps({"id": rid, "rc": rc, "out": out}) + "\n")
+            if not self.answers:
+                done_path(self.req).touch()
+            self.answers.append(json.dumps({"id": rid, "rc": rc, "out": out}) + "\n")
+            publish(done_path(self.req), "".join(self.answers))
             print(f"node action #{rid}: {row.get('action')} on {row.get('host')} -> rc={rc} {out.strip()[-160:]}",
                   file=sys.stderr, flush=True)
             n += 1

@@ -67,8 +67,8 @@ tasks (`value_t1|t4|t7_ssh|bridge`), graded from the scheduler's record; a host 
 for F1–F3. Needs an image with Agent SDK 0.2.190 (`HPCB_CLAUDE_AGENT_SDK`; 0.2.152's Claude Code refuses
 `claude-opus-5-5`). Fake-cluster mechanism evidence only. Open: two product findings (an interrupted login-shape
 `run_shell` blocks the `scancel` after it — T4-B failed twice; `login_shell` meets the MFA again on the pinned login
-node), the runner's handling of Claude Code's own background-event turns, and the stale view of the admin tap's file in
-the jail (`queued_check_relaunch` reads it too). Bundles: the main checkout's `agentic/runs/*-value_t*`.
+node), and the runner's handling of Claude Code's own background-event turns. (The stale view of the admin tap's file in
+the jail is fixed: the tap replaces its file at every sample, 2026-12-23.) Bundles: the main checkout's `agentic/runs/*-value_t*`.
 
 ## Stewards and node telemetry on by default (2026-12-16, branch `feat/stewards-telemetry-default-on`, stacked on #378)
 

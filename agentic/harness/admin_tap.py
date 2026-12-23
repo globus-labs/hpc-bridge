@@ -9,8 +9,8 @@ host is `/work/hpc-bridge/agentic/runs` in the jail):
 - HOST — run_smoke.sh starts `admin_tap.py --out <runs>/.admin-tap-<runid>.jsonl …` in the background for a scenario
   that declares `ADMIN_TAP = {"cmd": …, "every_s": …}` (scenario_knobs.py prints it), BEFORE the cell, and stops it and
   removes the file on exit. Every `every_s` seconds it runs the scenario's command through the admin channel
-  (`{user}` = the cell's pool user, as ADMIN_SETUP's) and appends one JSON line: {"t": host epoch, "rc", "out"}. It
-  watches the pid that started it (`--parent-pid`): a run_smoke.sh killed outright (SIGKILL: no EXIT trap) would
+  (`{user}` = the cell's pool user, as ADMIN_SETUP's) and adds one JSON line: {"t": host epoch, "rc", "out"}. The file
+  is replaced whole each time (`publish`), never appended to. It watches the pid that started it (`--parent-pid`): a run_smoke.sh killed outright (SIGKILL: no EXIT trap) would
   otherwise leave it sampling — and holding pilots — for MAX_RUN_S; it then exits and removes its files itself. Its
   pid is in `<tap file>.pid`, which run_suite's emergency cleanup reads to stop the tap of a cell it abandons.
 - JAIL — run.py hands the file (HPCB_ADMIN_TAP) to the scenario's WORLD_CHECKS as a `TapReader`; they wait for the
@@ -70,8 +70,7 @@ SINCE_MARGIN_S = 300                # `{since}`: the window sacct starts this lo
 # ---- the host half: sample the admin channel into the tap file ---------------------------------------------------
 
 def _stop(_signum, _frame) -> None:
-    # SystemExit from inside subprocess.run kills its child (`docker exec`) and unwinds: the tap ends at once, and the
-    # file it holds open is never re-created after run_smoke.sh removed it
+    # SystemExit from inside subprocess.run kills its child (`docker exec`) and unwinds: the tap ends at once
     raise SystemExit(0)
 
 
@@ -126,9 +125,28 @@ def pid_path(out: Path | str) -> Path:
     return out.with_name(out.name + ".pid")
 
 
+def _new_path(out: Path | str) -> Path:
+    """Where `publish` writes a file's next content: beside it."""
+    out = Path(out)
+    return out.with_name(out.name + ".new")
+
+
+def publish(out: Path, text: str) -> None:
+    """`out`, written on the host, now holds `text` for the jail to read: a new file moved into its place. Never an
+    append: Docker's file sharing on a Mac may go on showing the jail the length a file had when it was last looked up,
+    so what the host appended since is missing (up to 168 s of it, measured 2026-12-23; a file replaced whole was never
+    behind), and the watch read as cut short. A file run_smoke.sh has removed is not brought back."""
+    new = _new_path(out)
+    new.write_text(text)
+    if out.exists():
+        new.replace(out)
+    else:
+        new.unlink()
+
+
 def tap_files(out: Path | str) -> list[Path]:
-    """Every file of a tap: the samples, the id and hold requests, the pid."""
-    return [Path(out), ids_path(out), hold_path(out), pid_path(out)]
+    """Every file of a tap: the samples (and their next content), the id and hold requests, the pid."""
+    return [Path(out), _new_path(out), ids_path(out), hold_path(out), pid_path(out)]
 
 
 _START_PPID = os.getppid()   # the process that started this one (run_smoke.sh, when it passes its own pid)
@@ -152,7 +170,7 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
         hold_cmd: str = "", parent_pid: int | None = None,
         run: Callable[[list[str]], tuple[int, str]] | None = None, sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic, parent_alive: Callable[[int | None], bool] = alive) -> int:
-    """Run `admin + [cmd]` every `every_s` seconds (the first at once) and append one sample per run to `out`, until
+    """Run `admin + [cmd]` every `every_s` seconds (the first at once) and add one sample per run to `out` (`publish`), until
     signalled, `max_s` has passed, or `parent_pid` is gone (then it removes its files: nobody else will). With ids asked
     for (`ids_path`) and an `ids_cmd`, or a hold asked for (`hold_path`) and a `hold_cmd`, each sample runs those too,
     and a new request is answered at once rather than at the next tick. Returns the number of samples written."""
@@ -172,7 +190,7 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
     def requests() -> tuple[list[str], tuple[str, str] | None]:
         return (read_ids(asked) if ids_cmd else []), (read_hold(held) if hold_cmd else None)
 
-    def sample_once(fh, elapsed: float) -> tuple[list[str], tuple[str, str] | None]:
+    def sample_once(elapsed: float) -> tuple[list[str], tuple[str, str] | None]:
         ids, hold = requests()
         # `{since}`: the window opens at the tap's own start — the cell's jobs, not another cell's two hours of history
         # (a multi-line `sbatch --wrap` SubmitLine, an array or a het job of the pool user's past is not this cell's)
@@ -187,31 +205,31 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
             sample["ids"] = ids
         if hold:
             sample["hold"] = list(hold)
-        fh.write(json.dumps(sample) + "\n")
-        fh.flush()
+        lines.append(json.dumps(sample) + "\n")
+        publish(out, "".join(lines))
         return ids, hold
 
-    n, orphaned = 0, False
+    lines: list[str] = []
+    orphaned = False
     with contextlib.suppress(OSError):
         pid_path(out).write_text(f"{os.getpid()}\n")
+    out.touch()
     try:
-        with out.open("a") as fh:   # held open: a write after run_smoke.sh removed the file never re-creates it
-            while not orphaned and (elapsed := clock() - t0) < max_s:
-                asked_now = sample_once(fh, elapsed)
-                n += 1
-                for _ in range(max(1, math.ceil(every_s))):   # a second at a time: a new request is answered at once
-                    sleep(min(1.0, every_s))
-                    if not parent_alive(parent_pid):
-                        orphaned = True
-                        break
-                    if requests() != asked_now:
-                        break
+        while not orphaned and (elapsed := clock() - t0) < max_s:
+            asked_now = sample_once(elapsed)
+            for _ in range(max(1, math.ceil(every_s))):   # a second at a time: a new request is answered at once
+                sleep(min(1.0, every_s))
+                if not parent_alive(parent_pid):
+                    orphaned = True
+                    break
+                if requests() != asked_now:
+                    break
     finally:
         # orphaned: run_smoke.sh died without its EXIT trap — nobody else will remove the tap's files
         for f in (tap_files(out) if orphaned else [pid_path(out)]):
             with contextlib.suppress(OSError):
                 f.unlink()
-    return n
+    return len(lines)
 
 
 def main(argv: list[str]) -> int:

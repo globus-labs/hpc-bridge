@@ -240,6 +240,26 @@ def test_the_tap_samples_the_admin_channel_into_the_file_and_the_jail_reads_it_b
     assert asyncio.run(admin_tap.TapReader(None).wait_until(1.0, deadline_s=99)) == []
 
 
+def test_the_tap_replaces_its_file_at_every_sample_and_never_brings_a_removed_one_back(tmp_path):
+    """The jail's view of a file the host appends to goes stale on a Mac (up to 168 s behind, measured 2026-12-23): the
+    watch then read as cut short. A file replaced whole is a new one to look up."""
+    out, files, seen = tmp_path / ".admin-tap-r5.jsonl", [], []
+    clock = iter(range(0, 1000, 10))
+
+    def run(_argv):
+        if out.exists():
+            files.append(out.stat().st_ino)
+            seen.append(len(admin_tap.read_samples(out)))
+        if len(seen) == 4:
+            out.unlink(missing_ok=True)   # run_smoke.sh stopped the tap while this sample was being taken
+        return 0, "HPCB_NOW 1\n"
+
+    admin_tap.tap(out, ["x"], "squeue", every_s=10, max_s=55, run=run, sleep=lambda s: None,
+                  clock=lambda: float(next(clock)))
+    assert seen == [0, 1, 2, 3] and all(files[n] != files[n + 1] for n in range(3)), files
+    assert not list(tmp_path.iterdir())
+
+
 def test_the_tap_cli_substitutes_the_pool_user_and_stops_on_sigterm(tmp_path):
     out = tmp_path / "tap.jsonl"
     stub = tmp_path / "admin.sh"
