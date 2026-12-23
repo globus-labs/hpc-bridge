@@ -43,15 +43,15 @@ def test_f1_a_pinned_row_is_over_its_cores_only_on_sustained_runnable_threads():
 
 
 async def test_f1_status_never_flags_a_pinned_row_on_its_thread_count_alone():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5))
     out = await _run(app, n=2, cores=2)
     runner.futures[0].finish(_report(0, cpu_s=29.8, wall_s=15.0, peak_rss_kb=1024, nproc=2, cpus="0,1", threads=5))
     runner.futures[1].finish(_report(1, cpu_s=30.0, wall_s=15.0, peak_rss_kb=1024, nproc=2, cpus="2,3", threads=6,
                                      r_over=14, r_samples=15))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id, detail="page")
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id, detail="page")
     rows = {r.index: r for r in st.results}
     assert rows[0].over_size == [] and rows[1].over_size == ["cores"], (rows[0].over_size, rows[1].over_size)
 
@@ -61,7 +61,7 @@ async def test_f1_status_never_flags_a_pinned_row_on_its_thread_count_alone():
 # =====================================================================================================================
 
 async def test_f3_a_row_that_ran_srun_steps_says_so_in_its_result_and_status():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     rep = row_engine.parse_result("HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "rc": 0, "srun": True}))
     assert rep is not None and getattr(rep, "srun", None) is True
@@ -69,8 +69,8 @@ async def test_f3_a_row_that_ran_srun_steps_says_so_in_its_result_and_status():
     out = await _run(app, n=2, cores=1)
     runner.futures[0].finish(_report(0, cpu_s=1.0, wall_s=2.0, srun=True))
     runner.futures[1].finish(_report(1, cpu_s=1.0, wall_s=2.0, srun=False))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id, detail="page")
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id, detail="page")
     rows = {r.index: r for r in st.results}
     assert getattr(rows[0], "srun_steps", None) is True and getattr(rows[1], "srun_steps", None) is False
     assert "srun" in (st.notice or "") and "not the row's" in (st.notice or ""), st.notice
@@ -138,7 +138,7 @@ async def test_g1_run_shell_carries_it_when_it_is_the_first_to_report_it(tmp_pat
 # =====================================================================================================================
 
 async def test_g2_a_size_first_batch_resumed_after_a_restart_asks_for_its_derived_block():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from hpc_bridge.ledger import Ledger, Owner
     from hpc_bridge.resources import CORES, MEM
     from tests.test_batch_phase1 import _owner
@@ -147,8 +147,8 @@ async def test_g2_a_size_first_batch_resumed_after_a_restart_asks_for_its_derive
     app = _sized_app(canary)
     out = await _yes(app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
     assert out.batch_id and app.built[-1][CORES] == 9, app.built
-    batch.pause(app, out.batch_id, "the block ended (its walltime)")   # its first rows settle as the block ends
-    await batch.tick(app, out.batch_id)
+    work_queue.pause(app, out.batch_id, "the block ended (its walltime)")   # its first rows settle as the block ends
+    await work_queue.tick(app, out.batch_id)
     assert not app.ledger.counts(out.batch_id).get("in_flight"), app.ledger.counts(out.batch_id)
     app.ledger.close()                                            # the server is killed; a new one starts, no block
     app2 = _sized_app(canary)
@@ -181,16 +181,16 @@ async def test_g2_a_batch_sized_on_a_confirmed_block_resumes_on_the_sessions_blo
 # =====================================================================================================================
 
 async def test_g3_an_unsized_batch_waits_for_the_measure_and_then_runs_with_a_memory_watch():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, rt, runner = _app_with(None)                             # the block's check has not measured it yet
     out = await _run(app, n=4)
     assert runner.commands == [], "rows went out unsized: no memory watch, no slot"
     assert out.phase == "waiting" and "measured" in (out.notice or "") + (out.reason or ""), (out.phase, out.notice)
     rt.last_canary = _canary(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))   # the measure answers
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert len(runner.commands) == 4, len(runner.commands)
-    s = (await batch.status(app, out.batch_id)).sizing
+    s = (await work_queue.status(app, out.batch_id)).sizing
     assert s is not None and s.memory_gb and "memory_gb" in s.defaulted, s
     for i in range(4):                                            # each row holds a memory, and is watched at it
         assert app.ledger.task(out.batch_id, i)["req_memory_mb"], app.ledger.task(out.batch_id, i)

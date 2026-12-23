@@ -210,7 +210,7 @@ def test_f3_other_operational_errors_are_left_as_they_are(tmp_path):
 def test_f3_the_stop_path_never_swallows_a_busy_ledger(monkeypatch):
     """A stop pauses every batch, then retires the config, BEFORE anything is released: a busy ledger there fails the
     call (nothing released; call it again), never a skipped step that lets a batch admit onto a released block."""
-    from hpc_bridge import batch, ledger_session, live_work
+    from hpc_bridge import ledger_session, live_work, work_queue
 
     class Busy:
         def batch(self, bid):
@@ -226,8 +226,8 @@ def test_f3_the_stop_path_never_swallows_a_busy_ledger(monkeypatch):
     def pause(_app, _bid, _reason):
         raise L.LedgerBusy("synthetic: the ledger is busy")
 
-    monkeypatch.setattr(batch, "pause", pause)
+    monkeypatch.setattr(work_queue, "pause", pause)
     with pytest.raises(L.LedgerBusy):
-        batch.pause_all(app, "stop_endpoint was called")
+        work_queue.pause_all(app, "stop_endpoint was called")
     with pytest.raises(L.LedgerBusy):
         live_work.retire_all(app, object(), "stop_endpoint released this block")

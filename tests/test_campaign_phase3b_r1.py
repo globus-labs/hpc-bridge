@@ -109,10 +109,10 @@ async def test_an_envelopes_cancel_on_a_facility_endpoint_is_final_and_pauses_th
 # ---- 3. the in-block admission check (no drain_period) ---------------------------------------------------------------
 
 def _clock(monkeypatch):
-    from hpc_bridge import pool, pool_terms
+    from hpc_bridge import pool_terms, work_queue
 
     now = [time.time()]
-    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+    for clock in (work_queue, pool_terms):   # the queue's own, and what the pools' backends read
         monkeypatch.setattr(clock, "_now", lambda: now[0])
     return now
 

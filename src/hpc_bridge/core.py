@@ -22,7 +22,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal, TypeVar, cast
 
 from . import (
-    batch,
     binding,
     bring_up,
     calls,
@@ -45,8 +44,8 @@ from . import (
     swarm,
     swarm_nodes,
     warmth,
+    work_queue,
 )
-from . import pool as poolmode
 from .agents import IMPLICIT, Agent
 from .binding import (
     SESSION_KEY,
@@ -286,11 +285,11 @@ async def _run_batch(
     async def ensure_up(app: AppCtx, confirm_spend: bool, size: Any = None) -> EndpointStatus:
         return await _batch_ensure_up(app, confirm_spend, size, agent=agent)   # the caller's own yes (swarm phase 2)
 
-    out = await batch.run_batch(app, ensure_up=ensure_up, command=command, rows=rows,
-                                task_walltime_s=task_walltime_s, results_dir=results_dir, session_id=session_id,
-                                shape=shape, idempotent=idempotent, confirm_spend=confirm_spend, batch_id=batch_id,
-                                cores=cores, memory_gb=memory_gb, gpus=gpus, concurrency=concurrency, pin=pin,
-                                pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.consent)
+    out = await work_queue.run_batch(app, ensure_up=ensure_up, command=command, rows=rows,
+                                     task_walltime_s=task_walltime_s, results_dir=results_dir, session_id=session_id,
+                                     shape=shape, idempotent=idempotent, confirm_spend=confirm_spend, batch_id=batch_id,
+                                     cores=cores, memory_gb=memory_gb, gpus=gpus, concurrency=concurrency, pin=pin,
+                                     pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.consent)
     _say_env(app, out)
     envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
     return out
@@ -316,8 +315,8 @@ async def _status(app: AppCtx, id: str | None = None, detail: str = "summary", o
     if isinstance(id, str) and id.startswith(("job-", "env-")):   # batch phase 2a: Jobs mode and the envelope
         return await sched_jobs.status(app, id)
     if isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
-        return await poolmode.status_campaign(app, id)
-    return await batch.status(app, id, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
+        return await work_queue.status_campaign(app, id)
+    return await work_queue.status(app, id, detail=detail, offset=offset, limit=limit, wait_s=wait_s)
 
 
 async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - the tool's own name
@@ -327,10 +326,10 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
     if isinstance(id, str) and id.startswith("hnd-"):   # a node given back (exactly a handle: never a task id)
         return await swarm_nodes.release(app, agent, id, mode)
     if isinstance(id, str) and id.startswith(("job-", "env-")):
-        return await sched_jobs.cancel(app, id, mode, cancel_campaign=poolmode.cancel_in_envelope)
+        return await sched_jobs.cancel(app, id, mode, cancel_campaign=work_queue.cancel_in_envelope)
     if isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
-        return await poolmode.cancel_campaign(app, id, mode)
-    return await batch.cancel(app, id, mode=mode)
+        return await work_queue.cancel_campaign(app, id, mode)
+    return await work_queue.cancel(app, id, mode=mode)
 
 
 @sched_channel.counts_call("submit_job", lambda exc, app, *_a, **_kw: JobStatus(
@@ -364,7 +363,7 @@ async def _submit_job(
     return out
 
 
-# ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (hpc_bridge.pool; §7, §10) ---
+# ---- batch phase 3a: open_campaign, campaign pools on an endpoint hpc-bridge stood up (work_queue; §7, §10) ---
 
 @sched_channel.counts_call("open_campaign", lambda exc, app, *_a, **_kw: CampaignResult(
     phase="busy", reason=sched_channel.CALL_IN_FLIGHT, notice=f"Not opened, and not refused: {exc}."), binds=True)
@@ -374,7 +373,7 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
     # an earlier server's blocks: read before
     if app.state.endpoint_id is not None and facility_caps(app).can_meter_scheduler:
         await earlier.refresh(app, app.state.endpoint_id, commands._login_runner(app))
-    out = await poolmode.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
+    out = await work_queue.open_campaign(app, pool=pool, envelope=envelope, confirm_spend=confirm_spend,
                                       campaign_id=campaign_id, agent_id=agent.consent, exclude_jobs=exclude_jobs)
     if out.phase == "needs_confirmation" and (beside := earlier.campaign_note(app)):
         out.notice = beside + (out.notice or "")
@@ -632,7 +631,7 @@ class ToolCall:
             app = self._on(task_id)
             if isinstance(task_id, str) and task_id.startswith("hnd-"):   # a swarm node's command (run_shell(node=…))
                 return await swarm_nodes.poll(app, self.agent, task_id, wait)
-            return dispatch.for_agent(await commands._poll_task(app, task_id, wait, batch.collect_now))
+            return dispatch.for_agent(await commands._poll_task(app, task_id, wait, work_queue.collect_now))
         except Exception as exc:  # noqa: BLE001
             return self._shell_failure("poll_task", exc)
 

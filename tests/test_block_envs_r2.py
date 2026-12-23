@@ -183,7 +183,7 @@ def _refuse_row(runner, cmd: str, index: int, why: str, *, attempt: int = 1) -> 
 async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_path):
     """A batch paused by its rows' `.failed` refusals: the yes it asks for sent no build (the server still held the env
     as ready), and the rows bounced forever. A row's refusal is believed as run_shell's is (one path)."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
 
     app, runner, bid, _finish = await _batch_on_a_ready_env(tmp_path)
     env_dir = tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}"
@@ -192,12 +192,12 @@ async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_pa
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     _refuse_row(runner, rows[0], 0, "failed")
     _refuse_row(runner, rows[1], 1, "failed")
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     assert st.phase == "needs_confirmation" and "tries the build once more" in (st.notice or ""), st.notice
     builds = sum(envs.BUILD_TAG in c for c in runner.commands)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)          # the user's yes, as the pause asks
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     sent = sum(envs.BUILD_TAG in c for c in runner.commands) - builds
     resent_rows = len([c for c in runner.commands if row_engine.RESULT_MARK in c]) - len(rows)
     assert sent == 1, (f"the yes sent {sent} builds and re-sent {resent_rows} rows to the block, where the same mark "
@@ -208,23 +208,23 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     """`retried` outlived the retry that worked: the next first failure was said final at once. Cleared once the env is
     ready again. (Adapted: four builds are sent — the first, the purge's rebuild, the yes's retry, the second purge's
     rebuild — where the reproduction counted three.)"""
-    from hpc_bridge import batch, envs, ledger_session
+    from hpc_bridge import envs, ledger_session, work_queue
     from tests.test_block_envs_r1 import _batch_with_a_purged_env
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the rebuild fails, once
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes: tried once more…
     finish_builds()                                              # …and it works
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     again = [c for c in runner.commands if row_engine.RESULT_MARK in c][-1]
     assert "HPCB_ENV_REFUSED" in again                          # row 0 sent again, in the rebuilt env
     assert "retried" not in envs.record_of(ledger_session.ledger_of(app).batch(bid))   # the retry is spent
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # a later purge…
     _refuse_row(runner, again, 0, "gone", attempt=2)
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # …whose rebuild fails for the first time
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     rec = envs.record_of(ledger_session.ledger_of(app).batch(bid))
     assert not rec.get("unbuildable"), rec.get("unbuildable")
@@ -235,7 +235,7 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
 async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_built_for(tmp_path):
     """`_admit_locked` wrote the record as it stands once the env was built (its path, its arch), then sent the rows
     from the dict it had read before: the activation never knew the arch (review N7's `gone` vs `arch`)."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
     from tests.test_batch_sizing import _app_with, _measure
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -248,7 +248,7 @@ async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_bui
         if envs.BUILD_TAG in cmd and not fut.done():
             p = _bash(cmd, env, cwd=tmp_path)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     assert rows and f"__hb_eb={ARCH}" in rows[0], rows[:1]
 

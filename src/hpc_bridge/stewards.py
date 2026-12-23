@@ -404,7 +404,7 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
                   token: tuple[str, float | None] | None = None, facility: bool = False, rendered: bool = True,
                   needs_landed: bool = False, builds: bool = True) -> Placement:
     """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
-    under app.lock (`use_block` writes its row), a campaign's id (pool._record_open writes it). Stewards off:
+    under app.lock (`use_block` writes its row), a campaign's id (work_queue._record_open writes it). Stewards off:
     `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock.
 
     `facility`: a facility endpoint's block or pool (no login shape there). `rendered` False: its template cannot carry

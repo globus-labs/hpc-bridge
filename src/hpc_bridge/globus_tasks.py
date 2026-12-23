@@ -4,22 +4,21 @@ that sends through a Globus endpoint shares (vault `Modules/globus_tasks.md`).
 - **A client to read with** (`lookup_client`, `reading_client`): the queue's own runner's, else one of this server's
   shapes', else one built for it.
 - **The tasks a dead server sent** (`recover`): by the ids on the record, then those its task groups list and the
-  record names nowhere. It answers what the service said of each, raw: what that means for a row is the backend's.
+  record names nowhere. What a task's output says of its rows is the backend's to read.
 - **Whose word an exception is** (`client_side`): the SDK's own, or the task's result.
 
-Below `commands` (poll_task reads by a service id too), so nothing here knows a queue, a pool or a steward.
+Below `commands` (poll_task reads by a service id too), so nothing here knows a pool, a steward or the queue's engine.
 """
 from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
 from . import row_engine
 from .context import AppCtx
-from .row_engine import RestResult
+from .pool_backend import Answer, Queue, Recovered
 from .runner import LOST_WORKER
 
 
@@ -59,30 +58,49 @@ def client_side(exc: BaseException) -> bool:
     return not (type(exc).__name__ == "TaskExecutionFailed" or LOST_WORKER.search(str(exc)))
 
 
-@dataclass
-class Pulled:
-    """What the service said, by its task id. `known`: of the ids asked for. `strays`: of the tasks its groups list and
-    the record names nowhere; None when no group was read."""
+def close_all(runners: list[Any]) -> None:
+    """Runners of an earlier config or a channel that failed, once nothing waits on them; `runners` is empty after."""
+    for r in runners:
+        try:
+            r.close()
+        except Exception:  # noqa: BLE001 - it is done with either way
+            pass
+    runners.clear()
 
-    known: dict[str, RestResult] = field(default_factory=dict)
-    strays: dict[str, RestResult] | None = None
 
-
-async def recover(client: Any, who: str, queue_id: str, known: Sequence[str], groups: Sequence[str],
-                  recorded: Collection[str]) -> Pulled | None:
-    """The tasks `known` by id, then those in the task `groups` whose id is not `recorded`. Only reads. A pull by id
-    that failed says nothing (the next pass tries again); None: a group could not be read, so what is missing from the
-    rest proves nothing."""
-    out = Pulled()
+async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], groups: Sequence[str],
+                  recorded: Collection[str], *, read: Callable[[Any], Answer],
+                  names_its_rows: Callable[[Answer], bool]) -> Recovered:
+    """The tasks `known` by the service's id (id -> key), then those in the task `groups` whose id is not `recorded`,
+    each as its backend's `read` puts it. Only reads. A pull by id that failed says nothing (the next pass tries again).
+    A group that could not be read leaves the answer not `complete`: what is missing from the rest proves nothing."""
+    out = Recovered()
     if known:
         try:
-            out.known = await asyncio.to_thread(row_engine.collect_rest, client, list(known))
+            got = await asyncio.to_thread(row_engine.collect_rest, client, list(known))
         except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
             print(f"hpc-bridge: {who}: REST pull failed ({exc})", file=sys.stderr)
-    if groups:
-        ids = await row_engine.group_tasks(client, queue_id, list(groups))
-        if ids is None:
-            return None
-        strays = [i for i in ids if i not in recorded]
-        out.strays = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
+            got = {}
+        for tid, r in got.items():
+            if r.state == "success":
+                out.answers[known[tid]] = read(r.result)
+            elif r.state == "failed":
+                out.answers[known[tid]] = Answer(error=r.error, lost=bool(LOST_WORKER.search(r.error)))
+    if not groups:
+        return out
+    ids = await row_engine.group_tasks(client, q.id, list(groups))
+    if ids is None:
+        return out
+    strays = [i for i in ids if i not in recorded]
+    got = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
+    for tid, r in got.items():
+        if r.state == "pending":
+            out.pending = True
+            continue
+        answer = read(r.result) if r.state == "success" else None
+        if answer is not None and names_its_rows(answer):
+            out.strays.append((tid, answer))
+        else:   # it was sent, and nothing it said names its rows
+            out.failed.append(r.error or "its task ended with no result the record can place")
+    out.complete = not out.pending
     return out

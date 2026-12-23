@@ -711,7 +711,7 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
 SCHEDULER = "scheduler"
 CLOCK = "clock"
 WORST_CASE = "worst_case"
-# the `meter_source` of a reservation charged its whole worst case at its close, never read (a campaign's: pool.py; a
+# the `meter_source` of a reservation charged its whole worst case at its close, never read (a campaign's: work_queue; a
 # block's whose job was never read: governance.close_admission)
 RESERVATION = "reservation"
 

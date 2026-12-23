@@ -1,0 +1,193 @@
+"""The work queue (`work_queue`): one engine over a batch's record and a campaign's. What the two records share is
+tested here on both, on hpc-bridge's fakes: no network, no cluster."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+from globus_compute_sdk.errors import TaskExecutionFailed
+
+from hpc_bridge import row_engine
+from tests.test_batch_phase1 import _batch_app, _start
+from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
+    POOL,
+    _BlockRunner,
+    _opened,
+    _pool_runners,
+    _Res,
+    _rows,
+    _with_rows,
+    world,
+)
+
+# ---- the wait --------------------------------------------------------------------------------------------------------
+
+
+async def _took(call) -> tuple[object, float]:
+    """The call's answer, and how long it took: at most 10 s of its `wait_s`."""
+    t0 = time.monotonic()
+    out = await asyncio.wait_for(call, timeout=10)
+    return out, time.monotonic() - t0
+
+
+async def test_the_wait_on_a_campaigns_batch_ends_once_nothing_of_it_can_change(world):  # noqa: F811
+    """A batch that is over, and one whose campaign is paused with none of its rows out: nothing more happens without
+    the user, so there is nothing to wait for."""
+    from hpc_bridge import server
+
+    c, b = await _with_rows(world, 10)
+    [runner] = _pool_runners(world, c.token)
+    drained = await server._cancel(world.app, c.campaign_id, "drain")
+    assert drained.in_flight, drained
+    runner.run_queued(world)
+    st, took = await _took(server._status(world.app, b.batch_id, wait_s=60))
+    assert st.phase == "needs_confirmation" and st.counts.in_flight == 0 and st.counts.backlog, st
+    assert took < 8, took
+
+    c2 = (await _opened(world.app, {**POOL, "max_blocks": 1})).campaign
+    b2 = await _rows(world.app, c2.campaign_id, 1)
+    [runner] = _pool_runners(world, c2.token)
+    runner.run_queued(world)
+    st, _ = await _took(server._status(world.app, b2.batch_id, wait_s=60))
+    assert st.phase == "done", st
+    st, took = await _took(server._status(world.app, b2.batch_id, wait_s=60))
+    assert st.phase == "done" and took < 2, (st, took)
+
+
+async def test_another_batchs_rows_do_not_hold_the_wait_and_its_own_do(world):  # noqa: F811
+    """Two batches of one paused campaign, one with a row out: the wait on it goes on to its end, the wait on the
+    other ends at once."""
+    from hpc_bridge import server
+
+    c, b = await _with_rows(world, 10)
+    other = await _rows(world.app, c.campaign_id, 5)
+    await server._cancel(world.app, c.campaign_id, "drain")
+    led = world.app.ledger
+    assert led.counts(b.batch_id).get("in_flight") and not led.counts(other.batch_id).get("in_flight")
+    st, took = await _took(server._status(world.app, other.batch_id, wait_s=60))
+    assert st.counts.in_flight == 0 and took < 2, (st, took)
+    st, took = await _took(server._status(world.app, b.batch_id, wait_s=3))
+    assert st.counts.in_flight and took >= 3, (st, took)
+
+
+async def test_the_wait_on_a_campaigns_batch_ends_at_a_row_that_failed(world):  # noqa: F811
+    from hpc_bridge import server
+
+    c = (await _opened(world.app)).campaign
+    b = await _rows(world.app, c.campaign_id, 10, command="exit 3")
+    [runner] = _pool_runners(world, c.token)
+    asyncio.get_running_loop().call_later(0.5, runner.run_queued, world)
+    st, took = await _took(server._status(world.app, b.batch_id, wait_s=60))
+    assert st.counts.failed and took >= 0.5, (st, took)
+
+
+@pytest.mark.parametrize("loops", [False, True])
+async def test_the_wait_goes_on_while_the_campaign_still_admits(world, loops):  # noqa: F811
+    """Rows that complete are no reason to end it, with the campaign's own loop running and without."""
+    from hpc_bridge import server
+
+    c, b = await _with_rows(world, 10)
+    [runner] = _pool_runners(world, c.token)
+    world.app.batch_autoloop = loops
+    asyncio.get_running_loop().call_later(0.5, runner.run_queued, world)
+    try:
+        st, took = await _took(server._status(world.app, b.batch_id, wait_s=5))
+    finally:
+        q = world.app.campaigns[c.campaign_id]
+        if q.loop is not None:
+            q.loop.cancel()
+    assert st.phase == "admitting" and st.counts.done and took >= 5, (st, took)
+
+
+# ---- a result channel that fails here --------------------------------------------------------------------------------
+
+
+def _ran(w, script: str) -> _Res:
+    """What a chunk's script gives on a block."""
+    out: list[_Res] = []
+    fut = SimpleNamespace(done=lambda: False, finish=out.append)
+    _BlockRunner.run_queued(SimpleNamespace(futures=[fut], commands=[script]), w)
+    return out[0]
+
+
+@pytest.mark.parametrize("idempotent", [False, True])
+async def test_a_campaigns_task_outlives_the_result_channel_that_failed_here(world, idempotent):  # noqa: F811
+    """The SDK's watcher quits (a laptop asleep) and fails every future, while the tasks run on in the pool: each keeps
+    its slot — nothing is lost, and nothing sent twice — and its result is read by REST."""
+    from hpc_bridge import server
+
+    c = (await _opened(world.app)).campaign
+    b = await _rows(world.app, c.campaign_id, 10, idempotent=idempotent)
+    [runner] = _pool_runners(world, c.token)
+    sent, out = list(runner.commands), [f.task_id for f in runner.futures]
+    for fut in runner.futures:
+        fut.fail(RuntimeError("SDK thread quit unexpectedly."))
+    st = await server._status(world.app, b.batch_id)
+    assert (st.counts.in_flight, st.counts.lost, st.counts.backlog) == (len(out), 0, 10 - len(out)), st.counts
+    assert sum(len(r.commands) for r in _pool_runners(world, c.token)) == len(out)
+
+    q = world.app.campaigns[c.campaign_id]
+    assert q.backend.runner is not runner                          # its channel is dead: what goes out next has another
+    for tid, script in zip(out, sent, strict=True):
+        q.backend.runner.rest[tid] = ("success", _ran(world, script))
+    q.last_recover = 0.0
+    st = await server._status(world.app, b.batch_id)
+    assert st.counts.done == len(out) and st.counts.lost == 0 and st.counts.in_flight, st.counts
+    assert {t["attempt"] for t in world.app.ledger.tasks(b.batch_id) if t["state"] == "done"} == {1}
+
+
+@pytest.mark.parametrize("sent, exc", [
+    (True, TaskExecutionFailed("parsl.executors.high_throughput.errors.ManagerLost: lost", "0")),
+    (False, ConnectionError("the response to the batch_run POST was lost"))])
+async def test_a_campaigns_task_that_failed_is_not_waited_for(world, sent, exc):  # noqa: F811
+    """The service's own word on the task, and a submit that never got an id to read a result by."""
+    from hpc_bridge import server
+
+    c, b = await _with_rows(world, 10)
+    [runner] = _pool_runners(world, c.token)
+    if not sent:
+        for t in world.app.ledger.tasks(b.batch_id, states=("in_flight",)):
+            world.app.ledger.set_task_id(b.batch_id, t["idx"], t["attempt"], "")
+        runner.futures[0].task_id = None
+    runner.futures[0].fail(exc)
+    st = await server._status(world.app, b.batch_id)
+    assert st.counts.lost == 1, st.counts
+
+
+# ---- why a row ended -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("said, state, by", [
+    ({"rc": 0}, "done", "result"),
+    ({"rc": 3}, "failed", "result"),
+    ({"rc": 124, "why": "timeout"}, "failed", "result: the wrapper's own timeout (rc 124)"),
+    ({"rc": 124}, "failed", "result"),                                       # the command's own 124
+    ({"rc": row_engine.MEMORY_RC, "why": "memory"}, "failed",
+     f"result: killed at its memory (rc {row_engine.MEMORY_RC})"),
+    ({"rc": row_engine.NO_SPACE_RC, "no_space": True}, "failed",
+     "result: too little free space in the results directory"),
+    ({"rc": 1, "error": "its folder could not be made"}, "failed", "result: its folder could not be made"),
+    ({"rc": row_engine.CANCEL_RC, "why": "cancelled"}, "cancelled",
+     f"evidence: the {row_engine.CANCEL_MARKER} marker (cancel abort)")])
+async def test_a_row_says_why_it_ended_whichever_record_it_is_on(world, said, state, by):  # noqa: F811
+    from hpc_bridge import server
+
+    line = "HPCB_RESULT " + json.dumps({"index": 0, "attempt": 1, "job": "101", "host": "c1", **said}) + "\n"
+    c = (await _opened(world.app)).campaign
+    in_campaign = await _rows(world.app, c.campaign_id, 1)
+    [runner] = _pool_runners(world, c.token)
+    [row] = world.app.ledger.tasks(in_campaign.batch_id)
+    runner.futures[0].finish(_Res(0, f"HPCB_CHUNK {row['chunk']}\n{line}", ""))
+    await server._status(world.app, in_campaign.batch_id)
+
+    app, _rt, on_block = await _batch_app()
+    alone = await _start(app, n=1)
+    on_block.futures[0].finish(_Res(0, line, ""))
+    await server._status(app, alone.batch_id)
+
+    for led, bid in ((world.app.ledger, in_campaign.batch_id), (app.ledger, alone.batch_id)):
+        [t] = led.tasks(bid)
+        assert (t["state"], t["settled_by"]) == (state, by), (bid, t["evidence"])

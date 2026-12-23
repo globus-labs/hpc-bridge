@@ -210,7 +210,7 @@ async def test_the_terms_count_the_drain_cycle(tmp_path):
     w = _world(tmp_path)
     out = await _open(w.app, {**POOL, "partition": "preempt", "walltime": "02:00:00", "task_walltime_s": 3000})
     assert out.phase == "needs_confirmation", out
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
     d = out.terms.drain_period_s
     lives = [min(out.terms.max_idletime_s, d)]
@@ -219,7 +219,7 @@ async def test_the_terms_count_the_drain_cycle(tmp_path):
     # one formula (the handoff's own) no longer adds.
     sim = 2 * _simulated(lives, horizon_s=24 * 3600, min_charge_h=2.0, rate=4.0, extra=0)
     assert out.terms.worst_case >= sim, (out.terms.worst_case, sim)
-    _ = pool
+    _ = work_queue
 
 
 # ---- 5. keep never leaves the session's block billing --------------------------------------------------------------------
@@ -411,10 +411,10 @@ def _manager(home: Path, uep: str, *, exited: bool) -> None:
 
 
 def _later(monkeypatch, seconds: float) -> None:
-    from hpc_bridge import pool, pool_terms
+    from hpc_bridge import pool_terms, work_queue
 
     real = time.time
-    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+    for clock in (work_queue, pool_terms):   # the queue's own, and what the pools' backends read
         monkeypatch.setattr(clock, "_now", lambda: real() + seconds)
 
 
@@ -504,10 +504,10 @@ async def test_a_duplicate_result_holds_its_slot_as_submit_unknown(world):
 
 
 async def test_at_deadline_abort_acts_from_the_background_loop(world, monkeypatch):
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
-    monkeypatch.setattr(pool, "TICK_S", 0.05)
-    monkeypatch.setattr(pool, "IDLE_TICK_S", 0.05)
+    monkeypatch.setattr(work_queue, "TICK_S", 0.05)
+    monkeypatch.setattr(work_queue, "IDLE_TICK_S", 0.05)
     world.app.batch_autoloop = True
     c = (await _opened(world.app, envelope={"deadline_hours": 24, "cap": 1000, "at_deadline": "abort"})).campaign
     _later(monkeypatch, 25 * 3600)

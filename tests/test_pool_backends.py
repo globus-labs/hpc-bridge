@@ -7,13 +7,15 @@ import ast
 import inspect
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import backends, parsl_pool, pool_backend
 from hpc_bridge.mep_pool import MepPool
 from hpc_bridge.parsl_pool import ParslPool
-from hpc_bridge.pool_backend import PoolBackend
+from hpc_bridge.pool_backend import Ended, PoolBackend
 from tests.support.runners import _Res
 
 SRC = Path(parsl_pool.__file__).parent
@@ -43,7 +45,7 @@ def _importers(name: str) -> set[str]:
 def test_what_a_pool_runs_on_does_not_know_the_queue(name):
     """RATCHET. A pool answers the queue that asks: it imports neither the queue nor what sits above it, nor the other
     kind of pool."""
-    above = {"batch", "pool", "stopping", "core", "server"}
+    above = {"work_queue", "stopping", "core", "server"}
     other = {"parsl_pool": {"mep_pool"}, "mep_pool": {"parsl_pool"}, "backends": set()}.get(
         name, {"parsl_pool", "mep_pool", "backends"})
     assert not _imports(name) & (above | other), (name, _imports(name) & (above | other))
@@ -52,7 +54,7 @@ def test_what_a_pool_runs_on_does_not_know_the_queue(name):
 def test_one_module_names_the_kinds_of_pool():
     """RATCHET. A kind of pool is chosen in `backends` alone: whoever else holds one knows it as a PoolBackend."""
     assert _importers("parsl_pool") == _importers("mep_pool") == {"backends"}
-    assert "pool" in _importers("backends") and _importers("backends") <= {"pool", "stopping"}
+    assert _importers("backends") == {"work_queue"}
 
 
 # ---- the protocol ----------------------------------------------------------------------------------------------------
@@ -73,11 +75,25 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
         assert list(inspect.signature(have).parameters) == list(inspect.signature(want).parameters), name
         assert (inspect.iscoroutinefunction(have), name) == (inspect.iscoroutinefunction(want), name)
     assert isinstance(pool.name, str) and pool.chunks is True and isinstance(pool.proves_end, bool)
+    assert isinstance(pool.starter, str) and pool.starter
+    # what a pool leaves to the protocol is only what the protocol answers itself
+    left = {name for name, want in asked.items() if getattr(kind, name) is want}
+    assert left == {"next_block", "measure", "shares_worker", "frees_unknown"}
 
 
 def test_only_the_pool_over_ssh_proves_its_end():
     assert ParslPool.proves_end is True and MepPool.proves_end is False
     assert ParslPool.name != MepPool.name
+
+
+def test_what_an_end_did_is_the_pool_s_to_say():
+    """RATCHET. The queue asks the pool what its end did (`ended_words`) and what frees a row of unknown fate: it names
+    no user endpoint, signal, pid file or log itself, since a pool of another kind has none."""
+    engine = (SRC / "work_queue.py").read_text().lower()
+    for word in ("user endpoint", "sigterm", "daemon.pid", "pid file", "manager's log"):
+        assert word not in engine, word
+    plain, stale = ParslPool().ended_words(Ended("")), ParslPool().ended_words(Ended("", stale=True))
+    assert "SIGTERM" in plain and stale.startswith(plain) and "nothing was signalled" in stale[len(plain):]
 
 
 # ---- which one -------------------------------------------------------------------------------------------------------
@@ -102,8 +118,21 @@ def test_a_campaign_s_pool_is_the_kind_its_record_was_opened_with(uec, kind):
 
 @pytest.mark.parametrize("kind", [ParslPool, MepPool])
 def test_a_failed_task_is_answered_with_the_service_s_own_word(kind):
-    answer = kind(_rec({})).failure(RuntimeError("worker lost"))
-    assert answer.error == "RuntimeError: worker lost" and not answer.reports and not answer.unstarted
+    answer = kind(_rec({})).failure(TaskExecutionFailed("worker lost", "0"))
+    assert answer.error.startswith("TaskExecutionFailed") and "worker lost" in answer.error
+    assert not answer.reports and not answer.unstarted
+
+
+@pytest.mark.parametrize("kind", [ParslPool, MepPool])
+def test_a_result_channel_that_failed_here_is_no_answer_and_the_next_task_gets_another(kind):
+    pool, closed = kind(_rec({})), []
+    pool.runner = old = SimpleNamespace(close=lambda: closed.append("old"), task_group_id="g1")
+    assert pool.failure(RuntimeError("SDK thread quit unexpectedly.")) is None
+    assert pool.runner is None and pool.facts().groups == ("g1",)              # its tasks are still in its group
+    pool.passed(None, SimpleNamespace(sent={"c1": object()}))
+    assert pool.old_runners == [old] and not closed
+    pool.passed(None, SimpleNamespace(sent={}))
+    assert pool.old_runners == [] and closed == ["old"]
 
 
 def test_a_chunk_a_block_near_its_end_sent_back_holds_that_block_alone():

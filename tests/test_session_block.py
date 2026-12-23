@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import batch, ledger_session, pool_backend, row_engine, session_block, warmth
+from hpc_bridge import ledger_session, live_work, pool_backend, row_engine, session_block, warmth, work_queue
 from hpc_bridge.context import ShapeRuntime
+from hpc_bridge.ledger import LedgerBusy
 from hpc_bridge.pool_backend import Pause, Queue, Room, RowRef, Wait
 from hpc_bridge.session_block import SessionBlock
 from tests.support.runners import _Res
@@ -36,12 +37,12 @@ def _imports(name: str) -> set[str]:
 def test_no_module_under_the_queue_imports_it():
     """RATCHET. `connect`, `commands` and `bring_up` see a batch only through the protocol (`live_work`), so none of
     them imports the queue or the block under it; and neither `pool_backend` nor the block knows who asks."""
-    above = {"batch", "pool", "server", "core", "stopping", "commands", "connect", "bring_up"}
+    above = {"work_queue", "backends", "server", "core", "stopping", "commands", "connect", "bring_up"}
     for name in ("pool_backend", "task_polls", "session_block"):
         assert not _imports(name) & above, (name, _imports(name) & above)
-    assert {p.stem for p in SRC.glob("*.py") if "session_block" in _imports(p.stem)} == {"batch"}
-    importers = {p.stem for p in SRC.glob("*.py") if "batch" in _imports(p.stem)}
-    assert not importers & {"connect", "commands", "bring_up", "live_work", "task_polls", "warmth"}, importers
+    assert {p.stem for p in SRC.glob("*.py") if "session_block" in _imports(p.stem)} == {"backends"}
+    importers = {p.stem for p in SRC.glob("*.py") if "work_queue" in _imports(p.stem)}
+    assert importers == {"core", "stopping"}
 
 
 def test_it_answers_everything_a_queue_asks():
@@ -124,8 +125,26 @@ async def test_a_refusal_says_so_and_ends_only_the_block_the_task_went_out_on():
     unknown = block.read(app, q, None, refusal)
     assert unknown.refused and unknown.pause is None and not unknown.reports and rt.reap.why is None
     mine = block.read(app, q, sent, refusal)
-    assert mine.refused and mine.pause is not None and not mine.reports and rt.reap.why is not None
-    assert block.relaunched == ["102"]
+    assert mine.refused and mine.pause is not None and not mine.reports and rt.reap.why is None
+    block.learn(app, q, sent, mine)              # the queue has settled the row: only now is the block marked gone
+    assert rt.reap.why is not None and block.relaunched == ["102"]
+
+
+async def test_a_refused_row_is_settled_before_its_block_is_marked_gone(monkeypatch):
+    """Marking the block retires its config in the ledger, which raises while the ledger is busy: the row that was
+    refused must not be left out by it."""
+    app, _rt, _runner, q, _block = await _up()
+
+    def busy(*_a):
+        raise LedgerBusy("busy")
+
+    monkeypatch.setattr(live_work, "retire_all", busy)
+    sent = q.sent["0.1"]
+    sent.handle.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {sent.note.guard.nonce} 102\n"))
+    with pytest.raises(LedgerBusy):
+        await work_queue.tick(app, q.id)
+    row = ledger_session.ledger_of(app).task(q.id, 0)
+    assert row["state"] == "backlog" and "0.1" not in q.sent
 
 
 async def test_only_a_result_of_this_block_is_proof_of_life_for_it():
@@ -157,7 +176,7 @@ async def test_no_call_sees_a_lost_row_whose_task_is_not_kept_as_evidence(monkey
     """The scheduler says the block ended. A task on it still counts at the service, so a stop has to wait for it
     (`AppCtx.sent_checks`): between keeping it and settling its row nothing is awaited, so whatever else runs in this
     process sees both or neither."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     _login_through(monkeypatch, _login_fake([]))
     app, _rt, _runner, q, _block = await _up()
@@ -172,7 +191,7 @@ async def test_no_call_sees_a_lost_row_whose_task_is_not_kept_as_evidence(monkey
 
     other = asyncio.create_task(anyone_else())
     try:
-        await batch.tick(app, q.id)
+        await work_queue.tick(app, q.id)
         await asyncio.sleep(0)
     finally:
         other.cancel()
@@ -202,5 +221,5 @@ async def test_a_runner_that_will_not_close_does_not_fail_the_loop_of_a_batch_th
         raise RuntimeError("already shut down")
 
     runner.close = refuses
-    await asyncio.wait_for(batch._loop(app, out.batch_id), timeout=10)          # returns, and raises nothing
+    await asyncio.wait_for(work_queue._loop(app, out.batch_id), timeout=10)          # returns, and raises nothing
     assert ledger_session.ledger_of(app).batch(out.batch_id)["state"] == "done"

@@ -31,7 +31,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   envelope); `cancel("camp-…", "drain"|"abort")` → CancelResult (down only once nothing of the pool can bill).
 - `stop_endpoint(…, campaigns=None|"cancel"|"keep")` (server seam `server._stop_endpoint(app, campaigns=…)`): with a
   campaign that can still bill, a stop with no choice asks and changes nothing (as `jobs` and `handoffs` do).
-- the pure parts, in `hpc_bridge.pool`, `pool_terms`, `parsl_pool` and `row_engine`: STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
+- the pure parts, in `hpc_bridge.work_queue`, `pool_terms`, `parsl_pool` and `row_engine`: STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
   `PoolStateError`,
   `window(max_blocks, workers_per_node, *, nodes_per_block=1, measured=None)`, `next_chunk(row_walls, *, window,
   backlog)`, CHUNK_TARGET_S, CHUNK_SPAN_S, CHUNK_MAX, POOL_MARGIN_S, POOL_IDLE_S, `chunk_bound_s(task_walltime_s)`,
@@ -251,10 +251,10 @@ def _new_app(w):
     ("closed", "abort", "drain", "closed"),
 ])
 def test_the_pool_state_machine(state, event, at_deadline, want):
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
-    assert set(pool.STATES) == {"open", "paused", "aborting", "closed"}
-    assert pool.step(state, event, at_deadline=at_deadline) == want
+    assert set(work_queue.CAMPAIGN_STATES) == {"open", "paused", "aborting", "closed"}
+    assert work_queue.campaign_step(state, event, at_deadline=at_deadline) == want
 
 
 @pytest.mark.parametrize("state,event", [("closed", "resume"), ("closed", "admit"), ("aborting", "resume"),
@@ -262,17 +262,17 @@ def test_the_pool_state_machine(state, event, at_deadline, want):
 def test_what_the_state_machine_never_does(state, event):
     """Nothing admits while a campaign is not open; nothing brings back an aborting or closed one; only a stop that has
     its evidence settles — an open pool is never `closed` by a read."""
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
-    with pytest.raises(pool.PoolStateError):
-        pool.step(state, event)
+    with pytest.raises(work_queue.PoolStateError):
+        work_queue.campaign_step(state, event)
 
 
 def test_a_paused_campaign_past_its_deadline_never_resumes():
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
-    with pytest.raises(pool.PoolStateError):
-        pool.step("paused", "resume", past_deadline=True)
+    with pytest.raises(work_queue.PoolStateError):
+        work_queue.campaign_step("paused", "resume", past_deadline=True)
 
 
 # ---- 2. the window and chunking (pure) ---------------------------------------------------------------------------------
@@ -289,23 +289,23 @@ def test_the_window_is_the_pools_capacity_an_unknown_worker_count_counting_one_p
 
 
 def test_chunks_start_at_one_row_then_follow_the_measured_rows():
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
-    assert pool.next_chunk([], window=4, backlog=1000) == 1                       # nothing measured: one row a task
-    assert pool.next_chunk([5.0], window=4, backlog=1000) == 1                    # one row is no measure of the batch
-    assert pool.next_chunk([5.0] * 4, window=4, backlog=1000) == 12               # ⌈60 s ÷ 5 s⌉
-    assert pool.next_chunk([90.0] * 4, window=4, backlog=1000) == 1               # long rows go one at a time
-    assert pool.next_chunk([1.0, 1.0, 1.0, 100.0], window=4, backlog=1000) == 60  # the median, not one slow row
-    assert pool.next_chunk([0.01] * 8, window=4, backlog=10**6) == pool.CHUNK_MAX
-    assert pool.CHUNK_TARGET_S == 60.0 and 1 < pool.CHUNK_MAX <= 256
+    assert work_queue.next_chunk([], window=4, backlog=1000) == 1                       # nothing measured: one row a task
+    assert work_queue.next_chunk([5.0], window=4, backlog=1000) == 1                    # one row is no measure of the batch
+    assert work_queue.next_chunk([5.0] * 4, window=4, backlog=1000) == 12               # ⌈60 s ÷ 5 s⌉
+    assert work_queue.next_chunk([90.0] * 4, window=4, backlog=1000) == 1               # long rows go one at a time
+    assert work_queue.next_chunk([1.0, 1.0, 1.0, 100.0], window=4, backlog=1000) == 60  # the median, not one slow row
+    assert work_queue.next_chunk([0.01] * 8, window=4, backlog=10**6) == work_queue.CHUNK_MAX
+    assert work_queue.CHUNK_TARGET_S == 60.0 and 1 < work_queue.CHUNK_MAX <= 256
 
 
 def test_a_chunk_never_starves_the_rest_of_the_window():
     """Every slot gets work: a chunk is at most the backlog's share of the window."""
-    from hpc_bridge import pool
+    from hpc_bridge import work_queue
 
-    assert pool.next_chunk([1.0] * 4, window=4, backlog=40) == 10
-    assert pool.next_chunk([1.0] * 4, window=8, backlog=3) == 1
+    assert work_queue.next_chunk([1.0] * 4, window=4, backlog=40) == 10
+    assert work_queue.next_chunk([1.0] * 4, window=8, backlog=3) == 1
 
 
 def test_drain_period_leaves_every_task_its_whole_bound_before_the_walltime():

@@ -222,7 +222,7 @@ STALE_RESERVATION_S = 600.0           # a reservation no admission finished, tha
 # Reservations that are not Jobs-mode jobs: a compute block confirmed while the envelope is open (`pool_block`), and a
 # campaign pool's whole-life worst case (`campaign`, batch phase 3a). They hold their worst case (never metered as a
 # job), are never listed, cancelled or asked about as jobs; a campaign's reservation stays live until its campaign
-# closes (hpc_bridge.pool), so its envelope does too.
+# closes (hpc_bridge.work_queue), so its envelope does too.
 RESERVATIONS = ("pool_block", "campaign")
 # The rows `tick` neither meters nor decides: those reservations, and a swarm's job — the swarm's own look reads it
 # through the swarm's endpoint, whatever is bound, and meters it with this module's rule (`record_reading`). A block's
@@ -235,7 +235,7 @@ def ticked(j: dict[str, Any]) -> bool:
     its block's own scheduler job is linked to it (`_link_block`): the meter reads what that block really billed, and
     its envelope says so, instead of charging its worst case at a stop (step 2 of the one spend system, vault
     `Planned/One spend system.md` §6). Never a block reservation with no job linked (its worst case stands until its job
-    is known), a campaign's (its pool's whole life: hpc_bridge.pool) nor a swarm's job (its own look meters it)."""
+    is known), a campaign's (its pool's whole life: work_queue) nor a swarm's job (its own look meters it)."""
     source = j.get("source")
     return source not in NOT_TICKED or (source == "pool_block" and bool(j.get("native_id")))
 

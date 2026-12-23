@@ -1083,12 +1083,12 @@ async def test_every_row_of_a_64_row_chunk_comes_back_through_its_result_file(tm
     """A campaign's chunk (row_engine.chunk_script), sent to a node in its session as the server composes it, its output kept
     in a file and read back: every row's HPCB_RESULT line, whole, by the parser campaigns use. What `poll` alone says
     is the last few rows."""
-    from hpc_bridge import node_install, pool, row_engine
+    from hpc_bridge import node_install, row_engine, work_queue
     from hpc_bridge.session_shell import Session
 
     root = tmp_path / "scratch"
     root.mkdir()
-    session, rows = Session("default", str(root)), [(i, 1, {"x": f"v{i}"}) for i in range(pool.CHUNK_MAX)]
+    session, rows = Session("default", str(root)), [(i, 1, {"x": f"v{i}"}) for i in range(work_queue.CHUNK_MAX)]
     script = row_engine.chunk_script("printf '%s-' {x}; printf 'o%.0s' $(seq 1500); echo said {x} >&2; "
                                "bash -c 'exit $(($1 % 3))' _ {index}", rows, results_dir=str(root / "batches"), batch_id="batch-0123456789ab",
                                task_walltime_s=60, span_s=600, session=session, chunk="c0123456789abcdef")

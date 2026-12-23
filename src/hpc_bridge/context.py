@@ -309,8 +309,8 @@ class ShapeRuntime:
     # Synchronous dispatches in flight on this shape (run_shell / reset_session inside their sync-wait). They hold
     # no poll handle, yet they ARE the worker's work: a canary queued behind one is not evidence the block is gone.
     inflight: int = 0
-    # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, hpc_bridge.batch): work on the
-    # block like a running task — warmth, the idle presumption and the stop's busy refusal count it.
+    # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, work_queue): work on the block
+    # like a running task — warmth, the idle presumption and the stop's busy refusal count it.
     batch_inflight: int = 0
     # This shape's block submission failed (one block), and on what (`Rejection`). Set with the confirmation it voids
     # (warmth._void_rejected), cleared by the next confirmation.
@@ -834,8 +834,8 @@ class SessionState:
     # the result connections renewed. Said once.
     sleep_mark: float | None = None
     wake_note: str | None = None
-    # Batch phase 1 (hpc_bridge.batch): the durable ledger (opened on first use), this process's lease identity, and
-    # whether each batch gets a background admission/collection loop (tests drive `batch.tick` themselves).
+    # Batch phase 1 (work_queue): the durable ledger (opened on first use), this process's lease identity, and
+    # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick` themselves).
     ledger: Any = None
     batch_owner: Any = None
     batch_autoloop: bool = True
@@ -879,7 +879,7 @@ class SessionState:
     # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
     # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
-    # Batch phase 3a (hpc_bridge.pool): the campaigns this session proposed and the user has not said yes to yet (the
+    # Batch phase 3a (work_queue): the campaigns this session proposed and the user has not said yes to yet (the
     # pool's key -> the cap shown and its deadline), as `jobs_proposals`.
     campaign_proposals: dict[tuple, dict] = field(default_factory=dict)
     # Swarm phase 2 (hpc_bridge.swarm): the swarms THIS process opened (collected the user's confirmation for), by id:

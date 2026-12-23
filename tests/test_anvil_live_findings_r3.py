@@ -112,7 +112,7 @@ _TWO = dict(n=2, cores=2, memory_gb=1.5, concurrency=4)                 # 2 CPUs
 
 async def _stopped(monkeypatch):
     """A sized batch quoted, the yes, its rows settled; stop_endpoint: the block released, its config retired."""
-    from hpc_bridge import batch, scheduler_ops
+    from hpc_bridge import scheduler_ops, work_queue
 
     async def released(_app, _eid, _run_login):   # the scheduler's cancel, over the login shape: it went through
         return True, ""
@@ -122,7 +122,7 @@ async def _stopped(monkeypatch):
     app = _sized_app(_NINE)
     first = await _yes(app, **_TWO)
     assert first.batch_id, (first.phase, first.notice)
-    await batch.tick(app, first.batch_id)
+    await work_queue.tick(app, first.batch_id)
     h = pool_backend.uec_hash(app.shapes["compute"])
     st = await server._stop_endpoint(app)
     assert "compute" not in app.shapes, (st.status, st.notice)
@@ -146,12 +146,12 @@ async def test_r3_4_after_a_stop_a_new_batchs_yes_starts_its_block_and_admits_it
 async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_and_records_nothing(monkeypatch):
     """A block a yes brought back after the stop, but a config the stop retired: with no yes on the call, nothing is
     recorded and the one question is asked; the yes then admits."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _h = await _stopped(monkeypatch)
     up = await _run(app, confirm_spend=True, **_TWO)                    # the yes after the stop
     assert up.batch_id, (up.phase, up.notice)
-    await batch.tick(app, up.batch_id)
+    await work_queue.tick(app, up.batch_id)
     rt = app.shapes["compute"]
     app.ledger.retire(app.state.endpoint_id, pool_backend.uec_hash(rt), why="stop_endpoint released this block")
     rt.spend_confirmed = True                                          # … and the block confirmed once more since
@@ -169,14 +169,14 @@ async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_an
 # =====================================================================================================================
 
 async def test_r3_5_a_resize_of_a_done_batch_says_it_is_done_and_names_a_new_batch():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_sizing import _app_with
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=1, pilot=1)
     runner.futures[0].finish(_report(0, cpu_s=3.9, wall_s=2.0, peak_rss_kb=400 * 1024, nproc=4, cpus="0,1,2,3"))
-    await batch.tick(app, out.batch_id)
-    assert (await batch.status(app, out.batch_id)).phase == "done"
+    await work_queue.tick(app, out.batch_id)
+    assert (await work_queue.status(app, out.batch_id)).phase == "done"
     again = await server._run_batch(app, batch_id=out.batch_id, cores=2, memory_gb=0.5)
     assert again.phase == "refused", (again.phase, again.notice)
     words = again.notice or ""

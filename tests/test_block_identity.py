@@ -352,7 +352,7 @@ async def test_a_task_sent_before_its_block_ended_in_the_wait_keeps_that_block()
 
 
 async def test_a_batch_rows_result_from_an_ended_block_vouches_for_nothing():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _ok_report, _start
 
     app, rt, runner = await _batch_app()
@@ -361,7 +361,7 @@ async def test_a_batch_rows_result_from_an_ended_block_vouches_for_nothing():
     async with app.lock:
         warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
     runner.futures[0].finish(_ok_report(0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.block.warm_confirmed_at is None   # the row's result, but no news about the block after it
 
 
@@ -467,8 +467,8 @@ async def test_a_batch_row_out_on_this_block_still_vouches_for_it():
 
 async def _batch_reaped_by_a_refusal():
     """A confirmed batch block (job 101) runs two rows; row 0 reaches job 102 and refuses, and the batch's own path reaps
-    the block (batch._settle_result) with row 1 still out on it. Returns (app, rt, runner)."""
-    from hpc_bridge import batch
+    the block (work_queue._settle_row) with row 1 still out on it. Returns (app, rt, runner)."""
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, rt, runner = await _batch_app()
@@ -478,7 +478,7 @@ async def _batch_reaped_by_a_refusal():
     assert len(runner.futures) == 2 and rt.batch_inflight == 2
     guard = app.batches[out.batch_id].sent["0.1"].note.guard
     runner.futures[0].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 102\n"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.reap.why is not None and rt.batch_inflight == 1    # its last check, still job 101's, refreshed by no one
     assert rt.last_canary is not None and rt.last_canary.worker_job == "101"
     runner._canary = _TIMEOUT
@@ -497,9 +497,9 @@ async def test_a_batch_row_still_out_on_a_gone_block_never_vouches_for_the_next(
 
 
 async def test_a_batch_row_collected_no_longer_vouches_for_its_block():
-    # review round 2 (N4): a collected row comes off its block's count too (`batch._drop`) — left up, the block would
+    # review round 2 (N4): a collected row comes off its block's count too (`work_queue._drop`) — left up, the block would
     # read `up` on it for good, with no check sent
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _ok_report, _start
 
     app, rt, runner = await _batch_app()
@@ -507,7 +507,7 @@ async def test_a_batch_row_collected_no_longer_vouches_for_its_block():
     out = await _start(app, n=2)
     for i, f in enumerate(runner.futures[:2]):
         f.finish(_ok_report(i))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.batch_inflight == 0 and rt.block.rows == 0
     rt.block.warm_confirmed_at = None                            # past its freshness: the next call checks
     runner._canary, before = _TIMEOUT, runner.canaries
@@ -520,7 +520,7 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
     # review round 2 (N2): the run was let go with its rows' counts still up, and nothing here ticks it again — after a
     # reap they read as earlier work for good, and D9's clock never ended. Its rows still out are the ledger's, which the
     # lease holder collects.
-    from hpc_bridge import batch, ledger, ledger_session
+    from hpc_bridge import ledger, ledger_session, work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, rt, runner = await _batch_app()
@@ -530,13 +530,13 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
     led = ledger_session.ledger_of(app)
     if lost_at == "heartbeat":
         monkeypatch.setattr(type(led), "heartbeat", lambda self, *a, **k: False)
-        await batch.tick(app, out.batch_id)
+        await work_queue.tick(app, out.batch_id)
     elif lost_at == "admission":
         def taken(self, *_a, **_k):
             raise ledger.NotLeaseHolder(out.batch_id)
 
         monkeypatch.setattr(type(led), "reserve", taken)
-        await batch.tick(app, out.batch_id)
+        await work_queue.tick(app, out.batch_id)
     else:
         monkeypatch.setattr(type(led), "take_lease", lambda self, bid, owner, **_k: ledger.Lease(False, owner, 0.0))
         await server._run_batch(app, batch_id=out.batch_id)
@@ -557,14 +557,14 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
 async def _let_go_world(monkeypatch):
     """A confirmed batch block runs two rows, and another server takes the batch's lease: this one lets the run go
     (`live_work.let_go`) with both rows still running on the endpoint. Returns (app, rt, runner)."""
-    from hpc_bridge import batch, ledger_session
+    from hpc_bridge import ledger_session, work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, rt, runner = await _batch_app()
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
     monkeypatch.setattr(type(ledger_session.ledger_of(app)), "heartbeat", lambda self, *a, **k: False)
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     monkeypatch.undo()
     assert out.batch_id not in app.batches and rt.batch_inflight == 0
     assert len(runner.futures) == 2 and not any(f.done() for f in runner.futures)
@@ -878,7 +878,7 @@ async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_
     # N10 (R4C): a row sent on job 101, which a check then found gone, reached the block the user confirmed next (job
     # 102) and refused there, as its guard must — and the batch's refusal path reaped that new block, the confirmed one:
     # spend asked again, D9's clock banked. A refusal is evidence about the block its row went out on only.
-    from hpc_bridge import batch, session_shell
+    from hpc_bridge import session_shell, work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, rt, runner = await _batch_app()
@@ -894,10 +894,10 @@ async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_
     assert rt.warm_since == rt.confirmed_at                            # D9: the rows are earlier work
     runner.futures[0].finish(_Res(session_shell.WRONG_BLOCK_EXIT, "",
                                   f"{session_shell.WRONG_BLOCK_MARKER} {guard.nonce} 102\n"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
     assert rt.warm_since == rt.confirmed_at
-    st = await batch.status(app, out.batch_id, detail="page")
+    st = await work_queue.status(app, out.batch_id, detail="page")
     assert {r.index: r.state for r in st.results}[0] == "backlog"      # it ran nothing: back in the backlog
     runner._canary = dataclasses.replace(ok, worker_job="102")
     assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"   # the confirmed block answers: up
@@ -908,7 +908,7 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
     # reaped the block confirmed since, and retired its config. That job is the block a check had already found gone.
     from types import SimpleNamespace
 
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     def runner_for(_app):
@@ -929,8 +929,8 @@ async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
     confirmed = rt.block
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id, detail="page")
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id, detail="page")
     assert {r.state for r in st.results} <= {"lost", "backlog"}         # job 101's rows: settled on its evidence
     assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
     assert not app.ledger.retired(app.state.endpoint_id, pool_backend.uec_hash(rt))   # the confirmed block's config stays
@@ -943,7 +943,7 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
     # pauses, as before. (A guard on round 4's own gate: it passes on 186c876.) Review round 5: with the run's own note
     # of its block job stale (`stale`: it still names an earlier block until the next admission), the block was not
     # reaped there — only the batch paused, until a later check found it gone. Reaped at once (red on 1f341b7).
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     def runner_for(_app):
@@ -964,7 +964,7 @@ async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monke
         run.backend.block_job = "099"
     app.ledger._con.execute("update task set sent_job = '101', admitted_at = admitted_at - 600 where batch_id = ? "
                             "and state = 'in_flight'", (out.batch_id,))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert rt.reap.why is not None and "101" in rt.reap.why
     b = app.ledger.batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"]   # paused: the user's yes is owed

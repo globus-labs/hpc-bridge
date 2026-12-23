@@ -10,27 +10,28 @@ comes back and is found again the same way on both:
 - **Its stewards' mailbox** is read on the pass, by the campaign's own session alone (`look`)."""
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, ClassVar
 
 from . import globus_tasks, pool_terms, row_engine, stewards
-from .context import AppCtx, ShapeRuntime
+from .context import AppCtx
 from .pool_backend import (
     Answer,
+    Ended,
     NearEnd,
-    NextBlock,
     Pause,
     Queue,
     Record,
     Recovered,
     Room,
+    RowBackend,
     RowRef,
     Sent,
     SliceFacts,
     Verdict,
     Wait,
 )
-from .sizing import BlockMeasure
 
 STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
 # …within this: a real read is a round trip, then a 1 s idle listen that says the mailbox is empty, and stewards.read
@@ -46,15 +47,17 @@ def runner_for(app: AppCtx, rec: Record) -> Any:
                               walltime=ceiling, timeout=min(30.0, ceiling))
 
 
-class PoolTasks:
+class PoolTasks(RowBackend):
     """`rec`: the campaign whose pool this is, as recorded when it opened; None: the pool is not open yet, and only
     planned."""
 
     chunks: ClassVar[bool] = True
+    starter: ClassVar[str] = "user endpoint"
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
         self.runner: Any = None           # the pool's own, built at its first use (`_runner`)
+        self.old_runners: list[Any] = []  # those whose result channel failed, closed once nothing is out
         self.steward_read: float = 0.0    # when its stewards' mailbox was last read
 
     def _runner(self, app: AppCtx) -> Any:
@@ -94,6 +97,15 @@ class PoolTasks:
                       error=f"the chunk could not run: {got.failed}" if got.failed and not got.reports else None)
 
     def failure(self, exc: BaseException) -> Answer | None:
+        if globus_tasks.client_side(exc):
+            # the SDK's result watcher quit (a laptop asleep, a network down), not the task, which runs on in the pool:
+            # its chunk keeps its slot, the next one gets a runner of its own, and `recover` reads its result by REST
+            if self.runner is not None:
+                print(f"hpc-bridge: a pool's result channel failed ({type(exc).__name__}: {exc}); rebuilding its "
+                      "runner, results by REST", file=sys.stderr)
+                self.old_runners.append(self.runner)
+                self.runner = None
+            return None
         return Answer(error=f"{type(exc).__name__}: {exc}")   # the endpoint's verdict on the whole task
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
@@ -105,26 +117,9 @@ class PoolTasks:
         client = globus_tasks.reading_client(app, self._runner(app), who)
         if client is None:
             return None
-        found = await globus_tasks.recover(client, who, q.id, list(known), groups, recorded)
-        if found is None:
-            return None
-        out = Recovered()
-        for tid, r in found.known.items():
-            if r.state == "success":
-                out.answers[known[tid]] = self.read(app, q, None, r.result)
-            elif r.state == "failed":
-                out.answers[known[tid]] = Answer(error=r.error)
-        for tid, r in (found.strays or {}).items():
-            if r.state == "pending":
-                out.pending = True
-                continue
-            answer = self.read(app, q, None, r.result) if r.state == "success" else None
-            if answer is not None and answer.key:
-                out.strays.append((tid, answer))
-            else:   # it was sent, and nothing it said names its chunk
-                out.failed.append(r.error or "its task ended with no result the record can place")
-        out.complete = found.strays is not None and not out.pending
-        return out
+        return await globus_tasks.recover(client, who, q, known, groups, recorded,
+                                          read=lambda result: self.read(app, q, None, result),
+                                          names_its_rows=lambda answer: bool(answer.key))   # its chunk
 
     # ---- the slice between its rows ----
 
@@ -150,30 +145,26 @@ class PoolTasks:
         except Exception:  # noqa: BLE001 - a read that failed is no evidence of anything: tried again next time
             pass
 
-    async def next_block(self, app: AppCtx, q: Queue, rec: Record) -> NextBlock | None:
-        return None   # parsl starts the pool's next block for the work queued
-
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
         return None
 
     def facts(self) -> SliceFacts:
-        group = getattr(self.runner, "task_group_id", None)
-        return SliceFacts(groups=(str(group),) if group else ())
-
-    def measure(self, app: AppCtx) -> BlockMeasure | None:
-        return None   # a campaign's rows take their pool's size: they are never sized on their own
-
-    def shares_worker(self, rt: ShapeRuntime | None) -> bool:
-        return False   # its blocks are its own
+        groups = (getattr(r, "task_group_id", None) for r in (self.runner, *self.old_runners) if r is not None)
+        return SliceFacts(groups=tuple(str(g) for g in groups if g))
 
     def passed(self, app: AppCtx, q: Queue) -> None:
-        pass
+        if not q.sent:
+            globus_tasks.close_all(self.old_runners)
 
     def close(self) -> None:
         if self.runner is not None:
             self.runner.close()
+        globus_tasks.close_all(self.old_runners)
 
     # ---- how it is said ----
+
+    def ended_words(self, ended: Ended) -> str:
+        return ended.said
 
     def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
         return f" Still listed by the scheduler: {' '.join(listed)}." if listed else ""

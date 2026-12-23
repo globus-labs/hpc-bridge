@@ -47,10 +47,10 @@ from hpc_bridge import (
     login,
     mep_pool,
     node_install,
-    pool,
     pool_terms,
     stewards,
     warmth,
+    work_queue,
 )
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.facility.mep import MEPFacility
@@ -1097,11 +1097,11 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     s = _Steward(hub, m, job="501", record=camp["id"])
     s.started()
     s.heartbeat()
-    first = await pool.cancel_campaign(app, camp["id"], "abort")
+    first = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert first.status == "draining" and "Refused" not in first.notice
     assert "not drained" in first.notice and s.asked == []                    # the abort just now: SEND_GRACE_S first
     ledger_session.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
-    again = await pool.cancel_campaign(app, camp["id"], "abort")
+    again = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and again.status == "draining"            # never `down` on stewards' word
     assert ("Its steward accepted `end()` for scheduler job 501 and answered `cancelling 501` (first-hand: its "
             "`end()` answer at") in again.notice and "the scheduler's accounting follows" in again.notice
@@ -1109,7 +1109,7 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     how = next(b.how_to_end for b in again.blocks_left if b.job_id == "501")
     assert how.startswith("its steward accepted end() and answered `cancelling 501`") and "`qdel 501`" in how
     assert "cancelled scheduler job" not in again.notice                     # no word the job ended: not first-hand
-    third = await pool.cancel_campaign(app, camp["id"], "abort")             # asked again: never called twice
+    third = await work_queue.cancel_campaign(app, camp["id"], "abort")             # asked again: never called twice
     assert s.asked == [("end", {})] and third.status == "draining"
     assert ledger_session.ledger_of(app).campaign(camp["id"])["state"] == "aborting"   # closed by its deadline, not by this
 
@@ -1126,9 +1126,9 @@ async def test_a_closed_facility_pools_abort_still_ends_the_block_its_steward_ru
     s = _Steward(hub, m, job="501", record=camp["id"])
     s.started()
     s.heartbeat()
-    drained = await pool.cancel_campaign(app, camp["id"], "drain")
+    drained = await work_queue.cancel_campaign(app, camp["id"], "drain")
     assert s.asked == [] and drained.status == "draining"                    # a drain sends nothing
-    r = await pool.cancel_campaign(app, camp["id"], "abort")
+    r = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and r.status == "draining", r.notice
     assert "answered `cancelling 501`" in r.notice and "Its reservation ended at its deadline." in r.notice
     assert ledger_session.ledger_of(app).campaign(camp["id"])["state"] == "closed"
@@ -1173,7 +1173,7 @@ async def test_a_facility_pools_placement_needs_a_landed_lay_down(monkeypatch, h
 
 async def test_a_facility_pools_wire_carries_its_steward_only_as_an_added_line(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
-    spec = pool.parse_pool({"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "account": ACCOUNT})
+    spec = work_queue.parse_pool({"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "account": ACCOUNT})
     bare = mep_pool.fit_facility_pool(app, spec, pool_token=7)
     key = stewards.key_of(MAILBOX, "camp-0123456789ab")
     keyed = mep_pool.fit_facility_pool(app, spec, pool_token=7, steward=key)

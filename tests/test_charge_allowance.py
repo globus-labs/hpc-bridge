@@ -105,7 +105,7 @@ async def test_a_facility_stop_banks_a_busy_block_to_its_walltime_and_the_allowa
 async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_the_allowance():
     """The block in front runs out its last minutes on its own after the switch: banked to its end (its ~70 s left) and
     the 3 min a facility may bill past it — on origin/main, to its end alone."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
@@ -113,7 +113,7 @@ async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_t
     out, _run, runner = await _at_next_block(app)
     before = app.released_spend
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.shapes["compute"] is not rt                             # switched
     assert app.released_spend - before >= (60 + 180) / 3600, (before, app.released_spend)
 
@@ -269,27 +269,27 @@ async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allow
 
 
 async def test_a_batchs_confirmed_block_bills_until_its_end_and_the_allowance():
-    from hpc_bridge import batch, resources
+    from hpc_bridge import resources, work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, _rt, _runner = await _batch_app()
     out = await _start(app, n=2)
     run = app.batches[out.batch_id]
-    run.backend.block_end_at = end = batch._now() + 600
+    run.backend.block_end_at = end = work_queue._now() + 600
     left = run.backend.blocks_left(app, run, app.ledger.batch(out.batch_id))
     mine = next(b for b in left if "stop_endpoint() releases it" in b.how_to_end)
     assert abs(_epoch(mine.bill_until) - (end + resources.CHARGE_ALLOWANCE_S)) <= 1.0, mine
 
 
 async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_allowance():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
 
     app, _rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     out, run, runner = await _at_next_block(app)
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    before = batch._now()
-    await batch.tick(app, out.batch_id)
+    before = work_queue._now()
+    await work_queue.tick(app, out.batch_id)
     (_job, end), = run.backend.switched_left
     assert end >= before + 60 + 180 - 1, (end - before)      # its ~70 s left and the 3 min, as the bank counts it
 

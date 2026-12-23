@@ -229,15 +229,15 @@ class FacilityContext:
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # every block derived from a batch's rows whose terms an answer of THIS process quoted (`session_block.quote_key`:
+    # every block derived from a batch's rows whose terms an answer of THIS process quoted (`block_terms.quote_key`:
     # the facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a
     # new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had
     # shown.
     # Cleared by a re-bind or a teardown (`warmth._drop_all_shapes`) and by any switch of the terms (`warmth._repoint`):
     # a quote is for the terms it showed (round 3); a stop keeps them, as it keeps `compute_choice`
     batch_quoted: set[Any] = field(default_factory=set)
-    # Batch phase 1 (hpc_bridge.batch): this process's live part of each batch it admits for on this facility's block,
-    # by id. Batch phase 3a (hpc_bridge.pool): the same of each campaign here — its pool's runner and the chunks it has
+    # Batch phase 1 (work_queue): this process's live part of each batch it admits for on this facility's block,
+    # by id. Batch phase 3a (work_queue): the same of each campaign here — its pool's runner and the chunks it has
     # out; the batches and campaigns themselves are the ledger's.
     batches: dict[str, Any] = field(default_factory=dict)
     campaigns: dict[str, Any] = field(default_factory=dict)

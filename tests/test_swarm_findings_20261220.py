@@ -1,5 +1,5 @@
 """The small findings of the Aurora swarm runs S2b and S3 (2026-12-20; vault `Planned/Agent swarms.md` §13 "Phase 7",
-`Modules/telemetry.md`, `dashboard.md`, `batch.md`, `swarm_nodes.md`, `Reference/Plugin packaging.md`; made-up ids,
+`Modules/telemetry.md`, `dashboard.md`, `work_queue.md`, `swarm_nodes.md`, `Reference/Plugin packaging.md`; made-up ids,
 hosts and figures only). Each written failing first, against bfab500a.
 
 1. A finished job holds nothing: the page said of a COMPLETED job "holds 2.61 node-hours" → it says what it BILLED

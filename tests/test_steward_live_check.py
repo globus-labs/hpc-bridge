@@ -600,7 +600,7 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     import dataclasses
     import json
 
-    from hpc_bridge import pool, pool_terms, stewards
+    from hpc_bridge import pool_terms, stewards, work_queue
     from tests.support.runners import _DoneFuture, _Res
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
@@ -656,13 +656,13 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
 
     monkeypatch.setattr(stewards, "read", read)
     envelopes: list[dict] = []
-    real_open = pool.open_campaign
+    real_open = work_queue.open_campaign
 
     async def open_campaign(app_, **kw):
         envelopes.append(dict(kw.get("envelope") or {}))
         return await real_open(app_, **kw)
 
-    monkeypatch.setattr(pool, "open_campaign", open_campaign)
+    monkeypatch.setattr(work_queue, "open_campaign", open_campaign)
     b1 = await check.run_facility_block(1)
     app.lay._canary = dataclasses.replace(app.lay._canary, worker_job="42")   # the next block: another job
     b2 = await check.run_facility_block(2)
