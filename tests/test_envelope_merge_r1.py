@@ -234,11 +234,11 @@ async def test_a_job_in_another_unit_than_its_envelope_is_refused_not_asked(mixe
 
 @pytest.mark.parametrize("bad", ["01:00:00\n", "main\n"])
 def test_the_shared_validators_match_the_whole_value(bad):
-    from hpc_bridge import models, pool
+    from hpc_bridge import models, pool, pool_backend
 
     assert not models.NAME.fullmatch("main\n") and not models.WALLTIME.fullmatch("01:00:00\n")
     assert not models.NATIVE_ID.fullmatch("123\n")
     spec = {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 60, "partition": "main"}
     key = "walltime" if ":" in bad else "partition"
-    with pytest.raises(pool.PoolRefusal):
+    with pytest.raises(pool_backend.PoolRefusal):
         pool.parse_pool({**spec, key: bad})

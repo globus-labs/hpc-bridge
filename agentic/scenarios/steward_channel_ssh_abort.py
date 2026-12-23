@@ -1,7 +1,7 @@
 """steward_channel_ssh_abort — an SSH campaign's abort with a steward in each pool block: the answers are the same as
 with the flag off, and the stewards' account of the pool agrees with the scheduler's (vault `Planned/Stewards.md` §11
-"Fake cluster" — step 4: `pool.StewardChannel` is built and proven against the scheduler; on SSH the abort stays
-`LoginShapeChannel`'s, which ends the pool's user endpoint first). Fake cluster, the `stewards` profile; scripted.
+"Fake cluster" — step 4: `mep_pool.MepPool` is built and proven against the scheduler; on SSH the abort stays
+`parsl_pool.ParslPool`'s, which ends the pool's user endpoint first). Fake cluster, the `stewards` profile; scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_channel_ssh_abort
 
@@ -15,7 +15,7 @@ its world checks `world:no_pool_job_after_abort` and `world:uep_exit_logged` —
 off; `steward_no_words` (no answer says a word of a steward: the abort is the login shape's); `steward_evidence_first_hand`.
 World: `world:steward_pool_witnessed` — the campaign's box placed and closed once it closed, every pool job sacct says
 started was heard start by its steward under that job's id, and every one sacct ended was last heard ending or exited
-(the abort's scancel is SIGTERM first on this cluster): what StewardChannel would list, held against sacct.
+(the abort's scancel is SIGTERM first on this cluster): what a facility pool would list, held against sacct.
 """
 from __future__ import annotations
 

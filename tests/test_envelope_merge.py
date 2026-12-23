@@ -228,21 +228,21 @@ async def test_campaign_a_dead_sessions_envelope_is_offered_again_and_the_yes_re
 # ---- 3. the worst-case figures (the slice's cases) --------------------------------------------------------------------
 
 def test_the_pools_worst_case_on_the_slices_cases():
-    """Merge item 4 (one worst-case formula): BEFORE, pool.worst_case took the tighter of round 2's two bounds — 11,672
+    """Merge item 4 (one worst-case formula): BEFORE, pool_terms.worst_case took the tighter of round 2's two bounds — 11,672
     on probe p5, 248 (62 h a slot) without its drain_period; AFTER, the handoff's own bound, drain-aware: 11,568 (1,440
     blocks of 60 s each billed the 2 h minimum, and the one straddling the deadline its 12 h) and 144 (36 h a slot:
     blocks of at least 2 h bill their runs, 24 h of them, plus the last one's 12 h). Never below the simulated cycle
     (`test_one_worst_case_never_below_the_cycle`). With the charge allowance (3 min a facility may bill each block past
     its end, 2026-12-20): 11,568.2 (the straddling block 12.05 h) and 146.6 (a 2 h block bills at most 2.05 h: 24 h ×
     1.025, plus 12.05)."""
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
     # probe p5: 1 block of 12 h, a 2 h idle release, drain_period 60, a 2 h minimum, 24 h, 4 an hour
-    p5 = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
+    p5 = pool_terms.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
                          horizon_s=24 * 3600, drain_s=60, after=1)
     assert p5 == pytest.approx(11_568.2)
     # the same with no drain_period (review round 2's example)
-    nodrain = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
+    nodrain = pool_terms.worst_case(max_blocks=1, rate=4.0, walltime_s=12 * 3600, idle_s=7200, min_charge_h=2.0,
                               horizon_s=24 * 3600, after=1)
     assert nodrain == pytest.approx(146.6)
 
@@ -287,9 +287,9 @@ def test_one_worst_case_never_below_the_cycle(wall, idle, drain, mc, horizon, af
     worst case of the cycle (searched, not restated), and never above round 2's bound it replaces."""
     import math
 
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
-    got = pool.worst_case(max_blocks=1, rate=1.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
+    got = pool_terms.worst_case(max_blocks=1, rate=1.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
                           horizon_s=horizon, drain_s=drain, after=after)
     assert got == pytest.approx(_handoffs_own(walltime_s=wall, idle_s=idle, drain_s=drain, min_charge_h=mc,
                                               horizon_s=horizon, after=after))

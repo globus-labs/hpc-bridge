@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
 # bottom to top; server.py is above them all
 LAYERS = ("facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls", "elsewhere",
-          "pool_backend", "task_polls", "session_block", "bring_up", "commands", "stopping", "core")
+          "pool_backend", "pool_terms", "globus_tasks", "task_polls", "session_block", "bring_up", "commands",
+          "pool_tasks", "parsl_pool", "mep_pool", "backends", "stopping", "core")
 
 
 def _tree(name: str) -> ast.Module:

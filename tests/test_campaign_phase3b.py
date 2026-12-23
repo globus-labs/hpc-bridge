@@ -479,7 +479,7 @@ async def test_the_terms_never_understate_a_facility_pool(tmp_path, monkeypatch,
 
 async def test_a_queue_minimum_charge_is_counted_per_block_on_a_facility_endpoint(tmp_path, monkeypatch):
     """Red on main (refused `mep`). With a minimum charge every block is charged at least it: the bound must cover a
-    schedule that bills that way. Its floor is computed here, not by pool.worst_case (fix round 1: the test had restated
+    schedule that bills that way. Its floor is computed here, not by pool_terms.worst_case (fix round 1: the test had restated
     it): each of the 2 slots runs busy blocks back to back, each draining at its drain_period (1305 s) — parsl then
     starts the next for the work still queued — so ⌈4 h ÷ 1305 s⌉ = 12 blocks a slot before the deadline, each charged
     the 1 h minimum (its 1305 s run is less)."""
@@ -580,7 +580,7 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     """The checkpoint's ruling 4 (the user's choice, 2026-12-02): a drained campaign on a facility endpoint holds its
     reservation until its deadline, said plainly — "draining — reservation held until <deadline>" — and closes then,
     by the clock (nothing can read its blocks there), its reservation ended at its worst case."""
-    from hpc_bridge import ledger_session, pool, server
+    from hpc_bridge import ledger_session, pool, pool_terms, server
 
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
@@ -594,7 +594,8 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     st = await server._status(app, cid)
     assert st.campaign.state == "paused" and "reservation held until" in (st.notice or ""), st
     later = led.campaign(cid)["deadline"] + 1
-    monkeypatch.setattr(pool, "_now", lambda: later)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: later)
     st = await server._status(app, cid)
     assert st.campaign.state == "closed", st
     job = led.job(led.campaign(cid)["job_id"])

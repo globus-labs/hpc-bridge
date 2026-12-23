@@ -185,16 +185,16 @@ def _simulated(lives_s: list[float], *, horizon_s: float, min_charge_h: float, r
     (3600, 300, 120, 0.0, "pbs"),
 ])
 def test_the_worst_case_bounds_a_simulated_block_cycle(wall, tw, idle, mc, sched):
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms, row_engine
 
     day = 24 * 3600.0
-    d = pool.drain_period_s(wall, tw)
+    d = pool_terms.drain_period_s(wall, tw)
     shortest = min(idle, d)
-    bound = pool.worst_case(max_blocks=1, rate=4.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
+    bound = pool_terms.worst_case(max_blocks=1, rate=4.0, walltime_s=wall, idle_s=idle, min_charge_h=mc or None,
                             horizon_s=day, drain_s=d, scheduler=sched)
     rng = random.Random(7)
     extra = 1 if sched == "pbs" else 0
-    cases = [[shortest], [wall], [shortest, wall], [d + pool.chunk_bound_s(tw)]]
+    cases = [[shortest], [wall], [shortest, wall], [d + row_engine.chunk_bound_s(tw)]]
     cases += [[rng.uniform(shortest, wall) for _ in range(9)] for _ in range(20)]
     worst = max(_simulated(lives, horizon_s=day, min_charge_h=mc, rate=4.0, extra=extra) for lives in cases)
     assert bound >= worst - 1e-6, (bound, worst)
@@ -261,12 +261,12 @@ async def test_a_resume_bound_to_another_endpoint_is_refused_and_sends_nothing(w
 
 
 def test_the_pools_runner_is_built_for_its_own_endpoint(world):
-    from hpc_bridge import pool
+    from hpc_bridge import pool_tasks
 
     camp = {"id": "camp-000000000001", "endpoint_id": EID, "uec": json.dumps({"compute": True, "hpcb_block": 5}),
             "task_walltime_s": 60.0, "uec_hash": "x"}
     world.app.state.endpoint_id = "11111111-2222-4333-8444-555555555555"
-    r = pool._runner_for(world.app, camp)
+    r = pool_tasks.runner_for(world.app, camp)
     assert r.endpoint_id == EID
 
 
@@ -411,10 +411,11 @@ def _manager(home: Path, uep: str, *, exited: bool) -> None:
 
 
 def _later(monkeypatch, seconds: float) -> None:
-    from hpc_bridge import pool
+    from hpc_bridge import pool, pool_terms
 
     real = time.time
-    monkeypatch.setattr(pool, "_now", lambda: real() + seconds)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: real() + seconds)
 
 
 async def test_an_idled_out_user_endpoint_and_a_send_just_now_is_not_down(world):

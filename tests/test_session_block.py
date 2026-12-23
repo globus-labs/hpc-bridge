@@ -71,7 +71,7 @@ def _room(app, q):
 async def test_the_window_is_the_workers_less_the_one_kept_for_the_session():
     app, _rt, _runner, q, block = await _up(workers=4)
     room = _room(app, q)
-    assert isinstance(room, Room) and (room.window, room.need_left_s) == (3, 0.0)
+    assert isinstance(room, Room) and (room.window, room.check_left) == (3, False)
     assert room.slot is not None and room.slot.cores == 1
     assert len(q.sent) == 3 and block.config_hash() == pool_backend.uec_hash(app.shapes["compute"])
     facts = block.facts()

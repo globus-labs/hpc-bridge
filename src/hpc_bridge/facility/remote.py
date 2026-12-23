@@ -1797,7 +1797,7 @@ def takes_resources(template: object) -> bool:
 
 # Batch phase 3a: the lines a campaign pool needs rendered (both templates, 2026-12-01) — the engine's `drain_period`
 # (parsl's manager stops taking tasks that many seconds after it starts, so every task it takes has the block's room
-# for its whole bound: hpc_bridge.pool.drain_period_s) and the job-status `max_idletime` (the pool's own idle release,
+# for its whole bound: pool_terms.drain_period_s) and the job-status `max_idletime` (the pool's own idle release,
 # 120 s on SSH, raised to a queue's minimum charge). An endpoint configured before renders neither: its blocks would
 # drain never and idle-release at the endpoint's own window, so a campaign there is refused (`stale_template`).
 _DRAIN_LINE = re.compile(r"^\s*drain_period: \{\{ drain_period \| int \}\}\s*$", re.M)

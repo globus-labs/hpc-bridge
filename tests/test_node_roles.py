@@ -1080,16 +1080,16 @@ def login(monkeypatch):
 
 @pytest.mark.slow
 async def test_every_row_of_a_64_row_chunk_comes_back_through_its_result_file(tmp_path, login):
-    """A campaign's chunk (pool.chunk_script), sent to a node in its session as the server composes it, its output kept
+    """A campaign's chunk (row_engine.chunk_script), sent to a node in its session as the server composes it, its output kept
     in a file and read back: every row's HPCB_RESULT line, whole, by the parser campaigns use. What `poll` alone says
     is the last few rows."""
-    from hpc_bridge import node_install, pool
+    from hpc_bridge import node_install, pool, row_engine
     from hpc_bridge.session_shell import Session
 
     root = tmp_path / "scratch"
     root.mkdir()
     session, rows = Session("default", str(root)), [(i, 1, {"x": f"v{i}"}) for i in range(pool.CHUNK_MAX)]
-    script = pool.chunk_script("printf '%s-' {x}; printf 'o%.0s' $(seq 1500); echo said {x} >&2; "
+    script = row_engine.chunk_script("printf '%s-' {x}; printf 'o%.0s' $(seq 1500); echo said {x} >&2; "
                                "bash -c 'exit $(($1 % 3))' _ {index}", rows, results_dir=str(root / "batches"), batch_id="batch-0123456789ab",
                                task_walltime_s=60, span_s=600, session=session, chunk="c0123456789abcdef")
     node = _job_node(tmp_path, "--scratch", str(root), "--lead")
@@ -1101,8 +1101,8 @@ async def test_every_row_of_a_64_row_chunk_comes_back_through_its_result_file(tm
         pass
     got = json.loads(json.dumps(got))                                                       # as it crosses the exchange
     assert got["state"] == "exited" and got["truncated"] and got["result"]["size"] > 10 * len(got["tail"]), got
-    assert len(pool.parse_chunk(got["tail"]).reports) < 10                                  # why the file is needed
-    back = pool.parse_chunk(await node_install.read_result(object(), got["result"]))
+    assert len(row_engine.parse_chunk(got["tail"]).reports) < 10                                  # why the file is needed
+    back = row_engine.parse_chunk(await node_install.read_result(object(), got["result"]))
     assert back.chunk == "c0123456789abcdef" and back.failed is None and back.unstarted == []
     assert [(r.index, r.attempt, r.rc, r.tail, r.stderr_tail) for r in back.reports] == [
         (i, 1, i % 3, f"v{i}-" + "o" * 1500, f"said v{i}\n") for i, _a, _r in rows]

@@ -481,7 +481,7 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     rows = swarm_sched.for_stop(app, agent, work) if swarms is None else swarms
     if "swarms" in open_ and rows:
         qs["swarms"] = _swarm_question(app, rows, op, agent)
-    camps = work.campaigns_on(app.state.endpoint_id) if facility_caps(app).can_cancel_blocks else []
+    camps, _drained = poolmode.split_ends(app, work.campaigns_on(app.state.endpoint_id))
     if "campaigns" in open_ and camps:
         qs["campaigns"] = poolmode.stop_question(app, camps, op=op)
     if "jobs" in open_ and (q := await _jobs_question(app, op, deadline=deadline)) is not None:
@@ -784,9 +784,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
     (`poolmode.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
     (`poolmode.keep_scope`; round 4)."""
     t0 = time.monotonic() if t0 is None else t0   # ONE budget for the whole stop (review round 1, item 7)
-    ssh = facility_caps(app).can_cancel_blocks and app.state.endpoint_id is not None
-    camps = poolmode.live(app) if ssh else []
-    fac_camps = poolmode.live(app) if not ssh else []   # a facility endpoint's: drained, no question (phase 3b)
+    camps, fac_camps = poolmode.split_ends(app, poolmode.live(app))   # a facility's: drained, no question (phase 3b)
     poolmode.stop_keep(app, fac_camps)
     camps_as = campaigns or "late"   # not in the question: kept, and said so
     aborted: list[CancelResult] = []
@@ -796,7 +794,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
         poolmode.stop_keep(app, camps)
     # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2);
     # a campaign with no user endpoint yet spares nothing (scheduler_ops: review round 1)
-    keep = poolmode.keep_scope(camps) if camps and camps_as != "cancel" else None
+    keep = poolmode.keep_scope(app, camps) if camps and camps_as != "cancel" else None
     scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
     try:
         st = await _stop_endpoint_jobs(app, jobs, t0=t0)
@@ -805,7 +803,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
     if camps:
         st = poolmode.after_stop(st, camps, camps_as, aborted)
     if fac_camps:
-        st = poolmode.after_stop_facility(app, st, fac_camps, campaigns)
+        st = poolmode.after_stop_drained(app, st, fac_camps, campaigns)
     return st
 
 
@@ -1684,9 +1682,7 @@ _TEARDOWN_OF: ContextVar[_Act | str | None] = ContextVar("hpc_bridge_teardown_of
 def _teardown_late(app: AppCtx, campaigns: str | None) -> EndpointStatus | None:
     """A campaign of this endpoint the teardown's answers do not end ("cancel") — one that turned up during its ask's
     read — asked about before anything is done (its question's "Nothing was done" is true then)."""
-    if not facility_caps(app).can_cancel_blocks:
-        return None
-    if campaigns != "cancel" and (camps := poolmode.live(app)):
+    if campaigns != "cancel" and (camps := poolmode.split_ends(app, poolmode.live(app))[0]):
         return poolmode.stop_question(app, camps, op="teardown")
     return None
 
@@ -1813,7 +1809,6 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
     does, nor while an approved hand submit is still open). With no `act` it starts no teardown: it awaits the one under
     way, or tears nothing down (`_AWAIT_ONLY`)."""
     cancel: sched_jobs.StopCancel | None = None
-    ssh = facility_caps(app).can_cancel_blocks
     try:
         if act is not None:
             act.check(app)   # re-bound since its swarms were settled
@@ -1825,8 +1820,9 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
                 natives = {j["id"]: j.get("native_id") for j in cancel.rows}
                 act.did.append("the cancel went to Jobs-mode job(s) "
                                + ", ".join(f"{i} ({natives.get(i) or 'by its name'})" for i in cancel.sent))
-        if act is not None and ssh and campaigns == "cancel":
-            for c in poolmode.live(app):   # each its own act: never one of an endpoint bound since (review round 2)
+        if act is not None and campaigns == "cancel":
+            # each its own act: never one of an endpoint bound since (review round 2)
+            for c in poolmode.split_ends(app, poolmode.live(app))[0]:
                 act.check(app)
                 try:
                     await asyncio.wait_for(poolmode.stop_cancel(app, [c]), act.left(120.0))
@@ -1837,7 +1833,7 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
             return no
         # no await from here to the claim: what ends now is ended on the endpoint the last check found bound;
         # a facility endpoint's campaigns: drained before the detach, and named in its answer (phase 3b, fix round 1)
-        fac_camps = poolmode.live(app) if act is not None and not ssh else []
+        fac_camps = poolmode.split_ends(app, poolmode.live(app))[1] if act is not None else []
         poolmode.stop_keep(app, fac_camps)
         if fac_camps and act is not None:
             act.did.append(f"campaign(s) {', '.join(c['id'] for c in fac_camps)} drained (nothing more is admitted)")
@@ -1856,7 +1852,7 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
     except _Rebound:
         return _teardown_rebound(app, act)
     billing, unread = await _teardown_jobs(app, jobs_ledger)
-    st = poolmode.after_stop_facility(app, st, fac_camps, campaigns) if fac_camps else st
+    st = poolmode.after_stop_drained(app, st, fac_camps, campaigns) if fac_camps else st
     return sched_jobs.after_teardown(app, st, billing, unread, choice=jobs, cancel=cancel, no_cancel=no_cancel,
                                      open_hands=hands, reach=reach, sched=sched)
 
@@ -1873,10 +1869,9 @@ def _teardown_not_done(app: AppCtx, act: _Act, campaigns: str | None) -> Endpoin
         return _teardown_rebound(app, act)
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
     late = []
-    ssh = facility_caps(app).can_cancel_blocks
     if swarms_late := [r["id"] for r in swarm_sched.for_stop(app, act.agent) if r["id"] not in act.settled]:
         late.append(("swarms", f"swarm(s) {', '.join(swarms_late)}"))
-    if ssh and campaigns != "cancel" and (camps := poolmode.live(app)):
+    if campaigns != "cancel" and (camps := poolmode.split_ends(app, poolmode.live(app))[0]):
         late.append(("campaigns", f"campaign(s) {'; '.join(c['id'] for c in camps)}"))
     if not late:
         return None

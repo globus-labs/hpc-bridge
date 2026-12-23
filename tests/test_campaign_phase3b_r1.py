@@ -109,10 +109,11 @@ async def test_an_envelopes_cancel_on_a_facility_endpoint_is_final_and_pauses_th
 # ---- 3. the in-block admission check (no drain_period) ---------------------------------------------------------------
 
 def _clock(monkeypatch):
-    from hpc_bridge import pool
+    from hpc_bridge import pool, pool_terms
 
     now = [time.time()]
-    monkeypatch.setattr(pool, "_now", lambda: now[0])
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: now[0])
     return now
 
 
@@ -197,7 +198,7 @@ async def test_a_block_that_sent_rows_back_is_named_in_status_and_the_drain_on_p
 
 def _worst_floor(*, slots: int, rate: float, horizon_s: float, life_s: float, min_charge_h: float) -> float:
     """An honest bound is at least this schedule's bill: each slot runs blocks back to back, each living `life_s` (it
-    idle-releases, or drains, that soon), each charged the queue's minimum — computed here, not by pool.worst_case."""
+    idle-releases, or drains, that soon), each charged the queue's minimum — computed here, not by pool_terms.worst_case."""
     blocks = math.ceil(horizon_s / life_s)
     return slots * rate * blocks * max(min_charge_h, life_s / 3600)
 

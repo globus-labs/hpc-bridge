@@ -31,7 +31,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
   envelope); `cancel("camp-…", "drain"|"abort")` → CancelResult (down only once nothing of the pool can bill).
 - `stop_endpoint(…, campaigns=None|"cancel"|"keep")` (server seam `server._stop_endpoint(app, campaigns=…)`): with a
   campaign that can still bill, a stop with no choice asks and changes nothing (as `jobs` and `handoffs` do).
-- `hpc_bridge.pool` (pure parts): STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
+- the pure parts, in `hpc_bridge.pool`, `pool_terms`, `parsl_pool` and `row_engine`: STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
   `PoolStateError`,
   `window(max_blocks, workers_per_node, *, nodes_per_block=1, measured=None)`, `next_chunk(row_walls, *, window,
   backlog)`, CHUNK_TARGET_S, CHUNK_SPAN_S, CHUNK_MAX, POOL_MARGIN_S, POOL_IDLE_S, `chunk_bound_s(task_walltime_s)`,
@@ -278,14 +278,14 @@ def test_a_paused_campaign_past_its_deadline_never_resumes():
 # ---- 2. the window and chunking (pure) ---------------------------------------------------------------------------------
 
 def test_the_window_is_the_pools_capacity_an_unknown_worker_count_counting_one_per_block():
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
-    assert pool.window(2, 4) == 2                       # nothing measured yet: one per block
-    assert pool.window(2, 4, measured=4) == 8           # max_blocks × nodes × workers
-    assert pool.window(2, 4, measured=3) == 6           # parsl capped the workers at the cores it saw: the measure wins
-    assert pool.window(2, 4, measured=9) == 8           # never above what the config allows
-    assert pool.window(3, None, measured=None) == 3
-    assert pool.window(1, 4, nodes_per_block=2, measured=4) == 8
+    assert pool_terms.window(2, 4) == 2                 # nothing measured yet: one per block
+    assert pool_terms.window(2, 4, measured=4) == 8     # max_blocks × nodes × workers
+    assert pool_terms.window(2, 4, measured=3) == 6     # parsl capped the workers at the cores it saw: the measure wins
+    assert pool_terms.window(2, 4, measured=9) == 8     # never above what the config allows
+    assert pool_terms.window(3, None, measured=None) == 3
+    assert pool_terms.window(1, 4, nodes_per_block=2, measured=4) == 8
 
 
 def test_chunks_start_at_one_row_then_follow_the_measured_rows():
@@ -312,15 +312,15 @@ def test_drain_period_leaves_every_task_its_whole_bound_before_the_walltime():
     """parsl's manager stops taking tasks `drain_period` seconds after it starts (a block's job starts a little before
     its manager): what is left of the block then is at least a task's whole bound — its rows' span plus one more row's
     task_walltime_s — plus a margin."""
-    from hpc_bridge import pool
+    from hpc_bridge import pool_backend, pool_terms
 
-    bound = pool.chunk_bound_s(300)
-    assert bound >= 300 + pool.CHUNK_SPAN_S
-    d = pool.drain_period_s(3600, 300)
-    assert isinstance(d, int) and d == int(3600 - bound - pool.POOL_MARGIN_S)
-    assert 3600 - d >= 300 + pool.CHUNK_SPAN_S + row_engine.MARGIN_S
-    with pytest.raises(pool.PoolRefusal, match="walltime"):
-        pool.drain_period_s(600, 500)                      # a block of 10 min cannot carry a 500 s row and its margin
+    bound = row_engine.chunk_bound_s(300)
+    assert bound >= 300 + row_engine.CHUNK_SPAN_S
+    d = pool_terms.drain_period_s(3600, 300)
+    assert isinstance(d, int) and d == int(3600 - bound - pool_terms.POOL_MARGIN_S)
+    assert 3600 - d >= 300 + row_engine.CHUNK_SPAN_S + row_engine.MARGIN_S
+    with pytest.raises(pool_backend.PoolRefusal, match="walltime"):
+        pool_terms.drain_period_s(600, 500)                      # a block of 10 min cannot carry a 500 s row and its margin
 
 
 def test_the_worst_case_never_understates():
@@ -328,17 +328,17 @@ def test_the_worst_case_never_understates():
     (the handoff's rule, §3; a server's deadline is soft under stdio and PBS has no --deadline). Each block may bill 3
     min past its end (the charge allowance, 2026-12-20): a block that idles out after 120 s bills up to 300 s, so the
     horizon bills at most 2.5× its hours, and the last block its walltime and 3 min."""
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
     day = 24 * 3600
-    assert pool.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=120, min_charge_h=None,
+    assert pool_terms.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=120, min_charge_h=None,
                            horizon_s=day) == pytest.approx(2 * 4 * (24 * 2.5 + 1.05))
     # a 2 h minimum charge on 1 h blocks: each block bills 2 h for 1 h of the horizon
-    assert pool.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0,
+    assert pool_terms.worst_case(max_blocks=2, rate=4.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0,
                            horizon_s=day) == pytest.approx(2 * 4 * (24 * 2 + 2))
     # an idle release shorter than the minimum charge pays it again on every new block (the last: its 2 h walltime and
     # 3 min, over the minimum)
-    assert pool.worst_case(max_blocks=1, rate=4.0, walltime_s=7200, idle_s=600, min_charge_h=2.0,
+    assert pool_terms.worst_case(max_blocks=1, rate=4.0, walltime_s=7200, idle_s=600, min_charge_h=2.0,
                            horizon_s=day) == pytest.approx(1 * 4 * (24 * (2 / (600 / 3600)) + 2.05))
 
 
@@ -630,17 +630,16 @@ def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_starte
     """The wrapper of a chunk runs its rows in order, each under its own task_walltime_s, and starts the next only
     while the task is younger than its span: rows it never started are named, never run (safe to send again even for a
     batch that is not idempotent)."""
-    from hpc_bridge import pool
 
     def chunk(where: Path, command: str, span_s: float, n: int):
         rows = [(i, 1, {"x": i}) for i in range(n)]
-        script = pool.chunk_script(command, rows, results_dir=str(where / "res"), batch_id="batch-0123456789ab",
+        script = row_engine.chunk_script(command, rows, results_dir=str(where / "res"), batch_id="batch-0123456789ab",
                                    task_walltime_s=30, span_s=span_s)
         where.mkdir()
         env = {"PATH": os.environ["PATH"], "HOME": str(where), "TMPDIR": str(where), "SLURM_JOB_ID": "101",
                "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
         p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=150)
-        got = pool.parse_chunk(p.stdout)
+        got = row_engine.parse_chunk(p.stdout)
         return got, [r.index for r in got.reports], (p.stdout[-400:], p.stderr[-400:])
 
     # While the task is younger than its span, the next row starts, in order: three quick rows inside a 120 s span (a
@@ -693,7 +692,7 @@ def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path
     """`campaign_scoped_abort`, at the login node: SIGTERM to the pool's user endpoint (found by its block request, a
     whole-line match — token 12 is not 123), then a cancel of the jobs of THAT user endpoint's directory only. Another
     campaign's pool, the session's block and a Jobs-mode job are left running."""
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     sched, home = FakeSched(tmp_path / "sched", user="u"), tmp_path / "home"
     a, pa = _uep(home, 12)
@@ -701,7 +700,7 @@ def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path
     s, ps = _uep(home, 777)
     ja, jb, js, jj = _job(sched, home, a), _job(sched, home, b), _job(sched, home, s), _job(sched, home, None, name="j")
     try:
-        cmd = pool.abort_cmd("slurm", EID, 12)
+        cmd = parsl_pool.abort_cmd("slurm", EID, 12)
         p = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True, timeout=60,
                            env={**sched.env(), "HOME": str(home)})
         assert _gone(pa), p.stdout + p.stderr
@@ -718,12 +717,12 @@ def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path
 def test_a_stale_pid_file_never_kills_another_process(tmp_path):
     """daemon.pid outlives its process; the pid may be another program's by now: only a process whose arguments name
     the user endpoint's directory is signalled."""
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     sched, home = FakeSched(tmp_path / "sched", user="u"), tmp_path / "home"
     a, pa = _uep(home, 12, args="vim notes.txt")
     try:
-        p = subprocess.run([_BASH, "-c", pool.abort_cmd("slurm", EID, 12)], capture_output=True, text=True,
+        p = subprocess.run([_BASH, "-c", parsl_pool.abort_cmd("slurm", EID, 12)], capture_output=True, text=True,
                            timeout=60, env={**sched.env(), "HOME": str(home)})
         assert pa.poll() is None, p.stdout
         assert "stale" in p.stdout and a in p.stdout, p.stdout
@@ -733,10 +732,10 @@ def test_a_stale_pid_file_never_kills_another_process(tmp_path):
 
 @pytest.mark.parametrize("eid,token", [("not-a-uuid", 12), (EID, 0), (EID, True), (EID, "12"), (EID, 2 ** 48)])
 def test_the_abort_command_is_built_from_validated_values_only(eid, token):
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool
 
     with pytest.raises(ValueError):
-        pool.abort_cmd("slurm", eid, token)
+        parsl_pool.abort_cmd("slurm", eid, token)
 
 
 async def _with_rows(w, n=10):

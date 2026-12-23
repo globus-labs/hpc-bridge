@@ -71,10 +71,11 @@ def _ran(w, runner, rest: dict) -> None:
 
 
 def _later(monkeypatch, seconds: float) -> None:
-    from hpc_bridge import pool
+    from hpc_bridge import pool, pool_terms
 
     real = time.time
-    monkeypatch.setattr(pool, "_now", lambda: real() + seconds)
+    for clock in (pool, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: real() + seconds)
 
 
 # ---- 1. a paused or aborting campaign collects after a restart -------------------------------------------------------
@@ -291,12 +292,12 @@ async def test_guard_a_start_after_the_rotated_exit_is_not_down(world, monkeypat
 # ---- 6. the worst case: the tighter of two sound bounds ---------------------------------------------------------------
 
 def test_the_worst_case_takes_the_tighter_sound_bound():
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
     # the review's example: a 2 h minimum, a 12 h walltime, a 2 h idle release, a day to the deadline
     day, wall = 24 * 3600.0, 12 * 3600.0
-    d = pool.drain_period_s(wall, 600)
-    wc = pool.worst_case(max_blocks=1, rate=1.0, walltime_s=wall, idle_s=7200, min_charge_h=2.0, horizon_s=day,
+    d = pool_terms.drain_period_s(wall, 600)
+    wc = pool_terms.worst_case(max_blocks=1, rate=1.0, walltime_s=wall, idle_s=7200, min_charge_h=2.0, horizon_s=day,
                          drain_s=d)
     n = math.ceil(day / 7200) + 1
     # the 2026-12 merge: one formula, the handoff's own — blocks of at least the 2 h minimum bill their runs (24 h),

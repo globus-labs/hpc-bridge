@@ -385,7 +385,7 @@ def gpu_line_refusal(app: AppCtx, uec: Mapping[str, Any], shape: PartitionShape 
     for a GPU in its template's own scheduler_options (Delta's `#SBATCH --gpus-per-node=1`, `uec`'s), which hpc-bridge
     cannot take out of the block, and the partition's nodes have none — the scheduler refuses the job, and the terms
     would count a GPU it cannot have. The session's request (`size_refusal`) and a campaign's pool
-    (pool._facility_plan) are refused alike."""
+    (mep_pool.MepPool.plan) are refused alike."""
     own = resources.options_size(uec.get("scheduler_options"))
     if shape is None or shape.node_gpus != 0 or not own.gpus:
         return None

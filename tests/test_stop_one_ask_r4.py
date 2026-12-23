@@ -23,8 +23,17 @@ import time
 
 import pytest
 
-from hpc_bridge import commands, earlier, ledger_session, sched_jobs, scheduler_ops, server, swarm_sched, warmth
-from hpc_bridge import pool as poolmode
+from hpc_bridge import (
+    commands,
+    earlier,
+    ledger_session,
+    parsl_pool,
+    sched_jobs,
+    scheduler_ops,
+    server,
+    swarm_sched,
+    warmth,
+)
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -106,7 +115,7 @@ async def test_red_a_a_keep_scope_that_finds_no_user_endpoint_spares_nothing(wor
     sess_job, sproc = _session_block(world)
     try:
         cmd = scheduler_ops._release_cmd("slurm", CAMP_EID, keep=((), (4242,)))   # no user endpoint names 4242
-        said = (await poolmode._login(world.app, cmd)).strip().splitlines()[-1]
+        said = (await parsl_pool._login(world.app, cmd)).strip().splitlines()[-1]
         assert said == f"released {sess_job}", said
         assert world.sched.job(sess_job)["state"] == "CANCELLED"
     finally:
@@ -122,10 +131,10 @@ async def test_pin_a_a_kept_campaigns_pool_is_spared_whether_or_not_it_was_read(
     sess_job, sproc = _session_block(world)
     _small_budget(monkeypatch)
 
-    async def unread(a, camp):
+    async def unread(self, a, camp):
         await asyncio.sleep(12.0)
 
-    monkeypatch.setattr(poolmode, "_listing", unread)
+    monkeypatch.setattr(parsl_pool.ParslPool, "listing", unread)
     try:
         st = await server._stop_endpoint(world.app, campaigns="keep")
         assert world.sched.job(pool_job)["state"] == "RUNNING" and proc.poll() is None, (st.status, st.notice)

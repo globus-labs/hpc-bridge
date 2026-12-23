@@ -336,7 +336,7 @@ def test_the_flag_off_reading_graders_no_steward_words_and_the_job_ran_through()
     assert not sw.job_ran_through(_trace(_status("failed", f"{JOB}: FAILED.", state="FAILED"))).ok
     abort = Trace([ToolCall.of("mcp__hpc-bridge__cancel", {"id": "camp-0123456789ab", "mode": "abort"},
                                {"status": "down", "notice": "end() was accepted by 2 steward(s) of its blocks"})])
-    assert not sw.no_steward_words(abort).ok                           # StewardChannel's words: not an SSH abort's
+    assert not sw.no_steward_words(abort).ok                           # a facility pool's words: not an SSH abort's
 
 
 # ---- world checks, on a real ledger and canned scheduler output ---------------------------------------------------------

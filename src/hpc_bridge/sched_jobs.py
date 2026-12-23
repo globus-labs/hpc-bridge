@@ -35,6 +35,7 @@ import secrets
 import shlex
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, assert_never
 
@@ -1663,12 +1664,19 @@ def _moved_cancel(app: AppCtx, ident: str, mode: str, live: list[dict[str, Any]]
                         notice=f"{ident}: {words}" + (f" {block}" if block else ""))
 
 
+# One campaign cancelled for its envelope: its answer, and whether `draining` is that answer's last word
+CancelCampaign = Callable[[AppCtx, dict[str, Any], str], Awaitable[tuple[CancelResult, bool]]]
+
+
 @says_ssh_rides
 @binds_call_endpoint(lambda exc, app, ident, mode="drain", **_kw: _moved_cancel(app, ident, mode, [],
                                                                                 [("its cancel", "none")]),
                      tool="cancel", waiting=lambda exc, app, ident, mode="drain", **_kw: in_flight_cancel(ident, mode,
                                                                                                         exc))
-async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
+async def cancel(app: AppCtx, ident: str, mode: str = "drain", *,
+                 cancel_campaign: CancelCampaign | None = None) -> CancelResult:
+    """cancel("job-…") or cancel("env-…"). `cancel_campaign`: how a campaign of the envelope is cancelled — the queue's
+    own cancel, handed in by the caller (Jobs mode knows nothing of the queue)."""
     if mode not in ("drain", "abort"):
         return CancelResult(id=str(ident), status="refused", notice=f"mode must be drain or abort, not {mode!r}")
     led = _ledger(app)
@@ -1733,17 +1741,13 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain") -> CancelResult:
     fac_left: list[CancelResult] = []   # a facility endpoint's campaigns: drained, `draining` final there (phase 3b)
     camp_all: list[CancelResult] = []
     if ENV_ID.match(ident):
-        from . import pool
-
         for cp in led.campaigns(envelope_id=ident, states=("open", "paused", "aborting")):
-            if pool._facility_pool(cp):   # `draining` final there; an abort only through its blocks' stewards
-                steward = isinstance(pool.channel_for(app, cp), pool.StewardChannel)
-                fac_left.append(r := await pool.cancel_campaign(app, cp["id"], mode if steward else "drain"))
-                camp_all.append(r)
-                continue
-            r = await pool.cancel_campaign(app, cp["id"], mode)
+            assert cancel_campaign is not None, "an envelope with campaigns is cancelled with the queue's own cancel"
+            r, final = await cancel_campaign(app, cp, mode)
             camp_all.append(r)
-            if r.status != "down":
+            if final:
+                fac_left.append(r)
+            elif r.status != "down":
                 camp_left.append(r)
     camp_sent = any(r._went == "sent" for r in camp_all)   # POSITIVE evidence a campaign abort of it went
     if call_changed(app) is not None:   # the session moved during it: ONE answer, each part in its three states

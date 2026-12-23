@@ -71,12 +71,14 @@ class Handle(Protocol):
 
 @dataclass
 class Sent:
-    """One task out: its rows, its handle, and what its backend keeps of it (`note`: the block it went out on, …)."""
+    """One task out: its rows, its handle, and what its backend keeps of it (`note`: the block it went out on, …).
+    `noted`: the service's id for it is on the record."""
 
     key: str
     rows: tuple[RowRef, ...]
     handle: Handle
     note: Any = None
+    noted: bool = False
 
 
 @dataclass
@@ -109,13 +111,14 @@ class Queue:
 @dataclass(frozen=True)
 class Room:
     """Rows may go out: at most `window` tasks at once. `slot`: what each row holds of its node (None: a whole worker).
-    `need_left_s`: each row starts only while its block has that much walltime left (0: the slice sees to it itself).
+    `check_left`: each row starts only while its block has the row's own bound left, which the row's wrapper checks
+    (False: the slice sees to it itself).
     `record`: what the backend worked out for the queue's own record (a size, an environment), which the queue writes
     before anything else; so in `Wait` and `Pause` too."""
 
     window: int
     slot: Slot | None = None
-    need_left_s: float = 0.0
+    check_left: bool = False
     record: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -137,16 +140,27 @@ class Pause:
     record: Mapping[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class NearEnd:
+    """A block with too little walltime left for a row: its job, where it said, and the seconds it had."""
+
+    job: str | None
+    left_s: float
+
+
 @dataclass
 class Answer:
-    """What came back of one task. `reports`: the rows that ran. `unstarted`: the rows it never started, which go back
-    to the backlog unrun. `refused`: it reached a block it was not sent to and ran nothing. `error`: the service's own
+    """What came back of one task. `key`: the task the output itself names, where it does. `reports`: the rows that ran.
+    `unstarted`: the rows it never started, which go back to the backlog unrun; `near_end`: since their block was too
+    near its end for them. `refused`: it reached a block it was not sent to and ran nothing. `error`: the service's own
     word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a task that is one
     row's command gave, as (exit code, stdout, stderr). `pause`: what the answer means for admission, once its rows
     are settled."""
 
+    key: str | None = None
     reports: list[TaskReport] = field(default_factory=list)
     unstarted: list[int] = field(default_factory=list)
+    near_end: NearEnd | None = None
     refused: str | None = None
     error: str | None = None
     lost: bool = False
@@ -157,10 +171,10 @@ class Answer:
 @dataclass
 class Recovered:
     """What `recover` found of tasks this process holds no handle for. `answers`: by key. `strays`: answers of tasks the
-    record names nowhere, each with the service's id for it; its rows are the ones its reports name. `failed`: failures
-    of such tasks, which name no row. `pending`: one of them has not answered, so absence proves nothing yet.
-    `complete`: every task the service could know of was accounted for, so a row still without one was never sent as
-    far as the record can tell."""
+    record names nowhere, each with the service's id for it; its rows are the ones its `key` or its reports name.
+    `failed`: failures of such tasks, which name no row. `pending`: one of them has not answered, so absence proves
+    nothing yet. `complete`: every task the service could know of was accounted for, so a row still without one was
+    never sent as far as the record can tell."""
 
     answers: dict[str, Answer] = field(default_factory=dict)
     strays: list[tuple[str, Answer]] = field(default_factory=list)
@@ -265,6 +279,8 @@ class PoolPlan:
     shown: dict[str, Any] = field(default_factory=dict)   # what it would send, as the ask shows it
     life: str = ""                                        # how each block lives and ends
     binds: str = ""                                       # what the envelope binds
+    own: str = ""                                         # what makes the pool its own, by its name
+    no_abort: str = ""                                    # why cancel(…, "abort") cannot end it; "" where it can
 
 
 @dataclass
@@ -378,7 +394,8 @@ class RowBackend(Protocol):
         ...
 
     async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
-        """Tell a cancelled batch's rows that are out to stop (its CANCELLED marker). None: told; else why not."""
+        """Tell a cancelled batch's rows that are out to stop (its CANCELLED marker, in `results_dir`, the batch's own
+        directory). None: told; else why not."""
         ...
 
     def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
@@ -417,6 +434,10 @@ class PoolBackend(RowBackend, Protocol):
         """Whether a pool can run here at all (the endpoint's template was read and carries a pool's keys)."""
         ...
 
+    def why_no_abort(self, app: AppCtx) -> str | None:
+        """Why an envelope's `at_deadline: "abort"` cannot be kept for a pool here, or None where it can."""
+        ...
+
     def plan(self, app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> PoolPlan:
         """The pool's config and terms, its worst case to `deadline`. Runs off the event loop. Raises PoolRefusal."""
         ...
@@ -442,7 +463,25 @@ class PoolBackend(RowBackend, Protocol):
         block request. (None, None): that release cannot reach it."""
         ...
 
+    def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
+        """Whether a campaign that admits nothing and holds no row is over once its deadline passes, with no listing:
+        nothing here could read its blocks."""
+        ...
+
+    def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
+        """What a campaign's status says of its pool, each sentence after a space: how its blocks end, the jobs of it
+        still `listed`."""
+        ...
+
     def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
-                      ended: Ended) -> CancelResult | None:
-        """The answer to a cancel where the slice's own differs from the queue's. None: the queue's."""
+                      ended: Ended | None) -> CancelResult | None:
+        """The answer to a cancel where the slice's own differs from the queue's. `ended`: what `end` did; None where
+        nothing here could end the pool when the cancel began (an abort of an open campaign is refused then, and nothing
+        was changed). None: the queue's."""
+        ...
+
+    def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
+                    choice: str | None) -> EndpointStatus:
+        """A stop's answer `st` with the campaigns `recs` in it that the stop only drained, since nothing here proves
+        their end (`proves_end`). `choice`: the user's answer for the campaigns, if the stop had one."""
         ...

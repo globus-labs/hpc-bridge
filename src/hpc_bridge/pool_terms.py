@@ -1,0 +1,205 @@
+"""What both kinds of pool bill and say: a campaign pool's worst case, the drain period that fits its rows, the size
+its partition can give, and the words of its terms (vault `Modules/pool_terms.md`).
+
+What it is: the rules the SSH pool and the facility pool share. The two never import each other, so what both need is
+here."""
+from __future__ import annotations
+
+import json
+import math
+import secrets
+import time
+from collections.abc import Collection, Sequence
+from typing import Any, Literal
+
+from . import ledger_session, resources, row_engine
+from .context import AppCtx, facility_meta
+from .facility.remote import BLOCK_MAX, block_number
+from .models import CampaignTerms, CancelResult
+from .pool_backend import PoolRefusal, PoolSpec, Record
+from .sched_adapter import adapter_for
+from .terms import queue_word
+
+POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
+POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
+MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
+ENGINE_IDLE_S = 120.0          # GlobusComputeEngine's job_status_kwargs max_idletime, where a template sets none (S7)
+LATE_IDLE_MARGIN_S = 30.0      # a block's idle release comes up to parsl's strategy period after max_idletime
+SEND_GRACE_S = 60.0            # an abort is `down` only this long after the last send and the abort (S5: a stray
+                               # submit revived a user endpoint and a block in ~18 s)
+# the keys of a pool's config that hpc-bridge sets itself, and what is said to a caller that names one
+OWN_KEYS = {
+    "hpcb_block": "the pool's block request is hpc-bridge's own (it makes the pool's user endpoint its own): never "
+                  "the caller's",
+    "min_blocks": "a campaign's pool holds no block: it is sent min_blocks 0 on every facility",
+    "hpcb_pool": "the pool's own token is hpc-bridge's (it makes the pool's user endpoint its own): never the caller's",
+    "init_blocks": "a pool starts with no block (init_blocks 0): its first block starts with its first row",
+    "drain_period": "hpc-bridge sets drain_period itself, from walltime and task_walltime_s",
+    "max_workers_per_node": "use workers_per_node",
+}
+NO_BLOCK_YET = "init_blocks 0 (no block starts before a row is admitted), min_blocks 0"
+NO_CHANNEL = ("no channel here can read or end this pool's blocks (a facility endpoint, or another endpoint than the "
+              "bound one): its blocks idle-release on their own — or, if that is skipped (as after an external "
+              "cancel), at the latest at their walltime")
+
+
+def _now() -> float:
+    return time.time()
+
+
+def uec_of(rec: Record) -> dict[str, Any]:
+    """The config a campaign's pool was opened with, as its record keeps it; {} where that cannot be read."""
+    try:
+        out = json.loads(rec.get("uec") or "{}")
+    except ValueError:
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
+def terms_of(rec: Record) -> CampaignTerms | None:
+    """The terms a campaign was opened on, as its record keeps them; None where they cannot be read."""
+    try:
+        return CampaignTerms(**json.loads(rec.get("terms") or "{}"))
+    except (ValueError, TypeError):
+        return None
+
+
+def drain_period_s(walltime_s: float, task_walltime_s: float) -> int:
+    """parsl's drain_period for the pool: a manager takes no task this long after it starts, so the block has a whole
+    task's bound (and a margin that also covers the manager's start after its job's) left for any task it took."""
+    d = int(float(walltime_s) - row_engine.chunk_bound_s(task_walltime_s) - POOL_MARGIN_S)
+    if d < MIN_DRAIN_S:
+        need = math.ceil(row_engine.chunk_bound_s(task_walltime_s) + POOL_MARGIN_S + MIN_DRAIN_S)
+        raise PoolRefusal(f"a block's walltime of {int(walltime_s)} s leaves no room for a task of task_walltime_s "
+                          f"{float(task_walltime_s):g} s (a task runs at most "
+                          f"{row_engine.chunk_bound_s(task_walltime_s):g} s, and a block needs a "
+                          f"{POOL_MARGIN_S:g} s margin): ask for a walltime of at least {need} s or a shorter "
+                          "task_walltime_s")
+    return d
+
+
+def worst_case(*, max_blocks: int, rate: float, walltime_s: float, idle_s: float, min_charge_h: float | None,
+               horizon_s: float, drain_s: float | None = None, scheduler: str = "slurm",
+               after: int | None = None) -> float:
+    """The most a campaign's pool can bill to its deadline. Each of its `max_blocks` slots
+    holds one block at a time (parsl counts a draining block among them), back to back. `rate`: one block's billing
+    per hour. A block holds its slot from its submission to its end — its slot time, queued and running — and is
+    charged max(its run + A, the queue's minimum), A the charge allowance a facility may bill a job past its end
+    (resources.CHARGE_ALLOWANCE_S); one that never runs is charged nothing. Its slot time is at least
+    `shortest_life_s` — min(idle release, drain_period, walltime): its idle clock starts no earlier than its
+    submission (parsl submits a block only for work queued), so even a block idle-released soon after it starts has
+    held its slot that long; a busy one drains at its drain_period and parsl starts the next for the work queued
+    (review round 1); walltime counts from its start. So its charge is at most its slot time × max(life + A, minimum)
+    ÷ that life: the allowance and the minimum weigh most on the shortest block. In a slot, every block submitted
+    before the deadline but the last had ended before the last was submitted, so their slot times sum to at most the
+    horizon (review 2026-12, round 1: slot time, not run time — a run alone can be shorter than the life); the last,
+    and on PBS (no --deadline) one more submitted after it for rows already out — `after` blocks in all — are charged
+    at most max(walltime + A, minimum) each:
+
+        per slot = horizon × max(life + A, minimum) ÷ life + after × max(walltime + A, minimum)
+
+    With no minimum that is the horizon × (1 + A ÷ life) plus `after` × (walltime + A). (The pool's own bound, with
+    drain_period counted — review 2026-12 — and, the allowance aside, never above round 2's min(n × max(minimum,
+    walltime), horizon + after × walltime + n × minimum), n = ⌈horizon ÷ life⌉ + after, which it replaces.)"""
+    hours = max(0.0, float(horizon_s)) / 3600
+    if after is None:   # a facility endpoint's blocks never carry --deadline: two there (the caller says so)
+        after = adapter_for(scheduler).pool_overrun_blocks
+    factor = slot_factor(shortest_life_s(idle_s, drain_s, walltime_s), min_charge_h)
+    return float(max_blocks) * float(rate) * (hours * factor + after * resources.billed_hours(walltime_s,
+                                                                                              min_charge_h))
+
+
+def window(max_blocks: int, workers_per_node: int | None, *, nodes_per_block: int = 1,
+           measured: int | None = None) -> int:
+    """Tasks out at once: max_blocks × nodes × workers — one worker per block until a block reported its own count
+    (`measured`, PARSL_WORKER_COUNT), never more than the config allows."""
+    if measured is None or measured < 1:
+        per = 1
+    elif workers_per_node:
+        per = min(int(measured), int(workers_per_node))
+    else:
+        per = int(measured)
+    return max(1, int(max_blocks) * max(1, int(nodes_per_block)) * per)
+
+
+def window_of(camp: dict[str, Any]) -> int:
+    seen = camp.get("workers_seen")
+    return window(int(camp["max_blocks"]), camp.get("workers_per_node"), nodes_per_block=int(camp.get("nodes") or 1),
+                  measured=int(seen) if seen else None)
+
+
+def slot_factor(life_s: float, min_charge_h: float | None) -> float:
+    """How many times its slot time a pool block can bill at most (`worst_case`): max(life + the charge allowance, the
+    queue's minimum) ÷ life, `life_s` its shortest life (`shortest_life_s`)."""
+    return max(resources.bill_bound_s(life_s), float(min_charge_h or 0.0) * 3600) / life_s
+
+
+def slot_words(life_s: float, min_charge_h: float | None, walltime: str) -> tuple[str, str]:
+    """How a pool's terms say what one block is charged (`worst_case`): (a block inside the horizon, one after it) —
+    "its run + 3 min a facility may bill past it" or "max(…, the queue's 2 h minimum)"; "01:00:00 walltime + 3 min" or
+    "max(…, 2 h minimum)"."""
+    run = f"its run + {resources.ALLOWANCE_WORDS}"
+    last = f"{walltime} walltime + {resources.CHARGE_ALLOWANCE_MIN} min"
+    if min_charge_h:
+        return (f"max({run}, the queue's {float(min_charge_h):g} h minimum)",
+                f"max({last}, {float(min_charge_h):g} h minimum)")
+    return run, last
+
+
+def shortest_life_s(idle_s: float, drain_s: float | None, walltime_s: float) -> float:
+    """The shortest a pool block lives: its idle release, its drain_period (none: its walltime), or its walltime."""
+    return max(1.0, min(float(idle_s), float(drain_s or walltime_s), float(walltime_s)))
+
+
+def size_refusal(app: AppCtx, spec: PoolSpec, uec: dict[str, Any], *, words: tuple[str, ...],
+                 channel: Literal["ssh", "mep"]) -> None:
+    """A pool size its partition cannot give — a slice of a whole-node partition, more cores, memory or GPUs than a node
+    has, whole_node with fewer cores than a node — refused by name, as ensure_endpoint_up's is (resources.refusal on
+    the pool's runtime config `uec`): never sent as another size (the Anvil field report of 2026-12-09: `cores: 8` on
+    `wholenode` was accepted, and the 8 dropped at the wire). `words`: the spec's fields that are a size on this kind of
+    endpoint (`channel`: "ssh" or "mep"). Raises PoolRefusal."""
+    named = {resources.ARG_KEYS[w] for w in words if getattr(spec, w) is not None}
+    if not named:
+        return
+    parts = facility_meta(app).partitions
+    why = resources.refusal(uec, resources.shape_of(parts, uec.get("partition")), named=named, word=queue_word(app),
+                            partitions=parts, channel=channel)
+    if why is not None:
+        raise PoolRefusal(why)
+
+
+def drain_words(drain_s: int) -> str:
+    """The pool's drain_period, by its name (a campaign's own drain — cancel(…, "drain") — is another thing)."""
+    if drain_s:
+        return f"drain_period {drain_s} s: a block takes no new row that long after it starts"
+    return ("no drain_period (the template renders none), so each row checks its block's remaining walltime: it starts "
+            "only while its block has the row's task_walltime_s left")
+
+
+def taken(app: AppCtx) -> frozenset[int]:
+    """The block requests a new pool must not draw: every campaign's, and the session's own block's."""
+    used = {int(c["token"]) for c in ledger_session.ledger_of(app).campaigns()}
+    rt = app.shapes.get("compute")
+    own = block_number(rt.user_endpoint_config.get("hpcb_block")) if rt is not None else None
+    if own is not None:
+        used.add(own)
+    return frozenset(used)
+
+
+def draw_token(taken: Collection[int]) -> int:
+    """A block request (a pool token) that no other pool, nor the session's own block, has (`taken`)."""
+    token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    while token in taken:
+        token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    return token
+
+
+def abort_refused(cid: str, *, more: str = "") -> CancelResult:
+    """An abort of a pool nothing here can end: nothing was changed, and what can be done instead."""
+    return CancelResult(id=cid, status="refused", mode="abort", notice=(
+        f"Refused, nothing was changed: {cid} is drain-only here — {NO_CHANNEL}. cancel('{cid}', 'drain') admits "
+        f"nothing more.{more}"))
+
+
+def named(camps: Sequence[dict[str, Any]]) -> str:
+    return "; ".join(f"{c['id']} ({c['state']}, up to {c['max_blocks']} block(s))" for c in camps)

@@ -486,14 +486,14 @@ def plan_of(a: argparse.Namespace, state_dir: Path | None) -> tuple[Plan | None,
 
 
 def _pool_bound(rate: float, walltime_s: int, horizon_s: float, min_charge_h: float | None) -> float:
-    """The pool's worst case, by the product's own rule for a facility endpoint's pool (pool.worst_case, `after` 2: no
+    """The pool's worst case, by the product's own rule for a facility endpoint's pool (pool_terms.worst_case, `after` 2: no
     --deadline reaches its blocks): one block back to back until the deadline, plus two walltimes past it, each block
     billed the 3 min a facility may bill past its end. Its idle release is taken as the engine's default, the shortest
     life a block can have (the allowance weighs most on the shortest block). Rounded up to the hundredth as the
     product's terms round it (sched_channel._up)."""
-    from hpc_bridge import pool, sched_channel
+    from hpc_bridge import pool_terms, sched_channel
 
-    return float(sched_channel._up(pool.worst_case(max_blocks=1, rate=rate, walltime_s=walltime_s, idle_s=pool.ENGINE_IDLE_S,
+    return float(sched_channel._up(pool_terms.worst_case(max_blocks=1, rate=rate, walltime_s=walltime_s, idle_s=pool_terms.ENGINE_IDLE_S,
                                                    min_charge_h=min_charge_h, horizon_s=horizon_s, scheduler="slurm", after=2),
                                    2))
 

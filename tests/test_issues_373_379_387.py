@@ -113,13 +113,13 @@ def test_373_a_block_of_the_personal_route_asks_one_chunk_per_host():
 def test_373_a_campaign_pools_block_asks_one_chunk_per_host():
     """A campaign's pool on the personal route runs one-node blocks of its partition, sent through the same wire: each
     block's qsub asks `scatter:excl` too (on 0.1.35, nothing)."""
-    from hpc_bridge import pool
+    from hpc_bridge import parsl_pool, pool_backend
 
     app = _polaris_personal()
-    spec = pool.PoolSpec(max_blocks=4, walltime="00:30:00", walltime_s=1800.0, task_walltime_s=60.0,
+    spec = pool_backend.PoolSpec(max_blocks=4, walltime="00:30:00", walltime_s=1800.0, task_walltime_s=60.0,
                          drain_period_s=60, partition="preemptable", account="MyProject")
-    plan = pool._plan(app, spec, time.time() + 3600, None)
-    wire = app.facility.dispatch_uec(plan.uec)
+    plan = parsl_pool.ParslPool().plan(app, spec, time.time() + 3600, None)
+    wire = app.facility.dispatch_uec(plan.config)
     assert wire.get("nodes_per_block") == 1 and wire.get("cpus_per_node") == 32, wire
     assert str(wire.get("scheduler_options") or "").splitlines()[-1:] == [SCATTER_EXCL], wire
 

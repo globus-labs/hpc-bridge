@@ -194,17 +194,17 @@ async def test_status_and_the_dashboard_hold_a_reserved_job_at_its_worst_case_wi
 # ---- a campaign pool -----------------------------------------------------------------------------------------------------
 
 def test_a_pools_worst_case_bills_each_block_the_allowance_past_its_end():
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
     day = 24 * 3600
     # blocks as short as a 120 s idle release, each billing up to 300 s: 2.5× the horizon, and the last 1 h + 3 min
-    assert pool.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=120, min_charge_h=None,
+    assert pool_terms.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=120, min_charge_h=None,
                            horizon_s=day) == pytest.approx(24 * 2.5 + 1.05)
     # a facility's pool (two blocks after the deadline), a 2 h minimum over 1 h blocks: the minimum decides
-    assert pool.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0, horizon_s=day,
+    assert pool_terms.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0, horizon_s=day,
                            after=2) == pytest.approx(24 * 2 + 2 * 2)
-    assert pool.slot_factor(600, None) == pytest.approx(1.3)
-    assert pool.slot_words(120, None, "01:00:00") == (f"its run + {ALLOW}", "01:00:00 walltime + 3 min")
+    assert pool_terms.slot_factor(600, None) == pytest.approx(1.3)
+    assert pool_terms.slot_words(120, None, "01:00:00") == (f"its run + {ALLOW}", "01:00:00 walltime + 3 min")
 
 
 async def test_a_campaigns_terms_say_what_each_block_is_charged(tmp_path):

@@ -327,7 +327,7 @@ async def _cancel(app: AppCtx, id: str, mode: str = "drain", *,  # noqa: A002 - 
     if isinstance(id, str) and id.startswith("hnd-"):   # a node given back (exactly a handle: never a task id)
         return await swarm_nodes.release(app, agent, id, mode)
     if isinstance(id, str) and id.startswith(("job-", "env-")):
-        return await sched_jobs.cancel(app, id, mode)
+        return await sched_jobs.cancel(app, id, mode, cancel_campaign=poolmode.cancel_in_envelope)
     if isinstance(id, str) and id.startswith("camp-"):   # batch phase 3a: a campaign
         return await poolmode.cancel_campaign(app, id, mode)
     return await batch.cancel(app, id, mode=mode)
@@ -840,12 +840,11 @@ class Core:
             view.tasks.clear()  # drop any live poll handles — their blocks are going away with the process
         held = [rt.runner for view in bound for rt in view.shapes.values()]
         held += [*(view.env_runner for view in bound), *app.swarm_logins.values()]
-        held += [campaign.runner for view in bound for campaign in view.campaigns.values()]
         for runner in held:
             if runner is not None:
                 runner.close()
         for view in bound:
-            for q in view.batches.values():
+            for q in (*view.batches.values(), *view.campaigns.values()):
                 q.backend.close()
         if app.ledger is not None:
             app.ledger.close()
