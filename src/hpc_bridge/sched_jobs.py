@@ -2725,12 +2725,12 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     try:   # always read again: a job admitted while the stop ran is one that can bill
         still = await asyncio.wait_for(billing_jobs(app, blocks=True), within)
     except TimeoutError:
-        still = await billing_jobs(app, fresh=False)
         blocks = _blocks_alone(app, st.endpoint_id)
         if st.status != "down" or call_changed(app) is not None or blocks is None:
             return unconfirmed(st, "what of ours can still bill was not read again after the release")
         unread = sorted({str(j["envelope_id"]) for j in blocks
                          if j.get("native_id") and j.get("released_at") is not None})
+        still = await billing_jobs(app, fresh=False)   # no scheduler read: another facility's jobs, to be named
     still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     away = elsewhere(app, still)   # another facility's: named and counted, never this stop's to end or say (#368)
     still = [j for j in still if j not in away]
