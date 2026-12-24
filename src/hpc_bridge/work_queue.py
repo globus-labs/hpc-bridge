@@ -1055,7 +1055,7 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
     if led.batch(bid)["state"] in ("done", "cancelled"):   # its last rows came back, or it was aborted, meanwhile
         out = _status_of(app, bid)
         out.block = st.block
-        out.notice = (f"{bid} ended while its block was checked: nothing of it is left to run. {st.notice or ''} "
+        out.notice = (f"{bid} ended while its block was checked: it admits nothing more. {st.notice or ''} "
                       + (out.notice or "")).strip()
         return out
     if derived is not None and st.status in ("needs_confirmation", "needs_account") and not sz.is_derived(st.block,
@@ -1622,12 +1622,14 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
         q.sent = old.sent
         if old.loop is not None:
             old.loop.cancel()
-    await _pull(app, q)
-    await _reconcile(app, q)
-    _finish(app, q)
-    async with app.lock:
-        admitted = _admit(app, _live(app, camp))
-    _start_loop(app, app.campaigns.get(cid))
+    try:
+        await _pull(app, q)
+        await _reconcile(app, q)
+        _finish(app, q)
+        async with app.lock:
+            admitted = _admit(app, _live(app, camp))
+    finally:   # however this ends, the campaign is open: its rows and its deadline are the loop's
+        _start_loop(app, app.campaigns.get(cid))
     camp = led.campaign(cid) or camp
     return CampaignResult(phase="open", campaign=campaign_info(app, camp), terms=terms,
                           envelope=_envelope_of(app, camp),

@@ -296,6 +296,32 @@ async def test_a_resumed_campaign_has_one_loop(world, monkeypatch):  # noqa: F81
         await app.reconciler.close()
 
 
+@pytest.mark.parametrize("cut", ["ledger busy", "call cancelled"])
+async def test_a_campaign_whose_resume_is_cut_off_still_has_its_loop(world, monkeypatch, cut):  # noqa: F811
+    """The resume ends the old loop before it reads the service. Cut off there, the campaign is open on the record: its
+    loop, which admits its rows and acts on its deadline, runs all the same."""
+    from hpc_bridge import ledger, server, work_queue
+
+    app = world.app
+    app.batch_autoloop = True
+    try:
+        c, _b = await _with_rows(world, 10)
+        await server._cancel(app, c.campaign_id, "drain")
+        old = app.campaigns[c.campaign_id].loop
+        with monkeypatch.context() as m:
+            async def stops(*_a, **_kw):
+                raise ledger.LedgerBusy("database is locked") if cut == "ledger busy" else asyncio.CancelledError
+
+            m.setattr(work_queue, "_reconcile", stops)
+            with pytest.raises((ledger.LedgerBusy, asyncio.CancelledError)):
+                await work_queue._resume_campaign(app, c.campaign_id, confirm_spend=True)
+        assert app.ledger.campaign(c.campaign_id)["state"] == "open"
+        loop = app.campaigns[c.campaign_id].loop
+        assert loop is not None and loop is not old and not loop.done()
+    finally:
+        await app.reconciler.close()
+
+
 async def test_a_loop_whose_queue_has_another_ends(monkeypatch):
     """A queue made anew for the same batch (let go, then taken back) starts a loop of its own: the first one ends."""
     from hpc_bridge import work_queue
