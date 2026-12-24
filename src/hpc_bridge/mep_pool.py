@@ -590,7 +590,7 @@ class MepPool(PoolTasks):
         replacement block (A4). `Ended.cancelled`: the jobs they said they cancel."""
         holding = len(ledger_session.ledger_of(app).campaign_holding(rec["id"]))
         age = pool_terms._now() - max(float(rec.get("abort_at") or 0.0), float(rec.get("last_send_at") or 0.0))
-        if holding or age < pool_terms.SEND_GRACE_S:
+        if holding or age < self.SEND_GRACE_S:
             why = (f"{holding} row(s) of it still hold a slot" if holding else
                    f"the last send or the abort was {max(0.0, age):.0f} s ago")
             return Ended(f"not drained: {why}, and a queued or running task makes a replacement block, so no end() "

@@ -44,7 +44,6 @@ from hpc_bridge import (
     mep_pool,
     node_install,
     pool_tasks,
-    pool_terms,
     server,
     stewards,
     warmth,
@@ -988,7 +987,7 @@ async def test_steward_channel_ends_only_once_drained(monkeypatch, hub, tmp_path
     ch = mep_pool.MepPool()
     young = await ch.end(w.app, camp)
     assert "not drained" in young.said and s.asked == []
-    camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
+    camp = _campaign_row(w.app, abort_at=time.time() - 2 * mep_pool.MepPool.SEND_GRACE_S)
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     monkeypatch.setattr(Ledger, "campaign_holding", lambda self, cid: [{"batch_id": "b", "idx": 0}])
     held = await ch.end(w.app, camp)
@@ -1003,7 +1002,7 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
                                                                                 no_login):
     w = _campaign_world(tmp_path)
     _on(monkeypatch, w.app, hub)
-    camp = _campaign_row(w.app, abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
+    camp = _campaign_row(w.app, abort_at=time.time() - 2 * mep_pool.MepPool.SEND_GRACE_S)
     m = hub.new_mailbox("campaign")
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     if heard != "nothing":

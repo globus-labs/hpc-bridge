@@ -47,7 +47,6 @@ from hpc_bridge import (
     login,
     mep_pool,
     node_install,
-    pool_terms,
     stewards,
     warmth,
     work_queue,
@@ -1100,7 +1099,7 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     first = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert first.status == "draining" and "Refused" not in first.notice
     assert "not drained" in first.notice and s.asked == []                    # the abort just now: SEND_GRACE_S first
-    ledger_session.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * pool_terms.SEND_GRACE_S)
+    ledger_session.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * mep_pool.MepPool.SEND_GRACE_S)
     again = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and again.status == "draining"            # never `down` on stewards' word
     assert ("Its steward accepted `end()` for scheduler job 501 and answered `cancelling 501` (first-hand: its "

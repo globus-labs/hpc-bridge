@@ -151,16 +151,20 @@ class NearEnd:
 class Answer:
     """What came back of one task. `key`: the task the output itself names, where it does. `reports`: the rows that ran.
     `unstarted`: the rows it never started, which go back to the backlog unrun; `near_end`: since their block was too
-    near its end for them. `refused`: it reached a block it was not sent to and ran nothing. `error`: the service's own
-    word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a task that is one
-    row's command gave, as (exit code, stdout, stderr). `pause`: what the answer means for admission, once its rows
-    are settled."""
+    near its end for them. `refused`: it reached a block it was not sent to and ran nothing; `refusal_job`: that block's
+    job, where it said one; `refusal_why`: why the block it was sent to is gone, where the refusal shows that. `error`:
+    the service's own word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a
+    task that is one row's command gave, as (exit code, stdout, stderr). `pause`: what the answer means for admission,
+    once its rows are settled. All a backend has to `learn` from it is in it, so an answer read twice, or beside
+    others, says the same."""
 
     key: str | None = None
     reports: list[TaskReport] = field(default_factory=list)
     unstarted: list[int] = field(default_factory=list)
     near_end: NearEnd | None = None
     refused: str | None = None
+    refusal_job: str | None = None
+    refusal_why: str | None = None
     error: str | None = None
     lost: bool = False
     shell: tuple[int | None, str, str] | None = None
@@ -367,14 +371,17 @@ class RowBackend(Protocol):
         ...
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
-        """What a task's answer says of the slice: its job, its workers, its walltime left."""
+        """What a task's answer says of the slice: its job, its workers, its walltime left. Told again where the ledger
+        was busy, so telling it twice changes nothing."""
         ...
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
                       recorded: Callable[[], frozenset[str]]) -> Recovered | None:
-        """Tasks this process holds no handle for: by the service's ids (`known`: id -> key), then those in the queue's
-        task `groups` whose id is not `recorded` — asked once the groups are listed, since a call of the user's may
-        record one meanwhile. Only reads. None: it had nothing to look with, and asked nothing."""
+        """Tasks this process holds no handle for. `known`: by the service's ids (id -> key). With none, those the
+        record names nowhere: every task of the queue whose id is not `recorded`, in its task `groups` where the slice
+        has any, else wherever it keeps them. (`recorded` is asked once they are listed: a call of the user's may
+        record one meanwhile.) A slice with groups, and none on the record, has nowhere to look: not `complete`. Only
+        reads. None: it had nothing to look with, and asked nothing."""
         ...
 
     def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
@@ -392,8 +399,9 @@ class RowBackend(Protocol):
         return None
 
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
-        """The background loop's alone, since it may take minutes: bring the slice to where rows can run (check a block
-        that is starting)."""
+        """The background loop's alone, since it may take minutes, and only while the record admits rows (for a pool:
+        and one waits, so that opening a campaign starts nothing): bring the slice to where they can run (check a
+        block that is starting, start a server on its nodes). None: go on; `room` says whether it is up yet."""
         ...
 
     async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
@@ -440,6 +448,9 @@ class PoolBackend(RowBackend, Protocol):
     # scheduler): the campaign is `draining` until its deadline, never `down`
     proves_end: ClassVar[bool]
     starter: ClassVar[str]   # what starts its blocks, as the answers name it
+    # how long after the last send a task may still be on its way to the slice, and start a block there again: an abort
+    # is `down` only past it. 0: a task is there once `send` returned
+    SEND_GRACE_S: ClassVar[float] = 0.0
 
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         """Whether a pool can run here at all (the endpoint's template was read and carries a pool's keys)."""

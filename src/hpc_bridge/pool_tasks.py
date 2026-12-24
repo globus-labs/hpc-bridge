@@ -52,6 +52,9 @@ class PoolTasks(RowBackend):
     planned."""
 
     starter: ClassVar[str] = "user endpoint"
+    # the SDK's submitter thread sends after the submit returned, and a stray submit revived a user endpoint and a block
+    # in ~18 s (spike S5)
+    SEND_GRACE_S: ClassVar[float] = 60.0
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
@@ -112,6 +115,8 @@ class PoolTasks(RowBackend):
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
                       recorded: Callable[[], frozenset[str]]) -> Recovered | None:
+        if not known and not groups:   # its server died before the service named a group: nowhere to look
+            return Recovered()
         who = f"campaign {q.id}"
         client = globus_tasks.reading_client(app, self._runner(app), who)
         if client is None:
@@ -156,9 +161,9 @@ class PoolTasks(RowBackend):
             globus_tasks.close_all(self.old_runners)
 
     def close(self) -> None:
+        globus_tasks.close_all(self.old_runners)
         if self.runner is not None:
             self.runner.close()
-        globus_tasks.close_all(self.old_runners)
 
     # ---- how it is said ----
 

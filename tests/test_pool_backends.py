@@ -86,6 +86,12 @@ def test_only_the_pool_over_ssh_proves_its_end():
     assert ParslPool.name != MepPool.name
 
 
+def test_only_a_pool_whose_sends_go_out_later_waits_for_them():
+    """The SDK sends after the submit returned, so a stray task can start either pool again within ~18 s (S5); a
+    backend that says nothing has no such send."""
+    assert PoolBackend.SEND_GRACE_S == 0.0 and ParslPool.SEND_GRACE_S == MepPool.SEND_GRACE_S == 60.0
+
+
 def test_what_an_end_did_is_the_pool_s_to_say():
     """RATCHET. The queue asks the pool what its end did (`ended_words`) and what frees a row of unknown fate: it names
     no user endpoint, signal, pid file or log itself, since a pool of another kind has none."""

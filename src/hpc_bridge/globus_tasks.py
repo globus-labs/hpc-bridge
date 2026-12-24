@@ -73,8 +73,8 @@ async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], gro
                   names_its_rows: Callable[[Answer], bool]) -> Recovered:
     """The tasks `known` by the service's id (id -> key), then those in the task `groups` whose id is not
     `recorded`, each as its backend's `read` puts it. Only reads. A pull by id that failed says nothing (the next pass
-    tries again). A group that could not be read leaves the answer not `complete`: what is missing from the rest proves
-    nothing."""
+    tries again). A group that could not be read, or whose tasks could not, leaves the answer not `complete`: what is
+    missing from the rest proves nothing."""
     out = Recovered()
     if known:
         try:
@@ -94,7 +94,11 @@ async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], gro
         return out
     told = recorded()   # as the record stands now: a call of the user's may have noted an id while they were listed
     strays = [i for i in ids if i not in told]
-    got = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
+    try:
+        got = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
+    except Exception as exc:  # noqa: BLE001 - as an unread group: nothing is decided, and the next pass tries again
+        print(f"hpc-bridge: {who}: the task group's results could not be read ({exc})", file=sys.stderr)
+        return out
     for tid, r in got.items():
         if r.state == "pending":
             out.pending = True

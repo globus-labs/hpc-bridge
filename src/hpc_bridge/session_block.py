@@ -176,9 +176,6 @@ class SessionBlock:
     # after the confirmed one went (the wrong-block guard's job)
     switched_left: list[tuple[str | None, float | None]] = field(default_factory=list)
     relaunched: list[str] = field(default_factory=list)
-    # the last task that refused to run on a block it was not sent to, until `learn` notes it: (that block's job, why
-    # the confirmed block is gone, None when the refusal does not say so)
-    refusal: tuple[str | None, str | None] = (None, None)
     marker_future: Any = None          # a MEP abort's marker task, while it is out: never a second one
     marker_written: bool = False       # …and once it wrote the marker, none again
 
@@ -483,8 +480,7 @@ class SessionBlock:
             rep = row_engine.parse_result(out)
             return Answer(reports=[rep] if rep is not None else [], shell=shell)
         # it reached ANOTHER block than the one it went out on and ran nothing
-        answer = Answer(refused="refused on a replacement block", shell=shell)
-        self.refusal = (wrong.job, None)   # noted (`learn`) once the queue has settled the row
+        answer = Answer(refused="refused on a replacement block", refusal_job=wrong.job, shell=shell)
         rt = app.shapes.get("compute")
         if not warmth._same_block(rt, on.block if on is not None else None):
             # it went out on an earlier block — one a reap, a rejection or a switch has replaced since — or on one not
@@ -495,7 +491,7 @@ class SessionBlock:
         job = "job " + wrong.job if wrong.job else "a job hpc-bridge cannot read"
         why = (f"the confirmed block (job {self.block_job or '?'}) is gone: a task of {self.batch_id} reached another "
                f"block ({job}) and refused to run there")
-        self.refusal = (wrong.job, why)
+        answer.refusal_why = why
         answer.pause = Pause(f"the block was reaped — {why}")
         return answer
 
@@ -515,7 +511,7 @@ class SessionBlock:
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
         if answer.refused is not None:
-            self._learn_refusal(app)
+            self._learn_refusal(app, answer.refusal_job, answer.refusal_why)
             return
         for rep in answer.reports:
             if rep.remaining_s is not None:
@@ -535,22 +531,24 @@ class SessionBlock:
         if answer.reports and warmth._same_block(rt, sent.note.block if sent is not None else None):
             rt.block.warm_confirmed_at = time.monotonic()   # a worker of the block it went out on answered: liveness
 
-    def _learn_refusal(self, app: AppCtx) -> None:
-        """What a task's refusal to run on another block says of the confirmed one, once its row is settled: marking the
-        block retires its config in the ledger, which raises while the ledger is busy."""
-        (job, why), self.refusal = self.refusal, (None, None)
+    def _learn_refusal(self, app: AppCtx, job: str | None, why: str | None) -> None:
+        """What a task's refusal to run on another block (its `job`) says of the confirmed one (`why` it is gone), once
+        its row is settled: marking the block retires its config in the ledger, which raises while the ledger is busy.
+        The next pass reads the answer again then."""
         if job and job not in self.relaunched and job != self.block_job:
-            self.relaunched.append(job)
             ledger_session.ledger_of(app).add_block_seen(self.batch_id, job)
+            self.relaunched.append(job)
         if why is None:
             return
+        live_work.retire_all(app, self.rt, why)   # first: the block marked gone, `read` would not know it again
         rt = app.shapes.get("compute")
         if rt is not None and rt is self.rt and rt.reap.why is None:
             warmth._mark_reaped(app, rt, why, warmth._release_bound(app, "compute", rt), kicked=True)
-        live_work.retire_all(app, self.rt, why)
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
                       recorded: Callable[[], frozenset[str]]) -> Recovered | None:
+        if not known and not groups:   # its server died before the service named a group: nowhere to look
+            return Recovered()
         client = globus_tasks.lookup_client(app, self.runner)
         if client is None:
             return None
@@ -926,6 +924,7 @@ class SessionBlock:
         return out
 
     def close(self) -> None:
+        globus_tasks.close_all(self.old_runners)
         if self.runner is not None:
             self.runner.close()
 

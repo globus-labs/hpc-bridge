@@ -6,6 +6,7 @@ import ast
 import asyncio
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
@@ -126,25 +127,36 @@ async def test_a_refusal_says_so_and_ends_only_the_block_the_task_went_out_on():
     assert unknown.refused and unknown.pause is None and not unknown.reports and rt.reap.why is None
     mine = block.read(app, q, sent, refusal)
     assert mine.refused and mine.pause is not None and not mine.reports and rt.reap.why is None
+    # what a refusal says is its own answer's: others read before the queue has settled this one take nothing from it
+    other = q.sent["1.1"]
+    second = block.read(app, q, other, _Res(86, "", f"HPCB_WRONG_BLOCK {other.note.guard.nonce} 103\n"))
+    block.learn(app, q, None, block.read(app, q, None, refusal))
+    assert rt.reap.why is None and block.relaunched == []
     block.learn(app, q, sent, mine)              # the queue has settled the row: only now is the block marked gone
-    assert rt.reap.why is not None and block.relaunched == ["102"]
+    assert rt.reap.why is not None and "job 102" in rt.reap.why and block.relaunched == ["102"]
+    block.learn(app, q, other, second)
+    assert block.relaunched == ["102", "103"]
 
 
 async def test_a_refused_row_is_settled_before_its_block_is_marked_gone(monkeypatch):
     """Marking the block retires its config in the ledger, which raises while the ledger is busy: the row that was
-    refused must not be left out by it."""
-    app, _rt, _runner, q, _block = await _up()
+    refused must not be left out by it, and the next pass retires the config."""
+    app, _rt, _runner, q, block = await _up()
 
     def busy(*_a):
         raise LedgerBusy("busy")
 
-    monkeypatch.setattr(live_work, "retire_all", busy)
-    sent = q.sent["0.1"]
+    sent, led = q.sent["0.1"], ledger_session.ledger_of(app)
     sent.handle.finish(_Res(86, "", f"HPCB_WRONG_BLOCK {sent.note.guard.nonce} 102\n"))
-    with pytest.raises(LedgerBusy):
-        await work_queue.tick(app, q.id)
-    row = ledger_session.ledger_of(app).task(q.id, 0)
-    assert row["state"] == "backlog" and "0.1" not in q.sent
+    with monkeypatch.context() as m:
+        m.setattr(live_work, "retire_all", busy)
+        with pytest.raises(LedgerBusy):
+            await work_queue.tick(app, q.id)
+    assert led.task(q.id, 0)["state"] == "backlog" and not led.retired("fake-eid", block.config_hash())
+    await work_queue.tick(app, q.id)
+    row = led.task(q.id, 0)
+    assert (row["state"], row["attempt"]) == ("backlog", 1) and "0.1" not in q.sent
+    assert led.retired("fake-eid", block.config_hash()) and "reaped" in led.batch(q.id)["pause_reason"]
 
 
 async def test_only_a_result_of_this_block_is_proof_of_life_for_it():
@@ -205,9 +217,11 @@ async def test_closing_it_closes_its_runner_and_stops_nothing():
     _app, _rt, runner, q, block = await _up()
     closed: list[str] = []
     runner.close = lambda: closed.append("runner")
+    block.old_runners.append(SimpleNamespace(close=lambda: closed.append("an earlier config's")))
     out = dict(q.sent)
     block.close()
-    assert closed == ["runner"] and q.sent == out                               # the rows' tasks go on without us
+    assert sorted(closed) == ["an earlier config's", "runner"] and not block.old_runners
+    assert q.sent == out                                                        # the rows' tasks go on without us
     SessionBlock("batch-000000000001", None).close()                            # it never had one
 
 
