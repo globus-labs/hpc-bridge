@@ -1020,6 +1020,44 @@ def test_a_filter_of_the_output_that_ends_just_after_its_command_is_waited_for(t
     assert (tmp_path / "job" / "r").read_text() == "WORDS\n" and got["result"] == _says(tmp_path / "job" / "r")
 
 
+def test_an_answer_has_what_a_filter_was_still_writing_when_its_command_ended(tmp_path, monkeypatch):
+    """A session's output passes a `tee` that bash does not wait for where the command calls `exit` itself: the answer
+    came with the exit code and none of the output."""
+    monkeypatch.setattr(cp, "RESULT_SETTLE_S", 20.0)
+    n = _node(tmp_path)
+    got = _done(n, n.act("run", {"session": "s1", "command": "exec > >(sleep 0.5; tr a-z A-Z); echo words; exit 137"})
+                ["ticket"])
+    assert (got["state"], got["rc"], got["tail"]) == ("exited", 137, "WORDS\n")
+
+
+@pytest.mark.skipif(not shutil.which("timeout"), reason="no `timeout` here")
+@pytest.mark.parametrize("result", [None, "r"])
+def test_an_answer_has_what_a_filter_in_a_group_of_its_own_was_still_writing(tmp_path, monkeypatch, result):
+    """A billed command runs under `timeout`, which takes a process group of its own: nothing was left in the
+    command's, and the output its `tee` still held was not in the answer, nor in the file kept of it."""
+    monkeypatch.setattr(cp, "RESULT_SETTLE_S", 20.0)
+    n = _node(tmp_path)
+    command = "timeout 60 bash -c 'exec > >(sleep 0.5; tr a-z A-Z); echo words; exit 137'"
+    got = _done(n, _asked(n, command, result)["ticket"])
+    assert (got["state"], got["rc"], got["tail"]) == ("exited", 137, "WORDS\n")
+    assert result is None or (tmp_path / "job" / "r").read_text() == "WORDS\n"
+
+
+def test_what_a_command_left_running_holds_its_answer_once_and_not_for_long(tmp_path, monkeypatch):
+    """What it left has RESULT_SETTLE_S from the command's end, not from each question about it."""
+    monkeypatch.setattr(cp, "RESULT_SETTLE_S", 3.0)
+    n = _node(tmp_path)
+    try:
+        ticket = n.act("run", {"session": "s1", "command": "sleep 60 & echo now"})["ticket"]
+        began = time.monotonic()
+        first = _done(n, ticket)
+        assert (first["rc"], first["tail"]) == (0, "now\n") and 3.0 <= time.monotonic() - began < 30
+        began = time.monotonic()
+        assert _done(n, ticket)["tail"] == "now\n" and time.monotonic() - began < 2.5
+    finally:
+        n.stop_now()
+
+
 @pytest.mark.parametrize(("command", "error"), [
     ("rm -rf out", "ENOENT"), ("rm -rf out; ln -s ../away out", "outside"), ("echo mine > out/r", "exists")])
 def test_what_the_command_did_to_its_files_place_is_seen(tmp_path, command, error):

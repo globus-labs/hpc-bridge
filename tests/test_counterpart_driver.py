@@ -849,11 +849,13 @@ async def test_a_block_with_nothing_to_do_ends_itself_and_the_next_call_asks_aga
     await _sh(w, "echo one")
     row = _row(w)
     lead = next(iter(w.exchange.nodes.values()))
-    for _ in range(6):   # a look that cannot read one of the machine's processes (one just starting, on Linux) takes
-        w.clock.advance(warmth._idle_window(w.app) + 60)   # the node for busy, and its idle time runs again
+    end = time.monotonic() + 30
+    while time.monotonic() < end:   # a look that cannot read one of the machine's processes (one just starting, on
+        w.clock.advance(warmth._idle_window(w.app) + 60)   # Linux) takes the node for busy, and its idle time runs again
         w.exchange.tick()
         if lead.stopped:
             break
+        await asyncio.sleep(0.2)
     assert lead.stopped
     lead._record()   # as the program does once it has stopped for idleness
     assert w.sched.job(row["native_id"])["state"] == "COMPLETED"

@@ -101,7 +101,7 @@ SESSIONS_SAID = 64        # `status` names this many of the sessions with nothin
 RESULT_MAX_BYTES = 4_000_000   # a command's output kept in a file (`result`) is its last this many bytes, a stream
 RESULT_NAME_BYTES = 250   # the file's name, at most (a filesystem's 255, less `.err`)
 RESULT_DEPTH = 64         # …and the directories its path may name
-RESULT_SETTLE_S = 1.0     # what a command left in its process group is waited for this long before the file is written
+RESULT_SETTLE_S = 1.0     # what an ended command left running may still write its output for this long (`settled`)
 IDLE_CANCEL_S = 60.0      # and its job, if it is still there this long after it stopped, is cancelled (> SHUTDOWN_S)
 WORK_MARKER = "HPCB_SWARM_WORK"   # every command runs with it: "<counterpart id>/<session>"
 SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a session id: a plain name (run_shell's own rule)
@@ -192,6 +192,7 @@ class _Command:
         if not self.keep:
             self.over.set()
         self.killed = False
+        self.ended: float | None = None   # when it was first seen over (`settled`)
         self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
         self.looked: float | None = None   # when its group's processes were last read, after its own end (`live`)
 
@@ -212,6 +213,17 @@ class _Command:
                     self.looked = now
                     self.gone = _all_over(proc, self.proc.pid)
         return not self.gone
+
+    def settled(self) -> bool:
+        """Whether nothing it left runs any more, once it is over: in its process group, or in its session (the one it
+        was started in: `timeout` takes a group of its own). Waits for that, at most RESULT_SETTLE_S from its end. A
+        session's output passes a `tee`, which bash does not wait for where the command calls `exit` itself: it writes
+        the last of the output just after the exit code is there."""
+        if self.ended is None:
+            self.ended = time.monotonic()
+        while (left := self.live() or _in_session(self.proc.pid)) and time.monotonic() < self.ended + RESULT_SETTLE_S:
+            time.sleep(0.02)
+        return not left
 
 
 class Scan(NamedTuple):
@@ -254,6 +266,21 @@ def _all_over(proc: str, group: int) -> bool:
         return bool(first) and ended() == first
     except (OSError, ValueError, IndexError):
         return False
+
+
+def _in_session(sid: int, proc: str = "/proc") -> bool:
+    """Whether a process of the session `sid` still runs. Not known (no /proc) is False."""
+    try:
+        pids = [int(p) for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            if os.getsid(pid) == sid and ((stat := _stat(proc, pid))[0] not in "ZX" or int(stat[17]) > 1):
+                return True
+        except (OSError, ValueError, IndexError):   # gone since the listing
+            continue
+    return False
 
 
 def make_dirs(path: str) -> None:
@@ -522,14 +549,11 @@ class Node:
 
     @staticmethod
     def _keep(c: _Command) -> None:
-        """The command's full output kept where its `run` asked, once it has ended (a killed one's so far). What it left
-        in its process group — a filter its output goes through, which ends just after it — has RESULT_SETTLE_S to end
-        too; past that the file is written all the same and marked `open`: they may still write to the output. A thread
-        of its own: it blocks on the command, then on the shared filesystem."""
+        """The command's full output kept where its `run` asked, once it has ended (a killed one's so far). Where what
+        it left running has not ended either (`settled`), the file is written all the same and marked `open`: it may
+        still write to the output. A thread of its own: it blocks on the command, then on the shared filesystem."""
         c.proc.wait()
-        end = time.monotonic() + RESULT_SETTLE_S
-        while (left := c.live()) and time.monotonic() < end:
-            time.sleep(0.05)
+        left = not c.settled()
         for k, (src, place) in c.keep.items():
             try:
                 said = keep_output(src, place.real)
@@ -578,7 +602,8 @@ class Node:
 
     def _poll(self, ticket: str, wait_s: float) -> dict[str, Any]:
         """A command's state, waiting up to `wait_s` for its exit — the wait, read and count OUTSIDE the lock. One
-        whose output is kept in a file (`result`) runs until the file is written, or could not be."""
+        whose output is kept in a file (`result`) runs until the file is written, or could not be. One that has ended
+        is answered with the last of its output: RESULT_SETTLE_S past `wait_s` at most (`settled`)."""
         with self._lock:
             c = self.commands.get(str(ticket))
         if c is None:
@@ -587,8 +612,10 @@ class Node:
         try:
             c.proc.wait(timeout=max(0.0, end - time.monotonic()))
         except subprocess.TimeoutExpired:
-            pass
-        over = c.over.wait(max(0.0, end - time.monotonic()))
+            over = False
+        else:
+            c.settled()
+            over = c.over.wait(max(0.0, end - time.monotonic()))
         with self._lock:
             rc = c.proc.poll() if over else None
             state = "running" if rc is None else ("killed" if c.killed else "exited")
