@@ -2883,9 +2883,10 @@ async def test_a_row_cut_by_its_block_s_cancel_is_lost_and_never_failed(w, tmp_p
 
 @pytest.mark.slow
 @rowed
-async def test_a_row_that_a_signal_ended_on_a_block_that_goes_on_has_failed(w, monkeypatch):
+async def test_a_row_that_a_signal_ended_on_a_block_that_goes_on_has_failed(w, tmp_path, monkeypatch):
     """Its node says nothing of an end, once it has answered: its first two answers to that are lost."""
-    await _up(w)
+    got, go = await _held(w, tmp_path, 1, more=1)
+    [key] = _asked_to_run(w)
     real, lost = node_job.status, [2]
 
     async def status(*a, **kw):
@@ -2895,12 +2896,12 @@ async def test_a_row_that_a_signal_ended_on_a_block_that_goes_on_has_failed(w, m
         return await real(*a, **kw)
 
     monkeypatch.setattr(node_job, "status", status)
-    got = await _batch(w, "test {x} = 0 && kill -TERM -$(ps -o pgid= -p $PPID | tr -d ' '); "
-                       "sleep 0.2; echo out-{x}", 2, cores=1, concurrency=1)
+    await node_job.signal(w.app, w.app.shapes["compute"].block.driver.agent, key, "TERM")
+    got = await _until(w, got.batch_id, lambda got: got.counts.failed == 1)
+    assert (got.results[0].state, got.results[0].exit_code, lost) == ("failed", 143, [0]), got
+    go.touch()
     got = await _until(w, got.batch_id)
-    assert (_states(got), got.results[1].tail.strip()) == (["failed", "done"], "out-1"), got
-    assert got.results[0].exit_code in (143, 124), got     # (124: `timeout` of Ubuntu 26.04 says so of a TERM too)
-    assert lost == [0]
+    assert _states(got) == ["failed", "done"], got
 
 
 @pytest.mark.slow
