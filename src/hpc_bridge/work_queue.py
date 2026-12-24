@@ -311,13 +311,14 @@ def _live(app: AppCtx, camp: dict[str, Any]) -> Queue:
     if there is None:
         q = Queue(cid, backends.for_campaign(app, camp))
     else:
-        q = there.campaigns[cid]
+        held: Queue = there.campaigns[cid]
         if _elsewhere(app, camp) is not None:
-            return q
+            return held
         del there.campaigns[cid]
-        if q.loop is not None:
-            q.loop.cancel()
-            q.loop = None
+        if held.loop is not None:
+            held.loop.cancel()
+            held.loop = None
+        q = held
     app.campaigns[cid] = q
     return q
 
