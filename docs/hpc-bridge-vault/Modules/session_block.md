@@ -5,7 +5,7 @@
 
 ## What it is
 
-A batch's rows are one task each (`chunks` is False), on the block the user confirmed: no new spend semantics. A block that ends, a reap or a stop pauses the batch. `stop_endpoint` ends the block, never this module, which cancels only a pilot nobody confirmed (`_release_old_uep`). `for_batch` builds one, and on a resume carries over what the last one knew of earlier blocks.
+A batch's rows are one task each, on the block the user confirmed: no new spend semantics. A block that ends, a reap or a stop pauses the batch. `stop_endpoint` ends the block, never this module, which cancels only a pilot nobody confirmed (`_release_old_uep`). `for_batch` builds one, and on a resume carries over what the last one knew of earlier blocks.
 
 ## How it works
 
