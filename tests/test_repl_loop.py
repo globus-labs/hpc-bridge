@@ -40,7 +40,7 @@ from tests.test_batch_phase2a import _app as _batch_app
 async def test_20_a_failed_campaign_pass_is_reported_on_stderr_never_stdout(tmp_path: Path, monkeypatch, capsys):
     app = _batch_app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
 
-    async def unreachable(app, cid):
+    async def unreachable(app, cid, **kw):
         raise RuntimeError("service unreachable")
 
     monkeypatch.setattr(work_queue, "tick", unreachable)
