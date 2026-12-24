@@ -280,15 +280,16 @@ def _linked(app: AppCtx) -> set[str]:
         return set()
 
 
-def settle_released(app: AppCtx, endpoint_id: str, *, queued: bool) -> bool:
+def settle_released(app: AppCtx, endpoint_id: str, *, asked: int, queued: bool) -> bool:
     """A teardown's release is confirmed: nothing is left on `endpoint_id`, and its login node still answers. The rows
     of the blocks there are settled (`_settle`) — `queued`: less that no block came of one, while a check of ours still
-    there may start it. True: the accounting is still to say what a job there billed — a block's no worker had answered
-    on, or one started in a block's place, known only now."""
+    there may start it. `asked`: `AppCtx.blocks_asked` before that release began (`cost.all_gone`). True: the accounting
+    is still to say what a job there billed — a block's no worker had answered on, or one started in a block's place,
+    known only now."""
     unnamed = {rid for rid, c in app.block_clocks.items()
                if c.endpoint_id == endpoint_id and not c.settled and not c.seen}
     before = _linked(app)
-    cost.all_gone(app, endpoint_id, queued=queued)
+    cost.all_gone(app, endpoint_id, asked=asked, queued=queued)
     write_clocks(app)
     after = _linked(app)
     return bool(after - before or after & unnamed)

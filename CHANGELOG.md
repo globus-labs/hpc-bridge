@@ -317,6 +317,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A yes to a new block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
+  teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
+  ran on, with nothing left that could release it. Call `teardown_endpoint` again to see it end; a teardown that fails,
+  or stops to ask for a one-time code, takes a yes again.
 - **A yes no longer reopens a batch that ended while it was handled** (Stage 9). `run_batch(batch_id=…,
   confirm_spend=True)` checks the block first; a drained batch whose last rows came back in that time was put back to
   `admitting` with nothing left to run. It now answers that the batch is over. The same for a campaign's batch.

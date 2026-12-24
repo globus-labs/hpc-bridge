@@ -435,7 +435,8 @@ REBINDING: contextvars.ContextVar[Rebind | None] = contextvars.ContextVar("hpcb_
 # This tool call's own entry in the guard: a nested entry of the same call never counts again.
 COUNTED: contextvars.ContextVar[object | None] = contextvars.ContextVar("hpcb_counted", default=None)
 
-# The reason of a busy answer the re-bind guard gave (`CallInFlight`, `rebind_guard`).
+# The reason of a busy answer: the re-bind guard's (`CallInFlight`, `rebind_guard`), or that of a yes to a new block
+# beside a teardown that runs on in the background (`bring_up`).
 CALL_IN_FLIGHT = "call_in_flight"
 
 

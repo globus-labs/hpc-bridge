@@ -411,6 +411,19 @@ def _check_yes(app: AppCtx, rt: ShapeRuntime, asked: _Asked, yes: _Yes) -> None:
         raise _YesUnreserved
 
 
+def _beside_a_teardown(app: AppCtx, shape: str) -> EndpointStatus:
+    """The answer to a yes to a new block while a teardown runs on in the background (`AppCtx.teardown_task`): `busy`,
+    and nothing is set or started. A block started now would be on an endpoint that is being removed: that teardown's
+    release may have looked for its blocks already, and once the endpoint is gone no call could release this one.
+    Callers hold app.lock, under which a teardown is claimed too: from its claim to its end no yes is recorded."""
+    return calls._set_nothing(EndpointStatus(
+        status="busy", reason=sched_channel.CALL_IN_FLIGHT, block_state=calls._standing_block(app, shape),
+        endpoint_id=app.state.endpoint_id,
+        notice=("Nothing was started: a teardown of this endpoint is still running, and would leave a block started "
+                "now with nothing to release it. Call teardown_endpoint again: it answers when the teardown has ended. "
+                "Once it says `down`, this call needs connect_facility first.")))
+
+
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
@@ -492,6 +505,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         rt = _shape_runtime(app, shape)
         if confirm_spend and shape == DEFAULT_SHAPE:
             _check_yes(app, rt, asked, yes)
+            if not asked.confirmed_already and app.teardown_task is not None and not app.teardown_task.done():
+                return _beside_a_teardown(app, shape)
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied

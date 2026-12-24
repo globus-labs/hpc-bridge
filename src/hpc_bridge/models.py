@@ -932,7 +932,7 @@ class EndpointStatus(_OmitsNullReason):
     # running (its tool, age and the most it can still block named: call again when it ends); or a block's admission
     # while a connect_facility or a teardown of its facility is under way or waiting, a stop while one is under way
     # (made again once it has run, the call states the block's terms as they are then; a stop after a teardown answers
-    # down) (sched_channel.rebind_guard).
+    # down) (sched_channel.rebind_guard); or a yes to a new block while a teardown that answered tearing_down runs on.
     status: Literal["up", "provisioning", "down", "needs_confirmation", "needs_account", "draining", "tearing_down",
                     "refused", "busy"]
     reason: str | None = None   # omitted when None (_OmitsNullReason)
