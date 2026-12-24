@@ -805,6 +805,33 @@ async def test_an_abort_the_ledger_was_too_busy_for_is_finished_by_the_next_step
     assert app.ledger.batch(b.batch_id)["state"] == "cancelled" and not app.ledger.counts(b.batch_id)["backlog"]
 
 
+@pytest.mark.parametrize("write, by_clock", [("update_batch", False), ("cancel_backlog", False), ("retire", True)])
+async def test_an_abort_cut_off_with_nothing_out_ends_its_batches_as_cancelled(world, monkeypatch, write, by_clock):  # noqa: F811
+    """None of its rows is out, so whatever looks next could take the batch for finished, or (a pool whose blocks
+    nothing here can read) close the campaign by its deadline, before the abort's own steps are done."""
+    from hpc_bridge import ledger, work_queue
+
+    app = world.app
+    c, b = await _with_rows(world, 10)
+    await work_queue.cancel_campaign(app, c.campaign_id, "drain")
+    _pool_runners(world, c.token)[0].run_queued(world)
+    await work_queue.tick(app, c.campaign_id)
+    assert not app.ledger.campaign_holding(c.campaign_id) and app.ledger.counts(b.batch_id)["backlog"]
+    with monkeypatch.context() as m:
+        _busy(m, write)
+        with pytest.raises(ledger.LedgerBusy):
+            await work_queue.cancel_campaign(app, c.campaign_id, "abort")
+    if by_clock:
+        later = time.time() + 25 * 3600
+        batch_clock(monkeypatch, lambda: later)
+        monkeypatch.setattr(type(app.campaigns[c.campaign_id].backend), "over_by_clock", lambda *_a: True)
+    await work_queue.tick(app, c.campaign_id)
+    camp = app.ledger.campaign(c.campaign_id)
+    assert camp["state"] == ("closed" if by_clock else "aborting") and camp["abort_at"], camp
+    assert app.ledger.batch(b.batch_id)["state"] == "cancelled" and not app.ledger.counts(b.batch_id)["backlog"]
+    assert app.ledger.retired(camp["endpoint_id"], camp["uec_hash"])
+
+
 @pytest.mark.parametrize("write", ["update_job", "event"])
 async def test_a_close_the_ledger_was_too_busy_for_leaves_nothing_open(world, monkeypatch, write):  # noqa: F811
     from hpc_bridge import ledger, work_queue

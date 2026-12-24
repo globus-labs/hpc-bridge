@@ -552,8 +552,9 @@ def _refresh_campaign(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
     if camp["state"] in ("open", "paused") and _now() >= float(camp["deadline"]) and camp.get("pause_reason") != \
             "deadline":
         camp = _set_campaign_state(app, camp, "deadline", reason="deadline")
-        if camp["state"] == "aborting":
-            _begin_abort(app, camp)
+    if camp["state"] == "aborting" and not camp.get("abort_at"):   # just now, or its first steps were cut off
+        _begin_abort(app, camp)
+        camp = led.campaign(camp["id"]) or camp
     if (camp["state"] in ("paused", "aborting") and _now() >= float(camp["deadline"])
             and _pool(app, camp).over_by_clock(app, camp) and not led.campaign_holding(camp["id"])):
         camp = _set_campaign_state(app, camp, "settled", reason="deadline")   # its blocks unreadable: the clock
@@ -3395,9 +3396,9 @@ def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
         _done_with(q)   # what is not handed to the service yet is never sent; the grace covers a send in flight
     dropped = 0
     for b in led.campaign_batches(camp["id"]):
-        dropped += led.cancel_backlog(b["id"])
-        if b["state"] not in ("done", "cancelled"):
+        if b["state"] not in ("done", "cancelled"):   # first: with no backlog and nothing out it would read as `done`
             led.update_batch(b["id"], state="cancelled", cancel_requested="abort")
+        dropped += led.cancel_backlog(b["id"])
     led.update_campaign(camp["id"], abort_at=_now())
     return dropped
 
