@@ -34,6 +34,8 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+NOT_WITH_COUNTERPART_POOL = ("it proves a guard of the pool's own user endpoint, and a pool of scheduler jobs has none: "
+                             "no template to be stale")
 KIND = "regression"
 SUMMARY = ("batch phase 3a: an endpoint whose template predates pools is refused a campaign by name, with the fix; "
            "nothing recorded or started")

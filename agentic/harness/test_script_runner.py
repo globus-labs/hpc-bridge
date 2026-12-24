@@ -311,6 +311,30 @@ def test_run_smoke_refuses_the_cell_off_the_fake_cluster_before_any_tap_or_launc
     assert "run " not in calls and "exec " not in calls and not list((root / "agentic" / "runs").iterdir())
 
 
+def test_run_smoke_refuses_a_counterpart_flag_s_cell_where_there_is_no_exchange(tmp_path):
+    r, calls, _root = _smoke(tmp_path, "campaign_pool_scale_out", HPCB_OPERATOR="script", HPCB_TARGET="fake",
+                             HPCB_FAKE_PROFILE="default", HPCB_COUNTERPART_POOL="1")
+    assert r.returncode == 1 and "REQUIRES exchange='academy'" in r.stdout and "run " not in calls
+
+
+@pytest.mark.slow
+def test_run_smoke_hands_the_counterpart_flags_to_the_jail_when_the_run_sets_them(tmp_path):
+    kw = {"HPCB_OPERATOR": "script", "HPCB_TARGET": "fake"}
+
+    def jail(name, scenario, profile, **extra):
+        (tmp_path / name).mkdir()
+        r, calls, _root = _smoke(tmp_path / name, scenario, HPCB_FAKE_PROFILE=profile, **kw, **extra)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return next(ln for ln in calls.splitlines() if ln.startswith("run ") and ln.endswith("--operator script"))
+
+    assert "HPCB_COUNTERPART" not in jail("off", "campaign_pool_scale_out", "stewards")
+    on = jail("on", "campaign_pool_scale_out", "stewards_pbs", HPCB_COUNTERPART_POOL="1")   # PBS with the flag alone
+    assert "-e HPCB_COUNTERPART_POOL" in on and "HPCB_COUNTERPART_REPL" not in on
+    # a cell that does not apply gets as far as the jail: run.py reports it SKIPPED and writes its bundle
+    assert "-e HPCB_COUNTERPART_POOL" in jail("moot", "campaign_stale_template_refused", "stewards",
+                                              HPCB_COUNTERPART_POOL="1")
+
+
 def test_the_call_timeout_takes_the_form_the_clients_annotation_names():
     # this module postpones its own annotations, so each client's signature is built explicitly: a REAL annotation
     # object (the host's older mcp), the same as TEXT (a module with `from __future__ import annotations`), a float

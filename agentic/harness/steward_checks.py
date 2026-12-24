@@ -94,19 +94,9 @@ LEDGER = {"exit": ("exited", None), "cancel": ("ending", "signal"), "walltime": 
 
 # ---- the cluster this cell runs on (run_smoke.sh's HPCB_TARGET_CAPS) -----------------------------------------------------
 
-def caps() -> dict:
-    try:
-        return json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}")
-    except json.JSONDecodeError:
-        return {}
-
-
-def scheduler() -> str:
-    return "pbs" if str(caps().get("scheduler") or "slurm") == "pbs" else "slurm"
-
-
-def queue() -> str:
-    return str(caps().get("default_partition") or ("workq" if scheduler() == "pbs" else "main"))
+caps = bc.target_caps
+scheduler = bc.target_scheduler
+queue = bc.target_queue
 
 
 def controller() -> str:

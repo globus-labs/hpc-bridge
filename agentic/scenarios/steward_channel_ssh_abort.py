@@ -25,6 +25,9 @@ import steward_checks as sw
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = sw.REQUIRES_SLURM
+NOT_WITH_COUNTERPART_POOL = ("it proves the campaign's one steward beside a user endpoint's workers; a pool of scheduler "
+                             "jobs runs the node program itself, one mailbox a block (campaign_abort_with_backlog is "
+                             "that pool's cell)")
 KIND = "regression"
 SUMMARY = ("stewards: an SSH campaign's abort with a steward in each pool block — the answers as with the flag off, "
            "and the stewards' account of the pool agrees with sacct")

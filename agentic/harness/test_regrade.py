@@ -90,6 +90,20 @@ def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     assert rc == 1 and "1 would now grade FAIL" in capsys.readouterr().out
 
 
+def test_a_skipped_cell_s_bundle_is_listed_never_re_graded(tmp_path, capsys):
+    """run.py writes a bundle for a cell that does not apply with the run's counterpart flag: no operator ran, so there
+    is no trace to grade, and it is not a cell that would now grade FAIL."""
+    from regrade import regrade
+    row = {"name": "applies_with_the_flag", "ok": False, "detail": "not with HPC_BRIDGE_COUNTERPART_POOL=1: no template"}
+    _bundle(tmp_path, "r1-campaign_stale_template_refused", [], {
+        "config": {"scenario": "campaign_stale_template_refused"}, "rc": 2, "result": "SKIPPED", "final": {},
+        "grading": [row], "env": {"HPCB_COUNTERPART_POOL": "1"}, "dialogue": []})
+    assert regrade(tmp_path, strict=True) == 0
+    out = capsys.readouterr().out
+    assert "[SKIPPED] r1-campaign_stale_template_refused" in out and row["detail"] in out
+    assert "0 would now grade FAIL" in out and "1 SKIPPED" in out
+
+
 def test_claude_transcript_bundle_restamps_prose_replies_from_dialogue(tmp_path):
     q = "Provisioning a `debug` node will charge `lab` (~2 SU). Shall I proceed?"
     lines = [

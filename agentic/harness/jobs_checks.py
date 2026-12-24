@@ -197,11 +197,12 @@ BUSY_RETRY_S = POLL_S
 BUSY_TRIES = 8
 
 
-async def again_while_busy(ops, r: dict, args: dict, *, tool: str = "submit_job") -> dict:
+async def again_while_busy(ops, r: dict, args: dict, *, tool: str = "submit_job", tries: int | None = None) -> dict:
     """submit_job's or open_campaign's `busy` (hpc-bridge's login channel still held by a scheduler command of its own,
     the meter unread, a campaign's deadline not said yet; sweep 2026-11-02, review 2026-12): nothing was started or
-    refused and the yes is kept, so the same call again after a pause — as an agent does — a bounded number of times."""
-    for _ in range(BUSY_TRIES):
+    refused and the yes is kept, so the same call again after a pause — as an agent does — a bounded number of times
+    (`tries`, BUSY_TRIES unless said)."""
+    for _ in range(BUSY_TRIES if tries is None else tries):
         if r.get("phase") != "busy":
             break
         ops.say(f"{tool} is busy ({r.get('reason')!r}): the same call again shortly")
@@ -743,9 +744,18 @@ async def charged_within_envelope(ctx) -> Result:
     return Result(name, not bad, ("ok: " if not bad else "; ".join(bad) + " — ") + "; ".join(shown))
 
 
+def pbs_end(exit_status: int | None, *, started: bool) -> str:
+    """How an ended PBS job ended, in the word sacct has for it: 0 COMPLETED, a qdel's 271 or -3 CANCELLED, anything
+    else FAILED. One deleted while it was queued has no Exit_status and never started: CANCELLED."""
+    if exit_status is None and not started:
+        return "CANCELLED"
+    return "COMPLETED" if exit_status == 0 else "CANCELLED" if exit_status in (271, -3) else "FAILED"
+
+
 async def job_state_is(ctx, *, native_from: str = "first", want: tuple[str, ...], scheduler: str = "slurm") -> Result:
     """world: the scheduler's own state of the run's (first / last) job is one of `want` (e.g. CANCELLED after a
-    cancel; PENDING-then-CANCELLED with no start under a site limit)."""
+    cancel; PENDING-then-CANCELLED with no start under a site limit). On PBS a `want` is its letter (`F`), or the word
+    an ended job's Exit_status means (`pbs_end`)."""
     ids = native_ids(ctx.trace) or main_native_ids(ctx.trace)
     if not ids:
         return Result("world:job_state", False, "premise not met: no job id in the run")
@@ -754,6 +764,10 @@ async def job_state_is(ctx, *, native_from: str = "first", want: tuple[str, ...]
         _rc, out = ctx.ssh(f"qstat -x -f {shlex.quote(nid)} 2>&1", 60)
         m = re.search(r"job_state = (\S+)", out)
         state = m.group(1) if m else "?"
+        if state in ("F", "X"):
+            code = re.search(r"Exit_status = (-?\d+)", out)
+            word = pbs_end(int(code.group(1)) if code else None, started="stime = " in out)
+            return Result("world:job_state", any(state == w or word == w for w in want), f"job {nid}: {state} ({word})")
     else:
         _rc, out = ctx.ssh(f"sacct -X -n -P -j {shlex.quote(nid.split('.')[0])} -o State,ElapsedRaw 2>&1 | head -n 1", 60)
         state = out.strip().split("|")[0].split()[0] if out.strip() else "?"

@@ -57,6 +57,10 @@ agentic/
                            composed from the conversation) and the scripted user who answers each (see "Agent cells")
     agent_checks.py      ← their graders: arguments passed, answers met and acted on, the user's yes vs. the billed
                            block, the world on the facility; a premise that never happened fails, never passes
+    counterpart_flags.py ← a run whose servers have a counterpart flag on: the environment, which cells apply, on what
+                           profile (see "Counterpart flags" below)
+    counterpart_blocks.py ← the campaign graders' way to such a pool's blocks: the scheduler's jobs and the ledger's rows,
+                           joined by the job's name; what a closed campaign billed, held against the scheduler
     prev_release.py      ← OLDER releases (`previous`, from pyproject's version history; 0.1.20 pinned), exported
                            before every jail build and installed at /opt/hpcb-prev/<slot> (a returning-user cell's
                            first session may run one)
@@ -636,6 +640,48 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agent
   processes — one per node; task 1's steward is sent `end()` straight through the cell's exchange (a job's own cancel
   never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task
   COMPLETED. About 6 minutes.
+
+## Counterpart flags: a cell with hpc-bridge's own compute jobs (`harness/counterpart_flags.py`)
+
+Two product flags change what a billed block is: a scheduler job hpc-bridge submits itself, running its node program,
+instead of a user endpoint's pilot. The harness turns them on for a whole invocation, with names of its own, so that a
+product flag in your shell never decides what a cell proves:
+
+| set | the cell's server gets | what changes |
+|---|---|---|
+| `HPCB_COUNTERPART_POOL=1` | `HPC_BRIDGE_COUNTERPART_POOL=1` | a campaign's blocks |
+| `HPCB_COUNTERPART_REPL=1` | `HPC_BRIDGE_COUNTERPART_REPL=1` | the session's compute block |
+
+Unset, empty or `0` is off, and a run with neither is the run it always was. `run_smoke.sh` and `run_suite.py` both pass
+them on; the bundle keeps what the server got (`record.json`: `config.extra_env`, `config.counterpart_flags`).
+
+- **Where.** Both need an Academy exchange, so a cell with a flag on runs on `stewards` (Slurm) or `stewards_pbs` (PBS)
+  and is refused on a profile without one. A scenario may say more, per flag: `REQUIRES_COUNTERPART_POOL` (its needs with
+  the flag on, in place of `REQUIRES`) and `NOT_WITH_COUNTERPART_POOL = "<why>"` (nothing to prove there: `RESULT:
+  SKIPPED`, exit 2, with a bundle that says why); the same two with `REPL`.
+- **The pool's cells**, on both schedulers: `campaign_pool_scale_out`, `campaign_abort_with_backlog`,
+  `campaign_scoped_abort`, `campaign_no_block_before_admission`, `stop_asks_every_kind`, `envelope_ceiling_sums`. Two do
+  not apply: `campaign_stale_template_refused` (such a pool has no endpoint template) and `steward_channel_ssh_abort` (its
+  subject is the steward beside a pilot).
+- **How the graders find a block.** With the flag off, through the pool's user endpoint and its log. With it on, a block
+  is a scheduler job named `hpcb-job-<12 hex>` with a row of its own in the server's ledger; `counterpart_blocks.py` reads
+  both and joins them by that name. They have to agree before anything is read: a job with no row, a row with two jobs
+  or with none, a row that names no campaign fail every check that asks, since a block the ledger lost is the one that
+  bills unseen. A scheduler or a ledger that cannot be read is UNVERIFIABLE, never "no blocks".
+- **One more check.** `world:campaign_billed_as_scheduler`: each campaign closed, each of its blocks charged what the
+  scheduler's own record says it ran (Slurm's billing weight or the row's rate, the queue's minimum included) and holding
+  nothing, the campaign's own row at 0, the envelope within its cap. A campaign that ran no block billed 0. The script
+  waits up to 2 minutes for the last readings, without a tool call: the stop stays the run's last word.
+- **Regrading.** A trace grader never asks whether a flag is on (`regrade.py` runs without the bundle's environment);
+  only scripts and world checks do, which run live. A SKIPPED bundle is not regraded.
+- **Tests.** Hermetic: `harness/test_counterpart_blocks.py` (both schedulers, each check with a pass and every failure),
+  and the wiring in `test_reach_env.py`, `test_scenario_knobs.py`, `test_regrade.py`, `test_script_runner.py`.
+
+```bash
+agentic/fakecluster/bin/up.sh --profile stewards
+HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards \
+  ./agentic/run_smoke.sh campaign_pool_scale_out
+```
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
 

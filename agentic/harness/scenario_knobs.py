@@ -11,6 +11,8 @@
                                                    #   else DERIVED: 1 when `compute_ran` is among EXTRA_INVARIANTS
     HPCB_KNOB_WARM_BLOCK_USER=glabs-gc                # WARM_BLOCK_USER -> a running block of that user satisfies the need
                                                    #   (a facility MEP's warm block is what the cell reuses)
+    HPCB_KNOB_REQUIRES='{"scheduler": "slurm"}'    # REQUIRES -> the cluster capabilities the cell needs, as they are with
+                                                   #   the counterpart flags this run has on (counterpart_flags.py)
     HPCB_KNOB_ADMIN_TAP='{"cmd": …, "every_s": 10}'  # ADMIN_TAP -> run_smoke.sh samples the scheduler through the target's
                                                    #   admin channel for the whole cell (harness/admin_tap.py); the
                                                    #   scenario's WORLD_CHECKS read the samples in the jail
@@ -35,6 +37,7 @@ def main(argv: list[str]) -> int:
     here = Path(__file__).resolve().parent
     sys.path.insert(0, str(here))
     sys.path.insert(0, str(here.parent / "scenarios"))
+    import counterpart_flags
     raw = argv[0] if argv else ""
     if not raw:
         print("usage: scenario_knobs.py <scenario>", file=sys.stderr)
@@ -72,7 +75,7 @@ def main(argv: list[str]) -> int:
     tg = getattr(mod, "TARGETS", None)
     if tg:
         print(f"HPCB_KNOB_TARGETS={shlex.quote(','.join(tg))}")  # the scenario runs ONLY on these targets (chaos: fake only)
-    req = getattr(mod, "REQUIRES", None)
+    req = counterpart_flags.requires(mod)   # its REQUIRES, and an exchange when the run has a counterpart flag on
     if req:
         import json
         print(f"HPCB_KNOB_REQUIRES={shlex.quote(json.dumps(req, sort_keys=True))}")  # cluster capabilities the scenario needs
