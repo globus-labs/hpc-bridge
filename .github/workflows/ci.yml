@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request ends the run of the push before it. The organisation's plan runs 20 jobs at once, for all
+# its repositories, and a full run here (this file and windows.yml) is 16. On main every commit's run goes to its end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lock:
     name: lockfile in step with pyproject
@@ -35,7 +41,7 @@ jobs:
       - run: uv run --with mypy python -m mypy
 
   test:
-    name: pytest (py${{ matrix.python }}, ${{ matrix.os }})
+    name: pytest (py${{ matrix.python }}, ${{ matrix.os }}, ${{ matrix.setting }})
     # Both coreutils the node-side shell meets: GNU (ubuntu-24.04, as on RHEL-family HPC nodes) and uutils (ubuntu-latest
     # is 26.04 since 2026-11, whose Rust coreutils broke the endpoint evidence check's `date -d`).
     runs-on: ${{ matrix.os }}
@@ -44,6 +50,15 @@ jobs:
       matrix:
         python: ["3.11", "3.14"]
         os: [ubuntu-24.04, ubuntu-latest]
+        # One pass of the unit tier per job, side by side (one job ran up to three in a row: 43 min). `defaults`: stewards
+        # and node telemetry on, as they are by default since 2026-12-16. `stewards off` (vault Planned/Stewards.md, R4):
+        # every app a test builds without `stewards=` reads the flag as the server does (context.AppCtx:
+        # default_factory=config.stewards), so a change that only breaks for a user who turned them off
+        # (HPC_BRIDGE_STEWARDS=0, which turns telemetry off too) is caught here. The agentic suite pins product wording
+        # under both.
+        setting: [defaults, stewards off]
+        include:   # the third setting a user may pick (stewards on, telemetry off), on one entry only
+          - { python: "3.14", os: ubuntu-24.04, setting: telemetry off }
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -62,31 +77,27 @@ jobs:
       # --durations: the fast half's slowest tests, to keep it fast (a test that takes seconds belongs in the slow half)
       - name: unit tier, fast loop (hermetic)
         id: fast
+        if: matrix.setting == 'defaults'
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning -m "not slow" --durations=15
       - name: unit tier, slow tests (hermetic)
-        if: success() || steps.fast.outcome == 'failure'
+        if: matrix.setting == 'defaults' && (success() || steps.fast.outcome == 'failure')
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning -m slow
-      # once more with stewards off (vault Planned/Stewards.md, R4): stewards and node telemetry are on by default since
-      # 2026-12-16, so the step above is "on". Every app a test builds without `stewards=` reads the flag as the server
-      # does (context.AppCtx: default_factory=config.stewards), so this leg runs them all off: a change that only breaks
-      # for a user who turned them off (HPC_BRIDGE_STEWARDS=0, which turns telemetry off too) is caught here
       - name: unit tier, stewards off (hermetic)
+        if: matrix.setting == 'stewards off'
         env:
           HPC_BRIDGE_STEWARDS: "0"
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
-      # and once, on one matrix entry, with stewards on and telemetry off (HPC_BRIDGE_TELEMETRY=0): the third setting a
-      # user may pick; one entry only, to keep CI's time
       - name: unit tier, stewards on, telemetry off (hermetic)
-        if: matrix.python == '3.14' && matrix.os == 'ubuntu-24.04'
+        if: matrix.setting == 'telemetry off'
         env:
           HPC_BRIDGE_TELEMETRY: "0"
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
       - name: agentic grading core (hermetic)
+        if: matrix.setting == 'defaults'
         working-directory: agentic/harness
         run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
-      # once more with stewards off (vault Planned/Stewards.md, R4; on is the default): the suite pins product wording
-      # under both settings
       - name: agentic grading core, stewards off (hermetic)
+        if: matrix.setting == 'stewards off'
         working-directory: agentic/harness
         env:
           HPC_BRIDGE_STEWARDS: "0"
