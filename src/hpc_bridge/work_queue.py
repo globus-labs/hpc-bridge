@@ -2783,11 +2783,12 @@ def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
 
 
 def _presume(app: AppCtx, q: Queue) -> None:
-    """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried, it
-    only unblocks a stop or a cancel; a later result still wins. On a MEP every row out (no evidence channel exists
-    there); on SSH only a row this process holds no future for (a dead server sent it: its evidence may never come).
-    Never a submit of unknown fate: its task may be queued where no clock of ours can see it (`Verdict.unheld`). The
-    block evidence is this process's, else the ledger's (a block seen before the restart: any admission needed one).
+    """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried on
+    that, it only unblocks a stop or a cancel; a later result still wins, and the scheduler's word that its block
+    ended still settles it (`_look`). On a MEP every row out (no evidence channel exists there); on SSH only a row this
+    process holds no future for (a dead server sent it: its evidence may never come). Never a submit of unknown fate:
+    its task may be queued where no clock of ours can see it (`Verdict.unheld`). The block evidence is this process's,
+    else the ledger's (a block seen before the restart: any admission needed one).
 
     Its slot (Ledger.reserve): on SSH it follows the server that SENT it — held while that sender runs and the row was
     sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its admission, holds
@@ -2810,7 +2811,7 @@ def _presume(app: AppCtx, q: Queue) -> None:
                          now=_now()):
             led.settle(q.id, int(t["idx"]), int(t["attempt"]), "presumed_lost", only_from=("in_flight",),
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
-                                                          "was seen; it keeps its slot and is never retried")
+                                                          "was seen; it keeps its slot and is not retried on that")
             ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
 
 
@@ -2823,17 +2824,18 @@ async def _look(app: AppCtx, q: Queue) -> None:
 
 
 def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
-    """Rows with no result that never will have one: sent again where the batch is idempotent, else lost. Rows of
-    unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
+    """Rows with no result that never will have one: sent again where the batch is idempotent and not aborted, else
+    lost. Rows of unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
     led = _led(app)
-    idempotent = bool(led.batch(q.id)["idempotent"])
+    b = led.batch(q.id)
+    again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
     for row in v.rows:
         if v.unheld:
             state = str((led.task(q.id, row.idx) or {}).get("state") or "submit_unknown")
             led.settle(q.id, row.idx, row.attempt, state, unheld=v.why)
             ledger_session.event(q.id, "batch.unheld", row.idx, row.attempt, state, reason=v.why)
             continue
-        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if idempotent else None,
+        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if again else None,
                    reason=v.why)
         for sent in [x for x in q.sent.values() if row in x.rows]:
             _drop(app, q, sent)

@@ -1808,6 +1808,74 @@ async def test_ssh_evidence_after_a_restart_settles_rows_this_process_never_sent
     assert any("-j 101" in c for c in cmds)
 
 
+async def _presumed_lost_then_ended(monkeypatch, **how):
+    """A dead server's two rows, presumed lost while sacct still says their block runs; then sacct says it ended."""
+    from hpc_bridge import server, work_queue
+
+    _login_through(monkeypatch, _login_fake([], sacct="RUNNING"))
+    clock = [1000.0]
+    batch_clock(monkeypatch, lambda: clock[0])
+    app, _rt, _runner = await _batch_app(workers=3)                     # capacity 2
+    out = await _start(app, n=2, **how)
+    app2, _rt2, runner2 = await _restart(app)
+    clock[0] += 60 + work_queue.PRESUME_GRACE_S + 5
+    await server._status(app2, out.batch_id)                            # it takes over the dead server's batch
+    await work_queue.tick(app2, out.batch_id)
+    assert app2.ledger.counts(out.batch_id)["presumed_lost"] == 2
+    assert app2.ledger.batch(out.batch_id)["state"] != "done"
+    _login_through(monkeypatch, _login_fake([], sacct="CANCELLED"))
+    clock[0] += 60
+    return app2, out.batch_id, runner2
+
+
+async def test_ssh_rows_presumed_lost_are_settled_when_their_block_ends(monkeypatch):
+    """The scheduler's word that their job ended settles rows already presumed lost as it settles rows in flight, and
+    their batch is done: the presumption alone held it open for good."""
+    from hpc_bridge import live_work, work_queue
+
+    app, bid, _runner = await _presumed_lost_then_ended(monkeypatch)
+    await work_queue.tick(app, bid)
+    counts = app.ledger.counts(bid)
+    assert (counts["presumed_lost"], counts["lost"]) == (0, 2), counts
+    assert all("job 101" in r["settled_by"] for r in app.ledger.tasks(bid, states=("lost",)))
+    assert app.ledger.batch(bid)["state"] == "done"
+    assert live_work.in_flight_note(app) is None
+
+
+async def test_ssh_idempotent_rows_presumed_lost_are_sent_again_once_their_block_ended(monkeypatch):
+    """Of an idempotent batch they go back to the backlog on that evidence, as rows in flight do."""
+    from hpc_bridge import work_queue
+
+    app, bid, _runner = await _presumed_lost_then_ended(monkeypatch, idempotent=True)
+    await work_queue.tick(app, bid)
+    rows = app.ledger.tasks(bid)
+    assert [r["state"] for r in rows] == ["backlog"] * 2, rows
+    assert app.ledger.batch(bid)["state"] != "done"
+
+
+async def test_a_late_result_of_a_row_presumed_lost_wins_over_its_block_having_ended(monkeypatch):
+    """The service holds one row's result by the time sacct says the block ended: that row is done, its sibling lost."""
+    from hpc_bridge import work_queue
+
+    app, bid, runner = await _presumed_lost_then_ended(monkeypatch)
+    runner.rest[app.ledger.task(bid, 0)["task_id"]] = ("success", _ok_report(0))
+    await work_queue.tick(app, bid)
+    assert [r["state"] for r in app.ledger.tasks(bid)] == ["done", "lost"]
+    assert app.ledger.batch(bid)["state"] == "done"
+
+
+async def test_ssh_rows_of_an_aborted_batch_are_not_put_back_when_their_block_ends(monkeypatch):
+    """An abort sends nothing again, idempotent or not: the rows whose block ended are lost."""
+    from hpc_bridge import server, work_queue
+
+    app, bid, _runner = await _presumed_lost_then_ended(monkeypatch, idempotent=True)
+    await server._cancel(app, bid, "abort")
+    await work_queue.tick(app, bid)
+    counts = app.ledger.counts(bid)
+    assert (counts["presumed_lost"], counts["backlog"], counts["lost"]) == (0, 0, 2), counts
+    assert app.ledger.batch(bid)["state"] == "cancelled"
+
+
 async def test_submit_unknown_is_not_resent_while_its_copy_in_an_old_group_is_pending():
     """L5. Reconciliation reads EVERY task group the batch used: an idempotent submit_unknown row is not sent again
     while its first copy, in the old runner's group, may still run."""

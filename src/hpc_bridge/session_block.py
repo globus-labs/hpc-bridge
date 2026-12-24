@@ -568,13 +568,14 @@ class SessionBlock:
     async def _evidence(self, app: AppCtx, q: Queue) -> AsyncIterator[Verdict]:
         """SSH only: while tasks are out, look up the job(s) they were sent to on the free login shape now and then; a
         job the scheduler says has ended settles the tasks out on it `lost`, on that evidence (a reaped block: sacct
-        says CANCELLED). The rows are the ledger's — a dead server's too — and each one's job is the one it was sent to
-        (this process's record, else the ledger's `sent_job`, else the last block the batch saw)."""
+        says CANCELLED) — one presumed lost too, or its batch would never finish. The rows are the ledger's — a dead
+        server's too — and each one's job is the one it was sent to (this process's record, else the ledger's
+        `sent_job`, else the last block the batch saw)."""
         if not facility_caps(app).can_meter_scheduler:
             return
         now = _now()
         led = ledger_session.ledger_of(app)
-        out_rows = led.tasks(self.batch_id, states=("in_flight",))
+        out_rows = led.tasks(self.batch_id, states=("in_flight", "presumed_lost"))
         if not out_rows:
             return
         oldest = min((float(t["admitted_at"]) for t in out_rows if t.get("admitted_at")), default=None)
