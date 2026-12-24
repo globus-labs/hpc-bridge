@@ -570,11 +570,13 @@ def test_a_submit_in_a_directory_that_is_not_there_sends_nothing(w):
     assert sched_channel.submit_verdict(w.scheduler, said) == "" and "1234" not in said
 
 
-def test_a_directory_whose_claim_cannot_be_read_settles_nothing(w):
+@pytest.mark.parametrize("ln", ["", "File exists", "Already exists"])   # this machine's own, GNU's words, uutils'
+def test_a_directory_whose_claim_cannot_be_read_settles_nothing(w, ln):
     d = Path(w.home) / "job"
     d.mkdir()
     (d / sched_channel.SUBMIT_CLAIM).write_text("not a link")
-    said = _run(w, sched_channel.submit_once(f"'{d}'", "echo 1234"))
+    theirs = f'ln() {{ echo "ln: failed to create symbolic link: {ln}" >&2; return 1; }}; ' if ln else ""
+    said = _run(w, theirs + sched_channel.submit_once(f"'{d}'", "echo 1234"))
     assert sched_channel.submit_verdict(w.scheduler, said) is None and "1234" not in said
     said = _run(w, sched_channel.close_submits({JOB: str(d)}))
     claim = sched_channel.read_claims(said)[JOB]

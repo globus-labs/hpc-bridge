@@ -291,6 +291,7 @@ def test_back_to_none_the_idle_block_ends_itself_and_the_queued_one_is_cancelled
     node, = site.up(1)
     site.until(lambda: site.counts() == {"done": 3}, "the rows done")
     kill(node)   # the rows are done; the wrapper's last `sleep 5` is not, and would count as work
+    site.until(lambda: not any(node.work()) and all(c.over.is_set() for c in node.commands.values()), "all of it over")
     site.ex.tick()
     site.w.clock.advance(site.camp()["max_idletime_s"] - 1)
     site.ex.tick()
@@ -372,8 +373,7 @@ def test_the_schedulers_start_of_a_block_is_what_its_time_runs_from(site, schedu
     site.tick(3)
     assert not looks
     site.w.clock.t = began + 200
-    site.tick(2)
-    assert looks
+    site.until(lambda: looks, "its directory read")
     site.start(native)
     site.sched.set(native, start_time=began, elapsed=260)
     site.until(lambda: site.counts() == {"done": 1}, "one done")

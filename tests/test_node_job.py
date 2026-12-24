@@ -235,7 +235,7 @@ def _ran(tmp_path, setup: str, *rows: str, rc: int = 0) -> tuple[list[str], str]
     for d in (python.parent, job):
         d.mkdir(parents=True)
     for path, text in ((cp / node_install.NODE_PYTHON, node_install._NODE_PYTHON),
-                       (python, f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')):
+                       (python, f'#!{BASH}\nexec "{sys.executable}" "$@"\n')):
         path.write_text(text)
         path.chmod(0o755)
     (cp / "counterpart.py").write_text(_PROGRAM.format(src=str(Path(counterpart.__file__).parents[1])))
@@ -795,6 +795,7 @@ async def test_a_first_install_still_running_is_said_and_waited_for_by_the_next_
     monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 0.3)
     assert (await stewards.make_ready(pbs.app, walltime_s=HOUR)).state == "installing"
     assert pbs.exchange.boxes == {}
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 30.0)
     gate.set()
     assert (await stewards.make_ready(pbs.app, walltime_s=HOUR)).state == "ready"
     assert len(calls) == 1

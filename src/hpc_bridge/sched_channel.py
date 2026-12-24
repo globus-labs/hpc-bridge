@@ -1189,8 +1189,9 @@ def submit_once(quoted_dir: str, submit: str) -> str:
             f'printf "%s\\n" "$__o" 2>/dev/null > {SUBMIT_SAID}; printf "%s\\n" "$__o";; '
             'closed) echo HPCB_SUBMIT_CLOSED;; '
             f'ran.*) {said};; '
-            # no link to read: there but unreadable (nothing is known), or not made at all (nothing was submitted)
-            '*) case "$__e" in *"File exists"*) ;; *) printf "%s\\n" "its directory could not be claimed: $__e" '
+            # no link to read: there but unreadable (nothing is known; GNU ln says "File exists", uutils' "Already
+            # exists"), or not made at all (nothing was submitted)
+            '*) case "$__e" in *exists*) ;; *) printf "%s\\n" "its directory could not be claimed: $__e" '
             '"HPCB_SUBMIT_RC=1";; esac;; esac; fi')
 
 

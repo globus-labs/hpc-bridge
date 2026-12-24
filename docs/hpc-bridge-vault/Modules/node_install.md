@@ -11,7 +11,8 @@
     credential.for             whose it is, or `refused` once the exchange refused it
     credential.lock            there while a writer compares and replaces the credential (it stays, empty, where
                                the filesystem takes no locks)
-    node-python                what every launch starts the node program with
+    node-python                what every launch starts the node program with (a bash script: a dash would drop the
+                               functions a job's setup exported)
     <uname -m>/venv            a link to the build in use on nodes of that architecture: `venv-<id>` beside it
     <uname -m>/venv.log        that architecture's last venv build
     staged/<sha256>-<name>     the files an install puts in place, as they were uploaded
