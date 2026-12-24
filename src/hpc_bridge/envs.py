@@ -1624,6 +1624,15 @@ def info_from_record(rec: dict[str, Any] | None) -> EnvInfo | None:
         return None
 
 
+def record_of(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The env a ledger row (a batch or a job) was recorded with (`record`), or None."""
+    try:
+        rec = json.loads(row.get("env") or "null")
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) and rec.get("key") else None
+
+
 def info_of_record(app: AppCtx | None, rec: dict[str, Any] | None) -> EnvInfo | None:
     """The env as its record says, its state as this server knows it — building while it is rebuilt, failed when its
     rebuild failed (review S11): a status never says `ready` for an env that is not."""
@@ -1677,6 +1686,14 @@ def rebuild_record(app: AppCtx, rec: dict[str, Any]) -> bool:
         k.quiet = False
         k.info = k.info.model_copy(update={"state": "building"})
     return True
+
+
+def unusable(rec: dict[str, Any], why: str) -> tuple[dict[str, Any], str]:
+    """A batch's env that cannot be used, and that a yes cannot mend (review S1: never ask for a yes that cannot work):
+    what its record then says (`unbuildable`), and why the batch pauses — its status tells the agent the user must
+    change the env."""
+    return ({"env": json.dumps({**rec, "unbuildable": said(why, 600)})},
+            f"the batch's env {rec.get('key')} cannot be used: {why}")
 
 
 def current_record(app: AppCtx, rec: dict[str, Any]) -> dict[str, Any]:

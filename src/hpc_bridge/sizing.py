@@ -15,9 +15,9 @@ no block yet, the block is DERIVED from them before the spend question (`derive_
   N·g GPUs, W = N + 1 workers, one node.
 - **The pilot** (`pilot_proposal`): seff's pattern — cores ⌈CPU-s ÷ wall − 0.1⌉, memory 1.25 × the peak RSS rounded
   up to a quarter GB.
-- **Memory sampling** (the wrapper, hpc_bridge.batch): the row's memory is sampled once a second — every 0.2 s while the
-  row is young (its first 2 s) or growing fast toward its limit (the Anvil live test, F2) — so a burst within one
-  sample can still pass its limit, and meet the site's own OOM killer first (a cgroup's — which may take a neighbour
+- **Memory sampling** (the wrapper, hpc_bridge.row_engine): the row's memory is sampled once a second — every 0.2 s
+  while the row is young (its first 2 s) or growing fast toward its limit (the Anvil live test, F2) — so a burst within
+  one sample can still pass its limit, and meet the site's own OOM killer first (a cgroup's — which may take a neighbour
   —, Slurm's OverMemoryKill, PBS's `$enforce mem`); each result carries the block cgroup's `oom_kill` delta over the
   row's life.
 - **Over its size** (`over_size`): a pinned row is over its cores only on evidence — runnable threads above its cores
@@ -28,11 +28,11 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from . import resources
-from .models import PartitionShape
+from .models import BatchSizing, BlockFacts, PartitionShape, SizingCandidate
 from .session_shell import CAPPED_SH
 
 # Rows at once on one node until a per-node watcher replaces each row's own 1 s loop (the follow-up: 64 rows measured
@@ -605,6 +605,113 @@ def candidates(cpus: int | None, memory_gb: float | None, gpus: int | None, *, w
     return out
 
 
+# ---- what a call asked for, and what its answer says -----------------------------------------------------------------
+
+_SIZE_MAX = 100_000
+
+
+def args_why_not(cores: Any, memory_gb: Any, gpus: Any, concurrency: Any, pin: Any, pilot: Any) -> str | None:
+    """Why run_batch's sizing arguments are refused (named), or None."""
+    for name, v, low in (("cores", cores, 1), ("gpus", gpus, 0), ("concurrency", concurrency, 1)):
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int):
+            return f"{name}={v!r} is not a whole number"
+        if not low <= v <= _SIZE_MAX:
+            return f"{name}={v!r}: from {low} to {_SIZE_MAX}"
+    if memory_gb is not None and (isinstance(memory_gb, bool) or not isinstance(memory_gb, int | float)
+                                  or not resources.MIN_MEMORY_GB <= float(memory_gb) <= _SIZE_MAX):
+        return f"memory_gb={memory_gb!r}: GB per row, a number above 0 (at least 1 MB)"
+    if not isinstance(pin, bool):
+        return f"pin={pin!r}: true or false"
+    if isinstance(pilot, bool) or not isinstance(pilot, int) or pilot not in (0, 1, 2):
+        return f"pilot={pilot!r}: 0, or 1 or 2 rows to run first"
+    return None
+
+
+def asked_size(cores: int | None, memory_gb: float | None, gpus: int | None, concurrency: int | None,
+           pin: bool) -> Sizing | None:
+    """The size the call gives its rows, or None when it gives none."""
+    if cores is None and memory_gb is None and gpus is None and concurrency is None:
+        return None
+    return Sizing(cores=cores or 1, memory_mb=round(float(memory_gb) * 1024) if memory_gb is not None else None,
+                     gpus=gpus or 0, concurrency=concurrency, pin=pin)
+
+
+def to_gb(mb: float | None) -> float | None:
+    return None if mb is None else round(mb / 1024, 2)
+
+
+def facts_of(measure: BlockMeasure | None, shape: Any = None, *, workers_fixed: int | None = None) -> BlockFacts:
+    """What a block is (measured), or what one node of its partition would be (the registry's or discovery's)."""
+    if measure is not None:
+        return BlockFacts(
+            source="measured", cpus=measure.cpus, physical_cores=measure.physical_cores,
+            threads_per_core=measure.threads_per_core, memory_gb=to_gb(measure.mem_limit_mb),
+            idle_memory_gb=to_gb(measure.idle_mb), gpus=len(measure.gpu_ids), gpu_kind=measure.gpu_kind,
+            workers=measure.workers, workers_fixed=workers_fixed is not None, nodes=measure.nodes,
+            limits={"cpus_source": measure.cpus_source, "memory_source": measure.mem_source,
+                    "rows_per_node": WIDTH_CAP},
+            candidates=[SizingCandidate(**c) for c in candidates(
+                measure.cpus, to_gb(measure.avail_mb), len(measure.gpu_ids),
+                workers_fixed=measure.workers if workers_fixed is not None else None)])
+    if shape is None:
+        return BlockFacts(source="unknown", workers=workers_fixed, workers_fixed=workers_fixed is not None,
+                          limits={"rows_per_node": WIDTH_CAP})
+    gpus = shape.node_gpus
+    limits = {k: v for k, v in (("partition", shape.name), ("kind", shape.kind),
+                                ("max_cores_per_job", shape.max_cores_per_job),
+                                ("max_cores_per_node", shape.max_cores_per_node),
+                                ("max_nodes_per_job", shape.max_nodes_per_job),
+                                ("mem_per_core_mb", shape.mem_per_core_mb), ("rows_per_node", WIDTH_CAP))
+              if v is not None}
+    return BlockFacts(source="partition", cpus=shape.cores, memory_gb=shape.memory_gb, gpus=gpus,
+                      workers=workers_fixed, workers_fixed=workers_fixed is not None, limits=limits,
+                      candidates=[SizingCandidate(**c) for c in candidates(shape.cores, shape.memory_gb, gpus,
+                                                                              workers_fixed=workers_fixed)])
+
+
+def model_of(s: Sizing | None, *, f: Fit | None = None, defaulted: list[str] | None = None,
+                  missing: list[str] | None = None, derived: bool = False) -> BatchSizing:
+    mem = f.memory_mb if f is not None and f.memory_mb else (s.memory_mb if s is not None else None)
+    return BatchSizing(cores=s.cores if s is not None else None, memory_gb=to_gb(mem),
+                       gpus=s.gpus if s is not None else None, concurrency=s.concurrency if s is not None else None,
+                       pin=s.pin if s is not None else True, slots=f.slots if f is not None else None,
+                       bound_by=f.bound_by if f is not None else None, defaulted=list(defaulted or []),
+                       missing=list(missing or []), derived=derived)
+
+
+def would_need(s: Sizing) -> str:
+    """The block a sized batch would need, said for the notice (derived as size first would)."""
+    n = s.concurrency or 1
+    try:
+        d = derive_block(replace(s, concurrency=min(n, WIDTH_CAP)))
+    except SizingRefusal as exc:
+        return str(exc)
+    mem = resources.memory_words(d.memory_gb) if d.memory_gb else "the node's memory"
+    return (f"{n} row(s) at once of {s.cores} CPU(s) would need a block of {d.cores} CPUs and {mem}"
+            + (f" and {d.gpus} GPU(s)" if d.gpus else "") + " — a different block, which needs the user's yes "
+            "(stop_endpoint, then run_batch with this size asks for it; or ensure_endpoint_up(cores=…, memory_gb=…))")
+
+
+def resize_call(bid: str, gpus: int | None) -> str:
+    """The call that sizes the batch's backlog — naming gpus= where its rows have GPUs (a resize keeps what it does not
+    name, but the user should see the GPUs are part of the size)."""
+    return f"run_batch(batch_id='{bid}', cores=…, memory_gb=…" + (", gpus=…" if gpus else "") + ")"
+
+
+def is_derived(block: Any, derived: DerivedBlock) -> bool:
+    """The terms are the derived block: a whole node where it is one, else its cores per node (a size the facility
+    refused leaves the terms on the block before it) — the cores asked, where its memory raised them to its per-core
+    share (`BlockTerms.cores_asked`: the Anvil live test of 2026-11-10)."""
+    if block is None:
+        return False
+    if derived.whole_node:
+        return block.whole_node is True
+    asked = block.cores_asked if block.cores_asked is not None else block.cores_per_node
+    return asked == derived.cores
+
+
 # ---- the pilot -------------------------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -619,6 +726,18 @@ class Proposal:
 def quarter_gb(mb: float) -> float:
     """Rounded up to a quarter GB, at least a quarter."""
     return max(0.25, math.ceil(mb / QUARTER_MB - 1e-9) / 4)
+
+
+def use_of(t: Mapping[str, Any]) -> dict[str, Any]:
+    """A settled row's own use, as the pilot proposal reads it."""
+    return {"index": t.get("idx"), "cpu_s": t.get("cpu_s"), "wall_s": t.get("wall_s"),
+            "peak_rss_kb": t.get("peak_rss_kb"), "nproc": t.get("nproc"), "rc": t.get("rc"), "why": t.get("why")}
+
+
+def restored(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """The pilot is over: the batch's size, as its record has it, is the user's own again (a resize merges over it)."""
+    return {"cores": saved.get("cores"), "memory_mb": saved.get("memory_mb"), "gpus": saved.get("gpus"),
+            "concurrency": saved.get("concurrency"), "pilot_saved": None}
 
 
 def pilot_proposal(evidence: Iterable[Mapping[str, Any]], measure: BlockMeasure, *, gpus: int = 0) -> Proposal:

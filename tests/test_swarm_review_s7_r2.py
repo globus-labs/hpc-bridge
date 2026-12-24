@@ -31,7 +31,7 @@ written failing first against the branch's c098806).
    terminal asks for the scope the submit will use, whatever that terminal's own environment says.
 10. (coverage the review asked for) End to end through the fake PBS, a job listed ended with no used walltime bills
     its stime→obittime in status; on a state dir that is a network filesystem with a ledger file already there, the
-    look for swarms finds none and the stop answers (`batch.ledger_if_any`'s refusal branch); and Jobs mode's tick does
+    look for swarms finds none and the stop answers (`ledger_session.ledger_if_any`'s refusal branch); and Jobs mode's tick does
     read the facility's other jobs while it leaves the swarm's to the swarm's look (the round-1 test could pass with a
     tick that read nothing).
 """
@@ -230,7 +230,7 @@ async def test_a_swarms_job_is_never_cancelled_through_jobs_mode(tmp_path, monke
 
 
 async def test_a_job_of_another_facility_is_never_cancelled_through_the_bound_one(tmp_path, monkeypatch):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from hpc_bridge.ledger import Ledger
 
     wb = pbs_world(tmp_path / "b")                                            # bound to Polaris
@@ -238,7 +238,7 @@ async def test_a_job_of_another_facility_is_never_cancelled_through_the_bound_on
     led = Ledger.open()
     wb.app.ledger = led
     led.add_envelope("env-0000000000aa", facility="aurora-small", account=None, unit="node-hours", cap=4.0,
-                     deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(wb.app))
+                     deadline=time.time() + 3600, approved_by="s", owner=ledger_session.owner_of(wb.app))
     led.reserve_job("env-0000000000aa", "job-0000000000aa", session="s", worst_case=1.0, native_id="1001.pbsserver",
                     state="running", ignore_owner=True)                       # a job of Aurora's, id 1001 there
     other = wb.sched.add_job(name="users-own-sim", state="RUNNING", nodes=8, start_time=wb.clock.t)   # 1001 here
@@ -439,7 +439,7 @@ async def test_on_a_network_filesystem_with_a_ledger_already_there_the_stop_stil
 
 
 async def test_jobs_modes_tick_reads_the_facilitys_other_jobs_and_leaves_the_swarms(tmp_path, monkeypatch):
-    from hpc_bridge import batch, governance
+    from hpc_bridge import governance, ledger_session
     from hpc_bridge.ledger import Ledger
     from tests.test_swarm_phase3 import _running
 
@@ -449,7 +449,7 @@ async def test_jobs_modes_tick_reads_the_facilitys_other_jobs_and_leaves_the_swa
     led = Ledger.open()
     other = w.sched.add_job(name="hpcb-job-0000000000bb", state="RUNNING", nodes=1, start_time=w.clock.t)
     led.add_envelope("env-0000000000bb", facility="aurora-small", account=None, unit="node-hours", cap=4.0,
-                     deadline=time.time() + 3600, approved_by="s", owner=batch.owner_of(w.app))
+                     deadline=time.time() + 3600, approved_by="s", owner=ledger_session.owner_of(w.app))
     led.reserve_job("env-0000000000bb", "job-0000000000bb", session="s", worst_case=1.0, native_id=f"{other}.pbsserver",
                     state="running", ignore_owner=True)
     t = await governance.tick(w.app)

@@ -93,7 +93,7 @@
 > data (`shape.cores`) as `cores_per_node`, where the template takes the key; at most a partition's MaxCPUsPerNode
 > (`shape.max_cores_per_node`; more pends forever — review round 1: the node still bills whole, and `usable_cpus` is
 > the capped count); never a slice's cores, and none where the node's count is not known. One rule for every path that sends a facility block, since all of them go through
-> `dispatch_uec`: the session's block, a batch's, a campaign's pool (`pool.fit_facility_pool`), an env build.
+> `dispatch_uec`: the session's block, a batch's, a campaign's pool (`mep_pool.fit_facility_pool`), an env build.
 > `block_size` reads what the worker then gets from the same render (`_rendered_size` → [[uep_template]] `usable_cpus`:
 > the rendered `cores_per_node` on Slurm; `Size.usable_cpus`) for the terms ([[terms]] `block_terms`,
 > `BlockTerms.usable_cpus`). Where it is below what the block may bill — a template with a core count of its own, a

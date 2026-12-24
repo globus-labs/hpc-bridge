@@ -2,7 +2,7 @@
 
 Each test is one of the review's hermetic probes (`_live/code-review-2026-12/slice-2.md`, `slice-1.md`, `slice-4.md`,
 `slice-5.md`, `slice-6.md`), made a test:
-- #20 (slice 6 C4): four of pool.py's diagnostics printed to stdout, which is the MCP JSON-RPC stream; the pass failure
+- #20 (slice 6 C4): four of a campaign's diagnostics printed to stdout, which is the MCP JSON-RPC stream; the pass failure
   repeats every few seconds while Compute is unreachable.
 - #24 (slice 4 C3): any parsl "Failed to start block" read as "the scheduler REJECTED these terms", a submit script
   parsl could not write to a full home included; the re-ask and the stop repeated it.
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import pool, scheduler_ops
+from hpc_bridge import scheduler_ops, work_queue
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
@@ -40,11 +40,11 @@ from tests.test_batch_phase2a import _app as _batch_app
 async def test_20_a_failed_campaign_pass_is_reported_on_stderr_never_stdout(tmp_path: Path, monkeypatch, capsys):
     app = _batch_app(tmp_path, FakeSched(tmp_path / "sched", user="u"))
 
-    async def unreachable(app, cid):
+    async def unreachable(app, cid, **kw):
         raise RuntimeError("service unreachable")
 
-    monkeypatch.setattr(pool, "tick", unreachable)
-    await asyncio.wait_for(pool._loop(app, "camp-0123456789ab"), 10)   # one failed pass; the campaign is not recorded
+    monkeypatch.setattr(work_queue, "tick", unreachable)
+    await asyncio.wait_for(work_queue._loop(app, "camp-0123456789ab"), 10)   # one failed pass; the campaign is not recorded
     out, err = capsys.readouterr()
     assert out == "", out
     assert "campaign camp-0123456789ab pass failed (RuntimeError: service unreachable)" in err, err
@@ -423,7 +423,7 @@ async def test_18_a_raise_between_the_count_and_the_dispatch_never_wedges_the_se
     """Review round 2 (probe test_p2): the session was marked in _ready_session and cleared only in _dispatch_counted's
     finally, so anything raising in between left it "still waiting for its result" for good, with no task to poll; and
     the shape's in-flight count leaked."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, live_work
     from hpc_bridge.server import _reset_session, _run_shell
 
     app, _runners = _slow_app(timeout=0.05)
@@ -431,7 +431,7 @@ async def test_18_a_raise_between_the_count_and_the_dispatch_never_wedges_the_se
     def boom(*a, **kw):
         raise RuntimeError("a one-off failure in the window")
     if where == "shared_worker_note":
-        monkeypatch.setattr(batch, "shared_worker_note", boom)
+        monkeypatch.setattr(live_work, "shared_worker_note", boom)
     else:
         monkeypatch.setattr(envs, "for_command", lambda app: envs.ForCommand(act=object()))
         monkeypatch.setattr(envs, "activation_sh", boom)

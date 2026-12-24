@@ -1086,7 +1086,7 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
         slurm, monkeypatch):  # noqa: F811
     """The Jobs-mode scancel went to A and landed; the re-bind came during the envelope's campaign step. Round 3 had
     answered "nothing was cancelled … nothing was sent" and skipped `_end_unlisted`, so A's ledger kept the job live."""
-    from hpc_bridge import pool, server
+    from hpc_bridge import backends, parsl_pool, server, work_queue
     from hpc_bridge.models import CancelResult
 
     app = slurm.app
@@ -1106,8 +1106,8 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
         return CancelResult(id=cid, status="draining", mode=mode, notice=f"{cid}: (its answer)")
 
     monkeypatch.setattr(type(led), "campaigns", campaigns)
-    monkeypatch.setattr(pool, "_facility_pool", lambda cp: False)
-    monkeypatch.setattr(pool, "cancel_campaign", cancel_campaign)
+    monkeypatch.setattr(backends, "for_campaign", lambda app_, cp: parsl_pool.ParslPool(cp))
+    monkeypatch.setattr(work_queue, "cancel_campaign", cancel_campaign)
     res = await server._cancel(app, env_id, "abort")
     words = res.notice or ""
     assert slurm.sched.calls("scancel"), slurm.sched.calls("scancel")               # it went, on A
@@ -1218,21 +1218,21 @@ async def test_r5_f1_a_campaign_cancel_that_sent_nothing_is_never_said_sent(tmp_
 @_NEEDS_BASH
 async def test_r5_f2_after_a_rebind_an_envelope_cancel_that_sent_nothing_says_so_with_each_campaigns_words(tmp_path,
                                                                                                          monkeypatch):
-    from hpc_bridge import pool, server
+    from hpc_bridge import server, work_queue
     from tests.test_campaign_phase3a import _opened, _world
 
     w = _world(tmp_path)
     first = await _opened(w.app)
     cid = first.campaign.campaign_id
     rebind = _rebind_of(w.app)
-    real = pool._begin_abort
+    real = work_queue._begin_abort
 
     def begin(app, camp):   # the connect that held app.lock lands as the abort's lock is released
         n = real(app, camp)
         rebind()
         return n
 
-    monkeypatch.setattr(pool, "_begin_abort", begin)
+    monkeypatch.setattr(work_queue, "_begin_abort", begin)
     before = len(w.login.commands)
     res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
     words = res.notice or ""

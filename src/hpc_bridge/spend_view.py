@@ -27,7 +27,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-from . import batch, cost, governance, meter, sched_channel
+from . import cost, governance, ledger_session, meter, sched_channel
 from .context import AppCtx, BlockClock, facility_key
 from .ledger import JOB_LIVE, Ledger, LedgerError
 from .models import BatchStatus, BilledBasis, EndpointStatus, ShellOutcome
@@ -56,7 +56,7 @@ def write_clocks(app: AppCtx) -> None:
     if not open_ and not any(c.maybe or c.waiting for c in app.block_clocks.values()):
         return
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
         if led is None:
             return
         mono, now = time.monotonic(), sched_channel._now()
@@ -274,7 +274,7 @@ def _free_unstarted(app: AppCtx, led: Ledger) -> None:
 def _linked(app: AppCtx) -> set[str]:
     """The session's rows that have their scheduler job."""
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
         return {str(r["id"]) for r in led.session_rows(app.session_token) if r.get("native_id")} if led else set()
     except _UNREADABLE:
         return set()
@@ -338,7 +338,7 @@ def _my_rows(app: AppCtx, led: Ledger) -> list[dict[str, Any]]:
     confirmed each in their own terminal, under the swarm's own id)."""
     here = [s for s in led.swarms() if int(s.get("owner_pid") or 0) == os.getpid()]   # (the rest asks the system)
     mine = [str(s["id"]) for s in here
-            if batch.owner_of(app).same_as(str(s.get("owner_host") or ""), os.getpid(), s.get("owner_start"))]
+            if ledger_session.owner_of(app).same_as(str(s.get("owner_host") or ""), os.getpid(), s.get("owner_start"))]
     return led.session_rows(app.session_token, mine)
 
 
@@ -358,7 +358,7 @@ def session_bill(app: AppCtx) -> Bill:
     this, and one that cannot be read leaves the in-memory figure."""
     mono, now = time.monotonic(), sched_channel._now()
     try:
-        led = batch.ledger_if_any(app)
+        led = ledger_session.ledger_if_any(app)
         rows = _my_rows(app, led) if led is not None else []
         figures = [(r, governance.row_billed(led, r, now)) for r in rows] if led is not None else []
     except _UNREADABLE:

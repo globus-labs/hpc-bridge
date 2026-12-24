@@ -10,19 +10,21 @@ from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 from . import (
-    batch,
     bring_up,
     calls,
     dispatch,
     earlier,
     envs,
     footprint,
+    ledger_session,
+    live_work,
     login_gate,
     sched_channel,
     sched_jobs,
     scheduler_ops,
     session_shell,
     stewards,
+    task_polls,
     warmth,
 )
 from .agents import IMPLICIT, Agent
@@ -469,10 +471,10 @@ async def _dispatch_counted(
                                          from_start=rt.block.scheduler_start is not None,
                                          kills=getattr(runner, "kills_at_ceiling", True)), sub, shape)
                     gid = getattr(fut, "task_id", None)
-                    if isinstance(gid, str) and batch.is_task_uuid(gid):
+                    if isinstance(gid, str) and ledger_session.is_task_uuid(gid):
                         out.globus_task_id = gid
-                        batch.record_interactive(app, gid, shape=shape, session_id=session_id,
-                                                 result_key=result_key, handle=task_id)
+                        task_polls.record_interactive(app, gid, shape=shape, session_id=session_id,
+                                                      result_key=result_key, handle=task_id)
                     if released:  # released under the call: tracked, but don't revive the shape
                         return _released_under_outcome(app, out, runner.walltime)
                     if not ended:
@@ -777,7 +779,7 @@ async def _run_shell(
         key = secrets.token_hex(8) if agent_call else None
         nonce = secrets.token_hex(8)
         env_sh = envs.activation_sh(use.act, nonce) if use.act is not None else None
-        shared = batch.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
+        shared = live_work.shared_worker_note(app, rt) if agent_call and shape == DEFAULT_SHAPE else None
         # a billed shape's ceiling kills the command (runner._under_ceiling): the session dir says by when it is over
         kill_after = runner.walltime if getattr(runner, "kills_at_ceiling", False) else None
         # an agent's login-node command stops with its call (Esc): it can be found and stopped by its key alone
@@ -871,9 +873,11 @@ async def _reset_session(
 
 
 @calls._fills_spend
-async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutcome:
+async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
+                     collect: task_polls.Collect | None = None) -> ShellOutcome:
     """Retrieve a running task's result (or report it still running). Optionally block up to `wait`
-    seconds for it OFF the lock, then re-check under the lock.
+    seconds for it OFF the lock, then re-check under the lock. `collect`: what brings a batch's own row in, for a
+    batch row's Globus task id (`task_polls.poll_uuid`).
 
     A pending future is only 'running' if something can still resolve it. If the endpoint behind the
     task is offline/gone (torn down by us or by someone else, a facility outage), the future never
@@ -884,13 +888,13 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0) -> ShellOutco
     notice says so and what, for its shape, can abandon it. A client-cancelled login-shape command whose stop is still
     on its way is read only once the stop has its verdict (within the stop's own bound: `_stop_verdict_first`)."""
     wait = max(0.0, min(wait, 600.0))  # a bounded courtesy wait; never an unbounded tool hang
-    if task_id not in app.tasks and batch.is_task_uuid(task_id):
+    if task_id not in app.tasks and ledger_session.is_task_uuid(task_id):
         # a Globus task id: the live handle that carries it, else a batch row or an interactive task in the ledger —
         # which a new server answers too (batch phase 1)
         handle_id = next((tid for tid, h in app.tasks.items() if getattr(h.future, "task_id", None) == task_id), None)
         if handle_id is not None:
             task_id = handle_id
-        elif (by_uuid := await batch.poll_uuid(app, task_id)) is not None:
+        elif (by_uuid := await task_polls.poll_uuid(app, task_id, collect)) is not None:
             return by_uuid
     # a stop of its command still on its way (a client-cancelled login-shape call): its verdict first, so whichever
     # answer claims the result says what the stop did

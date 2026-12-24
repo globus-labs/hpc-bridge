@@ -16,7 +16,7 @@ What is pinned (the user's decisions of 2026-12-14):
   of a command, an answer or a log;
 - the facility stop: drain first, then `end()`; "cancel it yourself" goes ONLY for the block an `end()` was accepted
   for; `draining` stays final, never `down`; no drain or no steward: the answer of today;
-- `StewardChannel` is a facility pool's stop: an abort is no longer refused, and never `down` on what stewards say;
+- a placed steward is a facility pool's stop (`MepPool.end`): an abort is no longer refused, and never `down` on what stewards say;
 - flag off: configs and wire hashes byte-identical, nothing written, nothing sent.
 
 Nothing reaches a network, Globus or a real scheduler: the exchange is tests/swarm_world.py's FakeExchange, the
@@ -39,7 +39,18 @@ import uuid
 
 import pytest
 
-from hpc_bridge import batch, counterpart, earlier, login, node_install, pool, stewards, warmth
+from hpc_bridge import (
+    backends,
+    counterpart,
+    earlier,
+    ledger_session,
+    login,
+    mep_pool,
+    node_install,
+    stewards,
+    warmth,
+    work_queue,
+)
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger
@@ -1049,13 +1060,13 @@ async def test_a_refused_end_changes_nothing_in_the_answer(monkeypatch, hub, no_
     assert st.notice.startswith("NO CANCEL WAS ISSUED") and YOURSELF in st.notice
 
 
-# ---- a facility pool: StewardChannel is its stop ------------------------------------------------------------------------
+# ---- a facility pool: its stewards are its stop ------------------------------------------------------------------------
 
 def _facility_campaign(app: AppCtx, *, abort_at: float = 0.0, state: str = "open", blocks_seen=("501",)) -> dict:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     cid = "camp-" + uuid.uuid4().hex[:12]
     led.add_campaign(cid, facility="polaris", endpoint_id=app.state.endpoint_id, scheduler="pbs",
-                     session=app.session_token, owner=batch.owner_of(app), uec={"compute": True, "hpcb_pool": 7},
+                     session=app.session_token, owner=ledger_session.owner_of(app), uec={"compute": True, "hpcb_pool": 7},
                      uec_hash="h-" + cid, pool={}, terms={}, task_walltime_s=60.0, walltime_s=600.0, max_blocks=2,
                      nodes=1, workers_per_node=1, drain_period_s=300.0, max_idletime_s=120.0,
                      deadline=time.time() + 3600, at_deadline="drain", envelope_id=None, job_id=None, block_request=7)
@@ -1067,12 +1078,13 @@ async def test_a_facility_pool_with_a_steward_gets_steward_channel_and_flag_off_
                                                                                                     no_login):
     app = await _mep(monkeypatch, hub, on=True)
     camp = _facility_campaign(app)
-    assert pool.channel_for(app, camp) is None                                # no steward placed: drain-only
-    batch.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=hub.new_mailbox("campaign"),
-                                         why_none=None, exchange=hub.url)
-    assert isinstance(pool.channel_for(app, camp), pool.StewardChannel)
+    assert backends.for_campaign(app, camp).why_no_end(app, camp)             # no steward placed: drain-only
+    ledger_session.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=hub.new_mailbox("campaign"),
+                                                  why_none=None, exchange=hub.url)
+    ch = backends.for_campaign(app, camp)
+    assert isinstance(ch, mep_pool.MepPool) and ch.why_no_end(app, camp) is None
     app.stewards = False
-    assert pool.channel_for(app, camp) is None
+    assert backends.for_campaign(app, camp).why_no_end(app, camp)
 
 
 async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_once_drained(monkeypatch, hub,
@@ -1080,15 +1092,15 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     app = await _mep(monkeypatch, hub, on=True)
     camp = _facility_campaign(app)
     m = hub.new_mailbox("campaign")
-    batch.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    ledger_session.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     s = _Steward(hub, m, job="501", record=camp["id"])
     s.started()
     s.heartbeat()
-    first = await pool.cancel_campaign(app, camp["id"], "abort")
+    first = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert first.status == "draining" and "Refused" not in first.notice
     assert "not drained" in first.notice and s.asked == []                    # the abort just now: SEND_GRACE_S first
-    batch.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * pool.SEND_GRACE_S)
-    again = await pool.cancel_campaign(app, camp["id"], "abort")
+    ledger_session.ledger_of(app).update_campaign(camp["id"], abort_at=time.time() - 2 * mep_pool.MepPool.SEND_GRACE_S)
+    again = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and again.status == "draining"            # never `down` on stewards' word
     assert ("Its steward accepted `end()` for scheduler job 501 and answered `cancelling 501` (first-hand: its "
             "`end()` answer at") in again.notice and "the scheduler's accounting follows" in again.notice
@@ -1096,9 +1108,9 @@ async def test_a_facility_pools_abort_is_no_longer_refused_and_ends_its_blocks_o
     how = next(b.how_to_end for b in again.blocks_left if b.job_id == "501")
     assert how.startswith("its steward accepted end() and answered `cancelling 501`") and "`qdel 501`" in how
     assert "cancelled scheduler job" not in again.notice                     # no word the job ended: not first-hand
-    third = await pool.cancel_campaign(app, camp["id"], "abort")             # asked again: never called twice
+    third = await work_queue.cancel_campaign(app, camp["id"], "abort")             # asked again: never called twice
     assert s.asked == [("end", {})] and third.status == "draining"
-    assert batch.ledger_of(app).campaign(camp["id"])["state"] == "aborting"   # closed by its deadline, not by this
+    assert ledger_session.ledger_of(app).campaign(camp["id"])["state"] == "aborting"   # closed by its deadline, not by this
 
 
 async def test_a_closed_facility_pools_abort_still_ends_the_block_its_steward_runs(monkeypatch, hub, no_login):
@@ -1109,16 +1121,16 @@ async def test_a_closed_facility_pools_abort_still_ends_the_block_its_steward_ru
     app = await _mep(monkeypatch, hub, on=True)
     camp = _facility_campaign(app, state="closed")
     m = hub.new_mailbox("campaign")
-    batch.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
+    ledger_session.ledger_of(app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
     s = _Steward(hub, m, job="501", record=camp["id"])
     s.started()
     s.heartbeat()
-    drained = await pool.cancel_campaign(app, camp["id"], "drain")
+    drained = await work_queue.cancel_campaign(app, camp["id"], "drain")
     assert s.asked == [] and drained.status == "draining"                    # a drain sends nothing
-    r = await pool.cancel_campaign(app, camp["id"], "abort")
+    r = await work_queue.cancel_campaign(app, camp["id"], "abort")
     assert s.asked == [("end", {})] and r.status == "draining", r.notice
     assert "answered `cancelling 501`" in r.notice and "Its reservation ended at its deadline." in r.notice
-    assert batch.ledger_of(app).campaign(camp["id"])["state"] == "closed"
+    assert ledger_session.ledger_of(app).campaign(camp["id"])["state"] == "closed"
 
 
 async def test_an_envelopes_abort_aborts_its_facility_pool_through_its_stewards_and_stays_final(monkeypatch, hub,
@@ -1126,10 +1138,10 @@ async def test_an_envelopes_abort_aborts_its_facility_pool_through_its_stewards_
     from hpc_bridge.server import _cancel
 
     app = await _mep(monkeypatch, hub, on=True)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     env = "env-" + uuid.uuid4().hex[:12]
     led.add_envelope(env, facility="polaris", account=ACCOUNT, unit="node-hours", cap=1.0, deadline=time.time() + 3600,
-                     approved_by=app.session_token, owner=batch.owner_of(app), endpoint_id=app.state.endpoint_id)
+                     approved_by=app.session_token, owner=ledger_session.owner_of(app), endpoint_id=app.state.endpoint_id)
     camp = _facility_campaign(app)
     led.update_campaign(camp["id"], envelope_id=env)
     m = hub.new_mailbox("campaign")
@@ -1160,10 +1172,10 @@ async def test_a_facility_pools_placement_needs_a_landed_lay_down(monkeypatch, h
 
 async def test_a_facility_pools_wire_carries_its_steward_only_as_an_added_line(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
-    spec = pool.parse_pool({"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "account": ACCOUNT})
-    bare = pool.fit_facility_pool(app, spec, pool_token=7)
+    spec = work_queue.parse_pool({"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "account": ACCOUNT})
+    bare = mep_pool.fit_facility_pool(app, spec, pool_token=7)
     key = stewards.key_of(MAILBOX, "camp-0123456789ab")
-    keyed = pool.fit_facility_pool(app, spec, pool_token=7, steward=key)
+    keyed = mep_pool.fit_facility_pool(app, spec, pool_token=7, steward=key)
     text = stewards.snippet(MAILBOX, "camp-0123456789ab", spec.walltime_s, wait=True)
     assert keyed.wire["worker_init"].startswith(text)
     assert {k: v for k, v in keyed.wire.items() if k != "worker_init"} == {k: v for k, v in bare.wire.items()

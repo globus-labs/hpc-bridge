@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, earlier, governance, meter, scheduler_ops, server, spend_view, stopping, warmth
+from hpc_bridge import earlier, governance, ledger_session, meter, scheduler_ops, server, spend_view, stopping, warmth
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SeenPilots
 from hpc_bridge.facility.base import EndpointHandle
@@ -48,11 +48,11 @@ async def _block(app, *, yes: bool = True, partition: str | None = "main", wall:
 
 
 def _rows(app) -> list[dict]:
-    return [j for j in batch.ledger_of(app).jobs() if j["source"] == "pool_block"]
+    return [j for j in ledger_session.ledger_of(app).jobs() if j["source"] == "pool_block"]
 
 
 def _envelopes(app) -> list[dict]:
-    return batch.ledger_of(app).envelopes()
+    return ledger_session.ledger_of(app).envelopes()
 
 
 def _no_ledger(*_a, **_k):
@@ -339,7 +339,7 @@ async def test_a_yes_reads_the_ended_block_where_the_question_said_it_would(worl
     monkeypatch.setenv(CEILING, "10")
     app = world.app
     await _block(app)
-    [e], led = _envelopes(app), batch.ledger_of(app)
+    [e], led = _envelopes(app), ledger_session.ledger_of(app)
     led.update_envelope(e["id"], cap=8.4)                       # as a second block's yes left it
     await _idled_out(world, ran_s=600)
     await server._run_shell(app, "true")                        # finds the block gone
@@ -878,7 +878,7 @@ async def test_a_running_block_let_go_of_is_not_called_an_ended_job(world):  # n
     for n in range(4):
         if (out := await _submit(app, command=f"echo {n}")).reason == "envelope_exhausted":
             break
-    assert [r["state"] for r in _rows(app)] == ["running"] and envelope_hold(batch.ledger_of(app)._con, eid)[0] > 4
+    assert [r["state"] for r in _rows(app)] == ["running"] and envelope_hold(ledger_session.ledger_of(app)._con, eid)[0] > 4
     assert out.reason == "envelope_exhausted" and "ended jobs" not in out.notice, out.notice
 
 
@@ -953,7 +953,7 @@ async def test_what_the_ledger_holds_beside_the_block_decides_a_stop_whose_last_
     facility's is named beside it, and a newer yes's block is said as after any other stop."""
     from tests.test_spend_view import _answers_on, _pilot, _up_on
 
-    app, led = world.app, batch.ledger_of(world.app)
+    app, led = world.app, ledger_session.ledger_of(world.app)
     await _up_on(world, _pilot(world))
     reads, real = _accounting_hangs(world, monkeypatch), scheduler_ops._release_blocks_over_login
 
@@ -1012,7 +1012,7 @@ async def test_a_blocks_yes_never_touches_an_envelope_that_is_not_the_sessions(w
     """Two-tier consent: a swarm's envelope is the one its user signed in their own terminal, and another session's is
     its own user's. A relayed confirm_spend=True opens this session's own beside it."""
     app = world.app
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     led.add_envelope("env-00000000feed", facility="fakehpc", account=None, unit="billing units", cap=1000.0,
                      deadline=4e9, approved_by=whose, owner=Owner.here())
     before = led.envelope("env-00000000feed")
@@ -1069,7 +1069,7 @@ async def test_a_block_is_not_held_up_by_a_campaigns_budget_past_its_deadline(tm
 
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
-    led, past = batch.ledger_of(app), time.time() - 60
+    led, past = ledger_session.ledger_of(app), time.time() - 60
     led.update_envelope(out.envelope.envelope_id, deadline=past)
     led.update_campaign(out.campaign.campaign_id, deadline=past)
     await server._status(app, out.campaign.campaign_id)
@@ -1092,7 +1092,7 @@ async def test_a_yes_never_meets_a_jobs_budget_past_its_deadline(passes, ceiling
         monkeypatch.setenv(CEILING, ceiling)
     app = world.app
     eid = (await _confirmed(app, envelope={"cap": 8})).envelope.envelope_id    # its job holds 4.2
-    led, login = batch.ledger_of(app), sched_channel._login
+    led, login = ledger_session.ledger_of(app), sched_channel._login
 
     def runs_out(in_s: float) -> float:
         led.update_envelope(eid, deadline=(at := time.time() + in_s))
@@ -1131,7 +1131,7 @@ async def test_a_block_budget_nothing_fits_beside_is_closed_by_the_step_its_answ
     app = world.app
     await _block(app)
     await _idled_out(world, ran_s=600)
-    led, [row] = batch.ledger_of(app), _rows(app)
+    led, [row] = ledger_session.ledger_of(app), _rows(app)
     led.update_job(row["id"], meter_source="sacct", charged=float("inf"), state="ended")
     asked, yes, job = await _block(app, yes=False), await _block(app), await _submit(app, envelope={"cap": 9})
     assert (asked.status, yes.status) == ("needs_confirmation", "needs_confirmation") and len(_rows(app)) == 1, yes
@@ -1147,7 +1147,7 @@ async def test_a_block_budget_nothing_fits_beside_is_closed_by_the_step_its_answ
 
 
 def _counted_against_the_ceiling(app) -> float:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     return sum(led.ceiling_share(e) for e in _envelopes(app) if e["state"] != "closed")
 
 
@@ -1185,7 +1185,7 @@ async def test_a_block_that_outlives_its_budgets_deadline_is_counted_there_until
     """A block runs on past its budget's deadline, and that budget goes on holding it: a jobs' budget counts it only
     once its row there is settled."""
     monkeypatch.setenv(CEILING, "9")
-    app, led = world.app, batch.ledger_of(world.app)
+    app, led = world.app, ledger_session.ledger_of(world.app)
     await _block(app)
     job, [row] = _running(world), _rows(app)
     await governance.tick(app)
@@ -1213,7 +1213,7 @@ async def test_a_block_that_outlives_its_budget_is_counted_by_another_sessions_j
     await _block(app)
     job, [row] = _running(world), _rows(app)
     await governance.tick(app)
-    batch.ledger_of(app).update_envelope(row["envelope_id"], deadline=time.time() - 1)
+    ledger_session.ledger_of(app).update_envelope(row["envelope_id"], deadline=time.time() - 1)
     await governance.tick(app)
     asked = await _submit(_new_session(world, owner_gone=False))
     assert [u.native_id for u in asked.envelope.unledgered] == [job], asked.envelope
@@ -1233,7 +1233,7 @@ async def test_a_stop_frees_the_ceiling_of_a_gone_servers_block_nobody_read(worl
         app.state.endpoint_id = None
     await _block(app)
     if budgets_endpoint == "an earlier one":
-        led = batch.ledger_of(app)
+        led = ledger_session.ledger_of(app)
         led.update_envelope(led.envelopes(facility=governance.facility_key(app))[0]["id"], endpoint_id="earlier-eid")
     app2 = _new_session(world)
     app2.state.endpoint_id = app.state.endpoint_id
@@ -1286,7 +1286,7 @@ async def test_a_gone_servers_block_in_a_jobs_budget_is_not_held_for_good_on_a_f
     from tests.support.facility_world import _mep_app
 
     app = await _mep_app(tmp_path, monkeypatch)
-    led, now = batch.ledger_of(app), time.time()
+    led, now = ledger_session.ledger_of(app), time.time()
     led.add_envelope("env-0000000090ne", facility=governance.facility_key(app), account="hpcb", unit="node-hours",
                      cap=10.0, deadline=now + 4 * 3600, approved_by="gone", owner=Owner(Owner.here().host, 2 ** 22 + 7),
                      endpoint_id=app.state.endpoint_id)

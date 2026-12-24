@@ -171,18 +171,18 @@ def _no_wrapper(monkeypatch):
 
 
 async def test_a_missing_wrapper_refuses_run_batch_with_nothing_recorded_or_sent(tmp_path, _no_wrapper):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from tests.test_batch_phase1 import _batch_app
 
     app, _rt, runner = await _batch_app()
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 0}], task_walltime_s=60,
                                   results_dir=str(tmp_path / "out"))
     assert out.phase == "refused" and "no-such.sh" in out.notice and "reinstall" in out.notice, out
-    assert batch.ledger_of(app).batches() == [] and not any(row_engine.RESULT_MARK in c for c in runner.commands)
+    assert ledger_session.ledger_of(app).batches() == [] and not any(row_engine.RESULT_MARK in c for c in runner.commands)
 
 
 async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reserved(tmp_path, monkeypatch):
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _batch_app, _ok_report, _start
 
     app, _rt, runner = await _batch_app(workers=3)                       # capacity 2: four rows wait
@@ -193,7 +193,7 @@ async def test_a_wrapper_gone_under_a_running_batch_raises_before_a_row_is_reser
         runner.futures[0].finish(_ok_report(0))                         # a slot frees: the next pass would admit
         before = len(runner.commands)
         with pytest.raises(RuntimeError, match=r"no-such\.sh"):
-            await batch.tick(app, out.batch_id)
+            await work_queue.tick(app, out.batch_id)
         assert len(runner.commands) == before
         assert app.ledger.counts(out.batch_id).get("backlog") == 4, app.ledger.counts(out.batch_id)
     finally:

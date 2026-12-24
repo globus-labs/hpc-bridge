@@ -64,7 +64,7 @@ def _at_the_stop(kw) -> bool:
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_a_stop_on_a_busy_ledger_is_not_down_while_its_envelope_still_admits(world, monkeypatch):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 30", envelope={"cap": 20})
@@ -73,13 +73,13 @@ async def test_r1_a_stop_on_a_busy_ledger_is_not_down_while_its_envelope_still_a
         hits = _busy_on(monkeypatch, "update_envelope", when=_at_the_stop)
         st = await server._stop_endpoint(world.app)
         monkeypatch.undo()
-        e = batch.ledger_of(world.app).envelope(env)
+        e = ledger_session.ledger_of(world.app).envelope(env)
         assert hits and set(hits) == {"LedgerBusy"}, hits   # the stop closes admission first, and again after
         assert e["state"] in ENVELOPE_ADMITTING            # the close did not land...
         assert st.status != "down"                         # ...so the stop is not done, and says why
         assert "could not be read" in (st.notice or "") and "call it again" in (st.notice or ""), st.notice
         await server._stop_endpoint(world.app)             # the stop made again closes admission
-        assert batch.ledger_of(world.app).envelope(env)["state"] not in ENVELOPE_ADMITTING
+        assert ledger_session.ledger_of(world.app).envelope(env)["state"] not in ENVELOPE_ADMITTING
         again = await _submit(world.app, command="sleep 61")
         assert again.phase != "queued", (again.phase, again.reason)   # proposed afresh, never under the old yes
 
@@ -88,7 +88,7 @@ async def test_r1_a_stop_on_a_busy_ledger_is_not_down_while_its_envelope_still_a
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_a_teardown_on_a_busy_ledger_says_its_admission_was_not_closed(world, monkeypatch):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 30", envelope={"cap": 20})
@@ -97,7 +97,7 @@ async def test_r1_a_teardown_on_a_busy_ledger_says_its_admission_was_not_closed(
         got = server._teardown_admission(world.app)
         monkeypatch.undo()
         assert hits == ["LedgerBusy"]
-        assert batch.ledger_of(world.app).envelope(env)["state"] in ENVELOPE_ADMITTING
+        assert ledger_session.ledger_of(world.app).envelope(env)["state"] in ENVELOPE_ADMITTING
         assert got[0] is True and got[1] is not None and got[1].startswith("LedgerBusy"), got
 
     await asyncio.wait_for(body(), T)

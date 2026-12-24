@@ -52,8 +52,8 @@ BUSY_TIMEOUT_MS = 10_000
 # walltime gate shut, its server gone) holds nothing back for longer than this.
 WANT_FRESH_S = 30.0
 # How long past its admission a row a gone server left in flight can still hold a worker of the block: task_walltime_s
-# plus this — `batch.HOLD_MARGIN_S`, derived from the wrapper's own arithmetic plus a delivery allowance (batch passes
-# it; a test ties the two).
+# plus this — `work_queue.HOLD_MARGIN_S`, derived from the wrapper's own arithmetic plus a delivery allowance (the queue
+# passes it; a test ties the two).
 HOLD_MARGIN_S = 75.0
 
 # Network and shared filesystems SQLite's WAL cannot run on (its shared-memory index needs one host's mmap and POSIX
@@ -1301,7 +1301,7 @@ class Ledger:
         - `in_flight`: while the server that SENT it runs (it settles or presumes it; a row recorded before its sender
           was: its batch's lease holder); a gone server's only until task_walltime_s + `margin_s` past its admission
           (`HOLD_MARGIN_S`: the wrapper's own end, and delivery) — also once another server took the batch over;
-        - `submit_unknown`: until EVIDENCE says its task can no longer run (`unheld`, `batch._unknown_evidence`), or
+        - `submit_unknown`: until EVIDENCE says its task can no longer run (`unheld`, `SessionBlock.look`), or
           reconciliation settles it — whatever its batch's state or server (review round 2: a failed POST may have
           queued it, and on a MEP the next submit with that config delivers it). Never silently: a batch it holds is
           told which batch holds it (`Reserved.holders`);
@@ -2141,7 +2141,7 @@ class Ledger:
                                                  json.dumps(detail, default=str)))
 
     # -- events ----------------------------------------------------------------------------------------------------
-    # -- campaigns (batch phase 3a: hpc_bridge.pool) ----------------------------------------------------------------
+    # -- campaigns (batch phase 3a: hpc_bridge.work_queue) -------------------------------------------------------------
     def add_campaign(self, campaign_id: str, *, facility: str | None, endpoint_id: str | None, scheduler: str,
                      session: str, owner: Owner, uec: dict[str, Any], uec_hash: str, pool: dict[str, Any],
                      terms: dict[str, Any], task_walltime_s: float, walltime_s: float, max_blocks: int, nodes: int,
@@ -2276,10 +2276,10 @@ class Ledger:
                        batch_id: str | None = None) -> list[tuple[str | None, int | None, int, float | None]]:
         """The fewest CPUs a row saw at its start (`nproc`), per block (its job) and the workers its block ran
         (PARSL_WORKER_COUNT), over one batch's rows, else a campaign's: (job_id, workers, min nproc, the latest start of
-        a row there). One aggregate, never the rows: a campaign's status reads it on every call (pool._short_words).
-        By the task table's own key (batch_id) — a campaign's batches as a subquery — so it searches the campaign's
-        rows, never scans the ledger's whole history (review round 2: `batch.campaign_id` has no index, and a join on
-        it scanned every task row ever held)."""
+        a row there). One aggregate, never the rows: a campaign's status reads it on every call
+        (work_queue._short_words). By the task table's own key (batch_id) — a campaign's batches as a subquery — so it
+        searches the campaign's rows, never scans the ledger's whole history (review round 2: `batch.campaign_id` has
+        no index, and a join on it scanned every task row ever held)."""
         where, arg = (("t.batch_id = ?", batch_id) if batch_id is not None else
                       ("t.batch_id in (select id from batch where campaign_id = ?)", campaign_id))
         return [(r[0], r[1], int(r[2]), r[3]) for r in self._con.execute(

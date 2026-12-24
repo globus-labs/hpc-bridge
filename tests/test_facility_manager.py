@@ -17,7 +17,6 @@ from globus_compute_sdk.errors import TaskExecutionFailed
 from mcp.server.fastmcp import FastMCP
 
 from hpc_bridge import (
-    batch,
     binding,
     config,
     connect,
@@ -25,12 +24,14 @@ from hpc_bridge import (
     display,
     earlier,
     elsewhere,
+    ledger_listing,
+    ledger_session,
     login_gate,
-    pool,
     sched_channel,
     server,
     swarm_nodes,
     warmth,
+    work_queue,
 )
 from hpc_bridge.agents import Agent
 from hpc_bridge.catalog.entry import CatalogEntry
@@ -445,7 +446,7 @@ async def test_a_stop_names_the_block_an_earlier_server_left_on_another_facility
     for context in bound.values():
         context.shapes.clear()
     bound["anvil"].state.endpoint_id = None                                  # torn down
-    led = batch.ledger_of(session.app)
+    led = ledger_session.ledger_of(session.app)
     _rec(led, "ep-delta", "7", facility="delta", job="4242", up_at=time.time(), walltime_s=36000,
          owner_pid=_gone_pid())
     _rec(led, "ep-delta", "8", facility="delta", job="4343", up_at=time.time(), walltime_s=36000,
@@ -466,7 +467,7 @@ async def test_a_stop_with_nothing_here_names_a_running_servers_block_on_a_conne
         context.shapes.clear()
     bound["anvil"].state.endpoint_id = None                                  # torn down
     session.app.facility_manager.bind(bound["anvil"])
-    _rec(batch.ledger_of(session.app), "ep-delta", "8", facility="delta", job="4343", up_at=time.time(),
+    _rec(ledger_session.ledger_of(session.app), "ep-delta", "8", facility="delta", job="4343", up_at=time.time(),
          walltime_s=36000, owner_pid=os.getpid(), owner_start=earlier._me().started)
     log = _scripted_login(monkeypatch)
     for tool in ("stop_endpoint", "teardown_endpoint"):
@@ -494,18 +495,18 @@ BID, CID = "batch-0123456789ab", "camp-0123456789ab"
 
 def _batch(app: AppCtx, facility: str, *, endpoint_id: str | None = None) -> str:
     """A batch of one row this process runs, recorded on `facility`."""
-    batch.ledger_of(app).add_batch(
+    ledger_session.ledger_of(app).add_batch(
         BID, command="true", rows=[{"i": 1}], task_walltime_s=60, capacity=1, results_dir="r", idempotent=False,
-        endpoint_id=endpoint_id or f"ep-{facility}", uec_hash="h", session_id="default", owner=batch.owner_of(app),
+        endpoint_id=endpoint_id or f"ep-{facility}", uec_hash="h", session_id="default", owner=ledger_session.owner_of(app),
         facility=facility)
     return BID
 
 
 def _campaign(app: AppCtx, facility: str) -> str:
     """An open campaign of this session's, recorded on `facility`."""
-    batch.ledger_of(app).add_campaign(
+    ledger_session.ledger_of(app).add_campaign(
         CID, facility=facility, endpoint_id=f"ep-{facility}", scheduler="slurm", session=app.session_token,
-        owner=batch.owner_of(app), uec={}, uec_hash="h", pool={}, terms={}, task_walltime_s=60, walltime_s=600,
+        owner=ledger_session.owner_of(app), uec={}, uec_hash="h", pool={}, terms={}, task_walltime_s=60, walltime_s=600,
         max_blocks=1, nodes=1, workers_per_node=1, drain_period_s=60, max_idletime_s=60, deadline=time.time() + 3600,
         at_deadline="drain", envelope_id=None, job_id=None, block_request=1)
     return CID
@@ -575,9 +576,9 @@ async def test_a_check_still_queued_after_a_confirmed_release_is_named(monkeypat
 async def test_a_batch_row_the_service_may_have_queued_is_named(monkeypatch):
     session, bound = _facilities("anvil", "delta")
     bound["anvil"].shapes.clear()
-    led = batch.ledger_of(session.app)
+    led = ledger_session.ledger_of(session.app)
     bid = _batch(session.app, "anvil")
-    (row,) = led.reserve(bid, batch.owner_of(session.app), 1, uec_hash="h")
+    (row,) = led.reserve(bid, ledger_session.owner_of(session.app), 1, uec_hash="h")
     assert led.settle(bid, row.index, row.attempt, "submit_unknown", unknown_since=time.time())
     led.update_batch(bid, state="needs_confirmation")
     _scripted_login(monkeypatch)
@@ -632,7 +633,7 @@ async def test_a_ledger_that_is_busy_never_fails_what_names_the_other_facilities
     def busy(self, *_a, **_kw):
         raise LedgerBusy("database is locked")
 
-    assert batch.ledger_of(session.app) is not None
+    assert ledger_session.ledger_of(session.app) is not None
     for read in ("swarms", "campaigns", "batches", "open_blocks"):
         monkeypatch.setattr(Ledger, read, busy)
     delta = session.app.on(bound["delta"])
@@ -663,7 +664,7 @@ async def test_the_swarm_loop_reads_a_submit_on_the_facility_it_was_sent_on(tmp_
     other.state.endpoint_id = "ep-other"
     sid, late = await _collect_held(w, g)
     late[0].task_id = UUID
-    led = batch.ledger_of(w.app)
+    led = ledger_session.ledger_of(w.app)
     await swarm_nodes.tick(w.app.on(other))
     assert led.swarm(sid)["state"] == "open", led.swarm(sid)["close_reason"]
     assert (led.itask(UUID) or {}).get("endpoint_id") == EID          # recorded where it is, for a server to come
@@ -704,14 +705,14 @@ async def test_a_globus_task_id_takes_a_poll_there_too():
 def test_a_task_the_ledger_knows_is_on_the_facility_of_its_record(monkeypatch):
     """One no handle of this process holds: an earlier server's command, a batch's row."""
     session, bound = _facilities("anvil", "delta")
-    led = batch.ledger_of(session.app)
+    led = ledger_session.ledger_of(session.app)
     led.record_itask(UUID, endpoint_id="ep-anvil", shape="compute", session_id="default", result_key=None,
                      state_dir=None, handle="compute-1")
     assert core._home_of(session.app, UUID) is bound["anvil"]
     row = str(uuid.uuid4())
     led.add_batch("batch-0123456789ab", command="true", rows=[{"i": 1}], task_walltime_s=60, capacity=1,
                   results_dir="r", idempotent=False, endpoint_id="ep-anvil", uec_hash=None, session_id="default",
-                  owner=batch.owner_of(session.app), facility="anvil")
+                  owner=ledger_session.owner_of(session.app), facility="anvil")
     monkeypatch.setattr(type(led), "task_by_tid", lambda self, tid: self.task("batch-0123456789ab", 0) if tid == row
                         else None)
     assert core._home_of(session.app, row) is bound["anvil"]
@@ -737,7 +738,7 @@ async def test_an_id_with_another_facility_named_is_refused_and_changes_nothing(
     """The call had run on the facility named: it took the batch's lease there (one process, one lease), ran it a second
     time, and wrote its CANCELLED marker to the wrong login node."""
     session, bound = _facilities("anvil", "delta")
-    led = batch.ledger_of(session.app)
+    led = ledger_session.ledger_of(session.app)
     bid, cid = _batch(session.app, "anvil"), _campaign(session.app, "anvil")
     before = (led.batch(bid), led.campaign(cid), led.counts(bid))
 
@@ -759,7 +760,7 @@ async def test_an_id_with_another_facility_named_is_refused_and_changes_nothing(
 async def test_a_batch_is_run_on_its_own_facility_only():
     """Its facility not connected (a server that started again, on another): it is read, never taken over."""
     session, bound = _facilities("anvil", "delta")
-    led = batch.ledger_of(session.app)
+    led = ledger_session.ledger_of(session.app)
     bid = _batch(session.app, "polaris")
     before = led.batch(bid)
     seen = await session.call().status(bid)
@@ -783,7 +784,7 @@ async def test_a_batch_whose_endpoint_was_torn_down_keeps_its_one_run():
     bound["anvil"].machine = "anvil-by-another-name"
     await session.call().status(bid)
     assert bound["anvil"].batches[bid] is run and not bound["delta"].batches
-    assert batch._adopt(session.app.on(bound["delta"]), bid) is None
+    assert work_queue._adopt(session.app.on(bound["delta"]), bid) is None
 
 
 async def test_a_batch_taken_up_with_nothing_connected_goes_to_its_facility_once_it_is(monkeypatch):
@@ -805,13 +806,13 @@ async def test_a_campaign_has_one_live_record_on_its_own_facility():
     cid = _campaign(session.app, "anvil")
     anvil, delta = (session.app.on(c) for c in bound.values())
     # asked on another facility: refused before anything is made there
-    out = await pool._resume(delta, cid, confirm_spend=True)
+    out = await work_queue._resume_campaign(delta, cid, confirm_spend=True)
     assert (out.phase, out.reason) == ("refused", "elsewhere") and not delta.campaigns, out
     # read there while its own was not connected: it moves home, and is one record still
-    camp = batch.ledger_of(session.app).campaign(cid)
-    read = pool._live(delta, camp)
-    assert pool._live(anvil, camp) is read and cid in anvil.campaigns and not delta.campaigns
-    assert pool._live(delta, camp) is read and not delta.campaigns
+    camp = ledger_session.ledger_of(session.app).campaign(cid)
+    read = work_queue._live(delta, camp)
+    assert work_queue._live(anvil, camp) is read and cid in anvil.campaigns and not delta.campaigns
+    assert work_queue._live(delta, camp) is read and not delta.campaigns
 
 
 async def test_a_swarm_node_s_handle_takes_its_calls_to_the_swarm_s_facility(tmp_path, monkeypatch):
@@ -880,13 +881,13 @@ async def test_a_listing_of_one_facility_says_what_runs_on_its_login_node(monkey
 
 async def test_a_batch_this_server_runs_on_another_facility_never_looks_abandoned():
     session, bound = _facilities("anvil", "delta")
-    led, anvil = batch.ledger_of(session.app), session.app.on(bound["anvil"])
+    led, anvil = ledger_session.ledger_of(session.app), session.app.on(bound["anvil"])
     bid = _batch(session.app, "anvil")
     led.retire("ep-anvil", "h", why="stopped")
-    (listed,) = batch.listing(session.app).entries
+    (listed,) = ledger_listing.listing(session.app).entries
     assert "retired" in listed.stale                                          # no server runs it
-    batch._adopt(anvil, bid)
-    (listed,) = batch.listing(session.app).entries
+    work_queue._adopt(anvil, bid)
+    (listed,) = ledger_listing.listing(session.app).entries
     assert listed.stale is None, listed
 
 
@@ -903,7 +904,7 @@ async def test_another_login_leaves_no_runner_on_the_old_one():
 def test_a_stop_with_no_endpoint_here_goes_to_no_other_connected_facility():
     session, bound = _facilities("anvil", "delta")
     bound["anvil"].state.endpoint_id = None          # torn down: its stop is for what earlier servers left, by record
-    led = batch.ledger_of(session.app)
+    led = ledger_session.ledger_of(session.app)
     for eid, facility in (("ep-delta", "delta"), ("ep-old", "anvil"), ("ep-far", "polaris")):
         _rec(led, eid, "1", facility=facility, owner_pid=_gone_pid())
 

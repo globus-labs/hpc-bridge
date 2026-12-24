@@ -548,13 +548,13 @@ def test_r2_4_the_running_notice_says_what_each_shape_does_at_its_ceiling():
 async def _unknown_fate(app, sched, *, partition: str, running: bool = True):
     """A job whose submit's answer never came back (`submit_unknown`, no native id), and which in fact went out and
     runs under its name hpcb-<job id>."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     out = await _confirmed(app, command="sleep 3600", partition=partition, envelope={"cap": 50})
     nid = out.job.native_id.split(".")[0].split("[")[0]
     if running:
         sched.set(nid, state="RUNNING", elapsed=60)
-    batch.ledger_of(app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
+    ledger_session.ledger_of(app).update_job(out.job.job_id, native_id=None, state="submit_unknown")
     sched.knob(hide_sacct=[nid])
     return out.job.job_id, nid
 
@@ -603,7 +603,7 @@ async def test_r2_5_past_its_window_a_cut_command_ends_with_its_cause(tmp_path, 
     passed: poll_task by its Globus id ends, saying so, instead of "still pending" forever."""
     import uuid
 
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from tests.test_batch_phase1 import _batch_app, _local_login
 
     root = tmp_path / "root"
@@ -614,8 +614,8 @@ async def test_r2_5_past_its_window_a_cut_command_ends_with_its_cause(tmp_path, 
     _login_through(monkeypatch, _local_login(tmp_path))
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
-    batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
-                                      result_key="k1", state_dir=str(root), handle=None)
+    ledger_session.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
+                                               result_key="k1", state_dir=str(root), handle=None)
     got = await server._poll_task(app, tid, 0)
     assert got.phase == "failed" and got.exit_code is None, got
     assert "ceiling" in (got.notice or "") and "step 2" in (got.stdout or ""), got
@@ -713,14 +713,14 @@ async def test_r3_1_a_polled_cut_reaches_the_agent_as_a_cut(monkeypatch):
 async def test_r3_1_a_cut_read_back_by_its_globus_id_says_so(monkeypatch):
     import uuid
 
-    from hpc_bridge import batch, row_engine, server
+    from hpc_bridge import globus_tasks, ledger_session, row_engine, server
     from tests.test_batch_phase1 import _batch_app
 
     app, _rt, _runner = await _batch_app()
     tid = str(uuid.uuid4())
-    batch.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
-                                      result_key="k1", state_dir="/nowhere", handle=None)
-    monkeypatch.setattr(batch, "lookup_client", lambda app, run=None: object())
+    ledger_session.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
+                                               result_key="k1", state_dir="/nowhere", handle=None)
+    monkeypatch.setattr(globus_tasks, "lookup_client", lambda app, runner=None: object())
     monkeypatch.setattr(row_engine, "collect_rest", lambda client, ids: {tid: row_engine.RestResult("success", result={
         "returncode": 124, "stdout": "epoch 41\n", "stderr": "HPCB_CEILING_CUT 1780\n"})})
     got = await server._poll_task(app, tid, 0)

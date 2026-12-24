@@ -6,7 +6,7 @@
 **A view, not a holder (consolidation Stage 7; [[Several facilities at once]]).** An `AppCtx` holds no state of its own. It reads and writes one `FacilityContext` (`app.here`) for what is a facility's, and the shared `SessionState` for the rest, so `app.shapes`, `app.lock` or `app.tasks` are always those of the facility the call is for. The fields named `AppCtx.x` below are on one of those two.
 - `app.on(context)` — the same call seen from another facility; `app.views()` — one view per facility; `app.for_call(scope, context)` — a tool call's own view.
 - `app.call` (`Call`) — what belongs to one tool call: its conversation (`agent_scope`), its agent (`agent`), the facility it named (`named`) or bound (`bound`), and the note of a Globus login that landed during it.
-- `app.login_channel` (`LoginChannel`, a protocol) — hpc-bridge's own commands on the free login shape: `runner`, `reader`, `busy` and `idle`, each on the endpoint of the view it is given. The server's is `commands.LoginWorker`; a test gives a session another. It replaced four callbacks on [[batch]] that the server had set at import.
+- `app.login_channel` (`LoginChannel`, a protocol) — hpc-bridge's own commands on the free login shape: `runner`, `reader`, `busy` and `idle`, each on the endpoint of the view it is given. The server's is `commands.LoginWorker`; a test gives a session another. It replaced four callbacks on [[work_queue]] that the server had set at import.
 - `default_facility(app)` — the facility of this agent's calls that name none (`SessionState.default_of`): its own, else its conversation's, else the session's (the last one connected; always that for a call nothing names the agent of). `connected(app)` sets it, for a connect.
 - `view_of(app, endpoint_id, facility)` — the session seen from the facility a record names, for work found by its record (an id, a swarm).
 - `ask_preauth`, `preauths`, `forget_preauth` — the one-time logins waited for, kept per (conversation, facility) as `PendingPreauth` (the ssh target, and the call to make again). The facility is its key (`facility_key`: `polaris-personal`), the name every answer gives it; a connect that got in clears what was asked under any of its names.
@@ -34,7 +34,7 @@ each is reset in one line:
   `rt.block = Block()`; `_void_warm` clears `block.warm_confirmed_at` alone, since a failed dispatch or check keeps the
   block's identity. `warm_since` (the spend clock) stays a plain field. The record IS the block's identity (2026-12-06,
   the modelling review's M1 C2): evidence carries the record it was gathered on (`TaskHandle.block`, a batch row's
-  `_Run.sent_block`, the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
+  `Sent.note` ([[session_block]] `send`), the probe's words in `probe_said`), and `warmth._same_block` — `rt.block is block` — is the one
   rule for whether it is news about the shape's block. `block_epoch` (bumped by a switch) is read for wording only.
   The block also keeps what is out on it and what it answered (review round 1, 2026-12-06): `waiting` (calls in their
   sync-wait, beside the runtime's `inflight`) and `rows` (batch rows, beside `batch_inflight`). The runtime's counts

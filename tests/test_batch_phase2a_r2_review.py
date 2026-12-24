@@ -92,11 +92,11 @@ async def test_control_pbs_first_admission_counts_the_bypass_job_when_the_server
 
 # ---- item 6 (P4): the 10-minute housekeeping refuses a confirmed block's reservation ----------------------------------
 async def test_stale_housekeeping_does_not_free_a_block_reservation(world):
-    from hpc_bridge import batch, governance
+    from hpc_bridge import governance, ledger_session
 
     async def body():
         out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
-        led = batch.ledger_of(world.app)
+        led = ledger_session.ledger_of(world.app)
         eid = out.envelope.envelope_id
         led.reserve_job(eid, "job-0000000000aa", session=world.app.session_token, worst_case=16.0, nodes=4,
                         source="pool_block", walltime_s=3600, rate=16.0, now=time.time() - 700)
@@ -169,14 +169,14 @@ async def test_wrapper_keeps_the_commands_own_path_for_the_job(world):
 async def test_a_leaked_jobs_own_sbatch_is_not_left_held_forever(world):
     """The job submitted by absolute path inherits the command's PATH (the wrapper on it); its own `sbatch` later (a
     pipeline step) must fall through to the real one once the hand is closed — never held into a closed hand."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
         script = _hand_script(world)
         real = world.sched.bin / "sbatch"
         await server._run_shell(world.app, f"{real} {script}", shape="login", agent_call=True, confirm_spend=True)
-        led = batch.ledger_of(world.app)
+        led = ledger_session.ledger_of(world.app)
         hands = led.hands(states=("open", "closed", "gone"))
         leaked = next(j for j in world.sched.submitted() if j["id"] != first.job.native_id)
         env = {**world.sched.env(), "HOME": str(world.tmp / "home")}
@@ -214,7 +214,7 @@ async def test_a_script_argument_is_passed_through_and_the_job_adopted(world, ar
 async def test_a_cancelled_hand_that_never_ran_does_not_sweep_in_later_jobs(world, monkeypatch):
     """The client cancels the gated run_shell while the session warms (_ready_session): the hand must not stay open
     and sweep every later job of the user's in as this command's."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
@@ -234,8 +234,8 @@ async def test_a_cancelled_hand_that_never_ran_does_not_sweep_in_later_jobs(worl
         later = world.sched.add_job(name="mine-from-my-terminal", state="RUNNING", elapsed=0, timelimit_min=60,
                                     billing=4)
         await server._status(world.app, first.envelope.envelope_id)
-        rows = [j for j in batch.ledger_of(world.app).jobs() if j.get("native_id") == later]
-        open_hands = batch.ledger_of(world.app).hands()
+        rows = [j for j in ledger_session.ledger_of(world.app).jobs() if j.get("native_id") == later]
+        open_hands = ledger_session.ledger_of(world.app).hands()
         assert not rows, (rows[0].get("reason"), rows[0].get("hand"), [h["state"] for h in open_hands])
 
     await _w(body())
@@ -243,11 +243,11 @@ async def test_a_cancelled_hand_that_never_ran_does_not_sweep_in_later_jobs(worl
 
 # ---- item 8 (P5): another facility's PBS job carries no scheduler deadline --------------------------------------------
 async def test_other_facility_pbs_job_past_deadline_plus_walltime_still_counts(world):
-    from hpc_bridge import batch, sched_jobs
+    from hpc_bridge import ledger_session, sched_jobs
     from hpc_bridge.ledger import Owner
 
     async def body():
-        led = batch.ledger_of(world.app)
+        led = ledger_session.ledger_of(world.app)
         now = time.time()
         led.add_envelope("env-0000000000bb", facility="polarisish", account="a", unit="u", cap=50,
                          deadline=now - 7200, approved_by="s-old", owner=Owner.here(), now=now - 90000)

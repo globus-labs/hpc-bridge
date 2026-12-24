@@ -105,7 +105,7 @@ async def test_a_facility_stop_banks_a_busy_block_to_its_walltime_and_the_allowa
 async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_the_allowance():
     """The block in front runs out its last minutes on its own after the switch: banked to its end (its ~70 s left) and
     the 3 min a facility may bill past it — on origin/main, to its end alone."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
 
     app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
@@ -113,7 +113,7 @@ async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_t
     out, _run, runner = await _at_next_block(app)
     before = app.released_spend
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.shapes["compute"] is not rt                             # switched
     assert app.released_spend - before >= (60 + 180) / 3600, (before, app.released_spend)
 
@@ -180,13 +180,13 @@ async def test_the_ceiling_refuses_a_job_whose_worst_case_with_the_allowance_pas
 
 
 async def test_status_and_the_dashboard_hold_a_reserved_job_at_its_worst_case_with_the_allowance(world):
-    from hpc_bridge import batch, server, telemetry
+    from hpc_bridge import ledger_session, server, telemetry
 
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 10})
     world.sched.knob(sacct_down=True)                                 # nothing read: the reservation holds
     env = await server._status(world.app, out.envelope.envelope_id)
     assert env.envelope.spent + env.envelope.committed == pytest.approx(4.2), env.envelope
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
     rec = telemetry._record(led, "job", out.job.job_id, time.time())
     assert re.match(r"holds 4\.2 billing units", rec["billing"]), rec["billing"]
 
@@ -194,17 +194,17 @@ async def test_status_and_the_dashboard_hold_a_reserved_job_at_its_worst_case_wi
 # ---- a campaign pool -----------------------------------------------------------------------------------------------------
 
 def test_a_pools_worst_case_bills_each_block_the_allowance_past_its_end():
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms
 
     day = 24 * 3600
     # blocks as short as a 120 s idle release, each billing up to 300 s: 2.5× the horizon, and the last 1 h + 3 min
-    assert pool.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=120, min_charge_h=None,
+    assert pool_terms.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=120, min_charge_h=None,
                            horizon_s=day) == pytest.approx(24 * 2.5 + 1.05)
     # a facility's pool (two blocks after the deadline), a 2 h minimum over 1 h blocks: the minimum decides
-    assert pool.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0, horizon_s=day,
+    assert pool_terms.worst_case(max_blocks=1, rate=1.0, walltime_s=3600, idle_s=7200, min_charge_h=2.0, horizon_s=day,
                            after=2) == pytest.approx(24 * 2 + 2 * 2)
-    assert pool.slot_factor(600, None) == pytest.approx(1.3)
-    assert pool.slot_words(120, None, "01:00:00") == (f"its run + {ALLOW}", "01:00:00 walltime + 3 min")
+    assert pool_terms.slot_factor(600, None) == pytest.approx(1.3)
+    assert pool_terms.slot_words(120, None, "01:00:00") == (f"its run + {ALLOW}", "01:00:00 walltime + 3 min")
 
 
 async def test_a_campaigns_terms_say_what_each_block_is_charged(tmp_path):
@@ -251,7 +251,7 @@ def _epoch(iso: str) -> float:
 
 @pytest.mark.slow
 async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allowance(tmp_path, monkeypatch):
-    from hpc_bridge import batch, resources, server
+    from hpc_bridge import ledger_session, resources, server
     from tests.test_campaign_phase3b import JOB, _opened, _polaris, _rows, _until_done
 
     app = await _polaris(tmp_path, monkeypatch)
@@ -261,7 +261,7 @@ async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allow
     assert (await _until_done(app, b.batch_id)).phase == "done"
     r = await server._cancel(app, cid, "drain")
     left = next(x for x in r.blocks_left if x.job_id == JOB)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     wall = float(led.campaign(cid)["walltime_s"])
     first = min(float(t["started_at"]) for bb in led.campaign_batches(cid) for t in led.tasks(bb["id"])
                 if t.get("job_id") == JOB and t.get("started_at"))
@@ -269,27 +269,28 @@ async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allow
 
 
 async def test_a_batchs_confirmed_block_bills_until_its_end_and_the_allowance():
-    from hpc_bridge import batch, resources
+    from hpc_bridge import resources, work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
     app, _rt, _runner = await _batch_app()
     out = await _start(app, n=2)
     run = app.batches[out.batch_id]
-    run.block_end_at = end = batch._now() + 600
-    mine = next(b for b in batch._blocks_left(app, run) if "stop_endpoint() releases it" in b.how_to_end)
+    run.backend.block_end_at = end = work_queue._now() + 600
+    left = run.backend.blocks_left(app, run, app.ledger.batch(out.batch_id))
+    mine = next(b for b in left if "stop_endpoint() releases it" in b.how_to_end)
     assert abs(_epoch(mine.bill_until) - (end + resources.CHARGE_ALLOWANCE_S)) <= 1.0, mine
 
 
 async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_allowance():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
 
     app, _rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
     out, run, runner = await _at_next_block(app)
     runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    before = batch._now()
-    await batch.tick(app, out.batch_id)
-    (_job, end), = run.switched_left
+    before = work_queue._now()
+    await work_queue.tick(app, out.batch_id)
+    (_job, end), = run.backend.switched_left
     assert end >= before + 60 + 180 - 1, (end - before)      # its ~70 s left and the 3 min, as the bank counts it
 
 

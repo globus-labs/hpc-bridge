@@ -165,7 +165,7 @@ def facts_of(text: str, wire: dict[str, Any], scheduler: str = "pbs") -> dict[st
 
 
 def unsent_idle(name: str) -> Any:
-    """The template's idle release when the pool sends none (pool.fit_facility_pool, before its minimum-charge floor)."""
+    """The template's idle release when the pool sends none (mep_pool.fit_facility_pool, before its minimum-charge floor)."""
     return uep_template.unsent_value(TEMPLATES[name], "max_idletime")
 
 

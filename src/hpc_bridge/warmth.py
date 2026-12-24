@@ -37,7 +37,7 @@ from typing import Any, Literal, TypeGuard
 
 from globus_compute_sdk.errors import SerdeError, TaskExecutionFailed
 
-from . import dispatch, display, earlier, envs, resources, session_shell
+from . import dispatch, display, earlier, envs, live_work, resources, session_shell
 from .config import (
     CANARY_TTL_S,
     SYNC_WAIT_S,
@@ -227,9 +227,9 @@ def _let_go_ended(app: AppCtx, r: LetGoRow) -> bool:
     return t is not None and (int(t.get("attempt") or 0) != r.attempt or t.get("state") not in _ROW_HOLDING)
 
 def _let_go_out(app: AppCtx) -> list[LetGoRow]:
-    """Rows of batches another server took over still out on the bound endpoint (batch._let_go), each until it ends on
-    evidence (`_let_go_ended`): no time bound ends one (review round 4, N8: a row queued behind a relaunched block ran
-    past the one round 3 guessed). Those that ended are dropped from `AppCtx.let_go_rows`."""
+    """Rows of batches another server took over still out on the bound endpoint (`live_work.let_go`), each until it ends
+    on evidence (`_let_go_ended`): no time bound ends one (review round 4, N8: a row queued behind a relaunched block
+    ran past the one round 3 guessed). Those that ended are dropped from `AppCtx.let_go_rows`."""
     app.let_go_rows = [r for r in app.let_go_rows if not _let_go_ended(app, r)]
     return [r for r in app.let_go_rows if r.endpoint_id == app.state.endpoint_id]
 
@@ -1774,7 +1774,7 @@ HELD_BLOCK = ("the compute block is held: its last submit may have queued a job,
 def held_block(rt: ShapeRuntime | None) -> str | None:
     """THE rule of a hold (#212): nothing is sent to a held block request, and only a stop or a teardown ends a hold (a
     switch moves to another block request). Every send to the shape's block reads it: a check (`_confirm_worker`), a
-    batch's row and its cancel marker (batch._admit_locked, batch._marker_block_why_not, run_batch); run_shell sends a
+    batch's row and its cancel marker (work_queue._admit, SessionBlock.stop_rows, run_batch); run_shell sends a
     command only to a block a check found warm, which a held one never is. Why nothing may be sent, or None."""
     return HELD_BLOCK if rt is not None and rt.block.may_be_queued is not None else None
 
@@ -2662,13 +2662,12 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
 
 def _batch_rows_refusal(app: AppCtx, shape: str, what: str) -> str | None:
     """A block switch (`what`: the change, said) refused while batch rows are in flight on the compute block, naming
-    them and how to end them, as stop_endpoint is (batch.in_flight_note): the run_shell task handles do not count them,
-    and on SSH the old block idles out only after them — two blocks billing (review R2-H). None: nothing holds it."""
+    them and how to end them, as stop_endpoint is (live_work.in_flight_note): the run_shell task handles do not count
+    them, and on SSH the old block idles out only after them — two blocks billing (review R2-H). None: nothing holds
+    it."""
     if shape != "compute":
         return None
-    from . import batch  # batch imports this module
-
-    held = batch.in_flight_note(app, then="ask for the new block again", paused=False)
+    held = live_work.in_flight_note(app, then="ask for the new block again", paused=False)
     return None if held is None else f"can't change {what}: {held}."
 
 def _apply_partition(app: AppCtx, shape: str, rt: ShapeRuntime, partition: str | None) -> str | None:

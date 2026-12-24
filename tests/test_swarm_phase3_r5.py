@@ -99,7 +99,8 @@ async def test_the_qsub_tasks_globus_id_is_recorded_on_the_claim_as_soon_as_it_e
 
 
 async def test_another_process_decides_the_claim_by_polling_its_task_id(tmp_path, monkeypatch):
-    from hpc_bridge import batch, swarm_nodes
+    from hpc_bridge import swarm_nodes, task_polls
+    from hpc_bridge.models import ShellOutcome
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -113,13 +114,13 @@ async def test_another_process_decides_the_claim_by_polling_its_task_id(tmp_path
     w2.clock.advance(swarm_nodes.STALE_S + 1)
     polled: list[str] = []
 
-    async def rest(app, task_id):                                              # the service's answer for that id:
+    async def rest(app, task_id, collect=None):                                # the service's answer for that id:
         polled.append(task_id)                                                 # the qsub ran; its output is the result
         late[0].release()
         r = late[0].result()
-        return batch.ShellOutcome(phase="complete", exit_code=r.returncode, stdout=r.stdout, block_state="warm")
+        return ShellOutcome(phase="complete", exit_code=r.returncode, stdout=r.stdout, block_state="warm")
 
-    monkeypatch.setattr(batch, "poll_uuid", rest)
+    monkeypatch.setattr(task_polls, "poll_uuid", rest)
     await swarm_nodes.tick(w2.app)
     row = _ledger().swarm(sid)
     assert polled == [UUID] and row["state"] == "open" and row["job_id"] not in (None, "submitting"), (polled, row)

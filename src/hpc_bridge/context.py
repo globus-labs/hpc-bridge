@@ -114,7 +114,7 @@ class Block:
 
 @dataclass
 class LetGoRow:
-    """A batch row of ours still out on the endpoint when another server took its batch's lease (batch._let_go): the
+    """A batch row of ours still out on the endpoint when another server took its batch's lease (live_work.let_go): the
     lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
     block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
     (warmth._no_idle_block) until it ends: its own future resolves, or the ledger's row for its attempt is settled
@@ -122,7 +122,7 @@ class LetGoRow:
     (review round 4 of the spend clock, N8)."""
 
     block: Block = field(repr=False, compare=False)
-    future: Future[Any] = field(repr=False, compare=False)
+    future: Any = field(repr=False, compare=False)   # its handle (`pool_backend.Handle`)
     endpoint_id: str | None = None
     batch_id: str = ""
     index: int = 0
@@ -309,8 +309,8 @@ class ShapeRuntime:
     # Synchronous dispatches in flight on this shape (run_shell / reset_session inside their sync-wait). They hold
     # no poll handle, yet they ARE the worker's work: a canary queued behind one is not evidence the block is gone.
     inflight: int = 0
-    # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, hpc_bridge.batch): work on the
-    # block like a running task — warmth, the idle presumption and the stop's busy refusal count it.
+    # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, work_queue): work on the block
+    # like a running task — warmth, the idle presumption and the stop's busy refusal count it.
     batch_inflight: int = 0
     # This shape's block submission failed (one block), and on what (`Rejection`). Set with the confirmation it voids
     # (warmth._void_rejected), cleared by the next confirmation.
@@ -621,7 +621,7 @@ class SentCheck:
     what: Literal["check", "command", "row"] = "check"
     # a command's: past this (wall clock: its ceiling — it is killed at its walltime once running — plus the grace a
     # queued one gets) it can no longer make a stop refuse; a batch row's: past this a stop no longer waits for it
-    # (batch.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
+    # (session_block.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
     ceiling_at: float | None = None
     # the key of its row on disk when it has no task id (read back from a record: the submit's row, written before the
     # service answered with an id)
@@ -834,8 +834,8 @@ class SessionState:
     # the result connections renewed. Said once.
     sleep_mark: float | None = None
     wake_note: str | None = None
-    # Batch phase 1 (hpc_bridge.batch): the durable ledger (opened on first use), this process's lease identity, and
-    # whether each batch gets a background admission/collection loop (tests drive `batch.tick` themselves).
+    # Batch phase 1 (work_queue): the durable ledger (opened on first use), this process's lease identity, and
+    # whether each batch gets a background admission/collection loop (tests drive `work_queue.tick` themselves).
     ledger: Any = None
     batch_owner: Any = None
     batch_autoloop: bool = True
@@ -879,7 +879,7 @@ class SessionState:
     # the envelopes this session proposed and the user has not yet said yes to (sched_jobs._proposal_key -> the cap
     # shown, what was held then): a yes opens at the cap the user saw, or is proposed again when what is held outgrew it
     jobs_proposals: dict[tuple, dict] = field(default_factory=dict)
-    # Batch phase 3a (hpc_bridge.pool): the campaigns this session proposed and the user has not said yes to yet (the
+    # Batch phase 3a (work_queue): the campaigns this session proposed and the user has not said yes to yet (the
     # pool's key -> the cap shown and its deadline), as `jobs_proposals`.
     campaign_proposals: dict[tuple, dict] = field(default_factory=dict)
     # Swarm phase 2 (hpc_bridge.swarm): the swarms THIS process opened (collected the user's confirmation for), by id:
@@ -994,6 +994,17 @@ def facility_meta(app: AppCtx) -> FacilityMeta:
 def facility_uep(app: AppCtx) -> UepContract:
     """The bound facility's user endpoint template contract (facility.base.UepContract)."""
     return uep_of(app.facility)
+
+def fixed_workers(app: AppCtx) -> int | None:
+    """A facility endpoint's own worker count where its template fixes it (Delta 4, Anvil 128), else None."""
+    if facility_caps(app).owns_template:
+        return None
+    value = facility_uep(app).template_value
+    try:
+        w = value("max_workers_per_node") if value is not None else None
+    except Exception:  # noqa: BLE001 - an unread template fixes nothing we know of
+        return None
+    return w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else None
 
 def facility_ssh(app: AppCtx) -> SshGateway:
     """The bound facility's SSH side, empty where it has none (facility.base.SshGateway)."""

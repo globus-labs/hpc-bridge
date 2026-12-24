@@ -1,5 +1,5 @@
 """The small findings of the Aurora swarm runs S2b and S3 (2026-12-20; vault `Planned/Agent swarms.md` §13 "Phase 7",
-`Modules/telemetry.md`, `dashboard.md`, `batch.md`, `swarm_nodes.md`, `Reference/Plugin packaging.md`; made-up ids,
+`Modules/telemetry.md`, `dashboard.md`, `work_queue.md`, `swarm_nodes.md`, `Reference/Plugin packaging.md`; made-up ids,
 hosts and figures only). Each written failing first, against bfab500a.
 
 1. A finished job holds nothing: the page said of a COMPLETED job "holds 2.61 node-hours" → it says what it BILLED
@@ -159,9 +159,9 @@ async def test_the_listing_shows_a_swarm_envelope_s_figures_as_status_of_it_does
 
 def jobs_listing(w):
     """`status()` with no id: the listing (a read of the ledger: nothing is ticked)."""
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_listing
 
-    return batch.listing(w.app).entries
+    return ledger_listing.listing(w.app).entries
 
 
 # ---- 3. a missed answer is no_answer, never failed --------------------------------------------------------------------

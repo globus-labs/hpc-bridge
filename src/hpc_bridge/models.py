@@ -1211,10 +1211,10 @@ class CancelResult(ToolAnswer):
     swarm_id: str | None = None
     swarm_state: Literal["open", "closing", "closed"] | None = None
     notice: str | None = None
-    # Internal, never serialized: what became of this campaign cancel's end, in the three states (pool.Ended.went):
-    # "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run: no answer came back),
-    # "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were sent their abort"
-    # only on "sent" (sched_jobs.cancel; the follow-up PR's review rounds 4–6)
+    # Internal, never serialized: what became of this campaign cancel's end, in the three states
+    # (pool_backend.Ended.went): "sent" (its end marker came back, or a steward accepted it), "maybe" (it may have run:
+    # no answer came back), "none" (positive evidence it was never sent). An envelope's cancel says its campaigns "were
+    # sent their abort" only on "sent" (sched_jobs.cancel; the follow-up PR's review rounds 4–6)
     _went: str = PrivateAttr(default="none")
 
     @model_serializer(mode="wrap")
@@ -1262,7 +1262,7 @@ class CampaignTerms(BaseModel):
     max(walltime + A, min_charge)), life = min(idle, drain_period, walltime) and A the charge allowance a facility may
     bill each block past its end (resources.CHARGE_ALLOWANCE_MIN): blocks back to back until the deadline, each charged
     at least the queue's minimum, plus the one straddling it (`after` 1; 2 on PBS and facility endpoints, which no
-    --deadline reaches) — `pool.worst_case`. `binds`: what the envelope can and cannot bind.
+    --deadline reaches) — `pool_terms.worst_case`. `binds`: what the envelope can and cannot bind.
     `max_charge` / `charge_unit` / `charge_basis`: its worst case as every terms model states it (terms.cost_line, the
     one writer BlockTerms shares; step 3 of the one spend system) — in the allocation's own unit where the registry
     states one for the partition's kind (Delta's GPU-hours: billing ÷ 1000, rounded up to the cent, its billing said in

@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from hpc_bridge import row_engine
+from hpc_bridge import pool_backend, row_engine
 from tests.support.runners import _Res
 from tests.support.sessions import _login_through
 from tests.test_batch_phase1 import _login_fake, _owner, _row_of
@@ -53,12 +53,12 @@ def _kill(index: int, **extra):
 async def _needs_sizing(n: int = 8):
     """A defaulted batch (1 CPU, the block's share of memory) whose row 0 was killed at that default: needs_sizing,
     rows 1-3 still out."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=n)
     runner.futures[0].finish(_kill(0, cpu_s=1.0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
     return app, rt, runner, out.batch_id
 
@@ -80,7 +80,7 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     overwrites needs_sizing with needs_confirmation. The user's yes (confirm_spend=True, no size) then resumes
     admission AT THE SAME DEFAULT MEMORY that killed the row — rows run and are killed again (non-idempotent: failed for
     good), the 'never killing row after row on a default' ruling broken."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     cmds: list[str] = []
     _login_through(monkeypatch, _login_fake(cmds, sacct="CANCELLED"))
@@ -90,23 +90,23 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     assert out.sizing.defaulted and len(runner.commands) == 4
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     assert app.ledger.batch(bid)["state"] == "needs_sizing"
     # the block is reaped under rows 1-3 (sacct: CANCELLED), found by the batch's own evidence pass
     run = app.batches[bid]
-    for key in list(run.futures):
-        run.sent_job[key] = "13"
-    run.block_job = "13"
+    for s in run.sent.values():
+        s.note.job = "13"
+    run.backend.block_job = "13"
     app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (bid,))
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     b = app.ledger.batch(bid)
     assert "reaped" in (b["pause_reason"] or ""), b["pause_reason"]
     assert b["state"] == "needs_sizing"                         # the reap's pause never overwrites it
     sent = len(runner.commands)
     res = await server._run_batch(app, batch_id=bid, confirm_spend=True)
     for _ in range(3):                                          # the new block's first check
-        app.batches[bid].last_warm = 0.0
-        await batch.tick(app, bid)
+        app.batches[bid].backend.last_warm = 0.0
+        await work_queue.tick(app, bid)
     again = [t for t in app.ledger.tasks(bid) if t["state"] == "in_flight" and t.get("req_mem_default")]
     assert len(runner.commands) == sent and not again, (
         f"the yes alone resumed the needs_sizing batch: {len(runner.commands) - sent} row(s) sent again at the default "
@@ -117,13 +117,13 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
 async def test_r2_1_a_pause_at_needs_sizing_keeps_it_and_owes_the_yes_as_well():
     """Any pause (a reap, a wrong-block refusal, a drain) of a batch waiting for its size keeps needs_sizing and records
     that the yes is owed too: the size alone then moves it to needs_confirmation (nothing sent), the yes resumes it."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner, bid = await _needs_sizing()
-    batch.pause(app, bid, "the block was reaped — a test's reason")
+    work_queue.pause(app, bid, "the block was reaped — a test's reason")
     b = app.ledger.batch(bid)
     assert b["state"] == "needs_sizing" and b["size_owed"] and b["needs_yes"], b
-    st = await batch.status(app, bid)
+    st = await work_queue.status(app, bid)
     assert "confirm_spend=True" in st.notice and "reaped" in (st.reason or ""), st.notice
     sent = len(runner.commands)
     sized = await server._run_batch(app, batch_id=bid, cores=1, memory_gb=1.25)
@@ -155,7 +155,7 @@ async def test_r2c_rows_refused_by_the_lock_dir_ran_nothing_and_are_not_failed_f
     shows, a /tmp that is full or not writable. The server settles it as any `error` result: FAILED, for good, and keeps
     admitting the backlog onto the same node, which refuses each in turn — a 10,000-row batch ends all-failed with
     nothing run, never paused, never retried. A row that ran nothing goes back (or the batch pauses naming why)."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=12, cores=1, memory_gb=0.5)
@@ -166,7 +166,7 @@ async def test_r2c_rows_refused_by_the_lock_dir_ran_nothing_and_are_not_failed_f
         for cmd, f in list(zip(runner.commands, runner.futures, strict=True)):
             if not f.done():
                 f.finish(_lock_dir_result(cmd, err))
-        await batch.tick(app, bid)
+        await work_queue.tick(app, bid)
     c = app.ledger.counts(bid)
     assert not c.get("failed"), (
         f"rows that ran nothing (lock_dir refusal) were failed for good: counts={c}, state="
@@ -218,15 +218,14 @@ def test_r2_2_a_lock_dir_another_user_could_have_made_is_still_refused_as_not_ou
 async def test_r2_2_every_row_on_a_block_names_the_blocks_own_unguessable_lock_dir():
     """The lock dir's name carries a random token the server made when it first measured the block, kept on the ledger
     with the measure: every row of every batch on that block gets the same one; another user cannot guess it."""
-    from hpc_bridge import batch
 
     app, rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     one = await _run(app, n=2, cores=1, memory_gb=0.5)
     two = await _run(app, n=2, cores=1, memory_gb=0.5)
     assert one.batch_id and two.batch_id and len(runner.commands) == 4
-    token = app.ledger.slot_token("fake-eid", batch.uec_hash(rt))
+    token = app.ledger.slot_token("fake-eid", pool_backend.uec_hash(rt))
     assert re.fullmatch(r"[0-9a-f]{16}", token)
-    measured = app.ledger.block_measure("fake-eid", batch.uec_hash(rt))
+    measured = app.ledger.block_measure("fake-eid", pool_backend.uec_hash(rt))
     assert measured is not None and measured["slot_token"] == token                  # kept with the block's measure
     for cmd in runner.commands:
         assert f"\n__hb_SLOT_TOKEN=-{token}\n" in cmd and 'hpcb-slots-$(id -u)-${__hb_jn}${__hb_SLOT_TOKEN}"' in cmd
@@ -258,7 +257,7 @@ async def test_r2a2_a_pilot_row_killed_at_a_default_memory_restores_the_users_si
     """pilot=1, gpus=1, cores=1, memory unnamed (defaulted) on a 2-GPU block: the pilot row holds the whole block (no
     default memory: it is not marked req_mem_default). Killed at that memory, the pilot ends as a pilot ends: the
     user's size restored, a proposal from that row (the user's 1 GPU per row)."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=8, cpu_ids=tuple(range(8)), workers=9, mem_limit_mb=16000,
                                           idle_mb=500, gpu_ids=("0", "1"), gpu_kind="cuda"))
@@ -267,8 +266,8 @@ async def test_r2a2_a_pilot_row_killed_at_a_default_memory_restores_the_users_si
     assert not app.ledger.task(out.batch_id, 0)["req_mem_default"]              # the whole block: no default memory
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=4.0, wall_s=2.0,
                                      peak_rss_kb=16000 * 1024, nproc=8, cpus="0-7"))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id)
     b = app.ledger.batch(out.batch_id)
     assert st.phase == "needs_sizing", st
     assert (st.proposal.gpus, b["gpus"], b["concurrency"]) == (1, 1, None), (
@@ -319,13 +318,13 @@ async def test_r2e_a_partition_switch_after_a_derived_block_does_not_carry_its_w
     """F1 cleared the derived block's hpcb_workers only when the next ask names a SIZE. A partition (or account) change
     alone keeps it: the new partition's block runs the old derived block's 5 workers. (The batch's one row is settled
     first: a switch under batch rows in flight is refused.)"""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.resources import WORKERS
 
     app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
     out = await _yes(app, n=1, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
     assert out.batch_id and app.built[-1]["max_workers_per_node"] == 5
-    await batch.tick(app, out.batch_id)                          # its row settles: nothing of the batch is out
+    await work_queue.tick(app, out.batch_id)                          # its row settles: nothing of the batch is out
     assert not app.ledger.counts(out.batch_id)["in_flight"]
     app.batches.clear()                                          # the batch is done with; only the block remains
     st = await server._ensure_endpoint_up(app, "compute", partition="capped", confirm_spend=True)
@@ -439,10 +438,10 @@ def test_r2_6_a_row_killed_at_its_timeout_reports_no_cpu_seconds(tmp_path):
 async def test_r2_6_a_killed_rows_cpu_seconds_are_no_evidence_to_the_proposal():
     """A wrapper that still reports a killed row's cpu_s (an earlier build): the server takes it as no evidence — the
     proposal asks for cores, never says 1 CPU."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, _runner, bid = await _needs_sizing()
-    st = await batch.status(app, bid)
+    st = await work_queue.status(app, bid)
     assert st.proposal is not None and st.proposal.cores is None, st.proposal
     assert "cores=" in st.reason and "1 CPU" not in st.reason, st.reason
 
@@ -454,7 +453,7 @@ async def test_r2i_an_adopted_needs_sizing_batch_resumes_only_on_the_users_yes()
     only on the user's yes"). A batch adopted at needs_sizing is left there, and a resize alone then resumes it on
     whatever block this new process has confirmed for other work — no yes for the batch (rule 4). The fix round taught
     stop/reap/listing about needs_sizing (ACTIVE_STATES/PAUSABLE_STATES) but not the adoption."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 
     m = _measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500)
@@ -465,7 +464,7 @@ async def test_r2i_an_adopted_needs_sizing_batch_resumes_only_on_the_users_yes()
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     for i in (1, 2, 3):
         runner.futures[i].finish(_report(i))
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     assert app.ledger.batch(bid)["state"] == "needs_sizing" and not app.ledger.counts(bid)["in_flight"]
     app.ledger.close()
     app2, _rt2, runner2 = _app_with(m)                      # the new process: its block confirmed for other work
@@ -486,7 +485,7 @@ async def test_r2j_a_size_recorded_while_the_block_was_down_is_not_asked_for_aga
     """`_resume` records the size, then `ensure_up` answers neither a spend question nor up (the endpoint down for a
     moment): the batch stays `needs_sizing` though its size is in. The user's yes then hits `sizing_wanted` and answers
     "still waits for its rows' size" — the F8 loop, by another door."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from hpc_bridge.models import EndpointStatus
 
     app, _rt, _runner, bid = await _needs_sizing()
@@ -494,11 +493,11 @@ async def test_r2j_a_size_recorded_while_the_block_was_down_is_not_asked_for_aga
     async def down(_app, _confirm, size=None):
         return EndpointStatus(status="down", block_state="cold", endpoint_id="fake-eid", notice="endpoint offline")
 
-    sized = await batch.run_batch(app, ensure_up=down, batch_id=bid, cores=1, memory_gb=1.25)
+    sized = await work_queue.run_batch(app, ensure_up=down, batch_id=bid, cores=1, memory_gb=1.25)
     assert app.ledger.batch(bid)["memory_mb"] == 1280, sized                        # the size IS recorded
     assert app.ledger.batch(bid)["state"] != "needs_sizing", sized
 
-    yes = await batch.run_batch(app, ensure_up=_ensure(), batch_id=bid, confirm_spend=True)
+    yes = await work_queue.run_batch(app, ensure_up=_ensure(), batch_id=bid, confirm_spend=True)
     assert yes.phase in ("admitting", "waiting"), (
         f"the size was recorded, yet the yes answered {yes.phase}: {yes.notice}")
 

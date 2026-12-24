@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, sched_channel, sched_jobs, server
+from hpc_bridge import ledger_session, sched_channel, sched_jobs, server
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger
 from hpc_bridge.models import EndpointStatus
@@ -124,11 +124,11 @@ async def test_red_2_a_failed_ask_read_never_says_nothing_was_changed_after_an_a
 
 
 async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, monkeypatch):  # noqa: F811
-    from hpc_bridge import pool as poolmode
+    from hpc_bridge import work_queue
 
     c, _b = await _with_rows(world, 4)
     env = Ledger.open().campaign(c.campaign_id)["envelope_id"]
-    real = poolmode.stop_cancel
+    real = work_queue.stop_cancel
     landed: list[str] = []
 
     async def cancel_then_a_job_lands(app, camps, **kw):
@@ -137,7 +137,7 @@ async def test_red_2b_a_job_that_lands_after_the_ask_is_kept_and_named(world, mo
         _a_job(app, env, landed[0])
         return out
 
-    monkeypatch.setattr(poolmode, "stop_cancel", cancel_then_a_job_lands)
+    monkeypatch.setattr(work_queue, "stop_cancel", cancel_then_a_job_lands)
     st = await server._stop_endpoint(world.app, campaigns="cancel")
     assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [JID], st
     assert "Nothing was" not in st.notice and not _cancelled(world, landed[0]), st.notice
@@ -210,8 +210,8 @@ async def test_red_3_m8_a_cancel_that_raises_is_never_said_done(world, monkeypat
 async def _mep_job(tmp_path, monkeypatch):
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
-    env = batch.ledger_of(app).campaign(out.campaign.campaign_id)["envelope_id"]
-    led = batch.ledger_of(app)
+    env = ledger_session.ledger_of(app).campaign(out.campaign.campaign_id)["envelope_id"]
+    led = ledger_session.ledger_of(app)
     led.reserve_job(env, JID, session=app.session_token, worst_case=1.0, partition=None, account="hpcb",
                     ignore_owner=True, source="submit_job", walltime_s=3600.0, rate=1.0,
                     deadline=(led.envelope(env) or {}).get("deadline"))
@@ -255,7 +255,7 @@ async def _elsewhere(app) -> str:
     led = Ledger.open()
     other = led.add_envelope("env-feedfacefeed", facility="elsewhere", account=None, unit="node-hours", cap=10.0,
                              deadline=time.time() + 86400, approved_by=app.session_token,
-                             owner=batch.owner_of(app), endpoint_id=OTHER)
+                             owner=ledger_session.owner_of(app), endpoint_id=OTHER)
     return _a_job(app, other, "777", jid="job-feedfacefeed")
 
 
@@ -429,11 +429,11 @@ async def test_pin_7_p13_a_facility_endpoints_campaign_stays_open_while_the_stop
     """Review round 2: a stop no longer asks about a job nothing here can cancel (a facility endpoint's), so it asks
     here about the caller's swarm on that endpoint — the campaign stays open while it does."""
     app = await _mep_job(tmp_path, monkeypatch)
-    cid = next(c["id"] for c in batch.ledger_of(app).campaigns())
+    cid = next(c["id"] for c in ledger_session.ledger_of(app).campaigns())
     sid = _a_swarm(app, app.state.endpoint_id)
     st = await server._stop_endpoint(app, agent=Agent(id="coord"))
     assert st.status == "needs_confirmation" and sid in st.notice, st
-    assert batch.ledger_of(app).campaign(cid)["state"] == "open"
+    assert ledger_session.ledger_of(app).campaign(cid)["state"] == "open"
 
 
 # ---- 9. and 10. the merged question's words -----------------------------------------------------------------------------

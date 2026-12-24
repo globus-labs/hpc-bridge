@@ -49,9 +49,9 @@ def _refused_for(out, value: str) -> str:
 
 
 def _envelopes(app) -> list[dict]:
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    return batch.ledger_of(app).envelopes()
+    return ledger_session.ledger_of(app).envelopes()
 
 
 @pytest.fixture
@@ -248,9 +248,9 @@ async def test_campaign_an_unreadable_ceiling_refuses_the_proposal_and_the_yes(t
     assert "Nothing was opened" in _refused_for(ask, "100 core-hours")
     yes = await _open(w.app, envelope={"deadline_hours": 24, "cap": 1000}, confirm_spend=True)
     _refused_for(yes, "100 core-hours")
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    assert _envelopes(w.app) == [] and batch.ledger_of(w.app).campaigns() == [] and w.compute == []
+    assert _envelopes(w.app) == [] and ledger_session.ledger_of(w.app).campaigns() == [] and w.compute == []
 
 
 async def test_campaign_an_unreadable_ceiling_refuses_a_rebind_at_a_new_cap(tmp_path, monkeypatch):

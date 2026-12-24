@@ -53,12 +53,12 @@ def _at(x: float) -> str:
 
 
 def _envelope(app, *, opened: float, deadline: float) -> object:
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
     from hpc_bridge.ledger import Ledger
 
     led = Ledger.open()
     led.add_envelope(EID, facility="fakehpc", account=None, unit="billing units", cap=50.0, deadline=deadline,
-                     approved_by="s", owner=batch.owner_of(app), now=opened)
+                     approved_by="s", owner=ledger_session.owner_of(app), now=opened)
     return led
 
 

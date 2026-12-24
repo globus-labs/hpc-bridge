@@ -519,11 +519,11 @@ async def test_a_facility_endpoints_stop_and_teardown_with_no_login_run_as_with_
 async def test_an_ssh_stop_with_no_login_stops_admission_first_and_names_the_block(monkeypatch):
     # (no `sdk_login` trap here: a FakeFacility has no SDK behind it, and recording the block's request reads this
     # process's start time with `ps` — local, which the trap's subprocess guard would refuse)
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     paused = []
-    real = batch.pause_all
-    monkeypatch.setattr(batch, "pause_all",
+    real = work_queue.pause_all
+    monkeypatch.setattr(work_queue, "pause_all",
                         lambda app_, why: (paused.append((why, app_.lock.locked())), real(app_, why))[1])
     store = _Store()
     app = _fake_session(_flow(store))
@@ -570,7 +570,7 @@ async def test_a_size_on_a_template_unread_for_want_of_a_login_asks_for_the_logi
 async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
     """With the login gone mid-run, the batch loop's own next-block ensure and block check would reach Globus; a login
     armed from there opens a browser with nobody asking. The tick pauses the batch instead, saying how to go on."""
-    from hpc_bridge import batch, login_gate
+    from hpc_bridge import ledger_session, login_gate, work_queue
     from tests.test_batch_phase1 import _batch_app
     from tests.test_batch_phase1 import _start as _start_batch
 
@@ -584,9 +584,9 @@ async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", record)
     app.login_flow = _flow(_Store(present=False))
-    await batch._tick(app, out.batch_id, app.batches[out.batch_id])   # the background loop's tick: no deadline
+    await work_queue._pass(app, app.batches[out.batch_id], None)   # the background loop's tick: no deadline
     assert armed == []
-    b = batch.ledger_of(app).batch(out.batch_id)
+    b = ledger_session.ledger_of(app).batch(out.batch_id)
     assert b["state"] == "needs_confirmation" and "authenticate()" in b["pause_reason"], b
 
 

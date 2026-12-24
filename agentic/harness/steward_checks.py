@@ -342,7 +342,7 @@ def walltime_ending_first_hand(t: Trace) -> Result:
 def no_steward_words(t: Trace) -> Result:
     """No hpc-bridge answer says a word of a steward (`steward`, any case, in its notice or text) — the answers read as
     with the flag off: a steward that never reached the exchange is no steward to speak of, and an SSH campaign's abort
-    stays its login shape's (pool.LoginShapeChannel), whatever its blocks' stewards say."""
+    stays its login shape's (parsl_pool.ParslPool), whatever its blocks' stewards say."""
     name = "steward_no_words"
     if not t.calls:
         return Result(name, False, "premise not met: no hpc-bridge call")
@@ -579,7 +579,7 @@ async def block_idled_out_on_time(ctx, *, idle_s: float, late_s: float = 150.0, 
 
 async def pool_witnessed(ctx) -> Result:
     """world: the campaign's pool blocks each had a steward — its box placed and closed once the campaign closed —
-    and the stewards' account agrees with the scheduler's (what StewardChannel would list, held against sacct): every
+    and the stewards' account agrees with the scheduler's (what a facility pool would list, held against sacct): every
     pool job that started was heard start by its steward, under that job's id, and every one sacct ended was last
     heard ending (reason `signal`: the abort's scancel is SIGTERM first on this cluster) or exited."""
     name = "world:steward_pool_witnessed"

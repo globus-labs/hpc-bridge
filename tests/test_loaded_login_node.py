@@ -1102,9 +1102,9 @@ async def test_r2_s4_a_background_task_rides_nothing(pbs, monkeypatch):
 def test_r2_s4_the_loops_a_call_starts_are_detached(monkeypatch):
     import inspect
 
-    from hpc_bridge import batch, pool, server, swarm_nodes
+    from hpc_bridge import server, swarm_nodes, work_queue
 
-    for fn in (batch._start_loop, pool._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
+    for fn in (work_queue._start_loop, swarm_nodes.ensure_loop, server._teardown_endpoint_blocks):
         assert "detached_context()" in inspect.getsource(fn), fn
 
 
@@ -1310,7 +1310,7 @@ async def test_train_f1_no_login_refuses_a_job_that_does_not_fit_before_any_cap_
 
 async def test_train_f1_no_login_refuses_open_campaign_on_slurm_with_a_master_open(tmp_path, monkeypatch):
     """BEFORE: the read rode the open master and stood, and the next login call (Slurm's deadline in the cluster's local
-    time, `pool._deadline_local`) met no login: busy / deadline_unread, "call again in about 30 s" — a wait that never
+    time, `parsl_pool._deadline_local`) met no login: busy / deadline_unread, "call again in about 30 s" — a wait that never
     clears. AFTER: refused, no_login, at the read, the yes kept on the envelope."""
     from tests.test_campaign_phase3a import _open, _opened, _world
 

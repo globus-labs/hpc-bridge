@@ -135,9 +135,9 @@ def _script(w, job_id: str) -> str:
 
 
 def _led(w) -> Ledger:
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    return batch.ledger_of(w.app)
+    return ledger_session.ledger_of(w.app)
 
 
 def _box(w, job_id: str) -> dict | None:
@@ -243,9 +243,9 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
     assert got == stewards.Placement(None, "no_exchange_consent") and not app.exchange_note
     assert app.exchange is None   # never connected
     # ...and a mailbox an earlier session made, read with no token: one line of why, no call, no prompt (#378's B1)
-    from hpc_bridge import batch, exchange
+    from hpc_bridge import exchange, ledger_session
 
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     led.add_steward_box("job", "job-0123456789ac", mailbox=str(uuid.uuid4()), why_none=None, now=time.time(),
                         exchange=exchange.DEFAULT_URL)
     assert await stewards.read(app, "job", "job-0123456789ac") is False
@@ -310,7 +310,7 @@ async def test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_wait
     finishes, and a shutdown — a server's, or a test's event loop — cancels each task once. Found when stewards went on
     by default: every test's loop teardown on 3.11 then waited out the telemetry reads' 60 s or the rotation's 15 min.
     Simulated on any Python: each loop's pass swallows the cancel as 3.11 does; both loops still end at once."""
-    from hpc_bridge import batch, telemetry
+    from hpc_bridge import ledger_session, telemetry
 
     async def swallowing(*_a, **_k):
         try:
@@ -320,7 +320,7 @@ async def test_a_background_loop_whose_cancel_was_swallowed_ends_instead_of_wait
 
     monkeypatch.setattr(stewards, "rotate", swallowing)
     monkeypatch.setattr(telemetry, "read_once", swallowing)
-    monkeypatch.setattr(batch, "ledger_if_any", lambda a: SimpleNamespace(live_steward_boxes=lambda: [{"ref": "x"}]))
+    monkeypatch.setattr(ledger_session, "ledger_if_any", lambda a: SimpleNamespace(live_steward_boxes=lambda: [{"ref": "x"}]))
     app = AppCtx(facility=FakeFacility(), profile=Profile(), stewards=True, telemetry=True)
     stewards.ensure_rotation(app)                       # starts both: the rotation and the telemetry's reads
     loops = {stewards.local(app).rotation, stewards.local(app).telemetry}

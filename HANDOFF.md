@@ -27,6 +27,8 @@ lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + go
 
 **Consolidation Stage 10c (PR 2.2c, Gate C; vault `Modules/counterpart.md`, "What a caller may ask for"):** what a personal block and the later pool backend need of the node program, each optional and asked for by no tool yet: a command in run_shell's own session (`run(wrapped=true)`, `node_install.shell_command`), its stderr apart (`separate`), its full output in a file (`result`, read back by `node_install.read_result`), a job that ends once idle (`--idle-s`), slices (`--no-whole-node`), one shell for a job of several nodes (`--lead-only`). `swarm_sched.job_script` takes `idle_s`, `lead_only` and `results_in_scratch`. **Gotchas:** an older node program ignores a new argument, so check that `poll` has the field; it does not start with a new flag, so install first; `poll` says `running` until a command's result file is written.
 
+**Consolidation Stage 9 (PR 2.1; vault `Modules/work_queue.md`):** reviewed and its fixes are in (2026-12-23); waiting for the merge. `batch.py` and `pool.py` are one queue, `work_queue`, over `pool_backend`'s protocols; the backends are `session_block` (the session's block), `parsl_pool` and `mep_pool` (with `pool_tasks`, `pool_terms`), chosen by `backends`; `block_terms`, `globus_tasks` and `task_polls` hold the rest. A `batch.X` or `pool.X` further down is history. Next: Stage 10d.
+
 ## TL;DR
 
 **A stranger with zero configuration can drive hpc-bridge end to end:** `list_facilities` reads the public registry

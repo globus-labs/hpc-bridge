@@ -68,12 +68,12 @@ async def test_a_teardown_on_a_facility_endpoint_drains_its_campaigns_and_names_
     """Red on 924ec2a: the detach answered `down` ("No block of ours is known to be running there") and left the
     campaign open. Now: the campaign is drained first, the answer is `draining`, and it names the block job the rows
     reported, at the latest until when it bills, and the user's own qdel."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     app, cid = await _with_block_seen(tmp_path, monkeypatch)
     st = await server._teardown_endpoint(app)
     assert st.status == "draining" and st.spend_stopped is not True, st
-    assert batch.ledger_of(app).campaign(cid)["state"] == "paused"
+    assert ledger_session.ledger_of(app).campaign(cid)["state"] == "paused"
     notice = st.notice or ""
     assert cid in notice and JOB in notice and f"qdel {JOB}" in notice and "at the latest" in notice, notice
     # the detach's own words are about the session's own block, and say so (fix round 2: composed, not patched)
@@ -90,10 +90,10 @@ async def test_an_envelopes_cancel_on_a_facility_endpoint_is_final_and_pauses_th
     left the campaign open ("nothing was cancelled"). Now `draining` is final: the campaign paused at once, the answer
     naming its block, until when it bills and the reservation held to the deadline; an abort says it cannot be done
     there."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     app, cid = await _with_block_seen(tmp_path, monkeypatch)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     eid = led.campaign(cid)["envelope_id"]
     for _ in range(2):
         r = await server._cancel(app, eid, mode)
@@ -109,10 +109,11 @@ async def test_an_envelopes_cancel_on_a_facility_endpoint_is_final_and_pauses_th
 # ---- 3. the in-block admission check (no drain_period) ---------------------------------------------------------------
 
 def _clock(monkeypatch):
-    from hpc_bridge import pool
+    from hpc_bridge import pool_terms, work_queue
 
     now = [time.time()]
-    monkeypatch.setattr(pool, "_now", lambda: now[0])
+    for clock in (work_queue, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: now[0])
     return now
 
 
@@ -197,7 +198,7 @@ async def test_a_block_that_sent_rows_back_is_named_in_status_and_the_drain_on_p
 
 def _worst_floor(*, slots: int, rate: float, horizon_s: float, life_s: float, min_charge_h: float) -> float:
     """An honest bound is at least this schedule's bill: each slot runs blocks back to back, each living `life_s` (it
-    idle-releases, or drains, that soon), each charged the queue's minimum — computed here, not by pool.worst_case."""
+    idle-releases, or drains, that soon), each charged the queue's minimum — computed here, not by pool_terms.worst_case."""
     blocks = math.ceil(horizon_s / life_s)
     return slots * rate * blocks * max(min_charge_h, life_s / 3600)
 

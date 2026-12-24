@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import batch, governance, meter, sched_channel
+from hpc_bridge import governance, ledger_session, meter, sched_channel
 from hpc_bridge.ledger import envelope_hold
 from tests.fake_sched import FakeSched
 from tests.test_batch_phase2a import WORKQ, _app, _confirmed, _submit
@@ -67,7 +67,7 @@ async def test_r2_a_squeue_timeout_never_drops_a_job_sacct_lists_from_the_envelo
     app, sched = world.app, world.sched
     out = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 1000})
     env = out.envelope.envelope_id
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     first = _users_job(sched, "mine")
     await governance.tick(app, envelope_ids=[env])                      # squeue answers: counted
     assert _counted(led, env) == ({first}, pytest.approx(USERS_JOB))
@@ -85,7 +85,7 @@ async def test_r2_a_new_envelopes_first_reading_with_squeue_timed_out_counts_wha
     mine = _users_job(sched, "mine")
     monkeypatch.setattr(sched_channel, "_login", _squeue_timed_out(sched_channel._login))
     out = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 400})
-    assert _counted(batch.ledger_of(app), out.envelope.envelope_id) == ({mine}, pytest.approx(USERS_JOB))
+    assert _counted(ledger_session.ledger_of(app), out.envelope.envelope_id) == ({mine}, pytest.approx(USERS_JOB))
 
 
 async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refused(world, monkeypatch):  # noqa: F811
@@ -103,7 +103,7 @@ async def test_r2_so_a_later_job_that_does_not_fit_beside_the_users_job_is_refus
     assert (out.phase, out.reason) == ("needs_confirmation", "envelope_exhausted"), (out.phase, out.reason,
                                                                                      out.notice)
     assert len(sched.submitted()) == submitted                         # nothing reached the scheduler
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert float(led.envelope(env)["unledgered_hold"]) == pytest.approx(USERS_JOB)
     assert envelope_hold(led._con, env)[0] == pytest.approx(4 * 13 / 60 + USERS_JOB, abs=1e-3)
 
@@ -114,7 +114,7 @@ async def test_r2_what_only_squeue_listed_stays_counted_beside_what_sacct_lists_
     app, sched = world.app, world.sched
     out = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 1000})
     env = out.envelope.envelope_id
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     unrecorded = _users_job(sched, "not-recorded-yet")
     sched.knob(hide_sacct=[unrecorded])                                # squeue lists it, sacct does not yet
     await governance.tick(app, envelope_ids=[env])
@@ -133,7 +133,7 @@ async def test_r2_a_job_both_list_never_counts_below_its_last_reading_until_sque
     app, sched = world.app, world.sched
     out = await _confirmed(app, command="sleep 60", walltime="00:10:00", envelope={"cap": 1000})
     env = out.envelope.envelope_id
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     mine = _users_job(sched, "mine")
     await governance.tick(app, envelope_ids=[env])
     assert _counted(led, env) == ({mine}, pytest.approx(USERS_JOB))

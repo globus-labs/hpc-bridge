@@ -37,6 +37,19 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Changed
 
+- **One work queue for batches and campaigns** (consolidation Stage 9, PR 2.1; vault `Modules/work_queue.md`).
+  `hpc_bridge.batch` and `hpc_bridge.pool` are gone. `work_queue` owns the record (rows, lease, campaign states,
+  settling, pausing) for `run_batch`, `open_campaign`, `status` and `cancel`; what holds the slice is a backend
+  (`session_block`, `parsl_pool`, `mep_pool`, chosen by `backends`, over `pool_backend`'s protocols, sharing
+  `pool_tasks` and `pool_terms`); `block_terms` says what a block is, `globus_tasks` holds the service reads and
+  `task_polls` `poll_task`'s. The tools and their answers keep their shape; the three differences follow.
+- **A campaign's task whose result channel failed on this machine keeps its slot,** and its result is read from the
+  service. Before, its rows were settled lost or sent again.
+- **A campaign's row says why it ended** (`settled_by`: timeout, memory, full directory, error, cancel), as a batch's
+  row does.
+- **`status("batch-…", wait_s=…)` for a batch inside a campaign ends as soon as nothing more can happen to it.**
+- **`status` and `cancel` on a campaign answer in bounded time** while its background loop is busy (a slow read of the
+  service): from the record, and the answer says so, as a batch's do.
 - **Every compute block is in the session's budget** (consolidation Stage 8, PR 1d: step 4 of vault `Planned/One spend
   system.md`; the user's D1–D4). A block's `confirm_spend=True` opens the session's envelope on that facility and
   account at that block's worst case, when none is open; a later block that does not fit adds its own worst case to it.
@@ -304,6 +317,18 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A yes no longer reopens a batch that ended while it was handled** (Stage 9). `run_batch(batch_id=…,
+  confirm_spend=True)` checks the block first; a drained batch whose last rows came back in that time was put back to
+  `admitting` with nothing left to run. It now answers that the batch is over. The same for a campaign's batch.
+- **A campaign that another call aborts or pauses while it is being resumed stays so** (Stage 9). The resume's answer
+  says it, and nothing is sent. A task that is out when a campaign or a batch is resumed is settled once, by one loop.
+- **A result that comes back while the ledger is busy is read again** at the next pass (Stage 9), and one that cannot be
+  read ends its rows with that error instead of stopping every later pass of its batch or campaign.
+- **An abort or a close that a busy ledger cut off is finished by the next step** (Stage 9). The campaign's batches had
+  stayed unfinished, and its pool's runner open. The blocks a campaign's rows ran on are recorded before the rows are
+  settled, so none is left out of `blocks_left`.
+- **A campaign's row whose task was cancelled before it was ever sent goes back to the backlog** (Stage 9), also where
+  the batch is not idempotent. It had been settled `lost`, though it never ran.
 - **A block no worker ever answered on is charged what it ran** (Stage 8). It had been charged its whole worst case.
   Every job the stops of its endpoint cancelled that nothing else counts is read in the scheduler's accounting, on a row
   of its own, once a stop has seen nothing left there; until then its worst case is held. A teardown reads it before the

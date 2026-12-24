@@ -183,7 +183,7 @@ def _refuse_row(runner, cmd: str, index: int, why: str, *, attempt: int = 1) -> 
 async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_path):
     """A batch paused by its rows' `.failed` refusals: the yes it asks for sent no build (the server still held the env
     as ready), and the rows bounced forever. A row's refusal is believed as run_shell's is (one path)."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
 
     app, runner, bid, _finish = await _batch_on_a_ready_env(tmp_path)
     env_dir = tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}"
@@ -192,12 +192,12 @@ async def test_r2_s2_the_yes_a_failed_mark_pause_asks_for_sends_the_build(tmp_pa
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     _refuse_row(runner, rows[0], 0, "failed")
     _refuse_row(runner, rows[1], 1, "failed")
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     assert st.phase == "needs_confirmation" and "tries the build once more" in (st.notice or ""), st.notice
     builds = sum(envs.BUILD_TAG in c for c in runner.commands)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)          # the user's yes, as the pause asks
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     sent = sum(envs.BUILD_TAG in c for c in runner.commands) - builds
     resent_rows = len([c for c in runner.commands if row_engine.RESULT_MARK in c]) - len(rows)
     assert sent == 1, (f"the yes sent {sent} builds and re-sent {resent_rows} rows to the block, where the same mark "
@@ -208,25 +208,25 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
     """`retried` outlived the retry that worked: the next first failure was said final at once. Cleared once the env is
     ready again. (Adapted: four builds are sent — the first, the purge's rebuild, the yes's retry, the second purge's
     rebuild — where the reproduction counted three.)"""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, ledger_session, work_queue
     from tests.test_block_envs_r1 import _batch_with_a_purged_env
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the rebuild fails, once
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes: tried once more…
     finish_builds()                                              # …and it works
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     again = [c for c in runner.commands if row_engine.RESULT_MARK in c][-1]
     assert "HPCB_ENV_REFUSED" in again                          # row 0 sent again, in the rebuilt env
-    assert "retried" not in batch.env_rec(batch.ledger_of(app).batch(bid))   # the retry is spent
+    assert "retried" not in envs.record_of(ledger_session.ledger_of(app).batch(bid))   # the retry is spent
     _purge(tmp_path / "scratch" / "envs" / f"{_key()}-{ARCH}")   # a later purge…
     _refuse_row(runner, again, 0, "gone", attempt=2)
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # …whose rebuild fails for the first time
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
-    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
+    rec = envs.record_of(ledger_session.ledger_of(app).batch(bid))
     assert not rec.get("unbuildable"), rec.get("unbuildable")
     assert "confirm_spend=True" in (st.notice or ""), st.notice  # the one retry this failure is owed
     assert sum(envs.BUILD_TAG in c for c in runner.commands) == 4
@@ -235,7 +235,7 @@ async def test_r2_s7_a_retry_that_worked_does_not_make_the_next_failure_final(tm
 async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_built_for(tmp_path):
     """`_admit_locked` wrote the record as it stands once the env was built (its path, its arch), then sent the rows
     from the dict it had read before: the activation never knew the arch (review N7's `gone` vs `arch`)."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
     from tests.test_batch_sizing import _app_with, _measure
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -248,7 +248,7 @@ async def test_ss3_the_rows_sent_once_the_env_is_built_carry_the_arch_it_was_bui
         if envs.BUILD_TAG in cmd and not fut.done():
             p = _bash(cmd, env, cwd=tmp_path)
             fut.finish(_Res(p.returncode, p.stdout, p.stderr))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     assert rows and f"__hb_eb={ARCH}" in rows[0], rows[:1]
 
@@ -333,7 +333,7 @@ async def test_r2_s6_an_env_call_still_waiting_on_its_build_never_overrides_a_la
 
 
 async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(tmp_path):
-    from hpc_bridge import batch
+    from hpc_bridge import envs, ledger_session
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"activate": "export HPCB_TAG=old"})
@@ -342,7 +342,7 @@ async def test_r2_s11_a_batch_started_after_the_pending_env_is_ready_runs_in_it(
     app.runners.release()                                        # the new env's build answers: it is ready
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
     assert out.batch_id, out
-    rec = batch.env_rec(batch.ledger_of(app).batch(out.batch_id))
+    rec = envs.record_of(ledger_session.ledger_of(app).batch(out.batch_id))
     assert rec is not None and rec.get("key") == _key(), (rec, app.env_spec)
 
 
@@ -437,7 +437,7 @@ def test_r2_s8_an_activate_lines_credentials_are_redacted_in_the_journal_too():
 # ---- SS2: a job its env refused ---------------------------------------------------------------------------------------
 
 async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env_first(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, ledger_session
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app, _confirmed
 
@@ -446,7 +446,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
     app = _app(tmp_path, sched)
     out = await _confirmed(app, command="echo RAN", env={"requirements": REQS})
     job = out.job
-    rec = batch.env_rec(batch.ledger_of(app).job(job.job_id))
+    rec = envs.record_of(ledger_session.ledger_of(app).job(job.job_id))
     assert rec.get("nonce_key"), rec                                               # the job's own secret, kept
     _purge(Path(job.env.path))                                                     # purged before the job ran
     p = subprocess.run([_BASH, job.script_path], capture_output=True, text=True, timeout=60,
@@ -464,7 +464,7 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
 
 
 async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, ledger_session
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app, _confirmed
 
@@ -478,7 +478,7 @@ async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
     sched.set(job.native_id, state="FAILED", exit="88:0")
     st = await server._status(app, job.job_id)
     assert "its env refused it" not in f"{st.job.reason or ''} {st.notice or ''}", st.notice
-    assert batch.env_rec(batch.ledger_of(app).job(job.job_id)) is not None
+    assert envs.record_of(ledger_session.ledger_of(app).job(job.job_id)) is not None
 
 
 # ---- SS4 / SS5 / SS6 / SS7 ---------------------------------------------------------------------------------------------

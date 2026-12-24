@@ -129,8 +129,8 @@ def _scoped_release_cmd(scheduler: str, eid: str, *, keep: Scope | None, only: S
            f'else echo "release failed: {query.split()[0]} could not be read"; fi')
     # neither scope may act blind: an `only` that finds none would read "released none" (nothing of it listed). A `keep`
     # that finds none spares nothing: no user endpoint here names those block requests, so none of them has a block — as
-    # a pool's own listing reads it (pool.listing_cmd; the branch's review round 4: it refused the whole release, and
-    # the session's own block billed on). One that names nothing to look for cannot tell theirs from the session's.
+    # a pool's own listing reads it (parsl_pool.listing_cmd; the branch's review round 4: it refused the whole release,
+    # and the session's own block billed on). One that names nothing to look for cannot tell theirs from the session's.
     if only is not None:
         return (_scope_sh(eid, scope) + 'if [ -z "$(printf %s "$x" | tr -d " ")" ]; then '
                 'echo "release failed: the campaign\'s user endpoint could not be found"; else ' + run + "; fi")

@@ -8,10 +8,10 @@
 - **`running(kind, key)`** — what is still running, to start nothing twice.
 - **`close()`** — ends every task at the server's shutdown and waits a few seconds for them to unwind. Nothing starts afterwards.
 
-It decides nothing: the module that starts a task still decides when it is needed and what its end means ([[batch]], [[pool]], [[swarm_sched]], [[stewards]], [[governance]], [[warmth]], [[stopping]]). One session has one (`SessionState.reconciler`, [[context]]).
+It decides nothing: the module that starts a task still decides when it is needed and what its end means ([[work_queue]], [[swarm_sched]], [[stewards]], [[governance]], [[warmth]], [[stopping]]). One session has one (`SessionState.reconciler`, [[context]]).
 
 > [!warning] No module starts a task of its own
 > `tests/test_reconciler.py` fails on an `asyncio.create_task` or `ensure_future` anywhere else in the package. Before, each loop kept its own reference, its own failure handling and its own place in the shutdown.
 
 ## See also
-[[core]] · [[batch]] · [[stewards]] · [[governance]] · [[warmth]]
+[[core]] · [[work_queue]] · [[stewards]] · [[governance]] · [[warmth]]

@@ -184,7 +184,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
     import time
     from types import SimpleNamespace
 
-    from hpc_bridge import batch, login, server, stewards
+    from hpc_bridge import ledger_session, login, server, stewards
     from hpc_bridge.models import PartitionShape
     from tests.test_stewards import _world
 
@@ -213,7 +213,7 @@ def _sim(tmp_path, monkeypatch, *, fail_first_status: bool = False):
                 calls[jid] = 1
                 raise RuntimeError("the login channel broke")
             return await real_status(app, jid, *a, **k)
-        led = batch.ledger_of(app)
+        led = ledger_session.ledger_of(app)
         native = led.job(jid)["native_id"]
         if jid not in order:
             order.append(jid)
@@ -294,7 +294,7 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
     import time
     from types import SimpleNamespace
 
-    from hpc_bridge import batch, login, server, stewards
+    from hpc_bridge import ledger_session, login, server, stewards
     from hpc_bridge.facility import remote
     from hpc_bridge.facility.remote import SlurmFacility
     from hpc_bridge.models import PartitionShape, ShellOutcome
@@ -363,7 +363,7 @@ def _sim_block(tmp_path, monkeypatch, *, fail_run_shell: bool = False, small: bo
             if fail_run_shell:
                 raise RuntimeError("the block's channel broke")
             uec = a.shapes["compute"].user_endpoint_config
-            box = batch.ledger_of(a).steward_box("block", f"fake-eid/{uec['hpcb_block']}")["mailbox"]
+            box = ledger_session.ledger_of(a).steward_box("block", f"fake-eid/{uec['hpcb_block']}")["mailbox"]
             world.steward = _Steward(hub, box, job="40", host="c001", record=f"blk-{uec['hpcb_block']}", log=log)
             world.steward.started()
             up = json.dumps({"agent": world.steward.agent, "t": time.time()})
@@ -600,7 +600,7 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
     import dataclasses
     import json
 
-    from hpc_bridge import pool, stewards
+    from hpc_bridge import mep_pool, stewards, work_queue
     from tests.support.runners import _DoneFuture, _Res
     from tests.swarm_world import FakeClock, FakeExchange
     from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE
@@ -656,17 +656,17 @@ async def test_the_facility_path_runs_both_blocks_and_the_pool_against_the_unit_
 
     monkeypatch.setattr(stewards, "read", read)
     envelopes: list[dict] = []
-    real_open = pool.open_campaign
+    real_open = work_queue.open_campaign
 
     async def open_campaign(app_, **kw):
         envelopes.append(dict(kw.get("envelope") or {}))
         return await real_open(app_, **kw)
 
-    monkeypatch.setattr(pool, "open_campaign", open_campaign)
+    monkeypatch.setattr(work_queue, "open_campaign", open_campaign)
     b1 = await check.run_facility_block(1)
     app.lay._canary = dataclasses.replace(app.lay._canary, worker_job="42")   # the next block: another job
     b2 = await check.run_facility_block(2)
-    monkeypatch.setattr(pool, "SEND_GRACE_S", 0.0)                           # drained at once once its row is back
+    monkeypatch.setattr(mep_pool.MepPool, "SEND_GRACE_S", 0.0)               # drained at once once its row is back
     await check.run_pool()
     names = {e["name"]: e for e in check.expectations([], False)}
     failed = {n: e["detail"] for n, e in names.items() if not e["ok"] and not e.get("info")}

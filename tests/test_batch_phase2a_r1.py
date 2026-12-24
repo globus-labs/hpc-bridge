@@ -97,7 +97,7 @@ async def test_A2_a_captured_parsable_receipt_is_adopted(world):
 # A2: whatever the command's outcome, what it submitted ends up on the ledger — a command still running past the
 # sync-wait has its after-snapshot written when it ENDS, and the next call adopts
 async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_next_call(world):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
     from tests.support.runners import _PendingFuture
 
     first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
@@ -115,7 +115,7 @@ async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_n
     hand = _others(world, first)
     assert hand, hand
     await server._status(world.app, first.envelope.envelope_id)          # the next call adopts
-    rows = [j for j in batch.ledger_of(world.app).jobs() if j.get("native_id") == hand[0]["id"]]
+    rows = [j for j in ledger_session.ledger_of(world.app).jobs() if j.get("native_id") == hand[0]["id"]]
     assert rows and rows[0]["source"] == "adopt", ("the job is not on the ledger", out)
 
 
@@ -123,7 +123,7 @@ async def test_A2_a_job_whose_command_outlived_the_sync_wait_is_adopted_by_the_n
 @pytest.mark.parametrize("wrap", ["command sbatch", "timeout 60 sbatch", "nohup sbatch", "env sbatch", "nice sbatch",
                                   "exec sbatch"])
 async def test_A3_a_gated_wrapped_sbatch_is_adopted(world, wrap):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     script = _hand_script(world)
@@ -131,7 +131,7 @@ async def test_A3_a_gated_wrapped_sbatch_is_adopted(world, wrap):
     assert asked.phase == "needs_confirmation" and "adopted" in (asked.notice or "")
     await server._run_shell(world.app, f"{wrap} {script}", shape="login", agent_call=True, confirm_spend=True)
     hand = _others(world, first)
-    rows = [j for j in batch.ledger_of(world.app).jobs() if hand and j.get("native_id") == hand[0]["id"]]
+    rows = [j for j in ledger_session.ledger_of(world.app).jobs() if hand and j.get("native_id") == hand[0]["id"]]
     assert hand and not hand[0]["held_at_submit"] and rows, (hand, rows)
 
 
@@ -149,7 +149,7 @@ async def test_A3_nothing_leaks_into_the_submitted_jobs_environment(world):
 
 # A3 (and A6): a submit by absolute path is adopted like any other: metered, named, no deadline, never cancelled
 async def test_A3_a_submit_by_absolute_path_is_adopted_named_and_never_cancelled(world):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 6})
     script = _hand_script(world)
@@ -159,7 +159,7 @@ async def test_A3_a_submit_by_absolute_path_is_adopted_named_and_never_cancelled
     assert len(hand) == 1 and not hand[0]["held_at_submit"] and hand[0]["state"] != "CANCELLED", hand
     assert "appeared while your approved command ran" in (out.notice or "") and "deadline" in (out.notice or "")
     assert world.sched.calls("scancel") == []
-    rows = [j for j in batch.ledger_of(world.app).jobs() if j.get("native_id") == hand[0]["id"]]
+    rows = [j for j in ledger_session.ledger_of(world.app).jobs() if j.get("native_id") == hand[0]["id"]]
     assert rows and rows[0]["source"] == "adopt", rows                  # metered: it counts against the envelope
 
 
@@ -268,11 +268,11 @@ async def test_A8_a_zero_exit_sbatch_with_no_receipt_is_submit_unknown_and_found
 
 
 async def test_A8_a_stop_cancels_a_submit_of_unknown_fate_by_its_name(world):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     out = await _submit(world.app, command="sleep 61")
-    led = batch.ledger_of(world.app)
+    led = ledger_session.ledger_of(world.app)
     led.update_job(out.job.job_id, native_id=None, state="submit_unknown")          # its answer never came back
     world.sched.knob(hide_squeue=[], hide_sacct=[out.job.native_id])                # … and sacct cannot name it yet
     await server._stop_endpoint(world.app, jobs="cancel")
@@ -298,9 +298,9 @@ async def test_A8_adopting_several_hand_jobs_takes_a_bounded_number_of_login_cal
 # ======================================================================================================================
 
 def _pool_rows(app):
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    return [j for j in batch.ledger_of(app).jobs() if j.get("source") == "pool_block"]
+    return [j for j in ledger_session.ledger_of(app).jobs() if j.get("source") == "pool_block"]
 
 
 async def _capture_provision(monkeypatch, app):

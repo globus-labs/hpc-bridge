@@ -32,17 +32,17 @@ def _blocks(app) -> list[dict]:
 async def _restarted(*, size_owed: bool):
     """A size-first batch (2 CPUs, 1.5 GB, 4 at once: a 9-CPU block), its block ended (and, `size_owed`, a pause for its
     size); the server restarts: a new process with no block."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
     from hpc_bridge.ledger import Ledger, Owner
     from tests.test_batch_phase1 import _owner
 
     canary = _canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192))
     app = _sized_app(canary)
     out = await _yes(app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (review r2)
-    batch.pause(app, out.batch_id, "the block ended (its walltime)")
-    await batch.tick(app, out.batch_id)
+    work_queue.pause(app, out.batch_id, "the block ended (its walltime)")
+    await work_queue.tick(app, out.batch_id)
     if size_owed:
-        batch.pause_sizing(app, out.batch_id, "rows were killed at their memory")
+        work_queue.pause_sizing(app, out.batch_id, "rows were killed at their memory")
     app.ledger.close()
     app2 = _sized_app(canary)
     app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)

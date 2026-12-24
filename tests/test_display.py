@@ -295,7 +295,7 @@ async def test_the_hook_puts_the_headline_first_in_the_answer_once_and_keeps_the
     answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="hi\n", session_spend=0.5,
                           session_spend_unit="node-hours")
 
-    async def fake_poll(app, task_id, wait):
+    async def fake_poll(app, task_id, wait, collect):
         return answer.model_copy(deep=True)
 
     monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
@@ -341,7 +341,7 @@ async def test_an_error_result_is_unchanged():
 async def test_a_call_for_the_raw_answer_passes_straight_through(monkeypatch):
     answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0)
 
-    async def fake_poll(app, task_id, wait):
+    async def fake_poll(app, task_id, wait, collect):
         return answer
 
     monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)
@@ -355,7 +355,7 @@ async def test_the_journal_still_records_the_structured_answer(tmp_path, monkeyp
     monkeypatch.setenv("HPC_BRIDGE_JOURNAL", str(tmp_path / "j.jsonl"))
     answer = ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="hi\n")
 
-    async def fake_poll(app, task_id, wait):
+    async def fake_poll(app, task_id, wait, collect):
         return answer.model_copy(deep=True)
 
     monkeypatch.setattr("hpc_bridge.commands._poll_task", fake_poll)

@@ -19,11 +19,11 @@ from types import SimpleNamespace
 import pytest
 
 from hpc_bridge import (
-    batch,
     commands,
     cost,
     display,
     governance,
+    ledger_session,
     meter,
     sched_channel,
     scheduler_ops,
@@ -35,6 +35,7 @@ from hpc_bridge import (
 from hpc_bridge.context import FacilityContext, SeenPilots
 from hpc_bridge.ledger import Ledger, LedgerBusy, LedgerError, Owner, envelope_hold, job_hold
 from hpc_bridge.models import AllocationUnits, EndpointStatus, PartitionShape, ShellOutcome
+from hpc_bridge.session_block import SessionBlock
 from tests.fakes import FakeFacility
 from tests.test_batch_phase2a import (  # noqa: F401 - the fixtures
     _app,
@@ -71,7 +72,7 @@ def _held(app, s: float) -> None:
 def _row(app, *, unit: str = "node-hours", facility: str | None = None, charged: float = 1.0, session: str | None = None,
          source: str = "submit_job", n: int = 0, rate: float = 1.0) -> str:
     """One of the session's rows on `facility`, ended, `charged` in `unit` by the scheduler's accounting."""
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     eid, jid = f"env-{n:012x}", f"job-{n:012x}"
     led.add_envelope(eid, facility=facility or app.machine, account=None, unit=unit, cap=100.0, deadline=4e9,
                      approved_by=session or app.session_token, owner=Owner.here())
@@ -151,7 +152,7 @@ async def test_the_session_spend_is_its_ledgered_rows(world, tmp_path):  # noqa:
     await server._status(app, job.job.job_id)
     _row(app, unit="billing units", charged=3.0, n=1, source="campaign")
     _row(app, unit="billing units", charged=50.0, n=2, session="another-session")
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert _said(app)["session_spend"] == pytest.approx(5.0)            # 4/h × 0.5 h, and the campaign's 3
     figures = [float(r["charged"]) for r in led.session_rows(app.session_token, [])]
     assert _said(app)["session_spend"] == pytest.approx(sum(figures)), figures
@@ -213,7 +214,7 @@ async def test_a_running_blocks_figure_is_the_larger_and_says_which(world, charg
     app = world.app
     await _block(app)
     [row] = _rows(app)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     now = sched_channel._now()
     led.update_job(row["id"], state="running", native_id="77", charged=charged, committed=1.0, meter_source="sacct",
                    metered_at=now, clock_h=clock_h, clock_at=None)
@@ -250,7 +251,7 @@ async def test_the_figure_outlives_a_stop_a_rebind_and_a_reaped_block(world, how
     assert said["session_spend"] == pytest.approx(1.0, abs=0.02) and said["session_spend_unit"] == "billing units", said
     again = _said(app)
     assert again["session_spend"] == pytest.approx(said["session_spend"], abs=1e-3), (said, again)   # nor counted twice
-    row = batch.ledger_of(app).job(rid)
+    row = ledger_session.ledger_of(app).job(rid)
     assert float(row["charged"] or 0) or float(row["clock_h"] or 0), row
 
 
@@ -534,7 +535,7 @@ async def test_a_block_cancelled_before_it_started_has_billed_nothing(world):  #
     await governance.tick(app)
     assert _said(app)["session_spend"] == 0.0
     assert [(r["native_id"], job_hold(r)) for r in _rows(app)] == [(job, 0.0)], _rows(app)
-    assert not batch.ledger_of(app).envelopes(facility=governance.facility_key(app), states=("open", "draining"))
+    assert not ledger_session.ledger_of(app).envelopes(facility=governance.facility_key(app), states=("open", "draining"))
 
 
 @pytest.mark.parametrize("word", ["PENDING", "COMPLETING", "SUSPENDED", "CONFIGURING", "REQUEUE_HOLD"])
@@ -595,9 +596,8 @@ async def _up_on(world, job: str) -> None:  # noqa: F811
 
 async def _a_paused_batchs_release(app) -> None:
     """A batch paused with its block gone cancels what its old user endpoint may still start, as it is resumed."""
-    await batch._release_old_uep(app, SimpleNamespace(
-        batch_id="b-1", old_uep=f"uep.{app.state.endpoint_id}.0123", old_uep_until=sched_channel._now() + 300,
-        old_uep_hash=None, last_release=0.0))
+    await SessionBlock("b-1", None, old_uep=f"uep.{app.state.endpoint_id}.0123",
+                       old_uep_until=sched_channel._now() + 300)._release_old_uep(app)
 
 
 async def test_every_block_that_ran_on_the_sessions_yeses_is_in_its_spend(world):  # noqa: F811
@@ -645,7 +645,7 @@ async def test_a_yes_adds_its_own_block_alone_whatever_the_accounting_has_yet_to
     more: once they are read, a job still needs a yes of its own."""
     app = world.app
     eid = (await _confirmed(app, envelope={"cap": 9})).envelope.envelope_id
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     await _up_on(world, first := _pilot(world, ran_s=360))
     warmth._mark_reaped(app, app.shapes["compute"], "its job was cancelled", None)
     world.sched.set(first, state="CANCELLED", elapsed=360)
@@ -699,7 +699,7 @@ async def test_a_cancelled_job_that_may_be_anothers_is_not_the_sessions(world, w
     """A release cancels every block of the endpoint. One a row or a campaign counts is not counted again, and while
     another session had a block there it may be that one's: it is never charged to this one."""
     app = world.app
-    led, eid, here = batch.ledger_of(app), app.state.endpoint_id, governance.facility_key(app)
+    led, eid, here = ledger_session.ledger_of(app), app.state.endpoint_id, governance.facility_key(app)
     job = _pilot(world)
     await _up_on(world, job)
     other = _pilot(world, ran_s=1800)
@@ -926,7 +926,7 @@ async def test_what_a_replacement_may_have_billed_keeps_its_room_until_it_is_rea
     world.sched.knob(hide_sacct=more)
     assert (await _block(app, yes=False)).status == "needs_confirmation"   # (told that its block is gone)
     await governance.tick(app)
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert {r["envelope_id"] for r in _rows(app)} == {eid} and len(_rows(app)) == 3, _rows(app)
 
     def cap_and_share() -> tuple[float, float]:
@@ -1012,7 +1012,7 @@ async def test_a_release_whose_answer_was_lost_is_no_proof_that_no_block_came(wo
     assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(billed), basis), out
     [row] = _rows(app)
     assert (row["state"], job_hold(row)) == (("done", pytest.approx(4.2)) if billed else ("refused", 0.0)), row
-    assert not batch.ledger_of(app).envelopes(facility=governance.facility_key(app), states=("open", "draining"))
+    assert not ledger_session.ledger_of(app).envelopes(facility=governance.facility_key(app), states=("open", "draining"))
 
 
 async def test_a_job_one_release_named_is_known_whatever_the_next_one_says(world, monkeypatch):  # noqa: F811
@@ -1133,7 +1133,7 @@ async def test_a_campaigns_block_is_never_taken_for_the_sessions(tmp_path):
         await server._stop_endpoint(w.app, campaigns="cancel", jobs="cancel")
     finally:
         proc.kill()
-    led, [row] = batch.ledger_of(w.app), _rows(w.app)
+    led, [row] = ledger_session.ledger_of(w.app), _rows(w.app)
     assert governance.unclaimed(led, row, [theirs, "4242"]) == ["4242"], led.campaign(c.campaign_id)
 
 
@@ -1156,7 +1156,7 @@ async def test_a_ledger_that_cannot_be_read_leaves_the_clocks_own_figure(world, 
     def held(*_a, **_k):
         raise LedgerError("another hpc-bridge process holds the ledger")
 
-    monkeypatch.setattr(batch, "ledger_if_any", held)
+    monkeypatch.setattr(ledger_session, "ledger_if_any", held)
     said = _said(app)
     assert (said["session_spend_unit"], said["session_spend_basis"]) == ("node-hours", "clock"), said
     assert said["session_spend"] == pytest.approx(0.25, abs=0.01), said
@@ -1242,7 +1242,7 @@ async def test_a_swarm_its_user_confirmed_here_is_in_the_sessions_spend(tmp_path
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
     await _running(w, g, monkeypatch)
-    [row] = [j for j in batch.ledger_of(w.app).jobs() if j["source"] == "swarm"]
-    batch.ledger_of(w.app).update_job(row["id"], state="done", charged=1.5, committed=0.0, meter_source="qstat")
+    [row] = [j for j in ledger_session.ledger_of(w.app).jobs() if j["source"] == "swarm"]
+    ledger_session.ledger_of(w.app).update_job(row["id"], state="done", charged=1.5, committed=0.0, meter_source="qstat")
     said = _said(w.app)
     assert (said["session_spend"], said["session_spend_unit"]) == (pytest.approx(1.5), "billing units"), (said, row)

@@ -124,7 +124,7 @@ async def test_d2_the_stop_asks_about_adopted_jobs_by_name_and_cancel_ends_them(
 
 # review r3 F5: the after snapshot is taken when the command ENDS (written to the session dir), not at the next call
 async def test_a_terminal_job_after_the_command_ended_is_not_adopted(world):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 50})
@@ -134,7 +134,7 @@ async def test_a_terminal_job_after_the_command_ended_is_not_adopted(world):
         run()                                          # the command runs and ENDS
         mine = world.sched.add_job(name="from-my-terminal", state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
         await server._status(world.app, first.envelope.envelope_id)     # the next call adopts what it submitted
-        led = batch.ledger_of(world.app)
+        led = ledger_session.ledger_of(world.app)
         assert not [j for j in led.jobs() if j.get("native_id") == mine]
         assert [j for j in led.jobs() if j.get("native_id") == _others(world, first)[0]["id"]]
 
@@ -144,7 +144,7 @@ async def test_a_terminal_job_after_the_command_ended_is_not_adopted(world):
 # review r3 F3: a loop of > 100 hand submits — none is ever cancelled; what one call cannot read the next call adopts
 @pytest.mark.slow
 async def test_a_loop_of_hand_submits_cancels_none_and_the_next_call_adopts_the_rest(world):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 1000})
@@ -154,7 +154,7 @@ async def test_a_loop_of_hand_submits_cancels_none_and_the_next_call_adopts_the_
         hand = _others(world, first)
         assert len(hand) == 104 and world.sched.calls("scancel") == []
         await server._status(world.app, first.envelope.envelope_id)
-        ledgered = {j.get("native_id") for j in batch.ledger_of(world.app).jobs()}
+        ledgered = {j.get("native_id") for j in ledger_session.ledger_of(world.app).jobs()}
         assert {j["id"] for j in hand} <= ledgered, len({j["id"] for j in hand} - ledgered)
 
     await _w(body(), 240)
@@ -163,7 +163,7 @@ async def test_a_loop_of_hand_submits_cancels_none_and_the_next_call_adopts_the_
 # ---- 1. a stop that only asks changes nothing; never `down` while an approved command is unaccounted for --------------
 
 async def test_r3_1_an_asking_stop_changes_nothing_and_names_a_job_awaiting_adoption(world):
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     async def body():
         first = await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
@@ -172,7 +172,7 @@ async def test_r3_1_an_asking_stop_changes_nothing_and_names_a_job_awaiting_adop
         await server._run_shell(world.app, f"sbatch {script}", shape="login", agent_call=True, confirm_spend=True)
         run()                                          # it submitted; nothing has read it yet
         hand = _others(world, first)[0]["id"]
-        led = batch.ledger_of(world.app)
+        led = ledger_session.ledger_of(world.app)
         before = (led.envelope(first.envelope.envelope_id)["state"], len(led.jobs()), len(led.hands()))
         st = await server._stop_endpoint(world.app)
         assert st.status == "needs_confirmation" and hand in (st.notice or ""), st

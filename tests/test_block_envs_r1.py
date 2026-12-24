@@ -198,7 +198,7 @@ async def test_s8_with_no_endpoint_up_the_env_waits_and_says_so(tmp_path, monkey
 async def _batch_with_a_purged_env(tmp_path):
     """A batch of two rows on the session's built env; row 0 comes back refused (`gone`: its env purged from its root),
     row 1 done. Returns (app, runner, batch id, finish_builds)."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
     from tests.test_batch_sizing import _app_with, _measure, _report
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -222,35 +222,35 @@ async def _batch_with_a_purged_env(tmp_path):
     runner.futures[runner.commands.index(rows[0])].finish(
         _report(0, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
     runner.futures[runner.commands.index(rows[1])].finish(_report(1))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     return app, runner, out.batch_id, finish_builds
 
 
 async def test_s1_a_batch_paused_by_one_failed_rebuild_resumes_on_the_users_yes(tmp_path):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the rebuild fails, once
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     assert st.phase == "needs_confirmation" and "confirm_spend=True" in (st.notice or ""), st
     builds = sum(envs.BUILD_TAG in c for c in runner.commands)
     out = await server._run_batch(app, batch_id=bid, confirm_spend=True)   # the user's yes, as the status asks
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     assert sum(envs.BUILD_TAG in c for c in runner.commands) > builds, (out.phase, out.reason, out.notice)
 
 
 async def test_s1_a_second_failure_never_asks_for_a_yes_that_cannot_work(tmp_path):
     """If the yes's one rebuild fails too: paused with the installer's words quoted as data, and the agent told the
     user must change the env — never another yes."""
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, work_queue
 
     app, runner, bid, finish_builds = await _batch_with_a_purged_env(tmp_path)
     finish_builds(HPCB_TEST_UV_FAIL="venv")
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     await server._run_batch(app, batch_id=bid, confirm_spend=True)
     finish_builds(HPCB_TEST_UV_FAIL="venv")                      # the retry fails as well
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     st = await server._status(app, bid)
     notice = st.notice or ""
     assert st.phase == "needs_confirmation" and "confirm_spend=True" not in notice, notice
@@ -271,7 +271,7 @@ async def test_s11_a_batch_status_never_says_its_env_is_ready_while_it_is_being_
 
 
 async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
-    from hpc_bridge import batch, envs, governance
+    from hpc_bridge import envs, governance
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})
@@ -281,7 +281,7 @@ async def test_s11_a_jobs_env_says_its_state_as_this_server_knows_it(tmp_path):
     k.info = k.info.model_copy(update={"state": "building"})
     assert governance.job_info(j, app).env.state == "building"
     assert governance.job_info(j).env.state == "ready"                                    # no server: the record's word
-    assert batch.env_rec(j)["key"] == _key()
+    assert envs.record_of(j)["key"] == _key()
 
 
 # ---- what the answers say -------------------------------------------------------------------------------------------
@@ -424,7 +424,7 @@ async def test_s7_a_runner_made_for_another_config_is_closed_and_replaced(tmp_pa
 # ---- the record a batch keeps of its env, and what its answers say ----------------------------------------------------
 
 async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows_activate(tmp_path, monkeypatch):
-    from hpc_bridge import batch, envs
+    from hpc_bridge import envs, ledger_session, work_queue
     from tests.test_batch_sizing import _app_with, _measure, _report
 
     app, _rt, runner = _app_with(_measure())   # measured: every batch waits for it (G3)
@@ -441,18 +441,18 @@ async def test_s3_a_restarted_server_on_another_python_rebuilds_the_env_its_rows
                                   env={"requirements": REQS})
     finish_builds()
     bid, key = out.batch_id, _key()
-    rec = batch.env_rec(batch.ledger_of(app).batch(bid))
+    rec = envs.record_of(ledger_session.ledger_of(app).batch(bid))
     assert key == rec["key"] and rec["python_asked"] == PY                          # the Python the key was made with
     app.env_known.clear()
     monkeypatch.setattr(envs, "default_python", lambda: "3.9")
     _purge(tmp_path / "scratch" / "envs" / f"{key}-{ARCH}")
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     rows = [c for c in runner.commands if row_engine.RESULT_MARK in c]
     nonce = re.search(envs.REFUSED + r" ([0-9a-f]{16})", rows[-1]).group(1)
     gone = f"{envs.REFUSED} {nonce} gone {key} {ARCH}\n"
     runner.futures[runner.commands.index(rows[-1])].finish(
         _report(0, attempt=1, rc=envs.ENV_RC, stderr_tail_b64=base64.b64encode(gone.encode()).decode()))
-    await batch.tick(app, bid)
+    await work_queue.tick(app, bid)
     rebuilt = [c for c in runner.commands if envs.BUILD_TAG in c][-1]
     assert f"{envs.BUILD_TAG} {key}" in rebuilt, f"the rebuild after the refusal built another env: {rebuilt[:60]!r}"
 
@@ -815,12 +815,12 @@ def test_n12_a_rows_command_cannot_forge_the_env_refused_mark(tmp_path):
 
 
 def test_n12_the_batch_nonce_is_its_own_secrets_and_survives_a_restart():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     rec = {"key": "a" * 16, "nonce_key": "f" * 32}
-    a = batch._env_nonce("batch-000000000001", rec, 0, 1)
-    assert a == batch._env_nonce("batch-000000000001", dict(rec), 0, 1)            # the same after a restart
-    assert a != batch._env_nonce("batch-000000000001", rec, 0, 2) != batch._env_nonce("batch-000000000002", rec, 0, 2)
+    a = work_queue._env_nonce("batch-000000000001", rec, 0, 1)
+    assert a == work_queue._env_nonce("batch-000000000001", dict(rec), 0, 1)            # the same after a restart
+    assert a != work_queue._env_nonce("batch-000000000001", rec, 0, 2) != work_queue._env_nonce("batch-000000000002", rec, 0, 2)
     assert re.fullmatch(r"[0-9a-f]{16}", a)
 
 
@@ -967,7 +967,7 @@ async def test_u2_the_answer_says_which_ambient_settings_applied(tmp_path):
 async def test_u3_an_index_urls_credentials_are_never_said_back(tmp_path):
     import json
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     app = await _ssh(tmp_path)
     reqs = "--extra-index-url https://alice:s3cr3t-token@pypi.example.org/simple\nsix==1.17.0"
@@ -976,7 +976,7 @@ async def test_u3_an_index_urls_credentials_are_never_said_back(tmp_path):
     said = json.dumps(st.model_dump(mode="json"))
     assert "s3cr3t" not in said and "alice:" not in said and "***@pypi.example.org" in said, said[:400]
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60)
-    rec = batch.ledger_of(app).batch(out.batch_id)["env"]
+    rec = ledger_session.ledger_of(app).batch(out.batch_id)["env"]
     assert "s3cr3t" not in rec and json.loads(rec).get("redacted") is True, rec
     assert "s3cr3t" not in json.dumps((await server._status(app, out.batch_id)).model_dump(mode="json"))
     sent = [c for r in app.runners.built for c in r.commands if "HPCB_ENV_BUILD" in c][-1]
@@ -1051,14 +1051,14 @@ async def test_u7_a_batch_resumed_with_an_env_is_refused_by_name(tmp_path):
 async def test_u8_a_batchs_name_never_relabels_the_sessions_env(tmp_path):
     import json
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS, "name": "mine"})
     out = await server._run_batch(app, command="echo {x}", rows=[{"x": 1}], task_walltime_s=60,
                                   env={"requirements": REQS, "name": "theirs"})
     assert out.env.name == "theirs"
-    assert json.loads(batch.ledger_of(app).batch(out.batch_id)["env"])["name"] == "theirs"
+    assert json.loads(ledger_session.ledger_of(app).batch(out.batch_id)["env"])["name"] == "theirs"
     assert (await server._ensure_endpoint_up(app, "compute")).env.name == "mine"
 
 

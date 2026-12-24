@@ -308,14 +308,14 @@ async def test_w7_status_says_gpu_visibility_is_not_restricted_for_cpu_rows_on_a
 async def test_w8_a_row_that_ran_unpinned_is_judged_and_said_as_unpinned():
     """The wrapper's `pinned: false` (taskset missing, or refusing the mask) was dropped and the row judged by the
     batch's ASKED pin. Each attempt's own outcome is recorded, judges over_size, and status says it."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5))
     out = await _run(app, n=1, cores=1, memory_gb=0.5)
     runner.futures[0].finish(_report(0, cpu_s=7.6, wall_s=2.0, peak_rss_kb=1024, nproc=4, cpus="0", threads=1,
                                      pinned=False))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id, detail="page")
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id, detail="page")
     t = app.ledger.task(out.batch_id, 0)
     assert st.results[0].over_size == ["cores"] and st.results[0].pinned is False, st.results[0]
     assert "pinned" in t and t["pinned"] == 0
@@ -386,14 +386,14 @@ async def test_f1_a_block_asked_by_cores_after_a_derived_one_runs_one_worker_per
     ensure_endpoint_up(cores=32), still dispatched 5 workers. They belong to the derived block only: cleared by a block
     asked without derivation, never kept in the session's choice. (Its row settles first: a switch under batch rows in
     flight is refused, review R2-H.)"""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
     from hpc_bridge.resources import CORES, WORKERS
 
     app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
     out = await _yes(app, n=1, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
     assert out.batch_id and app.built[-1]["max_workers_per_node"] == 5
     assert WORKERS not in app.compute_choice
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert not app.ledger.counts(out.batch_id)["in_flight"]
     st = await server._ensure_endpoint_up(app, "compute", cores=32, memory_gb=40, confirm_spend=True)
     assert st.status == "up" and app.built[-1][CORES] == 32
@@ -446,32 +446,32 @@ async def test_f2_a_derived_size_the_facility_cannot_take_is_refused_by_name(mon
 async def test_f3_stop_endpoint_is_refused_while_a_needs_sizing_batch_has_rows_in_flight():
     """A default-memory kill pauses the batch at needs_sizing while its other rows run on. A later server's stop read
     only admitting / needs_confirmation / cancelled batches, and released the block under 3 rows in flight."""
-    from hpc_bridge import batch
+    from hpc_bridge import live_work, work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8)
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
     assert app.ledger.counts(out.batch_id)["in_flight"] == 3
     app.batches.pop(out.batch_id)                          # a later server: the batch is the ledger's
-    assert batch.in_flight_note(app) is not None, "stop_endpoint would release the block under 3 rows in flight"
-    assert "needs_sizing" in batch.ACTIVE_STATES and "needs_sizing" in batch.PAUSABLE_STATES
+    assert live_work.in_flight_note(app) is not None, "stop_endpoint would release the block under 3 rows in flight"
+    assert "needs_sizing" in live_work.ACTIVE_STATES and "needs_sizing" in work_queue.PAUSABLE_STATES
 
 
 async def test_f4_a_resize_after_the_pilot_keeps_the_rows_gpus_and_names_them():
     """The pilot's notice said run_batch(batch_id=…, cores=…, memory_gb=…); doing that wrote gpus=0 over a GPU batch.
     A resize changes only what it names; a pause of a GPU batch names gpus= too."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=8, cpu_ids=tuple(range(8)), workers=9, mem_limit_mb=16000,
                                           idle_mb=500, gpu_ids=("0", "1"), gpu_kind="cuda"))
     out = await _run(app, n=8, pilot=1, gpus=1)
     assert len(runner.commands) == 1, out
     runner.futures[0].finish(_report(0, cpu_s=2.0, wall_s=2.0, peak_rss_kb=400 * 1024, nproc=8, cpus="0"))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id)
     assert st.phase == "needs_sizing" and st.proposal is not None and st.proposal.gpus == 1, st
     assert "cores=" in st.reason and "gpus=" in st.reason
     again = await server._run_batch(app, batch_id=out.batch_id, cores=st.proposal.cores,
@@ -498,20 +498,20 @@ async def test_f4_a_resize_of_memory_only_keeps_the_rows_cores_and_their_pin():
 async def test_f5_a_pilot_row_that_found_its_slot_busy_runs_again_and_the_pilot_proposes():
     """A pilot row sent back (slot_busy) counted as run: nothing was ever admitted again — a dead end. Only rows out or
     settled count."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8, pilot=1)
     assert len(runner.commands) == 1
     runner.futures[0].finish(_busy(0))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 0)["state"] == "backlog"
     app.ledger._con.execute("update task set not_before = ? where batch_id = ?", (time.time() - 1, out.batch_id))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert len(runner.commands) == 2, "the pilot's row was never sent again: the pilot cannot finish"
     runner.futures[1].finish(_report(0, attempt=2, cpu_s=1.0, wall_s=1.0, peak_rss_kb=100 * 1024, nproc=4, cpus="0"))
-    await batch.tick(app, out.batch_id)
-    assert (await batch.status(app, out.batch_id)).phase == "needs_sizing"
+    await work_queue.tick(app, out.batch_id)
+    assert (await work_queue.status(app, out.batch_id)).phase == "needs_sizing"
 
 
 async def test_f5_a_pilot_on_a_gpu_block_runs_with_the_blocks_gpus():
@@ -532,36 +532,36 @@ async def test_f5_a_pilot_whose_rows_cannot_fit_the_block_is_refused_not_wedged(
 
 
 async def test_f5_a_pilot_on_a_block_measured_late_pauses_with_the_reason():
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, rt, runner = _app_with(None)
     out = await _run(app, n=4, pilot=1, gpus=2)
     assert out.batch_id and runner.commands == []
     rt.last_canary = _canary(_measure(cpus=8, cpu_ids=tuple(range(8)), workers=9, gpu_ids=("0",), gpu_kind="cuda"))
-    await batch.tick(app, out.batch_id)
-    st = await batch.status(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
+    st = await work_queue.status(app, out.batch_id)
     assert st.phase == "needs_sizing" and "GPU" in st.reason and runner.commands == [], st
 
 
 async def test_f6_a_row_killed_at_the_default_memory_after_the_resize_is_retried():
     """Whether an attempt's memory was the default is its own record: row 1, still out at the default when the user
     resized, was judged by the batch's NEW flags and failed for good. Idempotent: it runs again at the user's size."""
-    from hpc_bridge import batch
+    from hpc_bridge import work_queue
 
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8, idempotent=True)
     assert out.sizing.defaulted and len(runner.commands) == 4
     runner.futures[0].finish(_report(0, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
-    resumed = await batch.run_batch(app, ensure_up=_ensure(), batch_id=out.batch_id, cores=1, memory_gb=1.25)
+    resumed = await work_queue.run_batch(app, ensure_up=_ensure(), batch_id=out.batch_id, cores=1, memory_gb=1.25)
     assert resumed.phase == "admitting"
     t1 = app.ledger.task(out.batch_id, 1)
     assert (t1["req_memory_mb"], t1["req_mem_default"]) == (875, 1)        # still out at the default share
     runner.futures[1].finish(_report(1, rc=row_engine.MEMORY_RC, why="memory", cpu_s=1.0, wall_s=1.0,
                                      peak_rss_kb=880 * 1024, nproc=1, cpus="1"))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.task(out.batch_id, 1)["state"] != "failed"
     assert app.ledger.batch(out.batch_id)["state"] == "admitting"          # the user chose a size: no new question
 
@@ -614,12 +614,12 @@ async def test_f8_a_needs_sizing_batch_whose_block_needs_a_yes_resumes_once_both
     """At needs_sizing on an unconfirmed block, the sized call answered the spend question and DROPPED the size; the
     yes then asked for the size again — forever. The size is recorded before the spend question, the yes alone then
     resumes, and each answer names both when both are needed."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, _runner = _app_with(None)
     out = await _run(app, n=4, cores=4)
     rt.last_canary = _canary(_measure(cpus=2, cpu_ids=(0, 1), workers=3))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     assert app.ledger.batch(out.batch_id)["state"] == "needs_sizing"
     rt.spend_confirmed = False                              # the block needs the user's yes again
     neither = await server._run_batch(app, batch_id=out.batch_id)
@@ -632,12 +632,12 @@ async def test_f8_a_needs_sizing_batch_whose_block_needs_a_yes_resumes_once_both
 
 
 async def test_f8_the_yes_on_a_needs_sizing_batch_confirms_the_block_then_asks_for_the_size():
-    from hpc_bridge import batch, server
+    from hpc_bridge import server, work_queue
 
     app, rt, runner = _app_with(None)
     out = await _run(app, n=4, cores=4)
     rt.last_canary = _canary(_measure(cpus=2, cpu_ids=(0, 1), workers=3))
-    await batch.tick(app, out.batch_id)
+    await work_queue.tick(app, out.batch_id)
     rt.spend_confirmed = False
     yes = await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
     assert yes.phase == "needs_sizing" and "confirmed" in yes.notice and rt.spend_confirmed, yes

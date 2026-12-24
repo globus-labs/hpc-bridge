@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
 from . import config, state
 from .models import IssueDraft
+from .tool_titles import TOOL_TITLES
 
 if TYPE_CHECKING:
     from .context import AppCtx
@@ -510,21 +511,10 @@ _COMMON = _words(
 
 
 @functools.lru_cache(maxsize=1)
-def _tool_names() -> frozenset[str]:
-    """hpc-bridge's tool names (server._TOOL_TITLES), read when first needed; none when the server is not loaded."""
-    try:
-        from . import server
-
-        return frozenset(server._TOOL_TITLES)
-    except Exception:  # noqa: BLE001 - the scrubber still works without them
-        return frozenset()
-
-
-@functools.lru_cache(maxsize=1)
 def never() -> frozenset[str]:
     """Words never replaced as a known value nor taken as a value: common words, hpc-bridge's tool names and every
     literal its answers' fields take (`vocabulary`)."""
-    return frozenset(w.lower() for w in _COMMON | _tool_names() | vocabulary() | frozenset(KINDS))
+    return frozenset(w.lower() for w in _COMMON | frozenset(TOOL_TITLES) | vocabulary() | frozenset(KINDS))
 
 
 # ---- the scrubber ---------------------------------------------------------------------------------------------------
@@ -876,7 +866,7 @@ def _wordlike(user: bool = False) -> frozenset[str]:
     """Words a known value may be: common and technical words, hpc-bridge's tool names, product words, role logins,
     the kinds — and, but for a user, every literal hpc-bridge's answers take (a person's login may be `iris`, which is
     also the name of NERSC's portal in hpc-bridge's words)."""
-    words = never() if not user else frozenset(w.lower() for w in _COMMON | _tool_names() | frozenset(KINDS))
+    words = never() if not user else frozenset(w.lower() for w in _COMMON | frozenset(TOOL_TITLES) | frozenset(KINDS))
     return words | _ROLE_USERS | _PRODUCT
 
 

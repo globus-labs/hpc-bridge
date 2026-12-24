@@ -184,7 +184,7 @@ async def test_a_job_for_a_swarm_closed_meanwhile_is_ended_by_its_id_with_eviden
 async def test_every_way_a_swarm_closes_closes_its_envelope_on_its_row_or_not(tmp_path, monkeypatch):
     import time
 
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path)
@@ -192,7 +192,7 @@ async def test_every_way_a_swarm_closes_closes_its_envelope_on_its_row_or_not(tm
     assert _user_confirms(g, sid).ok
     led = _ledger()
     led.add_envelope("env-0e0e0e0e0e0e", facility="aurora-small", account=None, unit="billing units", cap=8.0,
-                     deadline=time.time() + 3600, approved_by=sid, owner=batch.owner_of(w.app))   # not on its row
+                     deadline=time.time() + 3600, approved_by=sid, owner=ledger_session.owner_of(w.app))   # not on its row
     led.close_swarm(sid, reason="the user closed it")
     assert [e["state"] for e in _envelopes_of(sid)] == ["closed"], _envelopes_of(sid)
 

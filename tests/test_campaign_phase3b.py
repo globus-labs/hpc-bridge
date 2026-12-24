@@ -159,9 +159,9 @@ async def _until_done(app, bid, *, tries: int = 12):
 
 
 def _ledger_ids(app) -> list[str]:
-    from hpc_bridge import batch
+    from hpc_bridge import ledger_session
 
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     return [c["id"] for c in led.campaigns()] + [e["id"] for e in led.envelopes()]
 
 
@@ -346,7 +346,7 @@ async def test_drain_period_is_optional_and_each_row_then_checks_its_blocks_wall
     margin left (`SLURM_JOB_END_TIME`, as every row's wrapper reads it) — a row that does not fit goes back to the
     backlog unrun, and the pool waits before sending again. (Stage A refused such a template; the checkpoint's ruling 1,
     2026-12-02, made drain_period optional.)"""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     line = "  drain_period: {{ drain_period | default() }}\n"
     assert line in REAL_TEMPLATE
@@ -368,7 +368,7 @@ async def test_drain_period_is_optional_and_each_row_then_checks_its_blocks_wall
     sent = _sent(app)
     st = await server._status(app, late.batch_id)
     assert _sent(app) == sent, "the pool waits before sending rows a block too near its end sent back"
-    assert batch.ledger_of(app).campaign(cid)["state"] == "open"
+    assert ledger_session.ledger_of(app).campaign(cid)["state"] == "open"
 
 
 async def test_an_unreadable_template_is_refused_mep(tmp_path, monkeypatch):
@@ -479,7 +479,7 @@ async def test_the_terms_never_understate_a_facility_pool(tmp_path, monkeypatch,
 
 async def test_a_queue_minimum_charge_is_counted_per_block_on_a_facility_endpoint(tmp_path, monkeypatch):
     """Red on main (refused `mep`). With a minimum charge every block is charged at least it: the bound must cover a
-    schedule that bills that way. Its floor is computed here, not by pool.worst_case (fix round 1: the test had restated
+    schedule that bills that way. Its floor is computed here, not by pool_terms.worst_case (fix round 1: the test had restated
     it): each of the 2 slots runs busy blocks back to back, each draining at its drain_period (1305 s) — parsl then
     starts the next for the work still queued — so ⌈4 h ÷ 1305 s⌉ = 12 blocks a slot before the deadline, each charged
     the 1 h minimum (its 1305 s run is less)."""
@@ -501,14 +501,14 @@ async def test_a_queue_minimum_charge_is_counted_per_block_on_a_facility_endpoin
 async def test_abort_is_refused_by_name_and_changes_nothing(tmp_path, monkeypatch):
     """Red on main (the campaign cannot be opened there). No channel can end a facility's pool: the abort is refused
     by name, pointing at drain; the campaign stays open and its config is not retired."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
     cid = out.campaign.campaign_id
     r = await server._cancel(app, cid, "abort")
     assert r.status == "refused" and "drain" in (r.notice or "") and "facility" in (r.notice or ""), r
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     assert led.campaign(cid)["state"] == "open"
     assert led.retired(str(app.state.endpoint_id), led.campaign(cid)["uec_hash"]) is None
 
@@ -564,14 +564,14 @@ async def test_a_stop_on_a_facility_endpoint_drains_its_campaigns_and_names_them
     admission first (§5): every live campaign of the facility endpoint is drained — no question, since nothing there
     can be ended — and the `draining` answer names it. campaigns="cancel" is answered the same way, saying an abort
     cannot be done there."""
-    from hpc_bridge import batch, server
+    from hpc_bridge import ledger_session, server
 
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
     cid = out.campaign.campaign_id
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and cid in (st.notice or ""), st
-    assert batch.ledger_of(app).campaign(cid)["state"] == "paused"
+    assert ledger_session.ledger_of(app).campaign(cid)["state"] == "paused"
     again = await server._stop_endpoint(app, campaigns="cancel")
     assert again.status == "draining" and cid in (again.notice or "") and "drain" in (again.notice or ""), again
 
@@ -580,7 +580,7 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     """The checkpoint's ruling 4 (the user's choice, 2026-12-02): a drained campaign on a facility endpoint holds its
     reservation until its deadline, said plainly — "draining — reservation held until <deadline>" — and closes then,
     by the clock (nothing can read its blocks there), its reservation ended at its worst case."""
-    from hpc_bridge import batch, pool, server
+    from hpc_bridge import ledger_session, pool_terms, server, work_queue
 
     app = await _polaris(tmp_path, monkeypatch)
     _ask, out = await _opened(app)
@@ -588,13 +588,14 @@ async def test_a_drained_facility_campaign_holds_its_reservation_until_its_deadl
     r = await server._cancel(app, cid, "drain")
     deadline = out.campaign.deadline
     assert r.status == "draining" and f"reservation held until {deadline}" in (r.notice or ""), r.notice
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     job = led.job(led.campaign(cid)["job_id"])
     assert job["state"] == "reserved", job
     st = await server._status(app, cid)
     assert st.campaign.state == "paused" and "reservation held until" in (st.notice or ""), st
     later = led.campaign(cid)["deadline"] + 1
-    monkeypatch.setattr(pool, "_now", lambda: later)
+    for clock in (work_queue, pool_terms):   # the queue's own, and what the pools' backends read
+        monkeypatch.setattr(clock, "_now", lambda: later)
     st = await server._status(app, cid)
     assert st.campaign.state == "closed", st
     job = led.job(led.campaign(cid)["job_id"])

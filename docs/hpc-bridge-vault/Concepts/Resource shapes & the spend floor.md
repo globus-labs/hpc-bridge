@@ -63,9 +63,9 @@ ceil(memory / share) cores, its terms say so ("15.5 GB needs 9 cores' memory sha
 guessed: the terms say the scheduler may give — and bill — more cores than asked. Rule and paths: [[resources]], "The per-core memory share".
 
 **A block derived from a batch's rows starts only on terms an answer showed** (the Anvil live test's review rounds 1
-to 3, 2026-11-05). `run_batch` with no block confirmed derives the block from the rows' size ([[batch]]); its
+to 3, 2026-11-05). `run_batch` with no block confirmed derives the block from the rows' size ([[work_queue]]); its
 `confirm_spend=True` starts that block only when an answer of this process already quoted exactly it — the same
-facility, endpoint, partition and account as well as the same size (`AppCtx.batch_quoted`, `batch._quote_key`; round
+facility, endpoint, partition and account as well as the same size (`AppCtx.batch_quoted`, [[session_block]] `quote_key`; round
 3: keyed by the size alone, a quote outlived a re-bind and a partition switch, and a yes started 65 CPUs on another
 account). A re-bind or a teardown clears the quotes (`warmth._drop_all_shapes`), and so does any real switch of the
 terms (`warmth._repoint`); a stop keeps them, as it keeps the session's choice. Otherwise the call answers
@@ -74,7 +74,7 @@ had relayed connect_facility's default terms, got the yes, and sent the sized ba
 first call: a derived 3-CPU block no answer named started (8 cores × 8 at once would have been 65 CPUs). The same holds
 for a resumed batch whose block is gone (round 1). A block already confirmed, or one already quoted, costs no extra
 round trip. `ensure_endpoint_up(confirm_spend=True, cores=…)` is unchanged: there the agent states the size itself.
-After a stop, the block's config is retired ([[batch]]); a new batch's yes counts for it — the config is taken back
+After a stop, the block's config is retired ([[work_queue]]); a new batch's yes counts for it — the config is taken back
 and the batch admits, as ensure_endpoint_up's yes after a stop starts a block on it — and with no yes on the call
 nothing is recorded and the one question is asked (round 3: the yes had built the block, then the batch paused to ask
 again while it billed).

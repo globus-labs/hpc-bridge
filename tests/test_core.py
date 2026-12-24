@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import functools
 import os
 import re
 import subprocess
@@ -27,7 +28,9 @@ from tests.support.sessions import _facilities, _unbound_app
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
 # bottom to top; server.py is above them all
-LAYERS = ("facility_manager", "reconciler", "calls", "elsewhere", "bring_up", "commands", "stopping", "core")
+LAYERS = ("tool_titles", "facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls", "elsewhere",
+          "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "session_block", "bring_up", "commands",
+          "pool_tasks", "parsl_pool", "mep_pool", "backends", "work_queue", "stopping", "core")
 
 
 def _tree(name: str) -> ast.Module:
@@ -63,6 +66,96 @@ def test_no_tool_module_imports_one_above_it():
     for i, name in enumerate(LAYERS):
         above = {*LAYERS[i + 1:], "server"}
         assert not _imports(name) & above, (name, _imports(name) & above)
+
+
+# ---- the queue and what it runs on ----
+
+# bottom to top: each of these imports only those before it
+QUEUE = ("ledger_session", "ledger_listing", "row_engine", "pool_backend", "globus_tasks", "block_terms", "pool_terms",
+         "pool_tasks", "session_block", "parsl_pool", "mep_pool", "backends", "work_queue")
+# who may import the ones a facility's compute is behind; `block_terms` and `pool_terms` are words anyone may use
+IMPORTED_ONLY_BY = {
+    "globus_tasks": {"pool_tasks", "session_block", "task_polls"},
+    "pool_tasks": {"parsl_pool", "mep_pool"},
+    "session_block": {"backends"},
+    "parsl_pool": {"backends"},
+    "mep_pool": {"backends"},
+    "backends": {"work_queue"},
+    "work_queue": {"core", "stopping"},
+}
+
+
+@functools.cache
+def _graph() -> dict[str, set[str]]:
+    """Every module in `src/hpc_bridge` to the ones it imports anywhere in it: a lazy import too, and one for the type
+    checker. A package (`facility`, `notices`) counts as one module."""
+    out: dict[str, set[str]] = {}
+    for p in sorted(SRC.rglob("*.py")):
+        here = p.relative_to(SRC).with_suffix("").parts
+        found = out.setdefault(here[0], set())
+        for n in ast.walk(ast.parse(p.read_text())):
+            if isinstance(n, ast.Import):
+                found |= {a.name.split(".")[1] for a in n.names if a.name.startswith("hpc_bridge.")}
+            elif isinstance(n, ast.ImportFrom):
+                module = [*here[:-n.level]] if n.level else []
+                module += (n.module or "").split(".") if n.module else []
+                if not n.level:
+                    if module[0] != "hpc_bridge":
+                        continue
+                    module = module[1:]
+                # `from . import x` names modules; `from .x import y` is an import of x, whatever y is
+                found |= {module[0]} if module else {a.name for a in n.names}
+        found.discard(here[0])
+    return out
+
+
+def test_the_graph_sees_every_kind_of_import():
+    """The rules below are only as good as this: an import at the top, a lazy one, and one from inside a package."""
+    graph = _graph()
+    assert "work_queue" in graph["core"]
+    assert "commands" in graph["swarm_sched"]  # inside a function
+    assert "queues" in graph["catalog"]  # catalog/entry.py: from .. import queues
+
+
+def test_the_two_queues_are_gone():
+    assert not [n for n in ("batch", "pool") if (SRC / f"{n}.py").exists() or (SRC / n).exists()]
+    assert not {m: found & {"batch", "pool"} for m, found in _graph().items() if found & {"batch", "pool"}}
+
+
+def test_the_queue_s_modules_import_only_downwards():
+    graph = _graph()
+    for i, name in enumerate(QUEUE):
+        above = {*QUEUE[i:], "server"}
+        assert not graph[name] & above, (name, graph[name] & above)
+
+
+@pytest.mark.parametrize("name", IMPORTED_ONLY_BY)
+def test_only_these_reach_up_to(name):
+    assert {m for m, found in _graph().items() if name in found} == IMPORTED_ONLY_BY[name]
+
+
+@pytest.mark.parametrize("name", [n for n in IMPORTED_ONLY_BY if n != "globus_tasks"])
+def test_no_import_leads_back_to(name):
+    """RATCHET. Much of the older code is one import cycle, held together by lazy imports. The queue and its pools stay
+    out of it: `globus_tasks`, which that code asks, is where it begins."""
+    graph = _graph()
+    seen: set[str] = set()
+    todo = [name]
+    while todo:
+        for m in graph.get(todo.pop(), set()) - seen:
+            seen.add(m)
+            todo.append(m)
+    assert name not in seen
+
+
+def test_the_queue_knows_no_kind_of_pool_and_no_pool_knows_the_queue_or_another_kind():
+    graph = _graph()
+    kinds = {"session_block", "parsl_pool", "mep_pool"}
+    assert not graph["work_queue"] & {*kinds, "pool_tasks", "globus_tasks"}
+    for name in ("pool_tasks", *kinds):
+        assert not graph[name] & {"work_queue", "backends"}, name
+    for name in kinds:
+        assert not graph[name] & (kinds - {name}), name
 
 
 def _names(name: str) -> tuple[set[str], set[str]]:

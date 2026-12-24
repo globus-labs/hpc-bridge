@@ -23,8 +23,17 @@ import time
 
 import pytest
 
-from hpc_bridge import batch, commands, earlier, sched_jobs, scheduler_ops, server, swarm_sched, warmth
-from hpc_bridge import pool as poolmode
+from hpc_bridge import (
+    commands,
+    earlier,
+    ledger_session,
+    parsl_pool,
+    sched_jobs,
+    scheduler_ops,
+    server,
+    swarm_sched,
+    warmth,
+)
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, ShellOutcome
@@ -106,7 +115,7 @@ async def test_red_a_a_keep_scope_that_finds_no_user_endpoint_spares_nothing(wor
     sess_job, sproc = _session_block(world)
     try:
         cmd = scheduler_ops._release_cmd("slurm", CAMP_EID, keep=((), (4242,)))   # no user endpoint names 4242
-        said = (await poolmode._login(world.app, cmd)).strip().splitlines()[-1]
+        said = (await parsl_pool._login(world.app, cmd)).strip().splitlines()[-1]
         assert said == f"released {sess_job}", said
         assert world.sched.job(sess_job)["state"] == "CANCELLED"
     finally:
@@ -122,10 +131,10 @@ async def test_pin_a_a_kept_campaigns_pool_is_spared_whether_or_not_it_was_read(
     sess_job, sproc = _session_block(world)
     _small_budget(monkeypatch)
 
-    async def unread(a, camp):
+    async def unread(self, a, camp):
         await asyncio.sleep(12.0)
 
-    monkeypatch.setattr(poolmode, "_listing", unread)
+    monkeypatch.setattr(parsl_pool.ParslPool, "listing", unread)
     try:
         st = await server._stop_endpoint(world.app, campaigns="keep")
         assert world.sched.job(pool_job)["state"] == "RUNNING" and proc.poll() is None, (st.status, st.notice)
@@ -226,7 +235,7 @@ async def test_red_d_a_cancel_cut_short_names_the_jobs_no_cancel_here_reaches(wo
     _running(world)
     other = Ledger.open().add_envelope("env-feedfacefeed", facility="elsewhere", account=None, unit="node-hours",
                                        cap=10.0, deadline=time.time() + 86400, approved_by=app.session_token,
-                                       owner=batch.owner_of(app), endpoint_id=OTHER)
+                                       owner=ledger_session.owner_of(app), endpoint_id=OTHER)
     _a_job(app, other, "777", jid=JID2)
     monkeypatch.setattr("hpc_bridge.stopping.STOP_PRE_S", 2.0)
     monkeypatch.setattr("hpc_bridge.stopping.STOP_JOBS_S", 2.0)

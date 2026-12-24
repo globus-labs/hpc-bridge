@@ -14,7 +14,6 @@ from contextvars import ContextVar
 from typing import Any, Literal, NamedTuple, assert_never
 
 from . import (
-    batch,
     bring_up,
     calls,
     commands,
@@ -23,6 +22,7 @@ from . import (
     earlier,
     footprint,
     governance,
+    ledger_session,
     live_work,
     resources,
     sched_channel,
@@ -32,8 +32,8 @@ from . import (
     stewards,
     swarm_sched,
     warmth,
+    work_queue,
 )
-from . import pool as poolmode
 from .agents import IMPLICIT, Agent
 from .context import (
     DEFAULT_SHAPE,
@@ -113,11 +113,11 @@ async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
     refs: list[str] = []
     async with app.lock:  # look and drop in ONE step: no dispatch can be counted in between
         lost, current = "", None
-        batch.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
+        work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
         if eid is not None:
             if busy := calls._busy_block_refusal(app, eid):  # our work holds the block, and nothing here can end it
                 return busy
-            batch.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint left this block to drain")
+            live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint left this block to drain")
             lost = calls._lost_note(app, op="stop")
             rt = app.shapes.get(DEFAULT_SHAPE)
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="stop") if rt is not None else None
@@ -148,7 +148,7 @@ def _mep_stop_answer(app: AppCtx, eid: str | None, current: LeftBlock | None, lo
     """`_stop_mep`'s answer (`draining`, final): what is left billing, and — `ended` — the jobs a steward's `end()` was
     accepted for. Callers hold app.lock."""
     out = _left_blocks_status(app, eid, current, lost, op="stop", ended=ended)
-    if (unknown_batch := batch.unknown_note(app)) is not None:  # a batch submit the service may have queued
+    if (unknown_batch := live_work.unknown_note(app)) is not None:  # a batch submit the service may have queued
         out.notice = f"{out.notice or ''} Also: {unknown_batch}.".strip()
     return out
 
@@ -162,7 +162,7 @@ def _facility_drained(app: AppCtx, eid: str, current: LeftBlock | None, lost: st
     replacement block within a minute (A4). Callers hold app.lock."""
     if current is None or current.kind != "block" or current.check_queued or current.held or lost:
         return False
-    if batch.unknown_note(app) is not None:
+    if live_work.unknown_note(app) is not None:
         return False
     if any(b.kind != "block" or b.check_queued or b.held for b in warmth._prune_left(app) if b.endpoint_id == eid):
         return False
@@ -246,7 +246,7 @@ def _swarm_question(app: AppCtx, rows: list[dict], op: str, agent: Agent) -> End
 
 
 def _swarm_native(app: AppCtx, row: dict) -> str | None:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
     j = led.job(row["job_id"]) if row.get("job_id") and row["job_id"] != "submitting" else None
     return str(j["native_id"]) if j and j.get("native_id") else None
 
@@ -340,7 +340,7 @@ def _submit_undecided(row: dict) -> str:
 
 def _after_swarms(app: AppCtx, st: EndpointStatus, kept: list[dict], cancelled: list[dict],
                   short: list[dict] | None = None, agent: Agent = IMPLICIT) -> EndpointStatus:
-    led = batch.ledger_of(app)
+    led = ledger_session.ledger_of(app)
 
     def named(rows: list[dict]) -> list:   # these swarms, and any the answer already names (a refusal's not reached)
         ids = {r["id"] for r in rows}
@@ -480,9 +480,9 @@ async def _stop_question(app: AppCtx, op: Literal["stop", "teardown"], given: di
     rows = swarm_sched.for_stop(app, agent, work) if swarms is None else swarms
     if "swarms" in open_ and rows:
         qs["swarms"] = _swarm_question(app, rows, op, agent)
-    camps = work.campaigns_on(app.state.endpoint_id) if facility_caps(app).can_cancel_blocks else []
+    camps, _drained = work_queue.split_ends(app, work.campaigns_on(app.state.endpoint_id))
     if "campaigns" in open_ and camps:
-        qs["campaigns"] = poolmode.stop_question(app, camps, op=op)
+        qs["campaigns"] = work_queue.stop_question(app, camps, op=op)
     if "jobs" in open_ and (q := await _jobs_question(app, op, deadline=deadline)) is not None:
         qs["jobs"] = q
     return _with_block(app, op, earlier.questions([qs[k] for k in takes if k in qs])) if qs else None
@@ -519,7 +519,7 @@ async def _jobs_question(app: AppCtx, op: Literal["stop", "teardown"], *,
     jobs="cancel" for another facility's job, or any on a facility endpoint, and its answer looped on "again until
     down"): the rest is named in the question and after the stop, with how each ends. Its reads take from the stop's
     one `deadline`."""
-    if batch.ledger_if_any(app) is None:
+    if ledger_session.ledger_if_any(app) is None:
         return None
 
     def room(cap: float) -> float:
@@ -625,11 +625,11 @@ async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
     before pausing).
     A facility endpoint's stop needs none of this: it is local (`_stop_mep`), and runs as ever."""
     async with app.lock:
-        batch.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
+        work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
         if eid is not None and (busy := calls._busy_block_refusal(app, eid)):
             return busy
         rt = app.shapes.get(DEFAULT_SHAPE)
-        batch.retire_all(app, rt, "stop_endpoint was called; the block's release waits for a Globus login")
+        live_work.retire_all(app, rt, "stop_endpoint was called; the block's release waits for a Globus login")
         state = calls._standing_block(app, DEFAULT_SHAPE)
         job = calls._standing_job(rt)
     where = f"endpoint {eid}" if eid else "this endpoint"
@@ -768,7 +768,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
                               t0: float | None = None) -> EndpointStatus:
     """stop_endpoint, an endpoint's campaigns first (batch phase 3a), then Jobs mode (`_stop_endpoint_jobs`).
 
-    A campaign of this endpoint that can still bill (hpc_bridge.pool) makes a stop ASK and change nothing:
+    A campaign of this endpoint that can still bill (hpc_bridge.work_queue) makes a stop ASK and change nothing:
     `campaigns="cancel"` aborts each (its pool's user endpoint and blocks, only its own) before the usual stop;
     `campaigns="keep"` pauses each (nothing more is admitted after a stop) and the release spares its pool's blocks, so
     what it has out runs on (`draining`, naming it). A separate argument from `jobs`: one may be kept while the other
@@ -780,31 +780,29 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
     asked after the stop has acted said "Nothing was changed" of a stop that had aborted a campaign (the branch's
     review round 1, D7 again). `t0`: when the stop started (one budget, its ask's read included). The campaigns' aborts
     take from the share before the Jobs-mode step (`_stop_by`): one not aborted in it is paused and named as not ended
-    (`poolmode.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
-    (`poolmode.keep_scope`; round 4)."""
+    (`work_queue.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
+    (`work_queue.keep_scope`; round 4)."""
     t0 = time.monotonic() if t0 is None else t0   # ONE budget for the whole stop (review round 1, item 7)
-    ssh = facility_caps(app).can_cancel_blocks and app.state.endpoint_id is not None
-    camps = poolmode.live(app) if ssh else []
-    fac_camps = poolmode.live(app) if not ssh else []   # a facility endpoint's: drained, no question (phase 3b)
-    poolmode.stop_keep(app, fac_camps)
+    camps, fac_camps = work_queue.split_ends(app, work_queue.live_campaigns(app))   # a facility's: drained, no question
+    work_queue.stop_keep(app, fac_camps)
     camps_as = campaigns or "late"   # not in the question: kept, and said so
     aborted: list[CancelResult] = []
     if camps and camps_as == "cancel":
-        aborted = await poolmode.stop_cancel(app, camps, deadline=_stop_by(t0, "ends"))
+        aborted = await work_queue.stop_cancel(app, camps, deadline=_stop_by(t0, "ends"))
     elif camps:
-        poolmode.stop_keep(app, camps)
+        work_queue.stop_keep(app, camps)
     # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2);
     # a campaign with no user endpoint yet spares nothing (scheduler_ops: review round 1)
-    keep = poolmode.keep_scope(camps) if camps and camps_as != "cancel" else None
+    keep = work_queue.keep_scope(app, camps) if camps and camps_as != "cancel" else None
     scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
     try:
         st = await _stop_endpoint_jobs(app, jobs, t0=t0)
     finally:
         scheduler_ops.RELEASE_KEEP.reset(scope_set)
     if camps:
-        st = poolmode.after_stop(st, camps, camps_as, aborted)
+        st = work_queue.after_stop(st, camps, camps_as, aborted)
     if fac_camps:
-        st = poolmode.after_stop_facility(app, st, fac_camps, campaigns)
+        st = work_queue.after_stop_drained(app, st, fac_camps, campaigns)
     return st
 
 
@@ -942,7 +940,7 @@ def _drained(app: AppCtx, checks: list[SentCheck], problem: str | None) -> bool:
     every task of ours there known resolved (its own future, or a lookup of this session), the record of them trusted,
     no batch submit of unknown fate. (Our own work on the block refused the stop before this.) The drain a steward's
     `end()` waits for: a queued task makes a replacement block within a minute (A4)."""
-    return (problem is None and batch.unknown_note(app) is None
+    return (problem is None and live_work.unknown_note(app) is None
             and all(warmth._locally_resolved(c) or warmth._check_key(c) in app.resolved_checks for c in checks))
 
 
@@ -979,10 +977,10 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         return _lock_busy_status(app, eid, released=None)
     try:
         # admission stops FIRST, under the lock, before anything is looked at or released (batch phase 1, design §5)
-        batch.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
+        work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
         if busy := calls._busy_block_refusal(app, eid):
             return busy
-        batch.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
+        live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
     finally:
         app.lock.release()
     # the record of our tasks on disk, read off the loop (a hung home directory must not freeze the server) — after this
@@ -1088,7 +1086,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
             if st == "lost" and (ev := evidence.get(warmth._check_key(c))) is not None]
     if confirmed and not pending and store_problem:  # fail closed: a task we cannot see may still be queued
         return _draining(app, eid, _unconfirmed_notice("record_unread", detail=detail, problem=store_problem))
-    if confirmed and not pending and (unknown_batch := batch.unknown_note(app)) is not None:
+    if confirmed and not pending and (unknown_batch := live_work.unknown_note(app)) is not None:
         # a batch submit of unknown fate may be queued at the service: the endpoint can start a block for it
         return _draining(app, eid, _unconfirmed_notice("batch_unknown", detail=detail, batch=unknown_batch))
     if confirmed and not pending:
@@ -1496,12 +1494,13 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
 
     So `down` only as a confirmed release's is: no task of ours `pending` (not known resolved; `unknown`: one's state
     could not be read), the record of them trusted (`store_problem`) and no batch submit of unknown fate
-    (`batch.unknown_note`). Otherwise `draining` (`offline_queued`): what may still start a block, that nothing starts
-    one while the endpoint is offline and a restart of it (connect_facility) is what would, that teardown_endpoint ends
-    it now (over SSH), and how the user finds such a block and ends it by its job id once the endpoint is back. `job`:
-    the bound block's scheduler job, read before the release dropped its shape — named once, with the user's own check
-    and cancel of it, as `_offline_with_commands` names it. `spend_stopped` false while a task of ours is pending there
-    (its state unread included: the side that errs high), else None (the record or a batch submit leaves it unknown).
+    (`live_work.unknown_note`). Otherwise `draining` (`offline_queued`): what may still start a block, that nothing
+    starts one while the endpoint is offline and a restart of it (connect_facility) is what would, that
+    teardown_endpoint ends it now (over SSH), and how the user finds such a block and ends it by its job id once the
+    endpoint is back. `job`: the bound block's scheduler job, read before the release dropped its shape — named once,
+    with the user's own check and cancel of it, as `_offline_with_commands` names it. `spend_stopped` false while a
+    task of ours is pending there (its state unread included: the side that errs high), else None (the record or a
+    batch submit leaves it unknown).
     Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
     queued: list[str] = []
     plural = False
@@ -1514,7 +1513,7 @@ def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: 
     if store_problem:
         queued.append(f"hpc-bridge's record of the checks it sent to this endpoint cannot be trusted — {store_problem} "
                       "— so a check of an earlier session may still be queued there")
-    if (unknown_batch := batch.unknown_note(app)) is not None:
+    if (unknown_batch := live_work.unknown_note(app)) is not None:
         queued.append(unknown_batch)
     rows_only = len(queued) == 1 and bool(pending) and all(c.what == "row" for c in pending)
     if not queued:
@@ -1609,7 +1608,7 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
         # is done (never a manager stopped and deleted behind a block release that could not be sent). A facility
         # endpoint's teardown is local (a detach), and runs as ever
         async with app.lock:
-            batch.pause_all(app, "teardown_endpoint was called: admission stops before anything is released")
+            work_queue.pause_all(app, "teardown_endpoint was called: admission stops before anything is released")
             state = calls._standing_block(app, DEFAULT_SHAPE)
             rt = app.shapes.get(DEFAULT_SHAPE)
         st = _teardown_failed(app, app.state.endpoint_id, NO_LOGIN)
@@ -1682,10 +1681,8 @@ _TEARDOWN_OF: ContextVar[_Act | str | None] = ContextVar("hpc_bridge_teardown_of
 def _teardown_late(app: AppCtx, campaigns: str | None) -> EndpointStatus | None:
     """A campaign of this endpoint the teardown's answers do not end ("cancel") — one that turned up during its ask's
     read — asked about before anything is done (its question's "Nothing was done" is true then)."""
-    if not facility_caps(app).can_cancel_blocks:
-        return None
-    if campaigns != "cancel" and (camps := poolmode.live(app)):
-        return poolmode.stop_question(app, camps, op="teardown")
+    if campaigns != "cancel" and (camps := work_queue.split_ends(app, work_queue.live_campaigns(app))[0]):
+        return work_queue.stop_question(app, camps, op="teardown")
     return None
 
 
@@ -1811,7 +1808,6 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
     does, nor while an approved hand submit is still open). With no `act` it starts no teardown: it awaits the one under
     way, or tears nothing down (`_AWAIT_ONLY`)."""
     cancel: sched_jobs.StopCancel | None = None
-    ssh = facility_caps(app).can_cancel_blocks
     try:
         if act is not None:
             act.check(app)   # re-bound since its swarms were settled
@@ -1823,11 +1819,12 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
                 natives = {j["id"]: j.get("native_id") for j in cancel.rows}
                 act.did.append("the cancel went to Jobs-mode job(s) "
                                + ", ".join(f"{i} ({natives.get(i) or 'by its name'})" for i in cancel.sent))
-        if act is not None and ssh and campaigns == "cancel":
-            for c in poolmode.live(app):   # each its own act: never one of an endpoint bound since (review round 2)
+        if act is not None and campaigns == "cancel":
+            # each its own act: never one of an endpoint bound since (review round 2)
+            for c in work_queue.split_ends(app, work_queue.live_campaigns(app))[0]:
                 act.check(app)
                 try:
-                    await asyncio.wait_for(poolmode.stop_cancel(app, [c]), act.left(120.0))
+                    await asyncio.wait_for(work_queue.stop_cancel(app, [c]), act.left(120.0))
                 except TimeoutError:   # its pool ends with the endpoint all the same: the teardown stops every UEP
                     print("hpc-bridge: the teardown's campaign abort did not finish in its time", file=sys.stderr)
                 act.did.append(f"campaign {c['id']} aborted")
@@ -1835,8 +1832,8 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
             return no
         # no await from here to the claim: what ends now is ended on the endpoint the last check found bound;
         # a facility endpoint's campaigns: drained before the detach, and named in its answer (phase 3b, fix round 1)
-        fac_camps = poolmode.live(app) if act is not None and not ssh else []
-        poolmode.stop_keep(app, fac_camps)
+        fac_camps = work_queue.split_ends(app, work_queue.live_campaigns(app))[1] if act is not None else []
+        work_queue.stop_keep(app, fac_camps)
         if fac_camps and act is not None:
             act.did.append(f"campaign(s) {', '.join(c['id'] for c in fac_camps)} drained (nothing more is admitted)")
         # what the answer needs that the claim clears, read before it
@@ -1854,7 +1851,7 @@ async def _teardown_endpoint_rest(app: AppCtx, jobs: str | None = None, campaign
     except _Rebound:
         return _teardown_rebound(app, act)
     billing, unread = await _teardown_jobs(app, jobs_ledger)
-    st = poolmode.after_stop_facility(app, st, fac_camps, campaigns) if fac_camps else st
+    st = work_queue.after_stop_drained(app, st, fac_camps, campaigns) if fac_camps else st
     return sched_jobs.after_teardown(app, st, billing, unread, choice=jobs, cancel=cancel, no_cancel=no_cancel,
                                      open_hands=hands, reach=reach, sched=sched)
 
@@ -1871,10 +1868,9 @@ def _teardown_not_done(app: AppCtx, act: _Act, campaigns: str | None) -> Endpoin
         return _teardown_rebound(app, act)
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
     late = []
-    ssh = facility_caps(app).can_cancel_blocks
     if swarms_late := [r["id"] for r in swarm_sched.for_stop(app, act.agent) if r["id"] not in act.settled]:
         late.append(("swarms", f"swarm(s) {', '.join(swarms_late)}"))
-    if ssh and campaigns != "cancel" and (camps := poolmode.live(app)):
+    if campaigns != "cancel" and (camps := work_queue.split_ends(app, work_queue.live_campaigns(app))[0]):
         late.append(("campaigns", f"campaign(s) {'; '.join(c['id'] for c in camps)}"))
     if not late:
         return None
@@ -1902,7 +1898,7 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
             f"teardown was under way), and endpoint {now or 'nothing'} is bound now (a connect_facility meanwhile), "
             "which no question asked about. Call teardown_endpoint again: it asks first."))
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
-    rows = [batch.ledger_of(app).swarm(r["id"]) or r for r in act.short]
+    rows = [ledger_session.ledger_of(app).swarm(r["id"]) or r for r in act.short]
     short = (" " + _short_swarms(rows, act.agent, "the re-bind came before its end") if rows else "")
     return EndpointStatus(status="up", endpoint_id=act.eid, spend_stopped=False,
                           **sched_jobs.session_block(app, act.eid), swarms=[swarm_sched.info_of(r) for r in rows],
@@ -1987,7 +1983,7 @@ def _teardown_admission(app: AppCtx) -> tuple[bool, str | None]:
     if app.ledger is None and not (_state_dir() / "ledger.sqlite3").exists():
         return False, None
     try:
-        batch.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
+        ledger_session.ledger_of(app)   # opened here: a ledger that will not open is a read that failed, never "none"
         governance.close_admission(app)
     except NoLedgerHere:
         return False, None
@@ -2146,7 +2142,7 @@ async def _teardown_steward_end(app: AppCtx, eid: str) -> None:
         disk = await warmth._read_checks(eid, 5.0)
         async with app.lock:
             rt = app.shapes.get(DEFAULT_SHAPE)
-            drained = (warmth._unresolved_count(app, eid, disk) == 0 and batch.in_flight_note(app) is None
+            drained = (warmth._unresolved_count(app, eid, disk) == 0 and live_work.in_flight_note(app) is None
                        and calls._block_work(app, then="teardown_endpoint") is None
                        and _drained(app, warmth._current_checks(app, rt), None))
         if drained:

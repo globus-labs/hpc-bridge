@@ -2,8 +2,8 @@
 
 The template is rendered as its endpoint renders it (`template_render.render`); this module reads the figures a block's
 terms stand on from what it renders, and checks a value against the facility's schema and a `scheduler_options` line
-against the directives a config may carry. Its readers: [[pool]] (a facility campaign's config), [[facility-mep]] (the
-idle window, a block's size), [[stewards]] (the worker_init a steward rides on) and [[notices]] (a user endpoint's
+against the directives a config may carry. Its readers: [[mep_pool]] (a facility campaign's config), [[facility-mep]]
+(the idle window, a block's size), [[stewards]] (the worker_init a steward rides on) and [[notices]] (a user endpoint's
 idle exit). Pure: it renders through `template_render` and imports nothing else of hpc-bridge's.
 
 - **`read(cfg, key, absent)`**: a figure where the endpoint and parsl read it (`_WHERE`); `absent` where it is not set;
