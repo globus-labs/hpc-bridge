@@ -12,7 +12,8 @@ import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import row_engine
-from tests.test_batch_phase1 import _batch_app, _start
+from tests.support.clocks import batch_clock
+from tests.test_batch_phase1 import _batch_app, _ok_report, _sends, _start
 from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
     POOL,
     _BlockRunner,
@@ -214,3 +215,100 @@ async def test_a_task_recorded_while_its_group_is_listed_is_not_a_stray():
     found = await globus_tasks.recover(client, "campaign x", Queue("camp-000000000000", None), {}, ["group-1"],
                                        lambda: frozenset(recorded), read=lambda r: Answer(), names_its_rows=bool)
     assert found.complete and not found.strays and not found.failed, found
+
+
+@pytest.mark.parametrize("idempotent", [False, True])
+async def test_a_failed_submit_the_ledger_was_too_busy_to_record_still_holds_a_stop(monkeypatch, idempotent):
+    """The answer to row 0's submit was lost, so its task may be queued, and the ledger was busy when that was written:
+    the row is left in flight with no handle and no id. It is this live server's, not one a dead server left, so no
+    absence settles it `lost` and ends the batch: a stop would say `down` beside a task that may still start a block."""
+    from hpc_bridge import ledger, live_work, server, work_queue
+
+    clock = [1000.0]
+    batch_clock(monkeypatch, lambda: clock[0])
+    app, _rt, runner = await _batch_app(workers=3)
+    runner.fail_submit_of = {0}
+    out = await _start(app, n=2, idempotent=idempotent)
+    with monkeypatch.context() as busy:
+        def locked(*_a, **_kw):
+            raise ledger.LedgerBusy("database is locked")
+
+        busy.setattr(ledger.Ledger, "settle", locked)
+        with pytest.raises(ledger.LedgerBusy):
+            await work_queue.tick(app, out.batch_id)
+    assert app.ledger.task(out.batch_id, 0)["state"] == "in_flight"
+    runner.futures[1].finish(_ok_report(1))
+    for _ in range(3):
+        clock[0] += work_queue.REST_EVERY_S + 1
+        await work_queue.tick(app, out.batch_id)
+    row = app.ledger.task(out.batch_id, 0)
+    assert row["unknown_since"] and not row["unheld"], row
+    # an idempotent row is sent again, as one whose failed submit was recorded is; its first copy still holds the stop
+    assert (row["state"], _sends(runner.commands, 0)) == (("in_flight", 2) if idempotent else ("submit_unknown", 1)), row
+    assert app.ledger.batch(out.batch_id)["state"] == "admitting" and live_work.unknown_note(app) is not None
+    st = await server._stop_endpoint(app)
+    assert st.status == ("up" if idempotent else "draining") and not st.spend_stopped, st
+
+
+# ---- one loop a queue ------------------------------------------------------------------------------------------------
+
+async def _loops_left(app, kind: str, qid: str, passes: list[str], monkeypatch) -> tuple[int, int]:
+    """The queue's loops still running after a second of short rests, and the passes made in it."""
+    from hpc_bridge import work_queue
+
+    real = work_queue._pass
+
+    async def counted(app_, q, deadline):
+        passes.append(q.id)
+        await real(app_, q, deadline)
+
+    monkeypatch.setattr(work_queue, "_pass", counted)
+    monkeypatch.setattr(work_queue, "TICK_S", 0.1)
+    monkeypatch.setattr(work_queue, "IDLE_TICK_S", 0.1)
+    for sent_from in (app.campaigns, app.batches):   # the loops resting now, at their old pace
+        for q in sent_from.values():
+            q.wake.set()
+    await asyncio.sleep(0.3)
+    passes.clear()
+    await asyncio.sleep(1.0)
+    return len(app.reconciler.running(kind, qid)), len(passes)
+
+
+async def test_a_resumed_campaign_has_one_loop(world, monkeypatch):  # noqa: F811
+    """A drain leaves the campaign's loop running; the yes that resumes it gives it a new one. The old one ends: two of
+    them would wake each other at the end of every pass, with no rest between."""
+    from hpc_bridge import server
+
+    app = world.app
+    app.batch_autoloop = True
+    try:
+        c, _b = await _with_rows(world, 10)
+        await server._cancel(app, c.campaign_id, "drain")
+        old = app.campaigns[c.campaign_id].loop
+        assert old is not None and not old.done()
+        again = await server._open_campaign(app, campaign_id=c.campaign_id, confirm_spend=True)
+        assert again.phase == "open", again
+        loops, passes = await _loops_left(app, "campaign", c.campaign_id, [], monkeypatch)
+        assert loops == 1 and passes <= 15, (loops, passes)
+        assert old.done()
+    finally:
+        await app.reconciler.close()
+
+
+async def test_a_loop_whose_queue_has_another_ends(monkeypatch):
+    """A queue made anew for the same batch (let go, then taken back) starts a loop of its own: the first one ends."""
+    from hpc_bridge import work_queue
+
+    app, _rt, _runner = await _batch_app(workers=3)
+    app.batch_autoloop = True
+    try:
+        out = await _start(app, n=6)
+        first = app.batches[out.batch_id]
+        assert first.loop is not None
+        anew = app.batches[out.batch_id] = work_queue.Queue(out.batch_id, first.backend, sent=first.sent)
+        work_queue._start_loop(app, anew)
+        first.wake.set()
+        loops, passes = await _loops_left(app, "batch", out.batch_id, [], monkeypatch)
+        assert loops == 1 and first.loop.done() and passes <= 15, (loops, passes)
+    finally:
+        await app.reconciler.close()

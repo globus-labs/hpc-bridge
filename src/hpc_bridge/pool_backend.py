@@ -332,7 +332,6 @@ class RowBackend(Protocol):
     is one that only some slices answer: the others inherit it."""
 
     name: ClassVar[str]
-    chunks: ClassVar[bool]   # a task may carry several rows (`row_engine.chunk_script`); else one row a task
 
     # -- admission (sync, under app.lock) --
     def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:

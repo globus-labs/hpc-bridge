@@ -1614,6 +1614,8 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
     q = _live(app, camp)
     if old is not None:   # this process's own chunks still out: kept, never sent again
         q.sent = old.sent
+        if old.loop is not None:
+            old.loop.cancel()
     await _pull(app, q)
     await _reconcile(app, q)
     _finish(app, q)
@@ -1653,7 +1655,8 @@ def _start_loop(app: AppCtx, q: Queue | None) -> None:
 
 async def _loop(app: AppCtx, qid: str) -> None:
     """The queue's background pass: collect, admit, and act on what falls due (a campaign's deadline, an abort at it
-    included) with no tool call, until nothing more can happen without one (`_rest_s`)."""
+    included) with no tool call, until nothing more can happen without one (`_rest_s`). One loop a queue: every pass
+    ends by waking what waits on the queue, so two of them would never rest."""
     while True:
         try:
             await tick(app, qid)
@@ -1663,7 +1666,7 @@ async def _loop(app: AppCtx, qid: str) -> None:
             q = _queue(app, qid)
             rest = None if q is None else _pace(q)
         q = _queue(app, qid)
-        if rest is None or q is None:
+        if rest is None or q is None or (q.loop is not None and q.loop is not asyncio.current_task()):
             return
         q.wake.clear()
         try:
@@ -2141,8 +2144,13 @@ def _never_got_an_id(app: AppCtx, q: Queue, sent: Sent, exc: Exception) -> None:
     if sent.handle.cancelled():
         led.settle(bid, index, attempt, "backlog", only_from=("in_flight",))
         return
-    led.settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",),
-               evidence=f"the submit failed: {f'{type(exc).__name__}: {exc}'[:300]}", unknown_since=_now(), unheld=None)
+    _fate_unknown(app, bid, index, attempt, f"the submit failed: {f'{type(exc).__name__}: {exc}'[:300]}")
+
+
+def _fate_unknown(app: AppCtx, bid: str, index: int, attempt: int, evidence: str) -> None:
+    """A row of a batch whose task may be at the service with no id of ours for it: it holds its slot, and a stop."""
+    _led(app).settle(bid, index, attempt, "submit_unknown", only_from=("in_flight",), evidence=evidence,
+                     unknown_since=_now(), unheld=None)
     ledger_session.event(bid, "batch.settle", index, attempt, "submit_unknown")
 
 
@@ -2640,6 +2648,10 @@ def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
                                 "again (idempotent)")
         return
     if t["state"] != "in_flight":
+        return
+    if ledger_session.owner_of(app).same_as(str(t["sent_host"] or ""), int(t["sent_pid"] or 0), t["sent_start"]):
+        # this server's own: what became of its submit could not be written (the ledger was busy), so it is written now
+        _fate_unknown(app, bid, index, attempt, "this server could not record what became of its submit")
         return
     why = ("its fate is unknown: the server that sent it died before recording its task, and the recorded task "
            "groups list nothing for it — it may have run in a group no record names. Not sent again: the batch is "

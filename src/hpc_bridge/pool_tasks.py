@@ -51,7 +51,6 @@ class PoolTasks(RowBackend):
     """`rec`: the campaign whose pool this is, as recorded when it opened; None: the pool is not open yet, and only
     planned."""
 
-    chunks: ClassVar[bool] = True
     starter: ClassVar[str] = "user endpoint"
 
     def __init__(self, rec: Record | None = None) -> None:

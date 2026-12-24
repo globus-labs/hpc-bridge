@@ -74,7 +74,7 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
         assert have is not None, name
         assert list(inspect.signature(have).parameters) == list(inspect.signature(want).parameters), name
         assert (inspect.iscoroutinefunction(have), name) == (inspect.iscoroutinefunction(want), name)
-    assert isinstance(pool.name, str) and pool.chunks is True and isinstance(pool.proves_end, bool)
+    assert isinstance(pool.name, str) and isinstance(pool.proves_end, bool)
     assert isinstance(pool.starter, str) and pool.starter
     # what a pool leaves to the protocol is only what the protocol answers itself
     left = {name for name, want in asked.items() if getattr(kind, name) is want}

@@ -142,7 +142,6 @@ class SessionBlock:
     """The session's compute block, for one batch (`RowBackend`)."""
 
     name: ClassVar[str] = "session_block"
-    chunks: ClassVar[bool] = False
 
     batch_id: str
     rt: ShapeRuntime | None
