@@ -39,7 +39,7 @@ import secrets
 import statistics
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from typing import Any, cast
 
 from . import (
@@ -249,11 +249,17 @@ def _queue(app: AppCtx, qid: str) -> Queue | None:
     return held.get(qid)
 
 
+def _held_anywhere(app: AppCtx, qid: str) -> Queue | None:
+    """The queue this process holds, whichever facility's view of the session has it: a campaign read while its own
+    facility was not connected is held by the one that asked first (`_live`)."""
+    return next((q for view in (app, *app.views()) if (q := _queue(view, qid)) is not None), None)
+
+
 def _ours(app: AppCtx, q: Queue) -> bool:
     """The queue is still the one this process runs. While something waited, another server may have taken its batch
     over (and this one taken it back, as a queue of its own), or its campaign closed: nothing more is sent from it, and
     nothing is settled by what it does not know of."""
-    return _queue(app, q.id) is q
+    return _held_anywhere(app, q.id) is q
 
 
 def _record(app: AppCtx, q: Queue) -> dict[str, Any]:
@@ -333,9 +339,9 @@ def _live(app: AppCtx, camp: dict[str, Any]) -> Queue:
 
 
 def _at_hand(app: AppCtx, camp: dict[str, Any]) -> Queue:
-    """The campaign's live part here, or, where this process has none, an empty one that is not kept: what is only
+    """The campaign's live part in this process, or, where it has none, an empty one that is not kept: what is only
     asked of its pool needs no more."""
-    return app.campaigns.get(camp["id"]) or Queue(camp["id"], backends.for_campaign(app, camp))
+    return _held_anywhere(app, camp["id"]) or Queue(camp["id"], backends.for_campaign(app, camp))
 
 
 def _pool(app: AppCtx, camp: dict[str, Any]) -> PoolBackend:
@@ -504,16 +510,16 @@ def _set_campaign_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason
     elif new == "closed":
         fields["closed_at"] = _now()
         fields["close_reason"] = reason or event
+        _close_reservation(app, camp)   # before the campaign is `closed`: nothing comes back to it after
     _led(app).update_campaign(camp["id"], **fields)
-    _led(app).event(camp["id"], f"campaign.{event}", {"from": camp["state"], "to": new, "reason": reason})
-    ledger_session.journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
-    if new == "closed":
-        _close_reservation(app, camp)
+    if new == "closed":   # what is this process's own, before another write that a busy ledger can cut off
         for view in app.views():   # whichever facility's view of the session holds it
             q = view.campaigns.pop(camp["id"], None)
             if q is not None:
                 _drop_sent(app, q)
                 _done_with(q)
+    _led(app).event(camp["id"], f"campaign.{event}", {"from": camp["state"], "to": new, "reason": reason})
+    ledger_session.journal({"event": f"campaign.{event}", "campaign_id": camp["id"], "state": new, "reason": reason})
     return {**camp, **fields}
 
 
@@ -1660,15 +1666,15 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
     camp = led.campaign(cid) or camp
     if camp["state"] in ("aborting", "closed"):   # by another call, while this one asked the service
         return _refused_campaign("closed", f"{cid} is {camp['state']}: another call ended it while it was being "
-                                           "resumed. Nothing was sent. Open a new campaign.",
+                                           "resumed. This call sent nothing. Open a new campaign.",
                                  campaign=campaign_info(app, camp), terms=terms, envelope=_envelope_of(app, camp))
     if camp["state"] == "paused":
         why = str(camp.get("pause_reason") or "drain")
         return CampaignResult(phase="needs_confirmation", reason=why, campaign=campaign_info(app, camp), terms=terms,
                               envelope=_envelope_of(app, camp),
-                              notice=(f"{cid} was paused again ({why}) while it was being resumed, and nothing was "
-                                      f"sent: open_campaign(campaign_id='{cid}', confirm_spend=True), on the user's "
-                                      "yes."))
+                              notice=(f"{cid} was paused again ({why}) while it was being resumed. This call sent "
+                                      f"nothing. To go on, on the user's yes: open_campaign(campaign_id='{cid}', "
+                                      "confirm_spend=True)."))
     return CampaignResult(phase="open", campaign=campaign_info(app, camp), terms=terms,
                           envelope=_envelope_of(app, camp),
                           notice=f"{cid} resumed on the user's yes: {admitted} task(s) admitted now.")
@@ -1933,6 +1939,8 @@ def _admit(app: AppCtx, q: Queue) -> int:
     """Admit what may go now (callers hold app.lock: a stop, a switch, a teardown cannot interleave): what the record
     allows, then what the slice has room for, then the rows. Returns how many tasks went out."""
     rec = _record(app, q)
+    if _is_campaign(q):   # its deadline or its envelope's end may have come since the pass, or while a call had none
+        rec = _refresh_campaign(app, rec)
     if not _may_admit(app, q, rec):
         return 0
     room = q.backend.room(app, q, rec)
@@ -2305,13 +2313,12 @@ def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent 
     led = _led(app)
     camp = led.campaign(q.id) or {}
     walls = _walls(camp)
-    seen = json.loads(camp.get("blocks_seen") or "[]")
-    workers = camp.get("workers_seen")
     rows = [r for r in led.chunk_rows(chunk) if r["state"] in HOLDING]
     if rows:
         bid = rows[0]["batch_id"]
         b = led.batch(bid)
         by = {(r["idx"], int(r["attempt"])): r for r in rows}
+        _note_chunk_blocks(led, camp, bid, answer, by)
         done: set[tuple[int, int]] = set()
         for rep in answer.reports:
             key = (rep.index, rep.attempt)
@@ -2329,20 +2336,11 @@ def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent 
                                  job_id=rep.job, rc=rep.rc)
             if rep.wall_s is not None:
                 walls.append(float(rep.wall_s))
-            if rep.workers:
-                workers = int(rep.workers)
-            if rep.job and rep.job not in seen:
-                seen.append(rep.job)
-                led.add_block_seen(bid, rep.job)
         for i in answer.unstarted:
             r = next((x for x in rows if x["idx"] == i), None)
             if r is not None and (i, int(r["attempt"])) not in done:
                 led.unsend(bid, i, int(r["attempt"]), state=_ended_state(b))
                 done.add((i, int(r["attempt"])))
-        near = answer.near_end.job if answer.near_end is not None else None
-        if near and near not in seen:   # a block that took the chunk: seen, though it ran nothing
-            seen.append(near)
-            led.add_block_seen(bid, near)
         q.backend.learn(app, q, sent, answer)
         why = answer.error or "its task ended with no result for it"
         again = bool(b.get("idempotent")) and _ended_state(b) == "backlog"
@@ -2350,10 +2348,25 @@ def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent 
             if (idx, attempt) not in done:
                 _no_answer(app, bid, idx, attempt, why[:390], retry=why if again else None, evidence=why[:400],
                            campaign_id=q.id, why=why[:200])
-    upd: dict[str, Any] = {"walls": json.dumps(walls[-WALLS_KEPT:]), "blocks_seen": json.dumps(seen)}
-    if workers:
-        upd["workers_seen"] = int(workers)
-    led.update_campaign(q.id, **upd)
+        led.update_campaign(q.id, walls=json.dumps(walls[-WALLS_KEPT:]))
+
+
+def _note_chunk_blocks(led: Ledger, camp: dict[str, Any], bid: str, answer: Answer,
+                       by: Collection[tuple[int, int]]) -> None:
+    """The blocks the chunk's rows (`by`) ran on, and their workers, on the record BEFORE any of them is settled: an
+    answer read again after a busy ledger finds none of them out, and a block nothing names may still bill."""
+    ran = [rep for rep in answer.reports if (rep.index, rep.attempt) in by and not rep.duplicate]
+    near = answer.near_end.job if answer.near_end is not None else None   # it took the chunk, though it ran nothing
+    seen = json.loads(camp.get("blocks_seen") or "[]")
+    new = [job for job in dict.fromkeys([*(rep.job for rep in ran), near]) if job and job not in seen]
+    for job in new:
+        led.add_block_seen(bid, job)
+    upd: dict[str, Any] = {"blocks_seen": json.dumps([*seen, *new])} if new else {}
+    workers = next((int(rep.workers) for rep in reversed(ran) if rep.workers), None)
+    if workers and workers != camp.get("workers_seen"):
+        upd["workers_seen"] = workers
+    if upd:
+        led.update_campaign(camp["id"], **upd)
 
 
 def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, *, lost: bool) -> None:
@@ -2449,10 +2462,11 @@ def _slot_busy(app: AppCtx, q: Queue, index: int, attempt: int) -> None:
     know of is held (a row an earlier server left, a process left running)."""
     led = _led(app)
     bid = q.id
-    q.busy_streak += 1
-    led.settle(bid, index, attempt, "backlog", only_from=HOLDING,
-               evidence="no free slot on its node within the claim wait: it ran nothing",
-               not_before=_now() + SLOT_BUSY_BACKOFF_S * q.busy_streak)
+    streak = q.busy_streak + 1
+    if led.settle(bid, index, attempt, "backlog", only_from=HOLDING,
+                  evidence="no free slot on its node within the claim wait: it ran nothing",
+                  not_before=_now() + SLOT_BUSY_BACKOFF_S * streak):
+        q.busy_streak = streak   # once settled, and once a row: the answer is read again where the ledger was busy
     ledger_session.event(bid, "batch.settle", index, attempt, "slot_busy")
     if q.busy_streak >= SLOT_BUSY_PAUSE:
         on_job = q.backend.facts().job
@@ -3355,7 +3369,7 @@ async def _cancel_in_campaign(app: AppCtx, bid: str, mode: str = "drain") -> Can
     if mode == "abort" and b.get("results_dir") and camp is not None and here:
         q = _at_hand(app, camp)
         await q.backend.stop_rows(app, q, row_engine.batch_dir(str(b["results_dir"]), bid), None)
-    if (live := app.campaigns.get(cid)) is not None:
+    if (live := _held_anywhere(app, cid)) is not None:
         _collect(app, live)
         _finish(app, live)
     c = led.counts(bid)
@@ -3371,11 +3385,11 @@ async def _cancel_in_campaign(app: AppCtx, bid: str, mode: str = "drain") -> Can
 
 def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
     """The abort's first, local steps: retire the pool's config (no admission path can revive the pool), drop the
-    backlog of every batch of the campaign (cancelled), mark the batches cancelled."""
+    backlog of every batch of the campaign (cancelled), mark the batches cancelled. `abort_at` is written last: without
+    it a busy ledger cut this off, and `_abort_step` does it again (every step can be done twice)."""
     led = _led(app)
     led.retire(str(camp.get("endpoint_id") or ""), str(camp["uec_hash"]), why=f"{camp['id']} aborted")
-    led.update_campaign(camp["id"], abort_at=_now())
-    q = app.campaigns.get(camp["id"])
+    q = _held_anywhere(app, camp["id"])
     if q is not None:
         _note_sends(app, q)
         _done_with(q)   # what is not handed to the service yet is never sent; the grace covers a send in flight
@@ -3384,6 +3398,7 @@ def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
         dropped += led.cancel_backlog(b["id"])
         if b["state"] not in ("done", "cancelled"):
             led.update_batch(b["id"], state="cancelled", cancel_requested="abort")
+    led.update_campaign(camp["id"], abort_at=_now())
     return dropped
 
 
@@ -3394,6 +3409,9 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
     closed once none is."""
     led = _led(app)
     pool = pool or _pool(app, camp)
+    if camp["state"] == "aborting" and not camp.get("abort_at"):   # its first steps were cut off
+        _begin_abort(app, camp)
+        camp = led.campaign(camp["id"]) or camp
     if (no := pool.why_no_end(app, camp)) is not None:
         return camp, Listing(False, said=no), Ended("")
     ended = await pool.end(app, camp)

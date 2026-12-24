@@ -198,6 +198,44 @@ async def test_what_came_back_while_the_ledger_was_busy_is_settled_by_the_next_p
     assert set(app.batches[out.batch_id].sent) == {"1.1"} and rt.batch_inflight == rt.block.rows == 1
 
 
+@pytest.mark.parametrize("write", ["update_campaign", "add_block_seen", "settle"])
+async def test_what_a_chunk_said_of_its_block_is_kept_though_the_ledger_was_busy(world, monkeypatch, write):  # noqa: F811
+    """The block may bill on, and `blocks_left` names it from the campaign's record: its job is there before the rows
+    that said it are settled, since an answer read again finds none of them out."""
+    from hpc_bridge import ledger, work_queue
+
+    c, b = await _with_rows(world, 2)
+    q = world.app.campaigns[c.campaign_id]
+    _pool_runners(world, c.token)[0].run_queued(world, workers=4, job="1001")
+    with monkeypatch.context() as m:
+        _busy(m, write)
+        with pytest.raises(ledger.LedgerBusy):
+            work_queue._collect(world.app, q)
+    work_queue._collect(world.app, q)
+    camp = world.app.ledger.campaign(c.campaign_id)
+    assert json.loads(camp["blocks_seen"]) == ["1001"] and camp["workers_seen"] == 4, camp
+    assert world.app.ledger.counts(b.batch_id)["done"] == 2 and len(json.loads(camp["walls"])) == 2 and not q.sent
+
+
+async def test_a_row_that_found_no_slot_counts_once_however_often_its_answer_is_read(monkeypatch):
+    """The third such row in a row pauses the batch, and a busy ledger makes one of them be read again."""
+    from hpc_bridge import ledger, work_queue
+
+    app, _rt, runner = await _batch_app(workers=3)
+    out = await _start(app, n=2)
+    q = app.batches[out.batch_id]
+    said = {"index": 0, "attempt": 1, "rc": 76, "slot_busy": True, "ran": False, "job": "101", "workers": 3}
+    runner.futures[0].finish(_Res(0, "HPCB_RESULT " + json.dumps(said) + "\n", ""))
+    for _ in range(work_queue.SLOT_BUSY_PAUSE):
+        with monkeypatch.context() as m:
+            _busy(m, "settle")
+            with pytest.raises(ledger.LedgerBusy):
+                work_queue._collect(app, q)
+    work_queue._collect(app, q)
+    assert q.busy_streak == 1 and app.ledger.batch(out.batch_id)["state"] == "admitting"
+    assert app.ledger.task(out.batch_id, 0)["state"] == "backlog" and set(q.sent) == {"1.1"}
+
+
 @pytest.mark.parametrize("idempotent", [False, True])
 @pytest.mark.parametrize("aborted", [False, True])
 async def test_a_campaigns_task_that_was_never_sent_is_no_failure_and_no_lost_row(world, idempotent, aborted):  # noqa: F811
@@ -664,6 +702,44 @@ async def test_a_campaigns_calls_answer_from_the_record_while_its_loop_is_busy(w
         assert world.app.ledger.campaign(c.campaign_id)["state"] == "paused", ended
 
 
+@pytest.mark.parametrize("at", ["drain", "abort"])
+async def test_rows_given_past_the_deadline_are_not_sent_though_no_pass_saw_it_go_by(world, monkeypatch, at):  # noqa: F811
+    """A laptop that slept through it: the loop's pass is still waiting on the service, so the call's own does not
+    run. Its rows are recorded, and what admits them reads the clock itself."""
+    from hpc_bridge import work_queue
+
+    app = world.app
+    c = (await _opened(app, envelope={"deadline_hours": 24, "cap": 1000, "at_deadline": at})).campaign
+    later = time.time() + 25 * 3600
+    monkeypatch.setattr(work_queue, "LOCK_WAIT_S", 0.1)
+    batch_clock(monkeypatch, lambda: later)
+    async with app.campaigns[c.campaign_id].passing:
+        more = await asyncio.wait_for(_rows(app, c.campaign_id, 5), 5)
+    assert not any(r.commands for r in _pool_runners(world, c.token)), more
+    camp = app.ledger.campaign(c.campaign_id)
+    assert (camp["state"], more.admitted) == ("paused" if at == "drain" else "aborting", 0), (camp, more)
+    assert at == "abort" or (more.phase, camp["pause_reason"]) == ("needs_confirmation", "deadline"), more
+
+
+async def test_a_campaign_read_from_another_facility_goes_on_being_read_there(world):  # noqa: F811
+    """After a restart its own facility may not be connected: whichever one asks first holds it, to be read, and a call
+    from any other reads the same queue."""
+    from hpc_bridge import work_queue
+    from hpc_bridge.context import FacilityContext
+
+    app = world.app
+    c, b = await _with_rows(world, 2)
+    q = app.campaigns.pop(c.campaign_id)
+    other = app.on(app.facility_manager.bind(FacilityContext(facility=app.facility, machine="other"), default=False))
+    other.state.endpoint_id, app.state.endpoint_id = "ep-other", "ep-third"      # neither is the campaign's own
+    other.campaigns[c.campaign_id] = q
+    _pool_runners(world, c.token)[0].run_queued(world)
+    await work_queue.tick(app, c.campaign_id)
+    assert app.ledger.counts(b.batch_id)["done"] == 2 and not q.sent
+    assert work_queue._pool(app, app.ledger.campaign(c.campaign_id)) is q.backend
+    assert other.campaigns[c.campaign_id] is q and c.campaign_id not in app.campaigns
+
+
 async def test_polling_a_row_reads_the_service_in_its_turn(monkeypatch):
     """`poll_task` with a row's id: a result that is here is taken in at once; the service is not asked beside a pass
     that is asking it."""
@@ -705,6 +781,49 @@ async def test_a_campaign_that_closes_leaves_no_runner_open(world, monkeypatch, 
     work_queue._set_campaign_state(app, camp, "settled")
     assert sorted(closed) == ["old", "runner"] and not q.sent and not q.backend.old_runners
     assert c.campaign_id not in app.campaigns and (view == "its own" or not other.campaigns)
+
+
+@pytest.mark.parametrize("write", ["event", "retire", "cancel_backlog", "update_batch"])
+async def test_an_abort_the_ledger_was_too_busy_for_is_finished_by_the_next_step(world, monkeypatch, write):  # noqa: F811
+    """The campaign's state says `aborting` before the rest is on the record: whatever was cut off is done before
+    anything is ended or read, so nothing is left that could start its pool again."""
+    from hpc_bridge import ledger, work_queue
+
+    app = world.app
+    c, b = await _with_rows(world, 10)
+    q, closed = app.campaigns[c.campaign_id], []
+    q.backend.runner.close = lambda: closed.append("runner")
+    with monkeypatch.context() as m:
+        _busy(m, write)
+        with pytest.raises(ledger.LedgerBusy):
+            await work_queue.cancel_campaign(app, c.campaign_id, "abort")
+    camp = app.ledger.campaign(c.campaign_id)
+    assert camp["state"] == "aborting" and not camp["abort_at"], camp    # it is not all done yet
+    await work_queue.tick(app, c.campaign_id)
+    camp = app.ledger.campaign(c.campaign_id)
+    assert closed and camp["abort_at"] and app.ledger.retired(camp["endpoint_id"], camp["uec_hash"]), camp
+    assert app.ledger.batch(b.batch_id)["state"] == "cancelled" and not app.ledger.counts(b.batch_id)["backlog"]
+
+
+@pytest.mark.parametrize("write", ["update_job", "event"])
+async def test_a_close_the_ledger_was_too_busy_for_leaves_nothing_open(world, monkeypatch, write):  # noqa: F811
+    from hpc_bridge import ledger, work_queue
+
+    app = world.app
+    c, _b = await _with_rows(world, 2)
+    q, closed = app.campaigns[c.campaign_id], []
+    q.backend.runner.close = lambda: closed.append("runner")
+    camp = work_queue._set_campaign_state(app, app.ledger.campaign(c.campaign_id), "abort")
+    with monkeypatch.context() as m:
+        _busy(m, write)
+        with pytest.raises(ledger.LedgerBusy):
+            work_queue._set_campaign_state(app, camp, "settled")
+    camp = app.ledger.campaign(c.campaign_id)
+    if camp["state"] != "closed":                                        # nothing of it is done: the next pass closes it
+        assert app.campaigns[c.campaign_id] is q and not closed
+        camp = work_queue._set_campaign_state(app, camp, "settled")
+    assert camp["state"] == "closed" and closed and c.campaign_id not in app.campaigns
+    assert app.ledger.job(camp["job_id"])["state"] == "done"             # its reservation has ended with it
 
 
 async def test_two_waits_on_one_campaign_do_not_keep_each_other_awake(world, monkeypatch):  # noqa: F811
