@@ -13,7 +13,7 @@
 - **The drain period** (`drain_period_s`): **`drain_period_s`** = walltime − a chunk's bound ([[row_engine]] `chunk_bound_s`) − `POOL_MARGIN_S` (120 s, which also covers a manager's start after its job's: parsl drains a manager `drain_period` seconds after IT starts). Refused under 60 s.
 - **The window** (`window`, `window_of`): `max_blocks × nodes × workers`, one worker per block until a block reported its own count.
 - **A size** (`size_refusal`): one the partition cannot give is refused by name, never sent as another size.
-- Also here: the keys of a pool's config hpc-bridge sets itself (`OWN_KEYS`), the constants (`POOL_MARGIN_S`, `POOL_IDLE_S`, `SEND_GRACE_S`, …), a campaign's recorded config and terms (`uec_of`, `terms_of`), a fresh pool token (`taken`, `draw_token`), and the words both pools say (`drain_words`, `slot_words`, `abort_refused`, `named`).
+- Also here: the keys of a pool's config hpc-bridge sets itself (`OWN_KEYS`), the constants (`POOL_MARGIN_S`, `POOL_IDLE_S`, …), a campaign's recorded config and terms (`uec_of`, `terms_of`), a fresh pool token (`taken`, `draw_token`), and the words both pools say (`drain_words`, `slot_words`, `abort_refused`, `named`).
 
 > [!warning] The terms never understate the bill
 > A figure here is a bound: slot time counts a block pending as well as running, and the charge allowance and a queue's minimum are applied to the shortest life a block can have.

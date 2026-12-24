@@ -10,7 +10,7 @@
 - **Whose word an exception is** (`client_side`): the SDK's own, or the task's result. `close_all` closes a backend's earlier runners once nothing waits on them.
 
 > [!warning] What a failed read proves
-> A pull by id that failed says nothing, and a task group that could not be read leaves the answer not `complete`: what is missing from the rest then proves nothing.
+> A pull by id that failed says nothing, and a task group that could not be read, or whose tasks' results could not, leaves the answer not `complete`: what is missing from the rest then proves nothing.
 
 ## What it doesn't do
 - Settle anything, or know the queue's engine, a pool or a steward. It sits below [[commands]], which reads by a service id too.
