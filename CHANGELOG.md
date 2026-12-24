@@ -315,6 +315,9 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A yes no longer reopens a batch that ended while it was handled** (Stage 9). `run_batch(batch_id=…,
+  confirm_spend=True)` checks the block first; a drained batch whose last rows came back in that time was put back to
+  `admitting` with nothing left to run. It now answers that the batch is over. The same for a campaign's batch.
 - **A block no worker ever answered on is charged what it ran** (Stage 8). It had been charged its whole worst case.
   Every job the stops of its endpoint cancelled that nothing else counts is read in the scheduler's accounting, on a row
   of its own, once a stop has seen nothing left there; until then its worst case is held. A teardown reads it before the
