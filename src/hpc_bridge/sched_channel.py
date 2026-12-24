@@ -11,6 +11,8 @@ the scheduler commands sent over it, the facility's directives, and pricing (con
 - **An SSH connection already open** (`SSH_RIDES`, `_over_users_ssh`): the cancel's qdel/scancel (`_scancel`) and the
   meter's read ride a shared connection to the same facility only when the login channel did not run them, and the
   answer says so. Never a new login.
+- **A job's submit** (`submit_once`, `submit_verdict`): it runs at most once however late or often it is delivered, and
+  one whose answer was lost is closed, or found to have run, by the next reading (`close_submits`, `read_claims`).
 - **What the scheduler states**: a job's request, read back (`_read_requests`); the facility's own directives
   (`facility_directives`); the cluster's local time for a `--deadline` (`local_time_sh`).
 - **Pricing**: THE rate of a job hpc-bridge did not cost itself (`held_rate`), a compute block's worst case
@@ -22,6 +24,7 @@ It imports neither `governance` nor `sched_jobs`: both are built on it.
 from __future__ import annotations
 
 import asyncio
+import base64
 import calendar
 import contextlib
 import contextvars
@@ -43,7 +46,7 @@ from .facility.base import ssh_of
 from .login import LOGIN_EXPIRED, NO_LOGIN, LoginNeededError, login_expired
 from .models import NATIVE_ID, CancelResult, ShellOutcome
 from .notices.phrases import BUSY_IN_CALL_HEAD, BUSY_INTERNAL_HEAD, _hpc_bridge_error
-from .sched_adapter import adapter_for
+from .sched_adapter import SchedulerName, adapter_for
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -86,6 +89,12 @@ class LoginUnanswered(JobRefusal):
     submit_job answers `busy`). A failure that waiting will not clear (no login, a Globus API error, a task that failed
     to execute) is a JobRefusal instead (review round 1). The text is why, in the channel's own words. A JobRefusal
     still, so a caller that only refuses (a swarm's submit) keeps doing so."""
+
+
+class LoginFailed(JobRefusal):
+    """The login channel itself failed, so a command of hpc-bridge's own did not do its work (the connection dropped, a
+    task that failed to execute, a Globus API error): what this call answers, and no word of the facility's or the
+    scheduler's on the job."""
 
 
 class LoginRefusal(JobRefusal):
@@ -1118,6 +1127,137 @@ def _said_by_id(ids: list[str], lines: list[str], rc: str | None) -> dict[str, s
                       + (f": {' '.join(stray)}" if stray else ""))
         elif stray or not msgs:
             out[i] = " ".join(stray) or f"rc {rc}"
+    return out
+
+
+# ---- a job's submit: it runs at most once, and one whose answer was lost can be settled ------------------------------
+# A submit goes to the login node as a task: its answer may be lost, and the task may still be waiting somewhere and run
+# late, or be delivered twice. So the submit first CLAIMS the job's directory there: a link (SUBMIT_CLAIM), which one
+# process alone can make. Whoever finds the link made submits nothing. A reading of the scheduler makes the same link
+# first, saying `closed`, for each job whose submit has no answer (`close_submits`): from then on either the submit ran
+# before it, and the link says when, or it can never run. No clock of this machine has a part in it.
+
+SUBMIT_CLAIM = "submit.once"   # the link, in the job's directory: `ran.<the login node's epoch>.<unique>`, or `closed`
+SUBMIT_SAID = "submit.said"    # beside it: what sbatch / qsub said and its exit code, for the answer that is lost
+SUBMIT_BOUND_S = 180           # the longest one sbatch / qsub may take: then it is ended, and its job looked for
+# How long after it began a submit with no exit code, or an unsure one (`_UNSURE`), is surely over, its job listed if it
+# made one: the bound and two minutes, by the login node's clock at both ends
+SUBMIT_SETTLE_S = 300
+_SAID_MAX = 600                # of what it said, the end a reading brings back
+
+# What the REAL sbatch / qsub prints for a job it took (read only from the submit's own output, never a command's):
+# Slurm `Submitted batch job N` or `N[;cluster]` (--parsable); PBS `<seq>[[]].<server>` — a server name starts with a
+# letter, so `3.14` or `10.0.0.1` is never a receipt (review A1).
+_SLURM_RECEIPT = re.compile(r"Submitted batch job (\d+)|^(\d+)(?:;\S+)?\s*$", re.M)
+_PBS_RECEIPT = re.compile(r"^\s*(\d+(?:\[\])?\.[A-Za-z][\w.-]*)\s*$", re.M)
+_RECEIPTS: dict[SchedulerName, re.Pattern[str]] = {"slurm": _SLURM_RECEIPT, "pbs": _PBS_RECEIPT}
+# Errors of sbatch / qsub that leave it open whether the scheduler took the job: the connection failed, perhaps after
+# the request went. Any other non-zero exit is a refusal.
+_UNSURE: dict[SchedulerName, re.Pattern[str]] = {
+    "slurm": re.compile(r"Socket timed out on send/recv|Unable to contact slurm controller"
+                        r"|Zero Bytes were transmitted or received", re.I),
+    "pbs": re.compile(r"Connection timed out|cannot connect to server", re.I)}
+
+
+def _receipts_in(sched: str, text: str) -> list[str]:
+    """The job ids a REAL sbatch / qsub printed for the jobs it took, in order (`text`: that submit's own output — the
+    hand submit's mark file, or the frozen job's sbatch — never a command's stdout)."""
+    pat = _RECEIPTS[adapter_for(sched).name]
+    out: list[str] = []
+    for m in pat.finditer(text or ""):
+        nid = next((g for g in m.groups() if g), None)
+        if nid and NATIVE_ID.fullmatch(nid) and nid not in out:
+            out.append(nid)
+    return out
+
+
+class SubmitClosed(JobRefusal):
+    """The submit found its job's directory closed (`close_submits`): it submitted nothing, and never will."""
+
+
+def submit_once(quoted_dir: str, submit: str) -> str:
+    """The login-shape command that runs `submit` (an sbatch / qsub) in a job's directory, at most once however often it
+    is delivered. The link's own text says whose it is: a file system may report a link as there that this very process
+    made. A second delivery repeats what the first noted. It says HPCB_SUBMIT_CLOSED when a reading closed the directory
+    first, and no exit code where nobody can tell (`submit_verdict`)."""
+    said = f"cat {SUBMIT_SAID} 2>/dev/null"
+    return (f'{meter._bound(SUBMIT_BOUND_S)}if ! cd {quoted_dir} 2>&1; then echo "HPCB_SUBMIT_RC=1"; else '
+            '__me="ran.$(date +%s).$$.${RANDOM:-0}"; '
+            f'__e=$(LC_ALL=C ln -s "$__me" {SUBMIT_CLAIM} 2>&1); '
+            f'case "$(readlink {SUBMIT_CLAIM} 2>/dev/null)" in '
+            f'"$__me") __o=$(exec 2>&1 </dev/null; __hb_bound {submit}); __o="$__o\nHPCB_SUBMIT_RC=$?"; '
+            f'printf "%s\\n" "$__o" 2>/dev/null > {SUBMIT_SAID}; printf "%s\\n" "$__o";; '
+            'closed) echo HPCB_SUBMIT_CLOSED;; '
+            f'ran.*) {said};; '
+            # no link to read: there but unreadable (nothing is known), or not made at all (nothing was submitted)
+            '*) case "$__e" in *"File exists"*) ;; *) printf "%s\\n" "its directory could not be claimed: $__e" '
+            '"HPCB_SUBMIT_RC=1";; esac;; esac; fi')
+
+
+def submit_verdict(sched: str, said: str) -> str | None:
+    """What a job's submit said (its answer, or what it left in SUBMIT_SAID): the job's native id; "" — the scheduler
+    refused it; None — nobody can tell: no exit code, one ended for its time, a 0 exit with no receipt, or an error that
+    leaves it open (`_UNSURE`). A receipt beside such an error is a job."""
+    rc = re.search(r"HPCB_SUBMIT_RC=(\d+)", said)
+    if rc is None:
+        return None
+    text = said[:rc.start()]
+    if rc.group(1) != "0" and rc.group(1) not in _KILLED and not _UNSURE[adapter_for(sched).name].search(text):
+        return ""
+    got = _receipts_in(sched, text)
+    return got[0] if got else None
+
+
+@dataclass(frozen=True)
+class SubmitClaim:
+    """A job's submit as its directory shows it (`close_submits`): `link`, the claim's own text; `at`, the login node's
+    clock at that look; `said`, what the submit noted ("" while it has noted nothing)."""
+    link: str
+    at: float | None
+    said: str = ""
+
+    @property
+    def closed(self) -> bool:
+        """It never ran, and never will."""
+        return self.link == "closed"
+
+    @property
+    def began_s(self) -> float | None:
+        """How long before the look the submit began; None: it did not, or the claim could not be read."""
+        m = re.match(r"ran\.(\d+)\.", self.link)
+        return self.at - float(m.group(1)) if m is not None and self.at is not None else None
+
+    @property
+    def over(self) -> bool:
+        """No job can still come of it: one it made is listed by now."""
+        return self.closed or (self.began_s or 0.0) >= SUBMIT_SETTLE_S
+
+
+def close_submits(dirs: dict[str, str]) -> str:
+    """The shell, sent in front of a reading of the scheduler, that closes the submit of each job (`dirs`: job id → its
+    directory) unless it ran, and says what is there: one `HPCB_CLAIM` line a job (`read_claims`). Closed BEFORE the
+    scheduler is read: a job that reading does not list is then none that comes later. Bounded, and it fails quietly: a
+    job with no line is not settled by that reading."""
+    if not dirs:
+        return ""
+    each = "; ".join(f"__hb_claim {shlex.quote(jid)} {shlex.quote(d)}" for jid, d in dirs.items())
+    return (f'{meter._bound()}__hb_claim() {{ ( umask 077; mkdir -p "$2"; ln -s closed "$2/{SUBMIT_CLAIM}" ) '
+            f'>/dev/null 2>&1; echo "HPCB_CLAIM $1 $(readlink "$2/{SUBMIT_CLAIM}" || echo -) $(date +%s) '
+            f'$(tail -c {_SAID_MAX} "$2/{SUBMIT_SAID}" | base64 | tr -d "\\n")"; }}; '
+            f"__hb_claims() {{ {each}; }}; __hb_bound __hb_claims 2>/dev/null; ")
+
+
+def read_claims(text: str) -> dict[str, SubmitClaim]:
+    """`close_submits`' lines, by job id."""
+    out: dict[str, SubmitClaim] = {}
+    for jid, link, at, b64 in re.findall(r"^HPCB_CLAIM (\S+) (\S+) (\d*) ?([A-Za-z0-9+/=]*)\s*$", text, re.M):
+        try:
+            said = base64.b64decode(b64, validate=True)
+        except ValueError:   # cut short: nothing it said is known
+            said = b""
+        if len(said) >= _SAID_MAX:   # its first line may be the end of one: half a job id is another job's
+            said = said.partition(b"\n")[2]
+        out[jid] = SubmitClaim(link, float(at) if at else None, said.decode(errors="replace"))
     return out
 
 

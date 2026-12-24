@@ -1,7 +1,7 @@
 # pool_terms.py
 
 > [!abstract] Role
-> What both kinds of campaign pool bill and say: the worst case, the drain period, the window, the pool tokens and the shared words. [[parsl_pool]] and [[mep_pool]] never import each other, so what both need is here.
+> What the kinds of campaign pool bill and say: the worst case, the drain period, the window, the pool tokens and the shared words. [[parsl_pool]], [[counterpart_pool]] and [[mep_pool]] never import each other, so what they share is here.
 
 ## What it does
 

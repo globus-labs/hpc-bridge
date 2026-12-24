@@ -903,6 +903,14 @@ def stop_endpoints(app: AppCtx) -> set[str]:
     return {r["endpoint_id"] for r in rows} - held
 
 
+def stop_facilities(app: AppCtx) -> frozenset[str] | None:
+    """The facilities a stop with nothing bound is about: those of the records it goes to (`_to_stop`). None where it is
+    about none — no record, one that names no facility, or a record that could not be read."""
+    rows, _whose_each, problem = _to_stop(app)
+    keys = {r.get("facility") for r in rows}
+    return frozenset(str(k) for k in keys) if keys and None not in keys and problem is None else None
+
+
 def on_record(app: AppCtx) -> tuple[list[EarlierBlock], list[EndpointStatus], str | None]:
     """Every block the record names that may still bill, any endpoint's and any session's, unverified — for a teardown
     with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here goes to; what is

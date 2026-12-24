@@ -36,7 +36,7 @@ An answer about a facility other than the agent's default says so ("This is abou
 
 ## Stopping
 
-`stop_endpoint` and `teardown_endpoint` are for ONE facility. The answer's `elsewhere` lists what the session has up on the others, each with the call that stops it — and, from the ledger, a block another server left there and any conversation's swarm: they can bill too. A block whose own stop or teardown was not confirmed is still listed, and so is one no stop reaches any more but which is still counted, with the user's own cancel. Why the figure grows is said on every answer, whichever facility it grows on. A server that runs keeps its own block: only a stop with no endpoint of its own names one, and leaves it alone. The headline leads with it too: "stopped — spend stopped here · delta still up".
+`stop_endpoint` and `teardown_endpoint` are for ONE facility. The answer's `elsewhere` lists what the session has up on the others, each with the call that stops it — and, from the ledger, a block another server left there and any conversation's swarm: they can bill too. A campaign tied to no endpoint ([[work_queue]]) is listed there with its blocks that can still bill, also at a facility the session is not connected to, and does not keep the stop of another facility from `down`. A block whose own stop or teardown was not confirmed is still listed, and so is one no stop reaches any more but which is still counted, with the user's own cancel. Why the figure grows is said on every answer, whichever facility it grows on. A server that runs keeps its own block: only a stop with no endpoint of its own names one, and leaves it alone. The headline leads with it too: "stopped — spend stopped here · delta still up".
 
 ## What stays the session's
 

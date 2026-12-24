@@ -80,6 +80,22 @@ def reach() -> bool:
     return False
 
 
+def counterpart_pool() -> bool:
+    """HPC_BRIDGE_COUNTERPART_POOL: whether a campaign opened now, on an endpoint of the user's own, runs its blocks as
+    scheduler jobs of its own, each with hpc-bridge's node program (hpc_bridge.counterpart_pool), instead of as Globus
+    Compute's blocks. Off by default. Read when a campaign is opened: one that is open keeps the kind it was opened
+    with, whatever this says later. 1/true/yes/on turns it on; unset, empty or 0/false/no/off leaves it off; anything
+    else leaves it off and says so on stderr."""
+    v = env("HPC_BRIDGE_COUNTERPART_POOL")
+    if v is None or v.lower() in _OFF:
+        return False
+    if v.lower() in _ON:
+        return True
+    print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_COUNTERPART_POOL={v!r}; campaigns run on Globus Compute's blocks "
+          "(set 1 to run them on scheduler jobs of their own)", file=sys.stderr)
+    return False
+
+
 # Whether a job hpc-bridge writes starts a steward beside its payload (vault `Modules/stewards.md`). This constant is
 # the default: on for every user since 2026-12-16 (the user's call; the consent note of `Planned/Stewards.md` §8, the
 # disclosure in docs/user/stewards.md). HPC_BRIDGE_STEWARDS=0 still turns it off.

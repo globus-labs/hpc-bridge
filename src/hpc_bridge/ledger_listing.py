@@ -96,12 +96,15 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
             created_at=iso_utc(float(e["created_at"])) or "", spent=spent, committed=committed, cap=float(e["cap"]),
             unit=e.get("unit"), stale="; ".join(why) or None,
             command=_preview("budget for a session's compute blocks only") if is_block_budget(e) else None)))
+    # a closed campaign a block of whose can still bill is not over for the reader (`live_work.read`)
+    up = {j["campaign_job"] for j in led.jobs(states=JOB_LIVE) if j.get("source") == "campaign_block"}
     for cp in led.campaigns():
         cc = led.campaign_counts(cp["id"])
         held_c = sum(cc.get(k, 0) for k in HOLDING)
         out.append((float(cp["created_at"]), LedgerEntry(
             id=cp["id"], kind="campaign", facility=cp.get("facility"), state=str(cp["state"]),
-            active=cp["state"] != "closed", created_at=iso_utc(float(cp["created_at"])) or "", tasks=sum(cc.values()),
+            active=cp["state"] != "closed" or cp.get("job_id") in up,
+            created_at=iso_utc(float(cp["created_at"])) or "", tasks=sum(cc.values()),
             counts={"done": cc.get("done", 0), "failed": cc.get("failed", 0), "cancelled": cc.get("cancelled", 0),
                     "in_flight": held_c},
             command=_preview(f"up to {cp['max_blocks']} block(s), envelope {cp.get('envelope_id')}"))))
@@ -124,7 +127,8 @@ def listing(app: AppCtx, *, offset: int = 0, limit: int = 50, facility: str | No
                 f"queue {terms['queue']}" if terms.get("queue") else None) if w)))))
     for j in led.jobs():
         block = j.get("source") == "pool_block"
-        if j.get("source") == "campaign" or (block and not blocks):   # a campaign's reservation: listed as its campaign
+        # a campaign's reservation and its pool's blocks: listed as their campaign
+        if j.get("source") in ("campaign", "campaign_block") or (block and not blocks):
             continue
         active = j["state"] in JOB_LIVE
         what = [str(j.get("source") or "submit_job")]   # the ledger keeps a job's script, not its command

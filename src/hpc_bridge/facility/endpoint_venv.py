@@ -311,6 +311,19 @@ def migrate_env_setup(env_setup: str, *, python: str | None = None, gce: str | N
     return env_setup
 
 
+def site_setup(env_setup: str | None) -> str:
+    """What of `env_setup` a job that runs no endpoint worker runs first: all of a hand-written one, and of one that
+    ends in hpc-bridge's line (this version's or an earlier one's) what comes before it (a site's `module load …; `).
+    The line itself activates the endpoint's venv, which such a job has no use for; its `unset PYTHONHOME` stays in its
+    place, so a command sees what it would on the endpoint's own block. "" where nothing is left."""
+    text = migrate_env_setup(env_setup or "")
+    m = _LINE_RE.fullmatch(text)
+    before = text if m is None else m.group("prefix")
+    if not before.strip():
+        return ""
+    return before if m is None else f"{before}unset PYTHONHOME"
+
+
 def spelled_as_default(env_setup: str, *, user: str) -> str:
     """hpc-bridge's line on the default venv as plugins up to 0.1.25 spelled it (`LEGACY_REMOTE_VENV`, the login
     user's `/home/<user>/…`), spelled as the default is now (`$HOME/…`); any other text as given. For comparing the line

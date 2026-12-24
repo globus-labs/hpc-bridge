@@ -503,7 +503,7 @@ async def test_its_own_end_while_the_exchange_is_down_still_ends_the_lead_prompt
 # ---- (4) a node reached over ssh starts its commands with the default dispositions ---------------------------------
 
 async def test_a_counterpart_started_by_the_ssh_launch_line_starts_commands_with_hangups_at_their_defaults(tmp_path):
-    """PBS's launcher (swarm_sched.LAUNCHERS "ssh") runs `sh -c 'nohup <counterpart> … &'` on each other node: HUP, INT
+    """PBS's launcher (node_job.LAUNCHERS "ssh") runs `sh -c 'nohup <counterpart> … &'` on each other node: HUP, INT
     and QUIT ignored, and every command there started so. Run through that remote part (its log kept for the test): a
     command's own dispositions are the defaults, and the counterpart outlives a stray HUP."""
     ex = CuttingExchange()

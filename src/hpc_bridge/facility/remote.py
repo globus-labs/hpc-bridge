@@ -2012,6 +2012,16 @@ class SlurmFacility:
                     "does not run on the compute nodes' architecture (that notice says what can). Teardown still "
                     "stops this endpoint through the venv it was started with. ")
 
+    @property
+    def _blocks_worker_init(self) -> str:
+        """What its blocks run first: the endpoint's own worker_init where it is known, else the profile's."""
+        return self.endpoint_worker_init if self.endpoint_worker_init is not None else self.profile.worker_init
+
+    @property
+    def block_setup(self) -> str:
+        """That for a job hpc-bridge submits itself, which runs no endpoint worker (`endpoint_venv.site_setup`)."""
+        return endpoint_venv.site_setup(self._blocks_worker_init)
+
     def dispatch_uec(self, uec: dict) -> dict:
         """The config sent with a task: the endpoint's own worker_init when known (see adopt_endpoint), and — on the
         compute shape — the block's size as this scheduler's template renders it (hpc_bridge.resources: a slice's
@@ -2045,8 +2055,7 @@ class SlurmFacility:
             wire = resources.slurm_wire(uec, size)
         if steward is None:
             return wire
-        own = self.endpoint_worker_init if self.endpoint_worker_init is not None else self.profile.worker_init
-        return stewards.into_wire(wire, steward, own_default=own)
+        return stewards.into_wire(wire, steward, own_default=self._blocks_worker_init)
 
     def block_size(self, uec: dict) -> Any:
         """What the compute config `uec` asks for gets on this facility (hpc_bridge.resources.effective)."""

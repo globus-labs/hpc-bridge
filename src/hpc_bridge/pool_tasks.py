@@ -55,6 +55,9 @@ class PoolTasks(RowBackend):
     # the SDK's submitter thread sends after the submit returned, and a stray submit revived a user endpoint and a block
     # in ~18 s (spike S5)
     SEND_GRACE_S: ClassVar[float] = 60.0
+    # its blocks are started by a user endpoint, which ends with the endpoint; none is a ledger row of its own
+    tied_to_endpoint: ClassVar[bool] = True
+    meters_blocks: ClassVar[bool] = False
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
@@ -86,6 +89,9 @@ class PoolTasks(RowBackend):
 
     def dropped(self, app: AppCtx, sent: Sent) -> None:
         pass
+
+    async def withdraw(self, app: AppCtx, rec: Record) -> None:
+        pass   # its blocks end with the endpoint
 
     def let_go(self, app: AppCtx, q: Queue) -> None:
         pass

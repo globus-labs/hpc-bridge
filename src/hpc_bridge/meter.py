@@ -84,8 +84,11 @@ _FAILED = frozenset({"FAILED", "TIMEOUT", "DEADLINE", "NODE_FAIL", "OUT_OF_MEMOR
 # the same way (`parse_pbs` names an Exit_status of 0 COMPLETED, a qdel CANCELLED, anything else FAILED).
 _EXIT_CODED = frozenset({"COMPLETED", "FAILED"})
 # A bash-native timeout (no coreutils `timeout` assumed): the command in the background, a watcher that TERMs it. The
-# watcher's own output goes nowhere: an orphaned `sleep` must not hold the call's stdout open past the command.
-_BOUND = ('__hb_bound() { "$@" & local p=$!; ( sleep @@S@@; kill -TERM "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & '
+# watcher's own output goes nowhere: an orphaned `sleep` must not hold the call's stdout open past the command. Ended
+# before its time, it ends its `sleep` with it (-9: a TERM to a child that has only just been forked can be lost): a
+# login node counts a user's processes.
+_BOUND = ('__hb_bound() { "$@" & local p=$!; ( trap \'kill -9 $! 2>/dev/null; exit\' TERM; sleep @@S@@ & wait $!; '
+          'kill -TERM "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & '
           'local w=$!; wait "$p"; local rc=$?; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null; return "$rc"; }; ')
 
 
@@ -101,8 +104,9 @@ def timeout_s() -> int:
     return max(1, int(min(want, max(1.0, under))))
 
 
-def _bound() -> str:
-    return _BOUND.replace("@@S@@", str(timeout_s()))
+def _bound(seconds: int | None = None) -> str:
+    """`__hb_bound`'s definition: what a command run under it may take (a scheduler read's `timeout_s` by default)."""
+    return _BOUND.replace("@@S@@", str(seconds if seconds is not None else timeout_s()))
 
 
 def slurm_cmd(since: str) -> str:
@@ -714,6 +718,9 @@ WORST_CASE = "worst_case"
 # the `meter_source` of a reservation charged its whole worst case at its close, never read (a campaign's: work_queue; a
 # block's whose job was never read: governance.close_admission)
 RESERVATION = "reservation"
+# …and of a campaign's reservation that bills nothing of its own at its close: its blocks' rows say what it spent, each
+# by its own reading (governance.close_by_blocks)
+BY_BLOCKS = "blocks"
 
 
 @dataclass(frozen=True)
@@ -746,6 +753,8 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
         return Billed(0.0, WORST_CASE, final=True)
     if (j.get("meter_source") or "none") == RESERVATION:   # its worst case, charged at its close: never read
         return Billed(charged, WORST_CASE, final=True)
+    if j.get("meter_source") == BY_BLOCKS:   # its blocks' rows say what it spent, each by its own reading
+        return Billed(0.0, SCHEDULER, final=True)
     if j.get("meter_source") == CLOCK:   # a block settled by its session's clock (spend_view._settle)
         return Billed(charged, CLOCK, clock=charged, final=True)
     held = block_clock(j, now)
@@ -771,10 +780,10 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
 
 
 def _unread(j: Mapping[str, Any]) -> Billed:
-    """A row that is over and that no accounting read: not known — but a compute block whose scheduler job is known
-    did come, so the session's spend never reads nothing for it: at most what the row holds (nothing, where its release
-    listed it as not started: spend_view._free_unstarted)."""
-    came = j.get("source") == "pool_block" and j.get("native_id")
+    """A row that is over and that no accounting read: not known — but a compute block, or a campaign's, whose scheduler
+    job is known did come, so the session's spend never reads nothing for it: at most what the row holds (nothing, where
+    its release listed it as not started: spend_view._free_unstarted)."""
+    came = j.get("source") in ("pool_block", "campaign_block") and j.get("native_id")
     return Billed(job_hold(dict(j)) if came else None, WORST_CASE)
 
 

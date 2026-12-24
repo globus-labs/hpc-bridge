@@ -919,7 +919,10 @@ async def teardown_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: c
     `complete_preauth` only as its fallback for a one-time code); once it is open, call teardown_endpoint again.
     A campaign of this endpoint (open_campaign) that can still bill makes the first call ask and do nothing — a
     teardown ends its pool too: teardown_endpoint(campaigns="cancel") aborts each first once the user agrees (to keep
-    one, stop_endpoint(campaigns="keep") instead). A swarm whose job can still bill makes it ask the same way (swarms=).
+    one, stop_endpoint(campaigns="keep") instead). Where the question offers campaigns="keep", the campaign's blocks are
+    jobs of their own: those that run outlive the endpoint, admit nothing more, and are named with what ends them
+    (`draining`); those still in the queue are cancelled.
+    A swarm whose job can still bill makes it ask the same way (swarms=).
     Jobs-mode jobs (submit_job's, or hand submits it adopted) that can still bill make it ask too, naming each (`jobs`):
     teardown_endpoint(jobs="cancel") cancels them before the endpoint goes (`down` only once the scheduler lists none);
     teardown_endpoint(jobs="keep") tears down and leaves them running under their envelope (`draining`, naming them and

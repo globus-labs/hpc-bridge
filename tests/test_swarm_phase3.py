@@ -97,12 +97,12 @@ The surface these tests are written against (the stage-A checkpoint and the user
   `read_credential(path)`, `write_secret(rel, text)` (0700 dir, 0600 file, never returns the text),
   GRACE_S = 120, TAIL_CHARS, WORK_MARKER = "HPCB_SWARM_WORK".
 - `hpc_bridge.swarm_sched` (the job on the scheduler) and `hpc_bridge.swarm_nodes` (the nodes; the tick), the core:
-  `LAUNCHERS` (O3, settled live on Aurora 2026-12-02, job 9153546: "ssh" — the
+  `LAUNCHERS` (hpc_bridge.node_job's; O3, settled live on Aurora 2026-12-02: "ssh" — the
   job's head node starts each other host's counterpart with `ssh -n -o BatchMode=yes -o
   StrictHostKeyChecking=accept-new <host> 'nohup … >/dev/null 2>&1 &'`, after which the agent's own `mpiexec` worked;
   PBS's default. "srun": Slurm's default. Never `mpiexec`: a nested one put both inner runs on the first node.
   `pbsdsh` has no `-u` there: not used), chosen by the facility's `swarm_launch`, else the scheduler's default;
-  `launch_line(how)`, `end_job(app, swarm_id, why)`, `async tick(app)` (any process's: the owner's renewals,
+  its `launch_line(how)`; `end_job(app, swarm_id, why)`, `async tick(app)` (any process's: the owner's renewals,
   accounting, the coordinator-gone rule, the deadline; a
   process that is not the owner takes over when the owner's heartbeat is stale (3 × RENEW_S) AND its pid is gone),
   `async reconcile(app)`, `_now()`, RENEW_S, CALL_TIMEOUT_S, COORDINATOR_LAPSE_S, ACTIVE_GRACE_S, ROTATE_S,
@@ -729,18 +729,18 @@ def test_parse_args_reads_what_the_job_script_passes():
 # ================================================================================================================
 
 def test_the_launchers_are_one_line_each_and_mpiexec_is_not_one():
-    from hpc_bridge import swarm_sched
+    from hpc_bridge import node_job
 
-    assert {"ssh", "srun"} <= set(swarm_sched.LAUNCHERS)
-    for how in swarm_sched.LAUNCHERS:
-        line = swarm_sched.launch_line(how)
+    assert {"ssh", "srun"} <= set(node_job.LAUNCHERS)
+    for how in node_job.LAUNCHERS:
+        line = node_job.launch_line(how)
         assert "\n" not in line.strip() and "mpiexec" not in line, (how, line)
-    ssh = swarm_sched.launch_line("ssh")       # Aurora, live: one ssh per other host from the head node
+    ssh = node_job.launch_line("ssh")       # Aurora, live: one ssh per other host from the head node
     assert "BatchMode=yes" in ssh and "StrictHostKeyChecking=accept-new" in ssh, ssh
     assert "StrictHostKeyChecking=no" not in ssh, ssh                         # never blind trust of a host key
     assert re.search(r"(^|\s)-n(\s|$)", ssh) and "nohup" in ssh and ">/dev/null" in ssh, ssh
     with pytest.raises(ValueError):
-        swarm_sched.launch_line("mpiexec")      # a nested mpiexec puts its runs on the first node (Aurora, live)
+        node_job.launch_line("mpiexec")      # a nested mpiexec puts its runs on the first node (Aurora, live)
 
 
 @pytest.mark.parametrize("launch", [None, "ssh"])

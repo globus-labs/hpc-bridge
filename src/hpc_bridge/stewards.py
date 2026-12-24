@@ -49,13 +49,17 @@ This module, for Jobs-mode jobs on SSH routes:
   facility pool's stop is `mep_pool.MepPool.end`.
 
 …and step 6 (vault `Planned/Stewards.md` §15):
-- `rotate` / `ensure_rotation` / `rotate_soon`: while a record that carries a steward is open, or a swarm's job is up
-  (whatever the stewards' flag), the facility home's credential is rewritten once the one this process wrote there has
-  under ROTATE_LEFT_S left — over the free login shape on SSH, by one task riding right behind a facility block's own
-  answer — so `token_short` is lifted where it rotates (`_cover`). Never a block started, held or extended to rotate.
+- `rotate` / `ensure_rotation` / `rotate_soon`: while a record that carries a steward is open, or a swarm's job or a
+  node job is up (whatever the stewards' flag), the facility home's credential is rewritten once the one this process
+  wrote there has under ROTATE_LEFT_S left — over the free login shape on SSH, by one task riding right behind a
+  facility block's own answer — so `token_short` is lifted where it rotates (`_cover`). Never a block started, held or
+  extended to rotate.
 - a job's steward is an agent of its node's ONE shared steward process (hpc_bridge.counterpart `--attach`): `place`
   gives a job `Placement.may_host` (whether it may carry that process) in place of `small`, and arrays get stewards,
   their evidence per task (`evidence(…, array=True)`).
+
+A node job (hpc_bridge.node_job: a scheduler job of hpc-bridge's own that runs the node program) needs the same install,
+credential and mailbox, and has no steward: `make_ready` lays them down whatever the stewards' flag, and says why not.
 
 "No steward" is a first-class path. With stewards off (AppCtx.stewards) `place` writes no row and reaches nothing, and
 the job's script is byte for byte what it was; with them on, every placement can answer none, and every reader takes
@@ -79,13 +83,13 @@ import time
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from . import exchange, ledger_session, live_work, login, node_install, telemetry
 from .config import _parse_hhmmss
-from .context import AppCtx, facility_caps, facility_meta, facility_uep
+from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep
 from .facility.base import UepContract, uep_of
-from .ledger import Ledger
+from .ledger import JOB_LIVE, Ledger
 from .sizing import pool_mb
 
 # The footprint rule's floors: the memory a node of the allocation holds, in the scheduler's MB (what --mem asks and
@@ -174,6 +178,7 @@ class Local:
     (`ended`: never called again)."""
 
     install: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    install_said: dict[str, str] = field(default_factory=dict)   # by endpoint: the last install's own words, why not
     ready: set[str] = field(default_factory=set)
     token: tuple[str, float | None] | None = field(default=None, repr=False)
     laid: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
@@ -418,14 +423,77 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
         return Placement()
     if token is not None:
         hand_token(app, *token)
+    return await _placed(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, facility=facility,
+                         rendered=rendered, needs_landed=needs_landed, builds=builds)
+
+
+async def _placed(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bool, **rules: bool) -> Placement:
+    """`_place` within PLACE_BUDGET_S. Out of time, or a step that raised: no mailbox, and why is the step it was on."""
     step = ["unreachable"]
     try:
         return await asyncio.wait_for(_place(app, kind, walltime_s=walltime_s, footprint_ok=footprint_ok, step=step,
-                                             facility=facility, rendered=rendered, needs_landed=needs_landed,
-                                             builds=builds),
-                                      PLACE_BUDGET_S)
-    except Exception:  # noqa: BLE001 - out of time, or a step that raised: no steward, and why is the step it was on
+                                             **rules), PLACE_BUDGET_S)
+    except Exception:  # noqa: BLE001 - said by its step
         return Placement(None, step[0])
+
+
+@dataclass(frozen=True)
+class Ready:
+    """Whether a node job can be submitted (`make_ready`). ready: the program and its credential are in the facility
+    home, and `mailbox` is the job's own, the caller's to end if it submits none. installing: the program's first
+    install there still runs: ask again. no_consent: the user has not given the optional consent to the exchange, or
+    has taken it back. failed: `why`, in words; another try may do better."""
+
+    state: Literal["ready", "installing", "no_consent", "failed"]
+    mailbox: str | None = None
+    why: str = ""
+
+
+_NOT_READY = {
+    "unreachable": "the exchange this server uses cannot be reached from the facility's nodes",
+    "exchange_unavailable": "the exchange made no mailbox the last times it was asked; it is asked again in some "
+                            "minutes",
+    "token_short": "the exchange token of hpc-bridge's login runs out too soon for this job",
+    "install_failed": "the node program, or its credential, could not be put in the facility home",
+    "mailbox": "the exchange made no mailbox for the job",
+}
+
+
+async def make_ready(app: AppCtx, *, walltime_s: float) -> Ready:
+    """What a node job of `walltime_s` needs before its script is written: the node program installed in the bound
+    facility's home (an SSH route: over the free login shape), the exchange token in its credential file, and a mailbox
+    of the job's own on the exchange. As a steward's placement, whatever `app.stewards` says, and it writes no row. With
+    stewards off nobody is asked for a consent that is missing: the caller says so. Bounded at PLACE_BUDGET_S, and one
+    look at the consent where there is no token; never call it under app.lock."""
+    got = await _placed(app, "job", walltime_s=walltime_s, footprint_ok=True)
+    match got.why_none:
+        case None:
+            return Ready("ready", got.mailbox)
+        case "installing":
+            return Ready("installing", why="the node program is still being installed in the facility home")
+        case "no_exchange_consent":
+            return await _no_consent(app)
+        case why:
+            words = _NOT_READY.get(why, why)
+            said = local(app).install_said.get(app.state.endpoint_id or "") if why == "install_failed" else None
+            return Ready("failed", why=f"{words}: {said}" if said else words)
+
+
+async def _no_consent(app: AppCtx) -> Ready:
+    """There is no exchange token: for want of the user's consent, or because Globus Auth gave none just now."""
+    from . import login_gate
+
+    late = local(app).refreshing
+    if late is not None and not late.done():
+        return Ready("failed", why="Globus Auth has not given the exchange token yet")
+    if app.exchange_flow is not None:
+        try:
+            state, _ = await asyncio.wait_for(login_gate.consent_state(app.exchange_flow), CALL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - it could not be looked at
+            state = "unchecked"
+        if state in ("works", "unchecked"):
+            return Ready("failed", why="Globus Auth gave no exchange token just now")
+    return Ready("no_consent", why="hpc-bridge holds no consent of the user's to the Academy exchange")
 
 
 # ---- the placement's breaker ---------------------------------------------------------------------------------------
@@ -532,6 +600,7 @@ async def _install(app: AppCtx, deadline: float) -> str | None:
 
     eid = app.state.endpoint_id or ""
     loc = local(app)
+    loc.install_said.pop(eid, None)
     if eid in loc.ready:
         return None
     task = loc.install.get(eid)
@@ -545,11 +614,13 @@ async def _install(app: AppCtx, deadline: float) -> str | None:
     loc.install.pop(eid, None)
     try:
         laid = task.result()
-    except Exception:  # noqa: BLE001 - the install call itself failed: nothing installed
+    except Exception as exc:  # noqa: BLE001 - the install call itself failed: nothing installed
+        loc.install_said[eid] = _why(exc)
         return "install_failed"
     if laid is None:
         loc.ready.add(eid)
         return None
+    loc.install_said[eid] = laid[1]
     return "installing" if laid[0] == "running" else "install_failed"
 
 
@@ -576,15 +647,16 @@ def wrote(app: AppCtx, until: float | None) -> None:
 # ---- rotation: the facility home's credential rewritten within every 24 h (step 6) ---------------------------------
 #
 # The nodes' credential is ONE access token for the exchange, 48 h, with no refresh token on the node. While something
-# up uses it (`_credential_in_use`: with stewards on, a record that carries a steward — a job, a block, a campaign, its
-# mailbox open; whatever the flag, a swarm whose job is submitted and that is not closed), hpc-bridge rewrites the
-# facility home's 0600 credential and its `credential.exp` once the one it last saw there has less than ROTATE_LEFT_S
-# left — with a fresh 48 h token, every ~20 h — and what runs on the nodes reads the rewritten file
-# (counterpart.CredentialWatch); an agent whose token lapsed meanwhile (a laptop asleep past its life) is refused by
-# the exchange, waits, and goes on as the same agent once the new one is in place (counterpart.run_through_refusals):
-# silent in between, never `down`. The fresh token is the login's (`_token`: the optional consent the user gave), and
-# the rotation never asks for it. Without one a look answers `no_exchange_consent`: a swarm then runs on its own
-# sign-in's token, which outlives it (swarm_sched._token_for). Never a block started, held or extended to rotate:
+# up uses it (`_credential_in_use`: with stewards on, a record that carries a steward — a job, a block, a campaign,
+# its mailbox open; whatever the flag, a swarm whose job is submitted and that is not closed, and a node job that is
+# not over: NODE_JOB_SOURCES), hpc-bridge rewrites the facility home's 0600 credential and its `credential.exp` once
+# the one it last saw there has less than ROTATE_LEFT_S left — with a fresh 48 h token, every ~20 h — and what runs on
+# the nodes reads the rewritten file (counterpart.CredentialWatch); an agent whose token lapsed meanwhile (a laptop
+# asleep past its life) is refused by the exchange, waits, and goes on as the same agent once the new one is in place
+# (counterpart.run_through_refusals): silent in between, never `down`. The fresh token is the login's (`_token`: the
+# optional consent the user gave), and the rotation never asks for it. Without one a look answers
+# `no_exchange_consent`: a swarm then runs on its own sign-in's token, which outlives it (swarm_sched._token_for).
+# Never a block started, held or extended to rotate:
 # - an SSH route: a function task on the free login shape (node_install.write_credential), by this process's loop
 #   (`ensure_rotation`: every ROTATE_TICK_S while one of them is up), only while the login shape is up (it never
 #   brings it up);
@@ -633,16 +705,28 @@ def _swarm_up(led: Any, eid: str) -> bool:
                for r in led.swarms(states=("open", "closing")))
 
 
+# The ledger's jobs that run the node program with neither a steward nor a swarm's record to say so (job.source)
+NODE_JOB_SOURCES = ("campaign_block",)
+
+
+def _node_job_up(led: Any, facility: str) -> bool:
+    """A node job (NODE_JOB_SOURCES) at `facility` may run, or start yet, whichever endpoint it was submitted beside:
+    such a job outlives its endpoint, and reads the facility home's one credential."""
+    return any((led.envelope(j["envelope_id"]) or {}).get("facility") == facility
+               for j in led.jobs(states=JOB_LIVE) if j["source"] in NODE_JOB_SOURCES)
+
+
 def _credential_in_use(app: AppCtx) -> bool:
-    """Something up on the bound endpoint reaches the exchange with its facility home's credential: a swarm's job,
-    whatever the stewards' flag; with stewards on, a record that carries a steward (with them off, one an earlier
-    process left open is no reason). A ledger that cannot be read here: nothing known."""
+    """Something up beside the bound endpoint reaches the exchange with its facility home's credential: a swarm's job or
+    a node job, whatever the stewards' flag; with stewards on, a record that carries a steward (with them off, one an
+    earlier process left open is no reason). A ledger that cannot be read here: nothing known."""
     eid = app.state.endpoint_id
     if not eid:
         return False
     try:
         led = ledger_session.ledger_if_any(app)
-        return led is not None and (bool(app.stewards and led.open_steward_records(eid)) or _swarm_up(led, eid))
+        return led is not None and (bool(app.stewards and led.open_steward_records(eid)) or _swarm_up(led, eid)
+                                    or _node_job_up(led, facility_key(app)))
     except Exception:  # noqa: BLE001 - never raises: the rotation's next look, or start, reads it again
         return False
 
@@ -682,10 +766,10 @@ def cancel_requested() -> bool:
 
 def ensure_rotation(app: AppCtx) -> None:
     """This process's SSH rotation loop — started by a placement that made a mailbox, by a swarm's submit
-    (swarm_sched), and at bind (server connect_facility): `rotate` on every facility of the session, every
-    ROTATE_TICK_S (scaled by the test knob), until each answers `none` (nothing up to rotate for; the next placement
-    or swarm starts it again). Never started with stewards off and no swarm's job up on them (`_credential_in_use`), nor
-    with `batch_autoloop` off (tests drive `rotate` themselves).
+    (swarm_sched) or a node job's (node_job), and at bind (server connect_facility): `rotate` on every facility of the
+    session, every ROTATE_TICK_S (scaled by the test knob), until each answers `none` (nothing up to rotate for; the
+    next placement or submit starts it again). Never started with stewards off and neither a swarm's job nor a node job
+    up on them (`_credential_in_use`), nor with `batch_autoloop` off (tests drive `rotate` themselves).
     Its callers start the telemetry's reads too (`telemetry.ensure_reads`: with telemetry on, every live record's
     mailbox read once a minute), on the same occasions."""
     telemetry.ensure_reads(app)

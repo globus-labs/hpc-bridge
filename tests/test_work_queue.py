@@ -11,10 +11,12 @@ from types import SimpleNamespace
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import row_engine
+from hpc_bridge import governance, meter, row_engine
 from tests.support.clocks import batch_clock
+from tests.support.job_pool import RATE, JobSite, job_site
 from tests.test_batch_phase1 import _batch_app, _ok_report, _sends, _start
 from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
+    EID,
     POOL,
     _BlockRunner,
     _new_app,
@@ -912,3 +914,201 @@ async def test_a_yes_does_not_reopen_a_campaigns_batch_whose_last_rows_just_came
     runner.run_queued(world)
     again = await server._run_batch(world.app, batch_id=b.batch_id, confirm_spend=True)
     assert again.phase == "done" and world.app.ledger.batch(b.batch_id)["state"] == "done", again
+
+
+# ---- a pool whose blocks are jobs of their own, tied to no endpoint --------------------------------------------------
+
+OTHER = "0" * 8 + "-1111-2222-3333-" + "4" * 12   # another endpoint
+
+
+@pytest.fixture
+def jobs(world, monkeypatch) -> JobSite:  # noqa: F811
+    return job_site(world, monkeypatch)
+
+
+def _spend(w, cid) -> governance.Spend:
+    return governance.campaign_spend(w.app.ledger, w.app.ledger.campaign(cid))
+
+
+async def test_a_campaigns_record_names_the_kind_of_pool_it_was_opened_on(world, monkeypatch):  # noqa: F811
+    """And whether that pool's blocks end with its endpoint: what reads the record without the pool goes by it."""
+    tied = (await _opened(world.app)).campaign.campaign_id
+    job_site(world, monkeypatch)
+    own = (await _opened(world.app)).campaign.campaign_id
+    recs = [world.app.ledger.campaign(c) for c in (tied, own)]
+    assert [(r["backend"], r["untied"]) for r in recs] == [("parsl", 0), ("jobs", 1)]
+
+
+async def test_a_campaign_whose_blocks_are_metered_is_charged_what_they_billed(world, jobs):  # noqa: F811
+    """Never its whole worst case, which is what it reserved and not what it spent."""
+    from hpc_bridge import server
+
+    c, _b = await _with_rows(world, 4)
+    jobs.start()
+    over = await server._cancel(world.app, c.campaign_id, "abort")
+    led = world.app.ledger
+    camp = led.campaign(c.campaign_id)
+    assert over.status == "down" and camp["state"] == "closed" and not jobs.up(), over
+    whole = led.job(camp["job_id"])
+    assert (whole["state"], whole["charged"], whole["meter_source"]) == ("done", 0.0, meter.BY_BLOCKS)
+    s = _spend(world, c.campaign_id)
+    assert s.spent == pytest.approx(s.held) == pytest.approx(RATE * 1200 / 3600) and s.worst == 0.0
+    assert (await server._status(world.app, camp["envelope_id"])).envelope.spent == pytest.approx(s.spent, abs=1e-3)
+
+
+async def test_a_close_that_a_busy_ledger_cut_off_is_finished_by_the_next_look(world, jobs, monkeypatch):  # noqa: F811
+    """Its record is closed first, so no block is reserved after its reservation let go; the rest is done again."""
+    from hpc_bridge import server, work_queue
+    from hpc_bridge.ledger import LedgerBusy
+
+    c, _b = await _with_rows(world, 4)
+    led, real = world.app.ledger, governance.close_by_blocks
+
+    def busy(*_a, **_kw):
+        raise LedgerBusy("the ledger is busy")
+
+    monkeypatch.setattr(governance, "close_by_blocks", busy)
+    with pytest.raises(LedgerBusy):
+        await work_queue.cancel_campaign(world.app, c.campaign_id, "abort")
+    monkeypatch.setattr(governance, "close_by_blocks", real)
+    camp = led.campaign(c.campaign_id)
+    assert camp["state"] == "closed" and led.job(camp["job_id"])["state"] != "done"
+    st = await server._status(world.app, c.campaign_id)
+    assert led.job(camp["job_id"])["state"] == "done" and st.phase == "closed", st
+
+
+async def _closed_with_a_block_up(w, site):
+    """A closed campaign a block of which turned out to be running after all: a later reading listed it again."""
+    from hpc_bridge import server
+
+    c, _b = await _with_rows(w, 4)
+    [native] = site.up()
+    assert (await server._cancel(w.app, c.campaign_id, "abort")).status == "down"
+    site.sched.set(native, state="RUNNING")
+    [row] = w.app.ledger.campaign_blocks(c.campaign_id)
+    w.app.ledger.update_job(row["id"], state="running", ended_at=None)
+    return c, native
+
+
+async def test_a_closed_campaign_with_a_block_up_is_ended_by_a_cancel_and_is_not_down_before(world, jobs):  # noqa: F811
+    from hpc_bridge import server
+
+    c, native = await _closed_with_a_block_up(world, jobs)
+    drained = await server._cancel(world.app, c.campaign_id, "drain")
+    assert drained.status == "draining" and [x.job_id for x in drained.blocks_left] == [native], drained
+    jobs.slow = True
+    slow = await server._cancel(world.app, c.campaign_id, "abort")
+    assert slow.status == "draining" and jobs.up() == [native], slow
+    jobs.slow = False
+    over = await server._cancel(world.app, c.campaign_id, "abort")
+    assert over.status == "down" and not jobs.up() and not over.blocks_left, over
+    assert world.app.ledger.campaign(c.campaign_id)["state"] == "closed"
+
+
+async def test_a_closed_campaign_with_a_block_up_is_not_down_where_nothing_here_can_end_it(world, jobs):  # noqa: F811
+    from hpc_bridge import server
+
+    c, native = await _closed_with_a_block_up(world, jobs)
+    world.app.state.endpoint_id = None
+    for mode in ("abort", "drain"):
+        out = await server._cancel(world.app, c.campaign_id, mode)
+        assert out.status == "draining" and f"scancel {native}" in out.notice, out
+    st = await server._status(world.app, c.campaign_id)
+    assert native in st.notice and jobs.up() == [native], st
+    [entry] = [x for x in (await server._status(world.app, None, active_only=True)).entries if x.id == c.campaign_id]
+    assert entry.active and entry.state == "closed"
+
+
+async def test_an_untied_campaign_runs_on_whatever_endpoint_of_its_facility_is_bound(world, jobs):  # noqa: F811
+    """Its blocks are the facility's own: the endpoint it was opened on may be another, or gone."""
+    from hpc_bridge import live_work, server, work_queue
+
+    c, b = await _with_rows(world, 10)
+    sent = len(jobs.given)
+    world.app.state.endpoint_id = OTHER
+    assert [x["id"] for x in work_queue.live_campaigns(world.app)] == [c.campaign_id]
+    jobs.run()
+    st = await server._status(world.app, b.batch_id)
+    assert st.counts.done and len(jobs.given) > sent, st           # more of it went out from here
+    more = await _rows(world.app, c.campaign_id, 2)
+    assert more.phase != "refused", more
+    await server._cancel(world.app, c.campaign_id, "drain")
+    again = await server._open_campaign(world.app, campaign_id=c.campaign_id, confirm_spend=True)
+    assert again.phase == "open", again
+    assert (await server._cancel(world.app, c.campaign_id, "abort")).status == "down" and not jobs.up()
+    assert not live_work.read(world.app).campaigns
+
+
+@pytest.mark.parametrize("bound", [None, "another facility", "no login channel"])
+async def test_an_untied_campaign_sends_nothing_where_its_facility_is_not_reached(
+        world, jobs, bound, monkeypatch):  # noqa: F811
+    """What its nodes wrote is still read."""
+    from hpc_bridge import server, work_queue
+
+    c, b = await _with_rows(world, 10)
+    sent = len(jobs.given)
+    if bound is None:
+        world.app.state.endpoint_id = None
+    elif bound == "another facility":
+        world.app.machine = "elsewhere"
+    else:
+        monkeypatch.setattr(world.app.facility, "supported_shapes", ("compute",), raising=False)
+    assert not work_queue.live_campaigns(world.app)
+    jobs.run()
+    st = await server._status(world.app, b.batch_id)
+    assert st.counts.done == sent and len(jobs.given) == sent, st
+    again = await server._open_campaign(world.app, campaign_id=c.campaign_id)
+    assert (again.phase, again.reason) == ("refused", "elsewhere"), again
+    refused = await server._cancel(world.app, c.campaign_id, "abort")
+    assert refused.status == "refused" and jobs.up(), refused
+
+
+async def test_another_facility_of_the_session_names_its_untied_campaign_with_nothing_bound_there(world, jobs):  # noqa: F811
+    from hpc_bridge import elsewhere, live_work
+
+    c, _b = await _with_rows(world, 10)
+    world.app.state.endpoint_id = None
+    there = elsewhere._held(world.app, live_work.read(world.app))
+    assert there is not None and there.campaigns == [c.campaign_id]
+    assert "connect_facility" in there.stop and f"cancel('{c.campaign_id}', 'abort')" in there.stop, there.stop
+
+
+async def test_a_tied_campaign_is_its_endpoints_alone(world):  # noqa: F811
+    from hpc_bridge import server, work_queue
+
+    c, _b = await _with_rows(world, 10)
+    assert [x["id"] for x in work_queue.live_campaigns(world.app)] == [c.campaign_id]
+    world.app.state.endpoint_id = OTHER
+    assert not work_queue.live_campaigns(world.app)
+    again = await server._open_campaign(world.app, campaign_id=c.campaign_id)
+    assert (again.phase, again.reason) == ("refused", "elsewhere"), again
+
+
+async def test_a_restarted_server_takes_up_an_untied_campaign_from_its_record(world, jobs, monkeypatch):  # noqa: F811
+    """On another endpoint of its facility, with no task groups: the rows out are read by their ids, what the pool
+    cannot place is not taken for never sent, and what waits goes out on the user's yes alone."""
+    from hpc_bridge import server, work_queue
+
+    monkeypatch.setattr(work_queue, "REST_EVERY_S", 0.0)               # each look asks the pool again
+    c, b = await _with_rows(world, 10)
+    rows = world.app.ledger.tasks(b.batch_id, states=("in_flight",))
+    assert len(rows) >= 2
+    world.app.ledger.set_task_id(b.batch_id, rows[0]["idx"], rows[0]["attempt"], "")
+    world.app.ledger.set_task_id(b.batch_id, rows[1]["idx"], rows[1]["attempt"], "")
+    jobs.run(1)                                                      # the first is back, the second still runs
+    w2 = _new_app(world)
+    w2.app.state.endpoint_id = OTHER
+    jobs.w = w2
+    sent = len(jobs.given)
+    st = await server._status(w2.app, b.batch_id)
+    assert st.counts.done == 1 and st.counts.lost == 0, st
+    assert st.counts.backlog == 10 - len(rows) and len(jobs.given) == sent, st
+    again = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
+    assert again.phase == "open", again
+    for _ in range(12):
+        jobs.run()
+        st = await server._status(w2.app, b.batch_id)
+        if st.phase == "done":
+            break
+    assert st.counts.done == 10 and st.counts.lost == 0, st
+    assert (await server._cancel(w2.app, c.campaign_id, "abort")).status == "down" and not jobs.up()

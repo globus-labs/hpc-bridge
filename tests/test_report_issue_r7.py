@@ -236,7 +236,7 @@ _NOT_PRIVATE: dict[str, str] = {
         "batch.id batch.session_id batch.campaign_id block.request block.session campaign.id campaign.session "
         "campaign.envelope_id campaign.job_id envelope.id envelope.approved_by event.batch_id hand.token "
         "hand.envelope_id hand.session hand.handle itask.session_id itask.result_key itask.handle job.id "
-        "job.envelope_id job.session_id job.approved_by job.hand job.depends_on meter_reading.envelope_id "
+        "job.envelope_id job.session_id job.approved_by job.hand job.depends_on job.campaign_job meter_reading.envelope_id "
         "slot_token.token swarm.id "
         "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
         "swarm_handle.swarm_id swarm_node.swarm_id swarm_node.job_id swarm_node.handle swarm_request.request "
@@ -245,6 +245,7 @@ _NOT_PRIVATE: dict[str, str] = {
     "Globus, Academy and harness UUIDs (the uuid rule scrubs any UUID; the bound endpoint's is a known value)": (
         "batch.endpoint_id batch.task_group_id block.endpoint_id block_measure.endpoint_id block_workers.endpoint_id "
         "campaign.endpoint_id campaign.uep_id envelope.endpoint_id itask.task_id itask.endpoint_id job.endpoint_id "
+        "job.mailbox job.lead_agent "
         "retired.endpoint_id slot_token.endpoint_id steward_home.endpoint swarm.endpoint_id swarm.root_id "
         "swarm.coordinator swarm.mailbox swarm_handle.agent_id steward.agent steward_box.mailbox node_sample.agent "
         "task.task_id tgroup.group_id swarm_node.counterpart"),
@@ -258,10 +259,12 @@ _NOT_PRIVATE: dict[str, str] = {
     "quotes is read by the patterns)": (
         "batch.shape batch.state batch.pause_reason batch.cancel_requested batch.sizing_defaulted batch.pilot_saved "
         "batch.needs_yes block.scheduler block.ended_how block.held campaign.scheduler campaign.at_deadline "
+        "campaign.backend "
         "campaign.state campaign.pause_reason campaign.close_reason envelope.unit envelope.at_deadline envelope.opened_for "
         "job.own_unit "
         "envelope.site_backstop envelope.state envelope.close_reason event.kind hand.state hand.note itask.shape "
-        "job.source job.scheduler job.state job.sched_state job.reason job.meter_source meter_reading.source "
+        "job.source job.scheduler job.state job.sched_state job.reason job.came_to_nothing job.meter_source "
+        "meter_reading.source "
         "retired.why steward.kind steward.state steward.reason steward_box.kind steward_box.why_none "
         "steward_box.read_error swarm.state swarm.close_reason swarm.stop swarm_handle.worker swarm_handle.released_why "
         "swarm_node.state swarm_node.worker task.state task.settled_by task.unheld task.why "

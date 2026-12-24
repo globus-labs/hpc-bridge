@@ -9,8 +9,8 @@ qsub, reserved at its whole worst case in the swarm's own envelope). The job's s
 through `end_job` (`qdel <its id>`, never `-u`), and the swarm stays `closing` until the scheduler lists it no more.
 
 The pieces: the counterpart laid down over the login shape (`lay_down`; the install's command and the credential's
-write are hpc_bridge.node_install's); the frozen job script (`job_script`, with `launch_line` the one pluggable line
-that starts a counterpart on another node); the scheduler's word (`_read_job`, `lookup`); the submit, claimed in one
+write are hpc_bridge.node_install's); the frozen job script (`job_script`: the confirmed request's directives, then the
+lines every node job has, `node_job.body`); the scheduler's word (`_read_job`, `lookup`); the submit, claimed in one
 transaction (`ensure_job`), and a submit no call is deciding (`settle_claim`); `end_job`, a drain's steps and the
 stop's (`run_stops`); the sweeper (`sweep`); a closed swarm's own login session and mailbox; the stop's question
 (`live`, `for_stop`). The exchange is hpc_bridge.exchange's.
@@ -33,14 +33,13 @@ from . import (
     live_work,
     meter,
     node_install,
-    resources,
-    row_engine,
+    node_job,
     sched_channel,
     sched_jobs,
     session_shell,
 )
 from .agents import Agent
-from .context import AppCtx, facility_meta, view_of
+from .context import AppCtx, view_of
 from .exchange import exchange_of, exchange_scope
 from .ledger import SWARM_MAX_HOURS, EnvelopeCeiling, EnvelopeError, Ledger
 from .models import JobInfo, ShellOutcome, SwarmInfo, SwarmTerms
@@ -67,30 +66,9 @@ START_UP_WORDS = (f"each node's counterpart takes about {START_UP_MIN[0]}–{STA
 #              (`stop_step_at`): read until the scheduler lists it no more
 STOPS = ("none", "drain_due", "draining", "lead_exit", "qdel_due", "qdel_sent")
 
-# O3, settled live on Aurora (job 9153546, 2026-12-02): the job's head node starts each other host's counterpart over
-# ssh, detached and off the ssh's stdio; the agent's own mpiexec then worked. Never mpiexec (a nested one put both its
-# runs on the first node); Aurora's pbsdsh has no -u. `$__hpcb_h`: the host, `$__hpcb_i`: its node index,
-# `$__hpcb_cmd`: the counterpart's command line (job.sh's own).
-# The ssh line's remote part goes through `sh -c '…'` (quoted by job.sh's __hpcb_q): the user's login shell on the node
-# parses it first, and a csh would read `2>&1` as an error.
-LAUNCHERS = {
-    "ssh": 'ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$__hpcb_h" '
-           '"sh -c $(__hpcb_q "nohup $__hpcb_cmd --node $__hpcb_i >/dev/null 2>&1 &")"',
-    "srun": 'srun --nodes=1 --ntasks=1 --overlap --nodelist="$__hpcb_h" /bin/sh -c '
-            '"$__hpcb_cmd --node $__hpcb_i" </dev/null >/dev/null 2>&1 &',
-}
-DEFAULT_LAUNCH = {"pbs": "ssh", "slurm": "srun"}
-
 
 def _now() -> float:
     return time.time()
-
-
-def launch_line(how: str) -> str:
-    """The one line of a swarm's job script that starts a counterpart on another node (O3)."""
-    if how not in LAUNCHERS:
-        raise ValueError(f"no launcher {how!r}: one of {sorted(LAUNCHERS)} (never mpiexec)")
-    return LAUNCHERS[how]
 
 
 def _led(app: AppCtx) -> Ledger:
@@ -328,88 +306,31 @@ def _directives(sched: str, request: str) -> list[str]:
 
 def job_script(app: AppCtx, row: dict[str, Any], *, job_id: str, envelope_id: str, mailbox: str,
                deadline_at: float, idle_s: float = 0.0, lead_only: bool = False,
-               results_in_scratch: bool = False) -> str:
+               results_in_scratch: bool = False, whole_node: bool | None = None) -> str:
     """The swarm's frozen job script: its directives exactly the confirmed request's (after the facility's own
-    scheduler_options lines: `sched_channel.facility_directives`), the job's hosts in order, one counterpart per other
-    host (the launch line), the lead's in the foreground — when it exits, the job ends.
+    scheduler_options lines: `sched_channel.facility_directives`), then `node_job.body`: the job's hosts in order, one
+    counterpart per other host (the launch line), the lead's in the foreground — when it exits, the job ends.
 
-    Three that no swarm asks. `lead_only`, for a job that one agent holds: its one shell is the lead's; the other nodes'
+    Four that no swarm asks. `lead_only`, for a job that one agent holds: its one shell is the lead's; the other nodes'
     programs are started as ever, for their samples, and run no commands (the agent reaches them by srun or mpiexec).
     `idle_s`: the lead stops once no command has run for that long, and the job ends (`Node._idle`). Idleness is the
     whole job's, and the lead sees its own node's commands only: refused (ValueError) for a job whose other nodes run
     commands of their own. `results_in_scratch`: a command's result file (`Node._place`) may be anywhere under the
-    scratch root, not in the job's directory only."""
+    scratch root, not in the job's directory only. `whole_node`: whether the job has its nodes to itself, said where the
+    directives do not say it (None: read from them)."""
     t = _terms(row)
     if lead_only and t.nodes_per_job > t.nodes_per_agent:
         raise ValueError(f"lead_only: this job's {t.nodes_per_job} nodes are not one agent's")
-    if idle_s and t.nodes_per_job > 1 and not lead_only:
-        raise ValueError(f"idle_s: the lead of a job of {t.nodes_per_job} nodes cannot tell that the others are idle")
+    node_job.check_idle(idle_s, t.nodes_per_job, lead_only)
     sched = t.scheduler
-    ad = adapter_for(sched)
     sid = row["id"]
-    head = sched_channel.facility_directives(app, sched)
-    head += [ad.job_name_directive(f"hpcb-{sid}")]
-    head += _directives(sched, t.request)
-    how = facility_meta(app).swarm_launch or DEFAULT_LAUNCH.get(sched, "ssh")
-    # the job's hosts in order, and its own scheduler variables for the commands on EVERY node (one reached over ssh
-    # has a login's environment): the agent's own mpiexec then finds its job from any node
-    match ad.name:
-        case "pbs":
-            hosts = 'awk \'!seen[$0]++\' "$PBS_NODEFILE" > nodes'
-            job_env = ['cp "$PBS_NODEFILE" nodefile',
-                       "printf 'PBS_JOBID=%s\\nPBS_NODEFILE=%s\\n' \"$PBS_JOBID\" \"$__hpcb_dir/nodefile\" > job.env"]
-        case "slurm":
-            hosts = 'scontrol show hostnames "$SLURM_JOB_NODELIST" > nodes'
-            job_env = ["printf 'SLURM_JOB_ID=%s\\nSLURM_JOBID=%s\\nSLURM_JOB_NODELIST=%s\\nSLURM_NODELIST=%s\\n"
-                       "SLURM_JOB_NUM_NODES=%s\\nSLURM_NNODES=%s\\n' \"$SLURM_JOB_ID\" "
-                       "\"${SLURM_JOBID:-$SLURM_JOB_ID}\" \"$SLURM_JOB_NODELIST\" "
-                       "\"${SLURM_NODELIST:-$SLURM_JOB_NODELIST}\" \"${SLURM_JOB_NUM_NODES:-}\" \"${SLURM_NNODES:-}\" "
-                       "> job.env"]
-        case _:
-            assert_never(ad.name)
-    native = ad.job_id_env
-    dm = int(t.dead_man_minutes) * 60
-    cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' '$__hpcb_cp/counterpart.py' --swarm {sid} --job {job_id} "
-           f"--dir '$__hpcb_dir' --dead-man-s {dm} --deadline {int(deadline_at)} --mailbox {mailbox} "
-           f"--native $__hpcb_job --scheduler {sched}")
-    # said only where the job is not as every swarm's (whole nodes, a shell on each, held until its end), so a
-    # swarm's job.sh is the one an earlier node program reads too
-    cmd += f" --idle-s {idle_s:g}" if idle_s else ""
-    cmd += "" if resources.options_size("\n".join(head)).whole else " --no-whole-node"
-    cmd += " --lead-only" if lead_only else ""
-    cmd += " --scratch '$__hpcb_scratch'" if results_in_scratch else ""
-    scratch = [f"__hpcb_scratch={row_engine.quoted_dir(app.scratch_root)}"] if results_in_scratch else []
-    scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
-    return "\n".join([
-        "#!/bin/bash", *head,
-        f"# hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id}): frozen when it was written; its sha256 is "
-        "on the ledger",
-        f"__hpcb_dir={row_engine.quoted_dir(sched_jobs.job_dir(app, job_id))}",
-        *scratch,
-        'cd "$__hpcb_dir" || exit 1',
-        *scrub,
-        f'__hpcb_cp="$HOME/{node_install.COUNTERPART_DIR}"',
-        f"__hpcb_job={native}",
-        "# the job's nodes, in order: node i is line i+1",
-        hosts,
-        *job_env,
-        f'__hpcb_cmd="{cmd}"',
-        "# a word single-quoted for another shell (the ssh line's remote part goes through sh -c)",
-        r"""__hpcb_q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }""",
-        "# one counterpart per other node (how a process reaches another node: ONE line, chosen per facility)",
-        "__hpcb_i=0",
-        "while read -r __hpcb_h; do",
-        '  if [ "$__hpcb_i" -gt 0 ]; then',
-        f"    {launch_line(how)}",        # on its own line: a launcher ending in `&` (srun's) cannot take a `;`
-        "  fi",
-        "  __hpcb_i=$((__hpcb_i + 1))",
-        "done < nodes",
-        "# node 0's counterpart, the lead, in the foreground: when it exits, the job ends",
-        'eval "$__hpcb_cmd --node 0 --lead"',
-        "__hpcb_rc=$?",
-        'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code"',
-        'exit "$__hpcb_rc"',
-    ]) + "\n"
+    head = ["#!/bin/bash", *sched_channel.facility_directives(app, sched),
+            adapter_for(sched).job_name_directive(f"hpcb-{sid}"), *_directives(sched, t.request)]
+    return "\n".join([*head, *node_job.body(
+        app, sched=sched, holder=sid, job_id=job_id, mailbox=mailbox, deadline_at=deadline_at,
+        dead_man_s=int(t.dead_man_minutes) * 60, whole_node=node_job.is_whole(head, whole_node), idle_s=idle_s,
+        lead_only=lead_only, results_in_scratch=results_in_scratch,
+        comment=f"hpc-bridge swarm {sid} (job {job_id}, envelope {envelope_id})")]) + "\n"
 
 
 # ---- the scheduler's word --------------------------------------------------------------------------------------------

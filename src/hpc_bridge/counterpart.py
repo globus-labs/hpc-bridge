@@ -94,7 +94,9 @@ SCAN_S = 3.0              # one /proc scan, at most: an environ read can block b
 SETTLE_S = 2.0            # a reset's count of what is left, taken again for up to this (`settled_work`)
 REOPEN_S = 10.0           # a listen stream that could not be opened, opened again after this (`guard_listen`)
 DEADLINE_MARGIN_S = 0.25  # a wait that would end within this of the deadline gives up instead: a sleep wakes late
+GROUP_LOOK_S = 1.0        # the processes a finished command left in its group are read this often (`_Command.live`)
 IDLE_SCAN_S = 5.0         # a node that may stop for idleness counts what its commands detached this often (`_idle`)
+SESSIONS_SAID = 64        # `status` names this many of the sessions with nothing running, the last used (`status`)
 RESULT_MAX_BYTES = 4_000_000   # a command's output kept in a file (`result`) is its last this many bytes, a stream
 RESULT_NAME_BYTES = 250   # the file's name, at most (a filesystem's 255, less `.err`)
 RESULT_DEPTH = 64         # …and the directories its path may name
@@ -189,15 +191,24 @@ class _Command:
             self.over.set()
         self.killed = False
         self.gone = False     # its process group was seen gone: never probed or signalled again (a pid is reused)
+        self.looked: float | None = None   # when its group's processes were last read, after its own end (`live`)
 
-    def live(self) -> bool:
-        """Whether its process group still has a process."""
+    def live(self, proc: str = "/proc") -> bool:
+        """Whether its process group still has a process that is not over. A member that has ended counts until it is
+        collected, and one left behind by the command is collected by whoever took it over: the init system, or a
+        job's supervisor or a container's first process, not all of which do. Its group would then outlive its work
+        for as long as the job, so once the command is over the group's processes are read too (`_all_over`)."""
         if not self.gone:
-            self.proc.poll()
+            over = self.proc.poll() is not None
             try:
                 os.killpg(self.proc.pid, 0)
             except (ProcessLookupError, PermissionError):
                 self.gone = True
+            else:
+                now = time.monotonic()
+                if over and (self.looked is None or now - self.looked >= GROUP_LOOK_S):
+                    self.looked = now
+                    self.gone = _all_over(proc, self.proc.pid)
         return not self.gone
 
 
@@ -217,6 +228,30 @@ def _stat(proc: str, pid: int) -> list[str]:
     anything)."""
     with open(f"{proc}/{pid}/stat") as fh:
         return fh.read().rsplit(")", 1)[1].split()
+
+
+def _all_over(proc: str, group: int) -> bool:
+    """Whether every process of `group` has ended and only waits to be collected: by two readings that agree, since
+    one misses a process forked while it is taken. Not known (no /proc, or a process of it not to be read) is False."""
+    def ended() -> set[int]:
+        found = set()
+        for pid in [int(p) for p in os.listdir(proc) if p.isdigit()]:
+            try:
+                stat = _stat(proc, pid)
+            except (FileNotFoundError, ProcessLookupError):   # gone since the listing
+                continue
+            if int(stat[2]) != group:
+                continue
+            if stat[0] not in "ZX" or int(stat[17]) > 1:      # (its first thread may end before the others)
+                return set()
+            found.add(pid)
+        return found
+
+    try:
+        first = ended()
+        return bool(first) and ended() == first
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def make_dirs(path: str) -> None:
@@ -564,9 +599,10 @@ class Node:
 
     # ---- the node's work: its commands' process groups, and what they detached (Linux: by the marker) ------------
     def _groups(self, session: str | None = None) -> list[_Command]:
-        """The commands (of `session`, or every one) whose process group still has a process. A group once seen gone
-        is never probed again: its pid may since be another process's."""
-        return [c for c in self.commands.values() if (session is None or c.session == session) and c.live()]
+        """The commands (of `session`, or every one) whose process group still has a process (`_Command.live`). A group
+        once seen gone is never probed again: its pid may since be another process's."""
+        return [c for c in self.commands.values() if (session is None or c.session == session)
+                and c.live(self.proc)]
 
     def _marked(self, session: str | None = None, groups: set[int] | None = None) -> Scan:
         """The processes carrying this counterpart's marker (of `session`) outside its commands' live groups: what a
@@ -809,16 +845,22 @@ class Node:
 
     # ---- the actions --------------------------------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
+        """How this node is. Its answer has to fit one message, whatever number of sessions the node has had: every one
+        with a command that runs is in it, and of the others the SESSIONS_SAID used last (`sessions_left_out`: how many
+        more there are, where there are)."""
         now = self.clock()
         sessions: dict[str, dict[str, list[str]]] = {}
         for c in self.commands.values():
-            s = sessions.setdefault(c.session, {"running": []})
+            s = sessions[c.session] = sessions.pop(c.session, {"running": []})   # in the order of their last commands
             if c.proc.poll() is None:
                 s["running"].append(c.ticket)
+        over = [k for k, s in sessions.items() if not s["running"]][:-SESSIONS_SAID]
+        for k in over:
+            del sessions[k]
         return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
                 "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
                 "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None,
-                **({} if self.shell else {"shell": False})}
+                **({"sessions_left_out": len(over)} if over else {}), **({} if self.shell else {"shell": False})}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
         """Every call the exchange delivers: JSON in, JSON out. An unknown action, or arguments that are not an

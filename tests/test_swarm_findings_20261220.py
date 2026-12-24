@@ -351,7 +351,7 @@ def test_the_shell_scripts_launcher_and_hook_python_are_lf_committed_and_on_ever
     rows = [line.split("\t", 1) for line in got.splitlines() if line.strip()]
     paths = {p for _info, p in rows}
     assert {"hooks/agent-stamp.sh", "hooks/credential-guard.sh", "hooks/agent_stamp.py", "bin/run-with-uv",
-            "src/hpc_bridge/row_wrapper.sh"} <= paths, sorted(paths)
+            "src/hpc_bridge/chunk_slots.sh", "src/hpc_bridge/row_wrapper.sh"} <= paths, sorted(paths)
     for info, path in rows:
         index, work, *attr = info.split()
         assert index == "i/lf", (path, info)                     # committed: LF only, no CR

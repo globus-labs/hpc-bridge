@@ -553,6 +553,8 @@ class SshGateway(Protocol):
     @property
     def endpoint_worker_init(self) -> str | None: ...
     @property
+    def block_setup(self) -> str: ...
+    @property
     def worker_init_note(self) -> str: ...
     @property
     def select_note(self) -> str: ...
@@ -669,6 +671,13 @@ class _SshView:
     @property
     def endpoint_worker_init(self) -> str | None:
         return cast("str | None", self._get("endpoint_worker_init"))
+
+    @property
+    def block_setup(self) -> str:
+        """What a job hpc-bridge submits itself runs first, so that its commands have the environment they have on a
+        block of the user's own endpoint; "" where there is nothing to run."""
+        setup = self._get("block_setup", "")
+        return setup if isinstance(setup, str) else ""
 
     @property
     def worker_init_note(self) -> str:
