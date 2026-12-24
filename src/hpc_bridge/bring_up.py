@@ -420,8 +420,7 @@ def _beside_a_teardown(app: AppCtx, shape: str) -> EndpointStatus:
         status="busy", reason=sched_channel.CALL_IN_FLIGHT, block_state=calls._standing_block(app, shape),
         endpoint_id=app.state.endpoint_id,
         notice=("Nothing was started: a teardown of this endpoint is still running, and would leave a block started "
-                "now with nothing to release it. Call teardown_endpoint again: it answers when the teardown has ended. "
-                "Once it says `down`, this call needs connect_facility first.")))
+                "now with nothing to release it. Make the same call again once it has ended.")))
 
 
 async def _ensure_up_pass(
