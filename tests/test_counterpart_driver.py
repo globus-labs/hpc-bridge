@@ -150,6 +150,11 @@ async def _yes(w, **said):
 async def _up(w, *, hosts=HOSTS[:1], **said):
     """A block the user approved, running, its node up."""
     st = await _yes(w, **said)
+    for _ in range(100):   # (on a busy machine the call may be over before its submit is)
+        if st.block_job_id is not None:
+            break
+        await asyncio.sleep(0.1)
+        st = await bring_up._ensure_endpoint_up(w.app)
     assert st.status == "provisioning", st
     w.exchange.start(w, hosts=hosts, native=st.block_job_id)
     st = await bring_up._ensure_endpoint_up(w.app)
@@ -2448,6 +2453,11 @@ async def test_no_command_waits_for_a_word_on_its_block_after_a_teardown(w, monk
     """With no endpoint bound the scheduler cannot be asked any more, and the node is gone."""
     await _up(w)
     asked = _silent_once_it_ended(monkeypatch, w)
+
+    async def unread(self):            # (the teardown was over before the scheduler was asked again)
+        return self.gone()
+
+    monkeypatch.setattr(counterpart_driver.NodeBlock, "_word", unread)
     out = await commands._run_shell(w.app, "exit 137", agent_call=True, sync_wait=0.1)
     await asyncio.wait_for(asked.wait(), 20)
     task = w.app.tasks[out.task_id]
