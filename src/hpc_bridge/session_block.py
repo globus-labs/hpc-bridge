@@ -190,6 +190,9 @@ class SessionBlock:
     relaunched: list[str] = field(default_factory=list)
     # rows out on a block that ended, until the service was asked for their results
     unread: dict[RowRef, Unread] = field(default_factory=dict)
+    # the pause of a batch whose block ended with no row left to send: it asks for the user's yes once one goes back to
+    # the backlog, whatever block was confirmed meanwhile
+    owed: Pause | None = None
     marker_future: Any = None          # a MEP abort's marker task, while it is out: never a second one
     marker_written: bool = False       # …and once it wrote the marker, none again
 
@@ -209,7 +212,8 @@ class SessionBlock:
         groups = (getattr(r, "task_group_id", None) for r in (self.runner, *self.old_runners) if r is not None)
         return SliceFacts(job=self.block_job, workers=self._workers(), left_s=self.remaining(),
                           seen_at=self.block_seen_at, groups=tuple(str(g) for g in groups if g),
-                          watching=bool(self.unread) or (bool(self.old_uep) and _now() < self.old_uep_until))
+                          watching=bool(self.unread) or (bool(self.old_uep) and _now() < self.old_uep_until),
+                          unread=frozenset(self.unread))
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> sz.BlockMeasure | None:
         return block_terms.measure_of(app, rt or self.rt, self.block_measure, self.workers_seen)
@@ -308,12 +312,19 @@ class SessionBlock:
     def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
         if self.switching:
             return Wait(q.waiting)
+        backlog = ledger_session.ledger_of(app).counts(q.id).get("backlog", 0)
+        if self.owed is not None:
+            return self.owed if backlog else Wait(q.waiting)
         rt = app.shapes.get("compute")
         if rt is None or (self.rt is not None and rt is not self.rt):
             return Pause("the compute block this batch ran on was released (stop_endpoint, a switch or a teardown)")
         self.rt = rt
         if rt.reap.why:
-            return Pause(f"the block is gone (reaped): {rt.reap.why}")
+            gone = Pause(f"the block is gone (reaped): {rt.reap.why}")
+            if backlog or not facility_caps(app).can_meter_scheduler:
+                return gone
+            self.owed = gone   # no row to send: nothing to ask the user for unless one comes back (`_evidence`)
+            return Wait(q.waiting)
         if not rt.spend_confirmed:
             return Pause("the block's spend is no longer confirmed")
         if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
@@ -322,9 +333,9 @@ class SessionBlock:
         self._sync_block(app, q, rt)
         if self.block_end_at is None:
             self._note_block(app, rt)
-        led = ledger_session.ledger_of(app)
-        if not led.counts(q.id).get("backlog", 0):
+        if not backlog:
             return Wait(q.waiting)   # nothing left to admit: the gate has nothing to hold back, and asks for no block
+        led = ledger_session.ledger_of(app)
         record: Record = {}
         if (env := env_mod.record_of(rec)) is not None:   # block environments: rows go only once their env is there
             if env.get("unbuildable"):
@@ -595,6 +606,9 @@ class SessionBlock:
     async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
         async for v in self._evidence(app, q):
             yield v
+        if self.owed is not None and ledger_session.ledger_of(app).counts(self.batch_id).get("backlog", 0):
+            yield Verdict((), self.owed.why, pause=self.owed)
+            self.owed = None
         await self._release_old_uep(app)
         async for v in self._unknown_evidence(app):
             yield v
@@ -661,6 +675,8 @@ class SessionBlock:
             return
         why = (f"sacct says the block's job {job} is {state}" if state != "F" else
                f"PBS says the block's job {job} finished")
+        # a result that came here while the scheduler was asked stands: the same pass collects it
+        here = {row for row in rows if (s := _sent_with(q, row)) is not None and s.handle.done()}
         heard, unread = _now(), self._to_read(app, q, rows)
         rt = self.rt
         # the block confirmed now is the one that ended only if these rows went out on it, or the job is its own (a dead
@@ -674,18 +690,19 @@ class SessionBlock:
             self.old_uep, self.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
             self.old_uep_hash = self.runner_hash or (uec_hash(rt) if rt is not None else None)
         self._keep_counted(app, q, rows, now)
-        if settled := tuple(row for row in rows if row not in unread):
+        if settled := tuple(row for row in rows if row not in unread and row not in here):
             yield Verdict(settled, why)
-        if on_bound:   # what the word means for the block waits for no read
+        if on_bound:   # what the word means for the block waits for no read; the pause does with nothing to send
             full = f"the block (job {job}) ended under the batch — {why}"
+            left = ("; its tasks out are settled lost unless the service still gives their results" if unread else
+                    "; its tasks out were settled lost" if settled else "")
+            self.owed = Pause(f"the block was reaped — {full}{left}, the backlog is kept")
             if rt is not None and job in (self.block_job, rt.block.job):   # (`block_job` may name the earlier block)
                 if app.shapes.get("compute") is rt and rt.reap.why is None:
                     warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
                 live_work.retire_all(app, rt, full)
-            left = ("its tasks out are settled lost unless the service still gives their results" if unread else
-                    "its tasks out were settled lost")
-            yield Verdict((), why, pause=Pause(f"the block was reaped — {full}; {left}, the backlog is kept"))
-        # last: after a busy ledger above, the next look hears the scheduler again and does all of it
+        # last: a busy ledger above leaves these rows to the next look, which asks the scheduler again. The block is
+        # marked reaped by then: a config the ledger was too busy to retire is not retired there
         self.unread.update({row: Unread(heard, why) for row in unread})
 
     def _to_read(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...]) -> list[RowRef]:
@@ -849,7 +866,7 @@ class SessionBlock:
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
         """Nothing known of the block yet (it is still starting, or a new one was just asked for) and nothing of the
         batch out: check it, as a run_shell would, at most every 10 s, so the batch learns when it answers."""
-        if q.sent or self.remaining() is not None or _now() - self.last_warm < 10.0:
+        if q.sent or self.owed is not None or self.remaining() is not None or _now() - self.last_warm < 10.0:
             return None
         rt = app.shapes.get("compute")
         if rt is None or not rt.spend_confirmed or rec["state"] != "admitting":
@@ -997,7 +1014,7 @@ def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None, ensure_up: block_t
     if rt is None:
         return SessionBlock(bid, None)
     if isinstance(old, SessionBlock) and old.rt is rt:
-        old.ensure_up = ensure_up
+        old.ensure_up, old.owed = ensure_up, None   # (the yes that a pause still owed would ask for)
         block = old
     else:
         block = SessionBlock(bid, rt, ensure_up, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt))

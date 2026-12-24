@@ -2019,28 +2019,36 @@ async def test_a_row_with_nothing_to_read_is_settled_on_the_scheduler_s_word_at_
     assert app.ledger.counts(bid)["lost"] == 2 and app.ledger.batch(bid)["state"] == "done"
 
 
-async def _reaped_while_unread(monkeypatch):
+async def _reaped_while_unread(monkeypatch, *, n: int = 4, idempotent: bool = True, checked: bool = False,
+                               reads_failed: float = float("inf")):
     """Two rows out on the session's block, their futures lost (the SDK's result watcher quit), when sacct says that
-    block was cancelled and the service answers no read."""
-    from hpc_bridge import work_queue
+    block was cancelled and the service answers no read (`reads_failed`: that many, then it does). `n`: the batch's
+    rows (2: none waits in its backlog). `checked`: a check of the session's had found the block gone before that."""
+    from hpc_bridge import warmth, work_queue
 
     clock = [time.time()]
     batch_clock(monkeypatch, lambda: clock[0])
     _login_through(monkeypatch, _login_fake([]))
     app, rt, runner = await _batch_app(workers=3)
-    bid = (await _start(app, n=4, idempotent=True)).batch_id
+    _shape_runtime(app, "login").runner = runner    # the scheduler is asked through it: its client reads the tasks too
+    bid = (await _start(app, n=n, idempotent=idempotent)).batch_id
+    if checked:
+        async with app.lock:
+            warmth._mark_reaped(app, rt, "a check found the block gone (reaped)", None)
+        app.ledger.retire("fake-eid", work_queue.uec_hash(rt), why="a check found the block gone")
+        await work_queue.tick(app, bid)
     clock[0] += 60
     for f in runner.futures:
         f.fail(RuntimeError("SDK thread quit unexpectedly."))
-    _reads_fail(monkeypatch, runner)
+    _reads_fail(monkeypatch, runner, times=reads_failed)
     await work_queue.tick(app, bid)
     return app, rt, bid, runner, clock
 
 
 async def test_the_block_that_ended_is_reaped_at_once_while_its_rows_wait_for_a_read(monkeypatch):
-    """The scheduler's word is final for the block: it is reaped, its config retired and the batch paused in the pass
-    that hears it, whatever its rows still wait for. They stay in flight and are not sent again, and no stop is `down`
-    before the service's word on their tasks, once they are settled either."""
+    """The scheduler's word is final for the block: it is reaped, its config retired and the batch, with rows still to
+    send, paused in the pass that hears it, whatever its rows out still wait for. They stay in flight and are not sent
+    again, and no stop is `down` before the service's word on their tasks, once they are settled either."""
     from hpc_bridge import server, work_queue
 
     app, rt, bid, runner, clock = await _reaped_while_unread(monkeypatch)
@@ -2051,7 +2059,7 @@ async def test_the_block_that_ended_is_reaped_at_once_while_its_rows_wait_for_a_
     tids = [f.task_id for f in runner.futures]
     _releases(monkeypatch)
     st = await server._stop_endpoint(app)
-    assert st.status != "down" and st.spend_stopped is not True, st
+    assert st.status == "draining" and st.spend_stopped is not True, st
     clock[0] += session_block.READ_WAIT_S
     await work_queue.tick(app, bid)
     assert app.ledger.counts(bid)["backlog"] == 4 and len(runner.futures) == 2
@@ -2060,6 +2068,152 @@ async def test_the_block_that_ended_is_reaped_at_once_while_its_rows_wait_for_a_
     runner.rest = {t: ("failed", "ManagerLost: the block's manager is gone") for t in tids}
     st = await server._stop_endpoint(app)
     assert st.status == "down" and st.spend_stopped is True, st
+
+
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("idempotent", [False, True])
+async def test_a_batch_with_nothing_left_to_send_is_not_paused_while_its_last_rows_wait_for_a_read(
+        monkeypatch, idempotent, checked):
+    """Fake cluster (batch_restart_resume, each read answered HTTP 500): the batch asked for the user's yes to a block
+    for two minutes with no row to run on it. It stays as it was and says what it waits for; once its rows are settled
+    it is done, or paused where they are to be sent again."""
+    from hpc_bridge import server, work_queue
+
+    app, rt, bid, runner, clock = await _reaped_while_unread(monkeypatch, n=2, idempotent=idempotent, checked=checked)
+    assert rt.reap.why is not None and app.ledger.retired("fake-eid", work_queue.uec_hash(rt))
+    for _ in range(3):
+        st = await server._status(app, bid)
+        assert (st.phase, st.counts.in_flight, st.counts.backlog) == ("admitting", 2, 0), st
+        assert st.reason and "results" in st.reason and "confirm_spend" not in st.notice, st
+        clock[0] += session_block.READ_WAIT_S / 4
+    clock[0] += session_block.READ_WAIT_S / 4
+    await work_queue.tick(app, bid)
+    b, counts = app.ledger.batch(bid), app.ledger.counts(bid)
+    if idempotent:
+        assert (b["state"], counts["backlog"]) == ("needs_confirmation", 2) and "reaped" in b["pause_reason"], b
+    else:
+        assert (b["state"], counts["lost"]) == ("done", 2), b
+    assert len(runner.futures) == 2
+
+
+async def test_rows_that_go_back_wait_for_the_batch_s_own_yes_beside_a_block_confirmed_meanwhile(monkeypatch):
+    """The user confirms another block for interactive work while the batch's last rows wait for a read: once they go
+    back to its backlog the batch asks for its own yes, as one paused at the scheduler's word does. That yes resumes it,
+    and is asked for once."""
+    from hpc_bridge import server, work_queue
+
+    app, _rt, bid, runner, clock = await _reaped_while_unread(monkeypatch, n=2)
+    st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
+    assert st.status == "needs_confirmation", st      # a yes given before the reap was told starts no new block
+    st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
+    assert app.shapes["compute"].spend_confirmed, st
+    clock[0] += session_block.READ_WAIT_S
+    await work_queue.tick(app, bid)
+    b = app.ledger.batch(bid)
+    assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"], b
+    assert app.ledger.counts(bid)["backlog"] == 2 and _sends(runner.commands, 0) == 1
+    assert (await server._run_batch(app, batch_id=bid, confirm_spend=True)).phase in ("admitting", "waiting")
+    for _ in range(2):
+        clock[0] += 5
+        await work_queue.tick(app, bid)
+    assert app.ledger.batch(bid)["state"] == "admitting"
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_a_yes_while_a_batch_s_last_rows_wait_for_a_read_starts_no_block(monkeypatch, restarted):
+    """There is no row to run on a block: the answer says what the batch waits for, whether this server sent its rows or
+    took the batch over from one that died."""
+    from hpc_bridge import server, warmth
+
+    if restarted:
+        app, bid, _runner, _tids, later = await _presumed_lost_then_ended(monkeypatch, idempotent=True)
+        await later(0)
+    else:
+        app, _rt, bid, _runner, _clock = await _reaped_while_unread(monkeypatch, n=2)
+    async with app.lock:
+        warmth._drop_compute_shape_locked(app)                          # (as a stop does)
+    before = app.ledger.batch(bid)["state"]
+    out = await server._run_batch(app, batch_id=bid, confirm_spend=True)
+    rt = app.shapes.get("compute")
+    assert rt is None or not rt.spend_confirmed, out
+    assert out.phase == before == app.ledger.batch(bid)["state"] and out.counts.backlog == 0, out
+    assert out.reason and "results" in out.reason and out.block is None, out
+    assert "confirm_spend" not in (await server._status(app, bid)).notice
+
+
+@pytest.mark.parametrize("what", ["stop", "partition", "walltime"])
+async def test_rows_that_wait_for_a_read_hold_neither_a_stop_nor_a_change_of_terms(monkeypatch, what):
+    """They are on no live block: a stop runs its release (parsl may have started another block for them) and waits for
+    the service's word on their tasks, never `down` before it; another partition or walltime is taken. Their results
+    are still read afterwards."""
+    from hpc_bridge import server, work_queue
+
+    app, _rt, bid, runner, clock = await _reaped_while_unread(monkeypatch, n=2, reads_failed=1)
+    if what == "stop":
+        sent = _releases(monkeypatch, "14")
+        st = await server._stop_endpoint(app)
+        assert st.status == "draining" and st.spend_stopped is not True and sent, st
+    else:
+        terms = {"partition": "other"} if what == "partition" else {"walltime": "02:00:00"}
+        st = await server._ensure_endpoint_up(app, "compute", confirm_spend=False, **terms)
+        assert st.status == "needs_confirmation" and st.block is not None, st
+        uec = app.shapes["compute"].user_endpoint_config
+        assert {k: uec[k] for k in terms} == terms, uec
+    assert app.ledger.counts(bid)["in_flight"] == 2
+    runner.rest = {f.task_id: ("success", _ok_report(i)) for i, f in enumerate(runner.futures)}
+    clock[0] += 15
+    await work_queue.tick(app, bid)
+    assert app.ledger.counts(bid)["done"] == 2 and app.ledger.batch(bid)["state"] == "done"
+
+
+async def test_a_stop_is_not_down_while_a_task_the_record_does_not_name_waits_for_a_read(monkeypatch):
+    """A server died before it recorded its tasks' ids, and their block ended: no evidence of a stop's can ask for them,
+    and parsl may still start a block for one. The stop runs its release and names them, never `down`."""
+    from hpc_bridge import server, work_queue
+
+    _login_through(monkeypatch, _login_fake([], sacct="CANCELLED"))
+    clock = [time.time()]
+    batch_clock(monkeypatch, lambda: clock[0])
+    app, _rt, _runner = await _batch_app(workers=3)
+    bid = (await _start(app, n=2)).batch_id
+    await work_queue.tick(app, bid)                                     # their group is on the record now
+    app.ledger._con.execute("update task set task_id = null where batch_id = ?", (bid,))
+    app2, _rt2, _runner2 = await _restart(app)
+    clock[0] += 60
+    await server._status(app2, bid)
+    assert app2.ledger.counts(bid)["in_flight"] == 2
+    sent = _releases(monkeypatch, "14")
+    st = await server._stop_endpoint(app2)
+    assert st.status == "draining" and st.spend_stopped is not True and sent, st
+    assert bid in st.notice, st
+
+
+@pytest.mark.parametrize("n", [2, 4])
+async def test_a_result_that_lands_while_the_scheduler_is_asked_is_not_lost_to_its_word(monkeypatch, n):
+    """A row's own future delivers its result while the login node is asked about its block: the row is done in that
+    pass, not sent again, with rows waiting in the backlog or none."""
+    from hpc_bridge import work_queue
+
+    clock = [time.time()]
+    batch_clock(monkeypatch, lambda: clock[0])
+    app, _rt, runner = await _batch_app(workers=3)
+    asked = _login_fake([], sacct="COMPLETED")
+
+    def runner_for(a):
+        async def run(cmd):
+            if "HPCB_JOB_STATE" in cmd:
+                for i, f in enumerate(runner.futures):
+                    f.finish(_ok_report(i))
+            return await asked(a)(cmd)
+        return run
+
+    _login_through(monkeypatch, runner_for)
+    bid = (await _start(app, n=n, idempotent=True)).batch_id
+    clock[0] += 60
+    await work_queue.tick(app, bid)
+    rows, b = app.ledger.tasks(bid), app.ledger.batch(bid)
+    assert [r["state"] for r in rows] == ["done"] * 2 + ["backlog"] * (n - 2), rows
+    assert b["state"] == ("done" if n == 2 else "needs_confirmation") and len(runner.futures) == 2, b
 
 
 async def test_a_yes_to_the_next_block_does_not_restart_the_wait_of_rows_on_the_one_that_ended(monkeypatch):

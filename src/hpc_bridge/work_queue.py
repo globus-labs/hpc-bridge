@@ -1050,6 +1050,11 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
                 f"block: run_batch(batch_id='{bid}', confirm_spend=True)" if unconfirmed else size_call)
         out.notice = (f"{bid} waits for its rows' size ({b['pause_reason']}): {both}. " + (out.notice or "")).strip()
         return out
+    if (q := app.batches.get(bid)) is not None and _only_reads_left(q, led.counts(bid)) is not None:
+        out = _status_of(app, bid)   # nothing for a block to run: a yes starts none
+        kept = " Its new size is recorded." if resize is not None else ""
+        out.notice = f"Nothing was started for {bid}.{kept} " + (out.notice or "")
+        return out
     # its block gone (no block confirmed in this session: a server restart, a stop), a batch whose rows the user sized
     # asks for the block derived from them again, as size first did — never the session's default (review G2)
     again = block_terms.rederive(app, b, pre)
@@ -1848,6 +1853,8 @@ async def _pass(app: AppCtx, q: Queue, deadline: float | None) -> None:
         _presume(app, q)
     if _has_time(deadline, 40):
         await _look(app, q)
+        if not campaign and _ours(app, q):
+            _collect(app, q)   # what came back while the scheduler was asked, whose rows its word left alone
     if deadline is None:
         await _make_ready(app, q)
     if _may_admit(app, q, _record(app, q)):
@@ -2953,6 +2960,15 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), **said)
 
 
+def _only_reads_left(q: Queue | None, c: dict[str, int]) -> str | None:
+    """Why a batch needs no new block now, and no yes for one: no row of it is left to send, and its last ones wait for
+    a read of their results, their block ended (`SliceFacts.unread`). None for any other."""
+    if q is None or c.get("backlog", 0) or not _held(c) or not q.backend.facts().unread:
+        return None
+    return ("no row is left to send, so it needs no new block now: the block its last rows ran on ended, and their "
+            f"results are being looked for at the service (status('{q.id}', wait_s=60) waits for them)")
+
+
 def _failed_words(bid: str, c: dict[str, int], detail: str) -> str:
     return (f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
             if c.get("failed") and detail == "summary" else "")
@@ -2986,8 +3002,9 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
             gone = (f"the hpc-bridge server that ran this batch is gone ({owner}); this server takes it over once "
                     f"its heartbeat is {int(led.lease_stale_s)} s old, collects what finished, and sends nothing more "
                     "before the user's yes")
-    reason = gone or (b.get("pause_reason") if phase in ("needs_confirmation", "needs_sizing", "cancelled") else (
-        q.waiting if q is not None and phase == "waiting" else None))
+    reads = _only_reads_left(q, c) if phase in ("admitting", "needs_confirmation") else None
+    paused = b.get("pause_reason") if phase in ("needs_confirmation", "needs_sizing", "cancelled") else None
+    reason = gone or reads or paused or (q.waiting if q is not None and phase == "waiting" else None)
     parts = [f"{bid}: {c.get('done', 0)} done, {c.get('failed', 0)} failed, {_held(c)} out "
              f"({c.get('in_flight', 0)} in flight), {c.get('backlog', 0)} in the backlog of {total}"]
     for k in ("lost", "presumed_lost", "submit_unknown", "cancelled"):
@@ -3001,7 +3018,9 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
                  "the wait.")
     rec = env_mod.record_of(b)
-    if phase == "needs_confirmation" and rec is not None and rec.get("unbuildable") and not gone:
+    if reads:
+        text += f" Not paused for a block: {reads}."
+    elif phase == "needs_confirmation" and rec is not None and rec.get("unbuildable") and not gone:
         # block environments: a yes cannot mend it — never ask for one that cannot work (review S1)
         text += (f" Paused: {reason}. A yes cannot mend this: the user must change the env — cancel('{bid}', 'abort'), "
                  "then run the batch again with a working env.")

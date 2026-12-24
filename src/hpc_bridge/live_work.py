@@ -90,21 +90,33 @@ def seen(app: AppCtx) -> LiveWork:
 
 # ---- the batches on the compute block --------------------------------------------------------------------------------
 
+def _off_block(app: AppCtx, bid: str) -> list[dict[str, Any]]:
+    """The batch's rows in flight that are on no live block: theirs ended, and they only wait for a read of their
+    results (`SliceFacts.unread`; none known of a batch not run here)."""
+    run = app.batches.get(bid)
+    if run is None or not (ended := run.backend.facts().unread):
+        return []
+    return [t for t in ledger_session.ledger_of(app).tasks(bid, states=("in_flight",))
+            if (bid, int(t["idx"]), int(t["attempt"])) in ended]
+
+
 def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", paused: bool = True) -> str | None:
     """What of the batches this process runs holds the compute block, and how to end it — for stop_endpoint's busy
     refusal, and a block switch's (`then`: what to do once they are done; `paused`: whether the caller paused their
     admission, as a stop does). None when nothing does. The ledger's batches on this endpoint count too, not only this
     process's: tasks a killed server sent run on (status(id) collects them here), and releasing the block under them
-    would have the endpoint relaunch one for them."""
+    would have the endpoint relaunch one for them. Rows whose block ended (`_off_block`) hold nothing here: the stop
+    waits for the service's word on their tasks (`AppCtx.sent_checks`, `unknown_note`)."""
     parts = []
     for bid in _ledger_batch_ids(app):
         run = app.batches.get(bid)
         try:
             c = ledger_session.ledger_of(app).counts(bid)
+            out = c.get("in_flight", 0)   # the ledger's: a presumed-lost row keeps its future, never the stop
+            out -= len(_off_block(app, bid))
         except LedgerError:
             continue
-        out = c.get("in_flight", 0)   # the ledger's: a presumed-lost row keeps its future, never the stop
-        if out:
+        if out > 0:
             mine = "" if run is not None else " (sent by an earlier hpc-bridge server: status first collects them here)"
             held = (f" (admission is now paused; {c.get('backlog', 0)} row(s) wait in its backlog)" if paused else
                     f" ({c.get('backlog', 0)} row(s) wait in its backlog)")
@@ -145,12 +157,15 @@ def unknown_note(app: AppCtx) -> str | None:
     never learnt — so the task may be queued, and the endpoint can start a block to run it. A row holds the stop from
     its failure until evidence says where the task could run (`SessionBlock.look`: on SSH, its config retired and
     its user endpoint gone with nothing queued) or its copy's result came back; absence from the groups we know is no
-    evidence. A stop is never `down` while one holds it — this names them. None when there is none."""
+    evidence. A row whose block ended and whose task the record does not name (`_off_block`) holds it too until it is
+    settled: nothing can ask the service about that task. A stop is never `down` while one holds it — this names them.
+    None when there is none."""
     parts = []
     ssh = facility_caps(app).can_meter_scheduler
     for bid in _ledger_batch_ids(app):
         try:
             rows = ledger_session.ledger_of(app).unknown_holding(bid)
+            rows += [t for t in _off_block(app, bid) if not t.get("task_id")]
         except LedgerError:
             continue
         if rows:

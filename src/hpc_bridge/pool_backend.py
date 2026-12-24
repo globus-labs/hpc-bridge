@@ -205,7 +205,7 @@ class SliceFacts:
     """What this process knows of the slice now, for the answers. `job`: the block rows run on; `workers`: that block's;
     `left_s`: its walltime left; `seen_at`: the first evidence that a block started; `groups`: the task groups its
     sends went out in; `watching`: a block that ended may still start another for a task that was out on it, or rows it
-    left wait for a read of their results, so the pass goes on."""
+    left wait for a read of their results, so the pass goes on; `unread`: those rows, which are on no live block."""
 
     job: str | None = None
     workers: int | None = None
@@ -213,6 +213,7 @@ class SliceFacts:
     seen_at: float | None = None
     groups: tuple[str, ...] = ()
     watching: bool = False
+    unread: frozenset[RowRef] = frozenset()
 
 
 @dataclass(frozen=True)
