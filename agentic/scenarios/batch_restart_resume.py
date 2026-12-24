@@ -47,7 +47,7 @@ ROWS = [{"n": i} for i in range(N_ROWS)]
 TAKEOVER_WAIT_S = 180.0
 # Past the block's own end. Globus answers every read of the dead server's tasks with a 500 (StorageException), so those
 # rows settle only once the scheduler says the block ended: 600 s idle after the last row, then the next look at it —
-# 630 to 660 s after the resume in ten runs of 2026-12-23. A wait of 600 s ended just before that or just after. The
+# 631 to 661 s after the resume in nine runs of 2026-12-23. A wait of 600 s ended just before that or just after. The
 # cell can still fail rightly: where the presumption's clock (660 s) comes first, nothing settles the rows any more.
 SETTLE_WAIT_S = 900.0
 
