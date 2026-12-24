@@ -74,14 +74,14 @@ async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], gro
     """The tasks `known` by the service's id (id -> key), then those in the task `groups` whose id is not
     `recorded`, each as its backend's `read` puts it. Only reads. A pull by id that failed says nothing (the next pass
     tries again). A group that could not be read, or whose tasks could not, leaves the answer not `complete`: what is
-    missing from the rest proves nothing."""
-    out = Recovered()
+    missing from the rest proves nothing. After any read that failed it is not `read_all`."""
+    out = Recovered(read_all=True)
     if known:
         try:
             got = await asyncio.to_thread(row_engine.collect_rest, client, list(known))
         except Exception as exc:  # noqa: BLE001 - the service unreachable: the next pass tries again
             print(f"hpc-bridge: {who}: REST pull failed ({exc})", file=sys.stderr)
-            got = {}
+            got, out.read_all = {}, False
         for tid, r in got.items():
             if r.state == "success":
                 out.answers[known[tid]] = read(r.result)
@@ -91,6 +91,7 @@ async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], gro
         return out
     ids = await row_engine.group_tasks(client, q.id, list(groups))
     if ids is None:
+        out.read_all = False
         return out
     told = recorded()   # as the record stands now: a call of the user's may have noted an id while they were listed
     strays = [i for i in ids if i not in told]
@@ -98,6 +99,7 @@ async def recover(client: Any, who: str, q: Queue, known: Mapping[str, str], gro
         got = await asyncio.to_thread(row_engine.collect_rest, client, strays) if strays else {}
     except Exception as exc:  # noqa: BLE001 - as an unread group: nothing is decided, and the next pass tries again
         print(f"hpc-bridge: {who}: the task group's results could not be read ({exc})", file=sys.stderr)
+        out.read_all = False
         return out
     for tid, r in got.items():
         if r.state == "pending":

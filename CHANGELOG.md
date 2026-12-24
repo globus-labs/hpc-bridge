@@ -322,8 +322,13 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   ran on, with nothing left that could release it. Make the same call again once it has ended.
 - **A batch whose rows were presumed lost ends once their block has** (SSH route). After a server restart such rows
   were left out of the look at the scheduler, so they were never settled and their batch never finished. They are now
-  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`. Rows of an aborted batch
-  are `lost`, never put back in its backlog.
+  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`.
+- **A result that is at the service is not lost to the end of its block** (SSH route). A row a gone server sent was
+  settled `lost`, or run again, as soon as the scheduler said its block had ended, also where its task had finished and
+  the last read of it had failed or was older. It now waits for a read of its result made after that word, for at most
+  two minutes; the block is marked as gone and the batch paused at once, as before.
+- **A dead block, a dead worker or a refusal on another block no longer puts a row of an aborted `idempotent` batch
+  back in its backlog**, where nothing would run it. It ends `lost`, or `cancelled` where it ran nothing.
 - **A yes no longer reopens a batch that ended while it was handled** (Stage 9). `run_batch(batch_id=…,
   confirm_spend=True)` checks the block first; a drained batch whose last rows came back in that time was put back to
   `admitting` with nothing left to run. It now answers that the batch is over. The same for a campaign's batch.

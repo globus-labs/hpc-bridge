@@ -2374,7 +2374,8 @@ def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, 
     """The service said the row's task failed. `lost`: its word names a worker or a manager that died."""
     led = _led(app)
     if lost:
-        again = bool(led.batch(q.id)["idempotent"])
+        b = led.batch(q.id)
+        again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
         _no_answer(app, q.id, index, attempt, text[:200], evidence=text[:1000],
                    retry=f"retry on evidence: {text[:300]}" if again else None, event="retry" if again else "lost")
         return
@@ -2394,12 +2395,13 @@ def _settle_row(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer,
         _settle_failure(app, q, index, attempt, answer.error, lost=answer.lost)
         return
     if answer.refused is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
-        led.settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=answer.refused)
+        state = _ended_state(led.batch(bid))
+        led.settle(bid, index, attempt, state, only_from=HOLDING, evidence=answer.refused)
         q.backend.learn(app, q, sent, answer)
         if answer.pause is not None:
             pause(app, bid, answer.pause.why)
         else:
-            ledger_session.event(bid, "batch.settle", index, attempt, "backlog",
+            ledger_session.event(bid, "batch.settle", index, attempt, state,
                                  reason="refused on a block it was not sent to")
         return
     rc, out, err = answer.shell or (None, "", "")
@@ -2721,7 +2723,7 @@ def _place(app: AppCtx, q: Queue, tid: str, answer: Answer) -> str | None:
     if row["state"] == "submit_unknown":
         led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
                    unheld="its copy's result came back (the batch's task group)")
-    elif row["state"] == "in_flight":
+    elif row["state"] in ("in_flight", "presumed_lost"):
         led.set_task_id(q.id, rep.index, rep.attempt, tid)
     else:
         return None
