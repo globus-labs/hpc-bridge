@@ -468,7 +468,8 @@ def _mute(site) -> None:
     assert not site.ex.start(site.w, hosts=("node-1",), native=native, skip=(0,))
     node = counterpart.Node(**counterpart.parse_args(site.ex.started[-1][1:]), host="node-1", clock=site.w.clock)
     site.tick(2)
-    _idle_out(site, node, look=lambda: counterpart.keep_time(node))
+    _idle_out(site, node, look=node.tick)
+    counterpart.keep_time(node)   # says why it ended
     site.end(native)
 
 
