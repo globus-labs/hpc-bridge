@@ -1559,8 +1559,9 @@ async def test_cancel_runs_under_the_heartbeat_and_status_and_cancel_are_bounded
 
 # ---- review round 1 (651c5bc): the ledger and the wrapper -------------------------------------------------------------
 
-_END = str(int(time.time()) + 900)
-_ENV = {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": _END}
+def _job_env() -> dict[str, str]:
+    """A job with 15 min left as it is asked: a whole run of the tests takes longer than that."""
+    return {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
 
 
 class _BashRunner(_BatchRunner):
@@ -1570,7 +1571,7 @@ class _BashRunner(_BatchRunner):
     def __init__(self, home, *, live: bool = False, **kw):
         super().__init__(**kw)
         self.live = live
-        self.env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home), **_ENV}
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home), **_job_env()}
 
     def submit(self, command):
         fut = super().submit(command)
@@ -1592,7 +1593,7 @@ def _canary():
 
 
 def _bash(script, tmp, timeout=60):
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "TMPDIR": str(tmp), **_ENV}
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "TMPDIR": str(tmp), **_job_env()}
     return subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=env, timeout=timeout)
 
 

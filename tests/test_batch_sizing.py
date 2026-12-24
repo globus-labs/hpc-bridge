@@ -63,8 +63,9 @@ _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")
 _LINUX_PIN = sys.platform.startswith("linux") and shutil.which("taskset") is not None and hasattr(os, "sched_getaffinity")
 
-_END = str(int(time.time()) + 900)
-_ENV = {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": _END}
+def _job_env() -> dict[str, str]:
+    """A job with 15 min left as it is asked: a whole run of the tests takes longer than that."""
+    return {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
 
 
 # ---- helpers ---------------------------------------------------------------------------------------------------------
@@ -145,7 +146,7 @@ def _report(index: int, attempt: int = 1, *, rc: int = 0, **extra):
 
 def _wrapper_env(tmp: Path, **extra) -> dict[str, str]:
     (tmp / "nodetmp").mkdir(exist_ok=True)
-    return {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "nodetmp"), **_ENV,
+    return {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "nodetmp"), **_job_env(),
             **extra}
 
 

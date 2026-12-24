@@ -1109,9 +1109,11 @@ class NodeBlock:
             return "the block has reached its deadline"
         if (up := self._time_up()) is not None:
             return f"the block has reached its {up[0]}"
-        if ending is None:   # its node's own word, whatever was asked for: a cancel may never have come
-            return None
-        return _OUR_END if self._row().get("cancel_requested") else "the block's node program was ending then"
+        row = self._row()
+        # (a node of a live job that names no end is believed, whatever was asked for: a cancel may never have come)
+        if row.get("cancel_requested") and (ending is not None or row.get("state") not in JOB_LIVE):
+            return _OUR_END
+        return "the block's node program was ending then" if ending is not None else None
 
     async def _last_look(self, s: Sent, over: Gone | None) -> Result:
         """The result of a command whose block is over, or whose node does not know it: looked for from here on, first
