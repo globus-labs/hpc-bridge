@@ -43,6 +43,9 @@ WIDTH_CAP = 32
 WORKER_CEILING = 1024
 POOL_BASE_MB = 256          # a derived block's pool, beside its workers: the manager and its interchange client
 WORKER_MB = 100             # one parsl worker process, idle
+# what the node program and its helpers hold of a node beside the rows (measured: 82 to 93 MB). Taken off as it is,
+# not as each reading finds it, so what a block offers its rows is the same to every server that asks
+NODE_PROGRAM_MB = 128
 DEFAULT_ROW_MB = 1024       # a derived row's memory when neither the call nor the partition says one
 PILOT_TOLERANCE = 0.1       # ⌈CPU-s ÷ wall − this⌉: a pilot that used 2.05 CPUs asks for 2
 OVER_CPU = 1.25             # an unpinned row over cores × this is flagged over its size
@@ -82,7 +85,8 @@ class BlockMeasure:
     threads_per_core: int = 1
     mem_limit_mb: int | None = None
     mem_source: str | None = None
-    idle_mb: int | None = None              # the pool's own use, idle (memory.current at the limit's level)
+    idle_mb: int | None = None              # what runs the rows holds of it: a worker pool as it was read
+    #                                         (memory.current at the limit's level), a node program's NODE_PROGRAM_MB
     oom_kills: int | None = None
     gpu_ids: tuple[str, ...] = ()
     gpu_kind: str | None = None             # cuda | rocm | ze
@@ -91,7 +95,7 @@ class BlockMeasure:
 
     @property
     def avail_mb(self) -> int | None:
-        """The memory rows may use: the limit less what the pool holds idle."""
+        """The memory rows may use: the limit less what runs them holds."""
         if self.mem_limit_mb is None:
             return None
         return max(0, self.mem_limit_mb - (self.idle_mb or 0))
@@ -386,7 +390,7 @@ def parse_measure(text: str | None) -> BlockMeasure | None:
 class Fit:
     slots: int                      # rows of this size at once on the block
     bound_by: str                   # what bounds them: concurrency | workers | gpus | memory | cpus | width
-    memory_mb: int | None = None    # per row: the size asked, else the block's share less the pool's idle use
+    memory_mb: int | None = None    # per row: the size asked, else the block's share of what rows may use
     why_not: str | None = None      # a row cannot fit at all: why, with the numbers
     limits: dict[str, int] = field(default_factory=dict)
 
@@ -408,8 +412,8 @@ def fit(measure: BlockMeasure, sizing: Sizing) -> Fit:
     if sizing.memory_mb and avail is not None and sizing.memory_mb > avail:
         return Fit(0, "memory", sizing.memory_mb,
                    f"a row's memory of {_gb(sizing.memory_mb)} does not fit this block's {_gb(avail)} "
-                   f"({_gb(measure.mem_limit_mb or 0)} less the {_gb(measure.idle_mb or 0)} the worker pool holds "
-                   f"idle; {measure.mem_source})")
+                   f"({_gb(measure.mem_limit_mb or 0)} less the {_gb(measure.idle_mb or 0)} held by what runs "
+                   f"the rows there; {measure.mem_source})")
     lim: dict[str, int] = {"cpus": measure.cpus // k, "width": WIDTH_CAP}
     if g:
         lim["gpus"] = gpus // g
@@ -461,6 +465,17 @@ def row_memory_mb(sizing: Sizing, shape: PartitionShape | None) -> int:
     if shape is not None and shape.memory_gb and shape.cores:
         return int(shape.memory_gb * 1024 / shape.cores) * sizing.cores
     return DEFAULT_ROW_MB
+
+
+def block_workers(uec: Mapping[str, Any], size: resources.Size) -> int:
+    """How many workers a compute block of `uec` runs, `size` being what that asks for: its rows and one more where the
+    block is derived from a batch's rows (`resources.WORKERS`); else one per core it holds — the cores asked, or a whole
+    node's as the partition says — and on a whole node of unknown cores the ceiling (WORKER_CEILING). Never more than
+    the CPUs its node has: parsl sees to that on a Globus Compute block, the driver on one of its own."""
+    derived = uec.get(resources.WORKERS)
+    if isinstance(derived, int) and not isinstance(derived, bool) and derived > 0:
+        return derived
+    return size.cores or WORKER_CEILING
 
 
 def pool_mb(workers: int) -> int:

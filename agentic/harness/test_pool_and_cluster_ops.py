@@ -4,7 +4,9 @@
 """
 import shlex
 
+import pytest
 from cluster_ops import (
+    cancel_named_cmd,
     capture_logs_cmd,
     delete_endpoint_cmd,
     endpoint_uuid_cmd,
@@ -195,6 +197,48 @@ def test_harness_and_product_pick_the_same_own_jobs_by_marker(tmp_path):
     assert "sed ':a;N;$!ba;s/\\n\\t//g'" in _release_cmd("pbs", EID) and "sed ':a;N;$!ba;s/\\n\\t//g'" in scoped_cancel_cmd("pbs", [EID])
 
 
+OURS, OURS_TOO, ENDING, THEIRS = (f"hpcb-job-0000000000{n}" for n in ("a1", "a2", "a3", "b1"))
+
+
+def _queue(scheduler, *jobs):
+    """What `squeue -h -o '%i %t %j'` or `qstat -f` lists: (job, state, name[, owner]) each; PBS ids carry the server's
+    name, and its records the owner."""
+    if scheduler == "slurm":
+        return {"squeue": "".join(f"{jid} {state} {name}\n" for jid, state, name, *_ in jobs)}
+    return {"qstat": "".join(
+        f"Job Id: {jid}.pbsserver\n    Job_Name = {name}\n    Job_Owner = {(owner or ['hpcbridge-test-00'])[0]}@login\n"
+        f"    job_state = {state}\n    queue = workq\n" for jid, state, name, *owner in jobs)}
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_the_run_s_own_jobs_are_cancelled_by_their_names_and_nobody_else_s(scheduler, tmp_path):
+    waiting, ending = ("PD", "CG") if scheduler == "slurm" else ("Q", "E")
+    env, log = _stub_cluster(tmp_path, **_queue(
+        scheduler, (41, "R", OURS), (42, waiting, OURS_TOO), (43, ending, ENDING), (44, "R", THEIRS),
+        (45, "R", OURS + "f"), (46, "R", "parsl.block-0"), (47, "R", "sat-1")))
+    out = _sh(cancel_named_cmd(scheduler, [OURS, OURS_TOO, ENDING, "hpcb-job-0000000000ee"]), env)
+    ids = "41 42" if scheduler == "slurm" else "41.pbsserver 42.pbsserver"
+    assert out == f"HPCB_OWN_JOBS cancelled: {ids}" and log.read_text() == ids + "\n"
+
+
+def test_a_job_of_the_same_name_that_another_user_owns_is_not_ours_on_pbs(tmp_path):
+    env, log = _stub_cluster(tmp_path, **_queue("pbs", (41, "R", OURS, "hpcbridge-test-01")))
+    assert _sh(cancel_named_cmd("pbs", [OURS]), env) == "HPCB_OWN_JOBS cancelled: none" and not log.exists()
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_a_refused_cancel_of_the_run_s_own_job_is_said_as_one(scheduler, tmp_path):
+    env, _log = _stub_cluster(tmp_path, **_queue(scheduler, (41, "R", OURS)), cancel_rc=1, cancel_err="not now\n")
+    out = _sh(cancel_named_cmd(scheduler, [OURS]), env)
+    assert out == f"HPCB_OWN_JOBS cancel FAILED (rc=1) for 41{'.pbsserver' if scheduler == 'pbs' else ''}: not now"
+
+
+def test_with_no_names_there_is_nothing_to_cancel(tmp_path):
+    """Never every `hpcb-job-*`: another run's jobs, on the same account, have the same kind of name."""
+    env, log = _stub_cluster(tmp_path, **_queue("slurm", (41, "R", OURS)))
+    assert _sh(cancel_named_cmd("slurm", []), env) == "HPCB_OWN_JOBS cancelled: none" and not log.exists()
+
+
 def test_run_scoped_cancel_never_matches_the_saturation_sleepers():
     # saturation's SETUP submits `hpcb-sat` sleepers; the run-scoped cancel keys on `uep.<eid>` markers only, so it
     # must not (and does not) reclaim them — the scenario declares its own CLEANUP for that (review 2026-09-05, 2.1)
@@ -298,7 +342,6 @@ def test_leftover_manager_cmd_never_matches_its_own_shell():
 
 
 def test_leftover_manager_cmd_refuses_a_name_it_cannot_quote_safely():
-    import pytest
     from cluster_ops import leftover_manager_cmd
     with pytest.raises(ValueError):
         leftover_manager_cmd("bad name; rm -rf ~")
@@ -374,7 +417,6 @@ def test_delete_cannot_wait_on_a_prompt_and_says_what_happened(tmp_path):
     # the guard is real: the same delete with stdin left open waits on the prompt
     import subprocess
 
-    import pytest
     (home / ".globus_compute" / _NAME).mkdir()
     with pytest.raises(subprocess.TimeoutExpired):
         _bash(delete_registration_cmd(_NAME, gce=gce).replace("</dev/null", ""), env={"HOME": str(home)}, timeout=2)

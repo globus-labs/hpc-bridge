@@ -9,6 +9,11 @@ With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slu
 
     HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh envelope_ceiling_sums
 
+With the counterpart REPL on (this cell starts no session block: the stop and the jobs beside that path; Slurm on
+`stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh envelope_ceiling_sums
+
 THE SCRIPT (the ceiling is 1.0): server A opens an envelope of 0.6 with a 0.25 job; server B asks for 0.6 — refused,
 naming the ceiling and the 0.4 left under it; B asks for 0.4 — opened, a 0.25 job; both stop.
 
@@ -29,6 +34,7 @@ OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
 REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "envelope: two live sessions' caps on one facility+account are summed against HPC_BRIDGE_ENVELOPE_MAX"
 TAGS = ["fake", "jobs", "envelope", "spend", "scripted"]

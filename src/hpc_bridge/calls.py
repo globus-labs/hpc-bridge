@@ -24,6 +24,7 @@ from .context import (
     DEFAULT_SHAPE,
     AppCtx,
     ShapeRuntime,
+    block_now,
     facility_caps,
     facility_key,
 )
@@ -36,8 +37,8 @@ from .models import (
     ShellOutcome,
 )
 from .notices.outcomes import (
-    _CLIENT_CANCELLED,
     _needs_confirmation_outcome,
+    cancelled_words,
 )
 from .notices.spend import (
     _terms_line,
@@ -161,12 +162,15 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
     block was released under it — a sent task runs on), or a run_shell / reset_session still inside its sync-wait
     (`rt.inflight`: no handle yet, but its command is on the block now). A task past its ceiling still holds it: it may
     only be queued behind a relaunching block. Except on a facility endpoint, where nothing could ever end a lost one:
-    there a task presumed lost (`warmth._overdue`) does not hold it. Returns (`what`, `action`): what holds it, and the
-    steps that end with "call {then}"."""
+    there a task presumed lost (`warmth._overdue`) does not hold it — nor on a block with a driver of its own, whose
+    node ends a command at its ceiling. Returns (`what`, `action`): what holds it, and the steps that end with
+    "call {then}"."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     mep = facility_caps(app).facility_endpoint
     now = time.monotonic()
-    live = [(tid, h) for tid, h in _live_task_handles(app, DEFAULT_SHAPE) if not (mep and warmth._overdue(h, now))]
+    ends_there = rt is not None and rt.block.driver is not None   # (the node program ends a command at its ceiling)
+    live = [(tid, h) for tid, h in _live_task_handles(app, DEFAULT_SHAPE)
+            if not ((mep or ends_there) and warmth._overdue(h, now))]
     # calls in their sync-wait: on the shape's runtime, or on one dropped under them (a teardown's release, a re-bind)
     # whose endpoint is still the bound one — after a teardown or a re-bind elsewhere that work is abandoned
     waiting = [r for r in ([rt] if rt is not None else []) if r.inflight] + warmth._released_waiting(app)
@@ -181,16 +185,17 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
     if left >= 1:
         bound = f"at most ~{int(left)}s more"
     else:
-        bound = "past its ceiling with no result — queued behind another task or a relaunching block, or lost"
-        if mep:
+        bound = ("past its ceiling, where the node ends it, with no answer yet" if ends_there else
+                 "past its ceiling with no result — queued behind another task or a relaunching block, or lost")
+        if mep or ends_there:
             lost_in = max(h.ceiling_s + warmth._LOST_TASK_GRACE_S - (now - h.submitted_at) for _, h in live)
             bound += f"; with none within ~{int(lost_in)}s it is presumed lost and no longer holds the block"
     held = []
     if live:
         held.append(f"task(s) {', '.join(tid for tid, _ in live)} are still running on {block}")
-        cancelled = [tid for tid, h in live if h.client_cancelled]
+        cancelled = [(tid, h.stop) for tid, h in live if h.client_cancelled]
         if cancelled:
-            held[-1] += f" ({', '.join(cancelled)}: {_CLIENT_CANCELLED})"
+            held[-1] += f" ({', '.join(tid for tid, _ in cancelled)}: {cancelled_words(cancelled[0][1])})"
     if inflight:
         held.append(f"a run_shell or reset_session call is still inside its sync-wait, its command on {block} now"
                     if inflight == 1 else
@@ -225,30 +230,39 @@ def _lost_note(app: AppCtx, *, op: str) -> str:
             "only queued counts as a task of ours still queued there. ")
 
 
+def _ending_now(app: AppCtx, rt: ShapeRuntime | None) -> str:
+    """What ending the compute block now would do to the work on it, for the refusal to end it."""
+    if rt is not None and rt.block.driver is not None:
+        return "Ending the block's job now would end that work part of the way"
+    return ("Releasing the block now would not end that work"
+            + ("" if facility_caps(app).facility_endpoint else " — the endpoint would relaunch a block to run it"))
+
+
 def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] = "stop") -> EndpointStatus | None:
     """`stop_endpoint` (either kind) and a facility-MEP detach REFUSE while our work holds the compute block
     (`_block_work`). On an SSH endpoint releasing the block does not end that work — the endpoint relaunches a block for
     it (fake-cluster chaos `stop_while_running`, 2026-09-05); on a MEP nothing here can end it. Either way, dropping the
-    shape would lose the result and leave the block billing behind a 'down'/'draining'. Callers hold app.lock, so a
+    shape would lose the result and leave the block billing behind a 'down'/'draining'. A block that is one job of
+    hpc-bridge's own ends with everything on it, so there the work is what would be lost. Callers hold app.lock, so a
     dispatch holding it (provisioning, its canary) has been counted before the look. None = nothing holds the block."""
     rt = app.shapes.get(DEFAULT_SHAPE)
+    state, job = block_now(rt)
     if (held := live_work.in_flight_note(app)) is not None:
         return EndpointStatus(
-            status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-            block_job_id=rt.block.job if rt is not None else None, spend_stopped=False,
-            notice=(f"can't {op} yet: {held}. Releasing the block now would not end that work"
-                    + ("" if facility_caps(app).facility_endpoint else
-                       " — the endpoint would relaunch a block to run it") + "."))
+            status="up", block_state=state, endpoint_id=eid, block_job_id=job, spend_stopped=False,
+            notice=f"can't {op} yet: {held}. {_ending_now(app, rt)}.")
     work = _block_work(app, then="stop_endpoint" if op == "stop" else "teardown_endpoint")
     if work is None:
         return None
     what, action = work
-    why = ("" if facility_caps(app).facility_endpoint else
-           ". Releasing the block now would not end that work — the endpoint would relaunch a block to run it and "
-           "spend would continue after a false 'down'")
+    if facility_caps(app).facility_endpoint:
+        why = ""
+    elif rt is not None and rt.block.driver is not None:
+        why = f". {_ending_now(app, rt)}"
+    else:
+        why = f". {_ending_now(app, rt)} and spend would continue after a false 'down'"
     return EndpointStatus(  # "cold" when the shape holding the work was already released under it
-        status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-        block_job_id=rt.block.job if rt is not None else None,
+        status="up", block_state=state, endpoint_id=eid, block_job_id=job,
         spend_stopped=False,  # refused: the block runs on with our work on it
         notice=f"can't {op} yet: {what}{why}. {action}",
     )
@@ -364,7 +378,7 @@ def _standing_block(app: AppCtx, shape: str) -> Literal["warm", "cold", "provisi
     job was seen), `provisioning` while a confirmed one has not answered yet, else `cold`. For an answer that could not
     look (no Globus login stored): never `cold` for a block that may bill."""
     rt = app.shapes.get(shape)
-    if rt is None:
+    if rt is None or rt.block.over() is not None:
         return "cold"
     if rt.block.warm_confirmed_at is not None or rt.block.since is not None or _presumed_up(rt):
         return "warm"
@@ -382,6 +396,8 @@ def _standing_job(rt: ShapeRuntime | None) -> str | None:
     took for released while it may still be up."""
     if rt is None:
         return None
+    if rt.block.driver is not None:
+        return block_now(rt)[1]   # (known from its submit on: before a worker answered, and until the job ended)
     return rt.block.job or (rt.presumed.job if _presumed_up(rt) else None)
 
 

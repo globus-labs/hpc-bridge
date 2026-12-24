@@ -28,6 +28,7 @@ cleared. `ShapeRuntime.switch.terms` / `switch.reap_terms` are `(partition, acco
 **ShapeRuntime's groups (code review 2026-12).** The fields that are set and cleared together are small records, so
 each is reset in one line:
 - `block` (`Block`): the current block's liveness (`warm_confirmed_at`), age (`since`), its job's start as the
+- `block.driver` (`BlockDriver | None`, [[block_runner]]): who runs the block, decided when it was asked for: a node job's ([[counterpart_driver]]), or None for parsl's pilot. `driven` counts the calls on such a block. The node jobs of blocks the session moved on from are the facility's ([[facility_manager]] `leaving`).
   scheduler reports it where the check read one (`scheduler_start`: its age and spend clock count from it), scheduler `job`,
   `last_proof_at`, `clock_stopped_at` and cold-start grace clock (`cold_since`, once `ShapeRuntime.provisioning_since`).
   A reap ([[warmth]] `_mark_reaped`), a rejected submission (`_void_rejected`) and a switch (`_repoint`) set
@@ -105,4 +106,4 @@ next connect (Perlmutter report, left-over local state). A `details=` for the id
 They outlive a stop. A binding change or teardown forgets them ([[warmth]] `_drop_all_shapes`, which also closes the runner).
 
 ## See also
-[[facility_manager]] · [[core]] · [[server]] · [[shapes]] · [[lifecycle]] · [[runner]]
+[[facility_manager]] · [[core]] · [[server]] · [[shapes]] · [[lifecycle]] · [[runner]] · [[block_runner]]

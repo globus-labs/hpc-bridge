@@ -89,6 +89,8 @@ class CanaryResult:
     # ...and the exception parsl's block error names (`block_error`), read from the same full text: what made a block's
     # submission fail when the scheduler never answered (a full home, a submit command that timed out). None: none.
     block_error: str | None = None
+    # `submit` is the scheduler's answer to hpc-bridge's own submit (a node job's): no user endpoint's log holds more.
+    direct: bool = False
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None

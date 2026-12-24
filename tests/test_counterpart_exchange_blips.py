@@ -792,15 +792,19 @@ async def test_on_the_hosted_exchange_a_node_with_no_credential_waits_for_one_an
 
 def test_the_nodes_clock_ticks_until_the_node_stops_and_a_tick_that_raises_ends_it(monkeypatch):
     """`keep_time` is the only thing that ticks a node: every second, whatever its agent is doing."""
+    import types
+
     from hpc_bridge import counterpart
 
     ended: list[float] = []
+    waits: list[float] = []
     monkeypatch.setattr(counterpart.time, "sleep", lambda s: None)
     monkeypatch.setattr(counterpart, "exit_within", ended.append)
 
     class Ticked:
         def __init__(self, raises: bool) -> None:
             self.ticks, self.stopped, self.raises, self.winding = 0, False, raises, None
+            self.cancelled = types.SimpleNamespace(is_set=lambda: False, wait=waits.append)
 
         def tick(self) -> None:
             self.ticks += 1
@@ -814,7 +818,7 @@ def test_the_nodes_clock_ticks_until_the_node_stops_and_a_tick_that_raises_ends_
     ok, bad = Ticked(False), Ticked(True)
     counterpart.keep_time(ok)   # type: ignore[arg-type]
     counterpart.keep_time(bad)   # type: ignore[arg-type]
-    assert (ok.ticks, bad.ticks, bad.stopped) == (3, 1, True)
+    assert (ok.ticks, bad.ticks, bad.stopped) == (3, 1, True) and waits == [1.0] * 3
     assert ended == [counterpart.SHUTDOWN_S] * 2   # and then the process never outlasts its node by more
 
 

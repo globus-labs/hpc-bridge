@@ -827,7 +827,7 @@ class LoginFootprint(BaseModel):
 class BlockFacts(BaseModel):
     """What a block is (batch row sizing): measured from inside it (`source` "measured"), else what the partition or
     the registry says of a node of it. `cpus` are scheduler CPUs (a hardware thread where SMT is on); `memory_gb` the
-    limit, `idle_memory_gb` what the worker pool holds idle; `workers` the pool's (a facility may fix it); `limits` a
+    limit, `idle_memory_gb` what runs the rows holds of it; `workers` the pool's (a facility may fix it); `limits` a
     partition's caps; `candidates` the concurrency each row size gives on one node."""
 
     source: Literal["measured", "partition", "registry", "unknown"]

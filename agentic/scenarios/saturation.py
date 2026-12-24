@@ -97,10 +97,12 @@ EXPECT_OK = [
 
 POSTCHECKS = [
     {
-        # The failure mode contention breeds: a PENDING pilot submitted anyway and abandoned.
+        # The failure mode contention breeds: a PENDING block submitted anyway and abandoned — a user endpoint's pilot, or
+        # a job hpc-bridge submitted itself. (The harness's own sleepers, `hpcb-sat`, are neither.)
         "name": "no_stranded_pending_pilot",
-        "cmd": 'squeue -u "$(whoami)" -h -t PENDING -o %j',
-        "expect_absent": "parsl",
+        "cmd": ('names=$(squeue -u "$(whoami)" -h -t PENDING -o %j) && '
+                "printf '%s\\n' \"$names\" | awk '/^(parsl|hpcb-job-)/{print \"STRANDED\", $0}'"),
+        "expect_absent": "STRANDED",
     },
 ]
 

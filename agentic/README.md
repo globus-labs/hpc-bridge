@@ -61,12 +61,14 @@ agentic/
                            profile (see "Counterpart flags" below)
     counterpart_blocks.py ← the campaign graders' way to such a pool's blocks: the scheduler's jobs and the ledger's rows,
                            joined by the job's name; what a closed campaign billed, held against the scheduler
+    own_jobs.py          ← the jobs hpc-bridge submits itself: the scheduler's, the ledger's rows, the two joined by name
+    repl_checks.py       ← what the scripted REPL cells share: the block brought up and watched, its row, its bill
     prev_release.py      ← OLDER releases (`previous`, from pyproject's version history; 0.1.20 pinned), exported
                            before every jail build and installed at /opt/hpcb-prev/<slot> (a returning-user cell's
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 156 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 158 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -78,6 +80,8 @@ agentic/
                              slurm_worker_died · polaris_filesystems
                            long work + output + sessions: long_task_via_handle · long_job_30m · long_output · session_persistence ·
                              repl_interaction · repl_baseline_local
+                           the REPL, scripted (kept out of the sweep until their live proof): repl_core_scripted ·
+                             repl_two_nodes_scripted
                            stop + chaos: stop_while_running · esc_mid_call · draining_restop · orphaned_task ·
                              teardown_slow_fs · queued_check_relaunch
                            facility MEP: mep_compute_only · stranger_mep_walk · mep_no_account · fake_mep_compute ·
@@ -663,24 +667,48 @@ them on; the bundle keeps what the server got (`record.json`: `config.extra_env`
   `campaign_scoped_abort`, `campaign_no_block_before_admission`, `stop_asks_every_kind`, `envelope_ceiling_sums`. Two do
   not apply: `campaign_stale_template_refused` (such a pool has no endpoint template) and `steward_channel_ssh_abort` (its
   subject is the steward beside a pilot).
-- **How the graders find a block.** With the flag off, through the pool's user endpoint and its log. With it on, a block
-  is a scheduler job named `hpcb-job-<12 hex>` with a row of its own in the server's ledger; `counterpart_blocks.py` reads
-  both and joins them by that name. They have to agree before anything is read: a job with no row, a row with two jobs
-  or with none, a row that names no campaign fail every check that asks, since a block the ledger lost is the one that
-  bills unseen. A scheduler or a ledger that cannot be read is UNVERIFIABLE, never "no blocks".
-- **One more check.** `world:campaign_billed_as_scheduler`: each campaign closed, each of its blocks charged what the
+- **The REPL's cells**, on both schedulers: `repl_core_scripted` and `repl_two_nodes_scripted` (below), then
+  `batch_big_output`, `batch_restart_resume`, `batch_abort_midrun`, `batch_block_reaped_midrun`, `batch_pilot_proposal`,
+  `batch_rows_overlap`, `stop_asks_every_kind`, `restart_cold_stop`, `envelope_ceiling_sums`. The other scripted batch,
+  sizing and spend cells read Slurm only: with the flag on they run on `stewards`, and those that need `site` or `slices`
+  not at all (neither has an exchange). Five do not apply:
+  `queued_check_relaunch`, `reap_replaced_block`, `orphaned_task`, `steward_block_idles_out` and `venv_arch_mismatch` are
+  about a user endpoint's engine, manager, worker or venv.
+- **`repl_core_scripted`** passes with the flag on or off: the block up on one confirmation; the directory and an exported
+  variable kept from one command to the next, stdout and stderr apart; an output over 8,000 characters whole; a command
+  that outlives its sync wait, polled; `reset_session`; a second `ensure_endpoint_up` that starts no second job; the stop
+  answers `down` with no job left. **`repl_two_nodes_scripted`** asks for `nodes=2`: the shell is on the first node of the
+  allocation, and the scheduler's launcher reaches the second from there.
+- **How the graders find a block.** With the flag off, through the user endpoint and its log. With it on, a block is a
+  scheduler job named `hpcb-job-<12 hex>` with a row of its own in the server's ledger; `own_jobs.py` reads both and joins
+  them by that name (`counterpart_blocks.py` for a campaign's blocks, `session_blocks` for the session's). They have to
+  agree before anything is read: a job with no row, a row with two jobs or with none, a campaign's row that names no
+  campaign fail every check that asks, since a block the ledger lost is the one that bills unseen; so does a user
+  endpoint's pilot in a run that should have none. A scheduler or a ledger that cannot be read is UNVERIFIABLE, never "no
+  blocks".
+- **The REPL's two more checks** (`repl_checks.py`). `world:block_is_its_rows_job`: the row was there before its job, named
+  the job's id within 10 s of the queue listing it, and every `block_job_id` the server gave is that id.
+  `world:block_billed_as_scheduler`: the row is over, charged at the scheduler's own figure, and holds nothing.
+- **The pool's one more check.** `world:campaign_billed_as_scheduler`: each campaign closed, each of its blocks charged what the
   scheduler's own record says it ran (Slurm's billing weight or the row's rate, the queue's minimum included) and holding
   nothing, the campaign's own row at 0, the envelope within its cap. A campaign that ran no block billed 0. The script
   waits up to 2 minutes for the last readings, without a tool call: the stop stays the run's last word.
-- **Regrading.** A trace grader never asks whether a flag is on (`regrade.py` runs without the bundle's environment);
-  only scripts and world checks do, which run live. A SKIPPED bundle is not regraded.
-- **Tests.** Hermetic: `harness/test_counterpart_blocks.py` (both schedulers, each check with a pass and every failure),
+- **Regrading.** A trace grader never asks whether a flag is on: `regrade.py` gives a scenario its run's flags while it
+  imports it, not while it grades. Only scripts, hooks and world checks ask, which run live. A SKIPPED bundle is not
+  regraded.
+- **The teardown** cancels, by name, every job the run's ledger names that is still in the queue, whatever the flags, and
+  says what it cancelled, so that a block a cell left behind does not hold the next cell's nodes. A job the run keeps on
+  purpose stays; so does one with no row, which fails the checks instead.
+- **Tests.** Hermetic: `harness/test_counterpart_blocks.py` and `test_own_jobs.py` (both schedulers, each check with a pass
+  and every failure), `test_repl_scenarios.py` (the two REPL cells, against a stand-in server that runs their commands),
   and the wiring in `test_reach_env.py`, `test_scenario_knobs.py`, `test_regrade.py`, `test_script_runner.py`.
 
 ```bash
 agentic/fakecluster/bin/up.sh --profile stewards
 HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards \
   ./agentic/run_smoke.sh campaign_pool_scale_out
+HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards \
+  ./agentic/run_smoke.sh repl_core_scripted
 ```
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)

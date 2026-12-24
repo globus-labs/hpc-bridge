@@ -22,6 +22,7 @@ from .facility.base import Facility, meta_of
 from .lifecycle import EndpointState
 
 if TYPE_CHECKING:
+    from .block_runner import BlockDriver
     from .catalog.entry import CatalogEntry
     from .context import (
         EarlierView,
@@ -229,6 +230,11 @@ class FacilityContext:
     # Serializes this facility's provision / runner-swap / teardown, so concurrent tool calls can't race its state.
     # One lock per facility: a call on one never waits for another's bring-up.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The drivers of the blocks that a switch of terms, or a batch's next block, let go of, whose jobs hpc-bridge ends
+    # itself: until the scheduler lists them no more (counterpart_driver.end_switched). `ending`: held by the one that
+    # is at it, never under `lock`.
+    leaving: list[BlockDriver] = field(default_factory=list)
+    ending: asyncio.Lock = field(default_factory=asyncio.Lock)
     # every block derived from a batch's rows whose terms an answer of THIS process quoted (`block_terms.quote_key`:
     # the facility, endpoint, partition, account and size): a yes starts a derived block only when it is one of them — a
     # new sized batch's (review round 2) and a resumed one's (round 1): one call had started a block no answer had

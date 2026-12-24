@@ -5,6 +5,10 @@ scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_big_output
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_big_output
+
 THE SCRIPT: connect, confirm one block, run_batch 3 rows; row 1 prints 12 MB of `x` then a last line, the others one
 line; collect and stop.
 
@@ -23,6 +27,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch phase 1: a row printing 12 MB comes back capped with a tail and a pointer, never MaxResultSizeExceeded"
 TAGS = ["fake", "batch", "output", "scripted"]

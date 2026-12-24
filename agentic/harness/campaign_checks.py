@@ -158,7 +158,8 @@ async def envelope_for(ops, pools: list[dict], envelope: dict) -> dict:
         if bc.unknown_tool(r) or r.get("phase") != "needs_confirmation":
             return dict(envelope)
         worst += float((r.get("terms") or {}).get("worst_case") or 0.0)
-        held = max(held, float((r.get("envelope") or {}).get("committed") or 0.0))
+        env = r.get("envelope") or {}     # `spent` too: the ended jobs of earlier cells on this cluster count here
+        held = max(held, float(env.get("spent") or 0.0) + float(env.get("committed") or 0.0))
     cap = round((held + worst) * ENVELOPE_MARGIN + 0.005, 2)
     ops.say(f"the envelope for {len(pools)} pool(s): cap {cap} (held {held:g}, worst cases {worst:g})")
     return {**envelope, "cap": cap}

@@ -260,6 +260,77 @@ def test_two_servers_blocks_at_once_never_pass_the_ceiling_together(tmp_path):
     assert len(got) == 3, got                                             # 3 × 4 fits under 13 beside the rest's 0.1s
 
 
+def _a_job_of_an_earlier_server(tmp_path):
+    """(the ledger, what a yes on its terms reserves): one server's block with its job, in a budget of its own."""
+    led = Ledger.open(tmp_path)
+
+    def reserve(i: int) -> str:
+        env, row = f"env-{i:012x}", f"job-{i:012x}"
+        led.add_envelope(env, facility="f", account="a", unit="billing units", cap=0.1, deadline=4e9,
+                         approved_by=f"s{i}", owner=Owner.here(), accounts=["a"], opened_for="block")
+        led.reserve_job(env, row, session=f"s{i}", worst_case=4.0, account="a", source="pool_block", raise_cap=True)
+        return row
+
+    led.update_job(reserve(0), state="running", native_id="77", mailbox="mbx", sched_state="RUNNING", charged=1.5,
+                   committed=2.5, limit_s=3600, script_hash="abc", live_seen_at=5.0)
+    return led, reserve
+
+
+@pytest.mark.parametrize("wrong", ["none", "no-row", "no-earlier", "over", "no-job", "taken", "started", "same"])
+def test_a_job_moves_to_a_new_row_whole_or_not_at_all(tmp_path, wrong):
+    """What is known of the job, and what it may still bill, is on the new row, and the old one and its budget hold
+    nothing. Where either row is not there or not fit for it, nothing at all is written."""
+    led, reserve = _a_job_of_an_earlier_server(tmp_path)
+    old, new = "job-000000000000", reserve(1)
+    if wrong == "over":
+        led.update_job(old, state="ended")
+    elif wrong == "no-job":
+        led.update_job(old, native_id=None)
+    elif wrong == "taken":
+        led.drop_reservation(new, reason="given up")
+    elif wrong == "started":
+        led.update_job(new, state="queued", native_id="78")
+
+    def all_rows():
+        return [[tuple(r) for r in led._con.execute(f"select * from {t} order by id")] for t in ("job", "envelope")]
+
+    before = all_rows()
+    moved = led.take_over_job("job-ffffffffffff" if wrong == "no-earlier" else old,
+                              {"no-row": "no-row-1", "same": old}.get(wrong, new), reason="counted on the new one")
+    assert moved is (wrong == "none")
+    if not moved:
+        assert all_rows() == before
+        return
+    was, now = led.job(old), led.job(new)
+    assert (was["state"], was["reason"], led.envelope("env-000000000000")["state"]) == (
+        "refused", "counted on the new one", "closed")
+    assert [now[k] for k in ("state", "native_id", "mailbox", "charged", "committed", "limit_s", "envelope_id")] == [
+        "running", "77", "mbx", 1.5, 2.5, 3600, "env-000000000001"]
+    assert not led.take_over_job(old, reserve(2), reason="again")
+
+
+def test_of_servers_taking_one_job_over_at_once_one_gets_it(tmp_path):
+    led, reserve = _a_job_of_an_earlier_server(tmp_path)
+    rows = [reserve(i) for i in range(1, 9)]
+    got, start = [], threading.Barrier(8)
+
+    def take(row: str) -> None:
+        mine = Ledger.open(tmp_path)
+        start.wait()
+        try:
+            if mine.take_over_job("job-000000000000", row, reason=f"counted on {row}"):
+                got.append(row)
+        finally:
+            mine.close()
+
+    threads = [threading.Thread(target=take, args=(r,)) for r in rows]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(got) == 1 and [r for r in rows if led.job(r)["native_id"] == "77"] == got, got
+
+
 async def test_a_block_the_scheduler_refuses_takes_back_what_its_yes_added(world):  # noqa: F811
     """Nothing bills, so its hold and what its yes added go — as the real rejection leaves them."""
     app = world.app

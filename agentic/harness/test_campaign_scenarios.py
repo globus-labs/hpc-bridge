@@ -494,7 +494,8 @@ class _Held(_Build):
     """The build's envelope rule: the first open proposes (cap = what is held + this pool's worst case); the yes opens
     the envelope at the cap the call names (else the proposal's); a later pool opens only if it still fits."""
 
-    HELD, WORST = 0.98, 5.0
+    SPENT, COMMITTED, WORST = 2.0, 0.98, 5.0     # what ended jobs were charged counts as held too
+    HELD = SPENT + COMMITTED
 
     def __init__(self):
         super().__init__()
@@ -506,7 +507,7 @@ class _Held(_Build):
             proposed = float(env.get("cap") or self.HELD + self.WORST)
             if a.get("confirm_spend") is not True:
                 return {**_ask(1), "terms": _terms(1, worst_case=self.WORST),
-                        "envelope": {"cap": proposed, "committed": self.HELD}}
+                        "envelope": {"cap": proposed, "spent": self.SPENT, "committed": self.COMMITTED}}
             self.cap = proposed
         if self.HELD + self.WORST * (len(self.camps) + 1) > self.cap + 1e-9:
             return {"phase": "needs_confirmation", "reason": "envelope_exhausted", "terms": _terms(1, worst_case=5.0)}

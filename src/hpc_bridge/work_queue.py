@@ -46,6 +46,7 @@ from typing import Any, Literal, cast
 from . import (
     backends,
     block_terms,
+    counterpart_driver,
     elsewhere,
     governance,
     ledger_session,
@@ -865,7 +866,7 @@ async def run_batch(app: AppCtx, *, ensure_up: block_terms.EnsureUp, command: st
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,
-                  env=env_record)
+                  env=env_record, backend=backends.kind_of(block))
     if known.job:   # what its first check saw, on the record (a restart's presumption counts from it)
         led.add_block_seen(bid, known.job)
     q = app.batches[bid] = Queue(bid, block)
@@ -1204,14 +1205,17 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
             q.loop.cancel()
             q.loop = None
     led.update_batch(bid, state="admitting", pause_reason=None, uec_hash=h, endpoint_id=app.state.endpoint_id,
-                     cancel_requested=None, needs_yes=None)
+                     cancel_requested=None, needs_yes=None, backend=backends.kind_of(block))
     led.event(bid, "batch.resume", {"by": str(owner)})
     ledger_session.journal({"event": "batch.resume", "batch_id": bid})
     wall = float(led.batch(bid)["task_walltime_s"])
     left = q.backend.facts().left_s
     if confirm_spend and left is not None and not row_engine.admit_ok(left, wall):
         q.next_block = True   # the block in front cannot take a row: the yes is for the next one
-        receipt = await _maybe_switch(app, q)
+        try:
+            receipt = await _maybe_switch(app, q)
+        finally:   # a call dropped in there may have moved the batch on: it goes on by itself
+            _start_loop(app, q)
         if receipt is not None:
             st = receipt
     async with app.lock:
@@ -3100,7 +3104,7 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
         text += q.held_by
     if q is not None and q.waiting and phase == "admitting" and c.get("backlog", 0) and not q.held_by:
         text += f" Not admitting now: {q.waiting}."
-    text += _home_warning(b.get("results_dir"))
+    text += _home_warning(b.get("results_dir")) + counterpart_driver.leaving_note(app)
     return {"phase": phase, "reason": reason, "notice": text, "chunk": int(b.get("chunk") or 1),
             "capacity": int(b["capacity"] or 1), "sizing": _sizing_of(app, q, b), "proposal": _proposal_of(b),
             "owner": owner, "env": env_mod.info_of_record(app, rec)}

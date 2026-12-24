@@ -84,11 +84,15 @@ _CANCELLED_HEAD = "the command of a call the client cancelled"
 
 
 def cancelled_words(stop: str | None) -> str:
-    """Where a client-cancelled task came from, and what became of it: on a billed block it runs on (`stop` None:
-    cancelling a call does not stop its command); on the login shape hpc-bridge stops it (`TaskHandle.stop`, the pilot
-    of 2026-12-16), said as far as its stop has told."""
+    """Where a client-cancelled task came from, and what became of it: on a Parsl block it runs on (`stop` None:
+    cancelling a call does not stop its command); on a block that is a job of hpc-bridge's own it is ended ("block");
+    on the login shape hpc-bridge stops it (`TaskHandle.stop`, the pilot of 2026-12-16), said as far as its stop has
+    told."""
     if stop is None:
         return _CLIENT_CANCELLED
+    if stop == "block":
+        return (f"{_CANCELLED_HEAD} — hpc-bridge ends it on its node with the call (TERM, then KILL for what ignores "
+                "it); the block stays up")
     if stop == "sending":
         return f"{_CANCELLED_HEAD} — a login-node command stops with its call: hpc-bridge is stopping it"
     if stop == "stopped":
@@ -190,12 +194,23 @@ def _running_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, client_canc
     )
 
 def _past_ceiling_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, shape: str, session_id: str,
-                          facility_mep: bool, lost_in: float, block_state: BlockState = "warm") -> ShellOutcome:
+                          facility_mep: bool, lost_in: float, block_state: BlockState = "warm",
+                          own_job: bool = False) -> ShellOutcome:
     """A task still pending past its ceiling, counted from its submit. Its ceiling runs from when it STARTS, so it may
     only be queued (behind another task, or a relaunching block) — or lost. Still `running`: keep polling, or abandon
     it, which depends on what it holds. A free login-shape task does not hold the stop, only its session and the login
     worker. A compute task holds the SSH stop (teardown abandons it). On a facility endpoint, `lost_in` seconds on, a
-    compute task is presumed lost and no longer holds stop or the detach (warmth._overdue)."""
+    compute task is presumed lost and no longer holds stop or the detach (warmth._overdue). `own_job`: its block is a
+    scheduler job of hpc-bridge's own, whose node ends a command at the ceiling."""
+    if own_job:
+        held = (f"stop_endpoint waits for it for another ~{int(lost_in)}s" if lost_in > 0 else
+                "stop_endpoint no longer waits for it")
+        return ShellOutcome(
+            phase="running", block_state=block_state, task_id=task_id,
+            notice=(f"task {task_id!r} has no result past its ~{int(ceiling_s)}s ceiling. The node ends a command "
+                    "there, so its answer is late: hpc-bridge asks the node for it again, and once the block's job "
+                    f"has ended it reads what the command left. Keep polling; {held}."),
+        )
     if shape != "compute":
         abandon = (f"On the free {shape} shape it does not hold stop_endpoint, but it holds its session "
                    f"({session_id!r}) and, while it runs or waits, the {shape} worker: the next {shape} command (and "
@@ -217,12 +232,32 @@ def _past_ceiling_outcome(app: AppCtx, task_id: str, ceiling_s: float, *, shape:
                 f"block still reads running. {abandon}."),
     )
 
-def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: float) -> ShellOutcome:
+def _looking_for_result_outcome(task_id: str, why: str) -> ShellOutcome:
+    """A command whose block's job has ended (`why`) before its answer came: what it left at the facility is looked for,
+    and until a look has worked it is not said lost."""
+    return ShellOutcome(
+        phase="running", block_state="cold", task_id=task_id,
+        notice=(f"the block task {task_id!r} ran on has ended: {why}. Nothing of the command runs or bills any more. "
+                "hpc-bridge is looking for the result it may have left at the facility: poll_task it again."),
+    )
+
+def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: float, *,
+                            own_job: bool = False) -> ShellOutcome:
     """The call's block was released while it waited — by a teardown (its release step) or a re-bind; a stop looks
     under the lock first and refuses. Nothing is noted on the dropped shape (rebuilding it would revive an unconfirmed
     runtime), and the block it went to reads "cold". `out` is what the dispatch got: a result (it stays a real result,
     on a block now gone), a `running` handle for a sent task still tracked (its endpoint is bound again or still), or
-    None for a command still running that nothing here can track (its endpoint is no longer the bound one)."""
+    None for a command still running that nothing here can track (its endpoint is no longer the bound one). `own_job`:
+    the block was a scheduler job of hpc-bridge's own, which nothing relaunches."""
+    if out is None and own_job:
+        return ShellOutcome(
+            phase="failed", block_state="cold", exit_code=None,
+            notice=("this command was still running when the endpoint it was sent to stopped being the bound one "
+                    "(teardown_endpoint or connect_facility ran while the call waited), so its result can no longer "
+                    "be retrieved here (no task_id was kept). A teardown ends the block's job, and the command with "
+                    "it; after a re-connect elsewhere it runs on until it ends, reaches its "
+                    f"~{int(ceiling_s)}s ceiling, or the job ends. Tell the user; do not assume spend has stopped."),
+        )
     if out is None:
         return ShellOutcome(
             phase="failed", block_state="cold", exit_code=None,
@@ -233,13 +268,17 @@ def _released_under_outcome(app: AppCtx, out: ShellOutcome | None, ceiling_s: fl
                     "ceiling. Tell the user; do not assume spend has stopped."),
         )
     out.block_state = "cold"
-    if out.phase == "running":
+    if out.phase == "running" and own_job:
+        note = ("its block was let go of while this call waited, by a teardown or a re-connect to the same endpoint; "
+                "the command stays tracked until it ends or a teardown abandons it")
+    elif out.phase == "running":
         note = ("its block was released while this call waited, by a teardown or a re-connect to the same endpoint; "
                 "the command had already been sent, so it stays tracked until it ends or a teardown abandons it, and "
                 "the endpoint may relaunch a block to run it meanwhile, which bills")
     else:
-        note = ("its block was released while this call waited, by a teardown or re-connect: the next command starts "
-                "on a new block (a billed one asks for spend again)")
+        by = "a stop, a teardown or a re-connect" if own_job else "a teardown or re-connect"
+        note = (f"its block was released while this call waited, by {by}: the next command starts on a new block (a "
+                "billed one asks for spend again)")
     out.notice = f"{out.notice} ({note})" if out.notice else f"{note}."
     return out
 

@@ -88,6 +88,7 @@ SOCK_READ_S = 60.0       # an exchange stream silent this long is dead (the host
 
 # ---- the swarm role's ----
 GRACE_S = 120.0           # between the TERM of a wind-down and the kill
+CANCEL_GRACE_S = 6.0      # …where its job was cancelled: PBS kills this program 10 s after its SIGTERM (kill_delay)
 TAIL_CHARS = 8000         # a command's output is returned cut to its last this many characters
 POLL_MAX_S = 60.0         # one poll's wait, at most
 SCAN_S = 3.0              # one /proc scan, at most: an environ read can block behind a process in D state (Aurora S1)
@@ -128,6 +129,7 @@ ENDING_RESEND_S = 15.0     # an `ending`: inside the scheduler's KillWait (A2: i
 TWICE_GAP_S = 1.0          # a `started`, `exit` or `ending` goes twice, this far apart: a cut read loses at most one
 SCRIPT_EXITED_S = 20.0     # once the job script has exited (PDEATHSIG), it is gone within this
 SHUTDOWN_S = 20.0          # once it ends (an exit or an ending sent), its own shutdown is bounded by this
+CANCELLED_EXIT_S = 2.0     # …and a cancelled job's node's by this: whoever cancelled it waits for the job to be gone
 CALL_S = 10.0              # each call it makes on the exchange is bounded by this (#344)
 REGISTER_S = 60.0          # a registration is bounded by this (#345)
 REGISTER_TRIES = 3         # ... and tried this many times when the exchange cannot be reached (#345)
@@ -346,6 +348,7 @@ class Node:
         self._looked = self.began      # when `_idle` last counted what the commands detached
         self.stopped = False
         self.winding: tuple[str, float] | None = None   # (why, when the TERM went out)
+        self.cancelled = threading.Event()   # its job was: a SIGTERM reached this process (`end_when_cancelled`)
         self.started_late = self.last_heard >= self.deadline   # it came up past the swarm's deadline
         self.commands: dict[str, _Command] = {}
         self.requests: dict[str, str] = {}
@@ -774,7 +777,7 @@ class Node:
             self.winding = (why, now)
             self._signal(signal.SIGTERM)
             return signal.SIGTERM
-        if now - self.winding[1] >= self.grace_s:
+        if now - self.winding[1] >= (CANCEL_GRACE_S if self.winding[0] == "cancelled" else self.grace_s):
             return self._stop()
         return None
 
@@ -818,11 +821,27 @@ class Node:
                 self._busy_at = max(self._busy_at, t)
         return t - self._busy_at >= self.idle_s
 
+    def _cleared(self) -> bool:
+        """Whether nothing of a cancelled job's commands is left, what they detached counted with them: `timeout` and
+        `set -m` make a process group of their own, which outlives the shell this node started. The job's end waits for
+        this process, so it does not sit out a grace that nothing uses. Never with the lock held."""
+        if self.winding is None or self.winding[0] != "cancelled":
+            return False
+        try:
+            return self.work() == (0, 0)
+        except RuntimeError:   # no thread to be had for the look
+            return False
+
+    def _ends_for(self) -> str | None:
+        """What this node winds down for. A cancel from its signal on, which the scheduler may send to the commands too:
+        one of them can end, and be asked about, before the clock's next tick."""
+        return "cancelled" if self.cancelled.is_set() else self.winding[0] if self.winding is not None else None
+
     def tick(self, now: float | None = None) -> None:
         t = self.clock() if now is None else now
-        idle = self._idle(t)
+        idle, cleared = self._idle(t), self._cleared()
         with self._lock:
-            sig = self._tick(t, idle)
+            sig = self._stop() if cleared else self._tick(t, idle)
         if sig is not None:
             self._signal_marked(sig)
 
@@ -831,6 +850,9 @@ class Node:
             return None
         if self.started_late:
             return self._stop()
+        if self.cancelled.is_set() and (self.winding is None or self.winding[0] != "cancelled"):
+            self.winding = None   # whatever it was winding down for: there is no time for that grace
+            return self._wind_down("cancelled", t)
         if self.winding is not None:
             return self._wind_down(self.winding[0], t)
         if t >= self.deadline:
@@ -859,7 +881,7 @@ class Node:
             del sessions[k]
         return {"node": self.node, "host": self.host, "lead": self.lead, "swarm": self.swarm_id,
                 "lease_left_s": round(self.last_heard + self.dead_man_s - now, 3),
-                "sessions": sessions, "stopped": self.stopped, "winding": self.winding[0] if self.winding else None,
+                "sessions": sessions, "stopped": self.stopped, "winding": self._ends_for(),
                 **({"sessions_left_out": len(over)} if over else {}), **({} if self.shell else {"shell": False})}
 
     def act(self, action: Any, args: Any) -> dict[str, Any]:
@@ -3327,6 +3349,19 @@ def catch_hangups() -> None:
         signal.signal(sig, _caught)
 
 
+def end_when_cancelled(node: Node) -> None:
+    """A SIGTERM to this process says that its job is being ended (a cancel, the walltime, a preemption). Its commands
+    are told, then killed, before it ends (`Node.cancelled`): each has a session of its own, so a scheduler that does
+    not track the job's processes by a cgroup (PBS without its cgroup hook) signals this process and never them, and
+    they would run on, on a node that is no longer the job's. Later SIGTERMs say nothing new, and one handled inside
+    the first one's `set()` would wait for ever for the lock that this very thread holds."""
+    def told(_signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, _caught)
+        node.cancelled.set()
+
+    signal.signal(signal.SIGTERM, told)
+
+
 def keep_time(node: Node) -> None:
     """The node's clock: `Node.tick` every second until it stops. One, in a thread of its own for the process's life,
     so its deadline and its dead-man switch run on whatever its agent is doing: registering, up, or waiting for a newer
@@ -3337,13 +3372,17 @@ def keep_time(node: Node) -> None:
     try:
         while not node.stopped:
             node.tick()
-            time.sleep(1.0)
+            if node.cancelled.is_set():
+                time.sleep(1.0)
+            else:
+                node.cancelled.wait(1.0)   # a cancel is acted on at once
     except Exception as exc:  # noqa: BLE001 - said, and the node ends
         log.warning("the node's clock failed (%s): the node ends", why(exc))
         node.stop_now()
     finally:
-        exit_within(SHUTDOWN_S)
-        if node.winding is not None and node.winding[0] == "idle":
+        why_it_ends = node.winding[0] if node.winding is not None else None
+        exit_within(CANCELLED_EXIT_S if why_it_ends == "cancelled" else SHUTDOWN_S)
+        if why_it_ends == "idle":
             cancel_if_left(node.scheduler, node.native)
             node._record()
 
@@ -3419,10 +3458,10 @@ async def _swarm_main(cfg: dict[str, Any], node: Node, watch: CredentialWatch, n
 
 
 def run_swarm(argv: list[str]) -> None:   # pragma: no cover
-    """The swarm role: its signals (`catch_hangups`), its settings (`parse_args`), its `Node` with its clock
-    (`keep_time`), and its agent (`_swarm_main`), run as `hpcb-<swarm>-<node>`. Neither an exchange outage nor a
-    refused credential shorter than its dead-man time ends it (D19). The process ends after its clock has: what the
-    commands detached is killed by then, or SHUTDOWN_S is up."""
+    """The swarm role: its signals (`catch_hangups`, `end_when_cancelled`), its settings (`parse_args`), its `Node` with
+    its clock (`keep_time`), and its agent (`_swarm_main`), run as `hpcb-<swarm>-<node>`. Neither an exchange outage
+    nor a refused credential shorter than its dead-man time ends it (D19). The process ends after its clock has: what
+    the commands detached is killed by then, or SHUTDOWN_S is up."""
     import socket
 
     from academy.exchange.cloud.client import DEFAULT_EXCHANGE_URL
@@ -3432,6 +3471,7 @@ def run_swarm(argv: list[str]) -> None:   # pragma: no cover
     cfg = read_config()
     node = Node(**kw, host=socket.gethostname(), proxy=cfg.get("proxy"))
     node.telemetry_s = telemetry_period(cfg)   # the telemetry role's period (none: no samples, looked at again)
+    end_when_cancelled(node)
     watch = CredentialWatch(credential_path(), {})
     guard_listen(reopen=True)
     clock = threading.Thread(target=keep_time, args=(node,), name="keep_time", daemon=True)

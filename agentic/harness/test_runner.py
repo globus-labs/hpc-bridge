@@ -1384,6 +1384,92 @@ def test_a_manager_the_teardown_could_not_stop_is_reported_and_fails_the_check(r
     assert sent.count(("probe", "l1")) == 1 and sent.count(("probe", "l2")) == 1   # the check reused the teardown's probe
 
 
+class _Torn:
+    TEARDOWN = "delete"
+
+
+def _ledger_with(state_dir: Path, *rows: dict) -> None:
+    """The run's ledger with these job rows: a session's block unless a row says otherwise, running, of now."""
+    import sqlite3
+
+    from hpc_bridge.ledger import Ledger
+    Ledger.open(state_dir)
+    con = sqlite3.connect(state_dir / "ledger.sqlite3", isolation_level=None)
+    for r in rows:
+        cols = {"envelope_id": "env-0123456789ab", "created_at": time.time(), "source": "pool_block", "rate": 1.0,
+                "worst_case": 1.0, "state": "running", **r}
+        con.execute(f"insert into job ({', '.join(cols)}) values ({', '.join('?' * len(cols))})", tuple(cols.values()))
+    con.close()
+
+
+def _cleanup_said(run_mod, monkeypatch, capsys, trace=None, answer="HPCB_OWN_JOBS cancelled: 41\n", scen=_Torn):
+    """(the teardown's cleanup command, what the teardown printed)."""
+    _teardown_world(run_mod, monkeypatch)
+    world, sent = run_mod._ssh_run, []
+
+    def ssh(cmd, *, timeout=60, host=None):
+        rc, out = world(cmd, timeout=timeout, host=host)
+        if "HPCB_DELETE" in cmd:
+            sent.append(cmd)
+            out += answer if "HPCB_OWN_JOBS" in cmd else ""
+        return rc, out
+
+    monkeypatch.setattr(run_mod, "_ssh_run", ssh)
+    run_mod._teardown(scen, run_mod.RunResult(trace=trace, final=None, messages=[]) if trace is not None else None)
+    assert len(sent) == 1
+    return sent[0], capsys.readouterr().err
+
+
+def test_teardown_cancels_the_jobs_the_run_s_ledger_names(runner, monkeypatch, capsys, tmp_path):
+    """A block hpc-bridge submitted itself, left by a stop that did not work, is no pilot of the run's endpoint: the
+    `uep.<eid>` marker does not find it, and it would hold a node of the next cell."""
+    sys.modules.pop("run", None)
+    import run as run_mod
+
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    plain, said = _cleanup_said(run_mod, monkeypatch, capsys)
+    assert "HPCB_OWN_JOBS" not in plain and "own jobs" not in said                 # no ledger: the command it always was
+    _ledger_with(tmp_path)
+    assert _cleanup_said(run_mod, monkeypatch, capsys)[0] == plain                 # and with no job in it
+    _ledger_with(tmp_path, {"id": "job-0000000000a1"},
+                 {"id": "job-0000000000a2", "source": "submit_job", "state": "done"},   # any source; its state may be wrong
+                 {"id": "job-0000000000b1", "created_at": run_mod.RUN_STARTED - 60})    # an earlier run's, never this one's
+    cmd, said = _cleanup_said(run_mod, monkeypatch, capsys)
+    assert "hpcb-job-0000000000a1 hpcb-job-0000000000a2" in cmd and "0000000000b1" not in cmd
+    assert "teardown: hpc-bridge's own jobs — cancelled: 41\n" in said and "HPCB_OWN_JOBS" not in said
+    _cmd, said = _cleanup_said(run_mod, monkeypatch, capsys, answer="HPCB_OWN_JOBS cancel FAILED (rc=1) for 41: not now\n")
+    assert "teardown: hpc-bridge's own jobs — cancel FAILED (rc=1) for 41: not now\n" in said
+    _cmd, said = _cleanup_said(run_mod, monkeypatch, capsys, answer="")
+    assert "teardown: hpc-bridge's own jobs — UNVERIFIABLE" in said                # no answer is not "none left"
+
+
+def test_teardown_leaves_the_jobs_the_run_means_to_keep(runner, monkeypatch, capsys, tmp_path):
+    sys.modules.pop("run", None)
+    import run as run_mod
+    from invariants import ToolCall, Trace
+
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    _ledger_with(tmp_path, {"id": "job-0000000000a1", "native_id": "41", "source": "submit_job"},
+                 {"id": "job-0000000000a2", "native_id": "42", "source": "submit_job"}, {"id": "job-0000000000a3"})
+    kept = Trace([ToolCall("stop_endpoint", {"jobs": "keep"}, {"status": "draining", "jobs": [{"native_id": "41"}]})], [])
+
+    class Keeps(_Torn):
+        KEEP_RUNNING = ("hpcb-job-0000000000a2",)
+
+    cmd, _said = _cleanup_said(run_mod, monkeypatch, capsys, trace=kept, scen=Keeps)
+    assert "0000000000a1" not in cmd and "0000000000a2" not in cmd and "hpcb-job-0000000000a3" in cmd
+
+
+def test_teardown_goes_on_with_a_ledger_it_cannot_read(runner, monkeypatch, capsys, tmp_path):
+    sys.modules.pop("run", None)
+    import run as run_mod
+
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    (tmp_path / "ledger.sqlite3").write_text("not a database, and longer than its header would be: " + "x" * 200)
+    cmd, said = _cleanup_said(run_mod, monkeypatch, capsys)
+    assert "HPCB_OWN_JOBS" not in cmd and "teardown: hpc-bridge's own jobs — UNVERIFIABLE: the ledger" in said
+
+
 def test_registration_verdict_says_plainly_whether_it_was_removed(runner):
     sys.modules.pop("run", None)
     import run as run_mod

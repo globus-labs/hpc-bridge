@@ -222,8 +222,15 @@ def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: 
     parts = []
     if left is not None and left.up:
         job = f" (job {left.job})" if left.job else ""
+        parsl = " (min_blocks=0)" if left.name is None else ""
         parts.append(f"the compute block this session had up{job} idle-releases {_idle_window_text(app)} after its "
-                     f"last task (min_blocks=0){_skipped_end(app)}")
+                     f"last task{parsl}{_skipped_end(app)}")
+    elif left is not None and left.name is not None and left.job:
+        parts.append(f"the compute block this session asked for (job {left.job}) was not up yet at the last look: it "
+                     "bills from when the scheduler starts it")
+    elif left is not None and left.name is not None:
+        parts.append(f"no answer came to the submit of the compute block this session asked for: its job, {left.name}, "
+                     "may be queued, and may bill")
     if left is not None and left.pilots is not None:
         parts += _pilots_left_words(left.pilots)
     if left is not None and left.held is not None:   # #212: the hold ends with this connect, the job it was for may not

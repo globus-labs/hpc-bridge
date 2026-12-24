@@ -27,6 +27,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from typing import cast
 
 from . import (
     binding,
@@ -1060,6 +1061,8 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     if ssh_left is not None and old_eid is not None:  # until a confirmation or a stop there (warmth, server)
         app.ssh_left[old_eid] = ssh_left
     _drop_all_shapes(app, bank=True)  # the old endpoint's runners and handles are gone
+    if old_eid is not None:           # …and a block of ours left there is one the next question names: read afresh
+        app.earlier.pop(old_eid, None)
     spend_view.write_clocks(app)      # …and its block's row says how far it is counted, before the figure is read
     bill = spend_view.session_bill(app)
     spent = bill.words() if any(bill.amounts.values()) else ""
@@ -1579,7 +1582,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
     import shlex
 
     from .discovery import _probe_script, parse_probe
-    from .runner import STREAM_UNKNOWN, _transient_dispatch_failure
+    from .runner import STREAM_UNKNOWN, GlobusRunner, _transient_dispatch_failure
     from .shapes import plain_login_config
 
     found = await _online_for_host(app, facility, host)
@@ -1590,7 +1593,7 @@ async def _probe_through_endpoint(app: AppCtx, facility: str, host: str
         return why
     t0 = _monotonic()
     deadline = t0 + _REATTACH_WAIT_S
-    runner = app.runner_factory(eid, user_endpoint_config=plain_login_config())
+    runner = cast(GlobusRunner, app.runner_factory(eid, user_endpoint_config=plain_login_config()))
     try:
         backoff, busy, silent = _REATTACH_BACKOFF_S, "", False
         while True:

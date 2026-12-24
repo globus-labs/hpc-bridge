@@ -269,6 +269,22 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     c.execute("update envelope set cap = ? where id = ?", (cap - (added - kept), r["envelope_id"]))
 
 
+def _refuse(c: sqlite3.Connection, r: Mapping[str, Any], reason: str) -> None:
+    """Inside the caller's transaction: row `r` holds nothing any more, and what its yes added to the cap goes with it.
+    A block budget (`opened_for`) left with nothing in it is closed."""
+    c.execute("update job set state = 'refused', reason = ?, cap_added = null where id = ?", (reason, r["id"]))
+    _count_blocks(c, r["id"])
+    e = c.execute("select * from envelope where id = ?", (r["envelope_id"],)).fetchone()
+    if e is None:
+        return
+    if r["cap_added"]:
+        c.execute("update envelope set cap = ? where id = ?", (float(e["cap"]) - float(r["cap_added"]), e["id"]))
+    others = c.execute("select 1 from job where envelope_id = ? and state != 'refused'", (e["id"],)).fetchone()
+    if e["opened_for"] == "block" and others is None:
+        c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ?",
+                  (time.time(), reason, e["id"]))
+
+
 def _count_blocks(c: sqlite3.Connection, job_id: str) -> None:
     """Inside the caller's transaction, after job row `job_id` changed: where that row is a campaign pool's block, its
     campaign's reservation is told what the blocks hold now (`blocks_held`), so the two together always hold the larger
@@ -937,7 +953,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                             ("env", "text"),
                             # batch phase 3a: the campaign whose pool the batch's rows run in (None: the session's
                             # block)
-                            ("campaign_id", "text")],
+                            ("campaign_id", "text"),
+                            # what runs the rows of a batch outside a campaign (`backends.for_batch`; None: the
+                            # session's block behind Globus Compute)
+                            ("backend", "text")],
                   "task": [("sent_job", "text"), ("sent_uec", "text"), ("unknown_since", "real"), ("unheld", "text"),
                            ("req_cores", "integer"), ("req_memory_mb", "integer"), ("req_gpus", "integer"),
                            ("peak_rss_kb", "integer"), ("cpu_s", "real"), ("wall_s", "real"), ("nproc", "integer"),
@@ -1058,7 +1077,12 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # (#212) why the request's job may be queued though its check failed — its submit command exited 0,
                   # printed a job receipt or timed out (runner.queued_cause): a later server names it, never reuses it
                   # its nodes (nodes_per_block): what it bills an hour while held (the node telemetry page)
-                  "block": [("owner_ns", "text"), ("owner_machine", "text"), ("held", "text"), ("nodes", "integer")]}
+                  "block": [("owner_ns", "text"), ("owner_machine", "text"), ("held", "text"), ("nodes", "integer"),
+                            # the `job` row of a block that is a node job (none: a pilot of the endpoint's)
+                            ("row", "text")],
+                  # the `job` row of the block a command went to, where that is a node job, and the node's own name for
+                  # the command (its ticket): how a later server asks for its answer
+                  "itask": [("block_row", "text"), ("ticket", "text")]}
 
 
 class Ledger:
@@ -1159,12 +1183,12 @@ class Ledger:
                   memory_mb: int | None = None, gpus: int | None = None, concurrency: int | None = None,
                   pin: bool = True, pilot: int = 0, sized: bool | None = None,
                   sizing_defaulted: Iterable[str] = (), env: dict[str, Any] | None = None,
-                  campaign_id: str | None = None) -> str:
+                  campaign_id: str | None = None, backend: str | None = None) -> str:
         """`cores` / `memory_mb` / `gpus` / `concurrency` (batch row sizing): each row's size and the most at once;
         `sized` (default: any of them given) — the batch is admitted against the block's measured pool. `env` (block
         environments): the env every row runs in, recorded as given (None: none). `campaign_id` (batch phase 3a): the
         campaign whose pool runs its rows (recorded in the same insert: never a batch the session's block would
-        take)."""
+        take). `backend`: what runs the rows of a batch outside a campaign (`backends.kind_of`)."""
         at = time.time() if now is None else now
         if sized is None:
             sized = any(v is not None for v in (cores, memory_mb, gpus, concurrency)) or bool(pilot)
@@ -1172,13 +1196,13 @@ class Ledger:
             c.execute("insert into batch (id, created_at, facility, endpoint_id, session_id, uec_hash, command, "
                       "script_hash, task_walltime_s, results_dir, idempotent, capacity, state, owner_host, owner_pid, "
                       "owner_start, heartbeat, cores, memory_mb, gpus, concurrency, pin, pilot, sized, "
-                      "sizing_defaulted, env, campaign_id) "
-                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "sizing_defaulted, env, campaign_id, backend) "
+                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (batch_id, at, facility, endpoint_id, session_id, uec_hash, command, script_hash,
                        float(task_walltime_s), results_dir, int(bool(idempotent)), int(capacity), state, owner.host,
                        owner.pid, owner.started, at, cores, memory_mb, gpus, concurrency, int(bool(pin)),
                        int(pilot or 0), int(bool(sized)), json.dumps(list(sizing_defaulted)),
-                       json.dumps(env) if env else None, campaign_id))
+                       json.dumps(env) if env else None, campaign_id, backend))
             c.executemany("insert into task (batch_id, idx, row_json, state) values (?,?,?,'backlog')",
                           [(batch_id, i, json.dumps(r)) for i, r in enumerate(rows)])
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
@@ -1751,21 +1775,35 @@ class Ledger:
 
     # -- interactive tasks (poll_task by Globus task id) ------------------------------------------------------------
     def record_itask(self, task_id: str, *, endpoint_id: str | None, shape: str, session_id: str,
-                     result_key: str | None, state_dir: str | None, handle: str | None) -> None:
+                     result_key: str | None, state_dir: str | None, handle: str | None,
+                     block_row: str | None = None, ticket: str | None = None) -> None:
         with self._tx() as c:
-            c.execute("insert or replace into itask values (?,?,?,?,?,?,?,?)",
-                      (task_id, endpoint_id, shape, session_id, result_key, state_dir, handle, time.time()))
+            c.execute("insert or replace into itask (task_id, endpoint_id, shape, session_id, result_key, state_dir, "
+                      "handle, sent_at, block_row, ticket) values (?,?,?,?,?,?,?,?,?,?)",
+                      (task_id, endpoint_id, shape, session_id, result_key, state_dir, handle, time.time(), block_row,
+                       ticket))
+
+    def itask_ticket(self, task_id: str, ticket: str) -> None:
+        """The node took the command, as `ticket`: on its record, where it has one."""
+        with self._tx() as c:
+            c.execute("update itask set ticket = ? where task_id = ?", (ticket, task_id))
 
     def itask(self, task_id: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from itask where task_id = ?", (task_id,)).fetchone()
         return None if r is None else dict(r)
+
+    def itasks_of(self, tickets: Iterable[str]) -> list[dict[str, Any]]:
+        """The commands a node took as `tickets`."""
+        t = list(tickets)
+        return [dict(r) for r in self._con.execute(
+            f"select * from itask where ticket in ({','.join('?' * len(t))}) order by sent_at", t)]
 
     # -- billed blocks a server asked for (a later server names, reuses or releases them: hpc_bridge.earlier) -------
     def record_block(self, endpoint_id: str, request: str, *, facility: str | None, entry: str | None, mep: bool,
                      scheduler: str | None, uec_hash: str | None, partition: str | None, account: str | None,
                      walltime_s: float | None, session: str, owner_host: str, owner_pid: int, owner_start: str | None,
                      owner_ns: str | None = None, owner_machine: str | None = None, nodes: int | None = None,
-                     now: float | None = None) -> None:
+                     row: str | None = None, now: float | None = None) -> None:
         """A billed block request, recorded when spend is confirmed for it — before its check is sent: the endpoint,
         the block request (`hpcb_block`, else the config's hash), how to reach the endpoint again (the facility id and
         the catalog entry it was bound from), its terms and the server that asked. The same request asked again (a
@@ -1777,13 +1815,14 @@ class Ledger:
         new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
         config-keyed row kept a stale mark, and a later server called the legitimate block that came up held).
         `nodes`: how many nodes the block asks for (its config's nodes_per_block): what it bills an hour while held, in
-        node-hours (hpc_bridge.telemetry's page); None, not known."""
+        node-hours (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
+        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block of the endpoint's."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(
                 "insert into block (endpoint_id, request, facility, entry, mep, scheduler, uec_hash, partition, "
                 "account, walltime_s, confirmed_at, session, owner_host, owner_pid, owner_start, owner_ns, "
-                "owner_machine, nodes) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "owner_machine, nodes, row) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "on conflict (endpoint_id, request) do update set "
                 "job = case when block.ended_at is null then block.job else null end, "
                 "up_at = case when block.ended_at is null then block.up_at else null end, "
@@ -1793,10 +1832,11 @@ class Ledger:
                 "partition = excluded.partition, account = excluded.account, walltime_s = excluded.walltime_s, "
                 "confirmed_at = excluded.confirmed_at, session = excluded.session, owner_host = excluded.owner_host, "
                 "owner_pid = excluded.owner_pid, owner_start = excluded.owner_start, owner_ns = excluded.owner_ns, "
-                "owner_machine = excluded.owner_machine, nodes = excluded.nodes, ended_at = null, ended_how = null",
+                "owner_machine = excluded.owner_machine, nodes = excluded.nodes, row = excluded.row, "
+                "ended_at = null, ended_how = null",
                 (endpoint_id, request, facility, entry, int(bool(mep)), scheduler, uec_hash, partition, account,
                  walltime_s, at, session, owner_host, owner_pid, owner_start, owner_ns, owner_machine,
-                 None if nodes is None else max(1, int(nodes))))
+                 None if nodes is None else max(1, int(nodes)), row))
 
     def block_up(self, endpoint_id: str, request: str, job: str, *, at: float | None = None) -> None:
         """The block asked for under `request` came up as scheduler job `job` (a check reported it). When it came up
@@ -1979,7 +2019,9 @@ class Ledger:
         for everything after it. `raise_cap` (a compute block's own yes, the user's D2): a worst case the cap has no
         room for raises the cap in this same transaction (`_raise_cap`: within `ceiling`, else EnvelopeCeiling) and is
         then admitted; the job's row keeps what it added (`cap_added`: `drop_reservation` takes it back, and
-        `_return_unspent` what the block did not bill of it)."""
+        `_return_unspent` what the block did not bill of it). A budget of compute blocks alone (`opened_for`) then lasts
+        at least as long as the block's own `deadline` (a field of its row): each block is its own yes's, never cut
+        short because the budget was opened for an earlier one. One approved for jobs or campaigns keeps its own."""
         if not math.isfinite(float(worst_case)):
             raise ValueError(f"a job's worst case must be a finite number, not {worst_case!r}: nothing was reserved")
         at = time.time() if now is None else now
@@ -2034,6 +2076,11 @@ class Ledger:
                                         held=held, need=float(worst_case), cap=cap)
             if e["state"] == "exhausted" and not ignore_owner:
                 c.execute("update envelope set state = 'open' where id = ?", (envelope_id,))
+            until = float(fields.get("deadline") or 0.0)
+            if raise_cap and e["opened_for"] == "block" and until > float(e["deadline"]):
+                c.execute("update envelope set deadline = ? where id = ?", (until, envelope_id))
+                c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                          (at, envelope_id, "envelope.extend", json.dumps({"deadline": until, "was": e["deadline"]})))
             cols = {"id": job_id, "envelope_id": envelope_id, "created_at": at, "source": source,
                     "native_id": native_id, "approved_by": session, "partition": partition, "account": account,
                     "nodes": nodes, "tasks": tasks, "worst_case": float(worst_case), "state": state, **fields}
@@ -2131,20 +2178,30 @@ class Ledger:
         A block budget (`opened_for`) left with nothing in it is closed."""
         with self._tx(immediate=True) as c:
             r = c.execute("select * from job where id = ?", (job_id,)).fetchone()
-            if r is None or r["state"] not in JOB_LIVE:
-                return
-            c.execute("update job set state = 'refused', reason = ?, cap_added = null where id = ?", (reason, job_id))
-            _count_blocks(c, job_id)
-            e = c.execute("select * from envelope where id = ?", (r["envelope_id"],)).fetchone()
-            if e is None:
-                return
-            if r["cap_added"]:
-                c.execute("update envelope set cap = ? where id = ?",
-                          (float(e["cap"]) - float(r["cap_added"]), e["id"]))
-            others = c.execute("select 1 from job where envelope_id = ? and state != 'refused'", (e["id"],)).fetchone()
-            if e["opened_for"] == "block" and others is None:
-                c.execute("update envelope set state = 'closed', closed_at = ?, close_reason = ? where id = ?",
-                          (time.time(), reason, e["id"]))
+            if r is not None and r["state"] in JOB_LIVE:
+                _refuse(c, r, reason)
+
+    # what a row says of its scheduler job, which the row that counts that job from then on takes over
+    _OF_ITS_JOB = ("native_id", "mailbox", "lead_agent", "lead_started_at", "script_path", "script_hash", "state",
+                   "sched_state", "reason", "live_seen_at", "run_started_at", "run_counted_s", "limit_s", "deadline",
+                   "whole_node", "no_requeue", "charged", "committed", "meter_source")
+
+    def take_over_job(self, earlier: str, row: str, *, reason: str) -> bool:
+        """The scheduler job of row `earlier` is counted on `row` from now on, whole, and on that one alone: `row`, the
+        reservation of a yes no job came of, gets all that is known of it, and `earlier` is refused, `reason` said. One
+        transaction does both or neither, so no job is ever on two live rows or on none. False, and nothing is written,
+        where `earlier` has no job that may still bill, or `row` is no such reservation."""
+        with self._tx(immediate=True) as c:
+            was, new = (c.execute("select * from job where id = ?", (i,)).fetchone() for i in (earlier, row))
+            if was is None or was["state"] not in JOB_LIVE or not was["native_id"]:
+                return False
+            if new is None or new["state"] != "reserved" or new["native_id"]:
+                return False
+            c.execute(f"update job set {', '.join(f'{k} = ?' for k in self._OF_ITS_JOB)} where id = ?",
+                      (*(was[k] for k in self._OF_ITS_JOB), row))
+            _count_blocks(c, row)
+            _refuse(c, was, reason)
+            return True
 
     # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
     _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "

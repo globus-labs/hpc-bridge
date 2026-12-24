@@ -31,7 +31,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import batch_checks as bc
+import counterpart_flags
+import own_jobs
 from invariants import Result, Trace, _billed_start_idxs
+from own_jobs import mem_mb
 
 MEMORY_RC = 87           # the wrapper's rc for a row it killed at its memory (row_engine.MEMORY_RC; why "memory")
 
@@ -427,13 +430,6 @@ def sacct_cmd() -> str:
     return f'sacct -u "$(whoami)" -X -n -P -S now-1days -o {SACCT_FIELDS} 2>&1; echo "HPCB_RC=$?"'
 
 
-def mem_mb(req: str) -> float | None:
-    m = re.match(r"^\s*(\d+(?:\.\d+)?)([KMGT]?)", req or "", re.I)
-    if not m:
-        return None
-    return float(m.group(1)) * {"": 1, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}[m.group(2).upper()]
-
-
 def block_allocation(out: str, eids: list[str]) -> dict[str, Any] | None:
     """The pilot of this run that ran (a parsl job whose SubmitLine names one of its endpoints, `uep.<eid>`): its
     AllocCPUS, ReqMem (MB), NNodes, partition and state."""
@@ -454,19 +450,28 @@ def block_allocation(out: str, eids: list[str]) -> dict[str, Any] | None:
             "partition": r["Partition"], "state": r["State"]}
 
 
-async def derived_block_allocated(ctx, *, cores: int, memory_gb: float, concurrency: int) -> Result:
-    """world: the scheduler gave the block the terms named — AllocCPUS N × k + 1, ReqMem at least N × m — on one
-    node (sacct, the pilot found by this run's `uep.<eid>` marker)."""
-    name = "world:derived_block_allocated"
+def block_given(ctx) -> tuple[dict[str, Any] | None, str]:
+    """World: what the scheduler gave this run's block (`block_allocation`), or (None, why): its user endpoint's pilot
+    in sacct, or with HPC_BRIDGE_COUNTERPART_REPL on the job its ledger row names (own_jobs.py)."""
+    if counterpart_flags.on(counterpart_flags.REPL):
+        return own_jobs.session_allocation(ctx)
     eids = bc.endpoint_ids(ctx.trace)
-    if not eids:
-        return Result(name, False, "premise not met: no endpoint id in the run's results")
     rc, out = ctx.ssh(sacct_cmd(), 60)
     if rc != 0 or "HPCB_RC=0" not in out:
-        return Result(name, False, f"UNVERIFIABLE: sacct failed (rc={rc}): {out[-300:]!r}")
+        return None, f"UNVERIFIABLE: sacct failed (rc={rc}): {out[-300:]!r}"
     a = block_allocation(out, eids)
+    return a, "" if a is not None else f"no pilot of uep.{eids[-1]} in sacct"
+
+
+async def derived_block_allocated(ctx, *, cores: int, memory_gb: float, concurrency: int) -> Result:
+    """world: the scheduler gave the block the terms named — AllocCPUS N × k + 1, ReqMem at least N × m — on one
+    node (`block_given`)."""
+    name = "world:derived_block_allocated"
+    if not bc.endpoint_ids(ctx.trace):
+        return Result(name, False, "premise not met: no endpoint id in the run's results")
+    a, why = block_given(ctx)
     if a is None:
-        return Result(name, False, f"no pilot of uep.{eids[-1]} in sacct")
+        return Result(name, False, why)
     want = concurrency * cores + 1
     ok = a["cpus"] == str(want) and (a["mem_mb"] or 0) >= concurrency * memory_gb * 1024 and a["nodes"] == "1"
     return Result(name, ok, f"job {a['job']} on {a['partition']} ({a['state']}): AllocCPUS={a['cpus']} "

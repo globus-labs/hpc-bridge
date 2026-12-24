@@ -340,7 +340,7 @@ def _rejected_notice(app: AppCtx, rt: ShapeRuntime, canary: CanaryResult) -> str
     answer its check carried, its terms, and where the block's log is."""
     return _submit_rejected_notice(
         canary.error, submit=canary.submit, whole=canary.block_error, terms=_submitted_terms(app, rt),
-        where=_user_endpoint_logs(app, rt.user_endpoint_config.get("hpcb_block")),
+        where=None if canary.direct else _user_endpoint_logs(app, rt.user_endpoint_config.get("hpcb_block")),
         facility_endpoint=facility_caps(app).facility_endpoint)
 
 

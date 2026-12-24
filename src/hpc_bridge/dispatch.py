@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import Protocol, TypeVar
 
+from .block_runner import CommandLost
 from .cost import cut_streams
 from .lifecycle import BlockState
 from .login import LOGIN_EXPIRED, login_expired
@@ -45,6 +46,7 @@ def complete_outcome(res: ShellLike, block_state: BlockState) -> ShellOutcome:
         stdout=res.stdout,
         stderr_snippet=res.stderr,
         block_state=block_state,
+        notice=getattr(res, "notice", None),   # (a block with a driver of its own: what it says beside the result)
     )
     return _ceiling_cut(out)
 
@@ -110,6 +112,10 @@ def _error_text(exc: Exception) -> str:
 
 def failure_outcome(exc: Exception, block_state: BlockState) -> ShellOutcome:
     name = type(exc).__name__
+    if isinstance(exc, CommandLost):
+        words = str(exc)
+        return ShellOutcome(phase="failed", block_state=block_state, exit_code=None,
+                            notice=f"No result: {words}{'' if words.endswith('.') else '.'}")
     if isinstance(exc, TimeoutError):
         return ShellOutcome(
             phase="failed",

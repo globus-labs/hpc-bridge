@@ -558,6 +558,29 @@ async def test_a_run_nobody_answered_is_asked_again_and_runs_once(pbs, quick):
     assert first == second and first["request"] == "r1"
 
 
+@pytest.mark.parametrize("steps", range(6))
+@pytest.mark.parametrize("what", ["a call", "the mailbox"])
+async def test_a_cancel_that_meets_the_answer_ends_whoever_asks(pbs, quick, what, steps):
+    """What follows a node asks again and again: with a cancel lost to one answer it would go on for ever."""
+    lead = await _up(pbs)
+
+    async def ask() -> None:
+        while True:
+            if what == "a call":
+                await node_job.status(pbs.app, lead.agent)
+            else:
+                await _heard(pbs, BOX)
+            await asyncio.sleep(0)
+
+    asks = asyncio.create_task(ask())
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    asks.cancel()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert asks.cancelled()
+
+
 async def test_a_run_with_no_answer_at_all_may_be_asked_again_by_its_caller(pbs, quick):
     lead = await _up(pbs)
     pbs.exchange.deaf = True                                          # it reaches the node; no answer comes back

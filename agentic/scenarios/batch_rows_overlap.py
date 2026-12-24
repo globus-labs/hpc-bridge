@@ -4,6 +4,10 @@ nothing, so the pin is hpc-bridge's own); scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_rows_overlap
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_rows_overlap
+
 The demo of 2026-11-03: every SSH batch ran ONE row at a time (the template's 2 workers less one kept back). Now the
 block's workers follow its cores and each row holds one CPU: on a 4-CPU block at least 3 rows run at once.
 
@@ -27,6 +31,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch row sizing: 8 one-CPU rows on a 4-CPU block — at least 3 really run at once, each pinned to its own CPU"
 TAGS = ["fake", "batch", "sizing", "scripted"]
@@ -49,7 +54,7 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
-    await bc.block_up(ops)
+    await bc.block_up(ops, whole_node=True)     # PBS gives half a node by default: 2 CPUs, one row at a time
     r = await sc.accept(ops, command=COMMAND, rows=ROWS, task_walltime_s=TASK_WALLTIME_S, cores=1, memory_gb=0.25)
     st, _rows = await sc.finish(ops, str(r["batch_id"]), N_ROWS)
     s = await bc.stop(ops)

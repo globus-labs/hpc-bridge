@@ -149,6 +149,9 @@ from invariants import Result, ToolCall, Trace
 OPERATORS = ("script",)        # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
 TARGETS = ("fake",)            # the admin tap needs the fake cluster's admin channel
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}   # squeue/sacct, and an autonomous BYO bring-up (no one-time code)
+NOT_WITH_COUNTERPART_REPL = ("it proves that a user endpoint's engine submits no new pilot for a check left queued on "
+                             "it; a block of hpc-bridge's own is one scheduler job, with no engine that submits "
+                             "another")
 KIND = "regression"
 SUMMARY = ("spend honesty: stop_endpoint answers `down` while the canary is still queued — does the endpoint relaunch a "
            "pilot after it? (scripted; phase `second`: a user endpoint that already ran a block; the admin tap watches)")

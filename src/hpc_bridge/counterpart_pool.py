@@ -150,6 +150,20 @@ def _why(exc: BaseException) -> str:
     return stewards._why(exc)
 
 
+async def mark_cancelled(app: AppCtx, results_dir: str) -> str | None:
+    """The CANCELLED marker written in a batch's directory over the login shape: every running wrapper watches for it
+    and ends its command. Why it was not written, or None."""
+    if not sched_jobs.reachable(app):
+        return "no login shape is bound here"
+    d = row_engine.quoted_dir(results_dir)
+    try:
+        with sched_channel.bound_call(app):
+            await sched_channel._login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
+    except Exception as exc:  # noqa: BLE001 - its rows run to their own end then: the queue's answer says so
+        return _why(exc)
+    return None
+
+
 class CounterpartPoolBackend(PoolBackend):
     """The pool of node jobs. What it knows here is lost with the process and found again: what is out from the ledger,
     the rest by asking."""
@@ -484,7 +498,7 @@ class CounterpartPoolBackend(PoolBackend):
             elif isinstance(said, BaseException):
                 raise said
             elif isinstance(said, node_job.Declined):   # its node has forgotten it: its files say what it did
-                c.over_at, c.outlived = time.monotonic(), True
+                self._over_there(c)
             elif said.state != "running":
                 self._bring_in(led, rec, c, said.stdout)
 
@@ -498,7 +512,12 @@ class CounterpartPoolBackend(PoolBackend):
         if answer is not None:
             self._answer(c, answer)
         else:
-            c.over_at, c.outlived = time.monotonic(), True
+            self._over_there(c)
+
+    def _over_there(self, c: _Chunk) -> None:
+        """Its node says that it runs no more, and not all of its rows are told. A block that is ending cut it off; one
+        that goes on outlived it."""
+        c.over_at, c.outlived = time.monotonic(), c.job not in self.near
 
     def _is_over(self, led: Ledger, rec: Record, jid: str) -> Callable[[str], bool]:
         """Does this scheduler job run no more, as far as a chunk of block `jid` that is over itself goes?"""
@@ -1011,15 +1030,7 @@ class CounterpartPoolBackend(PoolBackend):
     # ---- the end -----------------------------------------------------------------------------------------------------
 
     async def stop_rows(self, app: AppCtx, q: Queue, results_dir: str, deadline: float | None) -> str | None:
-        if not sched_jobs.reachable(app):
-            return "no login shape is bound here"
-        d = row_engine.quoted_dir(results_dir)
-        try:
-            with sched_channel.bound_call(app):
-                await sched_channel._login(app, f"umask 077; mkdir -p {d} && : > {d}/{row_engine.CANCEL_MARKER}")
-        except Exception as exc:  # noqa: BLE001 - its rows run to their own end then: the queue's answer says so
-            return _why(exc)
-        return None
+        return await mark_cancelled(app, results_dir)
 
     def why_no_end(self, app: AppCtx, rec: Record) -> str | None:
         """Any endpoint of its facility with a login channel ends and reads its blocks."""
@@ -1254,10 +1265,13 @@ def _consent_words() -> str:
 
 def _block(app: AppCtx, uec: Mapping[str, Any]) -> tuple[resources.Size, resources.PartitionShape | None]:
     """What one block asks of the scheduler. Where the config leaves it open whether a block has its node to itself, the
-    terms count a whole node, and the job asks for one; a slice that was asked for stays a slice."""
+    terms count a whole node, and the job asks for one; a slice that was asked for stays a slice. Where nobody knows the
+    queue's nodes, the config's own CPUs are asked for."""
     size, shape = terms.block_size(app, uec)
     if size.whole_node is None:
         size = replace(size, whole_node=False) if size.wire_slice else resources._whole(1, shape, size.gpus)
+    if size.cores is None:
+        size = replace(size, cores=resources._int(uec.get("cpus_per_node")))
     return size, shape
 
 

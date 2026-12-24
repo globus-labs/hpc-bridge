@@ -16,7 +16,8 @@
 (10) a command that asks for it (`result`) has its full output in a file on the shared filesystem by the time `poll`
     says it ended: whole or marked cut, 0600, its size and sha256 said, and `open` where its own background processes
     may still write; a path outside the job's directory and the scratch root is refused, a file that could not be
-    written is said and leaves nothing there, and one path holds one command's output, whichever nodes write it.
+    written is said and leaves nothing there, and one path holds one command's output, whichever nodes write it;
+(11) a cancelled job's commands end with it, whether or not the scheduler signals them itself (`cancelled`).
 
 Only the standard library and the node program are imported, so the file also runs in the fake node container
 (`--noconftest`). Synthetic ids and values only.
@@ -37,6 +38,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -149,6 +151,168 @@ def test_catch_hangups_keeps_the_counterpart_alive_through_a_stray_hup():
     out = subprocess.run([sys.executable, "-c", code, str(Path(cp.__file__).parent.parent)], capture_output=True,
                          text=True, timeout=60)
     assert (out.returncode, out.stdout.strip()) == (0, "alive"), out.stderr[-2000:]
+
+
+# ---- (11) a cancelled job's commands end with it ----------------------------------------------------------------------
+
+_CANCELLED = """
+import asyncio, sys, time
+sys.path.insert(0, sys.argv[1])
+from hpc_bridge import counterpart as cp
+
+async def agent(cfg, node, *_a, **_k):      # what its Academy agent does with a call, and at the node's end
+    for i, cmd in enumerate(sys.argv[3:]):
+        got = await asyncio.to_thread(node.act, "run", {"command": cmd, "session": f"s{i}"})
+        assert "ticket" in got, got
+    print("ready", flush=True)
+    while not node.stopped:
+        await asyncio.sleep(0.05)
+
+cp._swarm_main, cp.read_config, cp.guard_listen = agent, dict, lambda **kw: None
+cp.run_swarm(["--swarm", "swm-0123456789ab", "--job", "job-00000000aa01", "--node", "0", "--dir", sys.argv[2],
+              "--dead-man-s", "900", "--deadline", str(time.time() + 900), "--native", "9000001.made-up", "--lead"])
+"""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.slow
+def test_a_cancelled_jobs_commands_end_with_it(tmp_path):
+    """A qdel is a SIGTERM to the processes of the job script's own session (PBS without cgroups), and a command has a
+    session of its own: the node program died of the signal, and what it ran went on on the node after the job was over
+    (the simulated PBS, 2026-12-24: a batch's row ran its last 14 s there, and its result came back `done`). The
+    commands are told first, then killed, all within the 10 s that PBS gives before its SIGKILL."""
+    pids = [tmp_path / "ends", tmp_path / "ignores"]
+    said = tmp_path / "said"
+    p = subprocess.Popen(
+        [sys.executable, "-c", _CANCELLED, str(Path(cp.__file__).parent.parent), str(tmp_path),
+         f"trap 'echo told > {said}; exit 143' TERM; echo $$ > {pids[0]}; while :; do sleep 0.1; done",
+         f"trap '' TERM; echo $$ > {pids[1]}; while :; do sleep 0.1; done"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ran: list[int] = []
+    try:
+        assert p.stdout is not None and p.stdout.readline().strip() == "ready", p.communicate(timeout=20)[1][-2000:]
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not all(f.exists() and f.read_text().strip() for f in pids):
+            time.sleep(0.05)
+        ran = [int(f.read_text()) for f in pids]
+        assert all(map(_alive, ran))
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=30)
+        took = time.monotonic() - t0
+        time.sleep(0.3)
+        assert [_alive(x) for x in ran] == [False, False]
+        assert said.read_text().strip() == "told"
+        assert took < 9.5, took
+    finally:
+        p.kill()
+        p.communicate()
+        for x in ran:
+            if _alive(x):
+                os.killpg(os.getpgid(x), signal.SIGKILL)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not LINUX, reason="what a command started beside its own group is found through /proc (Linux)")
+def test_a_cancelled_command_that_ceiling_or_row_wraps_has_its_seconds_too(tmp_path):
+    """`run_shell` runs a command under `timeout`, and a batch's row under `set -m`: each in a process group of its own,
+    not the one of the shell the node started, which dies of the TERM at once. The node took that for the end of its
+    work and killed the program in the middle of its checkpoint, 1 s after the cancel."""
+    save = ("trap 'sleep 2.5; echo saved > {f}; exit 143' TERM; echo $$ > {f}.pid; while :; do sleep 0.1; done")
+    files = [tmp_path / name for name in ("ceiling", "row")]
+    for f in files:
+        f.with_suffix(".sh").write_text(save.format(f=f))
+    p = subprocess.Popen(
+        [sys.executable, "-c", _CANCELLED, str(Path(cp.__file__).parent.parent), str(tmp_path),
+         f"timeout -k 10 600 bash {files[0]}.sh; :", f"set -m; bash {files[1]}.sh & wait $!; :"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pids = [f.with_suffix(".pid") for f in files]
+    ran: list[int] = []
+    try:
+        assert p.stdout is not None and p.stdout.readline().strip() == "ready", p.communicate(timeout=20)[1][-2000:]
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not all(f.exists() and f.read_text().strip() for f in pids):
+            time.sleep(0.05)
+        ran = [int(f.read_text()) for f in pids]
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=30)
+        assert [f.exists() and f.read_text().strip() for f in files] == ["saved", "saved"]
+        assert time.monotonic() - t0 < 9.5
+    finally:
+        p.kill()
+        p.communicate()
+        for x in ran:
+            if _alive(x):
+                os.kill(x, signal.SIGKILL)
+
+
+def test_a_second_signal_never_meets_the_first_ones_hold_on_the_event():
+    """`Event.set()` takes a lock that its own thread cannot take again: a SIGTERM handled inside the first one's
+    `set()` would hold this thread, and the node's clock with it, for ever."""
+    sets: list[int] = []
+
+    class Cancelled:
+        def set(self) -> None:
+            sets.append(1)
+            if len(sets) == 1:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.05)
+
+    was = signal.getsignal(signal.SIGTERM)
+    try:
+        cp.end_when_cancelled(SimpleNamespace(cancelled=Cancelled()))
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.05)
+        assert sets == [1]
+    finally:
+        signal.signal(signal.SIGTERM, was)
+
+
+def test_a_node_says_that_its_job_was_cancelled_from_the_signal_on(tmp_path):
+    """The scheduler's signal may end a command before the node's clock has read it: whoever asks then what ended the
+    command is told of the cancel."""
+    n = _node(tmp_path)
+    n.cancelled.set()
+    assert n.act("status", {})["winding"] == "cancelled"
+
+
+def test_a_cancel_takes_the_place_of_a_longer_wind_down(tmp_path):
+    """Cancelled while it winds down for its deadline (two minutes of grace), a node ends in the cancel's few seconds;
+    with nothing running, at its next tick."""
+    t = [time.time()]
+    n = _node(tmp_path, clock=lambda: t[0])
+    set_ = tmp_path / "set"
+    got = n.act("run", {"command": f"trap '' TERM; : > {set_}; while :; do sleep 0.1; done", "session": "s"})
+    end = time.monotonic() + 20
+    while time.monotonic() < end and not set_.exists():
+        time.sleep(0.02)
+    n.deadline = t[0]
+    n.tick()
+    assert n.winding == ("deadline", t[0]) and not n.stopped
+    t[0] += 3
+    n.cancelled.set()
+    n.tick()
+    assert n.winding == ("cancelled", t[0])
+    assert "stopping" in n.act("run", {"command": "true", "session": "s"})["refused"]
+    t[0] += cp.CANCEL_GRACE_S - 0.5
+    n.tick()
+    assert not n.stopped and n.act("poll", {"ticket": got["ticket"]})["state"] == "running"
+    t[0] += 1
+    n.tick()
+    assert n.stopped and _done(n, got["ticket"])["state"] == "killed"
+    idle = _node(tmp_path)
+    idle.cancelled.set()
+    idle.tick()
+    idle.tick()
+    assert idle.stopped
 
 
 # ---- (5) a reset's count settles -------------------------------------------------------------------------------------

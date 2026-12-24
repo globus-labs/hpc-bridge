@@ -9,6 +9,11 @@ With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slu
 
     HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh stop_asks_every_kind
 
+With the counterpart REPL on (this cell starts no session block: the stop and the jobs beside that path; Slurm on
+`stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh stop_asks_every_kind
+
 THE SCRIPT: connect; the job's terms asked first (no envelope yet: nothing is submitted) and the pool's (cc.envelope_for);
 ONE envelope for both, sized from those quotes; open the campaign in it (the user's yes) with one row of `sleep 300`
 running on its pool; submit the job into the same envelope (`sleep 600`, 1 core, 10 minutes) until it runs. Then the
@@ -41,6 +46,7 @@ OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
 REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "the stop asks about a campaign and a job in one question, changes nothing until both answers are in"
 TAGS = ["fake", "stop", "campaign", "jobs", "envelope", "spend", "scripted"]

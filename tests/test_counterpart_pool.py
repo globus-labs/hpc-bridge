@@ -269,13 +269,18 @@ def test_a_slice_asks_to_share_its_node_where_pbs_would_give_it_whole(tmp_path, 
     assert [ln.split("place=")[1] for ln in head if "place=" in ln] == asks
 
 
-@pytest.mark.parametrize(("gpus", "select"), [(None, "1:ncpus=4:system=big:ngpus=4"), (2, "1:ncpus=4:system=big:ngpus=2")])
-def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, select):
-    """What a facility's entry adds to an endpoint's blocks (`select_options`) goes on these too."""
+@pytest.mark.parametrize(("gpus", "known", "select"), [
+    (None, True, "1:ncpus=4:system=big:ngpus=4"), (2, True, "1:ncpus=4:system=big:ngpus=2"),
+    (None, False, "1:ncpus=8:system=big:ngpus=4")])
+def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, known, select):
+    """What a facility's entry adds to an endpoint's blocks (`select_options`) goes on these too, and where nobody knows
+    the queue's nodes, the config's own CPUs: a whole node was asked for with one."""
     q = PartitionShape(name="big", kind="whole_node", cores=4, memory_gb=16.0, gpus=4, billing={"cpu": 0.25})
-    app = pbs_world(tmp_path, partitions=(q,)).app
-    app.facility.config_template = lambda profile: ("", {"partition": "big", "select_options": "system=big:ngpus=4"})
-    app.facility.block_size = lambda uec: resources.effective(uec, q, channel="ssh", profile_cpus=4, scheduler="pbs")
+    app = pbs_world(tmp_path, partitions=(q,) if known else ()).app
+    app.facility.config_template = lambda profile: ("", {
+        "partition": "big", "select_options": "system=big:ngpus=4", "cpus_per_node": 8})
+    app.facility.block_size = lambda uec: resources.effective(uec, q if known else None, channel="ssh",
+                                                              profile_cpus=4 if known else None, scheduler="pbs")
     ask = {**POOL, "partition": "big", **({"gpus": gpus} if gpus else {})}
     plan = CounterpartPoolBackend().plan(app, work_queue.parse_pool(ask), time.time() + 24 * HOUR, "none")
     rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
@@ -1241,6 +1246,19 @@ def test_a_row_killed_on_a_block_that_runs_on_is_not_said_to_have_lost_its_block
     site.until(lambda: not site.counts().get("in_flight") and not site.counts().get("backlog"), "settled")
     assert site.results(bid) == {0: "done", 1: "lost"} and site.states() == ["running"]
     assert "block ended" not in site.led.tasks(bid)[1]["evidence"]
+
+
+@pytest.mark.slow
+def test_a_row_cut_by_its_blocks_cancel_is_said_to_have_lost_its_block(site):
+    """The node program ends what it runs as its job is cancelled, and answers for a few seconds more, with the job
+    still listed: the row was not killed on a block that ran on."""
+    bid, node = one_block(site, 1, "sleep 60")
+    site.until(lambda: len(site.attempts(bid)) == 1, "the row started")
+    node.cancelled.set()
+    node.tick()
+    site.until(lambda: not site.counts().get("in_flight"), "settled")
+    assert site.results(bid) == {0: "lost"} and site.states() == ["running"]
+    assert "its block ended before it did" in site.led.tasks(bid)[0]["evidence"]
 
 
 def _reads(site, cold=None) -> list[int]:

@@ -6,6 +6,10 @@ journal), which a PHASES chain (a fresh agent per phase, each server ended clean
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_restart_resume
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_restart_resume
+
 THE SCRIPT: connect, confirm one block, run_batch 8 rows of `sleep 20` (non-idempotent); once 3 are done, KILL the
 server. The new server: `status` first (it must list every row and ask again, admitting nothing: spend_confirmed lived
 in the killed process); connect again (zero SSH, the endpoint reused); wait until the row in flight at the kill is
@@ -29,6 +33,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch phase 1: the server is killed mid-batch; the new one lists every row from the ledger, runs none twice, resumes only on a yes"
 TAGS = ["fake", "batch", "restart", "spend", "scripted"]

@@ -117,6 +117,7 @@ The defaults are right for almost everyone. Set a variable where hpc-bridge's se
 |---|---|
 | `HPC_BRIDGE_REACH` | `1` turns on the tools that start [batches, jobs, campaigns and swarms](batches-jobs-envs.md) (off by default; the tools that list and end them are always there) |
 | `HPC_BRIDGE_COUNTERPART_POOL` | `1` runs a campaign's blocks as batch jobs hpc-bridge submits itself, not as Globus Compute's, on an endpoint of your own (off by default; needs the consent for the Academy exchange; one-node blocks only) |
+| `HPC_BRIDGE_COUNTERPART_REPL` | `1` runs your session's compute block as one batch job hpc-bridge submits itself, not as Globus Compute's, on an endpoint of your own (off by default; needs the consent for the Academy exchange, and compute nodes that can reach it) |
 | `HPC_BRIDGE_SSH_USER`, `HPC_BRIDGE_SSH_KEY` | SSH login name and key when `~/.ssh/config` can't provide them |
 | `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, for one facility: the session's spend is then its node-hours × that rate, until the session also spends on another facility (unset by default: the spend is in the unit the terms named, never 0 once a block has been seen up; set `0` for a machine that does not meter) |
 | `HPC_BRIDGE_SYNC_WAIT_S` | how long a command blocks before it becomes a background task you can poll (default `120`) |

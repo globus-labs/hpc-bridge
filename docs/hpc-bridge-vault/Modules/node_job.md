@@ -25,6 +25,7 @@
   - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange.
   - `look`: the job's directory, over the login shape, when the exchange is silent — `counterparts/node0.json` (the same words; with `ended` once the job gave its allocation back for want of work), or a node's `refused.<host>.0.json` ([[node_install]] `refusal`).
 - **The calls** (`run`, `poll`, `status`, `end`): the program's actions with typed answers.
+- **A signal to a command's processes** (`signal`): TERM, KILL, or CONT to count what is left of it.
   - A `run` nobody answered is asked again once with the same `request`: a node that has it answers the ticket it gave. The caller may ask it again later the same way.
   - `Declined` is the program's own no: nothing was started. The one exception is `maybe_ran`: the first ask was lost and the job is now stopping.
 - **A command's whole output** (`output`): what the answer carries, else the file the `run` had it written to, checked ([[node_install]] `read_result`).
@@ -44,4 +45,4 @@
 - Start the mailbox's listener again: `exchange_of(app).reconnect(now)` ([[exchange]]) is for a caller whose agents are all silent.
 
 ## See also
-[[counterpart]] · [[swarm_sched]] · [[sched_jobs]] · [[node_install]] · [[stewards]] · [[exchange]] · [[governance]]
+[[counterpart]] · [[swarm_sched]] · [[sched_jobs]] · [[node_install]] · [[stewards]] · [[exchange]] · [[governance]] · [[counterpart_driver]]

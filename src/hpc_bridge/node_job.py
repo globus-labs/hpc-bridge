@@ -306,8 +306,8 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
 
     failed: Exception | None = None
     try:
-        await asyncio.wait_for(stewards._maybe(exchange.exchange_of(app).read_events(mailbox, take, budget_s=budget_s)),
-                               budget_s + LATE_S)
+        async with asyncio.timeout(budget_s + LATE_S):   # (as in `_call`)
+            await stewards._maybe(exchange.exchange_of(app).read_events(mailbox, take, budget_s=budget_s))
     except Exception as exc:  # noqa: BLE001 - whose failure it is, is said below
         failed = exc
     if broke:
@@ -414,8 +414,8 @@ class NodeStatus:
 
 async def _call(app: AppCtx, agent: str, action: str, args: dict[str, Any], timeout_s: float) -> dict[str, Any]:
     try:
-        got = await asyncio.wait_for(exchange.exchange_of(app).call(agent, action, args, timeout=timeout_s),
-                                     timeout_s + LATE_S)
+        async with asyncio.timeout(timeout_s + LATE_S):   # 3.11's wait_for drops a cancel that meets the answer
+            got = await exchange.exchange_of(app).call(agent, action, args, timeout=timeout_s)
     except Exception as exc:
         raise _unheard(exc) from exc
     return cast("dict[str, Any]", got)
@@ -506,6 +506,18 @@ async def status(app: AppCtx, agent: str) -> NodeStatus | Declined:
                           ending=str(got["winding"] or "stopped") if got["winding"] or got["stopped"] else None)
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise NoAnswer(f"no status in the node's answer ({stewards._why(exc)})") from exc
+
+
+async def signal(app: AppCtx, agent: str, session: str, sig: str) -> Declined | int:
+    """What the node runs in `session` told `sig` (TERM, INT, KILL …), its detached processes included: how many process
+    groups had it. The session itself stays, with its other commands' answers."""
+    got = await _call(app, agent, "signal", {"sig": sig, "session": session}, CALL_TIMEOUT_S)
+    if (no := _declined(got)) is not None:
+        return no
+    try:
+        return int(got["signalled"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise NoAnswer(f"no count of what was signalled in the node's answer ({stewards._why(exc)})") from exc
 
 
 async def end(app: AppCtx, agent: str) -> Declined | None:

@@ -29,9 +29,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
 # bottom to top; server.py is above them all
 LAYERS = ("tool_titles", "facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls", "elsewhere",
-          "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "session_block", "bring_up", "commands",
-          "node_job", "swarm_sched", "pool_tasks", "parsl_pool", "mep_pool", "chunk_evidence", "counterpart_pool",
-          "backends", "work_queue", "stopping", "core")
+          "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "node_job", "counterpart_driver",
+          "session_block", "bring_up", "commands", "swarm_sched", "pool_tasks", "parsl_pool", "mep_pool",
+          "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping", "core")
 
 
 def _tree(name: str) -> ast.Module:
@@ -73,8 +73,8 @@ def test_no_tool_module_imports_one_above_it():
 
 # bottom to top: each of these imports only those before it
 QUEUE = ("ledger_session", "ledger_listing", "row_engine", "pool_backend", "globus_tasks", "block_terms", "pool_terms",
-         "pool_tasks", "session_block", "parsl_pool", "mep_pool", "chunk_evidence", "counterpart_pool", "backends",
-         "work_queue")
+         "pool_tasks", "session_block", "parsl_pool", "mep_pool", "chunk_evidence", "counterpart_pool",
+         "counterpart_block", "backends", "work_queue")
 # who may import the ones a facility's compute is behind; `block_terms` and `pool_terms` are words anyone may use
 IMPORTED_ONLY_BY = {
     "globus_tasks": {"pool_tasks", "session_block", "task_polls"},
@@ -82,8 +82,9 @@ IMPORTED_ONLY_BY = {
     "session_block": {"backends"},
     "parsl_pool": {"backends"},
     "mep_pool": {"backends"},
-    "chunk_evidence": {"counterpart_pool"},
-    "counterpart_pool": {"backends"},
+    "chunk_evidence": {"counterpart_pool", "counterpart_block"},
+    "counterpart_pool": {"backends", "counterpart_block"},
+    "counterpart_block": {"backends"},
     "backends": {"work_queue"},
     "work_queue": {"core", "stopping"},
 }

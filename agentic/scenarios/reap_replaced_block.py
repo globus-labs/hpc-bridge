@@ -39,6 +39,8 @@ from invariants import Result, ToolCall, Trace, _confirms_spend, _shape, compute
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)        # the hook cancels this run's pilot job — never on a shared cluster
+NOT_WITH_COUNTERPART_REPL = ("it proves the guard against the block a user endpoint starts in place of a cancelled "
+                             "one; nothing starts a block in place of a job hpc-bridge submitted itself")
 
 _DIR = "hpcb_rr"
 _MARK = "HPCB_RR_9f3e"

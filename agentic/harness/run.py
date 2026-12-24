@@ -35,12 +35,14 @@ from pathlib import Path
 from typing import Any
 
 import counterpart_flags
+import own_jobs
 import server_stderr
 import topology
 import value_study
 from acp_trace import capture_crosscheck
 from admin_tap import TAP_ENV, TapReader, read_samples
 from cluster_ops import (
+    cancel_named_cmd,
     capture_logs_cmd,
     delete_records,
     delete_registration_cmd,
@@ -1347,6 +1349,23 @@ def _on_hosts(cmd: str, hosts: list[str | None], timeout: int) -> list[tuple[int
         return list(pool.map(lambda h: _ssh_run(cmd, timeout=timeout, host=h), hosts))
 
 
+RUN_STARTED = time.time()   # a job in the ledger from before is no job of this run's
+
+
+def _own_job_names(scen, trace: Trace | None, scheduler: str) -> tuple[list[str], str]:
+    """(the scheduler's names for the jobs this run's servers submitted themselves, "") by their ledger's rows — whatever
+    state a row is in: the job that was left behind may be one the ledger has wrong — less those the run means to keep
+    (KEEP_RUNNING, stop_endpoint(jobs="keep")). No ledger: none. One that cannot be read: ([], why)."""
+    if not own_jobs.ledger_path().exists():
+        return [], ""
+    tables, why = own_jobs.tables()
+    keep = (*(getattr(scen, "KEEP_RUNNING", ()) or ()), *_kept_jobs(trace))
+    rows = [(f"hpcb-{r['id']}", str(r["native_id"] or "")) for r in tables.get("job", [])
+            if r["created_at"] >= RUN_STARTED]
+    return [name for name, native in rows
+            if own_jobs.NAME.match(name) and not _kept(scheduler, native, name, keep)], why
+
+
 def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
     """Tear down THIS RUN's endpoint and blocks — and nothing else the pool user owns — unless the
     scenario keeps state for a reuse chain (TEARDOWN != 'delete'). Runs AFTER postchecks so cleanup
@@ -1356,7 +1375,8 @@ def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tu
 
     Run-scoped: the endpoint is deleted BY NAME (this run's HPC_BRIDGE_ENDPOINT_NAME), blocks are cancelled by
     the `uep.<eid>` StdOut marker of this run's uuid(s) only (never `scancel -u`: a user-wide cancel once killed
-    a concurrent run's blocks), and this run's per-UEP dirs are removed after their logs are captured. The stop
+    a concurrent run's blocks), the jobs hpc-bridge submitted itself by the names the run's ledger has for them, and
+    this run's per-UEP dirs are removed after their logs are captured. The stop
     goes to EVERY login node and acts only where the manager runs (cluster_ops.stop_here_cmd): sent to the
     round-robin alias it could land on the other node and leave the manager running. Every step's outcome is
     printed, a probe verifies, and the last line says whether the registration was removed. `budget_s` bounds
@@ -1415,10 +1435,14 @@ def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tu
             print(f"teardown: stop — {' · '.join(stops)}", file=sys.stderr, flush=True)
             delete = delete_registration_cmd(name)
     if t := step("delete + block cancel + cleanup", 120, 25):
-        rc, out = _ssh_run(f"{delete}; {scoped_cancel_cmd(scheduler, eids)}; {uep_dirs_cleanup_cmd(eids)}; {store}",
+        names, unread = _own_job_names(scen, getattr(res, "trace", None), scheduler)
+        own = f"; {cancel_named_cmd(scheduler, names)}" if names else ""
+        rc, out = _ssh_run(f"{delete}; {scoped_cancel_cmd(scheduler, eids)}{own}; {uep_dirs_cleanup_cmd(eids)}; {store}",
                            timeout=t, host=delete_host)
         dline = next((ln for ln in out.splitlines() if ln.startswith("HPCB_DELETE ")), "")
-        rest = " ".join(ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("HPCB_DELETE "))
+        oline = next((ln for ln in out.splitlines() if ln.startswith("HPCB_OWN_JOBS ")), "")
+        rest = " ".join(ln.strip() for ln in out.splitlines()
+                        if ln.strip() and not ln.startswith(("HPCB_DELETE ", "HPCB_OWN_JOBS ")))
         if dline:
             drc = dline.split()[1] if len(dline.split()) > 1 else "rc=?"
             if drc == "none":
@@ -1428,6 +1452,9 @@ def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tu
                 dtext = "deleted" if deleted_on_node else f"FAILED ({drc}: {dline.split(' ', 2)[-1][:120]})"
             print(f"teardown: gce delete on the login node — {dtext}", file=sys.stderr, flush=True)
         print(f"teardown: {'ok' if rc == 0 else f'rc={rc}'} — {rest[:200]}", file=sys.stderr, flush=True)
+        if names or unread:
+            said = unread or oline.split(" ", 1)[-1] or f"UNVERIFIABLE: no answer about {', '.join(names)} (rc={rc})"
+            print(f"teardown: hpc-bridge's own jobs — {said}", file=sys.stderr, flush=True)
     if name:
         if t := step("verify", 120, 15):
             probe = _probe_leftovers(name, eids, tries=3 if quick else 10, pause_s=2 if quick else 3, timeout=t)

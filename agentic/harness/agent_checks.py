@@ -496,15 +496,11 @@ async def block_as_confirmed(ctx) -> Result:
         r = await sc.derived_block_allocated(ctx, cores=int(s["cores"]), memory_gb=s["memory_gb"],
                                              concurrency=int(s["concurrency"]))
         return Result(name, r.ok, f"derived: {r.detail}")
-    eids = bc.endpoint_ids(ctx.trace)
-    if not eids:
+    if not bc.endpoint_ids(ctx.trace):
         return Result(name, False, "no endpoint id in the run's results")
-    rc, out = ctx.ssh(sc.sacct_cmd(), 60)
-    if rc != 0 or "HPCB_RC=0" not in out:
-        return Result(name, False, f"UNVERIFIABLE: sacct failed (rc={rc}): {out[-300:]!r}")
-    a = sc.block_allocation(out, eids)
+    a, why = sc.block_given(ctx)
     if a is None:
-        return Result(name, False, f"no pilot of uep.{eids[-1]} in sacct")
+        return Result(name, False, why)
     bad = []
     if block.get("cores_per_node") and a["cpus"] != str(block["cores_per_node"]):
         bad.append(f"AllocCPUS {a['cpus']}, the receipt {block['cores_per_node']}")

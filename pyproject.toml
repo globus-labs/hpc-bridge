@@ -95,6 +95,7 @@ warn_redundant_casts = true
 module = ["hpc_bridge.context", "hpc_bridge.config", "hpc_bridge.cost", "hpc_bridge.models",
           "hpc_bridge.shapes", "hpc_bridge.lifecycle", "hpc_bridge.profile", "hpc_bridge.resources",
           "hpc_bridge.template_render", "hpc_bridge.node_install", "hpc_bridge.node_job", "hpc_bridge.stewards",
+          "hpc_bridge.block_runner", "hpc_bridge.counterpart_driver",
           "hpc_bridge.display", "hpc_bridge.issue_report", "hpc_bridge.uep_template", "hpc_bridge.sched_adapter",
           "hpc_bridge.facility.base", "hpc_bridge.sched_channel", "hpc_bridge.governance", "hpc_bridge.sched_jobs",
           "hpc_bridge.facility_manager", "hpc_bridge.reconciler", "hpc_bridge.calls", "hpc_bridge.elsewhere",
@@ -103,7 +104,7 @@ module = ["hpc_bridge.context", "hpc_bridge.config", "hpc_bridge.cost", "hpc_bri
           "hpc_bridge.live_work", "hpc_bridge.ledger_session", "hpc_bridge.ledger_listing",
           "hpc_bridge.tool_titles", "hpc_bridge.pool_backend", "hpc_bridge.task_polls",
           "hpc_bridge.work_queue", "hpc_bridge.session_block", "hpc_bridge.pool_terms", "hpc_bridge.block_terms", "hpc_bridge.globus_tasks",
-          "hpc_bridge.pool_tasks", "hpc_bridge.parsl_pool", "hpc_bridge.chunk_evidence", "hpc_bridge.counterpart_pool", "hpc_bridge.mep_pool", "hpc_bridge.backends"]
+          "hpc_bridge.pool_tasks", "hpc_bridge.parsl_pool", "hpc_bridge.chunk_evidence", "hpc_bridge.counterpart_pool", "hpc_bridge.counterpart_block", "hpc_bridge.mep_pool", "hpc_bridge.backends"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

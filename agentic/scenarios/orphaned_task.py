@@ -33,6 +33,8 @@ TAGS = ["chaos", "fake", "issue-44", "poll_task"]
 MAX_TURNS = 45
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)        # kills this run's endpoint manager — never on a shared cluster
+NOT_WITH_COUNTERPART_REPL = ("it kills the endpoint manager under a Globus Compute task; a command on a block of "
+                             "hpc-bridge's own does not go through that endpoint")
 POSTCHECK_DELAY_S = 90     # the block's worker pool exits once its manager is gone; give Slurm time to reap the job
 
 MIDRUN_HOOKS = [

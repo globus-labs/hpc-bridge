@@ -306,8 +306,8 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
     out = ""
     word = queue_word(app) if app is not None else "partition"
     left = rt.switch.left if app is not None and _still_left(app, rt.switch.left) else None
-    if rt.resized:   # warmth._provision: the size read again once the template was known is not the one confirmed
-        out += f"Confirm spend again with the user: {rt.resized}; nothing was started. "
+    if rt.unstarted:   # warmth._provision: a size that is not the one confirmed, or a block it could not take over
+        out += f"Confirm spend again with the user: {rt.unstarted}; nothing was started. "
     if (rej := rt.rejection) is not None:  # warmth._void_rejected: the confirmation covered a block never created
         uec = rt.user_endpoint_config
         wall = rej.walltime if rej.walltime is not None else uec.get("walltime")   # None: not recorded, as a size
@@ -337,8 +337,9 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         if rt.switch.terms == block_key(app, rt):
             return out + (f"Confirm spend again with the user: a {_changed(app, rt.switch.terms, rt, back=True)} "
                           "switch dropped the confirmation, and the terms are back to the ones it covered "
-                          f"({_old_terms(app, rt.switch.terms, rt)}). Confirming "
-                          "again uses that block if it is still up, or starts a new one. ")
+                          f"({_old_terms(app, rt.switch.terms, rt)}). Confirming again "
+                          + ("starts a new block. " if rt.switch.ends else
+                             "uses that block if it is still up, or starts a new one. "))
         out += (f"Confirm spend again with the user: the {_changed(app, rt.switch.terms, rt)} has changed since "
                 "spend was confirmed, and that is a different block (the earlier confirmation covered only the one on "
                 f"{_old_terms(app, rt.switch.terms, rt)}). ")
@@ -395,7 +396,10 @@ def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: Sh
     (`_ssh_block_fate`, from what the switch recorded on `rt`): a HELD one never idle-releases. stop_endpoint cancels
     every block of the endpoint by its marker (the new choice survives the stop). A facility endpoint's `left` block is
     named as a reconnect names one (`_left_block_clause`); None: no block of ours was known there. `confirmed`: the new
-    block is already confirmed (a stop now ends it too)."""
+    block is already confirmed (a stop now ends it too). A block the switch itself ends (`Switch.ends`) is said by the
+    call that ended it (counterpart_driver.end_switched)."""
+    if rt is not None and rt.switch.ends:
+        return ""
     if facility_caps(app).can_cancel_blocks:
         fate, held = _ssh_block_fate(app, rt.switch.left_up if rt is not None else None,
                                      rt.switch.left_pilots if rt is not None else None)
