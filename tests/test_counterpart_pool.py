@@ -283,6 +283,17 @@ def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, select
     assert [ln.split("select=")[1] for ln in head if "select=" in ln] == [select]
 
 
+def _idle_out(site, node, first_s=None, look=None) -> None:
+    """The block has nothing to run for its idle time, and ends its job. A look that cannot read one of the machine's
+    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again."""
+    for wait_s in (node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 5):
+        site.w.clock.advance(wait_s)
+        (look or site.ex.tick)()
+        if node.stopped:
+            return
+    raise AssertionError("the block did not end itself")
+
+
 @pytest.mark.slow
 def test_back_to_none_the_idle_block_ends_itself_and_the_queued_one_is_cancelled(site, scheduler):
     site.open()
@@ -297,9 +308,7 @@ def test_back_to_none_the_idle_block_ends_itself_and_the_queued_one_is_cancelled
     site.ex.tick()
     site.tick(2)
     assert site.states() == ["running", "queued"]
-    site.w.clock.advance(2)
-    site.ex.tick()
-    assert node.stopped
+    _idle_out(site, node, 2)
     site.until(lambda: not site.blocks(*JOB_LIVE), "the blocks gone")
     assert [r["state"] for r in site.blocks()] == ["done", "cancelled"] and site.camp()["state"] == "open"
     more = site.rows(1)   # and from none again
@@ -373,6 +382,7 @@ def test_the_schedulers_start_of_a_block_is_what_its_time_runs_from(site, schedu
     site.tick(3)
     assert not looks
     site.w.clock.t = began + 200
+    site.sched.set(native, start_time=began, elapsed=200)   # a reading beside the look says the same start
     site.until(lambda: looks, "its directory read")
     site.start(native)
     site.sched.set(native, start_time=began, elapsed=260)
@@ -458,9 +468,7 @@ def _mute(site) -> None:
     assert not site.ex.start(site.w, hosts=("node-1",), native=native, skip=(0,))
     node = counterpart.Node(**counterpart.parse_args(site.ex.started[-1][1:]), host="node-1", clock=site.w.clock)
     site.tick(2)
-    site.w.clock.advance(node.idle_s + 2)
-    counterpart.keep_time(node)
-    assert node.stopped
+    _idle_out(site, node, look=lambda: counterpart.keep_time(node))
     site.end(native)
 
 
@@ -470,9 +478,7 @@ def _unreached(site) -> None:
     site.ex.dead.add(node.id)
     site.until(lambda: node.id in [r["lead_agent"] for r in site.blocks()], "its start heard")
     site.tick(3)
-    site.w.clock.advance(node.idle_s + 2)
-    site.ex.tick()
-    assert node.stopped
+    _idle_out(site, node)
 
 
 def _nothing_to_run(site) -> None:
@@ -481,9 +487,7 @@ def _nothing_to_run(site) -> None:
         asyncio.run(server._cancel(site.app, b["id"], "abort"))
     node = site.start()
     site.until(lambda: node.id in [r["lead_agent"] for r in site.blocks()], "its start heard")
-    site.w.clock.advance(node.idle_s + 2)
-    site.ex.tick()
-    assert node.stopped
+    _idle_out(site, node)
 
 
 def _no_longer_needed(site) -> None:
