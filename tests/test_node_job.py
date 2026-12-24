@@ -370,9 +370,11 @@ async def test_a_job_nothing_runs_in_ends_and_says_so(pbs, monkeypatch):
     pbs.clock.advance(200)
     pbs.exchange.tick()
     assert not node.stopped
-    pbs.clock.advance(200)
-    counterpart.keep_time(node)                                       # until it stops
+    for _ in range(5):   # a look that cannot read another process of the machine takes the node for busy
+        pbs.clock.advance(200)
+        node.tick()
     assert node.stopped
+    counterpart.keep_time(node)                                       # says why it ended
     assert await node_job.look(pbs.app, JOB) == replace(lead, ended=True)
 
 
