@@ -17,6 +17,7 @@ from tests.test_batch_phase1 import _batch_app, _ok_report, _sends, _start
 from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
     POOL,
     _BlockRunner,
+    _new_app,
     _opened,
     _pool_runners,
     _Res,
@@ -312,3 +313,64 @@ async def test_a_loop_whose_queue_has_another_ends(monkeypatch):
         assert loops == 1 and first.loop.done() and passes <= 15, (loops, passes)
     finally:
         await app.reconciler.close()
+
+
+async def test_two_waits_on_one_campaign_do_not_keep_each_other_awake(world, monkeypatch):  # noqa: F811
+    """After a restart the campaign is held to be read: no loop of its own, so a `status(…, wait_s)` makes the passes
+    itself. Two at once rest between theirs: neither wakes the other at the end of each."""
+    from hpc_bridge import server, work_queue
+
+    _c, b = await _with_rows(world, 10)
+    app = _new_app(world).app
+    passes: list[str] = []
+    real = work_queue._pass
+
+    async def counted(app_, q, deadline):
+        passes.append(q.id)
+        await real(app_, q, deadline)
+
+    monkeypatch.setattr(work_queue, "_pass", counted)
+    monkeypatch.setattr(work_queue, "TICK_S", 0.5)
+    first, second = await asyncio.gather(*(server._status(app, b.batch_id, wait_s=2) for _ in range(2)))
+    assert first.counts.in_flight and second.counts.in_flight, (first, second)   # both waited to the end
+    assert 2 < len(passes) <= 12, len(passes)
+
+
+# ---- a batch that ended while a yes was on its way -------------------------------------------------------------------
+
+async def test_a_yes_does_not_reopen_a_batch_that_ended_while_the_block_was_checked():
+    """The user's yes to a drained batch checks the block first, which may take a while: its last rows come back in
+    that time and end it. The answer is that it is done; its end is on the record once."""
+    from hpc_bridge import core, server, work_queue
+
+    app, _rt, runner = await _batch_app(workers=3)
+    out = await _start(app, n=2)
+    await server._cancel(app, out.batch_id, "drain")
+    assert app.ledger.batch(out.batch_id)["state"] == "needs_confirmation"
+
+    async def slow(app_, confirm_spend, **kw):
+        st = await core._batch_ensure_up(app_, confirm_spend, **kw)
+        for i, fut in enumerate(runner.futures):
+            fut.finish(_ok_report(i))
+        await work_queue.tick(app_, out.batch_id)
+        assert app_.ledger.batch(out.batch_id)["state"] == "done"
+        return st
+
+    again = await work_queue.run_batch(app, ensure_up=slow, batch_id=out.batch_id, confirm_spend=True)
+    assert again.phase == "done" and app.ledger.batch(out.batch_id)["state"] == "done", again
+    await work_queue.tick(app, out.batch_id)
+    ends = app.ledger._con.execute("select count(*) from event where kind = 'batch.done'").fetchone()
+    assert ends[0] == 1
+
+
+async def test_a_yes_does_not_reopen_a_campaigns_batch_whose_last_rows_just_came_back(world):  # noqa: F811
+    """The same, for a campaign's batch drained alone: the pass its yes starts with ends it."""
+    from hpc_bridge import server
+
+    c, b = await _with_rows(world, 2)
+    [runner] = _pool_runners(world, c.token)
+    await server._cancel(world.app, b.batch_id, "drain")
+    assert world.app.ledger.batch(b.batch_id)["state"] == "needs_confirmation"
+    runner.run_queued(world)
+    again = await server._run_batch(world.app, batch_id=b.batch_id, confirm_spend=True)
+    assert again.phase == "done" and world.app.ledger.batch(b.batch_id)["state"] == "done", again

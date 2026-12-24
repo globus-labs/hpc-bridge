@@ -12,7 +12,7 @@
 
 ### Shared by both records
 
-The row and its wrapper; a `Queue` per record in this process, one pass at a time (`tick`, `_pass`) and one background loop (`_loop`: every pass ends by waking what waits on the queue, so two loops would never rest; a resume ends the old one, and a loop whose queue has another ends itself); admission (`_may_admit`, `_admit`: the record allows, the backend's `room` answers, a filler sends); the sends' ids and task groups (`_note_sends`); collecting (`_collect`, `_came_back`, `_settle`); reading what this process holds no handle for (`_pull`, `_reconcile`, `_place`, `_never_answered`); finishing a batch (`_finish`); the answer about one batch (`_status_of`, its counts and rows) and the wait (`_wait_for_change`); the result wrapper's outcome words (`_outcome`, `_report_fields`, `_no_answer`); a batch's env (`batch_env`).
+The row and its wrapper; a `Queue` per record in this process, one pass at a time (`tick`, `_pass`) and one background loop (`_loop`: it alone waits on the queue's `wake`, which a finished task, a pause or a tool call's pass sets; a resume ends the old loop, and a loop whose queue has another ends itself); admission (`_may_admit`, `_admit`: the record allows, the backend's `room` answers, a filler sends); the sends' ids and task groups (`_note_sends`); collecting (`_collect`, `_came_back`, `_settle`); reading what this process holds no handle for (`_pull`, `_reconcile`, `_place`, `_never_answered`); finishing a batch (`_finish`); the answer about one batch (`_status_of`, its counts and rows) and the wait (`_wait_for_change`); the result wrapper's outcome words (`_outcome`, `_report_fields`, `_no_answer`); a batch's env (`batch_env`).
 
 ### Separate, and why
 

@@ -1052,6 +1052,12 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         # the new block, given knowing the old one is gone — the first call to find the reap was the batch's
         pre.reap.told = True
     st = await ensure_up(app, confirm_spend, size=derived)
+    if led.batch(bid)["state"] in ("done", "cancelled"):   # its last rows came back, or it was aborted, meanwhile
+        out = _status_of(app, bid)
+        out.block = st.block
+        out.notice = (f"{bid} ended while its block was checked: nothing of it is left to run. {st.notice or ''} "
+                      + (out.notice or "")).strip()
+        return out
     if derived is not None and st.status in ("needs_confirmation", "needs_account") and not sz.is_derived(st.block,
                                                                                                        derived):
         return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
@@ -1127,10 +1133,9 @@ async def _resume_in_campaign(app: AppCtx, bid: str, *, confirm_spend: bool) -> 
     user's yes while its campaign is open; a batch whose CAMPAIGN is paused resumes with it —
     open_campaign(campaign_id=…, confirm_spend=True)."""
     led = _led(app)
-    b = led.batch(bid)
-    cid = str(b.get("campaign_id") or "")
+    cid = str(led.batch(bid).get("campaign_id") or "")
     await tick(app, cid)
-    camp = led.campaign(cid)
+    b, camp = led.batch(bid), led.campaign(cid)   # as the pass left them: it may have ended the batch
     if camp is None:
         return refused(f"{bid}'s campaign {cid} is not in the ledger", bid=bid)
     if camp["state"] != "open" or not _mine(app, camp):
@@ -1656,8 +1661,8 @@ def _start_loop(app: AppCtx, q: Queue | None) -> None:
 
 async def _loop(app: AppCtx, qid: str) -> None:
     """The queue's background pass: collect, admit, and act on what falls due (a campaign's deadline, an abort at it
-    included) with no tool call, until nothing more can happen without one (`_rest_s`). One loop a queue: every pass
-    ends by waking what waits on the queue, so two of them would never rest."""
+    included) with no tool call, until nothing more can happen without one (`_rest_s`). It alone waits on `q.wake`, so
+    a queue has one loop."""
     while True:
         try:
             await tick(app, qid)
@@ -1780,7 +1785,8 @@ async def _pass(app: AppCtx, q: Queue, deadline: float | None) -> None:
             _admit(app, q)
     _finish(app, q)
     q.backend.passed(app, q)
-    q.wake.set()
+    if deadline is not None:   # the steps a tool call's pass leaves are the loop's next
+        q.wake.set()
 
 
 async def _keep_batch(app: AppCtx, q: Queue, deadline: float | None) -> bool:
@@ -2792,7 +2798,8 @@ async def _wait_for_change(app: AppCtx, qid: str, bid: str, wait: float, deadlin
     """Until the batch's phase changes or a row of it needs the agent (`change_key`, against `before`: the batch as the
     call found it), or nothing more can happen (`_settled`), or `wait` is up — rows that complete cleanly are reported,
     never waited on. The loop of the queue that runs it does the passes when it runs; otherwise this call does, as the
-    loop would. Returns whether a pass was found busy (the answer says so)."""
+    loop would. It rests by the clock, never on `q.wake`, which is the loop's: two calls waiting at once would wake each
+    other. Returns whether a pass was found busy (the answer says so)."""
     led = _led(app)
     end = time.monotonic() + wait
     while change_key(led, bid) == before and not _settled(app, qid, bid):
@@ -2801,12 +2808,7 @@ async def _wait_for_change(app: AppCtx, qid: str, bid: str, wait: float, deadlin
         if left <= 0 or (q is None and qid == bid):   # (a batch another server took over: the answer is its record)
             return False
         looping = q is not None and q.loop is not None and not q.loop.done()
-        wake = q.wake if q is not None else asyncio.Event()   # a campaign another live server holds: its record moves
-        wake.clear()
-        try:
-            await asyncio.wait_for(wake.wait(), timeout=min(left, 0.5 if looping else TICK_S))
-        except TimeoutError:
-            pass
+        await asyncio.sleep(min(left, 0.5 if looping else TICK_S))
         if not looping:
             try:
                 await tick(app, qid, deadline=deadline)

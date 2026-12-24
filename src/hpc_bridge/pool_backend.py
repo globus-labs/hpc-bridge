@@ -101,7 +101,7 @@ class Queue:
     last_end: float = 0.0
     # one pass at a time: the background loop's and a tool call's
     passing: asyncio.Lock = field(default_factory=asyncio.Lock)
-    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    wake: asyncio.Event = field(default_factory=asyncio.Event)   # ends the loop's rest early; it alone waits on it
     loop: asyncio.Task[None] | None = None
 
 
