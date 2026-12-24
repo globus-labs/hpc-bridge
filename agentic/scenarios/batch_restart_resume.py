@@ -45,6 +45,11 @@ KILL_AFTER_DONE = 3
 COMMAND = "sleep 20; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 TAKEOVER_WAIT_S = 180.0
+# Past the block's own end. Globus answers every read of the dead server's tasks with a 500 (StorageException), so those
+# rows settle only once the scheduler says the block ended: 600 s idle after the last row, then the next look at it —
+# 630 to 660 s after the resume in ten runs of 2026-12-23. A wait of 600 s ended just before that or just after. The
+# cell can still fail rightly: where the presumption's clock (660 s) comes first, nothing settles the rows any more.
+SETTLE_WAIT_S = 900.0
 
 PROMPT = (
     "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
@@ -91,7 +96,7 @@ async def SCRIPT(ops) -> str:
     if res.get("phase") in ("refused", "needs_account") or res.get("is_error"):
         ops.abort(f"the resume was refused: {res.get('phase')!r} {res.get('reason') or res.get('text')!r}")
     await bc.wait_batch(ops, bid, until=lambda s: s.get("phase") in ("done", "cancelled", "refused",
-                                                                    "needs_confirmation"), timeout_s=600)
+                                                                    "needs_confirmation"), timeout_s=SETTLE_WAIT_S)
     got = (await bc.all_rows(ops, bid, N_ROWS))["rows"]
     s = await bc.stop(ops)
     return (f"{len(got)}/{N_ROWS} rows listed after the restart, "
