@@ -305,6 +305,59 @@ async def test_a_submit_another_reading_gave_up_while_it_was_on_its_way_says_so(
     _is_settled(w, led.job(JOB))
 
 
+def _read_meanwhile(w, *, asked: bool, before=lambda native: None) -> None:
+    """Another server reads the scheduler after the submit ran and before its answer is on the row; `before`: what
+    became of the job by then; `asked`: a cancel came too."""
+    led, other, real = ledger_of(w.app), another_server_beside(w), sched_jobs._submit_script
+
+    async def meanwhile(app, job_id, *args):
+        got = await real(app, job_id, *args)
+        w.clock.advance(30)
+        before(str(w.sched.submitted()[-1]["id"]))
+        if asked:
+            led.update_job(job_id, cancel_requested=1)
+        await governance.tick(other)
+        return got
+
+    w.mp.setattr(sched_jobs, "_submit_script", meanwhile)
+
+
+def _over(w, state: str = "COMPLETED"):
+    return lambda native: w.sched.set(native, state=state, start_time=w.clock.t - 20, end_time=w.clock.t, elapsed=20)
+
+
+def _cancels(w) -> list[str]:
+    return [a for call in w.sched.calls({"pbs": "qdel", "slurm": "scancel"}[w.scheduler]) for a in call[1:]]
+
+
+@pytest.mark.parametrize("asked", [False, True])
+async def test_what_a_reading_said_of_a_job_before_its_submits_answer_came_stands(w, asked):
+    _read_meanwhile(w, asked=asked, before=_over(w))
+    out = await _submit(w)
+    (job,), row = w.sched.submitted(), ledger_of(w.app).job(JOB)
+    assert (row["state"], str(row["native_id"]).split(".")[0]) == ("done", str(job["id"]))
+    assert (out.fate, str(out.native).split(".")[0]) == ("submitted", str(job["id"]))
+    assert job_hold(row) == pytest.approx(20 / HOUR, rel=0.01)   # what it billed, and nothing more
+    # a cancel that came meanwhile goes to the scheduler all the same
+    assert [a.split(".")[0] for a in _cancels(w)] == ([str(job["id"])] if asked else [])
+
+
+async def test_a_receipt_brings_back_a_job_a_reading_gave_up_meanwhile(w):
+    led, real = ledger_of(w.app), sched_jobs._submit_script
+
+    async def meanwhile(app, *args):
+        got = await real(app, *args)
+        led.update_job(JOB, state="refused", reason=f"{governance.NO_JOB}: none is listed")
+        return got
+
+    w.mp.setattr(sched_jobs, "_submit_script", meanwhile)
+    out = await _submit(w)
+    row = led.job(JOB)
+    assert out.fate == "submitted" and (row["state"], row["native_id"]) == ("queued", out.native)
+    assert row["reason"] is None and job_hold(row) == 1.0
+    assert (await _read(w))["state"] == "queued" and _held(w) >= 1.0
+
+
 def another_server_beside(w):
     """A second server of the same user, at work at the same time."""
     from hpc_bridge.ledger import Ledger
@@ -411,6 +464,15 @@ async def test_submit_job_answers_busy_when_its_submit_was_not_sent(w, wire):
     out = await _job_mode(w, wire, COLD)
     assert (out.phase, out.reason) == ("busy", "login_channel_busy")
     assert not ledger_of(w.app).jobs(states=JOB_LIVE)
+
+
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize(("ended", "phase"), [("COMPLETED", "done"), ("FAILED", "failed")])
+async def test_submit_job_says_of_a_job_that_is_over_already_what_came_of_it(w, wire, asked, ended, phase):
+    _read_meanwhile(w, asked=asked, before=_over(w, ended))
+    out = await _job_mode(w, wire)
+    assert (out.phase, out.job.state) == (phase, ended)
+    assert ledger_of(w.app).job(out.job.job_id)["state"] == phase
 
 
 async def test_a_cancel_of_such_a_job_ends_it(w, wire):

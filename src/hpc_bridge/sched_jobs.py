@@ -136,6 +136,7 @@ from .models import (
     EnvelopeInfo,
     EnvelopeRequest,
     JobInfo,
+    JobPhase,
     JobStatus,
     JobTerms,
     PartitionShape,
@@ -1335,8 +1336,13 @@ async def submit_reserved(app: AppCtx, job_id: str, text: str, spec: Spec, *, se
         if row.get("state") == "refused":
             return JobSubmit("not_sent", "stopped", why=str(row.get("reason") or ""), path=path)
         native = row.get("native_id")
-    elif native is not None:
-        led.update_job(job_id, native_id=native, state="queued")
+    elif native is not None and not led.move_job(job_id, only_from=("reserved", "submit_unknown"), native_id=native,
+                                                 state="queued"):
+        # another server's reading found the job first, and what it says of it stands; the id is the submit's own (an
+        # array's is what qdel takes). A row it gave up instead is live again: the receipt names its job
+        known = (led.job(job_id) or {}).get("native_id")
+        led.update_job(job_id, native_id=native, **({} if known else {
+            "state": "queued", "reason": None, "sched_state": None, "ended_at": None, "meter_source": "none"}))
     cancelled = None
     if (led.job(job_id) or {}).get("cancel_requested"):   # it came while the submit was in flight: it ends at once
         cancelled = await sched_channel._scancel(app, [native] if native else [], names=None if native else [job_id])
@@ -1404,6 +1410,12 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
         await tick(app, envelope_ids=[e["id"]])
         row = led.job(job_id) or row
         gone = row.get("state") not in JOB_LIVE      # by its state after the cancel, never scancel's rc
+        if row.get("state") in ("done", "failed", "ended"):   # not the cancel's doing, or not known to be
+            return JobStatus(phase=_PHASE[row["state"]], reason="stopped", job=job_info(row), terms=terms,
+                             envelope=envelope_info(app, led.envelope(e["id"]) or e),
+                             notice=(f"{job_id} reached the scheduler as job {out.native} while a stop or cancel asked "
+                                     f"for it, and it has ended ({row.get('sched_state')}): status('{job_id}') says "
+                                     "what came of it."))
         led.update_job(job_id, reason="a stop or cancel came while it was submitted: cancelled at once")
         return JobStatus(phase="cancelled" if gone else "queued", reason="stopped",
                          job=job_info(led.job(job_id) or row), terms=terms,
@@ -1415,20 +1427,22 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                                     f"— call cancel('{job_id}', 'abort').")))
     terms.script_path = out.path
     info = envelope_info(app, led.envelope(e["id"]) or e)
-    return JobStatus(phase="queued", job=job_info(row, app), terms=terms, envelope=info,
+    over = "" if row.get("state") in JOB_LIVE else f" It has already ended ({row.get('sched_state')})."
+    return JobStatus(phase=_PHASE[row["state"]], job=job_info(row, app), terms=terms, envelope=info,
                      notice=(f"{job_id} submitted as scheduler job {out.native} ({spec.basis}, at most "
                              f"{fig_up(spec.worst_case)} {spec.unit}{cost_words(terms, spec.unit)}); "
                              f"envelope {e['id']}: "
                              f"{_room_left(info)} of {fig(info.cap)} left, deadline {info.deadline}. "
                              f"Script: {out.path}. Follow it with status('{job_id}'); end it with "
-                             f"cancel('{job_id}', 'abort').")
+                             f"cancel('{job_id}', 'abort').{over}")
                      + _unledgered_note(info))
 
 
 # ---- status and cancel of job- and env- ids --------------------------------------------------------------------------
 
-_PHASE = {"reserved": "queued", "submit_unknown": "queued", "held": "queued", "queued": "queued", "running": "running",
-          "done": "done", "failed": "failed", "cancelled": "cancelled", "refused": "refused", "ended": "ended"}
+_PHASE: dict[str, JobPhase] = {
+    "reserved": "queued", "submit_unknown": "queued", "held": "queued", "queued": "queued", "running": "running",
+    "done": "done", "failed": "failed", "cancelled": "cancelled", "refused": "refused", "ended": "ended"}
 
 
 def _campaign_of(led: Ledger, row: dict[str, Any]) -> str:

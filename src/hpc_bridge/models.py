@@ -653,7 +653,7 @@ class EnvelopeRequest(BaseModel):
 
 
 JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "queued", "running", "done", "failed",
-                   "cancelled", "open", "exhausted", "draining", "closed"]
+                   "cancelled", "ended", "open", "exhausted", "draining", "closed"]
 
 
 class ToolAnswer(BaseModel):
@@ -723,7 +723,7 @@ class JobStatus(_OmitsNullReason):
     run, without confirm_spend first if that changed the route or the details: a yes given before was for the old
     terms) |
     queued | running |
-    done | failed | cancelled (the job, submitted)."""
+    done | failed | cancelled | ended (the job, submitted; one that is over already has one of the last four)."""
 
     phase: JobPhase
     reason: str | None = None   # omitted when None (_OmitsNullReason)
