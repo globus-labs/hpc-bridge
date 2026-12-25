@@ -19,11 +19,19 @@ from hpc_bridge import server, work_queue
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import JOB_LIVE, Ledger
 from hpc_bridge.models import EndpointStatus
-from tests.support.sessions import _none
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
-from tests.test_restart_block_record import EID, _session_1, _Slurm
-from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _login, _swarm_ends, _worded
+from tests.test_stop_kinds import (  # noqa: F401 - `site` is a fixture
+    JID,
+    _a_job,
+    _a_swarm,
+    _an_envelope,
+    _cancels,
+    _queued,
+    _swarm_ends,
+    _worded,
+    site,
+)
 
 _BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -110,33 +118,28 @@ async def test_a_stop_with_one_kind_asks_in_its_own_words_unchanged(world):  # n
 
 # ---- the teardown: Jobs-mode jobs asked about through the same ask (option b) ----------------------------------------
 
-async def test_red_a_teardown_with_a_live_job_asks_first_and_changes_nothing(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    env = _an_envelope(s1, EID)
-    jid = _a_job(s1, env, "4242")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    sent = _login(monkeypatch)
-    st = await server._teardown_endpoint(s1)
-    assert st.status == "needs_confirmation" and [j.job_id for j in st.jobs] == [jid], st
+async def test_red_a_teardown_with_a_live_job_asks_first_and_changes_nothing(world, site):  # noqa: F811
+    app = world.app
+    native = _queued(world, app)
+    st = await server._teardown_endpoint(app)
+    assert st.status == "needs_confirmation" and [j.job_id for j in st.jobs] == [JID] and native in st.notice, st
     assert 'teardown_endpoint(jobs="cancel")' in st.notice and 'teardown_endpoint(jobs="keep")' in st.notice, st.notice
-    assert s1.state.endpoint_id == EID and s1.teardown_task is None, s1.state      # nothing torn down
-    assert Ledger.open().envelope(env)["state"] == "open" and sent == [], sent    # nor admission closed, nor a cancel
+    assert app.state.endpoint_id == CAMP_EID and app.teardown_task is None and site.torn == [], app.state   # nothing torn
+    env = Ledger.open().job(JID)["envelope_id"]
+    assert Ledger.open().envelope(env)["state"] == "open" and _cancels(world) == []   # nor admission closed, nor a cancel
 
 
-async def test_red_teardown_jobs_keep_tears_down_and_names_the_jobs_that_bill_on(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    env = _an_envelope(s1, EID)
-    jid = _a_job(s1, env, "4242")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
-    st = await server._teardown_endpoint(s1, jobs="keep")
-    assert s1.state.endpoint_id is None and "torn down" in st.notice, st
-    assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [jid], st
-    assert "Kept running, as asked" in st.notice and f"cancel('{jid}', 'abort')" in st.notice, st.notice
+async def test_red_teardown_jobs_keep_tears_down_and_names_the_jobs_that_bill_on(world, site):  # noqa: F811
+    app = world.app
+    native = _queued(world, app)
+    st = await server._teardown_endpoint(app, jobs="keep")
+    assert app.state.endpoint_id is None and [eid for eid, _up in site.torn] == [CAMP_EID], st
+    assert "torn down" in st.notice, st.notice
+    assert st.status == "draining" and st.spend_stopped is False and [j.job_id for j in st.jobs] == [JID], st
+    assert "Kept running, as asked" in st.notice and f"cancel('{JID}', 'abort')" in st.notice, st.notice
     led = Ledger.open()
-    assert led.job(jid)["state"] == "queued" and led.envelope(env)["state"] == "draining"
+    assert led.job(JID)["state"] == "queued" and led.envelope(led.job(JID)["envelope_id"])["state"] == "draining"
+    assert _cancels(world) == [] and world.sched.job(native)["state"] == "PENDING"
 
 
 async def test_red_teardown_jobs_cancel_ends_them_before_the_endpoint_goes_and_is_down_once_none_bills(world, monkeypatch):  # noqa: F811
@@ -161,7 +164,7 @@ async def test_red_teardown_jobs_cancel_ends_them_before_the_endpoint_goes_and_i
 async def test_red_teardown_jobs_cancel_unconfirmed_is_never_down(world, monkeypatch):  # noqa: F811
     """The scheduler took the cancel and still lists the job when the wait is over (a cancel lag): the job is named,
     never `down`, and the words say the cancel went. (A cancel the scheduler did not take tears nothing down:
-    test_stop_one_ask_r1, finding 3 — the restart world's login answers no scancel, so this is the fake scheduler's.)"""
+    test_stop_one_ask_r1, finding 3.)"""
     native = world.sched.add_job(state="RUNNING", name=f"hpcb-{JID}")
     jid = _a_job(world.app, _an_envelope(world.app, CAMP_EID), native)
     world.sched.knob(cancel_lag=1000)
@@ -178,8 +181,8 @@ async def test_red_a_teardown_with_a_campaign_and_a_job_asks_about_both_at_once(
     monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", _torn)
     st = await server._teardown_endpoint(world.app)
     assert st.status == "needs_confirmation" and cid in st.notice and [j.job_id for j in st.jobs] == [jid], st
-    assert 'teardown_endpoint(jobs=…, campaigns="cancel")' in st.notice, st.notice
+    assert "teardown_endpoint(jobs=…, campaigns=…)" in st.notice, st.notice
     assert Ledger.open().campaign(cid)["state"] == "open" and not _cancelled(world, native)
     sent, last = await _worded(lambda **kw: server._teardown_endpoint(world.app, **kw), "teardown")
-    assert sent == [{}, {"jobs": "keep", "campaigns": "cancel"}], sent
-    assert last.status == "draining" and [j.job_id for j in last.jobs] == [jid], last
+    assert sent == [{}, {"jobs": "keep", "campaigns": "keep"}], sent
+    assert last.status == "draining" and [j.job_id for j in last.jobs] == [jid] and cid in last.notice, last
