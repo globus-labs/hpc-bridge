@@ -21,12 +21,17 @@ still writes one results file and one log, and pushes once.
 
 **It tests what ships: hpc-bridge's stewards are on** (the product's default since 0.1.36; [below](#a-stewards-sweep)).
 `--no-stewards` turns them off (`HPC_BRIDGE_STEWARDS=0`), as the runner ran before. Node telemetry rides them as the
-product has it (on), unless your own shell sets `HPC_BRIDGE_TELEMETRY=0`. With them on, the sweep needs the Academy
-exchange's consent for the stewards to be heard (optional in hpc-bridge and asked apart from its login):
-`python -m live.run --globus-login`, once, in your own terminal, or `authenticate(stewards=True)` in a session. Each runs block's
-dry-run line says what its steward should do and what the stewards do to its bill: nothing, except a one-core block on
-a partition with block memory (Delta's and Expanse's 2000 MB), which is asked only where hpc-bridge's rate rule bills it
-the same. A job's request never changes.
+product has it (on), unless your own shell sets `HPC_BRIDGE_TELEMETRY=0`. Each runs block's dry-run line says what its
+steward should do and what the stewards do to its bill: nothing, except a one-core block on a partition with block
+memory (Delta's and Expanse's 2000 MB), which is asked only where hpc-bridge's rate rule bills it the same. A job's
+request never changes.
+
+**Whose job a runs block is.** A facility route's block is Globus Compute's, as before. A personal route's (or a
+cluster brought as your own) is a job hpc-bridge submits itself over the login node; the node program in it takes the
+commands over the Academy exchange, and is its own steward. So a sweep needs the exchange's consent, asked apart from
+hpc-bridge's login, when the stewards are on **or** a personal route's runs block is in the plan, whatever
+`--no-stewards` says: `python -m live.run --globus-login`, once, in your own terminal, or
+`authenticate(stewards=True)` in a session. Without it nothing runs ([below](#a-stewards-sweep)).
 
 ```sh
 cp live/facilities.local.example.yaml live/facilities.local.yaml   # once: your SSH hosts (gitignored)
@@ -126,7 +131,9 @@ second one says so and runs nothing (exit 2).
    budget); `walltime` defaults to `00:05:00` (the check needs under a minute, and a short job backfills sooner; a
    facility endpoint whose template fixes the walltime refuses another, `runs: terms not as asked`: name the route's
    own there); the partition and size default to the registry route's. A GPU block needs `gpu: true` for the
-   facility. A route with no account or no runs block is skipped.
+   facility. A route with no account or no runs block is skipped. So is a personal route's block where the registry
+   says the facility's compute nodes cannot reach the Academy exchange (`node_exchange: none`; `runs: its nodes do not
+   reach the exchange`): it could never take a command.
 2. `python -m live.run --level runs --dry-run` prints each route's block (the account masked). Nothing remote.
 3. `python -m live.run --level runs [--only …]`. Per route, after its connects passes:
    - **the budget, before anything bills:** hpc-bridge's own terms for the block (ensure_endpoint_up with no spend
@@ -143,6 +150,13 @@ second one says so and runs nothing (exit 2).
      long`, or `failed` if that stop is not confirmed); `hostname; nproc` on it; then `stop_endpoint`. A facility
      endpoint cannot cancel a block: its stop drains, and the runner prints the job id and the `scancel <id>` /
      `qdel <id>` that ends it now;
+   - **a personal route's node:** the terminal says what its node did, in one line: whether it reached the exchange, and
+     how (directly, or through a proxy), how long after its job began its first answer came, and whether the stop ended
+     the job and the scheduler's accounting has its end. A job that runs three minutes with nothing heard from its node
+     is stopped at once, not at the end of its queue budget, and the route is `failed`, `runs: its nodes do not reach the
+     exchange`; one hpc-bridge cannot submit is given up after a few looks. A short probe (`curl` from the block to the
+     exchange's address) says which way out the node has; it never changes the result. All of it is `node` in the
+     sweep's local log, with the node's name: only the reason and the result are published;
    - **the reconciliation:** once the job has left the queue, the scheduler's own record for that job id (`sacct -j`,
      `qstat -x -f`) is read over a login node — the personal route's own; a facility route's over the same facility's
      personal route, after it — and checked against the worst case hpc-bridge's terms gave before the block started.
@@ -183,13 +197,13 @@ what turns them on; it is the watch, and it stays.
   your shell has: the product's default (on: the variable dropped) unless `--no-stewards` (0); `--stewards` and
   `--no-stewards` together are refused. hpc-bridge reads it once, at server start, and the runner's session reads it
   the same way. Node telemetry rides the stewards at its default (on) unless your shell sets `HPC_BRIDGE_TELEMETRY=0`.
-  With stewards on, a steward is placed only once the Academy exchange's consent is given: optional in hpc-bridge, a
-  second login of its own, apart from hpc-bridge's (vault `Planned/Stewards.md` §8, B).
-- **The consent, current.** Before any sweep the runner checks that hpc-bridge's login and, with stewards on, that
-  consent are each CURRENT, by a real refresh of their tokens, never only that a token is stored (the maintainer's
-  decision, 2026-12-17; `run.globus_state`). One that is missing, or that Globus refuses to refresh (revoked, or
-  expired unused), and the sweep runs nothing: without the consent no steward is placed, so none would be heard. The
-  dry run says where each stands, and gives the one command to run in your own terminal:
+  A steward is placed only once the Academy exchange's consent is given: a second login of its own, apart from
+  hpc-bridge's (vault `Planned/Stewards.md` §8, B).
+- **The consent, current.** Before any sweep the runner checks that hpc-bridge's login is CURRENT and, with stewards on
+  or a personal route's runs block in the plan, that consent too, each by a real refresh of its tokens, never only that
+  a token is stored (the maintainer's decision, 2026-12-17; `run.globus_state`). One that is missing, or that Globus
+  refuses to refresh (revoked, or expired unused), and the sweep runs nothing: without the consent hpc-bridge submits
+  no block on a personal route and places no steward. The dry run says where each stands, and gives the one command to run in your own terminal:
   `python -m live.run --globus-login`. It asks again only what is not current — hpc-bridge's own login, the
   exchange's consent, or both — and a browser opens Globus's consent page (`authenticate(stewards=True)` in a session
   asks the consent too).
@@ -198,10 +212,12 @@ what turns them on; it is the watch, and it stays.
   month's ledger read hpc-bridge's own terms, which include it.
 - **Per route that passes runs:**
   - the node program's install is waited for first (SSH);
-  - the block's steward: its placement (a mailbox, or why none), then its `started`, a heartbeat and a live `status()`;
+  - a facility route's block steward: its placement (a mailbox, or why none), then its `started`, a heartbeat and a live
+    `status()`. An SSH route's block has none beside it: its own node program is judged, by what a runs sweep records of
+    its node (above), and passes when it answered and the scheduler's accounting has the end its stop asked for;
   - an egress probe from the block to the exchange's address (directly, as the job's environment has it, and through
     the registry's `node_proxy`);
-  - the stop's `end()` calls, recorded, and the scheduler's End for the block's job, by its id;
+  - on a facility route, the stop's `end()` calls, recorded, and the scheduler's End for the block's job, by its id;
   - on an SSH route, one tiny job: the runs block's `job: {cores, gpus, memory_gb, walltime ≤ 00:03:00, cap}`,
     default one core with the block's cap, running `sleep 60; hostname`. Its steward's `started` and `exit` are read,
     and it is booked and settled in the month as a block is. Its yes sits behind its own budget check.

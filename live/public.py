@@ -90,10 +90,14 @@ TERMS_DIFFER = "runs: terms not as asked"         # hpc-bridge's terms are not t
 CONNECTS_FIRST = "runs: connects did not pass"
 QUEUED_TOO_LONG = "runs: queued too long"         # still queued past its queue budget: stopped (skipped)
 RUNS_NO_ANSWER = "runs: no answer in time"
+# a personal route's block takes its commands over the Academy exchange: its job ran and its node program never got
+# there (failed), or the registry says the facility's nodes cannot (`node_exchange: none`: skipped, nothing started)
+NODE_UNREACHED = "runs: its nodes do not reach the exchange"
 FIXED = frozenset({PASS_FACILITY, PASS_LOGIN, PAUSED, NO_HOST, NOT_SIGNED_IN, NEEDS_SIGN_IN, NO_GLOBUS, SSH_REFUSED,
                    INTERRUPTED, NOT_UP, UNREACHABLE, TIMED_OUT, OFFLINE, LOGIN_NO_ANSWER,
                    PASS_RUNS, OVER_BUDGET, OVER_MONTH, NO_ACCOUNT, NOT_CONFIGURED,
-                   COST_UNKNOWN, NO_GPU, TERMS_DIFFER, CONNECTS_FIRST, QUEUED_TOO_LONG, RUNS_NO_ANSWER})
+                   COST_UNKNOWN, NO_GPU, TERMS_DIFFER, CONNECTS_FIRST, QUEUED_TOO_LONG, RUNS_NO_ANSWER,
+                   NODE_UNREACHED})
 _FIGURE = r"\d{1,4}(?:\.\d{1,4})?"   # a figure in a reason: at most four decimals (`figure`)
 _ANSWERED = re.compile(r"^connect: answered (?P<p>[a-z_]+)$")
 _CMD_FAILED = re.compile(r"^(versions|scheduler|allocations): command failed \(rc -?\d{1,5}\)$")
