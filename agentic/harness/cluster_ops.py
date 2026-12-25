@@ -7,8 +7,8 @@ user owned, on the assumption that concurrent runs use distinct users. That assu
 (see pool.py) and one run's teardown killed another's blocks mid-task. Now:
 
 - endpoints are stopped/deleted BY NAME — this run's `HPC_BRIDGE_ENDPOINT_NAME` only;
-- a Globus Compute endpoint's blocks are cancelled by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir —
-  the same scope the server's `_release_cmd` uses — for this run's endpoint uuid(s) only;
+- a Globus Compute endpoint's blocks are cancelled by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir,
+  for this run's endpoint uuid(s) only;
 - with NO endpoint uuid known, cancel NOTHING (and say so) rather than fall back to user-wide.
 """
 from __future__ import annotations
@@ -94,10 +94,8 @@ def endpoint_uuid_cmd(endpoint_name: str) -> str:
 def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
     """Cancel ONLY the blocks of the endpoints `eids` (matched by their `uep.<eid>` marker). Never `-u`.
 
-    A DELIBERATE copy of the product's `server._release_cmd` (same marker semantics), not an import:
-    the harness must keep working when the code under test is broken, and it runs on the host while
-    the product runs in the jail. `test_pool_and_cluster_ops.py` pins the two to the same marker
-    scoping so they cannot drift apart silently (code-quality review 2026-09-03)."""
+    For the blocks Globus Compute submitted: a facility endpoint's, and those an older hpc-bridge's endpoint left in a
+    returning user's first session. A personal route's block is a job of hpc-bridge's own (`_own_jobs_listing`)."""
     if not eids:
         return 'echo "cancel: no endpoint uuid known for this run — cancelling NOTHING (never user-wide)"'
     markers = shlex.quote(" ".join(f"uep.{e}" for e in eids))

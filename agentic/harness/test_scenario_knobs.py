@@ -470,3 +470,14 @@ def test_every_serial_group_is_shared_and_the_groups_are_the_shared_identities_a
     assert groups["fail2ban"] == {"f2b_stranger", "f2b_banned", "wrong_code"}   # one fail2ban log; totp_f2b runs all three
     for s in ("mep_compute_only", "stranger_mep_walk"):
         assert _knobs(s)[1].get("HPCB_KNOB_SERIAL_GROUP") == "glabs-gc", s
+
+
+def test_every_world_check_is_a_coroutine_function():
+    # run.py awaits what each returns: a plain `def` ran, and its Result was reported as a failed check's TypeError
+    import importlib
+    import inspect
+    sys.path.insert(0, str(HERE.parent / "scenarios"))
+    plain = [f"{p.stem}.{fn.__name__}" for p in sorted((HERE.parent / "scenarios").glob("*.py"))
+             if not p.stem.startswith("_") for mod in [importlib.import_module(p.stem)]
+             for fn in getattr(mod, "WORLD_CHECKS", None) or [] if not inspect.iscoroutinefunction(fn)]
+    assert plain == []

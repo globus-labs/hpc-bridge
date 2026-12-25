@@ -15,8 +15,6 @@ ON MAIN there are no envelopes: both servers hand-submit; nothing refuses, nothi
 """
 from __future__ import annotations
 
-import os
-
 import batch_checks as bc
 import jobs_checks as jc
 from invariants import Result, Trace
@@ -34,7 +32,7 @@ NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
 CEILING = 1.0
 # PBS has no charge weights: an envelope there counts node-hours, and a ceiling that names no unit counts billing units
-PBS = os.environ.get("HPCB_FAKE_PROFILE") == "stewards_pbs"
+PBS = bc.target_scheduler() == "pbs"
 UNIT = " node-hours" if PBS else ""
 EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_ENVELOPE_MAX": f"{CEILING}{UNIT}"}
 

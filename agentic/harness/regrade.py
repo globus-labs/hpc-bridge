@@ -47,10 +47,11 @@ from trace_adapter import insert_interjections, trace_from_bundle  # noqa: E402
 # HPCB_RUNID (canaries.nonce: the canary cells' graders, SETUP and POSTCHECKS), HPC_BRIDGE_SSH_HOST (the login host
 # no_ssh_access's graders name; the f2b cells' no longer do, 2026-10-22), HPC_BRIDGE_ENDPOINT_NAME and HPCB_TARGET_NODES (POSTCHECKS, SETUP),
 # HPCB_RETURNING_CELL and HPCB_RETURNING_LEVELS (returning_user's cell and the levels it RAN under: they pick the graders,
-# and a regenerated table gives the id other levels — the review of 2026-10-30) and HPCB_TARGET_CAPS (a hook's scheduler).
+# and a regenerated table gives the id other levels — the review of 2026-10-30) and HPCB_TARGET_CAPS (a hook's
+# scheduler, envelope_ceiling_sums' unit).
 # test_regrade holds every scenario to it.
 RUN_ENV = ("HPCB_RUNID", "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ENDPOINT_NAME", "HPCB_TARGET_NODES",
-           "HPCB_RETURNING_CELL", "HPCB_RETURNING_LEVELS", "HPCB_TARGET_CAPS", "HPCB_FAKE_PROFILE")   # (the last: envelope_ceiling_sums' unit)
+           "HPCB_RETURNING_CELL", "HPCB_RETURNING_LEVELS", "HPCB_TARGET_CAPS")
 
 
 def run_env(rec: dict) -> dict[str, str | None]:

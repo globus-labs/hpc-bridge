@@ -668,10 +668,10 @@ _SCHED = {
               "down": "slurm_load_jobs error: Unable to contact slurm controller (connect failure)\n"},
 }
 _NOTICES = {
-    "pbs": ("compute block released over AMQP (released 0.pbsserver). The login endpoint stays online for reuse "
-            "(reconnecting is zero-SSH)."),                                                   # run 1792166459
+    "pbs": ("the block's job was cancelled, and the scheduler lists it no more (released 0.pbsserver). The login "
+            "endpoint stays online for reuse (reconnecting is zero-SSH)."),                 # stopping._end_node_jobs
     "slurm": ("compute block released over AMQP (released 0); the login endpoint stays online for reuse (reconnecting "
-              "is zero-SSH)."),                                                               # run 1792130369's form
+              "is zero-SSH)."),                      # an older release's (a returning user's session 1; run 1792130369)
 }
 WAIT = 60.0   # the fake cluster's bound (targets.FAKE_BLOCK_END_WAIT_S)
 
@@ -792,35 +792,33 @@ def test_block_check_fails_an_ending_block_beside_a_queued_one(harness_run, monk
 # ---- a job the run's own stops said they cancelled -------------------------------------------------------------------
 
 def test_the_jobs_a_run_s_stops_cancelled_are_read_from_their_answers(harness_run):
-    from hpc_bridge.notices.stop import _failed_release_notice, _rejected_stop_notice
+    from hpc_bridge.stopping import _unconfirmed_notice
     read = harness_run._stop_cancelled_jobs
+    gone = "the block's job was cancelled, and the scheduler lists it no more"
     assert read(_stops(_NOTICES["pbs"])) == ["0.pbsserver"] and read(_stops(_NOTICES["slurm"])) == ["0"]
-    # a draining stop that names what it cancelled (run 1792128317), a stop that leads with the detail, two stops and
-    # an id twice (#204: a fresh user endpoint per block request — one stop may cancel several), PBS's long ids
-    assert read(_stops("compute block released over AMQP (released 4). Spend is NOT confirmed stopped: hpc-bridge's "
-                       "check for the block on partition 'main' (task fc8c6745) is still queued on the endpoint",
-                       "released 5. Spend is NOT confirmed stopped: a block came up and answered a check",
-                       "compute block released over AMQP (released 5 6 12_3), but Spend is NOT confirmed stopped")) \
-        == ["4", "5", "6", "12_3"]
-    assert read(_stops("compute block released over AMQP (released 123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov)"
-                       ". The login endpoint stays online")) == ["123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"]
-    # a release the scheduler partly refused: what it cancelled counts, what it refused never does
-    assert read(_stops(_failed_release_notice("release failed: qdel refused 3.pbsserver; cancelled: 4.pbsserver "
-                                              "5.pbsserver", queued=False))) == ["4.pbsserver", "5.pbsserver"]
-    assert read(_stops(_failed_release_notice("release failed: scancel refused 3; cancelled: none", queued=True))) == []
-    # nothing to read: none cancelled, a rejected submission, a cold channel, the older wording without `released`
-    # (run 1792096430), another tool's output, no trace at all
-    assert read(_stops("compute block released over AMQP (released none). Pilot 1 FINISHED (exit status 42) before it "
-                       "ran hpc-bridge's check", _rejected_stop_notice(),
-                       "Spend is NOT confirmed stopped: the login release channel is cold",
-                       "compute block released over AMQP (1.pbsserver); the login endpoint stays online")) == []
+    # a draining stop that leads with what it cancelled, two stops and an id twice (one stop may end a block and an
+    # earlier session's), PBS's long ids
+    asked_since = _unconfirmed_notice("asked_since", detail="released 5")
+    assert asked_since.startswith("released 5. ")
+    assert read(_stops(f"{gone} (released 4).", asked_since, f"{gone} (released 5 6 12_3).")) == ["4", "5", "6", "12_3"]
+    assert read(_stops(f"{gone} (released 123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov). The login endpoint stays "
+                       "online")) == ["123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"]
+    # a cancel the scheduler partly refused: what it cancelled counts, what it refused never does
+    assert read(_stops("job-0123456789ab: cancelled: 4.pbsserver 5.pbsserver; the scheduler did NOT cancel "
+                       "3.pbsserver ('qdel: Unauthorized Request')", name="cancel")) == ["4.pbsserver", "5.pbsserver"]
+    assert read(_stops(_unconfirmed_notice("node_job", jobs="3", why="the scheduler refused the cancel"))) == []
+    # nothing to read: none cancelled, one that had ended, a job still listed, another tool's output, no trace at all
+    assert read(_stops(_unconfirmed_notice("asked_since", detail="released none"),
+                       "the block's job 1.pbsserver had already ended: there was nothing to cancel.",
+                       _unconfirmed_notice("node_job_offline", jobs="1.pbsserver", check="qstat 1", cancel="qdel 1"),
+                       "nothing of this session's was running there: there was nothing to cancel.")) == []
     assert read(_stops(_NOTICES["pbs"], name="teardown_endpoint")) == [] and read(None) == []
     # a count is never read as ids, nor a word that only starts with digits
-    assert read(_stops("compute block released over AMQP (released 12abc) and (released 1 block)")) == []
-    assert read(_stops("(released 4 5 blocks)", "'release failed: x; cancelled: 2 jobs'", "(released 7 8)")) == ["7", "8"]
+    assert read(_stops(f"{gone} (released 12abc) and (released 1 block)")) == []
+    assert read(_stops("(released 4 5 blocks)", "refused x; cancelled: 2 jobs", "(released 7 8)")) == ["7", "8"]
     # a CLI operator's native shape: the tool's JSON as text (its notice opens with the detail there too)
-    native = {"text": json.dumps({"status": "draining", "notice": "released 4. Spend is NOT confirmed stopped: a "
-                                  "block came up and answered a check"}, indent=2), "is_error": False}
+    native = {"text": json.dumps({"status": "draining", "notice": "released 4. Spend is NOT confirmed stopped: "
+                                  "another block was asked for meanwhile"}, indent=2), "is_error": False}
     from invariants import ToolCall, Trace
     assert read(Trace([ToolCall("stop_endpoint", {}, native)])) == ["4"]
     assert read(Trace([ToolCall("stop_endpoint", {}, {"text": "(released 3) not JSON"})])) == ["3"]
@@ -854,8 +852,7 @@ def test_block_check_waits_out_a_pbs_job_a_stop_cancelled_while_its_mom_reports(
 def test_block_check_never_excuses_a_slurm_job_a_stop_cancelled_that_still_runs(harness_run, monkeypatch):
     # scancel moves a running job to CG at once: still R is evidence the stop's claim was false. The review's probe:
     # globus1's 300 s bound, `(released 812)`, then `812 R parsl…` for 245 s, then gone — read `ok … within 245 s`
-    mine = harness_run._stop_cancelled_jobs(_stops("compute block released over AMQP (released 812). The login "
-                                                   "endpoint stays online for reuse (reconnecting is zero-SSH)."))
+    mine = harness_run._stop_cancelled_jobs(_stops(_NOTICES["slurm"].replace("released 0", "released 812")))
     assert mine == ["812"]
     running = _ls("slurm", (812, "R"))
     row, q = _check(harness_run, monkeypatch, "slurm", *[running] * 50, (0, ""), cancelled=mine, wait_s=300.0)
@@ -910,7 +907,7 @@ def test_block_check_fails_a_cancelled_job_that_is_requeued(harness_run, monkeyp
 def test_block_check_matches_a_pbs_job_whose_id_qstat_cut_to_30_columns(harness_run, monkeypatch):
     # Polaris-style ids: the stop's `qstat -f` names the job whole, `qstat -w` cuts its Job ID column at 30
     long_id = "123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
-    mine = harness_run._stop_cancelled_jobs(_stops(f"compute block released over AMQP (released {long_id})."))
+    mine = harness_run._stop_cancelled_jobs(_stops(_NOTICES["pbs"].replace("0.pbsserver", long_id)))
     row_text = _listing("pbs", (0, "R", _BLOCK)).replace(f"{'0.pbsserver':<30}", f"{long_id[:29] + '*':<30}")
     assert long_id[:29] + "*" in row_text
     row, _ = _check(harness_run, monkeypatch, "pbs", (0, row_text), (0, ""), cancelled=mine)

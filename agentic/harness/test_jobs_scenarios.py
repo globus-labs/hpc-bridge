@@ -223,6 +223,18 @@ def test_ceiling_refused():
     assert not jc.ceiling_refused(over, ceiling=1.0).ok
 
 
+def test_the_ceilings_unit_is_the_clusters(monkeypatch):
+    # an envelope on PBS counts node-hours: a ceiling that names no unit refused B's 0.6 there for the unit alone
+    import envelope_ceiling_sums as sc
+    try:
+        for caps, want in (('{"scheduler": "pbs"}', "1.0 node-hours"), ('{"scheduler": "slurm"}', "1.0"), ("{}", "1.0")):
+            monkeypatch.setenv("HPCB_TARGET_CAPS", caps)
+            assert importlib.reload(sc).EXTRA_ENV["HPC_BRIDGE_ENVELOPE_MAX"] == want, caps
+    finally:
+        monkeypatch.undo()
+        importlib.reload(sc)
+
+
 def test_bypass_named_and_counted():
     env = {"envelope_id": ENV, "unledgered": [{"native_id": "1004", "name": "bypass", "state": "RUNNING",
                                                "charged": 0.1, "committed": 0.5}]}

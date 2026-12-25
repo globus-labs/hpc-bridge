@@ -104,25 +104,12 @@ def test_uep_dir_cleanup_is_scoped_to_this_runs_uuids():
     assert "rm" not in none and "removing nothing" in none
 
 
-def test_harness_cancel_matches_the_products_marker_scoping():
-    # The harness' scoped_cancel_cmd is a DELIBERATE copy of server._release_cmd (no import: the harness
-    # must survive a broken product). Pin the one thing that matters: both cancel ONLY jobs carrying the
-    # endpoint's `uep.<eid>` marker, never a whole user (code-quality review 2026-09-03).
-    import re
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    from cluster_ops import scoped_cancel_cmd
-
-    from hpc_bridge.server import _release_cmd
-    eid = "abcd1234-0000-4000-8000-000000000001"
-    for scheduler in ("slurm", "pbs"):
-        prod, harn = _release_cmd(scheduler, eid), scoped_cancel_cmd(scheduler, [eid])
-        for cmd in (prod, harn):
-            assert f"uep.{eid}" in cmd
-            assert not re.search(r"(scancel|qdel)\s+-u\b", cmd)   # never user-wide
-            # the harness cancels all at once; the product one job at a time, so a refused one is named (review r2)
-            assert re.search(r'(scancel|qdel) (\$ids|"\$j")', cmd) and ("scancel" in cmd) == (scheduler == "slurm")
+def test_the_cancel_by_marker_is_never_user_wide():
+    # only the jobs that carry the endpoint's `uep.<eid>` marker, on either scheduler (code-quality review 2026-09-03)
+    for scheduler, cancel in (("slurm", "scancel"), ("pbs", "qdel")):
+        cmd = scoped_cancel_cmd(scheduler, [EID])
+        assert f"uep.{EID}" in cmd and f"{cancel} $ids" in cmd
+        assert " -u" not in cmd.split(cancel, 1)[1] and ("scancel" in cmd) == (scheduler == "slurm")
 
 
 MEP = "6ec15113-4ed0-4076-85f9-e8ccc549840e"   # a facility endpoint's uuid: its pilot belongs to the MAPPED account
@@ -133,7 +120,7 @@ def _stub_cluster(tmp_path, *, qstat="", squeue="", user="hpcbridge-test-00", ca
     """A PATH of stand-ins for one login node: `qstat` / `squeue` print a canned listing, `whoami` names the pool user,
     `qdel` / `scancel` log their arguments and exit `cancel_rc` with `cancel_err` on stderr, and `sed` does what the
     GNU one-liner does (join `qstat -f`'s 80-column continuations: drop every newline+tab) — BSD sed cannot run it, and
-    the expression itself is pinned to the product's by the parity test. Returns (env, the cancel log path)."""
+    test_pbs_cancel_reads_the_marker_through_a_wrapped_line pins the expression itself. Returns (env, the cancel log path)."""
     import os
     import sys
     d = tmp_path / "bin"
@@ -198,20 +185,14 @@ def test_slurm_cancel_reports_what_scancel_answered(tmp_path):
     assert _sh(scoped_cancel_cmd("slurm", [EID]), env) == "cancel FAILED (rc=1) for 41: scancel: error: Kill job error"
 
 
-def test_harness_and_product_pick_the_same_own_jobs_by_marker(tmp_path):
-    # the product's release (server._release_cmd) and the harness' run-scoped cancel, run on the SAME listing: for the
-    # pool user's own jobs they select exactly the same ids by the `uep.<eid>` marker (unwrapping the same way); the
-    # harness alone also drops jobs other users own (the product never holds a foreign uuid)
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    from hpc_bridge.server import _release_cmd
+def test_pbs_cancel_reads_the_marker_through_a_wrapped_line(tmp_path):
+    # `qstat -f` breaks a line at 80 columns, the marker with it (`_job`): the lines are joined before it is looked for,
+    # and of the pool user's own jobs only this endpoint's is taken
     listing = _job("5.pbsserver", "hpcbridge-test-00", EID) + _job("8.pbsserver", "hpcbridge-test-00", OTHER)
     env, log = _stub_cluster(tmp_path, qstat=listing)
-    assert _sh(_release_cmd("pbs", EID), env) == "released 5.pbsserver"
     assert _sh(scoped_cancel_cmd("pbs", [EID]), env) == "cancelled: 5.pbsserver"
-    assert log.read_text() == "5.pbsserver\n5.pbsserver\n"
-    assert "sed ':a;N;$!ba;s/\\n\\t//g'" in _release_cmd("pbs", EID) and "sed ':a;N;$!ba;s/\\n\\t//g'" in scoped_cancel_cmd("pbs", [EID])
+    assert log.read_text() == "5.pbsserver\n"
+    assert "sed ':a;N;$!ba;s/\\n\\t//g'" in scoped_cancel_cmd("pbs", [EID])
 
 
 OURS, OURS_TOO, ENDING, THEIRS = (f"hpcb-job-0000000000{n}" for n in ("a1", "a2", "a3", "b1"))

@@ -743,11 +743,11 @@ BLOCK_ENDING_POLL_S = 5.0
 BLOCK_LIST_RETRIES = 2
 
 # The jobs a stop_endpoint answer says it cancelled — its release's own detail, quoted in the notice
-# (scheduler_ops._release_cmd / stopping._release_until_settled): `compute block released over AMQP (released 4 5)` (a
+# (stopping._end_node_jobs): `the block's job was cancelled, and the scheduler lists it no more (released 4 5)` (a
 # `down`, or a `draining` that names what it did cancel), `released 4. Spend is NOT confirmed…` (a stop that leads with
-# the detail), and a release the scheduler partly refused, `'release failed: qdel refused 3; cancelled: 4'` — the
+# the detail), and a `cancel`'s answer, `cancelled: 4; the scheduler did NOT cancel 3 ('…')` (sched_jobs) — the
 # refused ids are NOT cancelled and are never read. Only these anchors, and only job-id-shaped words after them
-# (Slurm `12`, `12_3`; PBS `0.pbsserver`, `12[3].host.domain`): `released none`, `released over AMQP` and anything else
+# (Slurm `12`, `12_3`; PBS `0.pbsserver`, `12[3].host.domain`): `released none`, `released after 60 s` and anything else
 # yield nothing, and a stop whose ids cannot be read leaves the check on the job states alone. Nor is a count ever read
 # as ids: a run of numbers followed by `block(s)` / `job(s)` / `pilot(s)` (`released 1 block`) yields nothing — the
 # run is possessive, so it cannot give back its last number to dodge that. The notice is read where the result holds

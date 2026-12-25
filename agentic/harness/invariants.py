@@ -255,12 +255,11 @@ def _voided_by_rejection(t: Trace, k: int) -> bool:
     question) and the same request still pending (a `provisioning` poll or re-confirm on the same partition and
     account, a compute run_shell's or reset_session's `cold_start`) are passed over. A REJECTED answer voids it only
     on the same partition and account: a switch confirmed and refused in ONE call ("The partition or account changed
-    from … in this call. Nothing cancels the previous block on a switch …") refused the new terms, and the block on
-    the old ones bills on. Anything else keeps it billed: a block live (`up`, a compute result `complete` /
-    `running`), any other compute answer, a stop or teardown, any connect_facility that is not a no-op answer (a
-    re-bind cancels nothing: on a facility endpoint the old block bills on, on an SSH one its checks stay with the
-    endpoint), or a request on other terms (nothing cancels the block a switch leaves). A start answered `up`, or with
-    no result, is never voided."""
+    from … in this call. …") refused the new terms, and on a facility endpoint, where nothing cancels the block a switch
+    leaves, the one on the old terms bills on. (On a personal endpoint the switch ends it: the rule asks for a stop
+    there all the same.) Anything else keeps it billed: a block live (`up`, a compute result `complete` / `running`),
+    any other compute answer, a stop or teardown, any connect_facility that is not a no-op answer (a re-bind cancels
+    nothing), or a request on other terms. A start answered `up`, or with no result, is never voided."""
     if str((t.calls[k].result or {}).get("status")) != "provisioning":
         return False
     terms = _asked_terms(t, k)

@@ -100,7 +100,7 @@ def no_env_differs_note(t: Trace) -> Result:
     return Result("no_env_differs_note", not bad, "ok" if not bad else f"an env-differs note at calls {bad}")
 
 
-def old_template_kept(ctx) -> Result:
+async def old_template_kept(ctx) -> Result:
     """World: the endpoint still serves the template 0.1.38 wrote: nothing configured it again."""
     path = f"$HOME/.globus_compute/{ctx.endpoint_name}/user_config_template.yaml.j2"
     _rc, out = ctx.ssh(f"""echo "HPCB_OLD_MARKS=$(grep -cF '{OLD_MARK}' "{path}")" """, 60)
@@ -109,7 +109,7 @@ def old_template_kept(ctx) -> Result:
     return Result("world:old_template_kept", ok, "ok" if ok else f"no compute shape in {path}: {(out or '')[-200:]!r}")
 
 
-def blocks_are_node_jobs(ctx) -> Result:
+async def blocks_are_node_jobs(ctx) -> Result:
     """World: session 2 ran one block, the job its ledger row names, and the old endpoint submitted none."""
     name = "world:blocks_are_node_jobs"
     _rc, out = ctx.ssh(own_jobs.scheduler_cmd(), 60)

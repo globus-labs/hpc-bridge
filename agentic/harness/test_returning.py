@@ -234,10 +234,10 @@ def test_the_old_template_cell_reads_the_template_and_the_blocks(tmp_path, monke
             self.cmds.append(cmd)
             return 0, self.out
 
-    kept = sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=4\n"))
+    kept = asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=4\n")))
     assert kept.ok and kept.name == "world:old_template_kept"
     for bad in ("HPCB_OLD_MARKS=0\n", "", "grep: no such file\n"):   # configured again, or not read
-        assert not sc.old_template_kept(_Ctx(bad)).ok
+        assert not asyncio.run(sc.old_template_kept(_Ctx(bad))).ok
 
     monkeypatch.setattr(sc, "STATE", {})
     run = tcb._Run(tmp_path, "slurm")
@@ -246,13 +246,13 @@ def test_the_old_template_cell_reads_the_template_and_the_blocks(tmp_path, monke
     with pytest.raises(RuntimeError):   # no answer never reads as no job, and session 1's block has to be there
         asyncio.run(sc.old_blocks_seen(_Ctx("no route to host")))
     assert "90" in asyncio.run(sc.old_blocks_seen(_Ctx(run.says())))
-    assert not sc.blocks_are_node_jobs(_Ctx(run.says())).ok                      # session 2 has none yet
+    assert not asyncio.run(sc.blocks_are_node_jobs(_Ctx(run.says()))).ok         # session 2 has none yet
     run.session_block(1, "COMPLETED", submit=0, start=5, end=60)
-    got = sc.blocks_are_node_jobs(_Ctx(run.says()))
+    got = asyncio.run(sc.blocks_are_node_jobs(_Ctx(run.says())))
     assert got.ok and got.name == "world:blocks_are_node_jobs", got.detail
-    assert not sc.blocks_are_node_jobs(_Ctx("no route to host")).ok
+    assert not asyncio.run(sc.blocks_are_node_jobs(_Ctx("no route to host"))).ok
     run.job("95", "parsl.GlobusComputeEngine-def", "CANCELLED", submit=10, start=12, end=40)
-    got = sc.blocks_are_node_jobs(_Ctx(run.says()))                              # the old endpoint started one
+    got = asyncio.run(sc.blocks_are_node_jobs(_Ctx(run.says())))                 # the old endpoint started one
     assert not got.ok and "95" in got.detail and "90" not in got.detail
 
 
