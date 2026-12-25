@@ -1777,6 +1777,29 @@ def test_a_block_still_queued_at_the_campaigns_deadline_is_cancelled(site, sched
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("held", [True, False], ids=["held", "never as submitted"])
+def test_blocks_that_do_not_start_by_themselves_are_said_with_the_schedulers_reason(site, scheduler, held):
+    """The campaign's status and its batch's say so, and what the user can do: no wait would bring the blocks up."""
+    why = {("pbs", True): "HELD by the site: every job must request the filesystems it uses",
+           ("pbs", False): "Can Never Run: walltime over the queue's limit",
+           ("slurm", True): "JobHeldAdmin", ("slurm", False): "PartitionTimeLimit"}[scheduler, held]
+    site.open()
+    bid = site.rows(3)
+    site.until(lambda: len(site.queued()) == 2, "two blocks")
+    before = asyncio.run(server._status(site.app, bid)).notice
+    assert "will not start" not in before, before
+    first, second = site.queued()
+    for native in (first, second):
+        site.sched.set(native, held=held, reason=why)
+    site.meter()
+    for ident in (site.cid, bid):
+        said = asyncio.run(server._status(site.app, ident)).notice
+        assert "will not start" in said and why in said and first in said and second in said, said
+        assert (" is held" in said) is held and "Tell the user" in said, said
+        assert f"cancel('{site.cid}', 'abort')" in said and "stop_endpoint" not in said, said
+
+
+@pytest.mark.slow
 def test_consent_revoked_half_way_starts_nothing_and_says_how_to_sign_in(site):
     """What runs, runs to its end, and is read by its files once the block is over."""
     bid, node = one_block(site, 2, HELD)

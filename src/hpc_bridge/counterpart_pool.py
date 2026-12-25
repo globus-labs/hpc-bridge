@@ -39,6 +39,7 @@ from typing import Any, ClassVar, cast
 
 from . import (
     chunk_evidence,
+    earlier,
     exchange,
     governance,
     node_job,
@@ -64,6 +65,7 @@ from .ledger import (
 )
 from .ledger_session import ledger_of
 from .models import BlockLeft, CancelResult, EndpointStatus
+from .notices.block import _never_starts_notice
 from .pool_backend import (
     Answer,
     Ended,
@@ -1156,12 +1158,30 @@ class CounterpartPoolBackend(PoolBackend):
         elif rec["state"] == "open" and led.campaign_counts(str(rec["id"])).get("backlog") \
                 and not self._open_blocks(led, rec):
             out += f" Its rows wait: {self._why_none_up(app, led, rec)}."
+        out += self.never_starts(app, rec)
         if rec["state"] == "open" and live and self.full is not None:
             out += (f" One more block was refused while another was up or queued ({self.full}): it is asked for again "
                     "later.")
         if (unread := self._unread()) is not None:
             out += (f" What some of its rows left on the facility's disk could not be read yet ({unread}): they keep "
                     f"their state until it is.")
+        return out
+
+    def never_starts(self, app: AppCtx, rec: Record) -> str:
+        if rec["state"] not in ("open", "paused"):   # its blocks are being cancelled
+            return ""
+        stuck: list[tuple[str, str, str]] = []
+        for r in ledger_of(app).campaign_blocks(str(rec["id"]), states=("queued", "held")):
+            reason = str(r.get("reason") or "")
+            kind = earlier._state(str(r.get("sched_state") or ""), reason)
+            if r.get("native_id") and kind in ("H", "N"):
+                stuck.append((str(r["native_id"]), reason, kind))
+        if not stuck:
+            return ""
+        job, reason, kind = stuck[0]
+        out = f" {_never_starts_notice(app, job, reason, held=kind == 'H', campaign=str(rec['id']))}"
+        if len(stuck) > 1:
+            out += f" The same goes for {', '.join(j for j, _reason, _kind in stuck[1:])}."
         return out
 
     def _unread(self) -> str | None:

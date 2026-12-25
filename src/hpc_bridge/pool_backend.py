@@ -494,6 +494,12 @@ class PoolBackend(RowBackend, Protocol):
         still `listed`."""
         ...
 
+    def never_starts(self, app: AppCtx, rec: Record) -> str:
+        """What the status of the campaign and of its batches says of the blocks that do not start by themselves (held,
+        or never startable as submitted), after a space: the scheduler's reason, and what the user can do. Nothing
+        where no block is known to be so."""
+        return ""
+
     def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
                       ended: Ended | None) -> CancelResult | None:
         """The answer to a cancel where the slice's own differs from the queue's. `ended`: what `end` did; None where

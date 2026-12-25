@@ -3272,7 +3272,7 @@ def _said_in_campaign(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail:
                  "confirm_spend=True), on the user's yes.")
     elif phase in ("waiting", "admitting") and cid and c.get("backlog"):
         waits = _last_try_note(led.last_try_out(cid), bid) or (GOES_BY_ITSELF if led.only_last_tries(bid) else "")
-        text += waits
+        text += waits + _pool(app, camp).never_starts(app, camp)
         reason = waits.strip() or None if phase == "waiting" else None
     text += _failed_words(bid, c, detail)
     if not camp:
