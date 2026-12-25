@@ -129,25 +129,24 @@ def test_a_slurm_reason_and_a_state_word_are_read_whole(word, reason, state):
     assert earlier._state(word, reason) == state
 
 
-# --- 3. the pilot's files and arrays -----------------------------------------------------------------------------------
+# --- 3. the job's files and arrays -------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(("base", "opts", "kind"), [
-    (_SLURM, "--output=/scratch/u/%x-%j.out", "the pilot's output file"),
-    (_SLURM, "-o /scratch/u/x.out", "the pilot's output file"),
-    (_SLURM, "--error=/scratch/u/x.err", "the pilot's error file"),
-    (_SLURM, "-e x.err", "the pilot's error file"), (_SLURM, "--out=x", "the pilot's output file"),
-    (_SLURM, "--err=x", "the pilot's error file"), (_SLURM, "-vo x", "the pilot's output file"),
+    (_SLURM, "--output=/scratch/u/%x-%j.out", "the job's output file"),
+    (_SLURM, "-o /scratch/u/x.out", "the job's output file"),
+    (_SLURM, "--error=/scratch/u/x.err", "the job's error file"),
+    (_SLURM, "-e x.err", "the job's error file"), (_SLURM, "--out=x", "the job's output file"),
+    (_SLURM, "--err=x", "the job's error file"), (_SLURM, "-vo x", "the job's output file"),
     (_SLURM, "--array=0-9", "a job array"), (_SLURM, "-a 0-9", "a job array"), (_PBS, "-J 0-9", "a job array"),
 ])
-def test_the_pilots_files_and_an_array_are_refused(base, opts, kind):
+def test_the_jobs_files_and_an_array_are_refused(base, opts, kind):
     msg = _refusal(opts, base)
     assert f"sets {kind}" in msg
-    if "output" in kind:   # the release and the probe find the pilot by its StdOut (squeue), the output file only
-        assert "stop_endpoint could not cancel the pilot" in msg
-    elif "error" in kind:  # round 4 #5: the error file is where a dead pilot's reason is read, nothing more
-        assert "stop_endpoint could not cancel" not in msg and "reported without that reason" in msg
-        assert "no setting that moves that directory" in msg and "GLOBUS_COMPUTE_USER_DIR" not in msg
+    if "output" in kind:   # sched_jobs._submit_words gives sbatch --output, which stands over the script's
+        assert "nothing would be written at this path" in msg
+    elif "error" in kind:  # round 4 #5: its own reason, never the output file's
+        assert "nothing would be written" not in msg and "that file would not have them" in msg
     else:
         assert "several blocks" in msg
 
