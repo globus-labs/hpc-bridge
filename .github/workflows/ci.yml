@@ -6,7 +6,8 @@ on:
   pull_request:
 
 # A new push to a pull request ends the run of the push before it. The organisation's plan runs 20 jobs at once, for all
-# its repositories, and a full run here (this file and windows.yml) is 16. On main every commit's run goes to its end.
+# its repositories; a pull request's run (this file and windows.yml) is 17, and one on main 25, so some of its jobs wait
+# for others. On main every commit's run goes to its end.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -41,7 +42,7 @@ jobs:
       - run: uv run --with mypy python -m mypy
 
   test:
-    name: pytest (py${{ matrix.python }}, ${{ matrix.os }}, ${{ matrix.setting }})
+    name: pytest (py${{ matrix.python }}, ${{ matrix.os }}, ${{ matrix.setting }}, ${{ matrix.part }})
     # Both coreutils the node-side shell meets: GNU (ubuntu-24.04, as on RHEL-family HPC nodes) and uutils (ubuntu-latest
     # is 26.04 since 2026-11, whose Rust coreutils broke the endpoint evidence check's `date -d`).
     runs-on: ${{ matrix.os }}
@@ -50,15 +51,23 @@ jobs:
       matrix:
         python: ["3.11", "3.14"]
         os: [ubuntu-24.04, ubuntu-latest]
-        # One pass of the unit tier per job, side by side (one job ran up to three in a row: 43 min). `defaults`: stewards
-        # and node telemetry on, as they are by default since 2026-12-16. `stewards off` (vault Planned/Stewards.md, R4):
-        # every app a test builds without `stewards=` reads the flag as the server does (context.AppCtx:
-        # default_factory=config.stewards), so a change that only breaks for a user who turned them off
+        # `defaults`: stewards and node telemetry on, as they are by default since 2026-12-16. `stewards off` (vault
+        # Planned/Stewards.md, R4): every app a test builds without `stewards=` reads the flag as the server does
+        # (context.AppCtx: default_factory=config.stewards), so a change that only breaks for a user who turned them off
         # (HPC_BRIDGE_STEWARDS=0, which turns telemetry off too) is caught here. The agentic suite pins product wording
         # under both.
         setting: [defaults, stewards off]
-        include:   # the third setting a user may pick (stewards on, telemetry off), on one entry only
-          - { python: "3.14", os: ubuntu-24.04, setting: telemetry off }
+        # The unit tier in its two halves, together the whole of it, each a job of its own (one job for both took up to
+        # 38 min): `fast` is the fast loop (`-m "not slow"`, what a developer runs while working), and the agentic
+        # suite; `slow` the tests marked so (real bash, subprocesses, real waits: pyproject's `markers`).
+        part: [fast, slow]
+        # On a pull request each Python has one system, so both of each are met; main runs all four pairs.
+        exclude: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"python": "3.11", "os": "ubuntu-latest"}, {"python": "3.14", "os": "ubuntu-24.04"}]' || '[]') }}
+        include:   # the third setting a user may pick (stewards on, telemetry off), on one pair only
+          - { python: "3.14", os: ubuntu-24.04, setting: telemetry off, part: fast }
+          - { python: "3.14", os: ubuntu-24.04, setting: telemetry off, part: slow }
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -69,38 +78,23 @@ jobs:
       # (sshd's `$SHELL -c`), and skips a shell that is not installed.
       - name: login shells for the remote-shell tests
         run: sudo apt-get update -q && sudo apt-get install -y -q tcsh csh
+      - name: the setting, for every step after this
+        if: matrix.setting != 'defaults'
+        run: echo "${{ matrix.setting == 'stewards off' && 'HPC_BRIDGE_STEWARDS' || 'HPC_BRIDGE_TELEMETRY' }}=0" >> "$GITHUB_ENV"
       # -n logical: pytest-xdist, one worker per logical CPU (tests/conftest.py gives each worker its own state dir).
       # Not `auto`: with psutil installed (a core dependency) it counts physical cores, which may be 2 on a 4-vCPU runner.
-      # The unit tier in its two halves, together the whole of it: the fast loop (`-m "not slow"`, what a developer runs
-      # while working) and the tests marked `slow` (real bash, subprocesses, real waits: pyproject's `markers`). The
-      # slow half runs even when the fast half failed, so one run reports every failure, as the single step did.
       # --durations: the fast half's slowest tests, to keep it fast (a test that takes seconds belongs in the slow half)
       - name: unit tier, fast loop (hermetic)
         id: fast
-        if: matrix.setting == 'defaults'
+        if: matrix.part == 'fast'
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning -m "not slow" --durations=15
       - name: unit tier, slow tests (hermetic)
-        if: matrix.setting == 'defaults' && (success() || steps.fast.outcome == 'failure')
+        if: matrix.part == 'slow'
         run: uv run python -m pytest -q -n logical -W error::DeprecationWarning -m slow
-      - name: unit tier, stewards off (hermetic)
-        if: matrix.setting == 'stewards off'
-        env:
-          HPC_BRIDGE_STEWARDS: "0"
-        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
-      - name: unit tier, stewards on, telemetry off (hermetic)
-        if: matrix.setting == 'telemetry off'
-        env:
-          HPC_BRIDGE_TELEMETRY: "0"
-        run: uv run python -m pytest -q -n logical -W error::DeprecationWarning
+      # It runs even when the fast loop failed, so one run reports every failure.
       - name: agentic grading core (hermetic)
-        if: matrix.setting == 'defaults'
+        if: matrix.part == 'fast' && matrix.setting != 'telemetry off' && (success() || steps.fast.outcome == 'failure')
         working-directory: agentic/harness
-        run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
-      - name: agentic grading core, stewards off (hermetic)
-        if: matrix.setting == 'stewards off'
-        working-directory: agentic/harness
-        env:
-          HPC_BRIDGE_STEWARDS: "0"
         run: uv run --project ../.. python -m pytest -q -n logical -W error::DeprecationWarning
 
   audit:

@@ -224,9 +224,9 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   subprocesses, multi-second waits. The fast loop keeps 98.3% of the tests. Measured on an 18-core Mac: the full run
   257–285 s, the fast loop 203 s, the slow tests 149 s. The rest of the time is spread across the fake-world tests (each
   a few dozen real bash and Python processes): leaving out every test of 1 s or more gave 86 s, of 0.5 s or more about
-  45 s. CI runs both halves (`-m "not slow"`, then
-  `-m slow`, which runs even when the first failed), so it runs every test as before; the stewards-off and
-  telemetry-off legs still run the whole tier. The two tests of job.sh's 15 s wait for a steward that never reports
+  45 s. CI runs both halves (`-m "not slow"` and `-m slow`), each in a job of its own and under every setting (defaults,
+  stewards off, telemetry off), so it runs every test as before; a pull request runs Python 3.11 on Ubuntu 24.04 and
+  3.14 on 26.04, and main all four pairs. The two tests of job.sh's 15 s wait for a steward that never reports
   bound it at 2 s for the test (`jobs.STEWARD_WAIT_S`, written into the script when it is rendered: 18 s and 16 s → 3 s
   and 2 s); the product's bound is unchanged, and pinned. The consolidation plan, its critique and figures are in the
   vault (`Planned/Consolidation blueprint 2026-12.md`, `Planned/Consolidation critique 2026-12.md`), linked from `Home`.
