@@ -86,10 +86,12 @@ _EXIT_CODED = frozenset({"COMPLETED", "FAILED"})
 # A bash-native timeout (no coreutils `timeout` assumed): the command in the background, a watcher that TERMs it. The
 # watcher's own output goes nowhere: an orphaned `sleep` must not hold the call's stdout open past the command. Ended
 # before its time, it ends its `sleep` with it (-9: a TERM to a child that has only just been forked can be lost): a
-# login node counts a user's processes.
+# login node counts a user's processes. It is TERMed until it is gone: one that comes as it begins to `wait` can be lost
+# (seen with bash 3.2), and the call would then last its whole bound.
 _BOUND = ('__hb_bound() { "$@" & local p=$!; ( trap \'kill -9 $! 2>/dev/null; exit\' TERM; sleep @@S@@ & wait $!; '
           'kill -TERM "$p" 2>/dev/null ) </dev/null >/dev/null 2>&1 & '
-          'local w=$!; wait "$p"; local rc=$?; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null; return "$rc"; }; ')
+          'local w=$! n=0; wait "$p"; local rc=$?; while kill "$w" 2>/dev/null && [ "$n" -lt 99999 ]; do n=$((n+1)); '
+          'done; wait "$w" 2>/dev/null; return "$rc"; }; ')
 
 
 def timeout_s() -> int:
