@@ -1333,10 +1333,12 @@ def test_rows_whose_files_cannot_be_read_keep_their_state_and_it_is_said_until_t
     site.until(lambda: len(site.attempts(bid)) == 2, "both started")
     site.ex.dead.add(node.id)
     _go(site)
-    _wait(lambda: all((a / "rc").exists() for a in site.attempts(bid)))
+    own = Path(node_job._directory(site.app, site.blocks()[0]["id"]))
+    # both chunks have ended, and the node has kept what they said: it does so a moment after the rows' own `rc`, and
+    # a file that came later would hold the results this test takes away
+    _wait(lambda: sum("HPCB_RESULT " in said.read_text() for said in (own / "chunks").glob("*.out")) == 2)
     site.end(node.native)
     tasks = site.attempts(bid)[1].parents[1]
-    own = Path(node_job._directory(site.app, site.blocks()[0]["id"]))
     gone = [tasks / "1"] if what == "one row's directory" else [tasks, own]
     for d in gone:
         d.rename(d.with_name(f"{d.name}.away"))
