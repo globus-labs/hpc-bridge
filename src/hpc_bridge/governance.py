@@ -684,8 +684,8 @@ def end_gone_blocks(app: AppCtx, endpoint_id: str) -> None:
 
 def _never_submitted(led: Ledger, j: Mapping[str, Any], endpoint_id: str) -> bool:
     """Was block reservation `j` for a job of hpc-bridge's own that never came to its submit? Its block's record names
-    the row (`earlier.record_request`; no pilot's does), and its script is on the row before a submit goes. Asked to end
-    here first, so that none goes from now on (`sched_jobs.submit_reserved`)."""
+    the row (`earlier.record_request`; a Globus Compute block's does not), and its script is on the row before a submit
+    goes. Asked to end here first, so that none goes from now on (`sched_jobs.submit_reserved`)."""
     if j.get("state") != "reserved" or not (is_own_job(j) or any(
             r.get("row") == j["id"] for r in led.open_blocks(endpoint_id, since=float(j["created_at"])))):
         return False
@@ -701,57 +701,6 @@ def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
         e = led.envelope(eid)
         if e is not None and e["state"] == "draining" and not any(keeps_open(j) for j in led.jobs(envelope_id=eid)):
             led.update_envelope(eid, state="closed", closed_at=now)
-
-
-def unclaimed(led: Ledger, row: Mapping[str, Any], jobs: Iterable[str]) -> list[str]:
-    """Those of scheduler `jobs` that nothing in the ledger counts yet, each once, so they can be block reservation
-    `row`'s: no row of its facility stands for them, and no campaign's pool started them."""
-    e = led.envelope(str(row["envelope_id"]))
-    here = led.envelopes(facility=e["facility"]) if e is not None else []
-    taken = {_base(j["native_id"]) for j in led.jobs(envelope_ids=[x["id"] for x in here]) if j.get("native_id")}
-    for x in here:
-        for camp in led.campaigns(envelope_id=x["id"]):
-            taken |= {_base(b) for b in json.loads(camp.get("blocks_seen") or "[]")}
-    free: dict[str | None, str] = {}
-    for j in jobs:
-        if _base(j) not in taken:
-            free.setdefault(_base(j), j)
-    return list(free.values())
-
-
-def others_block_since(app: AppCtx, led: Ledger, endpoint_id: str, since: float) -> bool:
-    """Has another session, live or gone, had a compute block on `endpoint_id` at any time from `since` on: a block
-    record of its, or a row? A release cancels every block of the endpoint, so a job it named may then be that one's."""
-    if any(r.get("session") != app.session_token for r in led.open_blocks(endpoint_id, since=since)):
-        return True
-    of = {e["id"]: e.get("endpoint_id") for e in led.envelopes()}
-    return any(j.get("source") == "pool_block" and j.get("approved_by") != app.session_token
-               and (j.get("endpoint_id") or of.get(j["envelope_id"])) == endpoint_id and j.get("state") != "refused"
-               and (j.get("state") in JOB_LIVE or float(j.get("ended_at") or since) >= since)
-               for j in led.jobs())
-
-
-def link_block_jobs(led: Ledger, row: dict[str, Any], jobs: list[str], now: float) -> None:
-    """Scheduler `jobs` (one or more) came of block reservation `row`: the accounting settles each (`ledger`). The
-    first is the row's own, unless it has its job already: then each gets a row beside it."""
-    rows = [str(row["id"])] if jobs and not row.get("native_id") else []
-    ids = [*rows, *(_new_id("job") for _ in jobs[len(rows):])]
-    led.link_block_jobs(str(row["id"]), dict(zip(ids, jobs, strict=True)), released_at=now)
-
-
-def take_over(app: AppCtx, led: Ledger, row: Mapping[str, Any], job: str) -> bool:
-    """The block that answered this session's yes was up already: scheduler `job`, which the row of a server that is
-    gone stands for. One job is counted on one row, whole: on block reservation `row` from now on, and that one holds
-    nothing. False: no such row (a live server's block is its own to count)."""
-    e = led.envelope(str(row["envelope_id"]))
-    for x in led.envelopes(facility=e["facility"]) if e is not None else []:
-        if x.get("approved_by") == app.session_token or _owner_alive(app, x):
-            continue
-        for j in led.jobs(envelope_id=x["id"], states=JOB_LIVE):
-            if j.get("source") == "pool_block" and j.get("native_id") and _base(j["native_id"]) == _base(job):
-                led.drop_reservation(j["id"], reason=f"its block went on in a later session: counted on {row['id']}")
-                return True
-    return False
 
 
 def drop_block_reservation(app: AppCtx, rid: str, why: str) -> None:
@@ -776,22 +725,17 @@ def _drop_owed(app: AppCtx) -> None:
 
 def _link_block(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]]) -> None:
     """A confirmed block's reservation stands for ONE block, the one it was made for (`Block.reservation`, bound by
-    the confirmation that made it): that block's own scheduler job, once known, is linked to it (it is the reservation,
-    not an unledgered job); every other parsl pilot still counts (review B1). Known means a worker answered on it
-    (`block.job`) — or, while it starts, the pilot a probe TOLD by its user endpoint (`pilots.exact`: one started for
-    this block request, so on the reservation's terms). A pilot the probe only guessed (the endpoint's newest live one,
-    where it cannot tell them apart) is never linked: it may be a bigger block of an earlier request, whose charges a
-    reservation of this block's worst case would hide (review round 2, B1). A link is never moved, and a reservation
-    never stands for a later block — a reap, a rejection or a switch starts a fresh Block (review round 3: a closed
-    envelope's reservation was moved onto a later block, which then counted nowhere). So a block confirmed inside the
-    envelope is counted once once a probe names its pilot by its user endpoint, or a worker answers on it; before that
-    — or when a worker answers on another job of its request than the probe named — it may be counted twice (the
-    reservation, and its job as a row): an overstatement, never an understatement (review round 1, S3)."""
+    the confirmation that made it): that block's own scheduler job, once a worker on it has said it (`block.job`), is
+    linked to it (it is the reservation, not an unledgered job); every other Globus Compute job still counts (review
+    B1). A link is never moved, and a reservation never stands for a later block — a reap, a rejection or a switch
+    starts a fresh Block (review round 3: a closed envelope's reservation was moved onto a later block, which then
+    counted nowhere). Until a worker answers, such a block may be counted twice (the reservation, and its job as a
+    row): an overstatement, never an understatement (review round 1, S3). A node job needs none of this: its own
+    submit writes its job on the reservation's row."""
     rt = app.shapes.get("compute")
     if rt is None or rt.block.reservation is None:
         return
-    named = rt.pilots.subject if rt.spend_confirmed and rt.pilots is not None and rt.pilots.exact else None
-    bj = str(rt.block.job or named or "")
+    bj = str(rt.block.job or "")
     if not bj or not NATIVE_ID.fullmatch(bj) or any(_base(j.get("native_id")) == _base(bj) for j in jobs
                                                if j.get("native_id")):
         return
@@ -1660,17 +1604,15 @@ def _unchecked_words(rows: list[dict[str, Any]]) -> str:
 
 def session_blocks(app: AppCtx) -> set[str]:
     """The scheduler jobs that are this session's own compute blocks on the bound endpoint (their base ids): every job
-    a check of ours proved up there (`job_seen_since`), every pilot a cold-block probe named for a billed block while
-    it provisioned (`session_pilots`: the answer's block_job_id, before any worker answered — sweep 2026-12-06, P1),
-    each shape's confirmed or presumed block, and the blocks a stop or switch left (`left_blocks`). A block confirmed
-    while an envelope is open is that envelope's reservation once its job is known (`_link_block`); one confirmed
-    before is counted beside the jobs hpc-bridge did not start, named for what it is, and never excluded
-    (`own_block_refusal`)."""
+    a check of ours proved up there (`job_seen_since`), the job of a node-job block from its submit on, before any
+    check of it has answered (sweep 2026-12-06, P1), each shape's confirmed or presumed block, and the blocks a stop or
+    switch left (`left_blocks`). A block confirmed while an envelope is open is that envelope's reservation once its
+    job is known (`_link_block`); one confirmed before is counted beside the jobs hpc-bridge did not start, named for
+    what it is, and never excluded (`own_block_refusal`)."""
     eid = app.state.endpoint_id
-    jobs = {j for (e, j) in app.job_seen_since if e == eid}
-    jobs |= {j for (e, j) in app.session_pilots if e == eid}
+    jobs: set[str | None] = {j for (e, j) in app.job_seen_since if e == eid}
     for rt in app.shapes.values():
-        jobs |= {j for j in (rt.block.job, rt.presumed.job) if j}
+        jobs |= {rt.block.job, rt.presumed.job, rt.block.driver.native if rt.block.driver is not None else None}
     jobs |= {lb.job for lb in app.left_blocks if lb.job and lb.endpoint_id == eid}
     return {_base(j) for j in jobs if j}
 
@@ -1678,10 +1620,9 @@ def session_blocks(app: AppCtx) -> set[str]:
 def earlier_blocks(app: AppCtx) -> set[str]:
     """The scheduler jobs that are ANOTHER hpc-bridge session's blocks on the bound endpoint (their base ids): the job
     of each open block record another session keeps in the ledger (hpc_bridge.earlier) — an earlier session's, its
-    server gone, or a concurrent live one's — and an earlier session's pilots as this process last read them from the
-    scheduler (`app.earlier`: earlier.verify, by the endpoint's marker and block request). What a server knew of its
-    blocks ends with it; the record does not (review round 1, S2). Named as another session's, never "an earlier"
-    one's: a live session's is among them (review round 2)."""
+    server gone, or a concurrent live one's — and those this process last read (`app.earlier`: earlier.verify). What a
+    server knew of its blocks ends with it; the record does not (review round 1, S2). Named as another session's, never
+    "an earlier" one's: a live session's is among them (review round 2)."""
     eid = app.state.endpoint_id
     if eid is None:
         return set()
@@ -1696,13 +1637,13 @@ def earlier_blocks(app: AppCtx) -> set[str]:
 
 
 def _block_job_unknown(app: AppCtx) -> bool:
-    """The session's compute block's scheduler job is not known on the bound endpoint: its spend confirmed, and no
-    worker has named its job (no `block.job`). It is starting — a probe may not have listed it yet (review round 1,
-    S1: the confirm's probe ran before the scheduler listed the pilot, and the next call offered it for exclusion) — or
-    it came up with no check naming it (found warm by a task of ours: a later check's answer names it,
-    warmth._learn_block_job; review round 2, S-a)."""
+    """The scheduler job of the session's Globus Compute block is not known: its spend confirmed, and no worker has
+    named its job (no `block.job`). It is starting (review round 1, S1: a call offered it for exclusion), or it came up
+    with no check naming it (found warm by a task of ours: a later check's answer names it, warmth._learn_block_job;
+    review round 2, S-a). A node job is known from its submit on (`session_blocks`)."""
     rt = app.shapes.get("compute")
-    return app.state.endpoint_id is not None and rt is not None and rt.spend_confirmed and not rt.block.job
+    return (app.state.endpoint_id is not None and rt is not None and rt.spend_confirmed and not rt.block.job
+            and rt.block.driver is None)
 
 
 def _mark_session_blocks(app: AppCtx, un: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1735,15 +1676,13 @@ def _not_own(app: AppCtx, ids: set[str]) -> set[str]:
 
 
 def _releasable(app: AppCtx) -> set[str]:
-    """The jobs a stop_endpoint releases now, as far as this server knows (their base ids): the bound SSH endpoint's own
-    live block — its job, or the pilot a probe named while it starts. Never one that has ended, nor a facility
-    endpoint's (hpc-bridge has no cancel channel there)."""
+    """The job a stop_endpoint releases now, as far as this server knows (its base id): the session's own live block,
+    where it is a node job. Never one that has ended, nor a Globus Compute block's (hpc-bridge cannot cancel it)."""
     rt = app.shapes.get("compute")
-    if rt is None or not rt.spend_confirmed or not facility_caps(app).can_cancel_blocks:
+    if rt is None or not rt.spend_confirmed or rt.block.driver is None or rt.reap.why is not None:
         return set()
-    if rt.block.job:
-        return {_base(rt.block.job)} if rt.reap.why is None else set()
-    return {_base(rt.pilots.subject)} if rt.pilots is not None and rt.pilots.subject else set()
+    job = rt.block.job or rt.block.driver.native
+    return {_base(job)} if job else set()
 
 
 def _read_rows(app: AppCtx) -> list[dict[str, Any]]:

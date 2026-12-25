@@ -20,7 +20,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection
 from typing import NamedTuple
 
-from . import config, cost
+from . import config
 from .catalog.entry import DIRECTIVE_PREFIX
 from .config import PROVISION_GRACE_S
 from .context import AppCtx, facility_caps, facility_ssh, facility_uep, scheduler_of
@@ -165,33 +165,21 @@ async def _release_blocks_over_login(app: AppCtx, eid: str, run_login: LoginRunn
 
     A confirmed release says only what the scheduler holds NOW: a block still to land (the stop-during-provisioning
     race) or one the endpoint starts after the cancel, for a check of ours still queued, is what the stop's own wait
-    on that check covers (stopping._release_until_settled) — this no longer polls for a pilot to appear.
-
-    What each attempt cancelled is kept for the session's own blocks as it is read (`cost.offer_cancelled`) — and that
-    one may have gone out unread, where it got no answer (`cost.release_unread`)."""
-    from .sched_channel import _sent_nothing
-
+    on that check covers — this no longer polls for a pilot to appear."""
     cmd = _release_cmd_for(app, eid)
     attempts = config.release_attempts()
     backoff = config.release_backoff_s()
     detail = "unconfirmed"
     for i in range(attempts):
-        try:
-            out = await run_login(cmd)
-        except BaseException:   # out of the call's time, or its channel broke
-            cost.release_unread(app, eid)
-            raise
+        out = await run_login(cmd)
         if out.phase == "complete" and out.exit_code == 0:
             lines = (out.stdout or "").strip().splitlines()
             last = (lines[-1] if lines else "").strip()
-            cost.offer_cancelled(app, eid, _released_jobs(last), waiting=_waiting_jobs(lines))
             if last.startswith("released "):
                 return True, last  # cancelled what was there, or nothing was: the scheduler holds none of ours now
             detail = last or "the release printed nothing"  # a scheduler command failed (the line says which)
         else:
             detail = out.notice or out.phase or "unconfirmed"
-            if not _sent_nothing(out):
-                cost.release_unread(app, eid)
         if i + 1 < attempts and backoff > 0:
             await asyncio.sleep(backoff)  # let the woken login worker register / the sbatch land, then re-confirm
     return False, f"cancel not confirmed ({detail})"  # (idle-release is a backstop only with nothing of ours queued)

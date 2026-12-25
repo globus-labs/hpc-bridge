@@ -1,10 +1,8 @@
 """The durable batch ledger (batch phase 1; vault `Planned/Batch and swarm execution.md` §4).
 
-SQLite at `<state_dir>/ledger.sqlite3`: mode 0600, WAL, a busy timeout. It sits beside `SentCheckStore` (state.py),
-whose rows the proven stop logic (#24, #204, #208) reads; this store holds what a batch needs to survive the server:
-its rows and command (a replay record must — unlike sent-checks, which never hold a command's text), each task's
-attempt, Globus task id and settlement, the lease that makes one process the batch's only admitter and collector, and
-the configs a stop or a reap retired.
+SQLite at `<state_dir>/ledger.sqlite3`: mode 0600, WAL, a busy timeout. This store holds what a batch needs to survive
+the server: its rows and command (a replay record must), each task's attempt, Globus task id and settlement, the lease
+that makes one process the batch's only admitter and collector, and the configs a stop or a reap retired.
 
 - **Local filesystems only.** WAL does not work on a network filesystem, and the state dir is on NFS / Lustre / GPFS
   on login nodes and beside an orchestrator: `open` refuses one by its type (`fs_type`), naming HPC_BRIDGE_STATE_DIR.
@@ -255,7 +253,7 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     """Inside the caller's transaction: what a compute block's yes added to an envelope of the session's jobs or
     campaigns (`cap_added`) was for that block alone, so once it has ended, what it neither billed nor still holds goes
     back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). All of it,
-    also where the envelope holds more than what is left (`link_block_jobs`): the cap is what was approved, and it
+    also where the envelope holds more than what is left: the cap is what was approved, and it
     admits nothing until the hold is below it again. A block budget (`opened_for`) keeps its cap: it admits blocks
     alone, each on its own yes, and counts what it holds against the ceiling."""
     r = c.execute("select job.*, envelope.cap as cap, envelope.opened_for as opened_for from job join envelope on "
@@ -2211,26 +2209,6 @@ class Ledger:
             _count_blocks(c, row)
             _refuse(c, was, reason)
             return True
-
-    # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
-    _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "
-                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, worst_case, deadline, whole_node, "
-                    "node_gpus, endpoint_id, own_unit, own_rate")
-
-    def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
-        """The scheduler jobs that came of compute block reservation `job_id`. `jobs`: row id -> scheduler job. The one
-        under `job_id` is its row's own, where no worker ever named it; each other one — started in a cancelled one's
-        place — gets a row beside it, so the accounting says what every one billed. Each may have run to its walltime,
-        so each row holds the block's worst case until it is read: one yes holds as many as jobs came of it."""
-        with self._tx(immediate=True) as c:
-            for rid, native in jobs.items():
-                if rid == job_id:
-                    c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
-                              (native, released_at, rid))
-                    continue
-                c.execute(f"insert into job (id, native_id, released_at, state, {self._BLOCK_TERMS}) "
-                          f"select ?, ?, ?, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
-                          (rid, native, released_at, job_id))
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms

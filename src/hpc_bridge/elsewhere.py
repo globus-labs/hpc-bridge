@@ -28,9 +28,8 @@ def others(app: AppCtx) -> list[AppCtx]:
 
 def _may_start_one(app: AppCtx, eid: str | None) -> bool:
     """Whether endpoint `eid` may still hold a task of ours it would start a block for, after a stop that could not say
-    `down`: a check or a command not known to have ended, or a batch row the service may have queued."""
-    return eid is not None and (warmth._unresolved_count(app, eid, ([], None)) > 0
-                                or live_work.unknown_note(app) is not None)
+    `down`: a batch row the service may have queued."""
+    return eid is not None and live_work.unknown_note(app) is not None
 
 
 def _bills(app: AppCtx, work: live_work.LiveWork, key: str, stop: str) -> dict[str, str]:
@@ -56,7 +55,7 @@ def _held(app: AppCtx, work: live_work.LiveWork) -> Elsewhere | None:
     rt, eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
     state, job = calls._standing_block(app, DEFAULT_SHAPE), calls._standing_job(rt)
     left = warmth._prune_left(app, now)   # a facility endpoint's blocks a stop or a switch let go of
-    kept = app.ssh_left.get(eid) if eid is not None else None   # an SSH endpoint's, by a connect or a stop
+    kept = app.ssh_left.get(eid) if eid is not None else None   # a job of hpc-bridge's own, by a connect or a stop
     warmth._settle_left_behind(app)
     counted = app.left_behind[-1] if app.left_behind else None  # let go of, and still counted in the session's spend
     if state == "cold" and left:
@@ -65,8 +64,7 @@ def _held(app: AppCtx, work: live_work.LiveWork) -> Elsewhere | None:
         state, job = ("warm" if kept.up else "provisioning"), kept.job
     if state == "cold" and counted is not None:
         state, job = "warm", counted.job
-        if counted.no_stop:   # its endpoint was torn down, or is the facility's: the user's own cancel
-            stop = warmth._cancel_words(counted.job, counted.scheduler)
+        stop = warmth._cancel_words(counted.job, counted.scheduler)   # (nothing here can end it)
     if state == "cold" and _may_start_one(app, eid):
         state = "provisioning"
     commands = len(warmth._live_task_handles(app, DEFAULT_SHAPE))
