@@ -3,6 +3,9 @@
 > [!abstract] In one line
 > Designed 2026-12-13, not built. A **steward** is the second role of the one shipped node program ([[counterpart]]): a small Academy agent that a job or block hpc-bridge writes starts beside its payload, never as a Globus Compute task. It gives hpc-bridge a first-hand channel per job: events (`started`, `heartbeat` every 30 s, `exit`, `ending`) into a mailbox on the exchange, and the actions `status()`, `checkpoint(sig)` and `end()` (a cancel of its own job only). It witnesses; the scheduler stays the record. It starts behind one flag, `HPC_BRIDGE_STEWARDS`, and "no steward" is a first-class path everywhere. **On by default for every user since 2026-12-16** (the user's decision; `HPC_BRIDGE_STEWARDS=0` turns it off): R1 and §8. The spike evidence is [[Job stewards]]; this note is what the builders follow.
 
+> [!note] 2026-12-25 (Stage 11)
+> A personal endpoint starts no compute block any more: on a personal route compute is a node job ([[counterpart_driver]]). A node job is its own steward; the placement in a parsl block described for SSH is history, as is `parsl_pool`.
+
 _Design note, 2026-12-13, against `main` at 0b53d56 and the structure the node-roles refactor (step 2, branch `refactor/node-roles`) is building: a shared core in `counterpart.py` (exchange registration, the JSON-only `RuntimeConfig`, the credential read, the start-up push, signals, `guard_listen`), a swarm role, a role per launch, and the facility-home install (venv, credential, config; today `swarm_sched.install_cmd`, `lay_down`, `_write_token`) moved to a shared module, now `node_install.py` (#350), called "the install module" below. The user's decisions of 2026-12-13 are taken as given. No product code._
 
 ## 0. The calls in brief
@@ -367,7 +370,7 @@ __hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID
 
 ## 9. Stopping
 
-**`pool.StewardChannel`** sits behind `pool.StopChannel`, beside `LoginShapeChannel` (now [[mep_pool]] `end` and `listing`; the login shape's are [[parsl_pool]]'s):
+**`pool.StewardChannel`** sits behind `pool.StopChannel`, beside `LoginShapeChannel` (now [[mep_pool]] `end` and `listing`; the login shape's were `parsl_pool`'s):
 - **`end(app, camp)`:**
   - **Drain first**: nothing of the campaign holds a slot (`Ledger.campaign_holding`), and the last send and the abort are at least `pool.SEND_GRACE_S` old. Otherwise it answers "not drained" and sends nothing, because a queued or in-flight task makes a replacement block within 22–67 s (A4, A9).
   - Then `end()` goes to every steward of the campaign's mailbox whose evidence is `running`: concurrently, each call bounded.

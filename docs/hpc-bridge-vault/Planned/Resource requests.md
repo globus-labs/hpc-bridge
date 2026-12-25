@@ -3,6 +3,9 @@
 > [!abstract] In one line
 > A block asks for what the work needs — cores, memory and GPUs per node, and a node count — instead of always whole nodes; N nodes are one shell over the allocation, like `salloc`. Decided 2026-10-24 (maintainer), **built** on branch `feat/resource-requests` (module [[resources]]); the live checks below are still to run.
 
+> [!note] 2026-12-25 (Stage 11)
+> A personal endpoint starts no compute block any more: on a personal route compute is a node job ([[counterpart_driver]]). The sizes and their terms stand; a node job writes its own directives ([[resources]], [[node_job]]), and what this page says of parsl's wire for the SSH side is history.
+
 ## Why
 
 On the live Anvil run (2026-10-24), a bring-your-own Slurm block on the per-core `shared` partition asked for an **exclusive whole node** (`#SBATCH --exclusive`, parsl's default). It queued for more than a day, waiting for a completely idle node, and it would have billed all 128 cores. Until this change a block was always whole nodes: Slurm used exclusive unless a registry entry set `exclusive: false` (as Expanse does after its own `shared` trap), PBS asked for `select=N:ncpus=<cpus_per_node>`, and nobody could ask for "8 cores, 32 GB, 1 GPU".

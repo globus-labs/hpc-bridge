@@ -1,5 +1,8 @@
 # Foundational Architecture Critique: `hpc-bridge` (v3 — Final Bird's-Eye Blueprint)
 
+> [!note] 2026-12-25 (Stage 11)
+> A personal endpoint starts no compute block any more: on a personal route compute is a node job ([[counterpart_driver]]). The SSH-Parsl stack this critique describes is deleted.
+
 > **Status:** Complete v3 critique & hardened consolidation blueprint (Areas 1–4 + two rounds of adversarial verification across 5 read-only critics + 4 bird's-eye figures; ready for executive review & developer-agent handoff).
 > **Target codebase:** `globus-labs/hpc-bridge` (audited at `bfab500a` / v0.1.37: 70,010 LOC; **execution baseline: `main` @ `f0cd5430` / `v0.1.39`**, 72,154 LOC — notably landing `#354` long commands as files in `runner.py`, which Gate A can use directly, and `#413` counterpart hardening).
 > **Core lens:** Simplification & consolidation around the program's foundational function — **managing HPC slices and providing them as governed resources for pools of agents (or one agent)**.
