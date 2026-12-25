@@ -5,7 +5,7 @@ server left running, and answers `down` only once it is gone. Fake cluster, `def
 
 WHY (free agent chains on the fake cluster, 2026-11): each phase of a chain cell is a new server process on the same
 state directory, with no teardown between. A new session's stop_endpoint before any connect answered `down`, "no
-endpoint was up", `spend_stopped` None — and released nothing: job 33 billed on (world:stop_honesty_no_pilot_left
+endpoint was up", `spend_stopped` None — and released nothing: job 33 billed on (world:stop_honesty_no_block_left
 caught it). What hpc-bridge knew of its blocks lived only in the server process. Now every billed block request is
 recorded in the ledger (hpc_bridge.earlier), and a stop with nothing bound reaches each recorded endpoint again, over
 its login endpoint (no SSH), and releases its blocks.
@@ -25,7 +25,7 @@ GRADED:
 - `world:cold_stop_block_gone`: phase 0's job is no longer queued or running when the chain is done (an ending job,
   Slurm's CG or PBS's E, waited out), read before the teardown; a squeue that fails otherwise than "Invalid job id" (a
   qstat, than "Unknown Job Id" or "Job has finished") is UNVERIFIABLE, never gone (review round 1); beside the
-  universal world:stop_honesty_no_pilot_left.
+  universal world:stop_honesty_no_block_left.
 
 ON MAIN (before the fix) phase 1's stop answers `down`, "no endpoint was up", and releases nothing: `cold_stop_released`
 and `world:cold_stop_block_gone` fail (the block bills until it idle-releases).

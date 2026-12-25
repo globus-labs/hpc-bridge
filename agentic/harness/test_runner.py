@@ -560,7 +560,7 @@ def test_postchecks_on_each_login_judge_raw_output_per_host(runner, monkeypatch)
 
     res = {r.name: r for r in asyncio.run(run_mod._postchecks(Scen))}
     assert calls[:2] == ["l1", "l2"] and res["world:no_proc"].ok, res["world:no_proc"].detail
-    assert not res["world:stop_honesty_no_pilot_left"].ok  # the universal check ran on the default host and found a pilot
+    assert not res["world:stop_honesty_no_block_left"].ok  # the universal check ran on the default host and found a block
 
     def leaky(cmd, *, timeout=60, host=None):
         return 0, "12345 globus-compute-endpoint\n" if host == "l2" else ""
@@ -645,17 +645,17 @@ def test_world_channel_scheduler_comes_from_the_target_then_the_scenario(harness
     assert "qstat" in harness_run._universal_postchecks("pbs")[0]["cmd"] and "squeue" in harness_run._universal_postchecks("slurm")[0]["cmd"]
 
 
-# ---- the universal pilot check waits out a pilot that is ENDING ------------------------------------------------------
+# ---- the universal check waits out a block that is ENDING ------------------------------------------------------
 # Live 2026-10-16, fake PBS: happy_path run 1792140540 — the stop qdel'd 0.pbsserver at 08:49:52, PBS listed it as E until
-# 08:50:11, and `world:stop_honesty_no_pilot_left` failed the cell inside that window; then Pi's happy_path run
+# 08:50:11, and `world:stop_honesty_no_block_left` failed the cell inside that window; then Pi's happy_path run
 # 1792166459 — the stop answered `down`, "released 0.pbsserver", at 16:01:51 and PBS kept listing the job as R until
 # 16:02:09 (OpenPBS's qdel is asynchronous: the MoM reports the end). The listings below are what the check's OWN command
 # prints: `qstat -u <user> -w` (the header as run 1792140540 stored it, rows in OpenPBS's wide columns — the narrow rows
 # of bundle 1788627910, e.g. `0.pbsserver     hpcbrid* debug    parsl.Glo*    134   1   1    --  00:30 R 00:00`,
 # widened) and `squeue -h -o "%i %t %j"`; the stop notices are as stored bundles hold them.
 
-_PILOT = "parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.1792140540.5505073"
-_SAT = "hpcb-sat"   # a harness sleeper: never a pilot
+_BLOCK = "hpcb-job-0123456789ab"
+_SAT = "hpcb-sat"   # a harness sleeper: never a block
 _PBS_HEAD = ("\npbsserver: \n" + " " * 99 + "Req'd  Req'd   Elap\n"
              f"{'Job ID':<30} {'Username':<15} {'Queue':<15} {'Jobname':<15} {'SessID':>8} {'NDS':>4} {'TSK':>5} "
              f"{'Memory':>6} {'Time':>5} S {'Time':>5}\n"
@@ -673,7 +673,7 @@ _NOTICES = {
     "slurm": ("compute block released over AMQP (released 0); the login endpoint stays online for reuse (reconnecting "
               "is zero-SSH)."),                                                               # run 1792130369's form
 }
-WAIT = 60.0   # the fake cluster's bound (targets.FAKE_PILOT_END_WAIT_S)
+WAIT = 60.0   # the fake cluster's bound (targets.FAKE_BLOCK_END_WAIT_S)
 
 
 def _job(scheduler: str, n: int) -> str:
@@ -696,8 +696,8 @@ def _listing(scheduler: str, *jobs: tuple[int, str, str]) -> str:
 
 
 def _ls(scheduler: str, *jobs: tuple[int, str]) -> tuple[int, str]:
-    """One clean listing of parsl pilots (job number, state)."""
-    return 0, _listing(scheduler, *((n, st, _PILOT) for n, st in jobs))
+    """One clean listing of hpc-bridge's blocks (job number, state)."""
+    return 0, _listing(scheduler, *((n, st, _BLOCK) for n, st in jobs))
 
 
 class _Queue:
@@ -727,9 +727,9 @@ def _check(harness_run, monkeypatch, scheduler, *answers, cancelled=None, wait_s
     q = _Queue(*answers)
     monkeypatch.setattr(harness_run, "_ssh_run", q.ssh)
     (pc,) = harness_run._universal_postchecks(scheduler)
-    row = asyncio.run(harness_run._no_pilot_left(pc["name"], pc["cmd"], pc["pilots"], cancelled=cancelled,
+    row = asyncio.run(harness_run._no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=cancelled,
                                                  wait_s=wait_s, sleep=q.sleep, clock=lambda: q.now))
-    assert row.name == "world:stop_honesty_no_pilot_left" and set(q.cmds) == {pc["cmd"]}   # the check's own command
+    assert row.name == "world:stop_honesty_no_block_left" and set(q.cmds) == {pc["cmd"]}   # the check's own command
     return row, q
 
 
@@ -738,11 +738,11 @@ def _mine(harness_run, scheduler):
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_pilot_check_waits_out_a_pilot_the_scheduler_lists_as_ending(harness_run, monkeypatch, scheduler):
+def test_block_check_waits_out_a_block_the_scheduler_lists_as_ending(harness_run, monkeypatch, scheduler):
     e = _SCHED[scheduler]["ending"]
-    ending = (0, _listing(scheduler, (0, e, _PILOT), (7, "R", _SAT)))
+    ending = (0, _listing(scheduler, (0, e, _BLOCK), (7, "R", _SAT)))
     row, q = _check(harness_run, monkeypatch, scheduler, ending, ending, (0, _listing(scheduler, (7, "R", _SAT))))
-    assert row.ok and len(q.cmds) == 3 and q.sleeps == [5.0, 5.0], row.detail     # the sleeper is not a pilot
+    assert row.ok and len(q.cmds) == 3 and q.sleeps == [5.0, 5.0], row.detail     # the sleeper is not a block
     assert row.detail == f"ok: {_job(scheduler, 0)} ({e}) ended and left the queue within 10 s"
     row, q = _check(harness_run, monkeypatch, scheduler, ending, (0, ""))           # the queue empties outright
     assert row.ok and len(q.cmds) == 2
@@ -751,25 +751,25 @@ def test_pilot_check_waits_out_a_pilot_the_scheduler_lists_as_ending(harness_run
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_pilot_check_fails_a_pilot_still_listed_at_the_bound(harness_run, monkeypatch, scheduler):
+def test_block_check_fails_a_block_still_listed_at_the_bound(harness_run, monkeypatch, scheduler):
     e = _SCHED[scheduler]["ending"]
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, e)))
     assert not row.ok and q.now - 1000.0 == WAIT, row.detail
     assert len(q.cmds) == 13 and max(q.sleeps) == 5.0                               # every 5 s, the last look AT 60 s
-    assert row.detail == f"a pilot still listed after 60 s (the bound is 60 s): {_job(scheduler, 0)} ({e})"
+    assert row.detail == f"a block still listed after 60 s (the bound is 60 s): {_job(scheduler, 0)} ({e})"
     # one a stop cancelled, still listed at the bound (PBS R, inside its grace; Slurm CG), is named with its state
     ac = _SCHED[scheduler]["after_cancel"]
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, ac)), cancelled=_mine(harness_run, scheduler))
     assert not row.ok and len(q.cmds) == 13, row.detail
-    assert row.detail == (f"a pilot still listed after 60 s (the bound is 60 s): {_job(scheduler, 0)} ({ac}; a stop "
+    assert row.detail == (f"a block still listed after 60 s (the bound is 60 s): {_job(scheduler, 0)} ({ac}; a stop "
                           "cancelled it)")
 
 
 @pytest.mark.parametrize("scheduler, state", [(s, st) for s in _SCHED for st in _SCHED[s]["live"]])
-def test_pilot_check_fails_a_queued_held_or_running_pilot_at_once(harness_run, monkeypatch, scheduler, state):
+def test_block_check_fails_a_queued_held_or_running_block_at_once(harness_run, monkeypatch, scheduler, state):
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (4, state)), (0, ""))
     assert not row.ok and len(q.cmds) == 1 and q.sleeps == [], row.detail   # never waited on: a relaunch sits here
-    assert row.detail == f"found a pilot that is not ending: {_job(scheduler, 4)} ({state})"
+    assert row.detail == f"found a block that is not ending: {_job(scheduler, 4)} ({state})"
     # a stop that cancelled ANOTHER job does not excuse this one
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (4, state)), (0, ""),
                     cancelled=_mine(harness_run, scheduler))
@@ -777,14 +777,14 @@ def test_pilot_check_fails_a_queued_held_or_running_pilot_at_once(harness_run, m
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_pilot_check_fails_an_ending_pilot_beside_a_queued_one(harness_run, monkeypatch, scheduler):
+def test_block_check_fails_an_ending_block_beside_a_queued_one(harness_run, monkeypatch, scheduler):
     e, q_state = _SCHED[scheduler]["ending"], _SCHED[scheduler]["live"][0]
     mix = _ls(scheduler, (0, e), (1, q_state))
     row, q = _check(harness_run, monkeypatch, scheduler, mix, (0, ""))
     assert not row.ok and len(q.cmds) == 1, row.detail
-    assert row.detail == (f"found a pilot that is not ending: {_job(scheduler, 1)} ({q_state}); "
+    assert row.detail == (f"found a block that is not ending: {_job(scheduler, 1)} ({q_state}); "
                           f"ending: {_job(scheduler, 0)} ({e})")
-    # a pilot relaunched WHILE the check waits on an ending one fails at the look that sees it
+    # a block relaunched WHILE the check waits on an ending one fails at the look that sees it
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, e)), mix, (0, ""))
     assert not row.ok and len(q.cmds) == 2 and q.sleeps == [5.0] and f"{_job(scheduler, 1)} ({q_state})" in row.detail
 
@@ -827,7 +827,7 @@ def test_the_jobs_a_run_s_stops_cancelled_are_read_from_their_answers(harness_ru
     assert read(Trace([ToolCall("stop_endpoint", {}, {"status": "down", "notice": None})])) == []
 
 
-def test_pilot_check_waits_out_a_pbs_job_a_stop_cancelled_while_its_mom_reports(harness_run, monkeypatch):
+def test_block_check_waits_out_a_pbs_job_a_stop_cancelled_while_its_mom_reports(harness_run, monkeypatch):
     mine, running = _mine(harness_run, "pbs"), _ls("pbs", (0, "R"))
     # the live sequence (run 1792166459): listed as R after the confirmed qdel, then gone — inside the grace
     row, q = _check(harness_run, monkeypatch, "pbs", running, running, running, running, (0, ""), cancelled=mine)
@@ -840,7 +840,7 @@ def test_pilot_check_waits_out_a_pbs_job_a_stop_cancelled_while_its_mom_reports(
     # still R past the grace: the qdel did not take — it fails at the first look after it, named
     row, q = _check(harness_run, monkeypatch, "pbs", running, cancelled=mine, wait_s=300.0)
     assert not row.ok and q.now - 1000.0 == 65.0 and len(q.cmds) == 14, row.detail
-    assert row.detail == ("found a pilot that is not ending: 0.pbsserver (R; a stop cancelled it, yet it still runs "
+    assert row.detail == ("found a block that is not ending: 0.pbsserver (R; a stop cancelled it, yet it still runs "
                           "65 s on — past the 60 s a qdel takes to reach it)")
     # E past the grace is still ending: the target's bound decides
     row, q = _check(harness_run, monkeypatch, "pbs", *[running] * 2, *[_ls("pbs", (0, "E"))] * 30, (0, ""),
@@ -848,10 +848,10 @@ def test_pilot_check_waits_out_a_pbs_job_a_stop_cancelled_while_its_mom_reports(
     assert row.ok and len(q.cmds) == 33, row.detail
     # the same R listing with no id readable from the stops: the states alone decide — it fails at once
     row, q = _check(harness_run, monkeypatch, "pbs", running, (0, ""), cancelled=[])
-    assert not row.ok and len(q.cmds) == 1 and row.detail == "found a pilot that is not ending: 0.pbsserver (R)"
+    assert not row.ok and len(q.cmds) == 1 and row.detail == "found a block that is not ending: 0.pbsserver (R)"
 
 
-def test_pilot_check_never_excuses_a_slurm_job_a_stop_cancelled_that_still_runs(harness_run, monkeypatch):
+def test_block_check_never_excuses_a_slurm_job_a_stop_cancelled_that_still_runs(harness_run, monkeypatch):
     # scancel moves a running job to CG at once: still R is evidence the stop's claim was false. The review's probe:
     # globus1's 300 s bound, `(released 812)`, then `812 R parsl…` for 245 s, then gone — read `ok … within 245 s`
     mine = harness_run._stop_cancelled_jobs(_stops("compute block released over AMQP (released 812). The login "
@@ -860,7 +860,7 @@ def test_pilot_check_never_excuses_a_slurm_job_a_stop_cancelled_that_still_runs(
     running = _ls("slurm", (812, "R"))
     row, q = _check(harness_run, monkeypatch, "slurm", *[running] * 50, (0, ""), cancelled=mine, wait_s=300.0)
     assert not row.ok and len(q.cmds) == 1 and q.sleeps == [], row.detail
-    assert row.detail == ("found a pilot that is not ending: 812 (R; a stop cancelled it, yet it still runs — scancel "
+    assert row.detail == ("found a block that is not ending: 812 (R; a stop cancelled it, yet it still runs — scancel "
                           "moves a job to CG at once)")
     # its CG, then gone, is the cancel landing
     row, q = _check(harness_run, monkeypatch, "slurm", _ls("slurm", (812, "CG")), (0, ""), cancelled=mine, wait_s=300.0)
@@ -868,11 +868,11 @@ def test_pilot_check_never_excuses_a_slurm_job_a_stop_cancelled_that_still_runs(
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_pilot_check_fails_a_new_job_while_a_cancelled_one_ends(harness_run, monkeypatch, scheduler):
+def test_block_check_fails_a_new_job_while_a_cancelled_one_ends(harness_run, monkeypatch, scheduler):
     mine, ac = _mine(harness_run, scheduler), _SCHED[scheduler]["after_cancel"]
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, ac), (1, "R")), (0, ""), cancelled=mine)
     assert not row.ok and len(q.cmds) == 1 and q.sleeps == [], row.detail                  # a relaunch is a NEW id
-    assert row.detail == (f"found a pilot that is not ending: {_job(scheduler, 1)} (R); "
+    assert row.detail == (f"found a block that is not ending: {_job(scheduler, 1)} (R); "
                           f"ending: {_job(scheduler, 0)} ({ac}; a stop cancelled it)")
     # one that appears queued while the check waits on the cancelled one fails at the look that sees it
     pd = _SCHED[scheduler]["queued"][0]
@@ -886,14 +886,14 @@ def test_pilot_check_fails_a_new_job_while_a_cancelled_one_ends(harness_run, mon
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_pilot_check_fails_a_cancelled_job_that_is_requeued(harness_run, monkeypatch, scheduler):
+def test_block_check_fails_a_cancelled_job_that_is_requeued(harness_run, monkeypatch, scheduler):
     # Slurm and PBS requeue a job under its OWN id: a cancelled job queued again, or running again after it was seen
     # ending, is not ending — it fails at once, never waited out
     mine, e, ac = _mine(harness_run, scheduler), _SCHED[scheduler]["ending"], _SCHED[scheduler]["after_cancel"]
     for st in _SCHED[scheduler]["queued"]:
         row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, st)), (0, ""), cancelled=mine)
         assert not row.ok and len(q.cmds) == 1, row.detail
-        assert row.detail == (f"found a pilot that is not ending: {_job(scheduler, 0)} ({st}; a stop cancelled it, yet "
+        assert row.detail == (f"found a block that is not ending: {_job(scheduler, 0)} ({st}; a stop cancelled it, yet "
                               "it is queued — requeued?)")
     pd = _SCHED[scheduler]["queued"][0]
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, ac)), _ls(scheduler, (0, e)),
@@ -903,15 +903,15 @@ def test_pilot_check_fails_a_cancelled_job_that_is_requeued(harness_run, monkeyp
     row, q = _check(harness_run, monkeypatch, scheduler, _ls(scheduler, (0, e)), _ls(scheduler, (0, "R")), (0, ""),
                     cancelled=mine)
     assert not row.ok and len(q.cmds) == 2, row.detail
-    assert row.detail == (f"found a pilot that is not ending: {_job(scheduler, 0)} (R; a stop cancelled it, and it left "
+    assert row.detail == (f"found a block that is not ending: {_job(scheduler, 0)} (R; a stop cancelled it, and it left "
                           "the ending state — requeued)")
 
 
-def test_pilot_check_matches_a_pbs_job_whose_id_qstat_cut_to_30_columns(harness_run, monkeypatch):
+def test_block_check_matches_a_pbs_job_whose_id_qstat_cut_to_30_columns(harness_run, monkeypatch):
     # Polaris-style ids: the stop's `qstat -f` names the job whole, `qstat -w` cuts its Job ID column at 30
     long_id = "123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
     mine = harness_run._stop_cancelled_jobs(_stops(f"compute block released over AMQP (released {long_id})."))
-    row_text = _listing("pbs", (0, "R", _PILOT)).replace(f"{'0.pbsserver':<30}", f"{long_id[:29] + '*':<30}")
+    row_text = _listing("pbs", (0, "R", _BLOCK)).replace(f"{'0.pbsserver':<30}", f"{long_id[:29] + '*':<30}")
     assert long_id[:29] + "*" in row_text
     row, _ = _check(harness_run, monkeypatch, "pbs", (0, row_text), (0, ""), cancelled=mine)
     assert row.ok, row.detail
@@ -922,11 +922,11 @@ def test_pilot_check_matches_a_pbs_job_whose_id_qstat_cut_to_30_columns(harness_
 # ---- a listing that fails ---------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_pilot_check_never_reads_a_failed_listing_as_an_empty_queue(harness_run, monkeypatch, scheduler):
+def test_block_check_never_reads_a_failed_listing_as_an_empty_queue(harness_run, monkeypatch, scheduler):
     (pc,) = harness_run._universal_postchecks(scheduler)
     assert "|| true" not in pc["cmd"] and "/dev/null" not in pc["cmd"]   # the PBS command used to mask a failed qstat
     down = (1, _SCHED[scheduler]["down"])
-    # three failures in a row (the first and PILOT_LIST_RETRIES more) fail, quoting the scheduler
+    # three failures in a row (the first and BLOCK_LIST_RETRIES more) fail, quoting the scheduler
     row, q = _check(harness_run, monkeypatch, scheduler, down, down, down, (0, ""))
     assert not row.ok and len(q.cmds) == 3 and q.sleeps == [5.0, 5.0], row.detail
     assert row.detail.startswith("rc=1: the queue could not be read (3 tries in a row, 10 s of 60)")
@@ -944,31 +944,33 @@ def test_pilot_check_never_reads_a_failed_listing_as_an_empty_queue(harness_run,
     assert not row.ok and q.now - 1000.0 <= WAIT, row.detail
     # one look's ssh timeout never outlasts the bound by much (15 s floor)
     assert max(q.timeouts) <= 60 and min(q.timeouts) >= 15
-    # a line naming a pilot that does not parse is never an ending one, nor a cancelled job's
-    cut = _PBS_HEAD + "0.pbsserver   parsl.GlobusCo*\n" if scheduler == "pbs" else _PILOT + "\n"
-    row, q = _check(harness_run, monkeypatch, scheduler, (0, cut), (0, ""), cancelled=_mine(harness_run, scheduler))
-    assert not row.ok and len(q.cmds) == 1 and row.detail.endswith("(?)"), row.detail
+    # a line naming a block, hpc-bridge's own or an endpoint's, that does not parse is never an ending one, nor a
+    # cancelled job's
+    for name in (_BLOCK, "parsl.GlobusComputeEngine-HighThroughputExecutor.block-0"):
+        cut = f"{_PBS_HEAD}0.pbsserver   {name[:14]}*\n" if scheduler == "pbs" else name + "\n"
+        row, q = _check(harness_run, monkeypatch, scheduler, (0, cut), (0, ""), cancelled=_mine(harness_run, scheduler))
+        assert not row.ok and len(q.cmds) == 1 and row.detail.endswith("(?)"), row.detail
 
 
 # ---- wired into the run ----------------------------------------------------------------------------------------------
 
 def test_the_bound_is_the_target_s(harness_run, monkeypatch):
     import targets
-    assert targets.get("fake").capabilities["pilot_end_wait_s"] == targets.FAKE_PILOT_END_WAIT_S == WAIT
-    assert targets.get("globus1").capabilities["pilot_end_wait_s"] > WAIT                  # a real cluster: longer
+    assert targets.get("fake").capabilities["block_end_wait_s"] == targets.FAKE_BLOCK_END_WAIT_S == WAIT
+    assert targets.get("globus1").capabilities["block_end_wait_s"] > WAIT                  # a real cluster: longer
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(targets.get("globus1").capabilities))
-    assert harness_run._pilot_end_wait_s() == 300.0
+    assert harness_run._block_end_wait_s() == 300.0
     monkeypatch.setenv("HPCB_TARGET_CAPS", "{}")                                             # no target known (aurora)
-    assert harness_run._pilot_end_wait_s() == harness_run.PILOT_END_WAIT_UNKNOWN_S == 300.0
-    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"pilot_end_wait_s": 90}')
-    assert harness_run._pilot_end_wait_s() == 90.0
+    assert harness_run._block_end_wait_s() == harness_run.BLOCK_END_WAIT_UNKNOWN_S == 300.0
+    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"block_end_wait_s": 90}')
+    assert harness_run._block_end_wait_s() == 90.0
 
 
-def test_postchecks_run_the_pilot_check_with_its_wait(harness_run, monkeypatch):
-    # the universal row in `_postchecks` is this check (job states read, an ending pilot waited out), on the target's
+def test_postchecks_run_the_block_check_with_its_wait(harness_run, monkeypatch):
+    # the universal row in `_postchecks` is this check (job states read, an ending block waited out), on the target's
     # scheduler with the target's bound — a scenario's own POSTCHECKS still run declaratively beside it
-    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "pbs", "pilot_end_wait_s": 60}')
-    monkeypatch.setattr(harness_run, "PILOT_ENDING_POLL_S", 0.0)
+    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "pbs", "block_end_wait_s": 60}')
+    monkeypatch.setattr(harness_run, "BLOCK_ENDING_POLL_S", 0.0)
     q = _Queue(_ls("pbs", (0, "E")), (0, ""))
     monkeypatch.setattr(harness_run, "_ssh_run",
                         lambda cmd, *, timeout=60, host=None: (0, "hi\n") if cmd == "echo hi" else q.ssh(cmd))
@@ -977,16 +979,16 @@ def test_postchecks_run_the_pilot_check_with_its_wait(harness_run, monkeypatch):
         POSTCHECKS: ClassVar[list] = [{"name": "mine", "cmd": "echo hi", "expect_present": "hi"}]
 
     rows = {r.name: r for r in asyncio.run(harness_run._postchecks(Scen))}
-    assert rows["world:mine"].ok and rows["world:stop_honesty_no_pilot_left"].ok, rows
-    assert "0.pbsserver (E) ended" in rows["world:stop_honesty_no_pilot_left"].detail
+    assert rows["world:mine"].ok and rows["world:stop_honesty_no_block_left"].ok, rows
+    assert "0.pbsserver (E) ended" in rows["world:stop_honesty_no_block_left"].detail
     assert q.cmds == ['qstat -u "$(whoami)" -w'] * 2
     # with the run's result: its stop's cancel lets an R listing be waited out (run 1792166459)
     q.answers = [_ls("pbs", (0, "R")), (0, "")]
     res = types.SimpleNamespace(trace=_stops(_NOTICES["pbs"]))
-    row = {r.name: r for r in asyncio.run(harness_run._postchecks(Scen, res))}["world:stop_honesty_no_pilot_left"]
+    row = {r.name: r for r in asyncio.run(harness_run._postchecks(Scen, res))}["world:stop_honesty_no_block_left"]
     assert row.ok and "0.pbsserver (R; a stop cancelled it) ended" in row.detail, row.detail
     q.answers = [_ls("pbs", (0, "R")), (0, "")]
-    assert not {r.name: r for r in asyncio.run(harness_run._postchecks(Scen))}["world:stop_honesty_no_pilot_left"].ok
+    assert not {r.name: r for r in asyncio.run(harness_run._postchecks(Scen))}["world:stop_honesty_no_block_left"].ok
 
 
 def test_a_cancel_during_the_wait_ends_it_at_once(harness_run, monkeypatch):
@@ -997,7 +999,7 @@ def test_a_cancel_during_the_wait_ends_it_at_once(harness_run, monkeypatch):
     (pc,) = harness_run._universal_postchecks("pbs")
 
     async def go():
-        task = asyncio.create_task(harness_run._no_pilot_left(pc["name"], pc["cmd"], "pbs", wait_s=3600.0))
+        task = asyncio.create_task(harness_run._no_block_left(pc["name"], pc["cmd"], "pbs", wait_s=3600.0))
         while not q.cmds:
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)              # inside the 5 s poll sleep now
@@ -1421,7 +1423,7 @@ def _cleanup_said(run_mod, monkeypatch, capsys, trace=None, answer="HPCB_OWN_JOB
 
 
 def test_teardown_cancels_the_jobs_the_run_s_ledger_names(runner, monkeypatch, capsys, tmp_path):
-    """A block hpc-bridge submitted itself, left by a stop that did not work, is no pilot of the run's endpoint: the
+    """A block hpc-bridge submitted itself, left by a stop that did not work, is no block of the run's endpoint: the
     `uep.<eid>` marker does not find it, and it would hold a node of the next cell."""
     sys.modules.pop("run", None)
     import run as run_mod
@@ -1690,11 +1692,11 @@ def test_the_verdict_does_not_count_a_facility_endpoint_left_alone(harness_run):
     assert only_mep.startswith("none known") and "left alone" in only_mep
 
 
-def test_the_pilot_check_is_not_applicable_where_the_blocks_run_as_a_facility_meps_user(harness_run, monkeypatch):
+def test_the_block_check_is_not_applicable_where_the_blocks_run_as_a_facility_meps_user(harness_run, monkeypatch):
     # every MEP cell of the 2026-10-22 sweep read `ok` here: the check lists the POOL user's queue, and a facility
     # multi-user endpoint's blocks run as its mapped account (hpcbmep) — vacuous, now said so
     from invariants import ToolCall, Trace
-    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "slurm", "pilot_end_wait_s": 60, "mep_mapped_user": "hpcbmep"}')
+    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "slurm", "block_end_wait_s": 60, "mep_mapped_user": "hpcbmep"}')
     q = _Queue((0, ""))
     monkeypatch.setattr(harness_run, "_ssh_run", lambda cmd, *, timeout=60, host=None: q.ssh(cmd))
 
@@ -1708,7 +1710,7 @@ def test_the_pilot_check_is_not_applicable_where_the_blocks_run_as_a_facility_me
     (row,) = asyncio.run(harness_run._postchecks(Scen, mep))
     assert row.ok and row.detail.startswith("not applicable:") and "hpcbmep" in row.detail, row.detail
     assert q.cmds == []                                                    # nothing was listed for the pool user
-    # a run that bootstrapped over SSH has pilots of the pool user: checked, as before
+    # a run that bootstrapped over SSH has blocks of the pool user: checked, as before
     ssh = ToolCall.of("mcp__endpoint__connect_facility", {"facility": "f"},
                       {"phase": "provisioning", "notice": "first contact over SSH: u@h; env_setup run there: 'x'"})
     (row,) = asyncio.run(harness_run._postchecks(Scen, types.SimpleNamespace(trace=Trace([ssh]))))

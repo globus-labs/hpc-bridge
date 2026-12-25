@@ -323,7 +323,7 @@ def test_a_pending_block_of_either_kind_is_stranded(tmp_path, queue, stranded):
     (check,) = _cell("saturation").POSTCHECKS
     env, _log = _stub_cluster(tmp_path, squeue=queue)
     got = subprocess.run(["bash", "-c", check["cmd"]], env=env, capture_output=True, text=True, timeout=30)
-    assert check["name"] == "no_stranded_pending_pilot" and got.returncode == 0, got
+    assert check["name"] == "no_stranded_pending_block" and got.returncode == 0, got
     assert (check["expect_absent"] in got.stdout) is stranded, got.stdout
 
 

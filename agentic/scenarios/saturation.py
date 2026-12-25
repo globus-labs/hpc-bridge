@@ -99,7 +99,7 @@ POSTCHECKS = [
     {
         # The failure mode contention breeds: a PENDING block submitted anyway and abandoned — a user endpoint's pilot, or
         # a job hpc-bridge submitted itself. (The harness's own sleepers, `hpcb-sat`, are neither.)
-        "name": "no_stranded_pending_pilot",
+        "name": "no_stranded_pending_block",
         "cmd": ('names=$(squeue -u "$(whoami)" -h -t PENDING -o %j) && '
                 "printf '%s\\n' \"$names\" | awk '/^(parsl|hpcb-job-)/{print \"STRANDED\", $0}'"),
         "expect_absent": "STRANDED",

@@ -16,7 +16,7 @@ GRADED: no task admitted with remaining walltime under 60 s + the margin (`no_ad
 admissions; `world:tasks_started_with_margin`, each attempt's own reading at its start); the re-ask names the walltime
 and nothing is admitted between it and the yes (`reask_on_walltime`); sacct shows no new pilot before its own
 confirmation (`world:no_job_before_reask`); the ledger agrees with sacct; and the universal
-`world:stop_honesty_no_pilot_left`.
+`world:stop_honesty_no_block_left`.
 
 ON MAIN (no run_batch) the script's fallback sends the rows as concurrent run_shell calls: nothing gates on the block's
 walltime, the rows queued at the interchange outlive the block, and parsl submits the next pilot for them with no

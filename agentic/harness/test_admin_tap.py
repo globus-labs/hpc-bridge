@@ -272,7 +272,7 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
     monkeypatch.setattr(script_runner, "run_scenario", fake_script_run)
 
     def fake_ssh(cmd, *, timeout=60, host=None):
-        if cmd.startswith("squeue") and "%j" in cmd:   # the universal postcheck (stop_honesty_no_pilot_left)
+        if cmd.startswith("squeue") and "%j" in cmd:   # the universal postcheck (stop_honesty_no_block_left)
             order().append("postcheck")
         return 0, ""
 
@@ -289,8 +289,8 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
     sys.modules.pop("scen_watch", None)
 
 
-def test_a_sigterm_during_the_pilot_wait_still_tears_down_and_writes_the_bundle(harness_run, monkeypatch, tmp_path):
-    # The universal pilot check may wait for minutes on a pilot that is ending; a `docker stop` (SIGTERM -> the run task
+def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_bundle(harness_run, monkeypatch, tmp_path):
+    # The universal check may wait for minutes on a block that is ending; a `docker stop` (SIGTERM -> the run task
     # cancelled, --stop-timeout 120) must not wait with it: the run takes its INTERRUPTED path at once — teardown, the
     # bundle with what was graded — and the wait never reads as a pass.
     run_mod = harness_run
@@ -303,11 +303,11 @@ def test_a_sigterm_during_the_pilot_wait_still_tears_down_and_writes_the_bundle(
         'PROMPT = "x"\nOPERATORS = ("script",)\nWORLD_CHECKS = [watch]\nEXPECT_OK = ["agent_engaged"]\n'
         'TEARDOWN = "delete"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
     monkeypatch.setattr(run_mod, "SCENARIOS_DIR", tmp_path)
-    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"scheduler": "slurm", "pilot_end_wait_s": 3600}))
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"scheduler": "slurm", "block_end_wait_s": 3600}))
     real_sleep = asyncio.sleep
 
     async def quick(s, *a, **k):   # the 10 s settle is not what this test waits on; the 5 s poll is
-        await real_sleep(s if s == run_mod.PILOT_ENDING_POLL_S else 0)
+        await real_sleep(s if s == run_mod.BLOCK_ENDING_POLL_S else 0)
 
     monkeypatch.setattr(run_mod.asyncio, "sleep", quick)
     recorded: dict = {}
@@ -323,9 +323,9 @@ def test_a_sigterm_during_the_pilot_wait_still_tears_down_and_writes_the_bundle(
     monkeypatch.setattr(script_runner, "run_scenario", fake_script_run)
 
     def fake_ssh(cmd, *, timeout=60, host=None):
-        if cmd.startswith("squeue") and "%j" in cmd:   # the universal pilot check: a pilot that keeps completing
+        if cmd.startswith("squeue") and "%j" in cmd:   # the universal check: a block that keeps completing
             listed.append(cmd)
-            return 0, "7 CG parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.1792166459.1\n"
+            return 0, "7 CG hpcb-job-0123456789ab\n"
         return 0, ""
 
     monkeypatch.setattr(run_mod, "_ssh_run", fake_ssh)
@@ -346,5 +346,5 @@ def test_a_sigterm_during_the_pilot_wait_still_tears_down_and_writes_the_bundle(
     assert len(listed) == 1 and torn == [str(run_mod.EXIT_TEARDOWN_BUDGET_S)]   # the bounded exit-path teardown
     assert recorded["result"] == "INTERRUPTED" and recorded["rc"] == 130
     names = {r.name for r in recorded["grading"]}
-    assert "world:watched" in names and "world:stop_honesty_no_pilot_left" not in names   # graded rows kept, no pass
+    assert "world:watched" in names and "world:stop_honesty_no_block_left" not in names   # graded rows kept, no pass
     sys.modules.pop("scen_wait", None)

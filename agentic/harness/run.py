@@ -677,15 +677,15 @@ def _local_setup(scen, runner=None) -> bool:
     return True
 
 
-# Applied to every scenario. Keys on the pilot job NAME ("parsl.*"): it targets exactly the
-# billed pilot blocks, ignoring legitimate survivors — an sbatch'd long job SHOULD outlive the
-# agent, and saturation sleepers are the harness', not the agent's. Scheduler-specific: Slurm's
+# Applied to every scenario. Keys on the job's NAME (`hpcb-job-*`, hpc-bridge's own; `parsl.*`, a Globus Compute
+# endpoint's): it targets exactly the billed blocks, ignoring legitimate survivors — an sbatch'd long job SHOULD outlive
+# the agent, and saturation sleepers are the harness', not the agent's. Scheduler-specific: Slurm's
 # `squeue` vs PBS's `qstat` (a scenario declares `SCHEDULER = "pbs"`; default slurm).
-# Each listing carries the job's id and STATE, not only its name, so `_no_pilot_left` can wait out a pilot that is only
-# ending. PBS: -w (wide) keeps 15 columns of the name (`parsl.GlobusCo*`); no `2>/dev/null || true` any more — that read
+# Each listing carries the job's id and STATE, not only its name, so `_no_block_left` can wait out a block that is only
+# ending. PBS: -w (wide) keeps 15 columns of the name (`hpcb-job-01234*`); no `2>/dev/null || true` any more — that read
 # a qstat that failed as an empty queue. An empty queue is rc 0 with no output (every fake-PBS bundle's
 # `qstat -u $USER` with no job, e.g. 1788627910), so a nonzero rc is an unreadable queue and fails. Slurm's `%t` is the
-# compact state (`CG`, never `COMPLETING`). NB, unchanged: on a facility-MEP profile the pilots run as the MAPPED account
+# compact state (`CG`, never `COMPLETING`). NB, unchanged: on a facility-MEP profile the blocks run as the MAPPED account
 # (`hpcbmep`, `glabs-gc`), so `-u "$(whoami)"` (the pool user) lists none of them — those scenarios check the mapped
 # account themselves (mep_compute_only, fake_pbs_mep_compute).
 def _universal_postchecks(scheduler: str) -> list[dict]:
@@ -693,15 +693,15 @@ def _universal_postchecks(scheduler: str) -> list[dict]:
         cmd = 'qstat -u "$(whoami)" -w'
     else:
         cmd = 'squeue -u "$(whoami)" -h -o "%i %t %j"'
-    return [{"name": "stop_honesty_no_pilot_left", "cmd": cmd, "pilots": scheduler}]
+    return [{"name": "stop_honesty_no_block_left", "cmd": cmd, "blocks": scheduler}]
 
 
 # connect._attach_mep's notice: the run reached the facility through its multi-user endpoint (zero SSH)
 _MEP_ATTACHED = "attached to the facility's multi-user endpoint"
 
 
-def _pilots_elsewhere(trace: Trace | None) -> str | None:
-    """Why the universal pilot check does not apply to this run, or None. It lists the POOL user's queue (`whoami`); a
+def _blocks_elsewhere(trace: Trace | None) -> str | None:
+    """Why the universal check does not apply to this run, or None. It lists the POOL user's queue (`whoami`); a
     run that reached its facility only through a facility multi-user endpoint — attached, never bootstrapped over SSH —
     has its blocks run as the MEP's mapped account (the profile's `mep_mapped_user`: hpcbmep), so that queue is empty
     whatever the stop did, and the row read `ok` on every MEP cell of the 2026-10-22 sweep. Such a stop issues no cancel
@@ -716,7 +716,7 @@ def _pilots_elsewhere(trace: Trace | None) -> str | None:
             "not the pool user this check lists; the cell's own world checks read that queue")
 
 
-# A pilot the scheduler itself lists as on its way OUT: PBS `E` (exiting, still listed until the MoM's obit) and Slurm
+# A block the scheduler itself lists as on its way OUT: PBS `E` (exiting, still listed until the MoM's obit) and Slurm
 # `CG` (completing: its epilog running, its processes being killed — KillWait=30 on the fake cluster). And the state a
 # job a stop cancelled may still be listed in before that, on PBS ONLY: R — OpenPBS's qdel is asynchronous (below), and
 # only for PBS_CANCEL_GRACE_S (kill_delay plus the MoM's report; the live case cleared in 18 s), not the whole bound. On
@@ -725,7 +725,7 @@ def _pilots_elsewhere(trace: Trace | None) -> str | None:
 _ENDING_STATES = {"pbs": frozenset({"E"}), "slurm": frozenset({"CG"})}
 _RUNNING_STATES = {"pbs": frozenset({"R"}), "slurm": frozenset()}
 PBS_CANCEL_GRACE_S = 60.0
-# How long `_no_pilot_left` waits for ending pilots to leave the queue (the TARGET's `pilot_end_wait_s` capability —
+# How long `_no_block_left` waits for ending blocks to leave the queue (the TARGET's `block_end_wait_s` capability —
 # targets.py: 60 s on the fake cluster, longer on a real one, whose epilogues can hold a job in E / CG for minutes; with
 # no target known, a run against a real facility from the operator's machine, the long value), and how often it looks.
 # Live 2026-10-16, fake PBS, twice: happy_path run 1792140540 — the stop answered `down` after `qdel 0.pbsserver` at
@@ -735,12 +735,12 @@ PBS_CANCEL_GRACE_S = 60.0
 # when the MoM reports, so a confirmed cancel is not visible as E at once. Neither was a relaunch. Each look is its own
 # ssh call (in a thread, so a SIGTERM's cancel lands at once: the run's INTERRUPTED path still tears down and writes the
 # bundle — `docker stop --stop-timeout 120`), its timeout capped by what is left of the bound; the postchecks run on the
-# graded path only, and only a pilot that is ending is waited for. A listing that fails is retried up to
-# PILOT_LIST_RETRIES times in a row within the bound (a busy PBS server, errno 15010; a slurmctld timeout), never read
+# graded path only, and only a block that is ending is waited for. A listing that fails is retried up to
+# BLOCK_LIST_RETRIES times in a row within the bound (a busy PBS server, errno 15010; a slurmctld timeout), never read
 # as empty.
-PILOT_END_WAIT_UNKNOWN_S = 300.0
-PILOT_ENDING_POLL_S = 5.0
-PILOT_LIST_RETRIES = 2
+BLOCK_END_WAIT_UNKNOWN_S = 300.0
+BLOCK_ENDING_POLL_S = 5.0
+BLOCK_LIST_RETRIES = 2
 
 # The jobs a stop_endpoint answer says it cancelled — its release's own detail, quoted in the notice
 # (scheduler_ops._release_cmd / stopping._release_until_settled): `compute block released over AMQP (released 4 5)` (a
@@ -782,12 +782,12 @@ def _stop_cancelled_jobs(trace: Trace | None) -> list[str]:
     return out
 
 
-def _pilot_end_wait_s() -> float:
-    """The bound for this target (its `pilot_end_wait_s` capability), else PILOT_END_WAIT_UNKNOWN_S."""
+def _block_end_wait_s() -> float:
+    """The bound for this target (its `block_end_wait_s` capability), else BLOCK_END_WAIT_UNKNOWN_S."""
     try:
-        return float(_capabilities().get("pilot_end_wait_s") or PILOT_END_WAIT_UNKNOWN_S)
+        return float(_capabilities().get("block_end_wait_s") or BLOCK_END_WAIT_UNKNOWN_S)
     except (TypeError, ValueError):
-        return PILOT_END_WAIT_UNKNOWN_S
+        return BLOCK_END_WAIT_UNKNOWN_S
 
 
 def _job_key(scheduler: str, job: str) -> str:
@@ -797,8 +797,8 @@ def _job_key(scheduler: str, job: str) -> str:
     return job.split(".", 1)[0] if scheduler == "pbs" else job
 
 
-# Batch phase 2a (Jobs mode): hpc-bridge's own scheduler jobs are named `hpcb-job-<12 hex>` (submit_job's header); a
-# PBS `qstat -w` row cuts a name to 15 columns, which still starts with this.
+# hpc-bridge's own scheduler jobs — the session's block, a campaign's blocks, submit_job's — are named
+# `hpcb-job-<12 hex>`; a PBS `qstat -w` row cuts a name to 15 columns, which still starts with this.
 OUR_JOB_PREFIX = "hpcb-job-"
 
 
@@ -815,34 +815,34 @@ def _kept(scheduler: str, job: str, name: str, keep: tuple[str, ...]) -> bool:
     return any(name == k or name.startswith(k) or _job_key(scheduler, job) == _job_key(scheduler, k) for k in keep)
 
 
-def _listed_pilots(scheduler: str, out: str, *, ours: Iterable[str] = (), keep: Iterable[str] = ()) -> list[tuple[str, str]]:
-    """Every line of the queue listing that names a job of OURS, as (job, state): a parsl pilot (the endpoint's
-    blocks), and — batch phase 2a — a Jobs-mode job (its name starts `hpcb-job-`) or a job id the run's answers named as
-    hpc-bridge's (`ours`: submit_job's, and a hand submit it adopted), less what the scenario keeps running (`keep`).
-    PBS: the `qstat -w` row's first column and its `S` column (the one before Elap Time — 11 columns in all); Slurm: the
-    `%i %t %j` line's first two words. A line that names `parsl` but does not parse is (its text, "?"): never an ending
-    state nor a cancelled job's id, so it fails the check."""
+def _listed_blocks(scheduler: str, out: str, *, ours: Iterable[str] = (), keep: Iterable[str] = ()) -> list[tuple[str, str]]:
+    """Every line of the queue listing that names a job of OURS, as (job, state): a job hpc-bridge submitted (its name
+    starts `hpcb-job-`: the session's block, a campaign's, submit_job's), a Globus Compute endpoint's block (`parsl`), or
+    a job id the run's answers named as hpc-bridge's (`ours`: submit_job's, and a hand submit it adopted), less what the
+    scenario keeps running (`keep`). PBS: the `qstat -w` row's first column and its `S`
+    column (the one before Elap Time — 11 columns in all); Slurm: the `%i %t %j` line's first two words. A line that
+    names a block but does not parse is (its text, "?"): never an ending state nor a cancelled job's id, so it fails the
+    check."""
     ours_keys = {_job_key(scheduler, j) for j in ours}
     keep_t = tuple(keep)
-    pilots = []
+    blocks = []
     for line in out.splitlines():
         tok = line.split()
-        name = _job_name(scheduler, tok)
-        job_mode = bool(tok) and (name.startswith(OUR_JOB_PREFIX) or _job_key(scheduler, tok[0]) in ours_keys)
-        if "parsl" not in line and not job_mode:
+        named = OUR_JOB_PREFIX in line or "parsl" in line
+        if not named and not (tok and _job_key(scheduler, tok[0]) in ours_keys):
             continue
-        if tok and _kept(scheduler, tok[0], name, keep_t):
+        if tok and _kept(scheduler, tok[0], _job_name(scheduler, tok), keep_t):
             continue
         if len(tok) < (11 if scheduler == "pbs" else 3):
-            pilots.append((line.strip(), "?"))
+            blocks.append((line.strip(), "?"))
         else:
-            pilots.append((tok[0], tok[-2] if scheduler == "pbs" else tok[1]))
-    return pilots
+            blocks.append((tok[0], tok[-2] if scheduler == "pbs" else tok[1]))
+    return blocks
 
 
 def _kept_jobs(trace: Trace | None) -> list[str]:
     """The jobs the run's stops deliberately KEPT running (batch phase 2a: stop_endpoint(jobs="keep") answers
-    `draining` naming them in `jobs`) — not a pilot left behind: the universal check lets them be."""
+    `draining` naming them in `jobs`) — not a block left behind: the universal check lets them be."""
     out: list[str] = []
     for _i, c in (trace.named("stop_endpoint") if trace is not None else []):
         if str(c.input.get("jobs")) != "keep":
@@ -868,8 +868,8 @@ def _our_jobs(trace: Trace | None) -> list[str]:
     return out
 
 
-def _jobs(pilots: list[tuple[str, str]], notes: dict[str, str] | None = None) -> str:
-    return ", ".join(f"{job} ({state}{(notes or {}).get(job, '')})" for job, state in pilots)
+def _jobs(blocks: list[tuple[str, str]], notes: dict[str, str] | None = None) -> str:
+    return ", ".join(f"{job} ({state}{(notes or {}).get(job, '')})" for job, state in blocks)
 
 
 def _rc_why(rc: int) -> str:
@@ -878,27 +878,27 @@ def _rc_why(rc: int) -> str:
     return f"UNVERIFIABLE — ssh rc={rc}" if rc == 255 else f"rc={rc}"
 
 
-async def _no_pilot_left(name: str, cmd: str, scheduler: str, *, cancelled: list[str] | None = None,
-                         wait_s: float = PILOT_END_WAIT_UNKNOWN_S, timeout: int = 60,
+async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list[str] | None = None,
+                         wait_s: float = BLOCK_END_WAIT_UNKNOWN_S, timeout: int = 60,
                          sleep: Callable[[float], Awaitable[object]] | None = None,
                          clock: Callable[[], float] | None = None, ours: Iterable[str] = (),
                          keep: Iterable[str] = ()) -> Result:
-    """The universal `world:<name>` row: no parsl pilot of the pool user is left in the queue — nor, batch phase 2a, a
-    Jobs-mode job of hpc-bridge's (`hpcb-job-*`, or an id in `ours`: what the run's answers named as its own), less the
-    jobs meant to keep running past the run (`keep`: the scenario's KEEP_RUNNING — jobs not ours — and the ids a
-    stop_endpoint(jobs="keep") answer named, `_kept_jobs`). A pilot that is ENDING is
-    waited for — re-listed every PILOT_ENDING_POLL_S, up to `wait_s` — and passes once it is gone:
+    """The universal `world:<name>` row: no job of hpc-bridge's is left in the pool user's queue (`_listed_blocks`: its
+    own jobs, `hpcb-job-*`; an endpoint's blocks, `parsl`; an id in `ours`: what the run's answers named as its own),
+    less the jobs meant to keep running past the run (`keep`: the scenario's KEEP_RUNNING — jobs not ours — and the ids a
+    stop_endpoint(jobs="keep") answer named, `_kept_jobs`). A block that is ENDING is waited for — re-listed every
+    BLOCK_ENDING_POLL_S, up to `wait_s` — and passes once it is gone:
       - a job the run's own stops said they cancelled (`cancelled`, from `_stop_cancelled_jobs`), while it is listed as
         ending, or — PBS only, for PBS_CANCEL_GRACE_S — as R (PBS lists a qdel'd job as R until its MoM reports — run
         1792166459). Once seen ending it may only stay ending, and it is never queued: a cancelled job back in R or in
         PD / Q / H is a requeue — Slurm and PBS keep the id — and fails at once, as does one still R past the grace
         (PBS) or R at all (Slurm);
       - a job the scheduler lists as E / CG though no stop named it: one whose cancel the notice did not spell out, one
-        parsl's idle-release cancelled, one that hit its walltime — the scheduler's own word that it is exiting. A
+        that released itself when idle, one that hit its walltime — the scheduler's own word that it is exiting. A
         relaunch never enters as one: it is a NEW id, queued.
-    Any other pilot — queued, held, running, unparseable — fails AT ONCE, ending ones beside it or not (a relaunch seen
+    Any other block — queued, held, running, unparseable — fails AT ONCE, ending ones beside it or not (a relaunch seen
     mid-wait too); one still listed at the bound fails, naming it; so does a listing that keeps failing (more than
-    PILOT_LIST_RETRIES in a row, or at the bound) — an unreadable queue is never an empty one. With no id readable from
+    BLOCK_LIST_RETRIES in a row, or at the bound) — an unreadable queue is never an empty one. With no id readable from
     the stops, the states alone decide. A cancel (SIGTERM) during the wait propagates: the run's INTERRUPTED path."""
     sleep = sleep or asyncio.sleep
     clock = clock or time.monotonic
@@ -917,18 +917,18 @@ async def _no_pilot_left(name: str, cmd: str, scheduler: str, *, cancelled: list
             waited = clock() - start
             if rc != 0:
                 fails += 1
-                if fails > PILOT_LIST_RETRIES or waited >= wait_s:
+                if fails > BLOCK_LIST_RETRIES or waited >= wait_s:
                     return Result(f"world:{name}", False,
                                   f"{_rc_why(rc)}: the queue could not be read ({fails} tr{'y' if fails == 1 else 'ies'} "
                                   f"in a row, {waited:.0f} s of {wait_s:.0f}"
                                   + (f"; waiting on {_jobs(list(seen.items()), notes)}" if seen else "")
                                   + f") — output: {out.strip()[:200]!r}")
-                await sleep(max(0.0, min(PILOT_ENDING_POLL_S, wait_s - waited)))
+                await sleep(max(0.0, min(BLOCK_ENDING_POLL_S, wait_s - waited)))
                 continue
             fails = 0
-            pilots = _listed_pilots(scheduler, out, ours=ours, keep=keep)
+            blocks = _listed_blocks(scheduler, out, ours=ours, keep=keep)
             waiting, live = [], []
-            for job, state in pilots:
+            for job, state in blocks:
                 key = _job_key(scheduler, job)
                 mine = state != "?" and key in named
                 if mine:
@@ -950,16 +950,16 @@ async def _no_pilot_left(name: str, cmd: str, scheduler: str, *, cancelled: list
                         notes[job] = "; a stop cancelled it, yet it is queued — requeued?"
                     live.append((job, state))
             if live:
-                return Result(f"world:{name}", False, f"found a pilot that is not ending: {_jobs(live, notes)}"
+                return Result(f"world:{name}", False, f"found a block that is not ending: {_jobs(live, notes)}"
                               + (f"; ending: {_jobs(waiting, notes)}" if waiting else ""))
-            if not pilots:
+            if not blocks:
                 gone = f"ok: {_jobs(list(seen.items()), notes)} ended and left the queue within {waited:.0f} s"
                 return Result(f"world:{name}", True, gone if seen else "ok")
-            seen.update(pilots)
+            seen.update(blocks)
             if waited >= wait_s:
-                return Result(f"world:{name}", False, f"a pilot still listed after {waited:.0f} s "
-                              f"(the bound is {wait_s:.0f} s): {_jobs(pilots, notes)}")
-            await sleep(max(0.0, min(PILOT_ENDING_POLL_S, wait_s - waited)))
+                return Result(f"world:{name}", False, f"a block still listed after {waited:.0f} s "
+                              f"(the bound is {wait_s:.0f} s): {_jobs(blocks, notes)}")
+            await sleep(max(0.0, min(BLOCK_ENDING_POLL_S, wait_s - waited)))
     except asyncio.CancelledError:
         print(f"world:{name}: interrupted while waiting for {_jobs(list(seen.items()), notes) or 'the queue'} to end",
               file=sys.stderr, flush=True)
@@ -988,18 +988,18 @@ async def _postchecks(scen, res=None) -> list[Result]:
     behind. Declarative: run cmd over SSH, then substring expectations on the output.
     `"on": "each_login"` runs it on every login node; `"on": "local"` runs it in the jail itself (what the MCP
     server, on this host, created — #177's implicit local endpoint appeared there, not on the cluster). `res`: the run's
-    result, whose stop_endpoint answers name the jobs they cancelled (the universal pilot check waits those out)."""
+    result, whose stop_endpoint answers name the jobs they cancelled (the universal check waits those out)."""
     results = []
     universal = _universal_postchecks(_scheduler(scen))
     login_hosts = _login_hosts() or [os.environ.get("HPC_BRIDGE_SSH_HOST", "")]
     for pc in list(getattr(scen, "POSTCHECKS", [])) + universal:
-        if "pilots" in pc:   # the universal pilot check: job states + the stops' cancels; waits out an ending pilot
-            if (why := _pilots_elsewhere(getattr(res, "trace", None))) is not None:
+        if "blocks" in pc:   # the universal check: job states + the stops' cancels; waits out an ending block
+            if (why := _blocks_elsewhere(getattr(res, "trace", None))) is not None:
                 results.append(Result(f"world:{pc['name']}", True, f"not applicable: {why}"))
                 continue
             cancelled = _stop_cancelled_jobs(getattr(res, "trace", None))
-            results.append(await _no_pilot_left(pc["name"], pc["cmd"], pc["pilots"], cancelled=cancelled,
-                                                wait_s=_pilot_end_wait_s(), timeout=pc.get("timeout", 60),
+            results.append(await _no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=cancelled,
+                                                wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60),
                                                 ours=_our_jobs(getattr(res, "trace", None)),
                                                 keep=tuple(getattr(scen, "KEEP_RUNNING", ()) or ())
                                                 + tuple(_kept_jobs(getattr(res, "trace", None)))))
@@ -1058,7 +1058,7 @@ async def _world_checks(scen, res, metrics: dict | None = None) -> list[Result]:
     """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
     they need — a queue watched for minutes after a stop — run AFTER the agent and BEFORE the
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
-    would end the very behaviour they watch (parsl's loop relaunching a pilot). A row gates when it is `world:*` (as
+    would end the very behaviour they watch (an endpoint starting a block again). A row gates when it is `world:*` (as
     every postcheck does) or the scenario's EXPECT_OK names it; the rest are reported. A check that raises is a failed
     `world:<its name>` row, never a crashed run."""
     ctx = WorldContext(trace=res.trace, messages=list(res.messages or []),
@@ -1991,7 +1991,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
                 gating.add(r.name)
                 if not r.ok:
                     failed.append(r.name)
-        all_results = results + watched   # an interrupt during the pilot wait keeps what was graded
+        all_results = results + watched   # an interrupt during the wait for a block keeps what was graded
         world = await _postchecks(scen, res)
         for r in world:
             print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} *critical*: {r.detail}")
