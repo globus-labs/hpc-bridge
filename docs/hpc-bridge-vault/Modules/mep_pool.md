@@ -44,8 +44,7 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   `max_workers_per_node` rendered; `workers_per_node` needs `max_workers_per_node`; cores / memory_gb / whole_node only
   where the facility takes them (`takes_size_key`), and only a size the partition can give ([[pool_terms]] `size_refusal`, the
   session's [[resources]] `refusal`: a slice of a whole-node partition, more than a node has — the SSH plan asks it
-  too, with `gpus` there, which on hpc-bridge's own template is a size, `--gpus-per-node`, checked whenever asked and
-  named as the call's own (review round 1); the Anvil field report of 2026-12-09, where `cores: 8` on `wholenode` had
+  too, where `gpus` is a size (review round 1); the Anvil field report of 2026-12-09, where `cores: 8` on `wholenode` had
   been accepted and the 8 dropped at the wire). A whole node sends the node's cores as `cores_per_node` ([[facility-mep]] `_wire`). The schema bounds every
   value (`schema`); a missing account is `needs_account`.
 - **The pool token (`hpcb_pool`)** (spike S3a): the service keys a user endpoint on the config it is sent, so the pool
@@ -82,21 +81,30 @@ Same tool, same pool keys; `gpus` there pins one worker per GPU.
   facility (review round 1: following it had left the campaign's block billing, still drain-only; round 2: a polaris
   campaign had been pointed at anvil's route).
 
+## A task out, and what came back
+
+The pool sends its rows itself (no shared base: it is the one pool that is Globus Compute tasks).
+
+- **A task is a chunk** ([[row_engine]] `chunk_script`): one or more rows of one batch, sent through the pool's own runner (`runner_for`): the campaign's OWN endpoint and recorded config, never the bound one's, so a server bound elsewhere never sends a campaign's rows there. A send that raises drops the runner.
+- **What came back** (`read`, `failure`): the chunk's output says which rows ran, which never started and whether its block was too near its end. A task the service says failed is the endpoint's verdict on the whole task. A failure of the SDK's own result channel ([[globus_tasks]] `client_side`) is no answer: the chunk keeps its slot, the old runner is set aside until nothing is out, and the result is read from the service.
+- **A send may leave later** (`SEND_GRACE_S`, 60 s): the SDK's own thread submits after `send` returned, so an abort settles nothing until that long after the last one.
+- **A chunk with no future here** (`recover`): asked for by its task id, then in the campaign's task groups. With no group on the record there is nowhere to look, and nothing is decided.
+
 ## Its stewards
 
 - **A facility pool's steward** (step 5, stewards on): `prepare` fits the pool, then `_place_steward` — `stewards.prepare_pool(…, facility=True)` (`installing` unless this process's last lay-down on that facility home covers the pool's walltime and an hour: a pool sends no task of its own, as an extra task beside its rows could make its user endpoint start one more block), then `fit_facility_pool(…, steward=key)` again (the key in the runtime config, turned into the first line of worker_init by the facility's `dispatch_uec`), kept only where `stewards.adds_only_the_steward` holds — else the pool's config as it was and `not_rendered`, its mailbox discarded.
 - **Its end, through stewards** (`end`, `listing`; [[stewards]]): with stewards on and one placed in its blocks (its mailbox open: `_steward_placed`), `why_no_end` says it can, and the pool is read and ended through them. `end` only once the campaign is drained (no row holds a slot; the last send and the abort `SEND_GRACE_S` old — a queued or in-flight task makes a replacement block, A4), then `end()` to its stewards heard start with no `exit`/`ending`, at most once each; `listing` reads the mailbox (`ok`: the read), `jobs` its block jobs not ended first-hand (stewards up, and `blocks_seen` jobs with no steward), and it is never `quiet` (`unproven`: there is no manager's log to read here), so [[work_queue]] `_abort_step` never settles `down` on it: silence or the stewards alone never close a campaign. So, with a steward, an abort is not refused by name (step 5): `cancel_campaign(…, "abort")` there answers through `cancel_answer` and `_aborted_facility`: `draining` for good, each block a steward's `end()` was accepted for named first-hand ([[notices]] `_steward_ended`; `Ended.cancelled`), the others with the user's own command; a drain stays `_drained_facility`'s. `end` calls each steward once (`stewards._end_calls(…, once=True)`), so the campaign's loop asking again costs nothing. An aborting facility pool with a steward closes at its deadline by the clock (`over_by_clock`, [[work_queue]] `_refresh_campaign`), as a drained one does.
 
 > [!warning] Rules a change must keep
-> - **`proves_end` is False.** Silence, or the stewards alone, never close a campaign or make it `down`: `listing` is never `quiet`.
+> - **It is never `down`** (`own_jobs` False). Silence, or the stewards alone, never close a campaign: `listing` is never `quiet`.
 > - **`end()` only once drained** (no row holds a slot, the last send and the abort `SEND_GRACE_S` old): a queued or running task makes a replacement block (A4).
-> - **It does not import [[parsl_pool]]**, the queue or [[backends]]; what both pools need is in [[pool_terms]], [[pool_tasks]] or [[pool_backend]]. Only [[backends]] imports it.
+> - **A campaign's rows go only to its own endpoint and config, and a steward's words settle nothing**: they go to the steward table, never to a campaign, batch or row record.
+> - **It does not import** the queue or [[backends]]; what the pools share is in [[pool_terms]] and [[pool_backend]]. Only [[backends]] imports it.
 
 ## What it doesn't do
 - Write anything in a block's file system: `stop_rows` answers why not, so a cancelled batch's rows run to their end.
-- Spare or release anything of its own at a stop (`spared` is `(None, None)`).
 - The live proof of the facility cells (`mep_campaign_drain_only`, `mep_campaign_min_blocks_refused`) and of per-GPU
   pinning through hpc-bridge on Polaris (A9 proved `available_accelerators` there with a raw SDK client).
 
 ## See also
-[[work_queue]] · [[pool_backend]] · [[pool_tasks]] · [[pool_terms]] · [[parsl_pool]] · [[backends]] · [[uep_template]] · [[template_render]] · [[facility-mep]] · [[stewards]] · [[MEP & templated endpoints]] · [[Facility routes]]
+[[work_queue]] · [[pool_backend]] · [[pool_terms]] · [[globus_tasks]] · [[counterpart_pool]] · [[backends]] · [[uep_template]] · [[template_render]] · [[facility-mep]] · [[stewards]] · [[MEP & templated endpoints]] · [[Facility routes]]
