@@ -2470,19 +2470,7 @@ async def test_a_result_the_block_s_end_cut_says_so_after_it(w, tmp_path):
     assert said in (got.notice or "") and "block" in got.notice, got
 
 
-@pytest.fixture
-def hangups_caught():
-    """As the node's program does (`counterpart.catch_hangups`): what it starts gets a HUP as usual, also where the
-    tests were started with it ignored, as CI's runner does (GNU's `timeout` hides that, uutils' does not)."""
-    was = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)}
-    counterpart.catch_hangups()
-    yield
-    for sig, handler in was.items():
-        signal.signal(sig, handler)
-
-
 @pytest.mark.slow
-@pytest.mark.usefixtures("hangups_caught")
 @pytest.mark.parametrize("sig, rc", [("TERM", 143), ("HUP", 129)])
 @pytest.mark.parametrize("does", ["true; sleep 60", "until false; do sleep 0.05; done"])
 async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w, tmp_path, does, sig, rc):
@@ -2493,7 +2481,11 @@ async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w
     out = await commands._run_shell(w.app, f"touch {mark}; {does}", agent_call=True, sync_wait=0.1)
     await _seen(mark)
     w.exchange.dead.add(node.id)
-    for pid in _under({c.proc.pid for c in node._groups()}):
+    pids = _under({c.proc.pid for c in node._groups()})
+    if sig == "HUP":   # not to `timeout`: uutils' (Ubuntu 26.04) KILLs its command for it at once, which leaves nothing
+        listed = subprocess.run(["ps", "-A", "-o", "pid=,comm="], capture_output=True, text=True, check=True).stdout
+        pids -= {int(line.split()[0]) for line in listed.splitlines() if line.endswith("timeout")}
+    for pid in pids:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, getattr(signal, f"SIG{sig}"))
     for _ in range(100):              # what the shell writes as it goes
