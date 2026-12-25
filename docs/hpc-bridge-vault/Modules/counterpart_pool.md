@@ -85,7 +85,7 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 |---|---|---|
 | there | there | it ran to its end: its result, from its files |
 | none | – | it never started: back to the backlog |
-| there | none | it was cut off: `lost` (an idempotent batch's runs again) |
+| there | none | it was cut off: `lost` (an idempotent batch's runs again, a few times at most: [[work_queue]]) |
 
 - **What the rows left is enough.** The block's own directory (`<job directory>`) only adds to it, so a purge of it
   loses nothing. "No directory: it never started" needs the disk to say so: the batch's `tasks` directory or the block's

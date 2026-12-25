@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import bring_up, connect, queues, server, warmth
+from hpc_bridge import bring_up, connect, counterpart_driver, queues, server, warmth
 from hpc_bridge.context import AppCtx
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
@@ -55,9 +55,8 @@ def _events_start_with_the_wait(monkeypatch):
     _DURING_THE_WAIT.clear()
 
 
-def _cold_app(pilots: str = "", *, compute: bool = True) -> tuple[AppCtx, list[_FakeRunner]]:
-    """A facility whose block is still coming up (its check times out, so it stays out); its login runner answers the
-    pilot probe with `pilots`. The runners of the watched shape are returned (compute, or the login shape's with
+def _cold_app(*, compute: bool = True) -> tuple[AppCtx, list[_FakeRunner]]:
+    """An endpoint whose block is still coming up (its check times out, so it stays out). The runners of the watched shape are returned (compute, or the login shape's with
     `compute=False`), so a test can land their check."""
     f = FakeFacility()
     f.workers = 1
@@ -66,8 +65,8 @@ def _cold_app(pilots: str = "", *, compute: bool = True) -> tuple[AppCtx, list[_
 
     def factory(eid, user_endpoint_config=None, **_kw):
         is_compute = bool((user_endpoint_config or {}).get("compute"))
-        if is_compute != compute:   # the other shape: the pilot probe's login runner (warm)
-            return _FakeRunner(eid, _Res(0, pilots, ""))
+        if is_compute != compute:   # the other shape: warm
+            return _FakeRunner(eid, _Res(0, "", ""))
         r = _FakeRunner(eid, _Res(0, "", ""), canary_result=_COLD)
         built.append(r)
         return r
@@ -314,29 +313,6 @@ async def test_no_wait_on_a_spend_question(monkeypatch):
     assert st.status == "needs_confirmation" and len(calls) == 1
 
 
-async def test_no_wait_on_a_held_pilot(monkeypatch):
-    """A verdict the scheduler gave (HELD) does not change by waiting: answered at once, with no wait offered."""
-    app, _built = _cold_app(pilots="H 5.pbsserver - held by the site\n")
-    calls = _spy(monkeypatch)
-    st = await server.ensure_endpoint_up(_Ctx(app), confirm_spend=True, wait_s=60)
-    assert st.status == "provisioning" and "HELD" in st.notice and len(calls) == 1
-    assert "wait_s=60" not in st.notice and not st._waits
-
-
-async def test_a_likely_rejection_past_the_grace_is_not_waited_on():
-    app, _built = _cold_app()
-    await server._ensure_endpoint_up(app, confirm_spend=True)
-    _shape_runtime(app, "compute").block.cold_since = time.monotonic() - (server.PROVISION_GRACE_S + 10)
-    st = await server._ensure_endpoint_up(app)
-    assert st.status == "provisioning" and "REJECTED" in st.notice and not st._waits and "wait_s=60" not in st.notice
-
-
-async def test_a_queued_pilot_is_still_one_to_wait_on():
-    app, _built = _cold_app(pilots="PENDING 8675991\n")
-    st = await server._ensure_endpoint_up(app, confirm_spend=True)
-    assert st.status == "provisioning" and "8675991" in st.notice and st._waits
-
-
 async def test_no_wait_when_the_login_has_expired():
     app, built = _cold_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)
@@ -501,16 +477,17 @@ async def test_two_waits_on_one_check_do_not_reap_the_block(monkeypatch, _short_
 async def test_a_check_another_call_reads_while_this_answer_is_finished_is_still_waited_on(monkeypatch,
                                                                                           _short_checks):
     """The race behind the flake above (2026-12-16): a call's locked step decides `provisioning` with its check out,
-    and finishes its answer off the lock (the pilot probe rides the login shape). Another call takes the lock meanwhile
-    and reads the landed check: the block is up. The answer still offers the wait on the check its own pass left out
-    (taken under the lock), so the wait's look answers up from the state that call left — never "allocating nodes…" of
-    a block already up, with no wait, as when the check was looked up again after the probe (none was out by then)."""
+    and finishes its answer off the lock (the job of a block that a new yes replaced is ended there). Another call takes
+    the lock meanwhile and reads the landed check: the block is up. The answer still offers the wait on the check its
+    own pass left out (taken under the lock), so the wait's look answers up from the state that call left — never
+    "allocating nodes…" of a block already up, with no wait, as when the check was looked up again off the lock (none
+    was out by then)."""
     app, exs = _real_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)   # the block's check: out
-    real = bring_up._probe_cold_block
+    real = counterpart_driver.end_switched
     other: list = []
 
-    async def probe(*a, **k):
+    async def off_the_lock(*a, **k):
         got = await real(*a, **k)
         if not other:   # (once) this call's answer is decided: the check lands, another call reads it first
             other.append(None)
@@ -518,7 +495,7 @@ async def test_a_check_another_call_reads_while_this_answer_is_finished_is_still
             other[0] = await server._ensure_endpoint_up(app)
         return got
 
-    monkeypatch.setattr("hpc_bridge.bring_up._probe_cold_block", probe)
+    monkeypatch.setattr("hpc_bridge.counterpart_driver.end_switched", off_the_lock)
     st = await server.ensure_endpoint_up(_Ctx(app), wait_s=60)
     rt = app.shapes["compute"]
     assert other[0].status == "up"
@@ -556,10 +533,10 @@ async def test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait(
     still watches it and says the failure that call recorded — never a wait on a check known to have failed."""
     app, exs = _real_app()
     await server._ensure_endpoint_up(app, confirm_spend=True)
-    real = bring_up._probe_cold_block
+    real = counterpart_driver.end_switched
     other: list = []
 
-    async def probe(*a, **k):
+    async def off_the_lock(*a, **k):
         got = await real(*a, **k)
         if not other:
             other.append(None)
@@ -567,7 +544,7 @@ async def test_a_check_another_call_read_as_failed_meanwhile_is_offered_no_wait(
             other[0] = await server._ensure_endpoint_up(app)   # another call reads the failure first
         return got
 
-    monkeypatch.setattr("hpc_bridge.bring_up._probe_cold_block", probe)
+    monkeypatch.setattr("hpc_bridge.counterpart_driver.end_switched", off_the_lock)
     st = await server.ensure_endpoint_up(_Ctx(app), wait_s=wait_s)
     assert app.shapes["compute"].runner_stale and "Executor is shutdown" in (other[0].notice or "")
     assert "waits for it in one call" not in st.notice, st.notice

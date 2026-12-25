@@ -2,10 +2,10 @@
 hpc-bridge findings, written failing first.
 
 P1 (spend honesty). hermes job_promote_track_cancel 1796544341: ensure_endpoint_up(confirm_spend=True) answered
-   `provisioning, block_job_id "95"` — the pilot the cold-block probe named — but nothing recorded it, so submit_job's
-   proposal called job 95 "not started by hpc-bridge" and the envelope offered to exclude it ("never counted again"):
-   a yes would have stopped counting a whole-node block that bills. The probed pilot is now one of the session's own
-   blocks (`AppCtx.session_pilots`, `governance.session_blocks`), and exclude_jobs refuses any session block, naming why.
+   `provisioning, block_job_id "95"`, but nothing recorded the job, so submit_job's proposal called job 95 "not started
+   by hpc-bridge" and the envelope offered to exclude it ("never counted again"): a yes would have stopped counting a
+   whole-node block that bills. A starting block's job is one of the session's own (`governance.session_blocks`), from
+   its submit on, and exclude_jobs refuses any session block, naming why.
 P2. hermes endpoint_upgrade_reuse 1796543843: connect_facility with no ssh_host ignored HPC_BRIDGE_SSH_HOST when it
    looked up facilities.json, so it probed again; probing THROUGH an endpoint an earlier plugin started, discovery
    proposed that endpoint's own (unkeyed) venv as a foreign `source …/activate` line, and the confirm then said "this
@@ -19,97 +19,87 @@ import time
 
 import pytest
 
-from hpc_bridge import binding, connect, governance, scheduler_ops, server
+from hpc_bridge import binding, connect, governance, server
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeCatalog, FakeFacility
+from tests.support import node_block
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import _confirmed, _submit, world  # noqa: F401 - the fixture, by name
 from tests.test_catalog_flow import _details
-from tests.test_envelope_merge_r2 import _open, pbs_camp  # noqa: F401 - the fixture, by name
 
 _BASH = shutil.which("bash")
 _PILOT = "parsl.GlobusComputeEngine-HighThroughputExecutor.block-0"
 _OWN = "is this session's own block: it is counted, and is never excluded"
 
 
-# ---- P1: the session's provisioning block, named by the probe, is the session's ---------------------------------------
+# ---- P1: the session's starting block is the session's ------------------------------------------------------------------
 
-def _probed_block(world, monkeypatch, *, state: str = "RUNNING") -> str:  # noqa: F811
-    """The session's compute block as job 95 was: its spend confirmed, still provisioning (no worker has answered, so
-    `rt.block.job` is unset), and the cold-block probe names its pilot."""
-    jid = world.sched.add_job(name=_PILOT, state=state, elapsed=300, timelimit_min=60, billing=4)
-    rt = server._shape_runtime(world.app, "compute")
-    rt.spend_confirmed = True
-    probe = scheduler_ops.PilotProbe("starting", "", frozenset({jid}), (), live=((jid, "R", "None", "running"),),
-                                     subject=jid)
-
-    async def named(app, eid, notice, elapsed, run_login, **kw):
-        return notice, probe
-    monkeypatch.setattr(scheduler_ops, "_augment_provisioning", named)
-    return jid
+_BLOCK = {"partition": "main", "walltime": "01:00:00"}   # a compute block of one node: at most 4.2 billing units
 
 
-async def _probe(world, jid):  # noqa: F811
-    rt = server._shape_runtime(world.app, "compute")
-    _found, probe = await server._probe_cold_block(world.app, "compute", rt, world.app.state.endpoint_id, 120.0)
-    assert probe is not None and probe.subject == jid
-    assert rt.block.job is None   # still provisioning: the gap was exactly this
+def _pools(world) -> list:  # noqa: F811
+    return [j.get("native_id") for j in world.app.ledger.jobs() if j.get("source") == "pool_block"]
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_p1_the_pilot_the_probe_names_is_a_session_block_never_offered_for_exclusion(world, monkeypatch):  # noqa: F811
+async def test_p1_the_sessions_starting_block_is_its_own_never_offered_for_exclusion(world):  # noqa: F811
     """Red on 80057b6: job 95's proposal said "not started by hpc-bridge" and invited exclude_jobs."""
-    jid = _probed_block(world, monkeypatch)
-    await _probe(world, jid)
+    st = await node_block.yes(world, **_BLOCK)
+    jid = st.block_job_id
+    assert st.status == "provisioning" and world.app.shapes["compute"].block.job is None, st   # no node has answered
     assert jid in governance.session_blocks(world.app)
     ask = await _submit(world.app, command="sleep 60")
     assert ask.phase == "needs_confirmation" and ask.reason == "envelope_needed", ask
-    mine = [u for u in ask.envelope.unledgered if u.native_id == jid]
-    assert mine and mine[0].session_block is True, ask.envelope.unledgered
     notice = ask.notice or ""
-    assert "session's compute block" in notice and "not started by hpc-bridge" not in notice, notice
-    assert "exclude_jobs" not in notice, notice
+    assert "not started by hpc-bridge" not in notice and "exclude_jobs" not in notice, notice
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
     assert yes.phase in ("queued", "running"), yes
     env = await server._status(world.app, yes.envelope.envelope_id)
     note = env.notice or ""
-    assert f"job {jid}" in note and "not started by hpc-bridge" not in note and "exclude_jobs" not in note, note
-    assert env.envelope.spent + env.envelope.committed >= 4.0 + 4.0 - 1e-6, env.envelope   # still counted
+    assert "not started by hpc-bridge" not in note and "exclude_jobs" not in note, note
+    # still counted, once: in the budget of its own that the user said yes to
+    assert _pools(world) == [jid] and jid not in {u.native_id for u in env.envelope.unledgered}, env.envelope
+    [row] = [j for j in world.app.ledger.jobs() if j["native_id"] == jid]
+    own = (await server._status(world.app, row["envelope_id"])).envelope
+    assert own.envelope_id != env.envelope.envelope_id and abs(own.spent + own.committed - 4.2) < 1e-6, own
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_p1_exclude_jobs_refuses_the_sessions_own_block_and_names_why(world, monkeypatch):  # noqa: F811
+async def test_p1_exclude_jobs_refuses_the_sessions_own_block_and_names_why(world):  # noqa: F811
     """Red on 80057b6: exclude_jobs checked only the id's form, so the user's yes stopped counting the session's block."""
-    jid = _probed_block(world, monkeypatch)
-    await _probe(world, jid)
+    st = await node_block.yes(world, **_BLOCK)
+    jid = st.block_job_id
+    [own] = world.app.ledger.envelopes()   # the block's own budget
     out = await _submit(world.app, command="sleep 60", confirm_spend=True, exclude_jobs=[jid])
     assert out.phase == "refused" and out.reason == "invalid", out
     assert f"job {jid} {_OWN}" in (out.notice or "") and "Nothing was submitted" in (out.notice or ""), out.notice
-    assert not world.app.ledger or not world.app.ledger.envelopes(), "a refused call opened an envelope"
+    assert [e["id"] for e in world.app.ledger.envelopes()] == [own["id"]], "a refused call opened an envelope"
     # inside an open envelope too: the block stays counted
     yes = await _confirmed(world.app, command="sleep 60")
     assert yes.phase in ("queued", "running"), yes
     again = await _submit(world.app, command="sleep 61", confirm_spend=True, exclude_jobs=[jid])
     assert again.phase == "refused" and f"job {jid} {_OWN}" in (again.notice or ""), again
-    (e,) = world.app.ledger.envelopes()
-    assert jid not in (e.get("excluded") or ""), e.get("excluded")
-    # a confirmed block (the existing record of one) is refused the same way
-    rt = server._shape_runtime(world.app, "compute")
-    blk = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
-    rt.block.job = blk
-    out = await _submit(world.app, command="sleep 62", confirm_spend=True, exclude_jobs=["123456", blk])
-    assert out.phase == "refused" and f"job {blk} {_OWN}" in (out.notice or ""), out
+    assert not any(jid in (e.get("excluded") or "") for e in world.app.ledger.envelopes()), world.app.ledger.envelopes()
+    # the block once its node answered is refused the same way
+    up = await node_block.came_up(world, st)
+    assert up.status == "up" and world.app.shapes["compute"].block.job == jid, up
+    out = await _submit(world.app, command="sleep 62", confirm_spend=True, exclude_jobs=["123456", jid])
+    assert out.phase == "refused" and f"job {jid} {_OWN}" in (out.notice or ""), out
 
 
-async def test_p1_a_campaigns_exclude_jobs_refuses_the_sessions_own_block(pbs_camp):  # noqa: F811
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+async def test_p1_a_campaigns_exclude_jobs_refuses_the_sessions_own_block(tmp_path, node_jobs):  # noqa: F811
     """open_campaign takes exclude_jobs as submit_job does, and refuses a session block the same way."""
-    jid = pbs_camp.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, queue="plainq",
-                                 partition="plainq", ncpus=64, nodes=1)
-    pbs_camp.app.job_seen_since[(pbs_camp.app.state.endpoint_id, jid)] = time.monotonic() - 60   # proven up
-    out = await _open(pbs_camp.app, exclude_jobs=[jid], confirm_spend=True)
+    from tests.test_campaign_phase3a import _open, _world
+
+    w = _world(tmp_path)
+    jid = (await node_block.yes(w, **_BLOCK)).block_job_id
+    [own] = w.app.ledger.envelopes()   # the block's own budget
+    out = await _open(w.app, exclude_jobs=[jid], confirm_spend=True)
     assert out.phase == "refused" and out.reason == "invalid", out
     assert f"job {jid} {_OWN}" in (out.notice or "") and "nothing was opened" in (out.notice or ""), out.notice
-    assert not pbs_camp.app.ledger or not pbs_camp.app.ledger.envelopes()
+    assert [e["id"] for e in w.app.ledger.envelopes()] == [own["id"]] and w.app.ledger.campaigns() == []
 
 
 def test_p1_the_other_unit_refusal_never_offers_the_sessions_block_for_exclusion():
@@ -126,12 +116,12 @@ def test_p1_the_other_unit_refusal_never_offers_the_sessions_block_for_exclusion
     assert "call submit_job again with exclude_jobs=[its id]" in words and "never excluded" in words, words
 
 
-def test_p1_a_probed_pilot_is_a_session_block_on_its_own_endpoint_only():
-    """The record is per endpoint: another endpoint's pilot is not a block of the bound one."""
+def test_p1_a_block_proven_up_is_a_session_block_on_its_own_endpoint_only():
+    """The record is per endpoint: another endpoint's job is not a block of the bound one."""
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     app.state.endpoint_id = "eid-a"
-    app.session_pilots.add(("eid-a", "95"))
-    app.session_pilots.add(("eid-b", "96"))
+    app.job_seen_since[("eid-a", "95")] = time.monotonic()
+    app.job_seen_since[("eid-b", "96")] = time.monotonic()
     assert governance.session_blocks(app) == {"95"}
 
 
@@ -235,24 +225,28 @@ async def test_p2_the_probe_through_an_earlier_plugins_endpoint_proposes_hpc_bri
 
 # ---- review round 1 (15c645a): the same mislabel, reached another way ---------------------------------------------
 #
-# S1: a pilot no probe has named yet (the confirm's probe ran before the scheduler listed it). S2: a restart — an
-# earlier hpc-bridge session's block. S3: a block confirmed inside an open envelope, counted twice and named "confirmed
-# before". Nit: the refusal's way out named stop_endpoint for a block that has ended.
+# S1: a block whose job is not known yet: Globus Compute's, on an endpoint the user runs (a node job's id is known from
+# its submit on). S2: a restart — an earlier hpc-bridge session's block. S3: a block confirmed inside an open envelope,
+# counted twice and named "confirmed before". Nit: the refusal's way out named stop_endpoint for a block that has ended.
 
 _TAKEN = "taken for the session's compute block, whose job is not known yet"
 _ANOTHER_OWN = "is another hpc-bridge session's block: it is counted, and is never excluded"
 
 
 def _starting_block(world) -> None:  # noqa: F811
-    """The session's compute block as the confirm left it: spend confirmed, no worker answered (no `block.job`), and
-    no probe has named its pilot."""
+    """The session's compute block on an endpoint the user runs, whose facility names no scheduler: Globus Compute's
+    own block. As the confirm left it: spend confirmed, no worker answered (no `block.job`), so its job is not known."""
+    from hpc_bridge import context
+
+    world.app.facility.profile.scheduler = None
+    assert not context.serves(world.app)
     rt = server._shape_runtime(world.app, "compute")
     rt.spend_confirmed = True
-    assert rt.block.job is None and not world.app.session_pilots
+    assert rt.block.job is None and rt.block.driver is None
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_r1_s1_a_pilot_no_probe_named_yet_is_taken_for_the_starting_block(world):  # noqa: F811
+async def test_r1_s1_a_pilot_no_check_named_yet_is_taken_for_the_starting_block(world):  # noqa: F811
     """Red on 15c645a (review probe test_b): job 1001 (parsl…block-0, PENDING) was "not started by hpc-bridge", offered
     for exclusion, and exclude_jobs=["1001"] was taken. A job of the user's that is no block keeps its way out."""
     _starting_block(world)
@@ -336,143 +330,66 @@ def test_r1_s2_a_pilot_the_earlier_read_found_is_an_earlier_sessions_block(world
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_r1_s3_a_block_confirmed_inside_an_envelope_is_its_reservation_counted_once(world, monkeypatch):  # noqa: F811
-    """Red on 15c645a (review probe test_c): the probed pilot of a block confirmed inside the envelope was counted twice
+async def test_r1_s3_a_block_confirmed_inside_an_envelope_is_its_reservation_counted_once(world):  # noqa: F811
+    """Red on 15c645a (review probe test_c): a block confirmed inside the envelope was counted twice while it started
     (its pool_block reservation AND an unledgered row: 12 committed where 8 is right) and named "confirmed before this
-    envelope opened". It is linked to its reservation now; another of the session's blocks beside it is named as
-    counted in this envelope."""
-    from tests.test_batch_phase2a_r1 import _capture_provision
-
-    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})   # holds 4
-    rt = server._shape_runtime(world.app, "compute")
-    rt.user_endpoint_config["walltime"] = "01:00:00"
-    await _capture_provision(monkeypatch, world.app)
-    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")   # reserves 4
-    rt.spend_confirmed = True
-    jid = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
-    _probed_block_named(monkeypatch, jid, exact=True)   # told by its user endpoint (review round 2, B1)
-    await _probe(world, jid)
-    env = await server._status(world.app, out.envelope.envelope_id)
-    e = env.envelope
-    assert jid not in {u.native_id for u in e.unledgered}, e.unledgered   # it is the reservation
-    assert abs(e.spent + e.committed - 8.4) < 1e-6, (e.spent, e.committed)   # 2 × 4 × (1 h + 3 min)
-    assert "confirmed before this envelope opened" not in (env.notice or ""), env.notice
-    other = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
-    world.app.session_pilots.add((world.app.state.endpoint_id, other))   # another of this session's, unreserved
+    envelope opened". Its job is on its reservation from the submit on; another of the session's blocks beside it is
+    named as counted in this envelope."""
+    out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})   # holds 4.2
+    st = await node_block.yes(world, **_BLOCK)                                     # reserves 4.2
+    jid = st.block_job_id
+    for up in (False, True):   # as it starts, and once its node answered
+        if up:
+            assert (await node_block.came_up(world, st)).status == "up"
+        env = await server._status(world.app, out.envelope.envelope_id)
+        e = env.envelope
+        assert _pools(world) == [jid] and jid not in {u.native_id for u in e.unledgered}, e.unledgered
+        assert abs(e.spent + e.committed - 8.4) < 1e-6, (up, e.spent, e.committed)   # 2 × 4 × (1 h + 3 min)
+        assert "confirmed before this envelope opened" not in (env.notice or ""), env.notice
+    other = world.sched.add_job(name="hpcb-earlier", state="RUNNING", elapsed=1800, timelimit_min=60, billing=16)
+    world.app.job_seen_since[(world.app.state.endpoint_id, other)] = time.monotonic() - 1800   # of this session's too
     env = await server._status(world.app, out.envelope.envelope_id)
     note = env.notice or ""
-    assert f"job {other} ({_PILOT}, RUNNING: the session's compute block, counted in this envelope" in note, note
+    assert f"job {other} (hpcb-earlier, RUNNING: the session's compute block, counted in this envelope" in note, note
     assert "confirmed before this envelope opened" not in note, note
-
-
-def _probed_block_named(monkeypatch, jid: str, **kw) -> None:
-    probe = scheduler_ops.PilotProbe("starting", "", frozenset({jid}), (), live=((jid, "R", "None", "running"),),
-                                     subject=jid, **kw)
-
-    async def named(app, eid, notice, elapsed, run_login, **kw):
-        return notice, probe
-    monkeypatch.setattr(scheduler_ops, "_augment_provisioning", named)
+    # what the other one costs is never hidden behind the reservation of the block the user said yes to
+    e = env.envelope
+    assert _pools(world) == [jid] and e.spent + e.committed >= 8.4 + 16 - 1e-6, (e.spent, e.committed)
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_the_refusal_names_stop_endpoint_only_for_a_block_it_releases(world):  # noqa: F811
     """Red on 15c645a (review probe test_d): an ended session block (proven up earlier, COMPLETED now) was refused with
     "stop_endpoint releases the block" — there is nothing to release. The live block of the bound endpoint keeps it."""
-    ended = world.sched.add_job(name=_PILOT, state="COMPLETED", elapsed=600, timelimit_min=60, billing=4)
-    world.app.job_seen_since[(world.app.state.endpoint_id, ended)] = time.monotonic() - 900
-    out = await _submit(world.app, command="sleep 60", confirm_spend=True, exclude_jobs=[ended])
-    assert out.phase == "refused" and f"job {ended} {_OWN}" in (out.notice or ""), out
+    done = (await node_block.up(world, **_BLOCK)).block_job_id
+    await node_block.ended(world)
+    out = await _submit(world.app, command="sleep 60", confirm_spend=True, exclude_jobs=[done])
+    assert out.phase == "refused" and f"job {done} {_OWN}" in (out.notice or ""), out
     assert "stop_endpoint" not in (out.notice or ""), out.notice
-    rt = server._shape_runtime(world.app, "compute")
-    rt.spend_confirmed = True
-    live = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
-    rt.block.job = live
+    live = (await node_block.up(world, **_BLOCK)).block_job_id
+    assert live != done
     out = await _submit(world.app, command="sleep 60", confirm_spend=True, exclude_jobs=[live])
     assert f"job {live} {_OWN} (stop_endpoint releases it)" in (out.notice or ""), out.notice
 
 
 # ---- review round 2 (5eafe04) ----------------------------------------------------------------------------------------
 #
-# B1: a block's reservation linked for good to a pilot the probe only GUESSED was its block (understated). S-a: a block
-# that came up with no known job stayed "starting", and its job was never learnt. False statement 1: inside an open
-# envelope, an exclusion no reading had listed was taken — listed as excluded while the meter counted it. False
-# statement 2: a concurrent live session's block was called "an earlier" session's.
+# B1 (a reservation linked for good to a job only guessed to be its block's) has no way in any more: a node job's id is
+# on its reservation from the submit's own answer (test_r1_s3). S-a: a block that came up with no known job stayed
+# "starting", and its job was never learnt. False statement 1: inside an open envelope, an exclusion no reading had
+# listed was taken — listed as excluded while the meter counted it. False statement 2: a concurrent live session's block
+# was called "an earlier" session's.
 
-def _pools(world) -> list:  # noqa: F811
-    return [j.get("native_id") for j in world.app.ledger.jobs() if j.get("source") == "pool_block"]
-
-
-async def _confirmed_in_envelope(world, monkeypatch):  # noqa: F811
-    """A job's envelope open (it holds 4), then the compute block confirmed inside it (its reservation: 4)."""
-    from tests.test_batch_phase2a_r1 import _capture_provision
-
+async def _confirmed_in_envelope(world, *, up: bool = True):  # noqa: F811
+    """A job's envelope open (it holds 4.2), then the compute block confirmed inside it (its reservation: 4.2), its node
+    up unless told. The envelope's id and the block's job."""
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
-    rt = server._shape_runtime(world.app, "compute")
-    rt.user_endpoint_config["walltime"] = "01:00:00"
-    await _capture_provision(monkeypatch, world.app)
-    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")
-    rt.spend_confirmed = True
-    return out.envelope.envelope_id, rt
-
-
-@pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_r2_b1_a_pilot_the_probe_only_guessed_is_never_linked(world, monkeypatch):  # noqa: F811
-    """Red on 5eafe04 (review probe test_link_block_to_a_wrong_subject_understates): where the probe cannot tell this
-    block request's pilots apart, its subject is the endpoint's newest live pilot — here an earlier request's 4-node
-    block (16/h, 8 spent). The new block's reservation (worst 4) was linked to it for good: 8 spent and 8 more hidden
-    behind a reservation of 4. A guess is never linked; the worker's job is."""
-    from hpc_bridge.context import SeenPilots
-
-    big = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=1800, timelimit_min=60, billing=16)
-    eid, rt = await _confirmed_in_envelope(world, monkeypatch)
-    rt.pilots = SeenPilots(jobs=((big, "R", "None", "RUNNING"),), at=time.monotonic(), subject=big)   # a guess
-    e = (await server._status(world.app, eid)).envelope
-    assert _pools(world) == [None]
-    assert e.spent + e.committed >= 4 + 16 + 4 - 1e-6, (e.spent, e.committed)   # the job, the 16/h block, the block
-    new = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), new, time.monotonic()
-    e = (await server._status(world.app, eid)).envelope
-    assert _pools(world) == [new]
-    assert big in {u.native_id for u in e.unledgered}, e.unledgered
-    assert e.spent + e.committed >= 4 + 16 + 4 - 1e-6, (e.spent, e.committed)
-
-
-@pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_r2_b1_a_pilot_told_by_its_user_endpoint_is_linked_and_stays_linked(world, monkeypatch):  # noqa: F811
-    """A probe that told the pilot by its user endpoint links it while the block starts (counted once). A worker that
-    answers on another job of the request leaves the link where it is (review round 3: a re-link by a worker's job
-    moved a stale reservation onto a later block): that job is counted as a row beside it — an overstatement."""
-    eid, rt = await _confirmed_in_envelope(world, monkeypatch)
-    jid = world.sched.add_job(name=_PILOT, state="PENDING", elapsed=0, timelimit_min=60, billing=4)
-    _probed_block_named(monkeypatch, jid, exact=True)
-    await _probe(world, jid)
-    assert rt.pilots is not None and rt.pilots.exact is True
-    e = (await server._status(world.app, eid)).envelope
-    assert _pools(world) == [jid] and jid not in {u.native_id for u in e.unledgered}, e.unledgered
-    assert abs(e.spent + e.committed - 8.4) < 1e-6, (e.spent, e.committed)   # 2 × 4 × (1 h + 3 min)
-    other = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=0, timelimit_min=60, billing=4)
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), other, time.monotonic()
-    e = (await server._status(world.app, eid)).envelope
-    assert _pools(world) == [jid]
-    rows = {u.native_id: u for u in e.unledgered}
-    assert other in rows and rows[other].session_block is True, rows    # the block's job: counted, never excluded
-    assert e.spent + e.committed >= 12.0 - 1e-6, (e.spent, e.committed)
-
-
-async def test_r2_b1_the_probe_is_exact_only_for_a_pilot_told_by_its_user_endpoint():
-    from tests.test_scheduler_directives import UEP_A, UEP_B, _probe_of, _uep_app
-
-    told = f"HPCB_NOW 1\nPENDING 57 - Priority\nHPCB_DIR 57 {UEP_A}\nHPCB_BREQ {UEP_A} 12\n"
-    p = await _probe_of(told, app=_uep_app(), elapsed=60.0, block=12)
-    assert p is not None and p.subject == "57" and p.exact is True
-    p = await _probe_of(told, app=_uep_app(logs=False), elapsed=60.0, block=12)   # a template that logs no requests
-    assert p is not None and p.subject == "57" and p.exact is False
-    cut = f"HPCB_NOW 1\nPENDING 57 - Priority\nHPCB_DIR 57 {UEP_A[:20]}\nHPCB_BREQ {UEP_A} 12\n"   # its path cut
-    p = await _probe_of(cut, app=_uep_app(), elapsed=60.0, block=12)
-    assert p is not None and p.subject == "57" and p.exact is False
-    unread = f"HPCB_NOW 1\nH 2.pbsserver - held by the site\nHPCB_DIR 2.pbsserver {UEP_B}\n"   # no request log read
-    p = await _probe_of(unread, app=_uep_app(), elapsed=60.0, block=12)
-    assert p is not None and p.subject == "2.pbsserver" and p.exact is False
+    st = await node_block.yes(world, **_BLOCK)
+    if up:
+        st = await node_block.came_up(world, st)
+    assert st.status == ("up" if up else "provisioning"), st
+    assert _pools(world) == [st.block_job_id]
+    return out.envelope.envelope_id, st.block_job_id
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -487,9 +404,9 @@ async def test_r2_sa_a_block_up_without_a_known_job_says_so_and_a_later_check_na
     from hpc_bridge.runner import CanaryResult
 
     app = world.app
-    rt = server._shape_runtime(app, "compute")
+    _starting_block(world)
+    rt = app.shapes["compute"]
     rt.user_endpoint_config.update({"partition": "main", "walltime": "01:00:00"})
-    rt.spend_confirmed = True
     fut: Future = Future()
     app.tasks["t1"] = TaskHandle(future=fut, shape="compute", session_id="default", command="sleep 600",
                                  submitted_at=time.monotonic(), ceiling_s=60.0)
@@ -521,7 +438,7 @@ async def test_r2_fs1_an_exclusion_no_reading_listed_is_refused_while_the_blocks
     lists a job of the user's, the same yes takes it."""
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
     eid = out.envelope.envelope_id
-    server._shape_runtime(world.app, "compute").spend_confirmed = True
+    _starting_block(world)
     jid = world.sched.add_job(name=_PILOT, state="PENDING", elapsed=0, timelimit_min=60, billing=4)
     theirs = world.sched.add_job(name="mine", state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
     yes = await _submit(world.app, command="sleep 61", confirm_spend=True, exclude_jobs=[jid])
@@ -559,69 +476,55 @@ def test_r2_fs2_a_live_sessions_block_is_another_sessions_never_an_earlier_ones(
 
 # ---- review round 3 (0333b2a) ----------------------------------------------------------------------------------------
 #
-# R3-B1: a reservation stands only for the block it was made for. The worker re-link of round 2 moved a stale one (a
-# closed envelope's, an earlier block's) onto the current block; and an unlinked one could be taken by a later block.
+# R3-B1: a reservation stands only for the block it was made for, never for a later one (a closed envelope's, an earlier
+# block's, one whose block never came up).
 # R3-S1: the way out of the unread-exclusion refusal ended only when a reading listed the job.
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(world, monkeypatch):  # noqa: F811
+async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(world):  # noqa: F811
     """Red on 0333b2a (review probe test_relink_to_a_closed_envelopes_reservation_hides_the_block): E1's block (its
-    reservation linked to job 1) ended with E1 (cancel abort) and an idle release; block 2 (16/h) came up with no
-    envelope admitting it, and E2's first reading moved E1's reservation onto it — E2 counted nothing of it. Its own
-    yes reserves it now (the one spend system, step 4), in a budget of its own: it is that reservation's, once."""
-    from hpc_bridge import warmth
-
-    e1, rt = await _confirmed_in_envelope(world, monkeypatch)
-    j1 = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j1, time.monotonic()
-    warmth._saw_job(world.app, j1, time.monotonic())
+    reservation linked to job 1) ended with E1 (cancel abort); block 2 (16/h) came up with no envelope admitting it, and
+    E2's first reading moved E1's reservation onto it — E2 counted nothing of it. Its own yes reserves it now (the one
+    spend system, step 4), in a budget of its own: it is that reservation's, once."""
+    e1, j1 = await _confirmed_in_envelope(world)
     await server._status(world.app, e1)
-    assert _pools(world) == [j1]
     await server._cancel(world.app, e1, "abort")
-    world.sched.set(j1, state="COMPLETED")
-    warmth._mark_reaped(world.app, rt, "idle-released", None)
-    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main", nodes=4)
-    j2 = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=600, timelimit_min=60, billing=16)
-    rt.spend_confirmed = True
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j2, time.monotonic()
+    await node_block.ended(world)
+    j2 = (await node_block.yes(world, **_BLOCK, nodes=4)).block_job_id
     await _submit(world.app, command="sleep 60")
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
     st = await server._status(world.app, yes.envelope.envelope_id)
     assert _pools(world) == [j1, j2]
     assert j2 not in {u.native_id for u in st.envelope.unledgered}, st.envelope.unledgered
+    [row] = [j for j in world.app.ledger.jobs() if j["native_id"] == j2]
+    own = (await server._status(world.app, row["envelope_id"])).envelope
+    assert own.envelope_id not in (e1, yes.envelope.envelope_id), own
+    assert abs(own.spent + own.committed - 16.8) < 1e-6, own   # 4 nodes × 4 × (1 h + 3 min)
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-@pytest.mark.parametrize("linked", [True, False], ids=["linked", "never-linked"])
-async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(world, monkeypatch, linked):  # noqa: F811
+@pytest.mark.parametrize("came_up", [True, False], ids=["came-up", "never-up"])
+async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(world, came_up):  # noqa: F811
     """Red on 0333b2a (review probe test_relink_moves_an_old_reservation_to_a_block_without_its_own, and its unlinked
-    form): block 1's reservation (worst 4) — linked to its job, or never linked because no worker answered on it before
-    it went — was taken by block 2, confirmed on an account the envelope does not hold (16/h). Every reservation is
-    bound to the block it was made for (`Block.reservation`): block 2's is its own, in a budget of that account's (the
-    one spend system, step 4)."""
-    from hpc_bridge import ledger_session, warmth
+    form): block 1's reservation (worst 4) — its node up, or its job over before any node answered — was taken by block
+    2, confirmed on an account the envelope does not hold (16/h). Every reservation is bound to the block it was made
+    for: block 2's is its own, in a budget of that account's (the one spend system, step 4)."""
     from tests.test_batch_phase2a_r1 import _pool_rows
 
-    eid, rt = await _confirmed_in_envelope(world, monkeypatch)   # R1: 4
-    if linked:
-        j1 = world.sched.add_job(name=_PILOT, state="COMPLETED", elapsed=600, timelimit_min=60, billing=4)
-        rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j1, time.monotonic()
-        warmth._saw_job(world.app, j1, time.monotonic())
-        await server._status(world.app, eid)
-    warmth._mark_reaped(world.app, rt, "idle-released", None)
-    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main", account="other",
-                                     nodes=4)   # the envelope does not hold "other"
-    j2 = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=1800, timelimit_min=60, billing=16,
-                             account="other")
-    rt.spend_confirmed = True
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j2, time.monotonic()
+    eid, j1 = await _confirmed_in_envelope(world, up=came_up)   # R1: 4.2
+    await server._status(world.app, eid)
+    await node_block.ended(world, state="COMPLETED" if came_up else "CANCELLED")
+    st = await node_block.yes(world, **_BLOCK, account="other", nodes=4)   # the envelope does not hold "other"
+    assert (await node_block.came_up(world, st)).status == "up"
+    j2 = st.block_job_id
+    node_block.ran(world, j2, 1800, billing=16)
     await server._status(world.app, eid)
     first, second = _pool_rows(world.app)
-    assert first["native_id"] != j2 and first["envelope_id"] == eid, first
+    assert first["native_id"] == j1 and first["envelope_id"] == eid, first
     own = (await server._status(world.app, second["envelope_id"])).envelope
     assert second["envelope_id"] != eid and own.account == "other", own
-    assert ledger_session.ledger_of(world.app).job(second["id"])["native_id"] == j2
+    assert second["native_id"] == j2
     assert own.spent == pytest.approx(8.0, abs=0.05) and own.spent + own.committed >= 16, own   # 30 min at 16/h
 
 
@@ -633,7 +536,7 @@ async def test_r3_s1_an_exclusion_no_reading_will_list_has_a_way_out(world):  # 
     without it."""
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100, "accounts": ["hpcb"]}, account="hpcb")
     eid = out.envelope.envelope_id
-    server._shape_runtime(world.app, "compute").spend_confirmed = True   # its job unknown
+    _starting_block(world)   # its job unknown
     theirs = world.sched.add_job(name="analysis", state="RUNNING", elapsed=60, timelimit_min=60, billing=2,
                                  account="elsewhere")   # never in this envelope's reading
     no = await _submit(world.app, command="sleep 61", account="hpcb", confirm_spend=True, exclude_jobs=[theirs])
@@ -653,25 +556,11 @@ async def test_r3_s1_an_exclusion_no_reading_will_list_has_a_way_out(world):  # 
 # to every envelope on the facility, so no later envelope counted it; cancel said "Nothing of it can bill now".
 
 
-async def _ended_with_its_block_up(world, monkeypatch, how: str, *, state: str = "RUNNING", warm: bool = True):  # noqa: F811
-    """E1 open, the compute block confirmed inside it (its reservation R1), its job j linked to R1 — by a worker's
-    answer (`warm`), or while it starts by the pilot a probe told — then E1 ends (`how`: cancel abort, or its deadline)
-    while the block keeps running. (E1's id, j, the cancel's answer or None)."""
-    from hpc_bridge import warmth
-    from hpc_bridge.context import SeenPilots
-
-    e1, rt = await _confirmed_in_envelope(world, monkeypatch)
-    j = world.sched.add_job(name=_PILOT, state=state, elapsed=60 if state == "RUNNING" else 0, timelimit_min=60,
-                            billing=4)
-    if warm:
-        rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j, time.monotonic()
-        warmth._saw_job(world.app, j, time.monotonic())
-    else:
-        rt.pilots = SeenPilots(jobs=((j, "R" if state == "RUNNING" else "Q", "None", state),), at=time.monotonic(),
-                               subject=j, exact=True)
-        world.app.session_pilots.add((world.app.state.endpoint_id, j))   # as _probe_cold_block records it
+async def _ended_with_its_block_up(world, how: str, *, up: bool = True):  # noqa: F811
+    """E1 open, the compute block confirmed inside it (its reservation R1, its job j), its node up unless told; then E1
+    ends (`how`: cancel abort, or its deadline) while the block goes on. (E1's id, j, the cancel's answer or None)."""
+    e1, j = await _confirmed_in_envelope(world, up=up)
     await server._status(world.app, e1)
-    assert _pools(world) == [j]
     c = None
     if how == "cancel":
         c = await server._cancel(world.app, e1, "abort")
@@ -679,25 +568,27 @@ async def _ended_with_its_block_up(world, monkeypatch, how: str, *, state: str =
         governance._ledger(world.app).update_envelope(e1, deadline=time.time() - 1)
         await server._status(world.app, e1)
     assert world.app.ledger.envelope(e1)["state"] in ("closed", "draining")   # it admits no more
+    assert world.sched.job(j)["state"] == ("RUNNING" if up else "PENDING")
     return e1, j, c
 
 
 @pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("how", ["cancel", "deadline"])
-async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the_next(world, monkeypatch, how):  # noqa: F811
+async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the_next(world, how):  # noqa: F811
     """Red on 871fe74 and on main (review probe test_linked_block_left_running_after_its_envelope_closes): E2's
     proposal capped at 4 and named nothing of job j, which billed on. The ended envelope keeps its own figures and
     counts j once, by its reservation; every later envelope counts j once, as the session's block, never excluded."""
-    e1, j, c = await _ended_with_its_block_up(world, monkeypatch, how)
+    e1, j, c = await _ended_with_its_block_up(world, how)
+    name = world.sched.job(j)["name"]
     if c is not None:
         assert "Nothing of it can bill now" not in (c.notice or ""), c.notice
         assert f"the session's compute block it admitted (job {j}) is still running and billing" in c.notice, c.notice
         assert "stop_endpoint releases it" in c.notice, c.notice
     before = governance._ledger(world.app).envelope(e1)
-    world.sched.set(j, elapsed=1800)   # the block keeps billing
+    node_block.ran(world, j, 1800, billing=4)   # the block keeps billing
     ask = await _submit(world.app, command="sleep 60")
-    assert ask.phase == "needs_confirmation" and f"job {j} ({_PILOT}, RUNNING, the session's compute block" in (
+    assert ask.phase == "needs_confirmation" and f"job {j} ({name}, RUNNING, the session's compute block" in (
         ask.notice or ""), ask.notice
     assert ask.envelope.cap >= 4 + 4 - 1e-6, ask.envelope   # the job, and j (2 spent + 2 more)
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
@@ -715,22 +606,24 @@ async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the
 @pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("state", ["RUNNING", "PENDING"])
-async def test_r4_a_starting_block_whose_envelope_ends_is_counted_by_the_next(world, monkeypatch, state):  # noqa: F811
+async def test_r4_a_starting_block_whose_envelope_ends_is_counted_by_the_next(world, state):  # noqa: F811
     """Red on 871fe74 (review probe test_starting_block_told_pilot_then_envelope_closes; on main only once a worker
-    answers): the exact pilot's link, made while the block queued, kept it out of E2 — capped at 4, counting 4. E2
-    counts it at its proposal, at its first reading, and after a worker answers on it."""
-    from hpc_bridge import warmth
-
-    _e1, j, _c = await _ended_with_its_block_up(world, monkeypatch, "cancel", state=state, warm=False)
+    answers): the link to the block's job, made while it queued, kept it out of E2 — capped at 4, counting 4. E2 counts
+    it at its proposal, at its first reading, and after its node answers. RUNNING: its job started, and no node of it
+    has answered yet."""
+    _e1, j, _c = await _ended_with_its_block_up(world, "cancel", up=False)
+    name = world.sched.job(j)["name"]
+    if state == "RUNNING":
+        world.sched.set(j, state="RUNNING", start_time=time.time(), elapsed=0)
     ask = await _submit(world.app, command="sleep 60")
-    assert f"job {j} ({_PILOT}, {state}, the session's compute block" in (ask.notice or ""), ask.notice
+    assert f"job {j} ({name}, {state}, the session's compute block" in (ask.notice or ""), ask.notice
     yes = await _submit(world.app, command="sleep 60", confirm_spend=True)
     e2 = yes.envelope.envelope_id
     st = (await server._status(world.app, e2)).envelope
     assert [u.native_id for u in st.unledgered].count(j) == 1, st.unledgered
-    rt = server._shape_runtime(world.app, "compute")
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j, time.monotonic()
-    warmth._saw_job(world.app, j, time.monotonic())
+    world.exchange.start(world, native=j)
+    up = await server._ensure_endpoint_up(world.app, "compute")
+    assert up.status == "up" and up.block_job_id == j, up
     st = (await server._status(world.app, e2)).envelope
     assert [u.native_id for u in st.unledgered].count(j) == 1, st.unledgered
     assert st.spent + st.committed >= 4 + 4 - 1e-6, (st.spent, st.committed)

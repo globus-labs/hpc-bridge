@@ -27,36 +27,39 @@ from hpc_bridge.models import PartitionShape
 from hpc_bridge.notices.block import _billed_bounds_note
 from hpc_bridge.notices.outcomes import _running_outcome
 from hpc_bridge.server import _ensure_endpoint_up
+from tests.support.node_block import asks, came_up, node_jobs, on_node, submitted, yes  # noqa: F401 - the fixture
 from tests.test_resource_requests import SHARED, _app
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 _SHARE = 1896
 
 
 # =====================================================================================================================
-# R1 — the exact Anvil case, on hpc-bridge's own SSH template
+# R1 — the exact Anvil case, on a personal route: the block is hpc-bridge's own job
 # =====================================================================================================================
 
-async def test_r1_anvils_8_cores_and_15_5_gb_ask_for_and_bill_9_cores():
-    app = _app(walltime="00:15:00")
-    res = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5)
+async def test_r1_anvils_8_cores_and_15_5_gb_ask_for_and_bill_9_cores(tmp_path):
+    w = on_node(_app(walltime="00:15:00"), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute", cores=8, memory_gb=15.5)
     b = res.block
-    assert res.status == "needs_confirmation" and app.built == []
+    assert res.status == "needs_confirmation" and submitted(w) == []
     assert (b.cores_per_node, b.memory_gb, b.whole_node) == (9, 15.5, False), b
     assert getattr(b, "cores_asked", None) == 8, b
     assert b.max_charge == 2.7 and b.charge_basis.startswith("9 cores × 0.3 h"), (b.max_charge, b.charge_basis)
     assert "1 node × 9 cores, 15.5 GB" in res.notice, res.notice
     assert "15.5 GB needs 9 cores' memory share on partition 'shared' (1896 MB each)" in res.notice, res.notice
     assert "9 cores are billed" in res.notice, res.notice
-    up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    answer = await yes(w)
+    assert {"--cpus-per-task=9", "--mem=15872M"} <= set(asks(w)) and "--exclusive" not in asks(w)   # Slurm agrees
+    assert answer.block.cores_per_node == 9                                        # the receipt says what started
+    up = await came_up(w, answer)
     assert up.status == "up", up.notice
-    sent = app.built[-1]
-    assert sent["cores_per_node"] == 9 and sent["exclusive"] is False, sent       # --cpus-per-task=9: Slurm agrees
-    assert "#SBATCH --mem=15872M" in (sent.get("scheduler_options") or ""), sent
-    assert up.block.cores_per_node == 9                                            # the receipt says what started
 
 
-async def test_r1_the_default_proposal_never_exceeds_its_cores_share():
-    app = _app()
+async def test_r1_the_default_proposal_never_exceeds_its_cores_share(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
     res = await _ensure_endpoint_up(app, shape="compute")
     b = res.block
     assert (b.cores_per_node, b.memory_gb, b.memory_default, b.size_source) == (8, 14.8, True, "proposed")
@@ -71,59 +74,58 @@ async def test_r1_the_default_proposal_never_exceeds_its_cores_share():
     # the old words said back ("15 GB": --mem=15g is 15360 MB, over 8 × 1896): 9 cores, asked and billed
     r15 = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15)
     assert r15.block.cores_per_node == 9 and r15.block.max_charge == 4.95, r15.block
-    await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15, confirm_spend=True)
-    assert app.built[-1]["cores_per_node"] == 9 and app.built[-1]["mem_per_node"] == 15, app.built[-1]
+    await yes(w, cores=8, memory_gb=15)
+    assert {"--cpus-per-task=9", "--mem=15G"} <= set(asks(w)), asks(w)
 
 
-async def test_r1_a_proposal_that_sends_the_nodes_memory_per_core_is_held_to_the_share():
+async def test_r1_a_proposal_that_sends_the_nodes_memory_per_core_is_held_to_the_share(tmp_path):
     """No DefMemPerCPU, a MaxMemPerCPU below the node's memory per core: the proposal sends memory, never above the
     cores' share (it sent 16 GB for 8 cores of 1900 MB: Slurm would raise it to 9)."""
     capped = PartitionShape(name="mx", kind="per_core", why="OverSubscribe=YES", cores=128, memory_gb=256.0,
                             max_mem_per_core_mb=1900, billing={"cpu": 1.0})
-    app = _app(partitions=(capped,), partition="mx")
-    res = await _ensure_endpoint_up(app, shape="compute")
+    w = on_node(_app(partitions=(capped,), partition="mx"), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute")
     b = res.block
     assert b.cores_per_node == 8 and b.memory_gb is not None and b.memory_gb * 1024 <= 8 * 1900, b
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    sent = app.built[-1]
-    assert sent["cores_per_node"] == 8, sent
-    mem = sent.get("mem_per_node")
-    mb = mem * 1024 if mem else int((sent.get("scheduler_options") or "").split("--mem=")[1].rstrip("M\n"))
-    assert mb <= 8 * 1900, sent
+    await yes(w)
+    asked = asks(w)
+    assert "--cpus-per-task=8" in asked, asked
+    [mem] = [line.removeprefix("--mem=") for line in asked if line.startswith("--mem=")]
+    assert int(mem[:-1]) * {"G": 1024, "M": 1}[mem[-1]] <= 8 * 1900, asked
 
 
-async def test_r1_memory_alone_raises_the_proposed_slice():
-    app = _app()
-    res = await _ensure_endpoint_up(app, shape="compute", memory_gb=64)
+async def test_r1_memory_alone_raises_the_proposed_slice(tmp_path):
+    w = on_node(_app(), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute", memory_gb=64)
     assert res.block.cores_per_node == 35, res.block                         # ceil(65536 / 1896)
     assert "64 GB needs 35 cores' memory share" in res.notice, res.notice
 
 
-async def test_r1_n_nodes_raise_each_nodes_cores():
-    app = _app()
-    res = await _ensure_endpoint_up(app, shape="compute", nodes=2, cores=8, memory_gb=15.5)
+async def test_r1_n_nodes_raise_each_nodes_cores(tmp_path):
+    w = on_node(_app(), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute", nodes=2, cores=8, memory_gb=15.5)
     b = res.block
     assert (b.nodes, b.cores_per_node, b.max_charge) == (2, 9, 9.9), b       # 2 nodes × 9 cores × 0.55 h
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1]["cores_per_node"] == 9 and app.built[-1]["nodes_per_block"] == 2
+    await yes(w)
+    assert {"--nodes=2", "--ntasks-per-node=1", "--cpus-per-task=9"} <= set(asks(w)), asks(w)
 
 
-async def test_r1_a_raised_count_over_a_per_job_cap_is_refused_before_anything_starts():
+async def test_r1_a_raised_count_over_a_per_job_cap_is_refused_before_anything_starts(tmp_path):
     capped = SHARED.model_copy(update={"max_cores_per_job": 8})
-    app = _app(partitions=(capped,))
-    res = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5, confirm_spend=True)
-    assert app.built == [] and "9 cores" in res.notice and "cap" in res.notice, res.notice
+    w = on_node(_app(partitions=(capped,)), tmp_path)
+    res = await yes(w, cores=8, memory_gb=15.5)
+    assert submitted(w) == [] and "9 cores" in res.notice and "cap" in res.notice, res.notice
 
 
-async def test_r1_where_the_share_is_unknown_nothing_is_guessed_and_the_terms_say_so():
+async def test_r1_where_the_share_is_unknown_nothing_is_guessed_and_the_terms_say_so(tmp_path):
     noshare = SHARED.model_copy(update={"mem_per_core_mb": None, "max_mem_per_core_mb": None,
                                           "why": "OverSubscribe=YES", "billing": None})
-    app = _app(partitions=(noshare,))
-    res = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5)
+    w = on_node(_app(partitions=(noshare,)), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute", cores=8, memory_gb=15.5)
     assert res.block.cores_per_node == 8, res.block
     assert "may give — and bill — more cores than asked" in res.notice, res.notice
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1]["cores_per_node"] == 8
+    await yes(w)
+    assert "--cpus-per-task=8" in asks(w), asks(w)
 
 
 # =====================================================================================================================
@@ -139,25 +141,24 @@ def test_r1_derive_block_counts_the_raised_cores_against_a_cap():
     assert (b.cores, b.memory_gb, b.workers) == (5, 17, 5), b
 
 
-async def test_r1_a_batchs_derived_block_over_the_share_asks_for_and_bills_the_raised_cores():
+async def test_r1_a_batchs_derived_block_over_the_share_asks_for_and_bills_the_raised_cores(tmp_path):
     from tests.test_batch_sizing import _run, _sized_app
 
-    app = _sized_app()
-    out = await _run(app, n=8, cores=1, memory_gb=4.0, concurrency=4)
+    w = on_node(_sized_app(), tmp_path)
+    out = await _run(w.app, n=8, cores=1, memory_gb=4.0, concurrency=4)
     assert out.phase == "needs_confirmation", (out.phase, out.notice)
     b = out.block
     assert b.cores_per_node == 10 and b.derived_from and b.max_charge == 5.5, b      # 10 cores × 0.55 h
     assert "17 GB needs 10 cores' memory share" in out.notice, out.notice
-    yes = await _run(app, n=8, cores=1, memory_gb=4.0, concurrency=4, confirm_spend=True)
-    assert app.built, (yes.phase, yes.notice)
-    sent = app.built[-1]
-    assert (sent["cores_per_node"], sent["mem_per_node"], sent["max_workers_per_node"]) == (10, 17, 5), sent
+    said = await _run(w.app, n=8, cores=1, memory_gb=4.0, concurrency=4, confirm_spend=True)
+    assert len(submitted(w)) == 1, (said.phase, said.notice)
+    assert {"--nodes=1", "--cpus-per-task=10", "--mem=17G"} <= set(asks(w)) and "--exclusive" not in asks(w)
 
 
-async def test_r1_a_derived_block_of_default_memory_rows_crossing_the_share_by_its_rounding():
+async def test_r1_a_derived_block_of_default_memory_rows_crossing_the_share_by_its_rounding(tmp_path):
     from tests.test_batch_sizing import _run, _sized_app
 
-    app = _sized_app()
+    app = on_node(_sized_app(), tmp_path).app
     # 16 rows × 1 CPU at the partition's 1896 MB: 17 CPUs, ⌈30336 + the pool's 1956 MB⌉ = 32 GB > 17 × 1896 MB — a
     # DEFAULTED memory is held to the cores' share (review round of #253: it had raised the block to 18 cores the user
     # never asked for), so 17 CPUs and EXACTLY their share, 32232 MB (PR #383's review round 1: held in whole GB
@@ -225,8 +226,9 @@ async def test_r1_a_facility_endpoint_whose_share_is_unknown_says_more_cores_may
 
 
 # =====================================================================================================================
-# R1 — Slurm's own check, hermetic: the block script hpc-bridge's wire renders, run under a fake Slurm 23.11 that
-# raises the job's CPUs to cover its memory (as Anvil did) and a fake srun that refuses as parsl's launcher met it
+# R1 — Slurm's own check, hermetic: what the block's job asks for, and the srun with which its script starts the node
+# program on its second node, run under a fake Slurm 23.11 that raises the job's CPUs to cover its memory (as Anvil did)
+# and a fake srun that refuses as parsl's launcher met it
 # =====================================================================================================================
 
 _BASH = shutil.which("bash")
@@ -258,73 +260,40 @@ _FAKE_SRUN = r"""#!/bin/sh
 if [ -n "${SLURM_TRES_PER_TASK:-}" ] && [ -n "${SLURM_CPUS_PER_TASK:-}" ]; then
   c=$(printf '%s\n' "$SLURM_TRES_PER_TASK" | tr ',' '\n' | sed -n 's/^cpu[=:]//p' | head -n 1)
   if [ -n "$c" ] && [ "$c" != "$SLURM_CPUS_PER_TASK" ]; then
-    echo "srun: fatal: cpus-per-task set by two different environment variables SLURM_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK != SLURM_TRES_PER_TASK=$SLURM_TRES_PER_TASK" >&2
+    echo "srun: fatal: cpus-per-task set by two different environment variables SLURM_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK != SLURM_TRES_PER_TASK=$SLURM_TRES_PER_TASK" >> "$HOME/srun.said"
     exit 1
   fi
 fi
-echo HPCB_POOL_STARTED
+echo STARTED >> "$HOME/srun.said"
 """
 
 
-def _block_script(wire: dict, tmp: Path) -> Path:
-    """The sbatch script for the rendered provider block `wire`: parsl's own when it is importable (the locked
-    2026.8.10: `uv run --with parsl==2026.8.10 …`), else its documented rendering — SlurmProvider writes cores_per_node as
-    `--cpus-per-task` (one task per node), mem_per_node as `--mem=<GB>g`, then the scheduler_options, and SrunLauncher
-    starts the pool with `srun --ntasks <nodes>` (tests/test_resource_templates.py reads both)."""
-    try:
-        from parsl.launchers import SrunLauncher
-        from parsl.providers import SlurmProvider
-    except ImportError:
-        lines = ["#!/bin/bash", "#SBATCH --job-name=parsl.test", f"#SBATCH --nodes={wire.get('nodes_per_block', 1)}",
-                 "#SBATCH --ntasks-per-node=1"]
-        if wire.get("cores_per_node"):
-            lines.append(f"#SBATCH --cpus-per-task={wire['cores_per_node']}")
-        if wire.get("mem_per_node"):
-            lines.append(f"#SBATCH --mem={wire['mem_per_node']}g")
-        if wire.get("exclusive", True):
-            lines.append("#SBATCH --exclusive")
-        lines += [ln for ln in (wire.get("scheduler_options") or "").splitlines() if ln.strip()]
-        lines.append("srun --ntasks 1 -l bash -c 'process_worker_pool.py --block_id=0'")
-        p = tmp / "parsl.test.submit"
-        p.write_text("\n".join(lines) + "\n")
-        return p
-    calls: list[str] = []
-
-    class _P(SlurmProvider):
-        def execute_wait(self, cmd, timeout=None):
-            calls.append(cmd)
-            return 0, "Submitted batch job 7\n", ""
-
-    kw = {k: wire[k] for k in ("partition", "account", "walltime", "scheduler_options", "exclusive", "cores_per_node",
-                               "mem_per_node", "nodes_per_block") if wire.get(k) is not None}
-    p = _P(launcher=SrunLauncher(), **kw)
-    p.script_dir = str(tmp)
-    p.submit("process_worker_pool.py --block_id=0", 1, "parsl.test")
-    return Path(calls[-1].split()[-1])
-
-
-def _run_block(wire: dict, tmp: Path) -> subprocess.CompletedProcess:
-    (tmp / "bin").mkdir(exist_ok=True)
+def _srun_said(script: str, tmp: Path) -> str:
+    """What srun said (the job throws its output away) in a job with `script`'s own directives and its own line that
+    starts another node's program."""
+    (tmp / "bin").mkdir(parents=True)
     srun = tmp / "bin" / "srun"
     srun.write_text(_FAKE_SRUN)
     srun.chmod(0o755)
-    script = _block_script(wire, tmp)
+    asked = [line for line in script.splitlines() if line.startswith("#SBATCH ")]
+    [start] = [line for line in script.splitlines() if line.strip().startswith("srun ")]
+    job = tmp / "job.sh"
+    job.write_text("\n".join(["#!/bin/bash", *asked, "__hpcb_h=n2 __hpcb_i=1 __hpcb_cmd=true", start, "wait"]) + "\n")
     env = {"PATH": f"{tmp / 'bin'}:/usr/bin:/bin", "HOME": str(tmp)}
-    return subprocess.run([_BASH, "-c", _FAKE_SBATCH, "sbatch", str(_SHARE), str(script)], capture_output=True,
-                          text=True, env=env, timeout=60)
+    subprocess.run([_BASH, "-c", _FAKE_SBATCH, "sbatch", str(_SHARE), str(job)], check=True, env=env, timeout=60)
+    return (tmp / "srun.said").read_text()
 
 
 @pytest.mark.skipif(_BASH is None, reason="no bash")
 async def test_r1_the_block_hpc_bridge_sends_passes_sruns_check_under_slurms_raised_cpus(tmp_path):
-    app = _app(walltime="00:15:00")
-    await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5, confirm_spend=True)
-    sent = app.built[-1]
-    done = _run_block(sent, tmp_path)
-    assert "srun: fatal" not in done.stderr and "HPCB_POOL_STARTED" in done.stdout, (done.stdout, done.stderr)
+    w = on_node(_app(walltime="00:15:00"), tmp_path)
+    await yes(w, nodes=2, cores=8, memory_gb=15.5)
+    script = submitted(w)[-1]["script"]
+    assert _srun_said(script, tmp_path / "raised") == "STARTED\n"
     # and the old request, as sent on 2026-11-10, fails it — the fake is the check
-    old = {**sent, "cores_per_node": 8}
-    bad = _run_block(old, tmp_path)
-    assert "cpus-per-task set by two different environment variables" in bad.stderr, (bad.stdout, bad.stderr)
+    assert script.count("#SBATCH --cpus-per-task=9\n") == 1
+    old = _srun_said(script.replace("#SBATCH --cpus-per-task=9\n", "#SBATCH --cpus-per-task=8\n"), tmp_path / "old")
+    assert "cpus-per-task set by two different environment variables" in old, old
 
 
 # =====================================================================================================================
@@ -417,44 +386,46 @@ def test_round2_discovery_reads_the_enforced_share_and_whether_there_is_one():
     assert resources.share_unknown(p["debug"]) and resources.share_unknown(None)
 
 
-async def test_round2_a_max_equal_to_def_raises_as_on_anvils_shared():
+async def test_round2_a_max_equal_to_def_raises_as_on_anvils_shared(tmp_path):
     shared = _discovered()["shared"].model_copy(update={"cores": 128, "memory_gb": 251.4})
-    app = _app(partitions=(shared,), walltime="00:15:00")
+    app = on_node(_app(partitions=(shared,), walltime="00:15:00"), tmp_path).app
     r = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5)
     assert (r.block.cores_per_node, r.block.cores_asked, r.block.max_charge) == (9, 8, 2.7), r.block
     assert "15.5 GB needs 9 cores' memory share on partition 'shared' (1896 MB each)" in r.notice, r.notice
 
 
-async def test_round2_a_def_only_partition_never_raises_cores_nor_bills_them():
+async def test_round2_a_def_only_partition_never_raises_cores_nor_bills_them(tmp_path):
     gpu = _discovered()["gpu"].model_copy(update={"billing": {"cpu": 1.0}})
-    app = _app(partitions=(gpu,), partition="gpu", walltime="00:15:00")
+    w = on_node(_app(partitions=(gpu,), partition="gpu", walltime="00:15:00"), tmp_path)
+    app = w.app
     # 60 GB is over 8 × 3750 MB, but Slurm adds no CPUs for memory without a MaxMemPerCPU
     r = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=60)
     assert (r.block.cores_per_node, r.block.cores_asked, r.block.max_charge) == (8, None, 2.4), r.block
     assert "memory share" not in r.notice and "more cores than asked" not in r.notice, r.notice   # (b): no line
     assert "may bill too" not in r.notice, r.notice
     assert resources.cores_for_memory(8, 60, gpu) == 8
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1]["cores_per_node"] == 8, app.built[-1]
+    await yes(w)
+    assert "--cpus-per-task=8" in asks(w), asks(w)
 
 
-async def test_round2_the_default_on_a_def_only_partition_is_capped_by_def_and_raises_nothing():
+async def test_round2_the_default_on_a_def_only_partition_is_capped_by_def_and_raises_nothing(tmp_path):
     gpu = _discovered()["gpu"].model_copy(update={"billing": {"cpu": 1.0}})
-    app = _app(partitions=(gpu,), partition="gpu")
+    w = on_node(_app(partitions=(gpu,), partition="gpu"), tmp_path)
+    app = w.app
     d = await _ensure_endpoint_up(app, shape="compute")
     b = d.block
     assert (b.cores_per_node, b.memory_gb, b.memory_default, b.cores_asked) == (8, 29.2, True, None), b
     assert b.memory_gb * 1024 <= 8 * 3750                                # never above cores × DefMemPerCPU
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert "mem_per_node" not in app.built[-1] or app.built[-1]["mem_per_node"] is None, app.built[-1]
+    await yes(w)
+    assert "--cpus-per-task=8" in asks(w) and not [line for line in asks(w) if line.startswith("--mem")], asks(w)
     # the default's size said back rounded up (30 GB: over 8 × 3750 MB) adds no CPU there
     up = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=30)
     assert up.block.cores_per_node == 8, up.block
 
 
-async def test_round2_an_unknown_share_raises_nothing_and_says_so_once():
+async def test_round2_an_unknown_share_raises_nothing_and_says_so_once(tmp_path):
     debug = _discovered()["debug"].model_copy(update={"cores": 128, "memory_gb": 251.4})
-    app = _app(partitions=(debug,), partition="debug")
+    app = on_node(_app(partitions=(debug,), partition="debug"), tmp_path).app
     r = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5)
     assert (r.block.cores_per_node, r.block.cores_asked) == (8, None), r.block
     said = r.notice.count("more cores than asked") + r.notice.count("may bill too")
@@ -557,11 +528,11 @@ def test_review1_the_probe_reads_the_clusters_cap_from_scontrol_show_config(tmp_
     assert (shared.max_mem_per_core_mb, shared.max_mem_per_core_known) == (1896, True), shared
 
 
-async def test_review2_a_raise_past_maxcpuspernode_is_refused_naming_the_cap():
+async def test_review2_a_raise_past_maxcpuspernode_is_refused_naming_the_cap(tmp_path):
     capped = SHARED.model_copy(update={"max_cores_per_node": 8})
-    app = _app(partitions=(capped,))
-    res = await _ensure_endpoint_up(app, shape="compute", cores=8, memory_gb=15.5, confirm_spend=True)
-    assert app.built == [], app.built
+    w = on_node(_app(partitions=(capped,)), tmp_path)
+    res = await yes(w, cores=8, memory_gb=15.5)
+    assert submitted(w) == [], submitted(w)
     assert "MaxCPUsPerNode=8" in res.notice and "less memory" in res.notice, res.notice
     assert "14.8 GB" in res.notice, res.notice                    # the most 8 cores' share holds
 

@@ -10,74 +10,56 @@ conftest's isolated state (never the user's ~/.hpc-bridge). The node side: tests
 """
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 
 import pytest
 
 from hpc_bridge import server
-from tests.test_batch_sizing import _canary, _measure, _run, _sized_app, _yes
+from tests.support.node_block import asks, later, node_jobs, submitted  # noqa: F401 - the fixture
+from tests.test_batch_sizing import _measure, _run, _sized_app
 
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
-def _blocks(app) -> list[dict]:
-    """The BILLED runners built (compute configs): since 2026-11-06 a restarted server reads the scheduler through the
-    free login shape for a block the killed one recorded (hpc_bridge.earlier) — a login runner, no block."""
-    return [u for u in app.built if u.get("compute")]
 
 # =====================================================================================================================
 # R1-3 — no billed block starts on terms the answers never showed
 # =====================================================================================================================
 
 
-async def _restarted(*, size_owed: bool):
+async def _restarted(tmp_path, *, size_owed: bool):
     """A size-first batch (2 CPUs, 1.5 GB, 4 at once: a 9-CPU block), its block ended (and, `size_owed`, a pause for its
-    size); the server restarts: a new process with no block."""
+    size); the server restarts: a new process with no block. One job was submitted."""
     from hpc_bridge import work_queue
-    from hpc_bridge.ledger import Ledger, Owner
-    from tests.test_batch_phase1 import _owner
+    from tests.test_anvil_live_findings import _block_ended
 
-    canary = _canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192))
-    app = _sized_app(canary)
-    out = await _yes(app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (review r2)
-    work_queue.pause(app, out.batch_id, "the block ended (its walltime)")
-    await work_queue.tick(app, out.batch_id)
+    w, bid = await _block_ended(tmp_path)
     if size_owed:
-        work_queue.pause_sizing(app, out.batch_id, "rows were killed at their memory")
-    app.ledger.close()
-    app2 = _sized_app(canary)
-    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
-    app2.ledger = Ledger.open()
-    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
-    app2.ledger.lease_stale_s = 0.0
-    return app2, out.batch_id
+        work_queue.pause_sizing(w.app, bid, "rows were killed at their memory")
+    return later(w, _sized_app()), bid
 
 
-async def test_r1_3_a_new_size_and_the_yes_in_one_call_never_start_an_unquoted_block():
+async def test_r1_3_a_new_size_and_the_yes_in_one_call_never_start_an_unquoted_block(tmp_path):
     """The reviewer's run: resized to 8 CPUs × 8 at once with confirm_spend=True after a restart, a 65-CPU, 34 GB block
     started that no answer had quoted. Now the call quotes it (needs_confirmation, `derived_from`), and the next yes
     starts exactly it."""
-    from hpc_bridge.resources import CORES
-
-    app, bid = await _restarted(size_owed=True)
-    await server._run_batch(app, batch_id=bid)
-    res = await server._run_batch(app, batch_id=bid, cores=8, memory_gb=4, concurrency=8, confirm_spend=True)
-    assert _blocks(app) == [], f"a block started on terms no answer showed: {app.built}"
+    w, bid = await _restarted(tmp_path, size_owed=True)
+    await server._run_batch(w.app, batch_id=bid)
+    res = await server._run_batch(w.app, batch_id=bid, cores=8, memory_gb=4, concurrency=8, confirm_spend=True)
+    assert len(submitted(w)) == 1, f"a block started on terms no answer showed: {asks(w)}"
     assert res.phase == "needs_confirmation" and res.block is not None, (res.phase, res.notice)
     assert res.block.cores_per_node == 65 and res.block.derived_from, res.block
-    yes = await server._run_batch(app, batch_id=bid, confirm_spend=True)
-    assert app.built and app.built[-1][CORES] == 65, (yes.phase, yes.notice, app.built)
+    said = await server._run_batch(w.app, batch_id=bid, confirm_spend=True)
+    assert len(submitted(w)) == 2 and "--cpus-per-task=65" in asks(w), (said.phase, said.notice, asks(w))
 
 
-async def test_r1_3_a_yes_alone_after_a_restart_first_shows_the_block_it_would_start():
+async def test_r1_3_a_yes_alone_after_a_restart_first_shows_the_block_it_would_start(tmp_path):
     """No answer of this process quoted the derived block: the yes alone shows its terms first, and starts nothing."""
-    from hpc_bridge.resources import CORES
-
-    app, bid = await _restarted(size_owed=False)
-    res = await server._run_batch(app, batch_id=bid, confirm_spend=True)
-    assert _blocks(app) == [] and res.phase == "needs_confirmation", (res.phase, res.notice, app.built)
+    w, bid = await _restarted(tmp_path, size_owed=False)
+    res = await server._run_batch(w.app, batch_id=bid, confirm_spend=True)
+    assert len(submitted(w)) == 1 and res.phase == "needs_confirmation", (res.phase, res.notice, asks(w))
     assert res.block is not None and res.block.cores_per_node == 9 and res.block.derived_from, res.block
-    await server._run_batch(app, batch_id=bid, confirm_spend=True)
-    assert app.built and app.built[-1][CORES] == 9, app.built
+    await server._run_batch(w.app, batch_id=bid, confirm_spend=True)
+    assert len(submitted(w)) == 2 and "--cpus-per-task=9" in asks(w), asks(w)
 
 
 # =====================================================================================================================

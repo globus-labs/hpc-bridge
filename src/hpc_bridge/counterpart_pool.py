@@ -33,7 +33,7 @@ import concurrent.futures
 import math
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal, cast
 
@@ -81,7 +81,6 @@ from .pool_backend import (
     Room,
     RowRef,
     Sent,
-    Verdict,
     Wait,
 )
 
@@ -172,10 +171,8 @@ class CounterpartPoolBackend(PoolBackend):
 
     name: ClassVar[str] = "counterpart"
     starter: ClassVar[str] = "blocks"
-    proves_end: ClassVar[bool] = True
+    own_jobs: ClassVar[bool] = True
     SEND_GRACE_S: ClassVar[float] = 0.0
-    tied_to_endpoint: ClassVar[bool] = False
-    meters_blocks: ClassVar[bool] = True
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
@@ -592,15 +589,12 @@ class CounterpartPoolBackend(PoolBackend):
         return Recovered({k: Answer(key=k, unstarted=[int(t["idx"]) for t in rows])
                           for k, rows in self._not_here(led, q.id).items()}, complete=True)
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
         if rec["facility"] == facility_key(app):
             led = ledger_of(app)
             self._adopt(led, str(rec["id"]))
             tasks = self._rounds(app, rec) + self._chores(app, led, rec)
             await self._join(tasks, WAIT_S)
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     def _chores(self, app: AppCtx, led: Ledger, rec: Record) -> list[asyncio.Task[None] | None]:
         """What the pool's blocks need done now, beside their chunks."""
@@ -793,9 +787,9 @@ class CounterpartPoolBackend(PoolBackend):
 
     def _rows_waited(self, led: Ledger, rec: Record, row: Record) -> bool:
         """Do rows still wait that waited already when this block was submitted?"""
-        now = led.campaign(str(rec["id"]))
+        now, due = led.campaign(str(rec["id"])), led.due(str(rec["id"]))
         return now is not None and now["state"] == "open" and any(
-            float(b["created_at"]) <= float(row["created_at"]) and led.counts(str(b["id"])).get("backlog")
+            float(b["created_at"]) <= float(row["created_at"]) and b["id"] in due
             for b in led.campaign_batches(str(rec["id"])))
 
     def _streak(self, led: Ledger, rec: Record) -> tuple[list[str], list[Record]]:
@@ -922,7 +916,7 @@ class CounterpartPoolBackend(PoolBackend):
     def _wants_a_block(self, led: Ledger, rec: Record, live: Sequence[Record]) -> bool:
         if len(live) >= int(rec["max_blocks"]) or not self._walltime(rec) or self.signed_out is not None:
             return False
-        waiting = led.campaign_counts(str(rec["id"])).get("backlog", 0)
+        waiting = sum(led.due(str(rec["id"])).values())
         coming = [r for r in live if not r.get("lead_agent") and not r.get("cancel_requested")
                   and not r.get("came_to_nothing")]
         slots = sum(free for _r, free in self._open_blocks(led, rec)) + _workers(rec) * len(coming)
@@ -1128,9 +1122,6 @@ class CounterpartPoolBackend(PoolBackend):
 
     def _answered(self) -> dict[str, Answer]:
         return {key: c.handle.result() for key, c in self.out.items() if c.handle.done()}
-
-    def spared(self, rec: Record) -> tuple[str | None, int | None]:
-        return None, None
 
     def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
         return False

@@ -42,7 +42,6 @@ from hpc_bridge import (
     login,
     mep_pool,
     node_install,
-    pool_tasks,
     server,
     stewards,
     warmth,
@@ -950,7 +949,7 @@ async def test_a_campaigns_stewards_are_read_by_its_own_server_at_most_every_ten
     await live._read_stewards(w.app, camp)
     await live._read_stewards(w.app, camp)
     assert hub.reads == [m]
-    live.steward_read -= pool_tasks.STEWARD_READ_EVERY_S
+    live.steward_read -= mep_pool.STEWARD_READ_EVERY_S
     await live._read_stewards(w.app, camp)
     assert hub.reads == [m, m]
     w.app.stewards = False
@@ -993,7 +992,7 @@ async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its
     took = time.monotonic() - t0
     box = led.steward_box("campaign", camp["id"])
     assert box["read_at"] is not None and box["read_error"] is None   # (at 1 s it could never succeed: review P1)
-    assert took <= pool_tasks.STEWARD_READ_S + 0.5                    # what a tick spends on it, at most
+    assert took <= mep_pool.STEWARD_READ_S + 0.5                    # what a tick spends on it, at most
 
 
 def test_the_install_prunes_what_block_stewards_leave():

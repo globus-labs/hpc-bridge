@@ -254,4 +254,4 @@ def account(key: str, rows: Sequence[RowRef], text: str, files: ChunkFiles | Non
     error = ("it was killed on its node, whose block ran on" if outlived else "its block ended before it did"
              ) + ": it started, and left no exit code"
     return Answer(key=key, reports=list(reports.values()), unstarted=sorted(unstarted), near_end=near,
-                  error=error if cut_off else None)
+                  error=error if cut_off else None, lost=cut_off, outlived=cut_off and outlived)

@@ -669,6 +669,7 @@ async def test_a_queued_block_says_its_job_its_state_and_why_from_the_first_answ
                await bring_up._ensure_endpoint_up(w.app)):
         assert (st.status, st.block_state, st.block_job_id) == ("provisioning", "provisioning", native), st
         assert native in st.notice and "queued" in st.notice and reason in st.notice, st.notice
+        assert st._waits and "ensure_endpoint_up(wait_s=60) waits for it in one call." in st.notice, st.notice
 
 
 @pytest.mark.slow
@@ -737,8 +738,9 @@ async def test_a_running_block_that_is_not_heard_of_is_said_and_not_waited_for(w
     native = await _unheard(w)
     st = await bring_up._ensure_endpoint_up(w.app)
     cold = w.app.shapes["compute"].block.driver.cold()
-    assert (st.status, st.block_job_id, cold.stuck) == ("provisioning", native, True), st
+    assert (st.status, st.block_job_id, cold.stuck, st._waits) == ("provisioning", native, True, False), st
     assert counterpart_driver.UNREACHED in st.notice and "stop_endpoint" in st.notice, st
+    assert "waits for it in one call" not in st.notice, st.notice
     w.exchange.start(w, hosts=HOSTS[:1], native=native)          # it was only late
     assert (await bring_up._ensure_endpoint_up(w.app)).status == "up"
 
@@ -2461,6 +2463,26 @@ async def test_a_result_the_block_s_end_cut_says_so_after_it(w, tmp_path):
     assert (got.phase, got.exit_code) == ("complete", 143), got
     said = "walltime" if w.kind == "slurm" else "ended"     # PBS does not say what ended a job
     assert said in (got.notice or "") and "block" in got.notice, got
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("read", ["while its block goes on", "after its block's end"])
+async def test_a_pipeline_whose_reader_stopped_early_is_not_said_to_be_cut(w, tmp_path, read):
+    """Under `pipefail` it ends with 141, and nothing is wrong. So does a command whose block ended the reader of its
+    output: once the block is over nothing tells the two apart, and both are named."""
+    await _up(w)
+    mark, does = tmp_path / "mark", "set -o pipefail; seq 100000 | head -1"
+    if read == "while its block goes on":
+        out = await _sh(w, does)
+        assert (out.phase, out.exit_code, out.notice) == ("complete", 141, None), out
+        return
+    tid = await _dead_with_a_command(w, f"touch {mark}; sleep 0.3; {does}", until=mark)
+    await asyncio.sleep(0.6)           # (it ended before its block did)
+    w.sched.set(_row(w)["native_id"], state="TIMEOUT")
+    got = await _polled(w, tid)
+    assert (got.phase, got.exit_code) == ("complete", 141), got
+    assert "a pipeline whose reader stopped early" in (got.notice or ""), got
+    assert "was ended by a signal" not in got.notice, got
 
 
 @pytest.mark.slow

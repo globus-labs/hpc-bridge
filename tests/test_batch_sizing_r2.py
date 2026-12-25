@@ -18,8 +18,7 @@ import pytest
 
 from hpc_bridge import pool_backend, row_engine
 from tests.support.runners import _Res
-from tests.support.sessions import _login_through
-from tests.test_batch_phase1 import _login_fake, _owner, _row_of
+from tests.test_batch_phase1 import _owner, _row_of
 from tests.test_batch_sizing import (
     _app_with,
     _canary,
@@ -74,7 +73,7 @@ def _lock_dir_result(cmd: str, err: str) -> _Res:
 
 # ==== 1. a pause never overwrites needs_sizing; the size still owed is the ledger's ===================================
 
-async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_size(monkeypatch):
+async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_size():
     """A row was killed at the DEFAULT memory: the batch is needs_sizing (the size is the user's to give), its other
     rows still out. The block is then reaped; the fix round added needs_sizing to PAUSABLE_STATES, so the reap's pause
     overwrites needs_sizing with needs_confirmation. The user's yes (confirm_spend=True, no size) then resumes
@@ -82,8 +81,6 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
     good), the 'never killing row after row on a default' ruling broken."""
     from hpc_bridge import server, work_queue
 
-    cmds: list[str] = []
-    _login_through(monkeypatch, _login_fake(cmds, sacct="CANCELLED"))
     app, _rt, runner = _app_with(_measure(cpus=4, workers=5, mem_limit_mb=4000, idle_mb=500))
     out = await _run(app, n=8)                                  # defaulted: 1 CPU, the block's share of memory
     bid = out.batch_id
@@ -92,12 +89,10 @@ async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_
                                      peak_rss_kb=900 * 1024, nproc=1, cpus="0"))
     await work_queue.tick(app, bid)
     assert app.ledger.batch(bid)["state"] == "needs_sizing"
-    # the block is reaped under rows 1-3 (sacct: CANCELLED), found by the batch's own evidence pass
-    run = app.batches[bid]
-    for s in run.sent.values():
-        s.note.job = "13"
-    run.backend.block_job = "13"
-    app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (bid,))
+    # the block is reaped under rows 1-3: they reached another one, whose guard refused them
+    for i in (1, 2, 3):
+        guard = app.batches[bid].sent[f"{i}.1"].note.guard
+        runner.futures[i].finish(_Res(86, "", f"HPCB_WRONG_BLOCK {guard.nonce} 999\n"))
     await work_queue.tick(app, bid)
     b = app.ledger.batch(bid)
     assert "reaped" in (b["pause_reason"] or ""), b["pause_reason"]

@@ -7,15 +7,14 @@
    transaction.
 4. The worst case bounds a pool whose busy blocks drain and restart, each charged a queue's minimum (a simulation of
    block cycling, not the formula restated); on PBS (no --deadline) one more block after the deadline.
-5. stop_endpoint(campaigns="keep") still stops the session's own block when a campaign has no user endpoint yet.
 6. A campaign is resumed only on its own endpoint: bound elsewhere, refused by name, nothing sent anywhere.
 7. Task ids the SDK sets late are recorded; after a restart a resume reconciles the dead server's chunks (by id, and by
    the task group for one whose id was never recorded) and admits again; a drain can reach `down`.
-8. An abort is `down` only once the manager's log shows the pool's user endpoint exit (or none ever started), nothing
-   of it is listed, and the last send is at least 60 s old.
 9. A yes with no proposal before it asks (phase 2a's rule).
 Nits: a resume never takes a live session's envelope; a duplicate result holds its slot (submit_unknown); at_deadline
 "abort" acts from the background loop.
+
+`world` is a personal route, `mep` a facility's own endpoint (tests/test_campaign_phase3a.py says which is for what).
 """
 from __future__ import annotations
 
@@ -26,25 +25,14 @@ import random
 import shutil
 import time
 import uuid
-from pathlib import Path
 
 import pytest
 
+from tests.fakes import MEP_UUID
+from tests.support.facility_pool import _BlockRunner, _new_app, _pool_runners, _rows, _sent, facility_world
+from tests.support.facility_pool import _opened as mep_opened
 from tests.support.runners import _PendingFuture, _Res
-from tests.test_campaign_phase3a import (
-    EID,
-    POOL,
-    _BlockRunner,
-    _job,
-    _new_app,
-    _open,
-    _opened,
-    _pool_runners,
-    _rows,
-    _sent,
-    _uep,
-    _world,
-)
+from tests.test_campaign_phase3a import POOL, _blocks_asked, _open, _opened, _world
 
 _BASH = shutil.which("bash")
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
@@ -55,6 +43,11 @@ def world(tmp_path):
     return _world(tmp_path)
 
 
+@pytest.fixture
+def mep(tmp_path):
+    return facility_world(tmp_path)
+
+
 # ---- 1. an envelope's cancel reaches its campaigns -------------------------------------------------------------------
 
 @pytest.mark.slow
@@ -63,46 +56,42 @@ async def test_an_envelope_abort_aborts_its_campaigns_and_never_says_nothing_can
 
     c = (await _opened(world.app)).campaign
     await _rows(world.app, c.campaign_id, 10)
-    uep, proc = _uep(world.home, c.token)
-    job = _job(world.sched, world.home, uep)
+    job, = await _blocks_asked(world)
+    world.sched.set(job, state="RUNNING", reason="None")
     world.sched.knob(cancel_lag=50)
-    try:
-        res = await server._cancel(world.app, c.envelope_id, "abort")
-        assert res.status == "draining" and c.campaign_id in (res.notice or ""), res
-        assert "Nothing of it can bill now" not in (res.notice or "")
-        st = await server._status(world.app, c.campaign_id)
-        assert st.campaign.state in ("aborting", "closed"), st
-        sent = _sent(world)
-        more = await _rows(world.app, c.campaign_id, 4)
-        assert more.phase in ("refused", "needs_confirmation") and _sent(world) == sent, more
-        assert world.sched.job(job)["state"] == "CANCELLED"
-    finally:
-        proc.kill()
+    res = await server._cancel(world.app, c.envelope_id, "abort")
+    assert res.status == "draining" and c.campaign_id in (res.notice or ""), res
+    assert "Nothing of it can bill now" not in (res.notice or "")
+    st = await server._status(world.app, c.campaign_id)
+    assert st.campaign.state in ("aborting", "closed"), st
+    more = await _rows(world.app, c.campaign_id, 4)
+    assert more.phase in ("refused", "needs_confirmation") and list(world.sched.jobs()) == [job], more
+    assert world.sched.calls("scancel"), "the block's job was never ended"
 
 
-async def test_an_envelope_drain_pauses_its_campaigns(world):
+async def test_an_envelope_drain_pauses_its_campaigns(mep):
     from hpc_bridge import server
 
-    c = (await _opened(world.app)).campaign
-    await _rows(world.app, c.campaign_id, 10)
-    res = await server._cancel(world.app, c.envelope_id, "drain")
+    c = (await mep_opened(mep.app)).campaign
+    await _rows(mep.app, c.campaign_id, 10)
+    res = await server._cancel(mep.app, c.envelope_id, "drain")
     assert res.status == "draining" and c.campaign_id in (res.notice or ""), res
-    st = await server._status(world.app, c.campaign_id)
+    st = await server._status(mep.app, c.campaign_id)
     assert st.campaign.state == "paused", st
 
 
 @pytest.mark.slow
-async def test_admission_refuses_while_the_envelope_is_not_open(world):
+async def test_admission_refuses_while_the_envelope_is_not_open(mep):
     from hpc_bridge import server
 
-    c = (await _opened(world.app)).campaign
-    b = await _rows(world.app, c.campaign_id, 10)
-    world.app.ledger.update_envelope(c.envelope_id, state="draining")
-    runner = _pool_runners(world, c.token)[0]
-    runner.run_queued(world)
-    sent = _sent(world)
-    await server._status(world.app, b.batch_id)
-    assert _sent(world) == sent
+    c = (await mep_opened(mep.app)).campaign
+    b = await _rows(mep.app, c.campaign_id, 10)
+    mep.app.ledger.update_envelope(c.envelope_id, state="draining")
+    runner = _pool_runners(mep, c.token)[0]
+    runner.run_queued(mep)
+    sent = _sent(mep)
+    await server._status(mep.app, b.batch_id)
+    assert _sent(mep) == sent
 
 
 # ---- 2 and 9. a yes opens only at a figure an answer showed -----------------------------------------------------------
@@ -222,52 +211,33 @@ async def test_the_terms_count_the_drain_cycle(tmp_path):
     _ = work_queue
 
 
-# ---- 5. keep never leaves the session's block billing --------------------------------------------------------------------
-
-async def test_keep_still_stops_the_sessions_block_when_a_campaign_has_no_user_endpoint(world):
-    from hpc_bridge import server, warmth
-
-    rt = warmth._shape_runtime(world.app, "compute")
-    rt.spend_confirmed = True
-    rt.user_endpoint_config["hpcb_block"] = 777
-    c = (await _opened(world.app)).campaign         # open, no rows: no user endpoint of its own yet
-    sess_uep, sproc = _uep(world.home, 777)
-    sess_job = _job(world.sched, world.home, sess_uep)
-    try:
-        st = await server._stop_endpoint(world.app, campaigns="keep")
-        assert world.sched.job(sess_job)["state"] == "CANCELLED", (st.status, st.notice)
-        assert c.campaign_id in (st.notice or "") and st.status == "draining", st
-    finally:
-        sproc.kill()
-
-
 # ---- 6. a resume runs only on the campaign's own endpoint ------------------------------------------------------------------
 
-async def test_a_resume_bound_to_another_endpoint_is_refused_and_sends_nothing(world):
+async def test_a_resume_bound_to_another_endpoint_is_refused_and_sends_nothing(mep):
     from hpc_bridge import server
 
-    c = (await _opened(world.app)).campaign
-    b = await _rows(world.app, c.campaign_id, 30)
-    await server._cancel(world.app, c.campaign_id, "drain")
-    for r in _pool_runners(world, c.token):
-        r.run_queued(world)
-    await server._status(world.app, b.batch_id)
-    w2 = _new_app(world)
+    c = (await mep_opened(mep.app)).campaign
+    b = await _rows(mep.app, c.campaign_id, 30)
+    await server._cancel(mep.app, c.campaign_id, "drain")
+    for r in _pool_runners(mep, c.token):
+        r.run_queued(mep)
+    await server._status(mep.app, b.batch_id)
+    w2 = _new_app(mep)
     w2.app.state.endpoint_id = "11111111-2222-4333-8444-555555555555"
-    n0, sent = len(world.compute), _sent(world)
+    n0, sent = len(mep.compute), _sent(mep)
     yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
-    assert yes.phase == "refused" and EID in (yes.notice or ""), yes
-    assert all(r.endpoint_id == EID for r in world.compute[n0:]) and _sent(world) == sent
+    assert yes.phase == "refused" and MEP_UUID in (yes.notice or ""), yes
+    assert all(r.endpoint_id == MEP_UUID for r in mep.compute[n0:]) and _sent(mep) == sent
 
 
-def test_the_pools_runner_is_built_for_its_own_endpoint(world):
-    from hpc_bridge import pool_tasks
+def test_the_pools_runner_is_built_for_its_own_endpoint(mep):
+    from hpc_bridge import mep_pool
 
-    camp = {"id": "camp-000000000001", "endpoint_id": EID, "uec": json.dumps({"compute": True, "hpcb_block": 5}),
+    camp = {"id": "camp-000000000001", "endpoint_id": MEP_UUID, "uec": json.dumps({"hpcb_pool": 5}),
             "task_walltime_s": 60.0, "uec_hash": "x"}
-    world.app.state.endpoint_id = "11111111-2222-4333-8444-555555555555"
-    r = pool_tasks.runner_for(world.app, camp)
-    assert r.endpoint_id == EID
+    mep.app.state.endpoint_id = "11111111-2222-4333-8444-555555555555"
+    r = mep_pool.runner_for(mep.app, camp)
+    assert r.endpoint_id == MEP_UUID
 
 
 # ---- 7. late task ids, and the restart's reconciliation ------------------------------------------------------------------
@@ -319,95 +289,83 @@ class _LateRunner(_BlockRunner):
 _SERVICE: dict[str, object] = {}   # every result the service holds, by task id (shared by every client)
 
 
-def _late(world):
-    base = world.app.runner_factory
-
-    def factory(eid, user_endpoint_config=None, **kw):
-        uec = dict(user_endpoint_config or {})
-        if not uec.get("compute"):
-            return base(eid, user_endpoint_config=uec, **kw)
+def _late(w):
+    def factory(eid, user_endpoint_config=None, **_kw):
         r = _LateRunner()
-        r.endpoint_id, r.user_endpoint_config = eid, uec
-        world.compute.append(r)
+        r.endpoint_id, r.user_endpoint_config = eid, dict(user_endpoint_config or {})
+        w.compute.append(r)
         return r
 
-    world.app.runner_factory = factory
-    return world
+    w.app.runner_factory = factory
+    return w
 
 
-async def test_task_ids_set_late_are_recorded(world):
+async def test_task_ids_set_late_are_recorded(mep):
     from hpc_bridge import server
 
-    _late(world)
-    c = (await _opened(world.app)).campaign
-    b = await _rows(world.app, c.campaign_id, 10)
-    led = world.app.ledger
+    _late(mep)
+    c = (await mep_opened(mep.app)).campaign
+    b = await _rows(mep.app, c.campaign_id, 10)
+    led = mep.app.ledger
     assert all(not t.get("task_id") for t in led.campaign_holding(c.campaign_id))
-    _pool_runners(world, c.token)[0].flush()
-    await server._status(world.app, b.batch_id)
+    _pool_runners(mep, c.token)[0].flush()
+    await server._status(mep.app, b.batch_id)
     assert all(t.get("task_id") for t in led.campaign_holding(c.campaign_id))
 
 
-async def test_a_resume_after_a_restart_reconciles_the_dead_servers_chunks_and_admits(world):
+async def test_a_resume_after_a_restart_reconciles_the_dead_servers_chunks_and_admits(mep):
     from hpc_bridge import server
 
-    _late(world)
-    c = (await _opened(world.app)).campaign
-    b = await _rows(world.app, c.campaign_id, 10)
-    first = _pool_runners(world, c.token)[0]
+    _late(mep)
+    c = (await mep_opened(mep.app)).campaign
+    b = await _rows(mep.app, c.campaign_id, 10)
+    first = _pool_runners(mep, c.token)[0]
     first.flush()
-    await server._status(world.app, b.batch_id)                  # the ids are on the record
-    first.run_queued(world)                                       # the chunks ran; the server died before collecting
-    w2 = _late(_new_app(world))
-    sent = _sent(world)
+    await server._status(mep.app, b.batch_id)                  # the ids are on the record
+    first.run_queued(mep)                                       # the chunks ran; the server died before collecting
+    w2 = _late(_new_app(mep))
+    sent = _sent(mep)
     yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
     assert yes.phase == "open", yes
     st = await server._status(w2.app, b.batch_id)
-    assert st.counts.done == 2 and _sent(world) > sent, st
+    assert st.counts.done == 2 and _sent(mep) > sent, st
 
 
-async def test_a_dead_servers_chunk_whose_id_was_never_recorded_is_found_in_its_task_group(world):
+async def test_a_dead_servers_chunk_whose_id_was_never_recorded_is_found_in_its_task_group(mep):
     from hpc_bridge import server
 
-    _late(world)
-    c = (await _opened(world.app)).campaign
-    b = await _rows(world.app, c.campaign_id, 10)
-    first = _pool_runners(world, c.token)[0]
-    first.run_queued(world)          # ids set and the chunks ran, but no pass of the first server saw the ids
-    w2 = _late(_new_app(world))
-    sent = _sent(world)
+    _late(mep)
+    c = (await mep_opened(mep.app)).campaign
+    b = await _rows(mep.app, c.campaign_id, 10)
+    first = _pool_runners(mep, c.token)[0]
+    first.run_queued(mep)          # ids set and the chunks ran, but no pass of the first server saw the ids
+    w2 = _late(_new_app(mep))
+    sent = _sent(mep)
     yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
     assert yes.phase == "open", yes
     st = await server._status(w2.app, b.batch_id)
-    assert st.counts.done == 2 and _sent(world) > sent, st
+    assert st.counts.done == 2 and _sent(mep) > sent, st
 
 
-async def test_a_drain_reaches_down_after_a_restart(world):
+async def test_a_drain_after_a_restart_collects_and_closes_at_the_deadline(mep, monkeypatch):
+    """Nothing can read a facility endpoint's blocks: it is drained, with nothing out, until its deadline."""
     from hpc_bridge import server
 
-    _late(world)
-    c = (await _opened(world.app)).campaign
-    await _rows(world.app, c.campaign_id, 2)
-    first = _pool_runners(world, c.token)[0]
+    _late(mep)
+    c = (await mep_opened(mep.app)).campaign
+    await _rows(mep.app, c.campaign_id, 2)
+    first = _pool_runners(mep, c.token)[0]
     first.flush()
-    await server._status(world.app, c.campaign_id)
-    first.run_queued(world)
-    w2 = _late(_new_app(world))
+    await server._status(mep.app, c.campaign_id)
+    first.run_queued(mep)
+    w2 = _late(_new_app(mep))
     await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
     d = await server._cancel(w2.app, c.campaign_id, "drain")
-    assert d.status == "down", d
-
-
-# ---- 8. an abort's `down` needs the exit in the manager's log and an old last send -----------------------------------
-
-def _manager(home: Path, uep: str, *, exited: bool) -> None:
-    m = home / ".globus_compute" / "hpc-bridge-fakehpc"
-    m.mkdir(parents=True, exist_ok=True)
-    (m / "endpoint.json").write_text(json.dumps({"endpoint_id": EID}))
-    lines = [f"2026-12-01 10:00:00 INFO Creating new user endpoint (pid: 41) [uep.{EID}.{uep}]"]
-    if exited:
-        lines.append(f"2026-12-01 10:05:00 INFO Command terminated by signal: 15 (41) [uep.{EID}.{uep}]")
-    (m / "endpoint.log").write_text("\n".join(lines) + "\n")
+    assert d.status == "draining" and d.in_flight == 0, d
+    assert w2.app.ledger.campaign_counts(c.campaign_id).get("done") == 2
+    _later(monkeypatch, 25 * 3600)
+    st = await server._status(w2.app, c.campaign_id)
+    assert st.phase == st.campaign.state == "closed", st
 
 
 def _later(monkeypatch, seconds: float) -> None:
@@ -416,63 +374,6 @@ def _later(monkeypatch, seconds: float) -> None:
     real = time.time
     for clock in (work_queue, pool_terms):   # the queue's own, and what the pools' backends read
         monkeypatch.setattr(clock, "_now", lambda: real() + seconds)
-
-
-async def test_an_idled_out_user_endpoint_and_a_send_just_now_is_not_down(world):
-    from hpc_bridge import server
-
-    c = (await _opened(world.app)).campaign
-    await _rows(world.app, c.campaign_id, 10)
-    uep, proc = _uep(world.home, c.token)
-    proc.kill()
-    proc.wait()
-    _manager(world.home, uep, exited=True)
-    res = await server._cancel(world.app, c.campaign_id, "abort")
-    assert res.status == "draining", res
-
-
-async def test_the_exit_logged_and_the_last_send_old_is_down(world, monkeypatch):
-    from hpc_bridge import server
-
-    c = (await _opened(world.app)).campaign
-    await _rows(world.app, c.campaign_id, 10)
-    uep, proc = _uep(world.home, c.token)
-    proc.kill()
-    proc.wait()
-    _manager(world.home, uep, exited=True)
-    first = await server._cancel(world.app, c.campaign_id, "abort")
-    assert first.status == "draining", first
-    _later(monkeypatch, 61)
-    again = await server._cancel(world.app, c.campaign_id, "abort")
-    assert again.status == "down", again
-
-
-async def test_a_gone_process_without_its_exit_in_the_managers_log_is_not_down(world, monkeypatch):
-    from hpc_bridge import server
-
-    c = (await _opened(world.app)).campaign
-    await _rows(world.app, c.campaign_id, 10)
-    uep, proc = _uep(world.home, c.token)
-    proc.kill()
-    proc.wait()
-    _manager(world.home, uep, exited=False)
-    await server._cancel(world.app, c.campaign_id, "abort")
-    _later(monkeypatch, 61)
-    again = await server._cancel(world.app, c.campaign_id, "abort")
-    assert again.status == "draining", again
-
-
-async def test_no_user_endpoint_ever_is_down_only_after_the_grace(world, monkeypatch):
-    from hpc_bridge import server
-
-    c = (await _opened(world.app)).campaign
-    await _rows(world.app, c.campaign_id, 10)
-    first = await server._cancel(world.app, c.campaign_id, "abort")
-    assert first.status == "draining", first
-    _later(monkeypatch, 41)
-    assert (await server._cancel(world.app, c.campaign_id, "abort")).status == "draining"
-    _later(monkeypatch, 61)
-    assert (await server._cancel(world.app, c.campaign_id, "abort")).status == "down"
 
 
 # ---- nits -----------------------------------------------------------------------------------------------------------
@@ -489,17 +390,17 @@ async def test_a_resume_never_takes_a_live_sessions_envelope(world):
     assert w2.app.ledger.envelope(c.envelope_id)["approved_by"] == world.app.session_token
 
 
-async def test_a_duplicate_result_holds_its_slot_as_submit_unknown(world):
+async def test_a_duplicate_result_holds_its_slot_as_submit_unknown(mep):
     from hpc_bridge import server
 
-    c = (await _opened(world.app)).campaign
-    b = await _rows(world.app, c.campaign_id, 10)
-    runner = _pool_runners(world, c.token)[0]
-    t = world.app.ledger.campaign_holding(c.campaign_id)[0]
+    c = (await mep_opened(mep.app)).campaign
+    b = await _rows(mep.app, c.campaign_id, 10)
+    runner = _pool_runners(mep, c.token)[0]
+    t = mep.app.ledger.campaign_holding(c.campaign_id)[0]
     rep = {"index": t["idx"], "attempt": t["attempt"], "rc": 0, "duplicate": True}
     runner.futures[0].finish(_Res(0, f"HPCB_CHUNK {t['chunk']}\nHPCB_RESULT {json.dumps(rep)}\n", ""))
-    await server._status(world.app, b.batch_id)
-    row = world.app.ledger.task(b.batch_id, t["idx"])
+    await server._status(mep.app, b.batch_id)
+    row = mep.app.ledger.task(b.batch_id, t["idx"])
     assert row["state"] == "submit_unknown", row
 
 

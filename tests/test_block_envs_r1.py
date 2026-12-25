@@ -20,6 +20,8 @@ import pytest
 
 from hpc_bridge import row_engine, server
 from tests import test_block_envs as tbe
+from tests.support import node_block
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture, by name
 from tests.support.runners import _PendingFuture, _Res
 from tests.test_block_envs import (
     _BASH,
@@ -41,7 +43,7 @@ from tests.test_block_envs import (
     _writable,
 )
 
-pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
+pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash"), pytest.mark.usefixtures("node_jobs")]
 
 
 @pytest.fixture(autouse=True)
@@ -292,13 +294,10 @@ async def test_s9_a_refusal_collected_by_poll_task_is_not_a_completed_command(tm
     app = await _ssh(tmp_path)
     e = (await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})).env
     _purge(e.path)                                               # scratch purged
-    monkeypatch.setattr(tbe, "_is_build", lambda c: envs.BUILD_TAG in c or envs.REFUSED in c)
-    app.runners.hold_builds = True                               # this command outlives the sync-wait
-    out = await server._run_shell(app, "echo SLOWMARK", agent_call=True)
+    monkeypatch.setattr(envs, "GONE_RECHECK_S", 1)               # it looks again before it refuses: past the sync-wait
+    out = await server._run_shell(app, "echo SLOWMARK", agent_call=True, sync_wait=0.1)
     assert out.phase == "running" and out.task_id, out
-    app.runners.release()
-    app.runners.hold_builds = False
-    got = await server._poll_task(app, out.task_id)
+    got = await server._poll_task(app, out.task_id, wait=20)
     assert got.exit_code == envs.ENV_RC and "SLOWMARK" not in got.stdout, got   # it ran nothing
     assert got.phase != "complete", (got.phase, got.notice)
     assert len(_builds(app)) == 2, "the purged env was never rebuilt"
@@ -485,8 +484,8 @@ async def test_s14_a_jobs_own_built_env_says_it_too(tmp_path):
     from tests.test_batch_phase2a import _app, _submit
 
     sched = FakeSched(tmp_path / "sched", user="u")
-    tbe._install_uv(sched.bin)
     app = _app(tmp_path, sched)
+    tbe._install_uv(app.test_world.stubs)
     out = await _submit(app, command="true", env={"requirements": "-i https://mirror.example.org/simple\n" + REQS})
     said = out.notice or ""
     assert "The job's env" in said and "build code" in said and "mirror.example.org" in said, said   # the first answer
@@ -1018,8 +1017,8 @@ async def test_u5_a_recheck_never_blocks_commands(tmp_path):
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})
     app.runners.hold_builds = True                                        # the re-check is slow
-    app.shapes["compute"].spend_confirmed = False                         # a new block: its yes re-checks the env
-    st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
+    await node_block.ended(app.world)
+    st = await tbe._block_up(app)                                         # a new block: its yes re-checks the env
     assert st.env.state == "ready" and len(app.runners.held) == 1, st.env    # sent, and still ready
     out = await server._run_shell(app, "echo RAN", agent_call=True)
     assert out.phase == "complete" and "RAN" in out.stdout, out
