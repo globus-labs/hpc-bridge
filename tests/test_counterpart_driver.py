@@ -2471,6 +2471,26 @@ async def test_a_result_the_block_s_end_cut_says_so_after_it(w, tmp_path):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("read", ["while its block goes on", "after its block's end"])
+async def test_a_pipeline_whose_reader_stopped_early_is_not_said_to_be_cut(w, tmp_path, read):
+    """Under `pipefail` it ends with 141, and nothing is wrong. So does a command whose block ended the reader of its
+    output: once the block is over nothing tells the two apart, and both are named."""
+    await _up(w)
+    mark, does = tmp_path / "mark", "set -o pipefail; seq 100000 | head -1"
+    if read == "while its block goes on":
+        out = await _sh(w, does)
+        assert (out.phase, out.exit_code, out.notice) == ("complete", 141, None), out
+        return
+    tid = await _dead_with_a_command(w, f"touch {mark}; sleep 0.3; {does}", until=mark)
+    await asyncio.sleep(0.6)           # (it ended before its block did)
+    w.sched.set(_row(w)["native_id"], state="TIMEOUT")
+    got = await _polled(w, tid)
+    assert (got.phase, got.exit_code) == ("complete", 141), got
+    assert "a pipeline whose reader stopped early" in (got.notice or ""), got
+    assert "was ended by a signal" not in got.notice, got
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize("sig, rc", [("TERM", 143), ("HUP", 129)])
 @pytest.mark.parametrize("does", ["true; sleep 60", "until false; do sleep 0.05; done"])
 async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w, tmp_path, does, sig, rc):
@@ -2932,7 +2952,7 @@ async def test_a_row_that_finds_no_free_cpu_goes_back_and_runs_later(pbs, tmp_pa
     first, go = await _held(pbs, tmp_path, 1, up=False, cores=wide)
     (tmp_path / "second").mkdir()
     led = ledger_of(pbs.app)
-    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}))   # a row this ledger knows nothing of
+    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}, {}, None))   # a row this ledger knows nothing of
     second = await _batch(pbs, f"echo ran >> {tmp_path}/second/mark", 1, cores=1, concurrency=1)
     await _until(pbs, second.batch_id, lambda _got: int(led.task(second.batch_id, 0)["attempt"]) >= 3)
     assert not (tmp_path / "second" / "mark").exists()

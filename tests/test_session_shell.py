@@ -1,6 +1,9 @@
+import contextlib
 import os
 import shutil
+import signal
 import subprocess
+import time
 
 import pytest
 
@@ -545,3 +548,174 @@ def test_a_node_program_that_does_not_know_wrapped_runs_the_command_the_same(tmp
         t = n.act("run", {"session": "default", "command": script})["ticket"]
         got = n.act("poll", {"ticket": t, "wait_s": 30})
         assert got["rc"] == rc and got["tail"] == (out if out is not None else f"{root}/sessions/default/d\n1\n"), got
+
+
+# ---- a command a signal ended: the status its shell leaves in the session dir ----------------------------------------
+# The kernel, a scheduler or `timeout` ends a command's shell with a TERM or a HUP. The shell writes its status as it
+# goes, and that is read later where the service has no result any more (task_polls): a cut command never reads as 0.
+
+_ENDS = [("TERM", 143), ("HUP", 129)]
+
+
+class _Running:
+    """A wrapped command, started as a worker starts it, once it has made its mark ("MARK" in its text)."""
+
+    def __init__(self, command, root, **kw):
+        self.root, self.mark = root, root / "mark"
+        root.mkdir(exist_ok=True)
+        text = wrap(command.replace("MARK", str(self.mark)), Session("default", str(root)), result_key="k1")
+        self.err = root / "stderr"
+        with open(self.err, "w") as err:
+            self.proc = subprocess.Popen(["bash", "-c", kw.pop("within", lambda t: t)(text)], start_new_session=True,
+                                         text=True, **{"stdout": subprocess.DEVNULL, "stderr": err, **kw})
+        self.until(self.mark.exists)
+
+    @staticmethod
+    def until(so, within=20.0):
+        end = time.monotonic() + within
+        while not so():
+            assert time.monotonic() < end, "it never came"
+            time.sleep(0.01)
+
+    def send(self, sig, to="its shell"):
+        send = os.killpg if to == "its whole group" else os.kill
+        for _ in range(2 if to == "its shell, twice" else 1):
+            with contextlib.suppress(ProcessLookupError):   # (gone by the second one)
+                send(self.proc.pid, getattr(signal, f"SIG{sig}"))
+            time.sleep(0.02)
+
+    def ended(self):
+        """What its shell left as its status; None: nothing."""
+        try:
+            self.proc.wait(timeout=20)
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        rc = self.root / "sessions/default/results/k1/rc"
+        return rc.read_text().strip() if rc.exists() else None
+
+    def kept(self, name):
+        f = self.root / "sessions/default" / name
+        return f.read_text() if f.exists() else None
+
+
+@bash_only
+@pytest.mark.parametrize("to", ["its shell", "its shell, twice", "its whole group"])
+@pytest.mark.parametrize("sig, rc", _ENDS)
+@pytest.mark.parametrize("does", ["true; touch MARK; sleep 0.7; true", "touch MARK; until false; do sleep 0.05; done",
+                                  "sleep 5 & touch MARK; wait", "touch MARK; x=$(sleep 0.7)",
+                                  "trap 'echo tidied >&2' EXIT; touch MARK; sleep 0.7"])
+def test_a_command_a_signal_ended_leaves_the_signal_s_status(tmp_path, does, sig, rc, to):
+    """Not that of the last thing it had run, a 0 as a rule. And nothing of a cut command is kept in the session."""
+    r = _Running(f"cd /usr; export HB_CUT=1; {does}", tmp_path / "root")
+    r.send(sig, to)
+    assert r.ended() == str(rc)
+    assert (r.kept(".cwd"), r.kept(".env")) == (None, None)
+    assert ("tidied" in r.err.read_text()) == ("tidied" in does)     # its own EXIT trap ran all the same
+
+
+@bash_only
+@pytest.mark.parametrize("sig, rc", _ENDS)
+def test_a_child_that_ignores_the_signal_is_waited_for(tmp_path, sig, rc):
+    """bash runs a trap once the child in front has ended: the status is the signal's then too, and a KILL before that
+    leaves none at all."""
+    does = "bash -c 'trap \"\" TERM HUP; touch MARK; sleep 0.7'"
+    r = _Running(does, tmp_path / "one")
+    r.send(sig, "its whole group")
+    assert r.ended() == str(rc)
+    r = _Running(does, tmp_path / "two")
+    r.send(sig, "its whole group")
+    r.send("KILL", "its whole group")
+    assert r.ended() is None
+
+
+@bash_only
+def test_a_command_whose_output_nobody_reads_any_more_is_no_success(tmp_path):
+    """The signals of a block's end reach its processes one at a time: with the reader of its output ended first, the
+    shell dies of its next line (SIGPIPE), before its own TERM."""
+    r = _Running("touch MARK; while :; do echo line; sleep 0.01; done", tmp_path / "root", stdout=subprocess.PIPE)
+    r.proc.stdout.close()
+    assert r.ended() == "141"
+
+
+@bash_only
+@pytest.mark.parametrize("sig, rc", _ENDS)
+def test_a_cut_command_under_set_e_exits_with_the_signal_s_status_though_it_cannot_be_written(tmp_path, sig, rc):
+    """Its results directory is gone, so the write fails, and `set -e` would end the shell with that failure's 1."""
+    r = _Running('set -e; rm -r "${__hb_rcf%/rc}"; touch MARK; sleep 0.7; true', tmp_path / "root")
+    r.send(sig)
+    assert r.ended() is None and r.proc.returncode == rc
+
+
+@bash_only
+def test_a_trace_the_command_turned_on_shows_none_of_the_wrapper_s_own_traps(tmp_path):
+    r = subprocess.run(["bash", "-c", wrap("set -x; true", Session("default", str(tmp_path)), result_key="k1")],
+                       capture_output=True, text=True, timeout=30)
+    assert "+ true\n" in r.stderr and "+ exit 0\n" in r.stderr and "+ trap :" not in r.stderr, r.stderr
+
+
+@bash_only
+@pytest.mark.parametrize("to", ["its shell", "its shell, twice", "its whole group"])
+@pytest.mark.parametrize("sig", ["TERM", "HUP"])
+def test_a_command_that_had_ended_keeps_its_own_status_and_all_it_changed(tmp_path, sig, to):
+    """The signal comes as the wrapper saves the session's directory and variables."""
+    r = _Running("cd /usr; export HB_KEPT=1; compgen() { touch MARK; command sleep 0.5; builtin compgen \"$@\"; }; "
+                 "(exit 5)", tmp_path / "root")
+    r.send(sig, to)
+    assert r.ended() == "5"
+    assert r.kept(".cwd") == "/usr\n" and "export HB_KEPT=1\n" in r.kept(".env")
+
+
+@bash_only
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils' timeout")
+def test_a_command_cut_at_its_ceiling_leaves_no_zero(tmp_path):
+    from hpc_bridge import runner
+
+    r = _Running("true; touch MARK; sleep 30", tmp_path / "root", within=lambda text: runner._under_ceiling(text, 1))
+    assert r.ended() == "143" and r.proc.returncode == 124
+    assert runner.CEILING_CUT_MARKER in r.err.read_text()
+
+
+@bash_only
+@pytest.mark.parametrize("does, rc, says", [
+    ("trap 'echo mine' TERM; touch MARK; sleep 0.5; echo after; (exit 3)", "3", "mine\nafter\n"),
+    ("trap 'echo mine; exit 4' TERM; touch MARK; sleep 0.5; echo after", "4", "mine\n"),
+    ("trap '' TERM; touch MARK; sleep 0.5; echo after", "0", "after\n"),
+], ids=["runs on", "exits", "ignores"])
+def test_a_command_s_own_trap_stands(tmp_path, does, rc, says):
+    r = _Running(does, tmp_path / "root", stdout=subprocess.PIPE)
+    r.send("TERM")
+    assert (r.ended(), r.proc.stdout.read()) == (rc, says)
+
+
+@bash_only
+def test_a_signal_that_was_ignored_when_the_shell_began_stays_ignored(tmp_path):
+    """As under `nohup`."""
+    r = _Running("touch MARK; sleep 0.5; (exit 6)", tmp_path / "root",
+                 preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    r.send("HUP", "its whole group")
+    assert r.ended() == "6"
+
+
+@bash_only
+@pytest.mark.parametrize("command, rc, says", [
+    ("bash -c 'trap -p'", "0", ""),                                       # what it starts has none of the wrapper's
+    ("sleep 30 & sleep 0.3; kill $!; wait $!; echo $?", "0", "143\n"),
+    ("(sh -c 'kill -TERM $PPID'; echo no); echo $?", "0", "143\n"),        # a subshell is ended by its own signal
+    ("nohup sh -c 'kill -HUP $$; echo lives' 2>/dev/null", "0", "lives\n"),
+    ("while :; do echo y; done | head -1", "0", "y\n"),
+    ("set -e; false; echo no", "1", ""),
+    ("trap 'echo bye' EXIT; echo hi; (exit 7)", "7", "hi\nbye\n"),
+    ("trap 'echo bye' EXIT; exit 8", None, "bye\n"),                       # (it took the wrapper's place)
+    ("trap 'timeout 1 sleep 30; echo $?' EXIT", "0", "124\n"),             # what it starts can still be ended
+    ("set -C; exit 9", "9", ""),
+    ("kill -TERM $$; echo no", "143", ""),
+], ids=["a child's traps", "a child", "a subshell", "nohup", "a pipe", "set -e", "its EXIT trap",
+        "its EXIT trap and exit", "a bound in its EXIT trap", "noclobber", "itself"])
+def test_a_command_sees_the_shell_it_always_had(tmp_path, command, rc, says):
+    if "timeout" in command and shutil.which("timeout") is None:
+        pytest.skip("needs coreutils' timeout")
+    r = subprocess.run(["bash", "-c", wrap(command, Session("default", str(tmp_path)), result_key="k1")],
+                       capture_output=True, text=True, timeout=30)
+    left = tmp_path / "sessions/default/results/k1/rc"
+    assert (left.read_text().strip() if left.exists() else None, r.stdout) == (rc, says), r

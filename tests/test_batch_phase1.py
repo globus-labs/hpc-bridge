@@ -686,6 +686,42 @@ async def test_poll_task_by_uuid_falls_back_to_the_session_dir_once_rest_cannot_
     assert "session dir" in (got.notice or ""), got.notice
 
 
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize("command, rc, cut, said", [
+    ("(exit 0); touch MARK; sleep 1", 143, True, "ended by a signal"),
+    ("(exit 0); touch MARK; sleep 1", 129, True, "ended by a signal"),
+    ("touch MARK; set -o pipefail; seq 100000 | head -1", 141, False, "a pipeline whose reader stopped early"),
+    ("touch MARK; exit 5", 5, False, None)], ids=["a TERM", "a HUP", "a pipeline's own broken pipe", "neither"])
+async def test_poll_task_never_reads_a_command_its_block_cut_as_a_success(tmp_path, monkeypatch, command, rc, cut,
+                                                                          said):
+    """The block's end signals every process on it. The command's shell leaves the signal's exit code, not that of the
+    last thing it had run, and poll_task, which has only that to go by, says what such a code means. 141 is also what
+    `… | head -1` ends with under `pipefail`, with nothing wrong: it is not said to have been cut."""
+    from hpc_bridge import ledger_session, server, session_shell
+
+    root, mark = tmp_path / "root", tmp_path / "mark"
+    s = session_shell.Session("default", str(root))
+    text = session_shell.wrap(command.replace("MARK", str(mark)), s, result_key="k1")
+    proc = subprocess.Popen([_BASH, "-c", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    for _ in range(400):
+        if mark.exists():
+            break
+        time.sleep(0.05)
+    if cut:
+        os.killpg(proc.pid, rc - 128)
+    proc.wait(timeout=20)
+    _login_through(monkeypatch, _local_login(tmp_path))
+    app, _rt, _runner = await _batch_app()
+    tid = str(uuid.uuid4())
+    ledger_session.ledger_of(app).record_itask(tid, endpoint_id="fake-eid", shape="compute", session_id="default",
+                                               result_key="k1", state_dir=str(root), handle=None)
+    got = await server._poll_task(app, tid, 0)
+    assert (got.phase, got.exit_code) == ("complete", rc), got
+    whats = [w for w in ("ended by a signal", "a pipeline whose reader stopped early") if w in (got.notice or "")]
+    assert whats == ([said] if said else []), got.notice
+
+
 def test_ledger_schema_is_sqlite_wal(tmp_path, monkeypatch):
     """(The schema the checkpoint names.) Tables batch, task, retired, event; rows and the command are stored (a
     replay record needs them — unlike sent-checks, which never hold a command's text)."""

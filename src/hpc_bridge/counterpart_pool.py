@@ -793,9 +793,9 @@ class CounterpartPoolBackend(PoolBackend):
 
     def _rows_waited(self, led: Ledger, rec: Record, row: Record) -> bool:
         """Do rows still wait that waited already when this block was submitted?"""
-        now = led.campaign(str(rec["id"]))
+        now, due = led.campaign(str(rec["id"])), led.due(str(rec["id"]))
         return now is not None and now["state"] == "open" and any(
-            float(b["created_at"]) <= float(row["created_at"]) and led.counts(str(b["id"])).get("backlog")
+            float(b["created_at"]) <= float(row["created_at"]) and b["id"] in due
             for b in led.campaign_batches(str(rec["id"])))
 
     def _streak(self, led: Ledger, rec: Record) -> tuple[list[str], list[Record]]:
@@ -922,7 +922,7 @@ class CounterpartPoolBackend(PoolBackend):
     def _wants_a_block(self, led: Ledger, rec: Record, live: Sequence[Record]) -> bool:
         if len(live) >= int(rec["max_blocks"]) or not self._walltime(rec) or self.signed_out is not None:
             return False
-        waiting = led.campaign_counts(str(rec["id"])).get("backlog", 0)
+        waiting = sum(led.due(str(rec["id"])).values())
         coming = [r for r in live if not r.get("lead_agent") and not r.get("cancel_requested")
                   and not r.get("came_to_nothing")]
         slots = sum(free for _r, free in self._open_blocks(led, rec)) + _workers(rec) * len(coming)

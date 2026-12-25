@@ -364,6 +364,31 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **`run_batch` no longer answers `refused` once its rows are recorded.** Where another hpc-bridge process held the
+  ledger for more than 10 s just after the batch was recorded, the answer said that nothing was recorded and gave no
+  `batch_id`, though the rows were there to run: a caller that called again ran each row twice. The answer now always
+  carries the `batch_id`, says that the rows are recorded and how many tasks are out, and to follow them with
+  `status('batch-…')`; and the batch's background loop runs, so the rows go out. The same for rows sent into a
+  campaign, for a resume or a new size of a batch, and for a campaign just opened or resumed. A ledger too busy to
+  record the batch at all still answers that nothing was recorded.
+  - A row marked as sent when the ledger went busy, and never sent, goes back to the backlog at the next pass. It had
+    stayed `in_flight` until its walltime had passed.
+- **A row that keeps killing what runs it is given up.** A row of an `idempotent` batch that ended its worker or its
+  block each time (out of memory, say) was sent again for ever, a new billed block a time, and took the rows beside it
+  down with it. It is now sent again 3 times at most, or 2 where its block ran on after it was killed. Then it is
+  `lost`, and its evidence says how many times it was sent, that no try left an exit code, the last try's reason and
+  what to do: run it by itself with more memory, and look at its files. Its last try goes out after every other row and
+  by itself, on the session's block (whichever batch the other rows are of) or in its campaign, so the rows that only
+  stood beside it still end `done`, and the rest goes on to its end. Rows that wait for one say so, in `run_batch`'s
+  answer and in `status`, with how to stop waiting: `cancel('batch-…', 'abort')` on its batch ends it. A last try does
+  not wait for rows whose fate is unknown (their submit failed, or they are presumed lost), as nothing may ever settle
+  them. The count is in the ledger (new columns `task.lost_tries` and `last_try`), so a restart keeps it; a new size for
+  the batch starts it again. A row given back before it started is not counted.
+  - Rows whose task keeps failing as a whole (its submit, its script or its result, with no worker that died) are given
+    up too: 3 more tries at most, after 30, 60 and 120 s, so that a short outage does not use them up. `status` says how
+    long they wait and the error; once they are `lost`, their evidence names the error and does not advise more memory.
+- **`status` of a campaign's batch says why its rows wait.** With none of its rows out, its `reason` was empty. It now
+  gives the reason: what keeps the campaign's blocks from taking rows, or which other batches hold its window.
 - **A batch's default share of a block's memory follows the block.** A batch nobody gave a memory takes its share of the
   block it starts on. After a server restart, or on the batch's next block, a reading a few MB lower paused it as
   `needs_sizing`. The share is now cut by the little that is missing, or taken anew where not one row fits. A memory the
@@ -391,6 +416,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   each in a session of its own, ran on after a stop had said `down`. It now tells its commands to end, kills what is
   left after 6 s, and then ends itself. In a swarm of several nodes on such a cluster this holds for the first node; on
   the others, commands still run until the dead-man time.
+- **A command cut by its block's end no longer reads as `complete`, exit code 0** (`session_shell.wrap`). A shell that a
+  signal ended left the exit code of the last thing it had run, mostly 0, and `poll_task` read that from the session's
+  directory once the service had no result. It now leaves 143 (TERM) or 129 (HUP), or 141 (PIPE: the reader of its
+  output was ended first), and `poll_task` says that a signal ended the command and that its output may be partial. Of a
+  141 it names both causes, since `... | head -1` ends with it under `pipefail` too, with nothing wrong. A command that
+  had ended by itself keeps its own exit code, and its directory and variables are saved, also where the signal comes
+  while they are being saved. One cost: a `kill $!` right after `( ... ) &`, with no command between the two, now misses
+  the subshell about one time in ten, and it runs to its end (on bash 4 it can miss a plain `sleep 60 &` too). With a
+  program run between the two (`/bin/true`) none is missed.
 - **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
   ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is

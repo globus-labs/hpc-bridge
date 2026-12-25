@@ -32,6 +32,7 @@ from .pool_backend import (
     Verdict,
     Wait,
 )
+from .runner import LOST_WORKER
 
 STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
 # …within this: a real read is a round trip, then a 1 s idle listen that says the mailbox is empty, and stewards.read
@@ -114,7 +115,8 @@ class PoolTasks(RowBackend):
                 self.old_runners.append(self.runner)
                 self.runner = None
             return None
-        return Answer(error=f"{type(exc).__name__}: {exc}")   # the endpoint's verdict on the whole task
+        text = f"{type(exc).__name__}: {exc}"   # the endpoint's verdict on the whole task
+        return Answer(error=text, lost=bool(LOST_WORKER.search(text)))
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
         pass

@@ -6,15 +6,28 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import governance, meter, row_engine
+from hpc_bridge.models import CampaignPool, EnvelopeRequest
+from hpc_bridge.pool_backend import Wait
 from tests.support.clocks import batch_clock
 from tests.support.job_pool import RATE, JobSite, job_site
-from tests.test_batch_phase1 import _batch_app, _ok_report, _sends, _start
+from tests.test_batch_phase1 import (
+    _add,
+    _batch_app,
+    _block_measure,
+    _ledger,
+    _ok_report,
+    _owner,
+    _row_of,
+    _sends,
+    _start,
+)
 from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
     EID,
     POOL,
@@ -164,12 +177,12 @@ async def test_a_campaigns_task_that_failed_is_not_waited_for(world, sent, exc):
 
 # ---- what came back is kept until it is on the record ----------------------------------------------------------------
 
-def _busy(monkeypatch, name: str):
-    """The ledger's `name` raises: it is locked by another process."""
+def _busy(monkeypatch, name: str, exc: type[BaseException] | None = None):
+    """The ledger's `name` raises: it is locked by another process (or `exc`: the call is dropped there)."""
     from hpc_bridge import ledger
 
     def locked(*_a, **_kw):
-        raise ledger.LedgerBusy("database is locked")
+        raise ledger.LedgerBusy("database is locked") if exc is None else exc
 
     monkeypatch.setattr(ledger.Ledger, name, locked)
 
@@ -498,8 +511,12 @@ async def test_a_campaign_whose_resume_is_cut_off_still_has_its_loop(world, monk
                 raise ledger.LedgerBusy("database is locked") if cut == "ledger busy" else asyncio.CancelledError
 
             m.setattr(work_queue, "_reconcile", stops)
-            with pytest.raises((ledger.LedgerBusy, asyncio.CancelledError)):
-                await work_queue._resume_campaign(app, c.campaign_id, confirm_spend=True)
+            if cut == "ledger busy":   # it is open on the record: said
+                out = await work_queue._resume_campaign(app, c.campaign_id, confirm_spend=True)
+                assert out.phase == "open", out
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await work_queue._resume_campaign(app, c.campaign_id, confirm_spend=True)
         assert app.ledger.campaign(c.campaign_id)["state"] == "open"
         loop = app.campaigns[c.campaign_id].loop
         assert loop is not None and not loop.done()
@@ -916,6 +933,311 @@ async def test_a_yes_does_not_reopen_a_campaigns_batch_whose_last_rows_just_came
     assert again.phase == "done" and world.app.ledger.batch(b.batch_id)["state"] == "done", again
 
 
+# ---- a call cut off after its record ---------------------------------------------------------------------------------
+
+def _tool(app):
+    """The tools as an agent calls them: a failure is an answer too."""
+    from hpc_bridge.core import Agent, ToolCall
+
+    return ToolCall(app, Agent())
+
+
+def _busy_after(monkeypatch, record: str, step: str, exc: type[BaseException] | None = None):
+    """The ledger takes `record`, and from then on its `step` raises (`_busy`)."""
+    from hpc_bridge import ledger
+
+    real = getattr(ledger.Ledger, record)
+
+    def recorded(*args, **kw):
+        out = real(*args, **kw)
+        _busy(monkeypatch, step, exc)
+        return out
+
+    monkeypatch.setattr(ledger.Ledger, record, recorded)
+
+
+async def _runs_to_its_end(app, runner, bid: str) -> list[int]:
+    """The batch's passes until it is over, each row out ending well: how often each row was sent."""
+    from hpc_bridge import work_queue
+
+    for _ in range(6):
+        for fut, script in zip(list(runner.futures), list(runner.commands), strict=True):
+            if not fut.done():
+                fut.finish(_ok_report(*_row_of(script)))
+        await work_queue.tick(app, bid)
+    assert app.ledger.batch(bid)["state"] == "done", app.ledger.counts(bid)
+    assert app.ledger.counts(bid).get("done") == sum(app.ledger.counts(bid).values()), app.ledger.counts(bid)
+    return [_sends(runner.commands, i) for i in range(sum(app.ledger.counts(bid).values()))]
+
+
+THREE = {"command": "echo {x}", "rows": [{"x": i} for i in range(3)], "task_walltime_s": 60.0}
+
+
+@pytest.mark.parametrize("step", ["add_block_seen", "reserve", "settle", "counts"])
+async def test_a_batch_on_the_record_is_never_answered_as_refused(monkeypatch, step):
+    """The rows are on the record, and the ledger is busy for one of the call's later steps. An answer that nothing was
+    recorded has the caller send them again, and every row runs twice."""
+    app, _rt, runner = await _batch_app(workers=4)
+    with monkeypatch.context() as m:
+        _busy_after(m, "add_batch", step)
+        out = await _tool(app).run_batch(**THREE)
+    [b] = app.ledger.batches()
+    assert out.batch_id == b["id"] and out.phase in ("admitting", "waiting"), out
+    assert (out.tasks, out.admitted) == (3, len(runner.commands)), out
+    assert "call it again" not in out.notice and f"status('{b['id']}'" in out.notice, out.notice
+    assert json.loads(b["blocks_seen"]) == ["101"]   # what a restart's presumption counts from
+    assert await _runs_to_its_end(app, runner, b["id"]) == [1, 1, 1]
+
+
+@pytest.mark.parametrize("step", ["unknown_holding", "batch"])
+async def test_rows_reserved_beside_another_batch_go_out_though_the_ledger_is_busy_next(monkeypatch, step):
+    """Two of the four find room beside the other batch, and the ledger is busy when the answer says who holds the
+    rest: the two were never sent, and are given back."""
+    app, _rt, runner = await _batch_app(workers=5)
+    a = (await _start(app, n=2)).batch_id
+    with monkeypatch.context() as m:
+        _busy_after(m, "reserve", step)
+        b = (await _tool(app).run_batch(**THREE)).batch_id
+    assert app.ledger.counts(b)["in_flight"] == 2 and not any(b in script for script in runner.commands)
+    await _on_one_block(app, {}, a, b)
+    assert set(_states(app, b).values()) == {"done"}
+    assert sum(b in script for script in runner.commands) == 3 and {t["attempt"] for t in app.ledger.tasks(b)} == {1}
+
+
+@pytest.mark.parametrize("step", ["reserve_chunk", "update_campaign", "set_task_ids", "counts"])
+async def test_a_campaigns_batch_on_the_record_is_never_answered_as_refused(world, monkeypatch, step):  # noqa: F811
+    from hpc_bridge import work_queue
+
+    app = world.app
+    c = (await _opened(app)).campaign
+    with monkeypatch.context() as m:
+        _busy_after(m, "add_batch", step)
+        out = await _tool(app).run_batch(**THREE, campaign_id=c.campaign_id)
+    [b] = app.ledger.batches()
+    assert out.batch_id == b["id"] and out.phase in ("admitting", "waiting"), out
+    assert (out.tasks, out.admitted) == (3, len(app.campaigns[c.campaign_id].sent)), out
+    assert "call it again" not in out.notice and f"status('{b['id']}'" in out.notice, out.notice
+    for _ in range(4):
+        await work_queue.tick(app, c.campaign_id)
+        for runner in _pool_runners(world, c.token):
+            runner.run_queued(world)
+    await work_queue.tick(app, c.campaign_id)
+    rows = app.ledger.tasks(b["id"])
+    assert [(r["state"], r["attempt"]) for r in rows] == [("done", 1)] * 3, rows
+
+
+async def test_a_batch_the_ledger_was_too_busy_to_record_is_refused(monkeypatch):
+    """Nothing is on the record then, and the answer says so: the same call again is right."""
+    app, _rt, runner = await _batch_app(workers=3)
+    with monkeypatch.context() as m:
+        _busy(m, "add_batch")
+        out = await _tool(app).run_batch(**THREE)
+    assert (out.phase, out.batch_id) == ("refused", None) and "LedgerBusy" in out.reason, out
+    assert not app.ledger.batches() and not runner.commands and not app.batches
+
+
+@pytest.mark.parametrize("cut", ["ledger busy", "call cancelled"])
+@pytest.mark.parametrize("kind", ["batch", "campaign"])
+async def test_a_batch_whose_call_is_cut_off_still_has_its_loop(world, monkeypatch, kind, cut):  # noqa: F811
+    """However the call that recorded the rows ends, the queue's loop runs, and admits them."""
+    from hpc_bridge import work_queue
+
+    app, into = world.app, {}
+    if kind == "batch":
+        app, _rt, _runner = await _batch_app(workers=4)
+    else:
+        into = {"campaign_id": (await _opened(app)).campaign.campaign_id}
+        app.campaigns[into["campaign_id"]].loop = None
+    app.batch_autoloop = True
+    monkeypatch.setattr(work_queue, "TICK_S", 0.05)
+    monkeypatch.setattr(work_queue, "IDLE_TICK_S", 0.05)
+    try:
+        with monkeypatch.context() as m:
+            step = "reserve" if kind == "batch" else "reserve_chunk"
+            if cut == "ledger busy":
+                _busy_after(m, "add_batch", step)
+                assert (await _tool(app).run_batch(**THREE, **into)).batch_id
+            else:
+                _busy_after(m, "add_batch", step, asyncio.CancelledError)
+                with pytest.raises(asyncio.CancelledError):
+                    await _tool(app).run_batch(**THREE, **into)
+        [b] = app.ledger.batches()
+        for _ in range(100):
+            if app.ledger.counts(b["id"])["in_flight"]:   # a campaign's first chunk may leave some for the next
+                break
+            await asyncio.sleep(0.05)
+        assert app.ledger.counts(b["id"])["in_flight"], app.ledger.counts(b["id"])
+    finally:
+        await app.reconciler.close()
+
+
+@pytest.mark.parametrize("then", ["goes on", "aborted"])
+async def test_a_batchs_row_reserved_and_never_sent_goes_back(monkeypatch, then):
+    """A pass reserves two rows, and the ledger is busy once the first is out. Nothing ever has the second, so no answer
+    comes for it: the next pass gives it back, to the backlog or as its batch ended meanwhile."""
+    from hpc_bridge import ledger, server, work_queue
+
+    app, _rt, runner = await _batch_app(workers=3)
+    bid = (await _start(app, n=4)).batch_id
+    q = app.batches[bid]
+    for i, fut in enumerate(runner.futures):
+        fut.finish(_ok_report(i))
+    work_queue._collect(app, q)
+    with monkeypatch.context() as m:
+        _busy_after(m, "reserve", "settle")
+        with pytest.raises(ledger.LedgerBusy):
+            work_queue._admit(app, q)
+    assert [_sends(runner.commands, i) for i in range(4)] == [1, 1, 1, 0]
+    assert [t["state"] for t in app.ledger.tasks(bid)] == ["done", "done", "in_flight", "in_flight"]
+    if then == "goes on":
+        assert await _runs_to_its_end(app, runner, bid) == [1, 1, 1, 1]
+        return
+    await server._cancel(app, bid, "abort")
+    await work_queue.tick(app, bid)
+    assert app.ledger.task(bid, 3)["state"] == "cancelled", app.ledger.counts(bid)
+    assert _sends(runner.commands, 3) == 0
+
+
+async def test_a_chunks_rows_reserved_and_never_sent_go_back(world, monkeypatch):  # noqa: F811
+    from hpc_bridge import ledger, work_queue
+
+    c, b = await _with_rows(world, 12)
+    led, [runner] = world.app.ledger, _pool_runners(world, c.token)
+    runner.run_queued(world)
+    q = world.app.campaigns[c.campaign_id]
+    work_queue._collect(world.app, q)
+    with monkeypatch.context() as m:
+        m.setattr(work_queue, "next_chunk", lambda *_a, **_kw: 3)
+        m.setattr(work_queue, "PASS_MAX_BYTES", 1)   # over what a pass may send: the chunk's last rows go back
+        _busy(m, "unsend")
+        with pytest.raises(ledger.LedgerBusy):
+            work_queue._admit(world.app, q)
+    assert not q.sent and led.counts(b.batch_id)["in_flight"] == 3
+    for _ in range(12):
+        await work_queue.tick(world.app, c.campaign_id)
+        runner.run_queued(world)
+    await work_queue.tick(world.app, c.campaign_id)
+    assert [(r["state"], r["attempt"]) for r in led.tasks(b.batch_id)] == [("done", 1)] * 12
+
+
+@pytest.mark.parametrize("cut", ["ledger busy", "call cancelled"])
+async def test_a_batchs_resume_on_the_record_is_answered_as_one(monkeypatch, cut):
+    """The batch is admitting on the record, and the call that resumed it is cut off before its rows go out: the answer
+    is the batch's, never that nothing was done, and its loop sends the rows."""
+    from hpc_bridge import server, work_queue
+
+    app, _rt, runner = await _batch_app(workers=3)
+    app.batch_autoloop = True
+    monkeypatch.setattr(work_queue, "IDLE_TICK_S", 0.05)
+    try:
+        bid = (await _start(app, n=6)).batch_id
+        await server._cancel(app, bid, "drain")
+        q = app.batches[bid]
+        q.loop.cancel()
+        q.loop = None
+        for i, fut in enumerate(runner.futures):
+            fut.finish(_ok_report(i))
+        with monkeypatch.context() as m:
+            if cut == "ledger busy":
+                _busy_after(m, "update_batch", "event")
+                out = await _tool(app).run_batch(batch_id=bid, confirm_spend=True)
+                assert (out.batch_id, out.phase) == (bid, "admitting"), out
+                assert "call it again" not in out.notice and f"status('{bid}'" in out.notice, out.notice
+            else:
+                _busy_after(m, "update_batch", "event", asyncio.CancelledError)
+                with pytest.raises(asyncio.CancelledError):
+                    await _tool(app).run_batch(batch_id=bid, confirm_spend=True)
+        assert app.ledger.batch(bid)["state"] == "admitting"
+        for _ in range(100):
+            if len(runner.commands) == 4:
+                break
+            await asyncio.sleep(0.05)
+        assert len(runner.commands) == 4, app.ledger.counts(bid)
+    finally:
+        await app.reconciler.close()
+
+
+async def test_a_batchs_new_size_on_the_record_is_said_though_its_resume_failed(monkeypatch):
+    from hpc_bridge import server
+
+    app, _rt, runner = await _batch_app(workers=3)
+    bid = (await _start(app, n=6)).batch_id
+    await server._cancel(app, bid, "drain")
+    with monkeypatch.context() as m:
+        _busy_after(m, "update_batch", "unretire")
+        out = await _tool(app).run_batch(batch_id=bid, cores=1, memory_gb=1.0, confirm_spend=True)
+    assert app.ledger.batch(bid)["memory_mb"] == 1024 and app.ledger.batch(bid)["state"] == "needs_confirmation"
+    assert (out.batch_id, out.phase) == (bid, "needs_confirmation") and "new size" in out.notice, out
+    with monkeypatch.context() as m:   # nothing on the record: refused, as the call before it
+        _busy(m, "unretire")
+        out = await _tool(app).run_batch(batch_id=bid, confirm_spend=True)
+    assert out.phase == "refused" and app.ledger.batch(bid)["state"] == "needs_confirmation", out
+    assert len(runner.commands) == 2
+
+
+@pytest.mark.parametrize("step", ["reserve_chunk", "counts"], ids=["its rows go out", "its answer is read"])
+async def test_a_campaigns_batch_resumed_on_the_record_is_answered_as_one(world, monkeypatch, step):  # noqa: F811
+    from hpc_bridge import server, work_queue
+
+    c, b = await _with_rows(world, 10)
+    [runner] = _pool_runners(world, c.token)
+    await server._cancel(world.app, b.batch_id, "drain")
+    runner.run_queued(world)
+    with monkeypatch.context() as m:
+        _busy_after(m, "update_batch", step)
+        out = await _tool(world.app).run_batch(batch_id=b.batch_id, confirm_spend=True)
+    assert out.batch_id == b.batch_id and out.phase in ("admitting", "waiting"), out
+    assert "call it again" not in out.notice and f"status('{b.batch_id}'" in out.notice, out.notice
+    await work_queue.tick(world.app, c.campaign_id)
+    assert world.app.ledger.counts(b.batch_id)["in_flight"]
+
+
+@pytest.mark.parametrize("step", ["campaign", "envelope"])
+async def test_a_campaign_on_the_record_is_answered_as_open(world, monkeypatch, step):  # noqa: F811
+    """Its worst case is held by its envelope: an answer that nothing was opened has the caller open it twice."""
+    app = world.app
+    offer = {"pool": CampaignPool(**POOL), "envelope": EnvelopeRequest(deadline_hours=24, cap=1000)}
+    assert (await _tool(app).open_campaign(**offer)).phase == "needs_confirmation"
+    with monkeypatch.context() as m:
+        _busy_after(m, "add_campaign", step)
+        out = await _tool(app).open_campaign(**offer, confirm_spend=True)
+    [camp] = app.ledger.campaigns()
+    assert out.phase == "open" and f"status('{camp['id']}'" in out.notice, out
+    assert "call it again" not in out.notice, out.notice
+    rows = await _rows(app, camp["id"], 3)
+    assert rows.phase == "admitting" and rows.admitted, rows
+
+
+@pytest.mark.parametrize("step", ["event", "campaign"])
+async def test_a_campaigns_resume_on_the_record_is_answered_as_one(world, monkeypatch, step):  # noqa: F811
+    from hpc_bridge import server, work_queue
+
+    c, b = await _with_rows(world, 10)
+    await server._cancel(world.app, c.campaign_id, "drain")
+    with monkeypatch.context() as m:
+        _busy_after(m, "update_campaign", step)
+        out = await _tool(world.app).open_campaign(campaign_id=c.campaign_id, confirm_spend=True)
+    assert world.app.ledger.campaign(c.campaign_id)["state"] == "open"
+    assert out.phase == "open" and f"status('{c.campaign_id}'" in out.notice, out
+    assert "call it again" not in out.notice and (out.campaign is None) == (step == "campaign"), out
+    [runner] = _pool_runners(world, c.token)
+    runner.run_queued(world)
+    await work_queue.tick(world.app, c.campaign_id)
+    assert world.app.ledger.counts(b.batch_id)["in_flight"]
+
+
+async def test_a_campaigns_resume_that_is_not_on_the_record_is_refused(world, monkeypatch):  # noqa: F811
+    from hpc_bridge import server
+
+    c, _b = await _with_rows(world, 10)
+    await server._cancel(world.app, c.campaign_id, "drain")
+    with monkeypatch.context() as m:
+        _busy(m, "update_campaign")
+        out = await _tool(world.app).open_campaign(campaign_id=c.campaign_id, confirm_spend=True)
+    assert out.phase == "refused" and "LedgerBusy" in out.notice, out
+    assert world.app.ledger.campaign(c.campaign_id)["state"] == "paused"
+
+
 # ---- a pool whose blocks are jobs of their own, tied to no endpoint --------------------------------------------------
 
 OTHER = "0" * 8 + "-1111-2222-3333-" + "4" * 12   # another endpoint
@@ -1112,3 +1434,566 @@ async def test_a_restarted_server_takes_up_an_untied_campaign_from_its_record(wo
             break
     assert st.counts.done == 10 and st.counts.lost == 0, st
     assert (await server._cancel(w2.app, c.campaign_id, "abort")).status == "down" and not jobs.up()
+
+
+# ---- a row that kills what runs it -----------------------------------------------------------------------------------
+
+DIED = "parsl.executors.high_throughput.errors.ManagerLost: Task failure due to loss of manager"
+
+
+def _by_itself(app, q) -> bool:
+    """Whether a row on its last try is out; nothing else of its queue is then."""
+    rows = [row for s in q.sent.values() for row in s.rows]
+    last = [row for row in rows if app.ledger.task(row.batch_id, row.idx).get("last_try")]
+    assert not last or len(rows) == 1, f"{last} went out beside others: {rows}"
+    return bool(last)
+
+
+async def _blocks(app, qid: str, finish, *kills: int, workers: int = 4, blocks: int = 100) -> list[list[int]]:
+    """The queue's blocks one after another, `blocks` at most, until nothing is out: on each the first tasks out run
+    side by side, one a worker, and a row of `kills` takes its whole node down, each task there with it. The rows on
+    each block that went down."""
+    from hpc_bridge import work_queue
+
+    q, down = app.campaigns.get(qid) or app.batches[qid], []
+    for _ in range(blocks):
+        out = list(q.sent.values())[:workers]
+        if not out:
+            break
+        here = [row.idx for s in out for row in s.rows]
+        dies = not set(kills).isdisjoint(here)
+        down += [here] if dies else []
+        for s in out:
+            if dies:
+                s.handle.fail(TaskExecutionFailed(DIED, "0"))
+            else:
+                s.handle.finish(finish(s))
+        await work_queue.tick(app, qid)
+        _by_itself(app, q)
+    return down
+
+
+async def _pool_batch(w, n: int = 24, *, c=None, **kw):
+    """An idempotent batch of a campaign on a facility's pool, and what runs its chunks."""
+    c = c or (await _opened(w.app)).campaign
+    b = await _rows(w.app, c.campaign_id, n, idempotent=True, **kw)
+    [runner] = _pool_runners(w, c.token)
+
+    def finish(sent):
+        return _ran(w, runner.commands[runner.futures.index(sent.handle)])
+    return c, b, finish
+
+
+def _states(app, bid: str) -> dict[int, str]:
+    return {r["idx"]: r["state"] for r in app.ledger.tasks(bid)}
+
+
+@pytest.mark.parametrize("kills", [(0,), (7,), (0, 1), (3, 20)])
+async def test_a_row_that_kills_its_block_is_the_only_one_lost(world, kills):  # noqa: F811
+    """The rows beside it go down with it and are sent again with it: they are done all the same, wherever it is."""
+    c, b, finish = await _pool_batch(world)
+    down = await _blocks(world.app, c.campaign_id, finish, *kills)
+    assert _states(world.app, b.batch_id) == {i: "lost" if i in kills else "done" for i in range(24)}
+    assert [here for here in down if len(here) == 1][-len(kills):] == [[i] for i in kills]
+    assert world.app.ledger.campaign(c.campaign_id)["state"] == "open"
+
+
+async def test_a_row_that_kills_its_block_is_the_only_one_lost_of_a_session_batch():
+    app, _rt, _runner = await _batch_app(workers=4)
+    bid = (await _start(app, n=9, idempotent=True)).batch_id
+    down = await _blocks(app, bid, lambda s: _ok_report(*map(int, s.key.split("."))), 2)
+    assert _states(app, bid) == {i: "lost" if i == 2 else "done" for i in range(9)}
+    assert sum(2 in here for here in down) == 4 and down[-1] == [2] and app.ledger.batch(bid)["state"] == "done"
+
+
+async def test_a_row_is_sent_again_three_times_at_most_and_says_why(world):  # noqa: F811
+    from hpc_bridge import server, work_queue
+
+    c, b, finish = await _pool_batch(world, 6)
+    down = await _blocks(world.app, c.campaign_id, finish, 0)
+    row = world.app.ledger.task(b.batch_id, 0)
+    assert (row["state"], row["lost_tries"], row["attempt"], work_queue.MAX_LOST_RETRIES) == ("lost", 4, 4, 3)
+    assert sum(0 in here for here in down) == 4
+    st = await server._status(world.app, b.batch_id, detail="page")
+    assert (st.phase, st.counts.lost, st.counts.done, st.counts.backlog) == ("done", 1, 5, 0), st
+    said, = [r for r in st.results if r.index == 0]
+    assert said.state == "lost" and said.settled_by.startswith("evidence: "), said
+    for words in ("4 times", "no try", "exit code", "by itself", "memory", "ManagerLost", f"{b.batch_id}/tasks/0/"):
+        assert words in said.settled_by, (words, said.settled_by)
+
+
+@pytest.mark.parametrize(("said", "tries", "last"), [
+    ({"unstarted": True}, 0, 0),
+    ({"error": "RuntimeError: the submit failed"}, 1, 0),
+    ({"error": "the chunk could not run: no results directory"}, 1, 0),
+    ({}, 1, 0),                                           # its task ended, and said nothing of the row
+    ({"error": DIED, "lost": True}, 1, 0),
+    ({"error": "it was killed", "lost": True, "outlived": True}, 1, 0)])
+async def test_every_try_but_one_that_never_started_is_counted(world, said, tries, last):  # noqa: F811
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import Answer
+
+    c, b, _finish = await _pool_batch(world, 6)
+    q = world.app.campaigns[c.campaign_id]
+    key, sent = next(iter(q.sent.items()))
+    said = {**said, "unstarted": [r.idx for r in sent.rows]} if "unstarted" in said else said
+    work_queue._settle(world.app, q, key, Answer(**said), sent)
+    row = world.app.ledger.task(b.batch_id, sent.rows[0].idx)
+    assert (row["state"], row["lost_tries"], row["last_try"]) == ("backlog", tries, last), row
+
+
+FAILS = "TaskExecutionFailed: RuntimeError: no worker here can run it"   # and names no worker that died
+
+
+async def test_a_chunk_that_only_ever_fails_is_given_up_and_not_blamed_on_memory(world, monkeypatch):  # noqa: F811
+    """Its rows had gone out again for ever. Four tries in all, further and further apart, and none by itself: no row
+    is to blame for an error that is the whole chunk's."""
+    from hpc_bridge import server, work_queue
+    from hpc_bridge.pool_backend import Answer
+
+    c, b, _finish = await _pool_batch(world, 2)
+    q, led, waits = world.app.campaigns[c.campaign_id], world.app.ledger, []
+    for _ in range(3):
+        for key, sent in list(q.sent.items()):
+            work_queue._settle(world.app, q, key, Answer(error=FAILS), sent)
+        q.sent.clear()
+        rows = led.tasks(b.batch_id)
+        assert {(r["state"], r["last_try"]) for r in rows} == {("backlog", 0)}, rows
+        waits.append(round(min(r["not_before"] for r in rows) - time.time(), -1))
+        await work_queue.tick(world.app, c.campaign_id)
+        assert not q.sent, "it went out again at once"
+        st = await server._status(world.app, b.batch_id)
+        assert "no worker here can run it" in st.reason and "again in" in st.reason, st
+        led._con.execute("update task set not_before = null")
+        while led.due(c.campaign_id):
+            await work_queue.tick(world.app, c.campaign_id)
+    assert waits == [30, 60, 120]
+    for key, sent in list(q.sent.items()):
+        work_queue._settle(world.app, q, key, Answer(error=FAILS), sent)
+    rows = led.tasks(b.batch_id)
+    assert {(r["state"], r["attempt"]) for r in rows} == {("lost", 4)}, rows
+    said = rows[0]["settled_by"]
+    assert "4 times" in said and "no worker here can run it" in said, said
+    assert "exit code" not in said and "more memory" not in said, said
+
+
+async def test_a_row_that_failed_before_and_then_kills_its_worker_has_its_last_try_by_itself(world):  # noqa: F811
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import Answer
+
+    c, b, _finish = await _pool_batch(world, 1)
+    q, led, said = world.app.campaigns[c.campaign_id], world.app.ledger, []
+    for answer in (*[Answer(error=FAILS)] * 3, *[Answer(error=DIED, lost=True)] * 2):
+        for key, sent in list(q.sent.items()):
+            work_queue._settle(world.app, q, key, answer, sent)
+        q.sent.clear()
+        led._con.execute("update task set not_before = null")
+        said.append((led.task(b.batch_id, 0)["state"], led.task(b.batch_id, 0)["last_try"]))
+        while led.due(c.campaign_id) and not q.sent:
+            await work_queue.tick(world.app, c.campaign_id)
+    assert said[:4] == [("backlog", 0)] * 3 + [("backlog", 1)] and said[4][0] == "lost", said
+
+
+@pytest.mark.parametrize(("unheld", "tries"), [(False, 1), (True, 0)])
+async def test_a_block_that_ended_with_a_row_counts_for_it_and_one_that_never_had_it_does_not(unheld, tries):
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import RowRef, Verdict
+
+    app, _rt, _runner = await _batch_app(workers=4)
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    work_queue._settle_verdict(app, app.batches[bid], Verdict(rows=(RowRef(bid, 0, 1),), why="its block ended",
+                                                              unheld=unheld))
+    row = app.ledger.task(bid, 0)
+    assert (row["state"], row["lost_tries"]) == ("in_flight" if unheld else "backlog", tries), row
+
+
+@pytest.mark.parametrize(("outlived", "starts"), [(False, 4), (True, 3)])
+async def test_a_row_killed_while_its_block_ran_on_is_given_up_sooner(world, outlived, starts):  # noqa: F811
+    """Nothing but the row itself is left to blame."""
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import Answer
+
+    c, b, _finish = await _pool_batch(world, 1)
+    q = world.app.campaigns[c.campaign_id]
+    for n in range(1, 9):
+        [(key, sent)] = q.sent.items()
+        assert _by_itself(world.app, q) == (n == starts)
+        work_queue._settle(world.app, q, key, Answer(error="it was killed", lost=True, outlived=outlived), sent)
+        q.sent.clear()
+        if world.app.ledger.task(b.batch_id, 0)["state"] != "backlog":
+            break
+        await work_queue.tick(world.app, c.campaign_id)
+    row = world.app.ledger.task(b.batch_id, 0)
+    assert (row["state"], row["lost_tries"], n) == ("lost", starts, starts), row
+
+
+async def test_rows_whose_blocks_only_reached_their_end_go_out_together_again(world):  # noqa: F811
+    c, b, finish = await _pool_batch(world, 8)
+    q, led = world.app.campaigns[c.campaign_id], world.app.ledger
+    out = len(q.sent)
+    assert out > 1
+    for n in (1, 2):
+        await _blocks(world.app, c.campaign_id, finish, *range(8), workers=out, blocks=1)
+        assert len(q.sent) == out and max(r["lost_tries"] for r in led.tasks(b.batch_id)) == n
+    assert not await _blocks(world.app, c.campaign_id, finish)
+    assert set(_states(world.app, b.batch_id).values()) == {"done"}
+
+
+async def test_a_second_batch_waits_for_the_last_try_that_is_out_and_goes_before_the_next_one(world):  # noqa: F811
+    """A second batch of the campaign, given its rows while one of the first is held back for a try of its own."""
+    from hpc_bridge import work_queue
+
+    c, b, finish = await _pool_batch(world, 2)
+    q, led = world.app.campaigns[c.campaign_id], world.app.ledger
+    for _ in range(3):
+        await _blocks(world.app, c.campaign_id, finish, 0, 1, blocks=1)
+    assert _by_itself(world.app, q)
+    (_c, more, _f), held = await _pool_batch(world, 8, c=c), dict(q.sent)
+    await work_queue.tick(world.app, c.campaign_id)
+    assert q.sent == held and led.counts(more.batch_id)["backlog"] == 8   # nothing goes out beside it
+    for s in held.values():
+        s.handle.fail(TaskExecutionFailed(DIED, "0"))
+    await work_queue.tick(world.app, c.campaign_id)
+    out = {row.batch_id for s in q.sent.values() for row in s.rows}
+    assert out == {more.batch_id} and led.counts(b.batch_id) == {**led.counts(b.batch_id), "lost": 1, "backlog": 1}
+    await _blocks(world.app, c.campaign_id, finish)
+    assert sorted(_states(world.app, b.batch_id).values()) == ["done", "lost"]
+    assert set(_states(world.app, more.batch_id).values()) == {"done"}
+
+
+async def test_a_new_size_starts_a_rows_count_again():
+    from hpc_bridge import server
+
+    app, _rt, _runner = await _batch_app(workers=4)
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    led = app.ledger
+    for _ in range(3):
+        await _blocks(app, bid, None, 0, 1, blocks=1)
+    await server._cancel(app, bid, "drain")
+    await server._run_batch(app, batch_id=bid, confirm_spend=True)          # the yes alone gives it no more tries
+    assert [(r["lost_tries"], r["last_try"]) for r in led.tasks(bid)] == [(3, 1)] * 2
+    await server._cancel(app, bid, "drain")
+    await server._run_batch(app, batch_id=bid, cores=1, memory_gb=2.0, confirm_spend=True)
+    assert [(r["lost_tries"], r["last_try"]) for r in led.tasks(bid)] == [(0, 0)] * 2
+
+
+async def _on_one_block(app, kills: dict[str, set[int]], *bids: str, blocks: int = 60) -> list[list[tuple[str, int]]]:
+    """Batches on the session's one block, until nothing is out: the rows out run side by side, and one of `kills`
+    takes the block down, each row there with it. The rows that were out together, one block or batch of results after
+    another."""
+    from hpc_bridge import work_queue
+
+    def sent():
+        return [(bid, s) for bid in bids if (q := app.batches.get(bid)) for s in q.sent.values()]
+
+    went = []
+    for _ in range(blocks):
+        if not (out := sent()):
+            for bid in bids:                             # one that let another go first: its loop comes round
+                await work_queue.tick(app, bid)
+        if not (out := out or sent()):
+            break
+        here = [(bid, row.idx) for bid, s in out for row in s.rows]
+        last = [at for at in here if app.ledger.task(*at)["last_try"]]
+        assert not last or len(here) == 1, f"{last} went out beside others: {here}"
+        went.append(here)
+        dies = any(idx in kills.get(bid, ()) for bid, idx in here)
+        for _bid, s in out:
+            if dies:
+                s.handle.fail(TaskExecutionFailed(DIED, "0"))
+            else:
+                s.handle.finish(_ok_report(*map(int, s.key.split("."))))
+        for bid in bids:
+            await work_queue.tick(app, bid)
+    return went
+
+
+@pytest.mark.parametrize("killer_first", [True, False])
+@pytest.mark.parametrize("n", [2, 9])
+async def test_a_row_that_kills_the_block_is_the_only_one_lost_of_two_batches_on_it(killer_first, n):
+    """By itself means on its block: a row of another batch beside it would be given up with it."""
+    app, _rt, _runner = await _batch_app(workers=6)
+    if killer_first:
+        a, b = [(await _start(app, n=k, idempotent=True)).batch_id for k in (1, n)]
+    else:
+        b, a = [(await _start(app, n=k, idempotent=True)).batch_id for k in (n, 1)]
+    went = await _on_one_block(app, {a: {0}}, *((a, b) if killer_first else (b, a)))
+    assert _states(app, a) == {0: "lost"} and _states(app, b) == dict.fromkeys(range(n), "done")
+    down = [here for here in went if (a, 0) in here]
+    assert len(down) == 4 and down[-1] == [(a, 0)]
+
+
+@pytest.mark.parametrize("first", [0, 1])
+async def test_two_batches_with_only_last_tries_left_take_turns(first):
+    app, _rt, _runner = await _batch_app(workers=8)
+    bids = [(await _start(app, n=3, idempotent=True)).batch_id for _ in range(2)]
+    all_die = {bid: {0, 1, 2} for bid in bids}
+    assert [len(here) for here in await _on_one_block(app, all_die, *bids, blocks=3)] == [6, 6, 6]
+    assert all(t["last_try"] for bid in bids for t in app.ledger.tasks(bid))
+    went = await _on_one_block(app, {}, *(bids if first == 0 else bids[::-1]))
+    assert [len(here) for here in went] == [1] * 6
+    assert all(x[0][0] != y[0][0] for x, y in pairwise(went)), went
+    assert all(set(_states(app, bid).values()) == {"done"} for bid in bids)
+
+
+@pytest.mark.parametrize("sized", [True, False])
+def test_a_last_try_has_its_block_to_itself(tmp_path, sized):
+    """Two batches on one block: what `reserve` lets out, and what it says of a wait."""
+    led = _ledger(tmp_path)
+    a, b = [_add(led, bid, n=3, capacity=7) for bid in ("batch-00000000000a", "batch-00000000000b")]
+    if sized:
+        led.learn_measure("fake-eid", "uec-1", None, _block_measure().to_dict())
+        for bid in (a, b):
+            led.update_batch(bid, cores=1, memory_mb=100, gpus=0)
+
+    def out(bid, n=7):
+        got = led.reserve(bid, _owner(), n, uec_hash="uec-1")
+        return [t.index for t in got], got.last_try, got.by_itself
+
+    led._con.execute("update task set last_try = 1 where batch_id = ?", (a,))
+    assert out(b, 1) == ([0], None, False)
+    assert out(a) == ([], None, True)                                  # an ordinary row of the other batch is out
+    assert led.settle(b, 0, 1, "done")
+    assert out(a) == ([0], None, False)                                # one, by itself
+    assert out(a) == out(b) == ([], (a, 0), False)                     # nothing beside it, of either batch
+    led.update_batch(a, state="needs_confirmation")
+    assert out(b) == ([1, 2], None, False)                             # its batch admits no more: it holds nobody back
+    led._con.execute("update task set state = 'backlog', last_try = 1 where batch_id = ?", (b,))
+    assert out(b) == ([], None, True)                                  # but another last try
+    assert led.settle(a, 0, 1, "done")
+    assert out(b) == ([0], None, False)
+
+
+class _Beside:
+    """Batches that share one block, the session's or a campaign's, whose rows of index 0 kill it: the two of one row
+    each are on their last try, `first` out and `second` waiting. `one`: `first` alone, and room for one task."""
+
+    def __init__(self, w, app, cid: str | None) -> None:
+        self.w, self.app, self.cid = w, app, cid
+        self.bids: list[str] = []
+
+    @classmethod
+    async def set_up(cls, w, where: str, *, one: bool = False) -> _Beside:
+        if where == "campaign":
+            pool = {**POOL, "max_blocks": 1} if one else POOL
+            it = cls(w, w.app, (await _opened(w.app, pool)).campaign.campaign_id)
+        else:
+            it = cls(w, (await _batch_app(workers=1 if one else 6))[0], None)
+        for _ in range(1 if one else 2):
+            await it.start(1)
+        for _ in range(3):
+            await it.end(dies=True)
+        [it.first] = {row.batch_id for s in it.sent() for row in s.rows}
+        it.second = next((bid for bid in it.bids if bid != it.first), None)
+        assert [it.app.ledger.task(bid, 0)["state"] for bid in it.bids if bid != it.first] == ["backlog"] * (not one)
+        return it
+
+    async def start(self, n: int):
+        new = await (_start(self.app, n=n, idempotent=True) if self.cid is None else
+                     _rows(self.app, self.cid, n, idempotent=True))
+        self.bids.append(new.batch_id)
+        return new
+
+    def sent(self) -> list:
+        queues = [self.app.campaigns[self.cid]] if self.cid else [q for b in self.bids if (q := self.app.batches.get(b))]
+        return [s for q in queues for s in q.sent.values()]
+
+    async def end(self, *, dies: bool = False) -> None:
+        for s in self.sent():
+            if dies:
+                s.handle.fail(TaskExecutionFailed(DIED, "0"))
+            elif self.cid is None:
+                s.handle.finish(_ok_report(*map(int, s.key.split("."))))
+            else:
+                [runner] = [r for r in self.w.compute if s.handle in r.futures]
+                s.handle.finish(_ran(self.w, runner.commands[runner.futures.index(s.handle)]))
+        await self.tick()
+
+    async def tick(self) -> None:
+        from hpc_bridge import work_queue
+
+        for qid in [self.cid] if self.cid else self.bids * 2:   # twice: one may let another go first
+            await work_queue.tick(self.app, qid)
+
+
+@pytest.mark.parametrize("where", ["campaign", "session"])
+async def test_a_batch_that_waits_for_a_last_try_says_so_and_how_to_stop_waiting(world, where):  # noqa: F811
+    from hpc_bridge import server
+
+    it = await _Beside.set_up(world, where)
+    more = await it.start(4)
+    await it.tick()
+    st = await server._status(it.app, more.batch_id)
+    for said in (more, st):
+        assert (said.phase, said.counts.backlog, said.counts.in_flight) == ("waiting", 4, 0), said
+        for words in ("row 0", it.first, "last one, by itself", "when it has ended", f"cancel('{it.first}', 'abort')"):
+            assert words in said.reason and words in said.notice, (words, said)
+        assert "beside it" not in said.notice, said.notice   # nothing promises that here
+        assert said.notice.count("by itself") == 1, said.notice
+    own = await server._status(it.app, it.first)
+    assert own.phase == "admitting" and "by itself" not in (own.notice or ""), own   # nothing of it waits
+    await it.end()                                       # and it is said no longer once the row has ended
+    st = await server._status(it.app, more.batch_id)
+    assert st.counts.in_flight and "by itself" not in f"{st.reason} {st.notice}", st
+
+
+async def test_a_campaigns_status_says_that_its_rows_wait_for_a_last_try(world):  # noqa: F811
+    from hpc_bridge import server
+
+    it = await _Beside.set_up(world, "campaign")
+    st = await server._status(it.app, it.cid)
+    assert st.counts.backlog == 1 and "by itself" in st.notice and it.first in st.notice, st
+
+
+async def test_a_batch_whose_last_try_waits_for_the_block_says_so():
+    """Another batch's rows are out, with room beside them: this one's needs the block to itself."""
+    from hpc_bridge import server
+
+    app, _rt, _runner = await _batch_app(workers=6)
+    a = (await _start(app, n=1, idempotent=True)).batch_id
+    await _on_one_block(app, {a: {0}}, a, blocks=2)
+    b = (await _start(app, n=2, idempotent=True)).batch_id
+    await _on_one_block(app, {a: {0}}, b, a, blocks=1)
+    assert app.ledger.counts(b)["in_flight"] == 2 and app.ledger.task(a, 0)["last_try"]
+    st = await server._status(app, a)
+    assert (st.phase, st.counts.backlog) == ("waiting", 1), st
+    assert "by itself" in st.reason and b in st.reason, st
+
+
+@pytest.mark.parametrize(("where", "how"), [("campaign", "drain"), ("campaign", "abort"), ("session", "drain"),
+                                            ("session", "abort"), ("session", "pause")])
+async def test_a_last_try_whose_batch_admits_no_more_holds_back_only_another_last_try(world, where, how):  # noqa: F811
+    from hpc_bridge import server, work_queue
+
+    it = await _Beside.set_up(world, where)
+    led = it.app.ledger
+    more = await it.start(4)
+    assert not led.counts(more.batch_id)["in_flight"]
+    if how == "pause":
+        work_queue.pause(it.app, it.first, "the user's word")
+    else:
+        await server._cancel(it.app, it.first, how)
+    await it.tick()
+    assert led.task(it.first, 0)["state"] == "in_flight"                 # it runs on, and may never answer
+    for _ in range(6):
+        if not (out := [s for s in it.sent() if s.rows[0].batch_id == more.batch_id]):
+            break
+        assert led.task(it.second, 0)["state"] == "backlog"
+        for s in out:
+            if it.cid is None:
+                s.handle.finish(_ok_report(*map(int, s.key.split("."))))
+            else:
+                [runner] = [r for r in world.compute if s.handle in r.futures]
+                s.handle.finish(_ran(world, runner.commands[runner.futures.index(s.handle)]))
+        await it.tick()
+    assert set(_states(it.app, more.batch_id).values()) == {"done"}
+    assert led.task(it.second, 0)["state"] == "backlog" and len(it.sent()) == 1
+    await it.end()
+    assert led.task(it.first, 0)["state"] in ("done", "cancelled")
+    assert led.task(it.second, 0)["state"] == "in_flight"
+    await it.end()
+    assert _states(it.app, it.second) == {0: "done"}
+
+
+@pytest.mark.parametrize("left", ["submit_unknown", "presumed_lost"])
+@pytest.mark.parametrize("where", ["campaign", "session"])
+async def test_a_last_try_waits_for_no_row_of_unknown_fate(world, where, left):  # noqa: F811
+    """Nothing may ever settle such a row: a last try that waited for it would never go out."""
+    it = await _Beside.set_up(world, where)
+    led = it.app.ledger
+    assert led.settle(it.first, 0, led.task(it.first, 0)["attempt"], left, unknown_since=time.time())
+    await it.tick()
+    assert led.task(it.first, 0)["state"] == left and led.task(it.second, 0)["state"] == "in_flight"
+
+
+@pytest.mark.parametrize("mep", [True, False])
+async def test_a_failed_submit_of_a_batch_since_ended_holds_no_last_try_back(mep):
+    from hpc_bridge import server, work_queue
+
+    app, _rt, runner = await _batch_app(workers=6, mep=mep)
+    runner.fail_submit_of = {0}
+    gone = (await _start(app, n=1)).batch_id
+    for _ in range(3):
+        await work_queue.tick(app, gone)
+    await server._cancel(app, gone, "abort")
+    assert _states(app, gone) == {0: "submit_unknown"} and app.ledger.batch(gone)["state"] == "cancelled"
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    await _on_one_block(app, {bid: {0}}, bid)
+    assert _states(app, bid) == {0: "lost", 1: "done"}
+
+
+def test_rows_of_unknown_fate_keep_their_slots_from_a_last_try(tmp_path):
+    led = _ledger(tmp_path)
+    a, b, c = [_add(led, f"batch-00000000000{x}", n=3, capacity=3) for x in "abc"]
+
+    def out(bid, n=3):
+        got = led.reserve(bid, _owner(), n, uec_hash="uec-1")
+        return [t.index for t in got], got.holders, got.by_itself
+
+    assert out(b, 2) == ([0, 1], {}, False)
+    for idx in (0, 1):
+        assert led.settle(b, idx, 1, "submit_unknown", unknown_since=1.0)
+    led._con.execute("update task set last_try = 1 where batch_id = ?", (a,))
+    assert out(c, 1) == ([0], {}, False)
+    assert out(a) == ([], {c: 1}, True)                                 # it waits for the row in flight alone
+    assert led.settle(c, 0, 1, "submit_unknown", unknown_since=1.0)
+    assert out(a) == ([], {b: 2, c: 1}, False)                          # the window is full of the others
+    assert led.settle(c, 0, 1, "submit_unknown", unheld="its block ended")
+    assert out(a) == ([0], {}, False)
+
+
+@pytest.mark.parametrize(("where", "one"), [("campaign", False), ("session", False), ("campaign", True),
+                                            ("session", True)])
+async def test_what_still_waits_once_the_last_trys_batch_is_drained_has_a_reason(world, where, one):  # noqa: F811
+    """Rows that go out all the same are not all of them: another last try waits on, and so does any row where the
+    slice has room for one task. Each says for what, and what is said to end the wait ends it."""
+    from hpc_bridge import server
+
+    it = await _Beside.set_up(world, where, one=one)
+    waits = (await it.start(4)).batch_id if one else it.second
+    await server._cancel(it.app, it.first, "drain")
+    for _ in range(3):
+        await it.tick()
+    st = await server._status(it.app, waits)
+    assert (st.phase, st.counts.in_flight, bool(st.counts.backlog)) == ("waiting", 0, True), st
+    assert st.reason and st.reason in st.notice and st.reason == st.reason.strip(), st
+    assert ("by itself" in st.reason) == (not one), st.reason
+    assert it.first in st.reason and "cancel('<id>', 'abort')" in st.reason, st.reason
+    if where == "campaign" and not one:
+        whole = await server._status(it.app, it.cid)
+        assert "by itself" in whole.notice, whole.notice
+    await it.end()
+    st = await server._status(it.app, waits)
+    assert st.counts.in_flight and st.reason is None and "by itself" not in st.notice, st
+
+
+async def test_a_last_try_that_waits_for_its_campaigns_blocks_says_so(world, monkeypatch):  # noqa: F811
+    """Nothing is in flight that it could wait for: the pool keeps it back, and the pool's reason is the one given."""
+    from hpc_bridge import server
+
+    it = await _Beside.set_up(world, "campaign")
+    monkeypatch.setattr(it.app.campaigns[it.cid].backend, "room", lambda *_a: Wait("no block of it has started yet"))
+    await it.end()
+    st = await server._status(it.app, it.second)
+    assert (st.phase, st.counts.backlog, st.reason) == ("waiting", 1, "Its rows wait: no block of it has started yet."), st
+    whole = await server._status(it.app, it.cid)
+    assert "by itself" not in st.notice + whole.notice, whole.notice
+
+
+async def test_what_was_said_of_a_last_try_is_not_said_once_the_block_itself_admits_nothing():
+    """The last try ended, and the block has too little time left for another row: only that is said."""
+    from hpc_bridge import server, work_queue
+
+    app, _rt, _runner = await _batch_app(workers=6)
+    a = (await _start(app, n=1, idempotent=True)).batch_id
+    await _on_one_block(app, {a: {0}}, a, blocks=3)
+    assert app.ledger.task(a, 0)["last_try"]
+    b = (await _start(app, n=3, idempotent=True, walltime=60.0)).batch_id
+    assert "by itself" in (await server._status(app, b)).reason
+    app.batches[b].next_block = True
+    for bid in (a, b):
+        app.batches[bid].backend.block_end_at = work_queue._now() + 30
+    await _on_one_block(app, {}, a, b, blocks=1)
+    st = await server._status(app, b)
+    assert (st.phase, st.counts.backlog) == ("waiting", 3) and "too little for a row" in st.reason, st
+    assert "by itself" not in f"{st.reason} {st.notice}", st

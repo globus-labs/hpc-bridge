@@ -291,8 +291,10 @@ def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, known,
 
 def _idle_out(site, node, first_s=None, look=None) -> None:
     """The block has nothing to run for its idle time, and ends its job. A look that cannot read one of the machine's
-    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again."""
-    for wait_s in (node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 5):
+    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again: each look is a
+    little later than the one before, by the machine's own clock too."""
+    for i, wait_s in enumerate((node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 9)):
+        time.sleep(0.1 * i)
         site.w.clock.advance(wait_s)
         (look or site.ex.tick)()
         if node.stopped:
@@ -1333,10 +1335,12 @@ def test_rows_whose_files_cannot_be_read_keep_their_state_and_it_is_said_until_t
     site.until(lambda: len(site.attempts(bid)) == 2, "both started")
     site.ex.dead.add(node.id)
     _go(site)
-    _wait(lambda: all((a / "rc").exists() for a in site.attempts(bid)))
+    own = Path(node_job._directory(site.app, site.blocks()[0]["id"]))
+    # both chunks have ended, and the node has kept what they said: it does so a moment after the rows' own `rc`, and
+    # a file that came later would hold the results this test takes away
+    _wait(lambda: sum("HPCB_RESULT " in said.read_text() for said in (own / "chunks").glob("*.out")) == 2)
     site.end(node.native)
     tasks = site.attempts(bid)[1].parents[1]
-    own = Path(node_job._directory(site.app, site.blocks()[0]["id"]))
     gone = [tasks / "1"] if what == "one row's directory" else [tasks, own]
     for d in gone:
         d.rename(d.with_name(f"{d.name}.away"))
@@ -1368,6 +1372,60 @@ def test_a_row_killed_on_a_block_that_runs_on_is_not_said_to_have_lost_its_block
     site.until(lambda: not site.counts().get("in_flight") and not site.counts().get("backlog"), "settled")
     assert site.results(bid) == {0: "done", 1: "lost"} and site.states() == ["running"]
     assert "block ended" not in site.led.tasks(bid)[1]["evidence"]
+
+
+def _starts(site, bid) -> list[int]:
+    """How often each row of the batch started."""
+    return [sum(a.parent.name == str(t["idx"]) for a in site.attempts(bid)) for t in site.led.tasks(bid)]
+
+
+@pytest.mark.slow
+def test_a_row_that_dies_on_blocks_that_run_on_is_given_up_after_three_tries(site):
+    bid, _node = one_block(site, 3, "[ {x} != 1 ] || kill -9 $$; echo {x}", idempotent=True)
+    site.until(lambda: site.counts() == {"done": 2, "lost": 1}, "settled", timeout_s=60)
+    row = site.led.tasks(bid)[1]
+    assert (row["state"], row["lost_tries"], _starts(site, bid)) == ("lost", 3, [1, 3, 1])
+    assert "3 times" in row["settled_by"] and "whose block ran on" in row["settled_by"], row["settled_by"]
+    assert site.states() == ["running"] and site.camp()["state"] == "open"
+
+
+@pytest.mark.slow
+def test_a_row_that_ends_its_block_each_time_is_lost_and_the_one_beside_it_is_done(site):
+    """Row 0 takes its node down, and with it whatever runs there. A server that starts in between goes on counting."""
+    site.mp.setattr(counterpart_pool, "REST_S", 0.0)
+    site.open({"max_blocks": 1})
+    bid = site.rows(4, "if [ {x} = 0 ]; then touch @/down; sleep 60; fi; sleep 0.5; "
+                       "if [ -e @/down ]; then sleep 60; fi; echo {x}", idempotent=True)
+    for n in range(4):
+        node, = site.up(1)
+        site.until((site.dir / "down").exists, "the node taken down")
+        if n == 3:   # its last try: nothing else is out, and the row that waits for its own is not sent beside it
+            site.tick(3)
+            assert site.counts() == {"in_flight": 1, "backlog": 1, "done": 2}
+        else:
+            site.until(lambda n=n: _starts(site, bid)[1] == n + 1, "the other started beside it")
+        site.end(node.native, "FAILED")
+        (site.dir / "down").unlink()
+        site.until(lambda: not site.counts().get("in_flight"), "its end seen")
+        if n == 1:   # (the user's yes after it gives a row no more tries)
+            site.restart()
+            assert asyncio.run(server._open_campaign(site.app, campaign_id=site.cid, confirm_spend=True)).phase == "open"
+    site.up(1)
+    site.until(lambda: site.counts() == {"done": 3, "lost": 1}, "settled")
+    assert site.results(bid)[0] == "lost" and _starts(site, bid) == [4, 4, 1, 1]
+    assert "4 times" in (said := site.led.tasks(bid)[0]["settled_by"]) and "its block ended before it did" in said, said
+    assert site.camp()["state"] == "open"
+
+
+def test_rows_that_go_out_one_at_a_time_ask_for_one_block(site):
+    """Three rows on their last try: any other three take two blocks of two slots."""
+    site.open()
+    bid = site.rows(3, idempotent=True)
+    for i in range(3):
+        assert site.led.settle(bid, i, 0, "backlog", last_try=1)
+    site.until(site.queued, "a block submitted")
+    site.tick(4)
+    assert len(site.blocks()) == 1
 
 
 @pytest.mark.slow
@@ -1622,14 +1680,16 @@ def _account(tmp_path, *states, over=lambda job: True, job="7.pbs", **kw):
     return chunk_evidence.account("k1", list(files.rows), "", files, over, **kw)
 
 
-def test_a_chunk_whose_block_is_over_is_told_row_by_row(tmp_path):
-    said = _account(tmp_path, "over", "started", "none")
+@pytest.mark.parametrize("outlived", [False, True])
+def test_a_chunk_whose_block_is_over_is_told_row_by_row(tmp_path, outlived):
+    said = _account(tmp_path, "over", "started", "none", outlived=outlived)
     assert ([r.index for r in said.reports], said.unstarted, bool(said.error)) == ([0], [2], True)
+    assert (said.lost, said.outlived) == (True, outlived)
 
 
 def test_a_cancelled_chunks_cut_off_row_is_not_lost(tmp_path):
     said = _account(tmp_path, "over", "started", "none", cancelled=True)
-    assert ([r.index for r in said.reports], said.unstarted, said.error) == ([0], [1, 2], None)
+    assert ([r.index for r in said.reports], said.unstarted, said.error, said.lost) == ([0], [1, 2], None, False)
 
 
 @pytest.mark.parametrize("states", [("started",), ("none",), ("over", "none")])
@@ -1694,6 +1754,9 @@ def test_a_block_still_queued_at_the_campaigns_deadline_is_cancelled(site, sched
     assert site.states() == ["queued"] and site.counts() == {"backlog": 1}   # hours in the queue: nothing is resent
     said = asyncio.run(server._status(site.app, site.cid)).notice or ""
     assert "1 in the queue" in said and f"no block of the campaign has started yet ({site.queued()[0]}" in said, said
+    st = asyncio.run(server._status(site.app, bid))                          # its batch says what its rows wait for
+    assert st.phase == "waiting" and f"no block of the campaign has started yet ({site.queued()[0]}" in st.reason, st
+    assert st.reason in st.notice, st
     site.w.clock.t = site.camp()["deadline"] + 1
     site.until(lambda: not site.queued(), "the job gone from the queue")
     site.until(lambda: not site.blocks(*JOB_LIVE), "its row too")
@@ -1761,6 +1824,7 @@ class AnyOrder:
         self.ended: set[str] = set()                     # the jobs this test ended with whatever ran on them
         self.aborted = False
         self.kept = False                                # through a teardown
+        self.let: set[tuple[str, int]] = set()           # the rows that were out while their batch admitted no more
         self.took: set[str] = set()                      # the jobs whose node was given a command
         self.nothing: set[str] = set()                   # those that were over before their program was heard
         self.since = 0                                   # how many blocks there were at the last resume
@@ -1777,7 +1841,8 @@ class AnyOrder:
         kind, twice, n = self.r.choice([*KINDS, "held"]), self.r.random() < 0.4, self.r.randint(1, 7)
         name = f"{len(self.batches)}"
         command = f"echo ran >> @/ran.{name}.{{x}}; {KINDS[kind].replace('#', name)}"
-        self.batches[self.site.rows(n, command, idempotent=twice)] = (kind, twice)
+        if bid := self.site.rows(n, command, idempotent=twice):   # (a campaign that needs its yes records none)
+            self.batches[bid] = (kind, twice)
 
     def tick(self) -> None:
         self.site.tick(self.r.randint(1, 3))
@@ -1852,6 +1917,19 @@ class AnyOrder:
             out = asyncio.run(server._open_campaign(self.site.app, campaign_id=self.site.cid, confirm_spend=True))
             self.since = blocks if out.phase == "open" else self.since
             self.log.append(f"  -> resumed: {out.phase} {out.reason} {out.notice}")
+
+    def one_batch(self) -> None:
+        """One batch of the campaign is drained, or goes on again."""
+        bid = self.r.choice([*self.batches])
+        if self.site.led.batch(bid)["state"] == "admitting":
+            self.log.append(f"  -> {bid} drained: {asyncio.run(server._cancel(self.site.app, bid, 'drain')).status}")
+        else:
+            self.goes_on(bid)
+
+    def goes_on(self, bid: str) -> None:
+        if self.site.camp()["state"] == "open" and self.site.led.batch(bid)["state"] == "needs_confirmation":
+            out = asyncio.run(server._run_batch(self.site.app, batch_id=bid, confirm_spend=True))
+            self.log.append(f"  -> {bid} goes on: {out.phase} {out.reason}")
 
     def teardown(self) -> None:
         """The endpoint goes and the campaign is kept. What goes on without one submits nothing and stands none up.
@@ -1928,6 +2006,12 @@ class AnyOrder:
         assert set(names) <= {f"hpcb-{r['id']}" for r in self.site.blocks()}, "a job no row says"
         if self.site.camp()["state"] == "closed":
             assert not self.up(), self.site.said()
+        out = [t for t in self.site.led.campaign_holding(self.site.cid) if t["state"] == "in_flight"]
+        self.let |= {(t["batch_id"], t["idx"]) for t in out
+                     if self.site.led.batch(t["batch_id"])["state"] != "admitting"}
+        last = [(t["batch_id"], t["idx"]) for t in out if t["last_try"]]
+        assert len(last) <= 1, f"two last tries at once: {out}"
+        assert not last or len(out) == 1 or last[0] in self.let, f"a last try beside others: {out}"
         for bid, (kind, twice) in self.batches.items():
             for t in self.site.led.tasks(bid):
                 at = (bid, t["idx"], t["state"])
@@ -1944,7 +2028,7 @@ class AnyOrder:
 
     def run(self, n: int) -> None:
         steps = [self.tick] * 6 + [self.start] * 4 + [self.rows, self.go, self.wrong, self.right] * 2 + [
-            self.end, self.later, self.restart, self.cancel, self.resume, self.dies, self.mute]
+            self.end, self.later, self.restart, self.cancel, self.resume, self.one_batch, self.dies, self.mute]
         if self.r.random() < 0.4:   # a facility where most blocks come to nothing
             steps = [s for s in steps if s not in (self.start, self.wrong)] + [self.start] + [self.dies, self.mute] * 4
         self.site.open()
@@ -1976,9 +2060,12 @@ class AnyOrder:
             self.site.w.clock.advance(5)
             asyncio.run(governance.tick(self.site.app))
             self.resume()
+            for bid in self.batches:
+                self.goes_on(bid)
             self.holds()
         for bid, (_kind, twice) in self.batches.items():
-            assert self.aborted or not twice or "lost" not in self.site.results(bid).values(), self.site.results(bid)
+            lost = [t for t in self.site.led.tasks(bid) if t["state"] == "lost"]   # (one that never got to its end)
+            assert self.aborted or not twice or all(t["lost_tries"] > work_queue.MAX_LOST_RETRIES_OUTLIVED for t in lost), lost
             assert self.ended or "lost" not in self.site.results(bid).values(), "nothing was cut off"
         self.aborted |= self.kept   # the rows still waiting are cancelled now
         for _ in range(5):
