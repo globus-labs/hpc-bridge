@@ -450,20 +450,25 @@ async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(kind
 
 
 @pytest.mark.slow
-async def test_the_whole_stop_call_is_bounded(world, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("hangs", ["every command", "the listing after the cancel"])
+async def test_the_whole_stop_call_is_bounded(world, monkeypatch, hangs):  # noqa: F811
     # Review: the call must end well inside a client's 300 s tool timeout, a login node that does not answer included
     import asyncio
 
     from hpc_bridge import config, sched_channel, stopping
     from hpc_bridge.server import _stop_endpoint
 
-    native = (await node_block.yes(world, partition="main", walltime="01:00:00")).block_job_id
+    begin = node_block.yes if hangs == "every command" else node_block.up  # (only a job that runs is listed on)
+    native = (await begin(world, partition="main", walltime="01:00:00")).block_job_id
     real = sched_channel._login
 
     async def stuck(app, cmd):
-        await asyncio.sleep(5)
+        if hangs == "every command" or "HPCB_LIST_END" in cmd:
+            await asyncio.sleep(5)
         return await real(app, cmd)
 
+    if hangs != "every command":
+        world.sched.knob(cancel_lag=10_000)                                # the cancelled job is listed for a while
     with monkeypatch.context() as m:
         m.setattr(config, "STOP_CALL_BUDGET_S", 0.5)
         m.setattr(stopping, "STOP_AFTER_S", 0.5)                           # its last read of the ledger's jobs
@@ -472,7 +477,10 @@ async def test_the_whole_stop_call_is_bounded(world, monkeypatch):  # noqa: F811
         res = await _stop_endpoint(world.app)
         took = time.monotonic() - t0
     assert res.status == "draining" and res.spend_stopped is not True and native in res.notice
+    assert ("the cancel may have gone" if hangs == "every command" else "the cancel went") in res.notice, res.notice
     assert took < 3, took
+    world.sched.knob(cancel_lag=0)
+    world.sched.set(native, cancel_reads=0)
     res = await _stop_endpoint(world.app)                                  # the login node answers again
     assert (res.status, res.spend_stopped, world.sched.job(native)["state"]) == ("down", True, "CANCELLED"), res
 

@@ -45,6 +45,9 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   their submits, back to the last that worked, whatever else is live. Those up or queued have their turn: the campaign
   stays open on them and `status_words` says why no more are started. With none left and rows waiting, it pauses with
   the reasons.
+- **A block that does not start by itself** (`never_starts`: the scheduler holds it, or can never start it as submitted)
+  is named in the status of the campaign and of its batches, with the scheduler's reason or the site's comment and what
+  the user can do: the words of the session's block ([[notices]] `_never_starts_notice`).
 - **A refusal beside another block** (`_was_refused`) says only that the queue takes no more at once. One more is asked for
   after `FULL_S` (10 min), or as soon as none is left; `status` says so meanwhile.
 - **A resume starts the count again**: the campaign's `blocks_before` is how many it had by then.

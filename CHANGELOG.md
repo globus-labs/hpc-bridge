@@ -30,7 +30,9 @@ endpoint you run yourself (`HPC_BRIDGE_ENDPOINT_ID`), except as said below. The 
 
 What you see:
 
-- The job's id, state and the scheduler's reason from the submit on. Its charge is the scheduler's own figure.
+- The job's id, state and the scheduler's reason from the submit on. Its charge is the scheduler's own figure. A job
+  that is held, or can never start as submitted, is said to be that, with the site's comment and what to do; a
+  campaign's blocks too.
 - A stop is a `scancel` or `qdel`, and says `down` only once the scheduler lists the job no more. A change of
   partition, account, size or walltime ends the old job once its node says nothing runs there.
 - A command you cancel is ended on the node, and the block stays. Commands of two agent sessions run side by side. A

@@ -1452,8 +1452,9 @@ def ending(app: AppCtx, driver: BlockDriver | None) -> Iterator[None]:
 async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[BlockDriver | None] = (), *,
                   within_s: float | None = None) -> Released:
     """End the node jobs of `rows`: one cancel, by their ids (by name where the submit's answer was lost), and the
-    scheduler's listing until it has none of them. Their bills are read after it, in what is left of `within_s`
-    (RELEASE_S unless told): one not read by then settles at a later reading. A submit that had no answer is over only
+    scheduler's listing until it has none of them, each asked in what is left of `within_s` (RELEASE_S unless told): a
+    cancel with no answer by then may have gone. Their bills are read after it, in what is left too: one not read by
+    then settles at a later reading. A submit that had no answer is over only
     where a reading found its job or settled that it made none (`governance.tick`): that a cancel by its name went, and
     that no such job is listed, does not say that none can come. Never under app.lock."""
     within_s = RELEASE_S if within_s is None else within_s
@@ -1477,6 +1478,13 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     async def read() -> None:
         await governance.tick(app, envelope_ids=envs, within_s=max(1.0, end - time.monotonic()))
 
+    async def in_time(work: Coroutine[Any, Any, Any], otherwise: Any = None) -> Any:
+        """`work` on the login channel, given up (it may have run) when the stop's own time is over."""
+        try:
+            return await asyncio.wait_for(work, max(0.1, end - time.monotonic()))
+        except TimeoutError:
+            return otherwise
+
     for j in left():
         if j["state"] == "reserved" and j["id"] not in app.jobs_admitting:
             if j.get("script_path"):   # its server ended with the submit out: whether it went is not known
@@ -1490,13 +1498,17 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     names = [origin_of(j) for j in left() if not j.get("native_id")]
     said: sched_channel.Cancelled | None = None
     if ids or names:
-        said = await sched_channel._scancel(app, ids, names=names, listing=True)
+        late = "the login node had not answered by the end of this stop's time"
+        said = await in_time(sched_channel._scancel(app, ids, names=names, listing=True), sched_channel.Cancelled(
+            text=late, error=late, unrun=late, maybe_sent=True))
+        assert said is not None
         for d in blocks:
             if d.row in ours and (said.maybe_sent or (
                     said.error is None and d._row().get("native_id") not in said.failed)):
                 d.cancel_sent = True
         if said.unrun is not None or said.error is not None:
-            why = f"the cancel did not go ({said.unrun or said.error})"
+            why = (f"the cancel may have gone ({said.unrun or said.error})" if said.maybe_sent else
+                   f"the cancel did not go ({said.unrun or said.error})")
         else:
             listed = said.listed if ids else set()
             while True:
@@ -1505,7 +1517,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
                 if all(j.get("native_id") is None for j in left()) or time.monotonic() >= end:
                     break
                 await asyncio.sleep(RELIST_EVERY_S)
-                listed = await sched_jobs.listing(app, ids)
+                listed = await in_time(sched_jobs.listing(app, ids))
             if names:   # what the scheduler says of a job of that name after the cancel
                 await read()
             if listed is None and ids:
