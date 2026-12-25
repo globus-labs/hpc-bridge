@@ -78,7 +78,8 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 - **A missing answer proves nothing.** While the scheduler has the block, its chunks are asked for again under the same
   `request`. A node that has the chunk answers the ticket it gave.
 - **Once the scheduler says the job is over, the rows' files decide** (`chunk_evidence.py`). Every attempt has a
-  directory on the shared disk, made as it starts, with its exit code written as it ends:
+  directory on the shared disk, made as it starts, with its exit code written as it ends. (It is read only for a row
+  whose result line is not in its chunk's output.)
 
 | Its directory | Its exit code | The row |
 |---|---|---|

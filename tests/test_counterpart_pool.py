@@ -1492,6 +1492,28 @@ def test_what_a_chunks_rows_left_on_disk(tmp_path):
     assert (said.index, said.attempt, said.rc) == (0, 1, 0)
 
 
+@pytest.mark.parametrize(("line", "read"), [
+    ('{"index": 0, "attempt": 1, "job": "7.pbs", "rc": 0}', False),
+    ('{"index": 0, "attempt": 2, "rc": 0}', True),                       # another attempt's
+    ('{"index": 0, "attempt": 1, "rc": 1, "duplicate": true}', True),    # a second copy, that did not run it
+    ('{"index": "0", "attempt": 1, "rc": 0}', True),
+    ('{"index": 0, "attempt": 1, "rc"', True),                           # cut short
+    ('[0, 1]', True)])
+def test_a_row_its_chunks_output_tells_of_is_not_looked_for_on_the_disk(tmp_path, monkeypatch, line, read):
+    asked = _chunk_on_disk(tmp_path, "over", "over")
+    out = tmp_path / "job" / "chunks" / "k1.out"
+    out.parent.mkdir()
+    out.write_text(f"HPCB_CHUNK k1\nHPCB_RESULT {line}\n")
+    listed, real = [], os.listdir
+    monkeypatch.setattr(os, "listdir", lambda path: (listed.append(str(path)), real(path))[1])
+    got, = chunk_evidence.chunk_files([asked], chunk_evidence.READ_MAX_BYTES)
+    assert [at in listed for _i, _n, at in asked["rows"]] == [read, True]
+    assert [(r["state"], r["job"]) for r in got["rows"]] == [("over", "7.pbs")] * 2
+    files = _files(got)
+    said = chunk_evidence.account("k1", list(files.rows), "", files, lambda job: True)
+    assert sorted((r.index, r.attempt, r.rc) for r in said.reports) == [(0, 1, 0), (1, 1, 0)]
+
+
 def test_a_directory_that_cannot_be_listed_says_nothing_of_its_rows(tmp_path):
     asked = _chunk_on_disk(tmp_path, "over", "none")
     where = tmp_path / "b1" / "tasks" / "1"
@@ -1526,14 +1548,17 @@ def test_what_does_not_fit_in_one_answer_is_left_for_the_next(tmp_path):
     assert chunk_evidence.chunk_files([asked, asked], 10)[1] == {"later": True}
 
 
+def _files(got: dict) -> chunk_evidence.ChunkFiles:
+    return chunk_evidence.ChunkFiles(got["text"], got["taken"], {
+        RowRef("b1", i, 1): chunk_evidence.RowFiles(f["state"], f.get("job"), f.get("line") or "")
+        for i, f in enumerate(got["rows"])})
+
+
 def _account(tmp_path, *states, over=lambda job: True, job="7.pbs", **kw):
     asked = _chunk_on_disk(tmp_path, *states, job=job)
     got, = chunk_evidence.chunk_files([asked], chunk_evidence.READ_MAX_BYTES)
-    rows = [RowRef("b1", i, 1) for i in range(len(states))]
-    files = chunk_evidence.ChunkFiles(got["text"], got["taken"], {
-        r: chunk_evidence.RowFiles(f["state"], f.get("job"), f.get("line") or "")
-        for r, f in zip(rows, got["rows"], strict=True)})
-    return chunk_evidence.account("k1", rows, "", files, over, **kw)
+    files = _files(got)
+    return chunk_evidence.account("k1", list(files.rows), "", files, over, **kw)
 
 
 def test_a_chunk_whose_block_is_over_is_told_row_by_row(tmp_path):
