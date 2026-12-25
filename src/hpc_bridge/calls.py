@@ -106,27 +106,12 @@ def _behind_notes(app: AppCtx) -> list[str]:
     another one's says which it is, since the calls it suggests are for that one."""
     out = []
     for on in app.views():
-        note = warmth._behind_note(on, stop_refused=functools.partial(_stop_would_refuse, on))
+        note = warmth._behind_note(on)
         if note is not None:
             key = facility_key(on)
             out.append(note if on.here is app.here else
                        f"On {key} (give each call this suggests facility={key!r}): {note}")
     return out
-
-
-def _stop_would_refuse(app: AppCtx) -> bool:
-    """Could stop_endpoint refuse now: for work of ours on the compute block (`_busy_block_refusal`), or for a command
-    of ours whose result this process cannot fetch (`warmth._lost_commands_on`, the stop's own list: it refuses while
-    the service says one still runs, which only the stop asks — review round 6, N1)? Read from what this process holds
-    in memory, never the record on disk: the stop also adopts the rows another process or an earlier server left
-    there (`warmth._our_checks`), but reading them is file I/O, bounded and off the loop, which a note on every answer
-    cannot do (review round 7, N2). So where such a row holds a lost command, the stop can refuse though this says it
-    would not. A ledger that cannot be read here says it may: the note then names no stop it cannot promise."""
-    eid = app.state.endpoint_id or ""
-    try:
-        return _busy_block_refusal(app, eid, op="stop") is not None or bool(warmth._lost_commands_on(app, eid))
-    except Exception:  # noqa: BLE001 - only the wording of a note rides on it
-        return True
 
 
 def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
@@ -146,13 +131,6 @@ def _set_nothing(st: EndpointStatus) -> EndpointStatus:
     review R2-S1 — the env asked with them is not applied either)."""
     st._nothing_set = True
     return st
-
-
-def _login_busy(app: AppCtx) -> bool:
-    """The login shape's one worker has work in flight (a command counted in `inflight`, a live task): a probe or a look
-    sent now would wait behind it. Callers hold app.lock."""
-    login = app.shapes.get("login")
-    return login is not None and (login.inflight > 0 or bool(_live_task_handles(app, "login")))
 
 
 def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:

@@ -52,7 +52,6 @@ from .context import (
     AppCtx,
     Block,
     LetGoRow,
-    SentCheck,
     ShapeRuntime,
     facility_caps,
     facility_uep,
@@ -598,7 +597,6 @@ class SessionBlock:
         if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == self.block_job:
             self.old_uep, self.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
             self.old_uep_hash = self.runner_hash or (uec_hash(rt) if rt is not None else None)
-        self._keep_counted(app, q, rows, now)
         if settled := tuple(row for row in rows if row not in unread and row not in here):
             yield Verdict(settled, why)
         if on_bound:   # what the word means for the block waits for no read; the pause does with nothing to send
@@ -618,26 +616,6 @@ class SessionBlock:
         listed = bool(led.task_groups(self.batch_id))
         return [row for row in rows if _sent_with(q, row) is None
                 and (listed or (led.task(self.batch_id, row.idx) or {}).get("task_id"))]
-
-    def _keep_counted(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...], now: float) -> None:
-        """The tasks of rows whose block ended go on the endpoint's evidence
-        (`AppCtx.sent_checks`): parsl counts a task out on a dead block until it gives the block's manager up (~105 s:
-        S8), and each 60 s poll until then can start a block for it — so a stop waits for the service's word on them,
-        never for the rows' alone (fake cluster 2026-12-22: `down`, and a block for them 10 s later). It comes before
-        any of them is settled, with nothing awaited between, so no stop finds a row settled and its task not kept."""
-        if app.state.endpoint_id is None or not facility_caps(app).can_cancel_blocks:
-            return
-        led, client = ledger_session.ledger_of(app), globus_tasks.lookup_client(app, self.runner)
-        kept = []
-        for ref in rows:
-            sent, row = _sent_with(q, ref), led.task(self.batch_id, ref.idx) or {}
-            fut = sent.handle if sent is not None else None
-            tid = getattr(fut, "task_id", None) or row.get("task_id")
-            if fut is not None or tid:
-                kept.append(SentCheck(future=fut, client=client, task_id=str(tid) if tid else None, what="row",
-                                      sent_at=float(row.get("admitted_at") or now),
-                                      ceiling_at=now + RELEASE_OLD_UEP_S))
-        warmth._keep_checks(app, app.state.endpoint_id, kept)
 
     async def _release_old_uep(self, app: AppCtx) -> None:
         """After a reap on SSH: parsl starts a block for the task that was out on the dead one (it stays outstanding
@@ -668,7 +646,6 @@ class SessionBlock:
         _, _, ids = (res.stdout or "").partition("HPCB_RELEASED")   # (squeue's lines: an id on each)
         jobs = [j for j in ids.split() if session_shell._JOB_ID.fullmatch(j)]
         led = ledger_session.ledger_of(app)
-        cost.offer_cancelled(app, str(app.state.endpoint_id), jobs)   # a block ran there: the session's spend counts it
         for j in jobs:
             led.add_block_seen(self.batch_id, j)
             led.event(self.batch_id, "batch.release", {"job": j, "uep": self.old_uep})

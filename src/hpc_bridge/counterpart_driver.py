@@ -1,12 +1,12 @@
 """A session's compute block on a personal route: one scheduler job that runs the node program.
 
-What it is: with the flag on, on an endpoint hpc-bridge stood up itself, the block a user approves is not a pilot of
-the endpoint's (Parsl's), but one job hpc-bridge submits: `node_job`'s script, which starts the node program
-(`counterpart.py`) on each node. The job's first node, its lead, runs the session's commands, asked over the exchange;
+What it is: on an endpoint hpc-bridge stood up itself, whose facility names Slurm or PBS (`context.serves`), the block a
+user approves is one job hpc-bridge submits: `node_job`'s script, which starts the node program (`counterpart.py`) on
+each node. The job's first node, its lead, runs the session's commands, asked over the exchange;
 the scheduler alone says whether the job is queued, running or over, and what it is billed.
 
 How it fits: `block_runner` names what the session asks of a block, and this module is the node job's side of it.
-`Drivers` says, once per yes, whether the new block is one (`warmth._fresh_block`), and `NodeBlock` is that block:
+`Drivers` makes it, once per yes (`warmth._fresh_block`), and `NodeBlock` is that block:
 
 - its ledger row is the reservation the yes made (`governance.block_admission`), its job's name comes from the row
   (`hpcb-<row>`), and the scheduler's id is on the row from the submit's own answer on;
@@ -59,11 +59,11 @@ from .block_runner import BlockDriver, Cold, CommandLost, Gone, NotTakenOver, Re
 from .context import (
     DEFAULT_SHAPE,
     AppCtx,
-    facility_caps,
     facility_meta,
     facility_ssh,
     scheduler_of,
 )
+from .context import serves as serves
 from .ledger import JOB_LIVE, Ledger, LedgerError
 from .ledger_session import ledger_if_any, ledger_of
 from .runner import (
@@ -80,7 +80,7 @@ from .runner import (
 )
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
-SOURCE = "pool_block"        # the ledger's source of a session's compute block, Parsl's or a node job
+SOURCE = "pool_block"        # the ledger's source of a session's compute block, a node job or behind Globus Compute
 READ_EVERY_S = 10.0          # the scheduler is asked about the job at most this often, unless a call asks for it now
 HEAR_EVERY_S = 2.0           # the job's mailbox, while no node has started
 HEAR_S = 2.0                 # one reading of it
@@ -119,14 +119,6 @@ UNREACHED = "never reached the Academy exchange"   # what is said of a node prog
 
 
 # ---- which blocks ----------------------------------------------------------------------------------------------------
-
-def serves(app: AppCtx) -> bool:
-    """The session's block here is a node job: an endpoint hpc-bridge stood up, its login shape, and a batch scheduler
-    the facility names. Not so on a facility's own endpoint, nor on one the user runs themselves
-    (HPC_BRIDGE_ENDPOINT_ID), which names none: Globus Compute starts the blocks there."""
-    caps = facility_caps(app)
-    return caps.personal_route and caps.has_login_channel and facility_meta(app).scheduler in ("slurm", "pbs")
-
 
 async def consent_missing(app: AppCtx) -> str | None:
     """Why no node job can be offered yet, in words for the user: the node program answers over the Academy exchange,
@@ -802,7 +794,7 @@ class NodeBlock:
         """The check's answer, from what the last `advance` kept."""
         if self._refused is not None:
             return CanaryResult(ok=False, error=f"batch job submission failed: {self._refused}",
-                                submit=SubmitAnswer(recode="1", printed=True, words=self._refused), direct=True)
+                                submit=SubmitAnswer(recode="1", printed=True, words=self._refused))
         if self.up():
             return CanaryResult(ok=True, worker_host=self.host, worker_job=self.native, worker_user=self.user,
                                 answered_at=self._proof, worker_remaining_s=self.remaining_s(),
@@ -1317,7 +1309,6 @@ class NodeRunner:
 
     def __init__(self, block: NodeBlock, endpoint_id: str, *, walltime: float, timeout: float) -> None:
         self.block, self.endpoint_id, self.walltime, self.timeout = block, endpoint_id, walltime, timeout
-        self.on_sent: Callable[[], None] | None = None
         self._check: object | None = None
 
     def submit(self, command: str) -> Sent:
@@ -1325,8 +1316,6 @@ class NodeRunner:
         return self.block.send(command, session=f"one-{secrets.token_hex(6)}", key=None, ceiling=self.walltime)
 
     async def canary(self, timeout: float = 0.0) -> CanaryResult:
-        if self.on_sent is not None:
-            self.on_sent()
         got = self.block.answer()
         self._check = object() if got.error == "timeout" else None
         return got

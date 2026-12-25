@@ -374,6 +374,13 @@ def _records(app: AppCtx, eid: str | None = None) -> tuple[list[dict], str | Non
     return keep, None
 
 
+def left_by_older(app: AppCtx, eid: str) -> tuple[list[dict], str | None]:
+    """The open records on a personal route's endpoint of blocks that are no job of hpc-bridge's own: an older version
+    had the endpoint start them, and this one does not end them (a teardown does). (rows, problem), as `_records`."""
+    rows, problem = _records(app, eid)
+    return [r for r in rows if not r.get("row") and not r.get("mep")], problem
+
+
 def _whose(app: AppCtx, r: dict) -> str:
     """"mine" (this server's session), "earlier" (a server of THIS machine that is gone: named, reused, released here;
     and a node job of this session's own that a stop or a re-connect let go of, `_let_go_here`), "live" (one of this
@@ -1377,9 +1384,6 @@ def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw:
 
 
 async def _close(scratch: AppCtx) -> None:
-    from . import warmth  # warmth imports this module
-
-    await warmth._flush_all(scratch, timeout=5.0)
     for rt in scratch.shapes.values():
         if rt.runner is not None:
             rt.runner.close()
