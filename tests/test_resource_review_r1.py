@@ -10,7 +10,7 @@ reviewer's probe (scratchpad rv-resources/probes) turned into an assertion — r
 5. per-core only on evidence (DefMemPerCPU, OverSubscribe=YES/FORCE): not CR_Socket, not a whole-node partition's QoS
    twin; the name rule anchored (`nonexclusive` is not whole-node);
 6. a request equal to what the block already holds is no term switch;
-7./8. an unknown-kind partition (or an endpoint older than block sizes) says parsl's whole node, with its cost;
+7./8. an unknown-kind partition says a whole node, the default, with its cost;
 9. partition limits (MaxNodes, MaxCPUsPerNode, TotalNodes; GPUs by the largest node);
 11. several nodes are not offered on a facility endpoint; 12. the MPI words; and the nits."""
 import dataclasses
@@ -23,11 +23,22 @@ from hpc_bridge.facility import remote
 from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import FacilityDetails, PartitionShape
 from hpc_bridge.profile import Profile
-from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import fake_entry, fake_mep_entry
+from tests.support.node_block import (  # noqa: F401 - the fixture
+    asks,
+    came_up,
+    confirm,
+    node_jobs,
+    on_node,
+    submitted,
+    yes,
+)
 from tests.test_mep_server import ANVIL_SCHEMA, ANVIL_TEMPLATE, DELTA_SCHEMA, _Meta, _Templated
 from tests.test_resource_requests import _app, _Sized
 from tests.test_spend_terms import _mep_app, _runners
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 SHARED = PartitionShape(name="shared", kind="per_core", why="x", cores=128, memory_gb=251.4, mem_per_core_mb=1896,
                         max_mem_per_core_mb=1896, billing={"cpu": 1.0})     # Anvil's, MaxMemPerCPU read 2026-11-10
@@ -37,21 +48,19 @@ GPU = PartitionShape(name="gpu", kind="per_core", why="x", cores=128, memory_gb=
                      billing={"cpu": 1.0, "gpu": 32.0})
 
 
-def _ssh(takes=True, partitions=(SHARED, WHOLE), **kw):
+def _ssh(partitions=(SHARED, WHOLE), **kw):
     prof = remote.MachineProfile(name="x", endpoint_name="hpc-bridge-x", env_setup="true", interface="ib0",
                                  partition=kw.pop("partition", "shared"), account="acct", worker_init="true",
                                  partitions=tuple(partitions))
-    real = SlurmFacility(dataclasses.replace(prof, **kw), cli=None)
-    real.takes_resources = takes
-    app = AppCtx(facility=_Sized(real), profile=Profile())
+    app = AppCtx(facility=_Sized(SlurmFacility(dataclasses.replace(prof, **kw), cli=None)), profile=Profile())
     _runners(app)
-    return app, real
+    return app
 
 
-def _anvil_mep_entry(**over):
+def _anvil_mep_entry(**extra):
     return fake_mep_entry(id="anvil", account_required=True, defaults={
-        "partition": "shared", "walltime": "00:15:00", "init_blocks": 1, "extra": {"cores_per_node": 1},
-        "partitions": [SHARED.model_dump(), WHOLE.model_dump()]}, **over)
+        "partition": "shared", "walltime": "00:15:00", "init_blocks": 1, "extra": {"cores_per_node": 1, **extra},
+        "partitions": [SHARED.model_dump(), WHOLE.model_dump()]})
 
 
 _ANVIL = {**ANVIL_SCHEMA, "properties": {**ANVIL_SCHEMA["properties"], "mem_per_node": {"type": "integer"},
@@ -78,9 +87,7 @@ async def test_1_a_facility_endpoint_claims_a_slice_only_when_exclusive_false_re
     _app0, res = await _mep_app(monkeypatch, _anvil_mep_entry())
     assert res.block.whole_node is None and res.block.max_charge == 38.4           # costed as a whole node
     assert "parsl's is the whole node" in res.block.size_why
-    entry = fake_mep_entry(id="anvil", account_required=True, defaults={
-        "partition": "shared", "walltime": "00:15:00", "init_blocks": 1,
-        "extra": {"cores_per_node": 1, "exclusive": False}, "partitions": [SHARED.model_dump(), WHOLE.model_dump()]})
+    entry = _anvil_mep_entry(exclusive=False)
     _app2, res2 = await _mep_app(monkeypatch, entry)                                # the entry sends exclusive: false
     # …to a template not read: nothing shows it renders it, so still the whole node (review round 2)
     assert (res2.block.whole_node, res2.block.cores_per_node, res2.block.max_charge) == (None, 1, 38.4)
@@ -142,21 +149,23 @@ def test_2_a_registry_ssh_entry_loses_a_size_line_and_a_facility_endpoint_keeps_
         {**e.model_dump(mode="json"), "compute": {**e.compute.model_dump(), "scheduler_options": "#SBATCH -c 4"}}))
 
 
-async def test_2_probe_a_an_exclusive_in_the_facilitys_options_is_a_whole_node():
-    app, _real = _ssh(scheduler_options="#SBATCH --exclusive\n#SBATCH --mem=0")
-    r = await _ensure_endpoint_up(app, shape="compute")
+async def test_2_probe_a_an_exclusive_in_the_facilitys_options_is_a_whole_node(tmp_path):
+    w = on_node(_ssh(scheduler_options="#SBATCH --exclusive\n#SBATCH --mem=0"), tmp_path)
+    r = await _ensure_endpoint_up(w.app, shape="compute")
     assert r.block.whole_node is True and r.block.max_charge == 70.4                # it read "8 cores … 4 SU"
     assert "the facility's own scheduler_options ask for it" in r.notice
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1].get("exclusive") is not False and "cores_per_node" not in app.built[-1]
+    await yes(w)
+    asked = asks(w)
+    assert {"--exclusive", "--mem=0", "--nodes=1"} <= set(asked)
+    assert not [line for line in asked if line.startswith("--cpus-per-task")]
 
 
-async def test_2_probe_b_a_gpu_in_the_facilitys_options_is_counted_and_gpus_is_not_asked_twice():
-    app, _real = _ssh(partitions=(GPU,), partition="gpu", scheduler_options="#SBATCH --gres=gpu:1")
-    r = await _ensure_endpoint_up(app, shape="compute")
+async def test_2_probe_b_a_gpu_in_the_facilitys_options_is_counted_and_gpus_is_not_asked_twice(tmp_path):
+    w = on_node(_ssh(partitions=(GPU,), partition="gpu", scheduler_options="#SBATCH --gres=gpu:1"), tmp_path)
+    r = await _ensure_endpoint_up(w.app, shape="compute")
     assert r.block.gpus_per_node == 1 and r.block.max_charge == 22.0                 # it read 4 SU
-    g = await _ensure_endpoint_up(app, shape="compute", gpus=2, confirm_spend=True)
-    assert "already ask for GPUs ('#SBATCH --gres=gpu:1')" in g.notice and app.built == []
+    g = await yes(w, gpus=2)
+    assert "already ask for GPUs ('#SBATCH --gres=gpu:1')" in g.notice and submitted(w) == []
 
 
 async def test_2_probe_delta_its_own_gpu_line_is_named_in_the_terms(monkeypatch):
@@ -182,47 +191,66 @@ def test_2_options_size_reads_the_directives():
 
 # ---- 3. terms read before the template was known ------------------------------------------------------------------------
 
+class _Late(_Templated):
+    """A facility endpoint whose published metadata cannot be read until the test says so (`known`)."""
+
+    known = False
+
+    def get_endpoint_metadata(self, eid):
+        if not self.known:
+            raise RuntimeError("503 from the web service")
+        return super().get_endpoint_metadata(eid)
+
+
+async def _asked_unread(monkeypatch, exclusive=None):
+    """(app, its web client): the user was asked about a block of a facility endpoint whose template could not be read
+    (`known` lets it be). ``exclusive``: what its registry entry sends, None nothing."""
+    late = _Late(_ANVIL, ANVIL_TEMPLATE)
+    monkeypatch.setattr("tests.test_spend_terms._Status", lambda: late)
+    app, _res = await _mep_app(monkeypatch, _anvil_mep_entry(**({} if exclusive is None else {"exclusive": exclusive})))
+    q = await _ensure_endpoint_up(app, shape="compute", account="abc123456")
+    # the question names one core of a node it may hold whole: the template that decides it is not known
+    assert q.status == "needs_confirmation" and (q.block.whole_node, q.block.cores_per_node) == (None, 1), q
+    return app, late
+
+
 @pytest.mark.parametrize("excl", [None, False])
-async def test_3_a_size_read_again_after_the_template_is_known_is_asked_again(excl):
-    app, real = _ssh(takes=None, exclusive=excl)
-    q = await _ensure_endpoint_up(app, shape="compute")
-    assert q.block.cores_per_node != 8                          # the question named parsl's whole node / one core
-
-    async def adopt(_eid):
-        real.takes_resources = True                             # what the bring-up learns
-
-    app.facility.adopt_endpoint = adopt
+async def test_3_a_size_read_again_after_the_template_is_known_is_asked_again(monkeypatch, excl):
+    app, late = await _asked_unread(monkeypatch, excl)
+    late.known = True                                           # what the bring-up reads
     r = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert r.status == "needs_confirmation" and app.built == []             # the proposed 8 cores were sent unasked
+    assert r.status == "needs_confirmation" and app.built == []             # a whole node was started unasked
     assert "the block's size was read again once this endpoint's template was known" in r.notice
-    assert r.block.cores_per_node == 8 and r.block.size_source == "proposed"
+    assert r.block.whole_node is (excl is None)                 # the template's own default, or the slice it renders
     up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert up.status == "up" and app.built[-1]["cores_per_node"] == 8
+    assert up.status == "up" and up.block.whole_node is (excl is None) and len(app.built) == 1
+    assert app.built[-1].get("exclusive") is excl
 
 
 @pytest.mark.parametrize("excl", [None, False])
-async def test_3_the_size_the_question_named_is_the_one_a_later_confirm_covers(excl):
-    # the reviewer's probe as written: the template becomes known BETWEEN the question and the confirm — the confirm
-    # compares with what the question named (ShapeRuntime.question_size), not only with the size before its own adopt
-    app, real = _ssh(takes=None, exclusive=excl)
-    await _ensure_endpoint_up(app, shape="compute")
-    real.takes_resources = True
+async def test_3_the_size_the_question_named_is_the_one_a_later_confirm_covers(monkeypatch, excl):
+    # the reviewer's probe as written: the template becomes known BETWEEN the question and the confirm (a campaign's
+    # pool reads it too) — the confirm compares with what the question named (ShapeRuntime.question_size), not only
+    # with the size before its own read
+    app, late = await _asked_unread(monkeypatch, excl)
+    late.known = True
+    await app.facility.load_template()
     r = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert r.status == "needs_confirmation" and app.built == [] and r.block.cores_per_node == 8
+    assert r.status == "needs_confirmation" and app.built == [] and r.block.whole_node is (excl is None)
     up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)   # a yes to the re-ask's size
-    assert up.status == "up" and app.built[-1]["cores_per_node"] == 8
+    assert up.status == "up" and app.built[-1].get("exclusive") is excl
     # a confirming call that names its own terms confirms those (its receipt shows them): no re-ask
-    app2, real2 = _ssh(takes=None, exclusive=excl)
-    await _ensure_endpoint_up(app2, shape="compute")
-    real2.takes_resources = True
+    app2, late2 = await _asked_unread(monkeypatch, excl)
+    late2.known = True
     own = await _ensure_endpoint_up(app2, shape="compute", cores=4, confirm_spend=True)
-    assert own.status == "up" and app2.built[-1]["cores_per_node"] == 4
+    assert own.status == "up" and own.block.whole_node is False
+    assert (app2.built[-1]["cores_per_node"], app2.built[-1]["exclusive"]) == (4, False)
 
 
 # ---- 4. memory bills cores ----------------------------------------------------------------------------------------------
 
 async def test_4_memory_past_the_per_core_share_bills_as_cores():
-    app, _real = _ssh()
+    app = _ssh()
     r = await _ensure_endpoint_up(app, shape="compute", cores=1, memory_gb=200)
     assert r.block.max_charge == 59.95                                                  # it read 0.5 SU
     # …and since the Anvil live test of 2026-11-10 the block ASKS for them (Slurm raises the job's CPUs anyway)
@@ -263,27 +291,29 @@ def test_5_per_core_only_on_evidence():
 
 # ---- 6. the same block in other words is no switch ----------------------------------------------------------------------
 
-async def test_6_naming_what_the_block_already_holds_is_no_term_switch():
-    app = _app()
-    up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert up.status == "up" and up.block.cores_per_node == 8 and len(app.built) == 1
-    same = await _ensure_endpoint_up(app, shape="compute", cores=8)
-    assert same.status == "up" and app.shapes["compute"].spend_confirmed and len(app.built) == 1
-    assert app.compute_choice["cores_per_node"] == 8                 # the session's choice now
-    w = _app()
-    await _ensure_endpoint_up(w, shape="compute", partition="wholenode", confirm_spend=True)
-    again = await _ensure_endpoint_up(w, shape="compute", whole_node=True)
-    assert again.status == "up" and w.shapes["compute"].spend_confirmed and len(w.built) == 1
+async def test_6_naming_what_the_block_already_holds_is_no_term_switch(tmp_path):
+    w = on_node(_app(), tmp_path / "a")
+    answer = await yes(w)
+    assert answer.block.cores_per_node == 8 and (await came_up(w, answer)).status == "up"
+    same = await _ensure_endpoint_up(w.app, shape="compute", cores=8)
+    assert same.status == "up" and w.app.shapes["compute"].spend_confirmed and len(submitted(w)) == 1
+    assert w.app.compute_choice["cores_per_node"] == 8                 # the session's choice now
+    whole = on_node(_app(), tmp_path / "b")
+    assert (await confirm(whole, partition="wholenode")).status == "up"
+    again = await _ensure_endpoint_up(whole.app, shape="compute", whole_node=True)
+    assert again.status == "up" and whole.app.shapes["compute"].spend_confirmed and len(submitted(whole)) == 1
 
 
 # ---- 7./8. weak evidence reads as a whole node ---------------------------------------------------------------------------
 
-async def test_7_an_unknown_kind_partition_is_parsls_whole_node_with_its_cost():
+async def test_7_an_unknown_kind_partition_is_a_whole_node_with_its_cost(tmp_path):
     unknown = PartitionShape(name="shared", cores=128, memory_gb=251.4, billing={"cpu": 1.0})
-    app, _real = _ssh(partitions=(unknown,))
-    r = await _ensure_endpoint_up(app, shape="compute")
+    w = on_node(_ssh(partitions=(unknown,)), tmp_path)
+    r = await _ensure_endpoint_up(w.app, shape="compute")
     assert r.block.whole_node is True and r.block.max_charge == 70.4
-    assert "1 whole node (parsl's default: exclusive; 128 cores)" in r.notice
+    assert "1 whole node (the default: exclusive; 128 cores)" in r.notice
+    await yes(w)
+    assert "--exclusive" in asks(w)      # what the terms say is what the job asks for
 
 
 # ---- 9. partition limits ------------------------------------------------------------------------------------------------
@@ -307,17 +337,22 @@ def test_9_partition_limits_are_parsed_and_refused():
 
 # ---- nits ---------------------------------------------------------------------------------------------------------------
 
-async def test_nit_back_after_a_nodes_only_change_says_size_and_the_stop_keeps_the_size():
-    app = _app()
-    await _ensure_endpoint_up(app, shape="compute", nodes=2, confirm_spend=True)
+async def test_nit_back_after_a_nodes_only_change_says_size_and_the_stop_keeps_the_size(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
+    job = (await yes(w, nodes=2)).block_job_id
     s = await _ensure_endpoint_up(app, shape="compute", nodes=1)
-    assert "keeps the new partition, account and size for the next one" in s.notice
+    assert f"The previous block was ended: its job {job} was cancelled" in s.notice   # the switch itself ends it
+    assert w.sched.job(job)["state"] == "CANCELLED"
     b = await _ensure_endpoint_up(app, shape="compute", nodes=2)
     assert "a partition, account or size switch dropped the confirmation" in b.notice
+    await _stop_endpoint(app)
+    again = await _ensure_endpoint_up(app, shape="compute")
+    assert again.status == "needs_confirmation" and again.block.nodes == 2 and len(submitted(w)) == 1
 
 
 async def test_nit_a_whole_gpu_node_counts_its_gpus_and_the_unit_is_the_sites():
-    app, _real = _ssh(partitions=(GPU,), partition="gpu")
+    app = _ssh(partitions=(GPU,), partition="gpu")
     w = await _ensure_endpoint_up(app, shape="compute", whole_node=True)
     assert w.block.max_charge == 140.8 and "4 GPUs × 32" in w.block.charge_basis   # (128 + 4 × 32) × 0.55 h
     assert w.block.charge_unit == "billing units"

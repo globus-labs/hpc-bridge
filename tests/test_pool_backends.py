@@ -14,9 +14,11 @@ import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import backends, pool_backend
+from hpc_bridge.counterpart_block import CounterpartSessionBlock
 from hpc_bridge.counterpart_pool import CounterpartPoolBackend
 from hpc_bridge.mep_pool import MepPool
 from hpc_bridge.pool_backend import Ended, PoolBackend
+from hpc_bridge.session_block import SessionBlock
 from tests.support.runners import _Res
 
 SRC = Path(pool_backend.__file__).parent
@@ -80,15 +82,17 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
     assert isinstance(pool.starter, str) and pool.starter
     # what a pool leaves to the protocol is only what the protocol answers itself
     left = {name for name, want in asked.items() if getattr(kind, name) is want}
-    assert left - {"facts"} == {"next_block", "measure", "shares_worker", "frees_unknown"}
+    assert left - {"facts", "look"} == {"next_block", "measure", "shares_worker", "frees_unknown"}
     assert ("facts" in left) is kind.own_jobs   # what is known of its own jobs is in the ledger, not in this process
 
 
 def test_the_one_difference_the_queue_asks_about_is_whose_jobs_the_blocks_are():
     """Its own jobs have rows, are metered, can be ended here and outlive the endpoint; a facility's have and are none
-    of these. One word says all of it, and each pool must say it: the protocol has no default."""
+    of these. One word says all of it, and each slice says it itself, a batch's block too: the protocol has no
+    default."""
     assert CounterpartPoolBackend.own_jobs is True and MepPool.own_jobs is backends.EarlierPool.own_jobs is False
-    assert not hasattr(PoolBackend, "own_jobs")
+    for slice_ in (CounterpartPoolBackend, MepPool, CounterpartSessionBlock, SessionBlock):
+        assert vars(slice_)["own_jobs"] is (slice_ in (CounterpartPoolBackend, CounterpartSessionBlock)), slice_
     assert CounterpartPoolBackend.name != MepPool.name
 
 

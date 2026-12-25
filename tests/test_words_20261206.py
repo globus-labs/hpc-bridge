@@ -16,15 +16,20 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from hpc_bridge import binding
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import _confirmed, _submit, pbs, world  # noqa: F401 - the fixtures, by name
 from tests.test_campaign_phase3a import POOL, _open, _opened
 from tests.test_campaign_phase3a import world as camp_world  # noqa: F401 - the fixture, by name
 from tests.test_catalog_flow import MYBALANCE, _FakeRunner, _Res
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 SAME = "the SAME endpoint, not a new one"
 

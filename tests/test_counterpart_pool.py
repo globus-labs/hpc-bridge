@@ -275,8 +275,10 @@ def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, known,
 
 def _idle_out(site, node, first_s=None, look=None) -> None:
     """The block has nothing to run for its idle time, and ends its job. A look that cannot read one of the machine's
-    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again."""
-    for wait_s in (node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 5):
+    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again: each look is a
+    little later than the one before, by the machine's own clock too."""
+    for i, wait_s in enumerate((node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 9)):
+        time.sleep(0.1 * i)
         site.w.clock.advance(wait_s)
         (look or site.ex.tick)()
         if node.stopped:
@@ -1803,6 +1805,7 @@ class AnyOrder:
         self.ended: set[str] = set()                     # the jobs this test ended with whatever ran on them
         self.aborted = False
         self.kept = False                                # through a teardown
+        self.let: set[tuple[str, int]] = set()           # the rows that were out while their batch admitted no more
         self.took: set[str] = set()                      # the jobs whose node was given a command
         self.nothing: set[str] = set()                   # those that were over before their program was heard
         self.since = 0                                   # how many blocks there were at the last resume
@@ -1819,7 +1822,8 @@ class AnyOrder:
         kind, twice, n = self.r.choice([*KINDS, "held"]), self.r.random() < 0.4, self.r.randint(1, 7)
         name = f"{len(self.batches)}"
         command = f"echo ran >> @/ran.{name}.{{x}}; {KINDS[kind].replace('#', name)}"
-        self.batches[self.site.rows(n, command, idempotent=twice)] = (kind, twice)
+        if bid := self.site.rows(n, command, idempotent=twice):   # (a campaign that needs its yes records none)
+            self.batches[bid] = (kind, twice)
 
     def tick(self) -> None:
         self.site.tick(self.r.randint(1, 3))
@@ -1894,6 +1898,19 @@ class AnyOrder:
             out = asyncio.run(server._open_campaign(self.site.app, campaign_id=self.site.cid, confirm_spend=True))
             self.since = blocks if out.phase == "open" else self.since
             self.log.append(f"  -> resumed: {out.phase} {out.reason} {out.notice}")
+
+    def one_batch(self) -> None:
+        """One batch of the campaign is drained, or goes on again."""
+        bid = self.r.choice([*self.batches])
+        if self.site.led.batch(bid)["state"] == "admitting":
+            self.log.append(f"  -> {bid} drained: {asyncio.run(server._cancel(self.site.app, bid, 'drain')).status}")
+        else:
+            self.goes_on(bid)
+
+    def goes_on(self, bid: str) -> None:
+        if self.site.camp()["state"] == "open" and self.site.led.batch(bid)["state"] == "needs_confirmation":
+            out = asyncio.run(server._run_batch(self.site.app, batch_id=bid, confirm_spend=True))
+            self.log.append(f"  -> {bid} goes on: {out.phase} {out.reason}")
 
     def teardown(self) -> None:
         """The endpoint goes and the campaign is kept. What goes on without one submits nothing and stands none up.
@@ -1971,7 +1988,11 @@ class AnyOrder:
         if self.site.camp()["state"] == "closed":
             assert not self.up(), self.site.said()
         out = [t for t in self.site.led.campaign_holding(self.site.cid) if t["state"] == "in_flight"]
-        assert len(out) <= 1 or not any(t["last_try"] for t in out), f"a last try beside others: {out}"
+        self.let |= {(t["batch_id"], t["idx"]) for t in out
+                     if self.site.led.batch(t["batch_id"])["state"] != "admitting"}
+        last = [(t["batch_id"], t["idx"]) for t in out if t["last_try"]]
+        assert len(last) <= 1, f"two last tries at once: {out}"
+        assert not last or len(out) == 1 or last[0] in self.let, f"a last try beside others: {out}"
         for bid, (kind, twice) in self.batches.items():
             for t in self.site.led.tasks(bid):
                 at = (bid, t["idx"], t["state"])
@@ -1988,7 +2009,7 @@ class AnyOrder:
 
     def run(self, n: int) -> None:
         steps = [self.tick] * 6 + [self.start] * 4 + [self.rows, self.go, self.wrong, self.right] * 2 + [
-            self.end, self.later, self.restart, self.cancel, self.resume, self.dies, self.mute]
+            self.end, self.later, self.restart, self.cancel, self.resume, self.one_batch, self.dies, self.mute]
         if self.r.random() < 0.4:   # a facility where most blocks come to nothing
             steps = [s for s in steps if s not in (self.start, self.wrong)] + [self.start] + [self.dies, self.mute] * 4
         self.site.open()
@@ -2020,6 +2041,8 @@ class AnyOrder:
             self.site.w.clock.advance(5)
             asyncio.run(governance.tick(self.site.app))
             self.resume()
+            for bid in self.batches:
+                self.goes_on(bid)
             self.holds()
         for bid, (_kind, twice) in self.batches.items():
             lost = [t for t in self.site.led.tasks(bid) if t["state"] == "lost"]   # (one that never got to its end)

@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job
+from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job, sched_channel
 from hpc_bridge.context import facility_meta
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.ledger_session import owner_of
@@ -193,3 +193,16 @@ async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any
             return out
         out = await commands._poll_task(w.app, out.task_id, wait=0.5)
     raise AssertionError(out)
+
+
+def login_down(monkeypatch) -> list[bool]:
+    """The login shape answers no command (what was sent is not known to have run) until the list's item is False."""
+    real, down = sched_channel._login, [True]
+
+    async def login(app, cmd, *a, **kw):
+        if down[0]:
+            raise ConnectionError("the login shape did not answer")
+        return await real(app, cmd, *a, **kw)
+
+    monkeypatch.setattr(sched_channel, "_login", login)
+    return down

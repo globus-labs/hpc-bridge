@@ -19,7 +19,7 @@ import dataclasses
 import math
 import secrets
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -55,7 +55,6 @@ from .pool_backend import (
     RowRef,
     Sent,
     SliceFacts,
-    Verdict,
     Wait,
     uec_hash,
 )
@@ -118,6 +117,7 @@ class CounterpartSessionBlock(RowBackend):
     """The session's compute block, run by the node program, for one batch."""
 
     name: ClassVar[str] = "counterpart_block"
+    own_jobs: ClassVar[bool] = True
 
     batch_id: str
     rt: ShapeRuntime | None
@@ -162,9 +162,9 @@ class CounterpartSessionBlock(RowBackend):
         d = self._driver()
         unread = frozenset(r.ref for r in self.cut.values() if r.over_at is not None and not r.done())
         if self.rt is None or d is None:
-            return SliceFacts(watching=bool(unread), unread=unread)
+            return SliceFacts(unread=unread)
         return SliceFacts(job=d.native, workers=d.workers(), left_s=self._left(),
-                          seen_at=self.seen_at, watching=bool(unread), unread=unread)
+                          seen_at=self.seen_at, unread=unread)
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
         d = self._driver() if rt is None or rt is self.rt else None
@@ -272,7 +272,7 @@ class CounterpartSessionBlock(RowBackend):
             raise RuntimeError("this server is closing")
         rt.batch_inflight += 1
         rt.block.rows += 1
-        return Sent(key, rows, row, OnNode(rt, rt.block))
+        return Sent(key, rows, row, OnNode(rt, rt.block), own_job=True)
 
     def _start(self, app: AppCtx, row: Row, script: str, *, asked: bool) -> bool:
         return app.reconciler.start_or_none("batch-row", self._run_row(app, row, script, asked), key=row.task_id,
@@ -539,12 +539,8 @@ class CounterpartSessionBlock(RowBackend):
             self.watched[origin].let_go()
         return self.watched[origin]
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
-        """No verdicts: each row's own answer says what became of it (`_read_some`). The block's end is seen here."""
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
         self._see_end(app)
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     # ---- the block after this one ----
 
@@ -699,6 +695,10 @@ class Handover(RowBackend):
     before: RowBackend
 
     @property
+    def own_jobs(self) -> bool:
+        return self.now.own_jobs
+
+    @property
     def node(self) -> CounterpartSessionBlock:
         got = parts(self)[0]
         assert got is not None
@@ -759,11 +759,9 @@ class Handover(RowBackend):
         return Recovered(answers={**node.answers, **rest.answers}, strays=node.strays + rest.strays,
                          failed=node.failed + rest.failed, pending=pending, complete=rest.complete and not pending)
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
-        async for v in self.before.look(app, q, rec):
-            yield v
-        async for v in self.now.look(app, q, rec):
-            yield v
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
+        await self.before.look(app, q, rec)
+        await self.now.look(app, q, rec)
 
     async def next_block(self, app: AppCtx, q: Queue, rec: Record) -> NextBlock | None:
         return await self.now.next_block(app, q, rec)
@@ -783,8 +781,7 @@ class Handover(RowBackend):
 
     def facts(self) -> SliceFacts:
         now, before = self.now.facts(), self.before.facts()
-        return dataclasses.replace(now, groups=now.groups + before.groups, watching=now.watching or before.watching,
-                                   unread=now.unread | before.unread)
+        return dataclasses.replace(now, groups=now.groups + before.groups, unread=now.unread | before.unread)
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
         return self.now.measure(app, rt)
