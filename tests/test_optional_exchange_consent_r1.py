@@ -298,7 +298,7 @@ async def test_authenticate_stewards_checks_a_held_consent_and_force_asks_again(
     stores.hold(stores.consent, stores.consent_scopes)
     w = _world_with_login(tmp_path, monkeypatch)
     held = await login_gate._authenticate(w.app, stewards=True)
-    assert held.phase == "logged_in" and held.notice == login_gate.CONSENT_HELD, held
+    assert (held.phase, held.consent) == ("logged_in", "held"), held
     assert "where its facility and size allow" in held.notice and "gets a steward" not in held.notice
     assert [p["grant_type"] for p in auth.posts] == ["refresh_token", "refresh_token"]   # checked, not assumed
     forced = await login_gate._authenticate(w.app, stewards=True, force=True)
@@ -358,7 +358,7 @@ async def test_a_browser_decline_keeps_the_browser_and_the_next_ask_can_be_allow
     flow = w.app.exchange_flow
     assert no.phase == "failed", no
     assert not flow._browser_failed, "a decline marked the browser failed: the next ask would go to paste mode"
-    assert flow.declined and "access_denied" in (flow.error or "") and no.notice == login_gate.CONSENT_DECLINED, no
+    assert flow.declined and "access_denied" in (flow.error or "") and (no.consent, no.consent_stands) == ("declined", False), no
     yes = await login_gate._authenticate(w.app, stewards=True)   # the user changes their mind: the browser again
     assert yes.phase == "logged_in" and "where its facility and size allow" in yes.notice, yes
     assert len(browser.urls) == 2 and login.exchange_token() is not None
@@ -397,7 +397,7 @@ async def test_a_consent_given_as_another_identity_is_never_used_nor_kept(tmp_pa
     out = await _submit(w.app, command="sleep 60", envelope=CAP)
     auth.approve(_url_in(out.notice or ""), "made-up-paste-code-5", identity=OTHER)
     got = await login_gate._complete_login(w.app, "made-up-paste-code-5")   # the one link waiting decides
-    assert got.phase == "failed" and got.notice == login_gate.CONSENT_OTHER_IDENTITY, got
+    assert got.phase == "failed" and got.notice.startswith(login_gate.CONSENT_OTHER_IDENTITY), got
     assert stores.consent.get_token_data_by_resource_server() == {} and login.exchange_token() is None
 
 

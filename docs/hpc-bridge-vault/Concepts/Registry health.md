@@ -54,8 +54,8 @@ check's failure text. Proofs: `tests/test_worker_parsl_match.py` (the real seeds
 
 What a pilot that exits at once does next on a **facility** endpoint (parsl 2026.10: HTEX reads a terminal job that
 never connected as MISSING; `simple_error_handler` sets bad state when every block that executor ever had is FAILED or
-MISSING, threshold `max(1, init_blocks)`). hpc-bridge never gives a facility endpoint a fresh user endpoint per block
-request ([[warmth]] `_fresh_block`, SSH only), so it depends on the user endpoint the config lands on:
+MISSING, threshold `max(1, init_blocks)`). Without stewards, hpc-bridge does not give a facility endpoint a fresh user endpoint per
+block request, so it depends on the user endpoint the config lands on:
 - **A user endpoint with no block before it** (the usual case: Delta's and Anvil's user endpoints exit five idle
   minutes after their last task, `idle_heartbeats_soft: 10`): its first pilot dies → bad state → the check fails,
   parsl's strategy skips an executor in bad state, and the user endpoint stops. The facility relaunches nothing. But

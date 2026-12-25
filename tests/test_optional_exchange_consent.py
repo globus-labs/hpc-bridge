@@ -1,11 +1,13 @@
-"""The stewards' exchange consent is OPTIONAL (vault `Planned/Stewards.md` §8, B — the maintainer's call, 2026-12-17).
+"""The consent to the Academy exchange is apart from the login (vault `Planned/Stewards.md` §8, B, 2026-12-17), and
+stewards never need it given: work placed without it has none. What cannot go on without it asks for it and waits: a
+compute block, or a campaign, on an endpoint hpc-bridge set up (section 6).
 
 hpc-bridge's own Globus login asks only what hpc-bridge itself needs (Globus Compute and Auth). The Academy exchange's
 consent is a second, separate login against the same app and store (login.LoginFlow(exchange=True)), asked once per
 server by the first steward placement that finds no exchange token, and never waited for. Declining it — or never
 answering — means "hpc-bridge works, without stewards", never "no login": the record says `no_exchange_consent`, the
-agent is told once, in one plain line, how to turn stewards on later (authenticate(stewards=True)), and a consent given
-later is read by the next placement, with no restart.
+agent is told once, in one plain line, how to give it later (authenticate(stewards=True)), and a consent given later is
+read by the next placement, with no restart.
 
 Every Globus store here is an in-memory one holding made-up token data, read by the REAL Globus app the product builds
 (login._default_app_factory), so "which login is complete" is the SDK's own verdict. Nothing reaches a network: every
@@ -19,10 +21,21 @@ import uuid
 
 import pytest
 
-from hpc_bridge import config, exchange, ledger_session, login, login_gate, stewards
+from hpc_bridge import (
+    bring_up,
+    config,
+    core,
+    exchange,
+    ledger_session,
+    login,
+    login_flow_manager,
+    login_gate,
+    stewards,
+)
 from hpc_bridge.context import AppCtx
 from hpc_bridge.credentials import _required_scopes
 from hpc_bridge.login import LoginFlow
+from hpc_bridge.models import CampaignResult
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
 from tests.test_stewards import HOUR, STEWARD_MARKS, TOKEN, _box, _script, _submit, _world
@@ -176,11 +189,12 @@ async def test_with_stewards_on_and_no_exchange_consent_a_job_submits_with_none_
     box = _box(w, out.job.job_id)
     assert box is not None and (box["mailbox"], box["why_none"]) == (None, "no_exchange_consent"), box
     assert not any(m in _script(w, out.job.job_id) for m in STEWARD_MARKS)   # the script with no steward
-    # said plainly, once: optional, the pointer to what stewards send, the link, and how to turn them on later
+    # said plainly, once: what it is for, where that is described, what works without it, the link, and how to give it
+    # later
     notice = out.notice or ""
     assert notice.count(config.EXCHANGE_CONSENT_LATER) == 1, notice
-    for words in ("Academy exchange", "optional", "docs/user/stewards.md", "Declining or ignoring it changes nothing",
-                  "complete_login(code, stewards=True)", "authenticate(stewards=True)"):
+    for words in ("Academy exchange", "job stewards report through it", "docs/user/login.md",
+                  "submit_job work without it", "complete_login(code, stewards=True)", "authenticate(stewards=True)"):
         assert words in notice, words
     url = _url_in(notice)
     assert _scopes_of(url) == {"openid", _x()[1]}                 # the consent's own login: never the login's scopes
@@ -224,7 +238,7 @@ async def test_authenticate_with_stewards_asks_the_consent_alone_and_a_decline_c
     w = _world_with_login(tmp_path, monkeypatch, on=True)
     asked = await login_gate._authenticate(w.app, stewards=True)
     assert asked.phase == "needs_login" and asked.login_mode == "paste", asked
-    assert _x()[1] in _scopes_of(asked.login_url) and "optional" in asked.notice
+    assert _x()[1] in _scopes_of(asked.login_url) and "submit_job work without it" in asked.notice
     assert "complete_login(code, stewards=True)" in asked.notice and "Globus password" in asked.notice
     # asked by the agent: a placement asks no more, and the job still submits
     out = await _submit(w.app, command="sleep 60", envelope=CAP)
@@ -242,8 +256,8 @@ async def test_authenticate_with_stewards_asks_the_consent_alone_and_a_decline_c
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", declined)
     got = await login_gate._authenticate(w.app, stewards=True)
-    assert got.phase == "failed" and got.notice == login_gate.CONSENT_DECLINED, got
-    assert "stay off" in got.notice and "everything else works" in got.notice
+    assert (got.phase, got.consent, got.consent_stands) == ("failed", "declined", False), got
+    assert "job stewards stay off" in got.notice and "login commands and submit_job work" in got.notice
     assert LoginFlow().login_required() is False and not _consented()
 
 
@@ -261,9 +275,9 @@ async def test_a_user_who_gave_both_consents_sees_no_prompt(tmp_path, monkeypatc
     assert (await login_gate._authenticate(w.app)).phase == "logged_in"
 
 
-# ---- 5. stewards off: the exchange is never asked -----------------------------------------------------------------
+# ---- 5. stewards off: a job asks nothing, and a facility endpoint has no use for the consent ------------------------
 
-async def test_with_stewards_off_the_exchange_is_never_asked(tmp_path, monkeypatch, store):
+async def test_with_stewards_off_a_job_never_asks_for_the_exchange(tmp_path, monkeypatch, store):
     from hpc_bridge.login_flow_manager import paste_flow_url
 
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
@@ -272,11 +286,115 @@ async def test_with_stewards_off_the_exchange_is_never_asked(tmp_path, monkeypat
     out = await _submit(w.app, command="sleep 60")
     assert out.phase == "queued" and _box(w, out.job.job_id) is None
     assert w.app.exchange_flow.status() == "idle" and not w.app.exchange_note
+    rs, scope = _x()
+    assert rs not in login.required_scopes() and scope not in _scopes_of(paste_flow_url()[0])
+
+
+async def test_with_stewards_off_the_consent_can_still_be_given_where_compute_needs_it(tmp_path, monkeypatch, store,
+                                                                                       refresh):
+    """An endpoint hpc-bridge set up: its blocks take their commands through the exchange. On a facility's own endpoint
+    only stewards would use it, so with them off nothing is asked."""
+    store.hold(core=True)
+    w = _world_with_login(tmp_path, monkeypatch, on=False)
+    asked = await login_gate._authenticate(w.app, stewards=True)
+    assert (asked.phase, asked.consent) == ("needs_login", "asked") and _x()[1] in _scopes_of(asked.login_url), asked
+    assert "compute blocks and campaigns" in asked.notice and "optional" not in asked.notice, asked.notice
+    w.app.exchange_flow = _consent_flow()
+    w.app.facility.supported_shapes = ("compute",)
     got = await login_gate._authenticate(w.app, stewards=True)
     assert got.phase == "failed" and got.notice == login_gate.CONSENT_STEWARDS_OFF and got.login_url is None
     assert w.app.exchange_flow.status() == "idle"
-    rs, scope = _x()
-    assert rs not in login.required_scopes() and scope not in _scopes_of(paste_flow_url()[0])
+
+
+# ---- 6. a compute block, or a campaign, cannot go on without it: asked with a link that is good now ------------------
+
+def _block(app, **kw):
+    return bring_up._ensure_endpoint_up(app, **kw)
+
+
+def _campaign(app, **kw):
+    return core._open_campaign(app, pool={"partition": "main", "cores": 4, "walltime": "01:00:00",
+                                          "task_walltime_s": 60, "max_blocks": 1},
+                               **kw)
+
+
+def _stands(out) -> str:
+    return out.phase if isinstance(out, CampaignResult) else out.status
+
+
+@pytest.fixture
+def pasted(monkeypatch, store):
+    """The code a user pastes back is taken by Globus, which stores the consent."""
+    def stored(client, code, *, exchange=False):
+        store.hold(core=False, exchange=exchange)
+
+    monkeypatch.setattr(login_flow_manager, "store_paste_tokens", stored)
+
+
+@pytest.mark.parametrize("ask", [_block, _campaign])
+@pytest.mark.parametrize("on", [True, False], ids=["stewards-on", "stewards-off"])
+async def test_compute_asks_the_consent_and_goes_on_once_it_is_given(tmp_path, monkeypatch, store, refresh, pasted,
+                                                                     no_identity_lookup, on, ask):
+    store.hold(core=True)
+    w = _world_with_login(tmp_path, monkeypatch, on=on)
+    first, again = await ask(w.app), await ask(w.app, confirm_spend=True)
+    for out in (first, again):
+        assert _stands(out) in ("down", "refused"), out
+        for words in ("Academy exchange", "complete_login(code, stewards=True), then make this call again",
+                      "Nothing was submitted, and nothing bills"):
+            assert words in out.notice, (words, out.notice)
+        assert "hpc-bridge login" not in out.notice and "optional" not in out.notice, out.notice
+    assert _scopes_of(_url_in(first.notice)) == {"openid", _x()[1]}
+    assert _url_in(first.notice) == _url_in(again.notice)          # one page, however often the call is made
+    assert not w.sched.jobs()
+    done = await login_gate._complete_login(w.app, "made-up-one-time-code", stewards=True)
+    assert (done.consent, "compute blocks and campaigns can start" in done.notice) == ("given", True), done
+    assert ("stewards are on" in done.notice) is on, done
+    assert _stands(await ask(w.app)) == "needs_confirmation"
+
+
+@pytest.mark.parametrize("ask", [_block, _campaign])
+async def test_a_consent_given_while_the_call_waits_lets_that_call_go_on(tmp_path, monkeypatch, store, refresh,
+                                                                        no_identity_lookup, ask):
+    store.hold(core=True)
+    w = _world_with_login(tmp_path, monkeypatch, on=False)
+    start = login.LoginStart(login_url="https://auth.globus.org/v2/oauth2/authorize?made=up", mode="browser",
+                             expires_at=0.0)
+
+    async def given(flow, mode=None, *, rearm=True):
+        assert flow is w.app.exchange_flow
+        store.hold(core=False, exchange=True)
+        return start, "done"
+
+    monkeypatch.setattr(login_gate, "_start_login_and_wait", given)
+    out = await ask(w.app)
+    assert _stands(out) == "needs_confirmation", out
+    assert out.notice.startswith("Consent for the Academy exchange given as someone@example.org"), out.notice
+
+
+async def test_a_declined_consent_starts_no_block_and_the_next_call_asks_again(tmp_path, monkeypatch, store, refresh):
+    store.hold(core=True)
+    w = _world_with_login(tmp_path, monkeypatch, on=False)
+    ends = ["declined", "failed"]
+
+    async def ended(flow, mode=None, *, rearm=True):
+        how = ends.pop(0)
+        flow.declined, flow.error = how == "declined", "no browser could be opened" if how == "failed" else "declined"
+        return login.LoginStart(login_url="", mode="browser", expires_at=0.0), "failed"
+
+    monkeypatch.setattr(login_gate, "_start_login_and_wait", ended)
+    out = await _block(w.app, confirm_spend=True)
+    assert out.status == "down" and "without a consent" in out.notice and "asks again" in out.notice, out
+    out = await _block(w.app, confirm_spend=True)   # no browser here: the link to open anywhere, and a code to paste
+    assert out.status == "down" and _x()[1] in _scopes_of(_url_in(out.notice)), out
+    assert "one-time authorization CODE" in out.notice and not w.sched.jobs(), out
+
+
+async def test_hpc_bridges_own_login_comes_before_the_consent(tmp_path, monkeypatch, store, refresh):
+    w = _world_with_login(tmp_path, monkeypatch, on=False)
+    out = await _block(w.app)
+    assert out.status == "down" and "A Globus login is needed" in out.notice, out
+    assert _x()[1] not in _scopes_of(_url_in(out.notice)) and w.app.exchange_flow.status() == "idle", out
 
 
 # ---- the reads and the rotation never ask -----------------------------------------------------------------------

@@ -295,7 +295,7 @@ async def before_submit(app: Any, uec: Mapping[str, Any], run_login: LoginRunner
 
 
 async def while_queued(app: Any, job: str, run_login: LoginRunner, *, what: str = "it", array: bool = False) -> str:
-    """The sentence for a queued job (`what` names it: a block's pilot, a Job): the scheduler's planned start, or "" —
+    """The sentence for a queued job (`what` names it: a block's, a Job): the scheduler's planned start, or "" —
     no login shell, an id that is not one job's, no plan given. `array`: a Jobs-mode array, its base id recorded — on
     Slurm the plan read is its first pending task's, and said so; on PBS none is read."""
     from .context import scheduler_of

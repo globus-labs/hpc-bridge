@@ -32,6 +32,7 @@ from .cost import _billable
 from .models import (
     BatchStatus,
     BlockTerms,
+    CampaignResult,
     EndpointStatus,
     JobStatus,
     ShellOutcome,
@@ -56,7 +57,8 @@ STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing en
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
-_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus)   # an answer with a notice
+# an answer with a notice
+_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus, CampaignResult)
 
 
 def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
@@ -115,10 +117,11 @@ def _behind_notes(app: AppCtx) -> list[str]:
 
 
 def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
-    """The answer of a call that waited for a Globus login (login_gate._login_for) opens with who it landed as, once
-    (security review B-02: a foreign identity completing the link is seen at once). run_batch's and submit_job's own
-    ensure-ups leave it for their answers (`_say_env`). And it ends with the one ask for the stewards' optional
-    exchange consent, when its placement asked it (login_gate.take_consent_note), once."""
+    """The answer of a call that waited for a Globus login, or for the consent to the exchange, opens with who it landed
+    as, once (security review B-02: a foreign identity completing the link is seen at once; login_gate._login_for,
+    ask_compute_consent). run_batch's and submit_job's own ensure-ups leave it for their answers (`_say_env`). And it
+    ends with the stewards' one ask for that consent, when its placement asked it (login_gate.take_consent_note),
+    once."""
     if landed := login_gate.take_landed(app):
         out.notice = landed + (out.notice or "")
     if asked := login_gate.take_consent_note(app):

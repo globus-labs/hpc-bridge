@@ -123,8 +123,7 @@ async def cannot_offer(app: AppCtx) -> str | None:
     """Why no node job can be offered here, in words for the user: the node program answers over the Academy exchange,
     and the registry says this facility's compute nodes cannot reach it, or hpc-bridge holds no consent of the user's to
     it. None: nothing stands in the way. Asked before the spend, so no block is approved that could not be used. Where
-    hpc-bridge asks the user for that consent itself, it is asked here (`login_gate.ask_exchange_consent`: its link
-    rides on this answer)."""
+    the consent is missing it is asked for here, and waited for as a login is (`login_gate.ask_compute_consent`)."""
     if not serves(app):
         return None
     if facility_meta(app).node_exchange == "none":
@@ -134,10 +133,7 @@ async def cannot_offer(app: AppCtx) -> str | None:
                 "nothing bills.")
     if (no := await stewards.consent(app)) is None or no.state != "no_consent":
         return None
-    await login_gate.ask_exchange_consent(app)
-    return ("The compute block's commands go to its node over the Academy exchange, and there is no consent to it: "
-            f"{no.why or 'none is stored'}. Sign in with `hpc-bridge login`, which asks for it, then call "
-            "ensure_endpoint_up again. The login shape works without it. Nothing was submitted, and nothing bills.")
+    return await login_gate.ask_compute_consent(app, "a compute block")
 
 
 class Drivers:

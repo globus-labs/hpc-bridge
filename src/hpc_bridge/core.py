@@ -377,9 +377,7 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
                                       campaign_id=campaign_id, agent_id=agent.consent, exclude_jobs=exclude_jobs)
     if out.phase == "needs_confirmation" and (beside := earlier.campaign_note(app)):
         out.notice = beside + (out.notice or "")
-    if asked := login_gate.take_consent_note(app):   # its pool's placement asked the stewards' optional consent
-        out.notice = f"{out.notice} {asked}" if out.notice else asked
-    return out
+    return calls._said_landed(app, out)
 
 
 def _report_setting(app: AppCtx) -> issue_report.Setting:

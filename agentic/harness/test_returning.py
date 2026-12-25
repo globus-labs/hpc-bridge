@@ -199,6 +199,11 @@ def test_only_a_deletion_forces_another_endpoint_and_only_a_venv_change_a_rebuil
     assert not ru.same_endpoint_expected({**base, "ended": "torn_down"})
     assert not ru.same_endpoint_expected({**base, "remote": "endpoint_dir_deleted"})
     assert not ru.no_rebuild_expected({**base, "remote": "venv_deleted"})
+    # a deleted venv is there again, but for an endpoint left running: nothing of session 2 needs one
+    gone = {**base, "remote": "venv_deleted"}
+    assert ru.venv_under_home({**gone, "ended": "running"}, [], "/home/x").ok
+    assert not ru.venv_under_home({**gone, "ended": "torn_down"}, [], "/home/x").ok
+    assert ru.venv_under_home({**gone, "ended": "torn_down"}, ["/home/x/hpc-bridge/v"], "/home/x").ok
     assert not ru.no_rebuild_expected({**base, "gce": "changed"})
     killed = ru.Cell("x", {**base, "ended": "killed_earlier"})
     assert {"ru_same_endpoint", "ru_no_rebuild"} <= set(ru.expect_ok(killed))

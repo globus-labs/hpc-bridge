@@ -213,9 +213,6 @@ _LINE_RE = re.compile(
     + re.escape(_LINE_TAIL) + r"\Z",
     re.S,
 )
-# The one line the worker's check prints (also what the pilot probe quotes from a block's stderr).
-WORKER_SAID = re.compile(r"^hpc-bridge: endpoint venv (?P<venv>\S+) \(built on (?P<built>[^)]*)\) does not run on "
-                         r"(?P<host>\S+) \((?P<arch>[^)]*)\)$")
 
 
 def short_env_setup(base: str = "{venv}", *, python: str | None = None, gce: str | None = None,

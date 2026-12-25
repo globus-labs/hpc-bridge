@@ -91,10 +91,9 @@ It runs the endpoint's command in the environment the endpoint was started with,
 `env_setup`, and none under `~/hpc-bridge/` answered. Your blocks' jobs were cancelled; stop the `globus-compute-endpoint`
 process on the login node yourself, and the next connect builds a fresh environment.
 
-**"there is no consent to it"** (a compute block on your own endpoint). Your block's commands travel through the Academy
-exchange, and you have not given the consent for it. Open the link the agent gives you, or ask the agent to ask again
-(`authenticate(stewards=True)`), then say yes to the block again. Nothing was submitted or billed. With
-`HPC_BRIDGE_STEWARDS=0` the consent is not asked: turn stewards on once to give it.
+**"The user's Globus consent to the Academy exchange is needed"** (a compute block or a campaign on your own endpoint).
+Your commands travel to the block through the exchange, and you have not given the consent for it. Open the link the
+agent gives you; the agent then makes the same call again. Nothing was submitted or billed.
 
 **"the facility's compute nodes cannot reach it"**. The registry says these nodes cannot reach the exchange, so no
 block or campaign is offered. Ask the agent to run the work as a batch job (`submit_job`), or use the facility's own

@@ -9,12 +9,15 @@ no-account verdicts and marks the runners stale (warmth._forget_identity_verdict
 The flow itself — loopback listener, paste-back, the SDK's own client id and token store — is `login.py`,
 kept free of any import of the server or the runtime; this module is the seam between the two.
 
-The stewards' exchange consent is a second, OPTIONAL login of its own (vault `Planned/Stewards.md` §8, B; AppCtx
-`exchange_flow`), into a token-store namespace of its own (login._exchange_storage): asked once per server, by the
-first steward placement that found no exchange token (`ask_exchange_consent`) — the consent missing, another identity's,
-or one Globus refuses to renew (`consent_state`) — or when the agent calls authenticate(stewards=True)
-(`_exchange_consent`). Declined or never answered, it stores nothing: the login above is never touched, and work placed
-meanwhile has no steward. A pasted code reaches the flow it belongs to, or is refused in words (`_consent_code`).
+The consent to the Academy exchange is a second login of its own (vault `Planned/Stewards.md` §8, B; AppCtx
+`exchange_flow`), into a token-store namespace of its own (login._exchange_storage). Three calls ask it, where it is
+missing, another identity's, or one Globus refuses to renew (`consent_state`):
+- a compute block or a campaign that hpc-bridge's own program would run (`ask_compute_consent`): it cannot go on without
+  the consent, so the call waits for it, whether stewards are on or off;
+- the first steward placement of the server that found no exchange token (`ask_exchange_consent`): never waited for;
+- the agent's authenticate(stewards=True) (`_exchange_consent`).
+Declined or never answered, it stores nothing and the login above is never touched. A pasted code reaches the flow it
+belongs to, or is refused in words (`_consent_code`).
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ import asyncio
 from typing import Literal
 
 from . import config
-from .context import AppCtx
+from .context import AppCtx, facility_caps
 from .login import (
     LOGIN_EXPIRED,
     NO_LOGIN,
@@ -43,7 +46,7 @@ async def _start_login_and_wait(flow: LoginFlow, mode: LoginMode | None = None, 
     """Arm a login and, in browser mode, wait for it. Returns (start, status). A browser attempt that
     FAILS during the wait (no browser after all, Globus rejected the redirect) is re-armed at once in
     paste mode — the failure is remembered by the flow — so the caller shows a usable link, not an error.
-    `rearm` False (the optional exchange consent, which a decline also fails): the failure is the answer."""
+    `rearm` False (the exchange consent, which a decline also fails): the failure is the answer."""
     start = await asyncio.to_thread(flow.start, mode)
     if start.mode != "browser":
         return start, "waiting"  # paste mode: nothing to wait for — the user must hand us a code
@@ -105,30 +108,61 @@ def take_landed(app: AppCtx) -> str:
 # What a consent that holds lets happen — never more: a placement can still have none for its own reasons (`small`,
 # `unreachable`, `not_rendered`, `small_install`, `token_short`…; review round 1 of #399).
 CONSENT_ON = "stewards are on: work placed from now on gets one where its facility and size allow"
-# How the consent's paste code is handed back (the stewards' flag tells it from the login's: `_complete_login`).
+COMPUTE_ON = "compute blocks and campaigns can start on an endpoint hpc-bridge set up"
+# What stands without one: on a facility endpoint only its stewards stay off.
+STAY_OFF = "job stewards stay off; your Globus login is unaffected, and everything else works"
+COMPUTE_OFF = "no compute block or campaign can start on an endpoint hpc-bridge set up"
+# How the consent's paste code is handed back (the stewards' flag tells it from the login's: `_complete_login`), and how
+# it is asked where no link is at hand.
 CONSENT_COMPLETE = "complete_login(code, stewards=True)"
+SIGN_IN = "call authenticate(stewards=True) and give the user its link"
 
 
-def _consent_note(start: LoginStart, *, renew: bool = False) -> str:
-    """What the one ask for the exchange consent says, on the answer of the call whose placement asked it: plainly
-    optional, how to give it now (the link, by mode), and how to give it later (config.EXCHANGE_CONSENT_LATER). `renew`:
-    a consent given earlier that Globus refused to renew (revoked, or expired unused)."""
+def _compute_needs_it(app: AppCtx) -> bool:
+    """Compute here takes its commands through the exchange. On a facility's own endpoint they go through Globus
+    Compute, and only the stewards use the exchange."""
+    return facility_caps(app).owns_template
+
+
+def _consent_why(app: AppCtx) -> str:
+    return config.COMPUTE_CONSENT_WHY if _compute_needs_it(app) else config.EXCHANGE_CONSENT_WHY
+
+
+def _with_it(app: AppCtx) -> str:
+    """What a consent that holds lets happen on this route, with this server's settings."""
+    if not _compute_needs_it(app):
+        return CONSENT_ON
+    return f"{COMPUTE_ON}, and {CONSENT_ON}" if app.stewards else COMPUTE_ON
+
+
+def _without_it(app: AppCtx) -> str:
+    """What stands with none."""
+    if not _compute_needs_it(app):
+        return STAY_OFF
+    return (f"{COMPUTE_OFF}{', and job stewards stay off' if app.stewards else ''}; your Globus login is unaffected, "
+            "and login commands and submit_job work")
+
+
+def _consent_note(app: AppCtx, start: LoginStart, *, renew: bool = False) -> str:
+    """What the stewards' one ask for the exchange consent says, on the answer of the call whose placement asked it: why
+    (`_consent_why`), how to give it now (the link, by mode), and how to give it later (config.EXCHANGE_CONSENT_LATER).
+    `renew`: a consent given earlier that Globus refused to renew (revoked, or expired unused)."""
     lead = ("No steward for this work: the Academy exchange consent given earlier no longer works (Globus refused to "
             "renew it), so it is asked once more — " if renew else "No steward for this work: ")
     if start.mode == "browser":
         how = ("A Globus consent page for it should have opened in the user's browser; if none did, give the USER this "
-               f"link: {start.login_url} (single-use, ~10 minutes). Once they allow it, {CONSENT_ON}, with no "
-               "restart. ")
+               f"link: {start.login_url} (single-use, ~10 minutes). Once they allow it, {_with_it(app)}, with "
+               "no restart. ")
     else:
         how = (f"To give it, the USER opens this link: {start.login_url} — Globus then shows a one-time code: ask them "
                f"to paste it here and call {CONSENT_COMPLETE} with it (single-use, ~10 minutes). ")
-    return (lead + f"{config.EXCHANGE_CONSENT_WHY}. " + how + "Never ask the user for a Globus password. "
+    return (lead + f"{_consent_why(app)}. " + how + "Never ask the user for a Globus password. "
             + config.EXCHANGE_CONSENT_LATER)
 
 
 async def consent_state(flow: LoginFlow, *, check: bool = True) -> tuple[str, str | None]:
-    """Where the optional exchange consent stands, with why: `missing` — its store holds none; `other_identity` — it
-    is another Globus identity than the login's (the real store only: `exchange_identity_ok`), so it is never used;
+    """Where the exchange consent stands, with why: `missing` — its store holds none; `other_identity` — it is
+    another Globus identity than the login's (the real store only: `exchange_identity_ok`), so it is never used;
     else, with `check`, one forced refresh of its tokens (network, off the event loop; as the bootstrap gate checks the
     login): `works`, `expired` — Globus Auth refused the refresh (revoked at app.globus.org, or expired unused) — or
     `unchecked` (no answer either way). Without `check`: `works`."""
@@ -142,8 +176,8 @@ async def consent_state(flow: LoginFlow, *, check: bool = True) -> tuple[str, st
 
 
 async def ask_exchange_consent(app: AppCtx) -> None:
-    """The ONE ask, per server, for the optional consent to the stewards' exchange (vault `Planned/Stewards.md` §8, B):
-    called by a steward placement that found no exchange token (stewards.NO_CONSENT). When the consent is missing, is
+    """The stewards' ONE ask, per server, for the consent to the exchange (vault `Planned/Stewards.md` §8, B): called
+    by a steward placement that found no exchange token (stewards.NO_CONSENT). When the consent is missing, is
     another identity's (dropped first: `forget_exchange_consent`), or Globus refuses to renew it (`consent_state`:
     review round 1 of #399 — a dead one used to read as held, and was never asked again), it arms the consent's own
     login (`app.exchange_flow`: browser — the consent page opens in the user's browser; paste — a link and a code)
@@ -168,10 +202,10 @@ async def ask_exchange_consent(app: AppCtx) -> None:
             await asyncio.to_thread(forget_exchange_consent)
         start = await asyncio.to_thread(flow.start)
     except Exception as exc:  # noqa: BLE001 - the ask is a courtesy: the placement goes on without a steward
-        app.exchange_note = (f"No steward for this work: {config.EXCHANGE_CONSENT_WHY}. Its consent could not be asked "
+        app.exchange_note = (f"No steward for this work: {_consent_why(app)}. Its consent could not be asked "
                              f"just now ({type(exc).__name__}). {config.EXCHANGE_CONSENT_LATER}")
         return
-    app.exchange_note = _consent_note(start, renew=state == "expired")
+    app.exchange_note = _consent_note(app, start, renew=state == "expired")
 
 
 def take_consent_note(app: AppCtx) -> str:
@@ -182,14 +216,52 @@ def take_consent_note(app: AppCtx) -> str:
     return said
 
 
+async def ask_compute_consent(app: AppCtx, what: str) -> str | None:
+    """The ask of a call that cannot go on without the consent: `what` ("a compute block", "a campaign") takes its
+    commands through the exchange. Whether stewards are on does not matter. hpc-bridge's own login comes first, with its
+    own link (`_login_for`); then the consent's is armed and, in browser mode, waited for. Never under app.lock.
+
+    None: it landed (said once by this call's answer: `take_landed`), so the call goes on. Else why it does not, with a
+    link that is good now; nothing was submitted. A later call gives the same link while it waits, then a new one."""
+    if app.login_flow is not None and (needs := await _login_for(app)) is not None:
+        return needs
+    needs = (f"The user's Globus consent to the Academy exchange is needed before {what} can start here: its commands "
+             "go to its node over the exchange")
+    nothing = " Nothing was submitted, and nothing bills."
+    flow = app.exchange_flow
+    if flow is None:
+        return f"{needs}. To ask for it, {SIGN_IN}; then make this call again." + nothing
+    app.exchange_asked = True   # a steward placement asks no more: this link is the one ask
+    try:
+        state, _why = await consent_state(flow, check=False)
+        if state == "other_identity":
+            await asyncio.to_thread(forget_exchange_consent)
+        start, status = await _start_login_and_wait(flow, rearm=False)
+        if status == "done":
+            landed = await _consent_landed(app, flow)
+            if landed.phase != "logged_in":
+                return f"{landed.notice}{nothing}"
+            app.call.login_landed += f"{landed.notice} "
+            return None
+        if status == "failed" and flow.declined:
+            return f"{needs}. {DECLINED_WHY}. This call asks again when it is made again.{nothing}"
+        if status != "waiting":   # no browser could open it here (the next link is to paste a code from), or it lapsed
+            start, status = await asyncio.to_thread(flow.start), ""
+    except Exception as exc:  # noqa: BLE001 - the page could not be asked for: said, and nothing was started
+        return f"{needs}. It could not be asked just now ({type(exc).__name__}): make this call again.{nothing}"
+    return _login_notice(start, flow.error, resume=None, what=needs,
+                         why="login commands and submit_job work without it; docs/user/login.md says what it covers",
+                         complete=f"{CONSENT_COMPLETE}, then make this call again",
+                         waited_s=config.login_wait_s() if status == "waiting" else None) + nothing
+
+
 # What authenticate(stewards=True) answers when there is nothing to ask. No answer names the stewards' flag (vault
 # `Planned/Stewards.md` R5).
 CONSENT_STEWARDS_OFF = ("Job stewards are off in this server's settings, so it asks no consent for the exchange they "
                         "report through: nothing was asked, and nothing else changes.")
 CONSENT_NOT_NEEDED = "The exchange job stewards report through here needs no Globus consent: nothing was asked."
-CONSENT_HELD = f"The Academy exchange consent is held and works: {CONSENT_ON}."
 CONSENT_LOGIN_FIRST = ("hpc-bridge's own Globus login comes first, and none is stored: call authenticate() and give "
-                       "the user its link; then authenticate(stewards=True) asks the stewards' consent.")
+                       "the user its link; then authenticate(stewards=True) asks the exchange's consent.")
 # An ask that gave no new consent — declined, lapsed, failed — says what stands after it (`_no_new_consent`), never
 # "stewards stay off" while a consent that works is still stored (train C, the maintainer's real login check: a forced
 # re-ask declined left the earlier consent working, and the answer said stewards stay off). Any OAuth error redirect
@@ -198,24 +270,18 @@ CONSENT_LOGIN_FIRST = ("hpc-bridge's own Globus login comes first, and none is s
 DECLINED_WHY = ("The consent page came back without a consent (Globus answered with an error, most often the user's "
                 "Deny; its code is in oauth_error)")
 LAPSED_WHY = "The consent link lapsed unanswered"
-KEPT = "your earlier consent still stands, so stewards stay on; nothing changed"
-STAY_OFF = "job stewards stay off; your Globus login is unaffected, and everything else works"
 ASK_AGAIN = "authenticate(stewards=True) asks again."
-CONSENT_DECLINED = f"{DECLINED_WHY}: {STAY_OFF}. {ASK_AGAIN}"
-CONSENT_LAPSED = f"{LAPSED_WHY}: {STAY_OFF}. authenticate(stewards=True) gives a fresh one."
 CONSENT_OTHER_IDENTITY = ("That consent was given as another Globus identity than hpc-bridge's login, so it is not "
-                          "used and was not kept: job stewards stay off, and everything else works. "
-                          "authenticate(stewards=True) asks again; the user signs in as the identity of hpc-bridge's "
-                          "login.")
+                          "used and was not kept")
 # A pasted code with no consent link waiting for it (it lapsed — the ask is never waited for, so this is the common
 # case — or none was given): never handed to the login's own flow (review round 1 of #399).
-CONSENT_LINK_GONE = ("No stewards consent link waits for that code: its link lasts about 10 minutes, and this one "
-                     "lapsed (or none was given). Nothing was exchanged, and hpc-bridge's own login is untouched. "
+CONSENT_LINK_GONE = ("No link for the exchange's consent waits for that code: a link lasts about 10 minutes, and this "
+                     "one lapsed (or none was given). Nothing was exchanged, and hpc-bridge's own login is untouched. "
                      "authenticate(stewards=True) gives a fresh link.")
 # Both flows wait for a code, and a code does not say which page gave it: nothing is guessed.
-BOTH_WAITING = ("Two Globus links wait for a pasted code — hpc-bridge's login and the optional stewards consent — and "
-                "a code does not say which page gave it, so nothing was exchanged. Call complete_login(code, "
-                "stewards=True) if the user's code came from the stewards consent page, or complete_login(code, "
+BOTH_WAITING = ("Two Globus links wait for a pasted code — hpc-bridge's login and the consent to the Academy exchange "
+                "— and a code does not say which page gave it, so nothing was exchanged. Call complete_login(code, "
+                "stewards=True) if the user's code came from the exchange's consent page, or complete_login(code, "
                 "stewards=False) if it came from hpc-bridge's login page.")
 
 
@@ -224,41 +290,43 @@ async def _consent_landed(app: AppCtx, flow: LoginFlow) -> LoginStatus:
     kept (the real store: `exchange_identity_ok`, as a swarm's sign-in is checked)."""
     if flow.app_factory is None and not await asyncio.to_thread(exchange_identity_ok):
         await asyncio.to_thread(forget_exchange_consent)
-        return LoginStatus(phase="failed", consent="other_identity", consent_stands=False,
-                           notice=CONSENT_OTHER_IDENTITY)
+        return LoginStatus(phase="failed", consent="other_identity", consent_stands=False, notice=(
+            f"{CONSENT_OTHER_IDENTITY}: {_without_it(app)}. {ASK_AGAIN} The user signs in as the identity of "
+            "hpc-bridge's login."))
     return LoginStatus(phase="logged_in", consent="given", consent_stands=True, notice=(
-        "Consent for the Academy exchange given" + await _as_identity() + f": {CONSENT_ON}, with no restart."))
+        "Consent for the Academy exchange given" + await _as_identity() + f": {_with_it(app)}, with no restart."))
 
 
-async def _no_new_consent(flow: LoginFlow, outcome: ConsentOutcome, why: str, again: str) -> LoginStatus:
+async def _no_new_consent(app: AppCtx, flow: LoginFlow, outcome: ConsentOutcome, why: str, again: str) -> LoginStatus:
     """An ask that gave no new consent (`outcome`: declined, lapsed, failed — a code not taken), said by what stands
     after it: the consent's store is checked as `consent_state` checks it (one forced refresh). A consent that works
-    is still there ⇒ stewards stay on, and the answer says so — nothing per server turns them off: a placement reads
-    the store (stewards._token). None stored, or none that works ⇒ stewards stay off, the login untouched. Not checked
-    (no answer either way) ⇒ said so. `again`: how to ask once more."""
+    still stands, and the answer says so: whoever needs a token reads the store (stewards._token). None stored, or none
+    that works ⇒ what cannot run without it (`_without_it`), the login untouched. Not checked (no answer either way) ⇒
+    said so. `again`: how to ask once more."""
     state, detail = await consent_state(flow)
     stands = True if state == "works" else None if state == "unchecked" else False
     if stands:
-        words = f"{why}: {KEPT}."
+        words = f"{why}: your earlier consent still stands, so nothing changed: {_with_it(app)}."
     elif stands is None:
         words = (f"{why}. An earlier consent is still stored, but whether it works could not be checked just now "
-                 f"({detail}); if work keeps getting no steward, authenticate(stewards=True, force=True) asks again.")
+                 f"({detail}); if it is still said to be missing, authenticate(stewards=True, force=True) asks again.")
     else:
-        words = f"{why}: {STAY_OFF}. {again}"
+        words = f"{why}: {_without_it(app)}. {again}"
     return LoginStatus(phase="failed", consent=outcome, consent_stands=stands, notice=words,
                        oauth_error=flow.oauth_error if outcome == "declined" else None)
 
 
 async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = False) -> LoginStatus:
-    """authenticate(stewards=True): the optional exchange consent, asked now through its own login (the same
+    """authenticate(stewards=True): the exchange consent, asked now through its own login (the same
     browser/paste flow and wait as the login's, never re-armed in paste mode on a failure — a decline fails the flow
     too; never the login's own flow or store, so whatever happens the login stays as it was). A consent that is held
     is checked first (`consent_state`): one that works is said so; one Globus refused to renew, or another identity's,
     is asked again — and `force` asks again regardless (review round 1 of #399). hpc-bridge's own login comes first.
-    Asked, it counts as this server's one ask: a placement asks no more."""
+    With stewards off a facility endpoint has no use for it, so nothing is asked there. Asked, it counts as the
+    stewards' one ask: a placement asks no more."""
     from .exchange import exchange_scope
 
-    if not app.stewards:
+    if not app.stewards and not _compute_needs_it(app):
         return LoginStatus(phase="failed", consent="off", notice=CONSENT_STEWARDS_OFF)
     if exchange_scope() is None:
         return LoginStatus(phase="logged_in", consent="not_needed", notice=CONSENT_NOT_NEEDED)
@@ -272,11 +340,12 @@ async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = F
     if not force:
         state, why = await consent_state(flow)
         if state == "works":
-            return LoginStatus(phase="logged_in", consent="held", consent_stands=True, notice=CONSENT_HELD)
+            return LoginStatus(phase="logged_in", consent="held", consent_stands=True,
+                               notice=f"The Academy exchange consent is held and works: {_with_it(app)}.")
         if state == "unchecked":   # no answer either way: never call a consent dead for a network error
             return LoginStatus(phase="logged_in", consent="unchecked", notice=(
                 f"The Academy exchange consent is held; whether it still works could not be checked just now ({why}). "
-                "If work keeps getting no steward, call authenticate(stewards=True, force=True)."))
+                "If it is still said to be missing, call authenticate(stewards=True, force=True)."))
         if state == "other_identity":
             await asyncio.to_thread(forget_exchange_consent)
     start, status = await _start_login_and_wait(flow, mode, rearm=False)
@@ -284,21 +353,21 @@ async def _exchange_consent(app: AppCtx, mode: LoginMode | None, force: bool = F
         return await _consent_landed(app, flow)
     if status == "failed":
         if flow.declined:
-            return await _no_new_consent(flow, "declined", DECLINED_WHY, ASK_AGAIN)
-        return await _no_new_consent(flow, "failed", f"The consent page could not be completed in a browser here "
+            return await _no_new_consent(app, flow, "declined", DECLINED_WHY, ASK_AGAIN)
+        return await _no_new_consent(app, flow, "failed", f"The consent page could not be completed in a browser here "
                                      f"({flow.error})", "authenticate(stewards=True) asks again with a link to open "
                                      "anywhere and a code to paste back.")
     if status == "expired":
-        return await _no_new_consent(flow, "lapsed", LAPSED_WHY, "authenticate(stewards=True) gives a fresh one.")
-    what = ("The optional Globus consent for job stewards is asked again (the one given earlier no longer works)"
-            if state == "expired" else "The optional Globus consent for job stewards is asked")
+        return await _no_new_consent(app, flow, "lapsed", LAPSED_WHY, "authenticate(stewards=True) gives a fresh one.")
+    what = "The Globus consent to the Academy exchange is asked" + (
+        " again (the one given earlier no longer works)" if state == "expired" else "")
     return LoginStatus(phase="needs_login", consent="asked",
                        consent_stands=False if state in ("missing", "expired", "other_identity") else None,
                        login_url=start.login_url, login_mode=start.mode,
                        notice=_login_notice(start, flow.error, resume="authenticate(stewards=True)", what=what,
                                             complete=CONSENT_COMPLETE,
                                             waited_s=config.login_wait_s() if status == "waiting" else None,
-                                            why=config.EXCHANGE_CONSENT_WHY))
+                                            why=_consent_why(app)))
 
 
 async def _authenticate(app: AppCtx, force: bool = False, mode: LoginMode | None = None,
@@ -330,7 +399,7 @@ async def _authenticate(app: AppCtx, force: bool = False, mode: LoginMode | None
                                             waited_s=config.login_wait_s() if status == "waiting" else None, why=why))
 
 def _consent_code(app: AppCtx, stewards: bool | None) -> bool | None:
-    """Whose is a pasted code: True the stewards consent's, False the login's, None — both wait and nothing says which
+    """Whose is a pasted code: True the exchange consent's, False the login's, None — both wait and nothing says which
     (`BOTH_WAITING`). The agent's word first (`stewards`: the consent's notices say `stewards=True`). Unsaid: the flow
     that waits for one; neither waiting, the flow that last handed out a paste link (`LoginFlow.pasted_at`), so a
     consent code that comes after its link lapsed is told so and never reaches the login's flow (review round 1 of
@@ -381,8 +450,8 @@ async def _complete_consent(app: AppCtx, flow: LoginFlow, code: str) -> LoginSta
     try:
         await asyncio.to_thread(flow.complete_with_code, code)
     except Exception as exc:  # noqa: BLE001 - a bad/expired code is a structured outcome, not a crash
-        return await _no_new_consent(flow, "failed", f"consent code not accepted: {type(exc).__name__}: {exc}"[:300],
-                                     "authenticate(stewards=True) gives a fresh link.")
+        why = f"consent code not accepted: {type(exc).__name__}: {exc}"[:300]
+        return await _no_new_consent(app, flow, "failed", why, "authenticate(stewards=True) gives a fresh link.")
     return await _consent_landed(app, flow)
 
 
