@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
 
-from hpc_bridge import config, server
+from hpc_bridge import config, server, shapes
 
 _REACH_SECTIONS = ("## Many independent runs: `run_batch`",
                    "## Scheduler jobs and the budget envelope: `submit_job` (SSH facilities)",
@@ -119,17 +119,18 @@ def test_the_reach_guidance_falls_back_when_reach_md_is_missing(monkeypatch, tmp
 
 # ---- waits --------------------------------------------------------------------------------------------------------
 
-async def test_the_skill_and_poll_task_say_one_wait_goes_to_600_s_and_a_sleep_loop_holds_the_login_worker():
+async def test_the_skill_and_poll_task_say_one_wait_goes_to_600_s_and_a_sleep_loop_holds_a_login_worker():
     """The value-study pilot (2026-12-16): agents polled with poll_task(wait=60–90) and watched a job with
-    `sleep N; squeue` loops on the login shape, whose one worker the loop held (a scancel queued behind it)."""
+    `sleep N; squeue` loops on the login shape, whose one worker the loop held (a scancel queued behind it). It has two now."""
     import inspect
 
     skill = _flat((_skill_dir() / "SKILL.md").read_text())
     assert "`wait=` waits for it in one call, up to 600 s" in skill
     assert "**Never watch with a `sleep N; squeue` loop on the login shape**" in skill
-    assert "the login shape has one worker, shared by every session" in skill and "a `scancel` included" in skill
+    assert "the login shape runs two commands at a time, shared by every session" in skill
+    assert "a `scancel` included" in skill and shapes.LOGIN_WORKERS == 2   # the number the words give is the code's
     assert "`poll_task(task_id, wait=…)` waits on a running command (up to 600 s)" in skill
     doc = _flat(inspect.cleandoc(server.poll_task.__doc__ or ""))
     assert "(at most 600; default 0 = check once and return now)" in doc
-    assert "a `sleep N; squeue` loop in run_shell on the login shape would hold its only worker" in doc
+    assert "a `sleep N; squeue` loop in run_shell would hold one of the login shape's two workers" in doc
     assert "min(wait, 600.0)" in inspect.getsource(server._poll_task)  # the number the words give is the code's

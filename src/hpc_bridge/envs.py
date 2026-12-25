@@ -3,8 +3,8 @@ a software environment — one that exists on the facility (`activate`: the user
 conda env) or one BUILT from a requirements list (`requirements`).
 
 On an endpoint hpc-bridge stood up over SSH a built env is a SEPARATE user env, never the worker's: built on the login
-node — by a user endpoint of its own (the login shape's config plus `BUILD_UEC_KEY`), so a build never takes the login
-shape's ONE worker, and run_shell(shape="login") and a stop's scancel go on while it runs — and activated per command,
+node — by a user endpoint of its own (the login shape's config plus `BUILD_UEC_KEY`), so a build never takes a login
+shape's worker, and run_shell(shape="login") and a stop's scancel go on while it runs — and activated per command,
 batch row and job script. The block's config never changes, so switching env never needs a new block. An existing env
 is the user's line, run before each command on every kind of facility (on a facility's multi-user endpoint too: no new
 block). Building an env on a facility endpoint (its template's `requirements`, or its worker_init) is PR 4's, after a

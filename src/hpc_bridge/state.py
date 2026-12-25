@@ -100,13 +100,12 @@ _UNLOCKED_SAID: set[str] = set()
 
 
 @contextmanager
-def _locked(path: Path, *, unlocked_ok: bool = False) -> Iterator[None]:
+def _locked(path: Path) -> Iterator[None]:
     """An exclusive lock on `path`'s sibling `.lock` file (creating its directory, 0700, when there is none) — never
     blocking: tried without waiting (flock LOCK_NB, or msvcrt's non-blocking lock on Windows) for up to `LOCK_WAIT_S`,
     then OSError, which every caller reads as the record being unusable (fail closed). A lock service that hangs (an NFS
-    home) cannot freeze the caller. A filesystem with no locks at all (`_NO_LOCKS`) fails the same way, naming it —
-    unless `unlocked_ok`: the caller then goes on without the lock (the write itself is still atomic), said once per
-    directory on stderr."""
+    home) cannot freeze the caller. On a filesystem with no locks at all (`_NO_LOCKS`) the caller goes on without the
+    lock (the write itself is still atomic), said once per directory on stderr."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path.with_name(f"{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -123,9 +122,6 @@ def _locked(path: Path, *, unlocked_ok: bool = False) -> Iterator[None]:
             except OSError as exc:
                 if exc.errno not in _NO_LOCKS:
                     raise
-                if not unlocked_ok:
-                    raise OSError(exc.errno, f"{path.parent} has no file locks ({exc.strerror}), so {path.name} is "
-                                             "neither read nor written there") from None
                 if str(path.parent) not in _UNLOCKED_SAID:
                     _UNLOCKED_SAID.add(str(path.parent))
                     print(f"hpc-bridge: {path.parent} has no file locks ({exc.strerror}): its records are written "
@@ -183,14 +179,14 @@ class _JsonStore:
         """That a change here would be written: under the lock the file is read and written back as it is, so the lock,
         the directory and its free space are tried, not only the file's text. Raises OSError otherwise (StoreUnreadable,
         naming the file, when it cannot be read)."""
-        with _locked(self.path, unlocked_ok=True):
+        with _locked(self.path):
             write_private(self.path, json.dumps(self._read(), indent=2, sort_keys=True))
 
     def _update(self, key: str, change: Callable[[dict | None], dict | None]) -> dict | None:
         """One read-modify-write of `key` under the lock: `change` gets the record on disk now (None: none) and returns
         the record to write, or None to leave it. Returns what was written. Raises OSError (StoreUnreadable, a lock not
         had) when it cannot be written without losing another record."""
-        with _locked(self.path, unlocked_ok=True):
+        with _locked(self.path):
             data = self._read()
             new = change(data.get(key))
             if new is not None:
@@ -202,7 +198,7 @@ class _JsonStore:
         """Remove `key`. A file that cannot be read is left alone: no read sees its records anyway."""
         if not self.path.exists():
             return
-        with _locked(self.path, unlocked_ok=True):
+        with _locked(self.path):
             try:
                 data = self._read()
             except StoreUnreadable:

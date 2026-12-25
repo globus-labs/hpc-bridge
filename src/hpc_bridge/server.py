@@ -974,7 +974,7 @@ async def poll_task(task_id: str, ctx: Context, wait: float = 0.0, facility: _On
     Returns phase="complete" (exit_code, stdout, stderr) once the task finishes, or phase="running"
     if it's still going — poll again. `wait` optionally blocks up to that many seconds for the result
     before returning (at most 600; default 0 = check once and return now): one call can wait out a long
-    task, where a `sleep N; squeue` loop in run_shell on the login shape would hold its only worker. The task runs
+    task, where a `sleep N; squeue` loop in run_shell would hold one of the login shape's two workers. The task runs
     up to the block walltime and the block stays warm while it runs, so a long job never needs detaching. An unknown
     or ended task_id returns a failed outcome explaining why (already retrieved, or the block was
     stopped/repointed). One with no result past its ceiling still reads phase="running" — it may only be queued

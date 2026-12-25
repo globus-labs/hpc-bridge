@@ -169,7 +169,7 @@ class FacilityContext:
     # it becomes the session's once ready, the session's own serving meanwhile — review S4) and what became of it, said
     # once (`env_note`), what this server knows of each env by root and key (its state, a build out, when its full check
     # last passed), whether "installing runs build code" was said, and the runner env builds and checks go to — the
-    # login node's own user endpoint for them, never the login shape's one worker — with the endpoint and config it was
+    # login node's own user endpoint for them, never the login shape's workers — with the endpoint and config it was
     # made for (`env_runner_key`: another is a new runner). Like the choice above they outlive a stop, and are
     # forgotten with the binding (warmth._drop_all_shapes).
     env_spec: Any = None

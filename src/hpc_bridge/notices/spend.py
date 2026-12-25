@@ -370,14 +370,16 @@ def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
     return (f"This confirmation is for a new block: the {_changed(app, terms, rt)} changed from "
             f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch.left))
 
-def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ...] | None) -> str:
+def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ...] | None,
+                          left: LeftBlock | None) -> str:
     """For the call that switched the partition or account, confirmed and met a REJECTED submission at once: no new
-    block exists, so not `_switch_receipt` ("…this new one included") — only what became of the old terms' block, which
-    nothing cancels on a switch. Empty when nothing was switched, or the terms are back to the old ones."""
+    block exists, so not `_switch_receipt` — only what became of the old terms' block (`left`: read before the
+    confirmation, which clears `rt.switch`): behind Globus Compute nothing cancels it, and it still bills. Empty when
+    nothing was switched, or the terms are back to the old ones."""
     if switched is None or switched == block_key(app, rt):
         return ""
     return (f"The {_changed(app, switched, rt)} changed from {_old_terms(app, switched, rt)} in this call. "
-            + _switch_fate(app, rt.switch.left))
+            + _switch_fate(app, left))
 
 
 def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back: bool = False) -> str:
