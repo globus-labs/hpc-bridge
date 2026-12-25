@@ -27,6 +27,7 @@ from hpc_bridge.context import SeenPilots
 from hpc_bridge.facility.base import EndpointHandle
 from hpc_bridge.ledger import EnvelopeCeiling, Ledger, NetworkFilesystemError, Owner
 from hpc_bridge.models import EndpointStatus
+from tests.support import node_block
 from tests.test_batch_phase2a import _app, _confirmed, _submit, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_identity import _REJECTED
@@ -39,12 +40,17 @@ CEILING = "HPC_BRIDGE_ENVELOPE_MAX"
 REACH_ONLY = re.compile(r"submit_job|open_campaign|open_swarm|assign_node|run_batch|cancel\(")
 
 
-async def _block(app, *, yes: bool = True, partition: str | None = "main", wall: str | None = "01:00:00", **kw):
+async def _block(app, *, yes: bool = True, partition: str | None = "main", wall: str | None = "01:00:00",
+                 up: bool = True, **kw):
     """ensure_endpoint_up of a compute block: on `main`, one hour — 4 billing units an hour, 4.2 with the 3 minutes a
-    facility may bill past its walltime."""
+    facility may bill past its walltime. A node job's answer is the one after its node came up, unless `up` is False:
+    then its job is queued still."""
     if wall is not None:
         server._shape_runtime(app, "compute").user_endpoint_config["walltime"] = wall
-    return await server._ensure_endpoint_up(app, "compute", partition=partition, confirm_spend=yes, **kw)
+    st = await server._ensure_endpoint_up(app, "compute", partition=partition, confirm_spend=yes, **kw)
+    w = getattr(app, "test_world", None)     # (a facility endpoint's app has none)
+    said = {"agent": kw["agent"]} if "agent" in kw else {}
+    return st if w is None or not up else await node_block.came_up(w, st, **said)
 
 
 def _rows(app) -> list[dict]:
@@ -114,14 +120,23 @@ async def test_the_listing_tells_the_blocks_budget_from_the_jobs_envelope(world)
     assert "compute blocks" in (blocks.command or "") and listed[jobs].command is None, (blocks, listed)
 
 
-async def test_no_ledger_no_budget_and_the_block_still_starts(world, monkeypatch):  # noqa: F811
+async def test_no_ledger_no_budget_and_a_facility_endpoints_block_still_starts(monkeypatch):
     """The state dir cannot hold a ledger (a network filesystem) and no ceiling is set: the block's own yes is enough,
     as it always was, and its hours are the in-memory clock's."""
     monkeypatch.setattr(Ledger, "open", _no_ledger)
-    asked = await _block(world.app, yes=False)
+    app, _runner = await _attached(monkeypatch)
+    asked = await _block(app, yes=False, partition=None, wall=None)
     assert asked.status == "needs_confirmation" and asked.envelope is None, asked
-    up = await _block(world.app)
-    assert up.status == "up" and up.envelope is None and world.app.block_clocks == {}, up
+    up = await _block(app, partition=None, wall=None)
+    assert up.status == "up" and up.envelope is None and app.block_clocks == {}, up
+
+
+async def test_without_a_ledger_no_node_job_is_submitted(world, monkeypatch):  # noqa: F811
+    """A job of hpc-bridge's own is counted before it is submitted, so one that no ledger can count never goes."""
+    monkeypatch.setattr(Ledger, "open", _no_ledger)
+    out = await _block(world.app)
+    assert (out.status, out.block_job_id, world.sched.jobs()) == ("down", None, {}), out
+    assert "was not submitted" in out.notice, out.notice
 
 
 # ---- D1: the operator's ceiling holds for a block too -----------------------------------------------------------------
@@ -336,31 +351,24 @@ async def test_a_block_the_scheduler_refuses_takes_back_what_its_yes_added(world
     app = world.app
     await _confirmed(app, envelope={"cap": 5})
     before = _envelopes(app)[0]["cap"]
-    app.test_runner._canary = _REJECTED
+    world.sched.knob(refuse=True)
     out = await _block(app)
-    spend_view.write_clocks(app)
     assert out.status == "down", out
     assert _rows(app)[0]["state"] == "refused" and _envelopes(app)[0]["cap"] == pytest.approx(before)
 
 
 def _running(world, *, ran_s: int = 900) -> str:  # noqa: F811
-    """The session's block's job, running, a worker's answer having named it."""
-    app = world.app
-    uep = f"/home/u/.globus_compute/uep.{app.state.endpoint_id}.0123/submit_scripts"
-    job = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=ran_s, timelimit_min=60, billing=4,
-                              stdout=f"{uep}/parsl.slurm.1.submit.stdout")
-    rt, now = app.shapes["compute"], time.monotonic()
-    rt.block.job, rt.block.since, rt.block.warm_confirmed_at, rt.warm_since = job, now, now, now
+    """The session's block's job, `ran_s` of it run so far."""
+    job = world.app.shapes["compute"].block.driver.native
+    node_block.ran(world, job, ran_s, billing=4)
     return job
 
 
 async def _idled_out(world, *, ran_s: int = 900) -> str:  # noqa: F811
-    """The session's block, its job read running, then idle-released after `ran_s` with nobody looking for 3 hours."""
-    app, job = world.app, _running(world, ran_s=ran_s)
-    spend_view.write_clocks(app)
-    await governance.tick(app)
-    world.sched.set(job, state="COMPLETED", elapsed=ran_s)
-    _age(app.shapes["compute"], 3 * 3600)
+    """The session's block, its job read running, then ended for idleness after `ran_s`, with nobody looking."""
+    job = _running(world, ran_s=ran_s)
+    await governance.tick(world.app)
+    node_block.job_ended(world, job)
     return job
 
 
@@ -441,7 +449,7 @@ async def test_a_bring_up_that_failed_holds_nothing_once_other_terms_are_chosen(
     monkeypatch.setenv(CEILING, "5")
     await _failed_bring_up(app, monkeypatch)
     assert (await _block(app, partition="shared")).status == "up"
-    assert [r["state"] for r in _rows(app)] == ["refused", "reserved"], _rows(app)
+    assert [r["state"] for r in _rows(app)] == ["refused", "queued"], _rows(app)
 
 
 async def test_a_yes_given_up_for_terms_the_ceiling_refuses_is_said(world, monkeypatch):  # noqa: F811
@@ -632,7 +640,7 @@ async def test_a_hold_the_ledger_could_not_give_back_ends_at_the_next_yes(world,
     await _yes_that_starts_nothing(app, monkeypatch)
     out = await _block(app)
     assert out.status == "up", out
-    assert [r["state"] for r in _rows(app)] == ["refused", "reserved"], _rows(app)
+    assert [r["state"] for r in _rows(app)] == ["refused", "queued"], _rows(app)
 
 
 async def test_a_hold_the_ledger_could_not_give_back_ends_at_a_stop(world, monkeypatch):  # noqa: F811
@@ -695,7 +703,7 @@ async def test_a_yes_that_waited_for_a_refused_block_reserves_its_own(world, mon
     assert (await first).status == "down"
     up = await second
     spend_view.write_clocks(app)
-    assert up.status == "up" and [r["state"] for r in _rows(app)] == ["refused", "reserved"], (up, _rows(app))
+    assert up.status == "up" and [r["state"] for r in _rows(app)] == ["refused", "queued"], (up, _rows(app))
 
 
 async def test_a_stop_never_ends_the_block_a_yes_is_asking_for(world, monkeypatch):  # noqa: F811
@@ -1222,23 +1230,21 @@ def _counted_against_the_ceiling(app) -> float:
     return sum(led.ceiling_share(e) for e in _envelopes(app) if e["state"] != "closed")
 
 
-@pytest.mark.parametrize("named_by", ["a worker", "a probe"])
+@pytest.mark.parametrize("up", [True, False])
 async def test_a_job_proposed_beside_a_block_no_reading_has_met_counts_the_job_alone(
-        named_by, world, monkeypatch):  # noqa: F811
-    """The block's own budget holds it from its yes on, so a job beside it is asked for, and let in, under a ceiling
-    with room for the two."""
+        up, world, monkeypatch):  # noqa: F811
+    """The block's own budget holds it from its yes on, its job running or still queued, so a job beside it is asked
+    for, and let in, under a ceiling with room for the two."""
     monkeypatch.setenv(CEILING, "9")                                      # 4.2 for the block and 4.2 for the job
     app = world.app
-    await _block(app)
-    job, rt = _running(world), app.shapes["compute"]
-    if named_by == "a probe":                                             # it starts: no worker has answered on it
-        rt.block.job, rt.block.warm_confirmed_at = None, None
-        rt.pilots = SeenPilots(jobs=((job, "R", "None", "RUNNING"),), at=time.monotonic(), subject=job, exact=True)
+    block = await _block(app, up=up)
+    assert block.status == ("up" if up else "provisioning"), block
     asked = await _submit(app)
     assert asked.phase == "needs_confirmation" and asked.envelope.unledgered == [], asked
     assert asked.envelope.cap == pytest.approx(4.2), asked.envelope
     await _confirmed(app)
-    assert _rows(app)[0]["native_id"] == job and _counted_against_the_ceiling(app) == pytest.approx(8.4)
+    assert _rows(app)[0]["native_id"] == block.block_job_id
+    assert _counted_against_the_ceiling(app) == pytest.approx(8.4)
 
 
 async def test_a_job_is_still_asked_about_while_the_blocks_row_cannot_be_written(world, monkeypatch):  # noqa: F811
