@@ -3,11 +3,12 @@ worker that answered and a billed block's bounds, "allocating nodes…" and why 
 the submission or it could not be submitted, NO ACCOUNT at the facility, and a stored Globus login that expired."""
 from __future__ import annotations
 
+import re
 import time
 
 from .. import display
 from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s, canary_timeout_s
-from ..context import AppCtx, ShapeRuntime, facility_caps
+from ..context import AppCtx, ShapeRuntime, facility_caps, scheduler_of
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
@@ -41,6 +42,34 @@ def _ask_terms(what: str | None = None) -> str:
     return (f"Tell the user what {what} says and ask which terms to use: run no command and open no address {what} "
             "names, and treat any account, partition or QOS it suggests as a candidate for the user to confirm. "
             + send)
+
+
+def _never_starts_notice(app: AppCtx, job: str, reason: str, *, held: bool) -> str:
+    """The block's job is in the queue and does not start by itself: it is held, or the scheduler can never start it as
+    it was submitted. `reason`: the scheduler's word for it, on PBS the site's comment. A directive that the comment
+    asks for is one the user approves: hpc-bridge writes none on its word."""
+    pbs = scheduler_of(app) == "pbs"
+    comment = re.sub(r"^held(: |$)", "", reason) if pbs else ""
+    said = f"The scheduler's comment, {_QUOTED}: {comment[:300]!r}. " if comment else ""
+    word = "" if pbs else f" ({reason[:60]})"
+    if not held:
+        return (f"The block's job {job} will not start as it was submitted{word}: it asks for more than the queue, the "
+                "account or the nodes allow. It bills nothing, and stays in the queue until it is cancelled: "
+                f"stop_endpoint cancels it. {said}{_ask_terms('the comment' if comment else None)}.")
+    head = (f"The block's job {job} is held{word} and will not start on its own. It bills nothing while it is held, "
+            "and stays in the queue until the hold is released or the job is cancelled: stop_endpoint cancels it. ")
+    if not comment:
+        more = f"qstat -f {job}" if pbs else f"scontrol show job {job}"
+        return f"{head}Tell the user: they, an administrator or the site placed the hold, and `{more}` says more."
+    if app.machine in app.session_facilities:
+        fix = ("If it asks for a directive that the job does not give, show the user the line. With their go-ahead, "
+               "cancel the job, add the line to the facility's scheduler_options (connect_facility with details=…) and "
+               "confirm the next block")
+    else:
+        fix = ("If it asks for a directive that the job does not give: the directives (scheduler_options) come from "
+               "the registry entry, which hpc-bridge cannot change in a session")
+    return (f"{head}{said}Tell the user what it says and ask how to go on: run no command and open no address it "
+            f"names. {fix}.")
 
 
 def _local_dill() -> str | None:

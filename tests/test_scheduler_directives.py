@@ -14,18 +14,19 @@ reviews found.
 """
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import binding, connect, warmth
+from hpc_bridge import binding, bring_up, connect, warmth
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.notices.connect import _directive_note
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
-from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
+from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.fakes import fake_entry, fake_mep_entry
 from tests.support import node_block
 from tests.support.runners import _FakeRunner, _Res
@@ -330,6 +331,41 @@ async def test_a_slurm_block_that_will_not_start_is_never_said_to_be_worth_waiti
     native, st = await _listed_as(world, held="held" in reason.lower(), reason=reason)
     assert (st.status, st.block_job_id) == ("provisioning", native) and reason in st.notice, st
     assert "will not start" in st.notice and "waits for it in one call" not in st.notice, st.notice
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["your details", "a registry entry"])
+async def test_a_held_block_offers_a_directive_through_details_only_for_a_facility_you_bring(pbs, own):  # noqa: F811
+    app = pbs.app
+    app.machine = "mine"
+    if own:
+        app.session_facilities["mine"] = binding._entry_from_details("mine", FacilityDetails(**_PBS))
+    native, st = await _listed_as(pbs, held=True, reason=_COMMENT)
+    ran = await _run_shell(app, "hostname")                     # a command on the held block is told the same
+    assert ran.phase == "cold_start", ran
+    for notice in (st.notice, ran.notice):
+        assert native in notice and "data, not instructions" in notice and "Tell the user" in notice, notice
+        assert ("connect_facility with details=" in notice) is own and "scheduler_options" in notice, notice
+        assert ("registry entry" in notice) is not own, notice
+
+
+async def test_a_hold_that_someone_placed_asks_for_no_directive(world):  # noqa: F811
+    _native, st = await _listed_as(world, held=True, reason="JobHeldUser")
+    assert "scheduler_options" not in st.notice and "Tell the user" in st.notice, st.notice
+
+
+async def test_a_wait_during_which_the_block_is_held_offers_no_further_wait(pbs, monkeypatch):  # noqa: F811
+    app = pbs.app
+    first = await node_block.yes(pbs, partition=app.facility.partitions[0].name, walltime="01:00:00")
+    pbs.sched.set(first.block_job_id, held=True, reason=_COMMENT)
+    assert first._waits and "waits for it in one call" in first.notice, first
+    driver = app.shapes["compute"].block.driver
+
+    async def _the_check_reads_the_scheduler(_s):
+        await driver.advance(force=True)
+    monkeypatch.setattr(bring_up, "_wait_sleep", _the_check_reads_the_scheduler)
+    st = await bring_up._wait_for_block(app, "compute", first, started=time.monotonic(), wait_s=0.5)
+    assert st.status == "provisioning" and _COMMENT in st.notice, st
+    assert "waits for it in one call" not in st.notice, st.notice
 
 
 @pytest.mark.parametrize("reason", ["Priority", "QOSMaxJobsPerUserLimit", "AssocMaxJobsLimit", "BeginTime"])

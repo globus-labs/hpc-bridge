@@ -1209,10 +1209,10 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
                                     _dispatch_error_suffix(rt.last_canary))
         return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
     if not landed(watch.check):
-        driver = watch.rt.block.driver
+        cold = driver.cold() if (driver := watch.rt.block.driver) is not None else None
         return _still_coming_up(first, time.monotonic() - started, shape,
-                                out=watch.runner.pending_check() is watch.check,
-                                now=driver.cold().words if driver is not None else None)
+                                out=watch.runner.pending_check() is watch.check and not (cold and cold.stuck),
+                                now=cold.words if cold is not None else None)
     token = warmth.WATCH.set(watch)
     try:
         last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
@@ -1253,7 +1253,8 @@ def _restated(first: EndpointStatus) -> EndpointStatus:
 def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool,
                      now: str | None = None) -> EndpointStatus:
     """A wait that ended with the block still coming up: the call's first answer, saying so — and offering the wait
-    again only while the check it watched is still out (`out`; past its time the next call sends it again)."""
+    again only while there is something to wait for (`out`: the check it watched is still out, and the block's job is
+    not held)."""
     st = _restated(first)
     again = _wait_advice(shape) if out else " The next ensure_endpoint_up looks again."
     said = now or "the check sent to the block has not been answered yet."

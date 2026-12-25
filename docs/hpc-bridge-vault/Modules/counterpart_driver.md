@@ -43,7 +43,7 @@ The rest of the session is the same: the tools, the terms, the spend question, c
 
 ### Not up, and over
 
-- `cold` says the job's id, state, the scheduler's reason and estimate from the first poll on. A node that could not run the program (`node_job.Refused`) is said in its own words.
+- `cold` says the job's id, state, the scheduler's reason and estimate from the first poll on. A job that never starts by itself is said to be that (`earlier._state`: H held, N never started as submitted), and no wait is offered for it (`Cold.stuck`, [[notices]] `_never_starts_notice`). A node that could not run the program (`node_job.Refused`) is said in its own words.
 - **A node program that never reaches the exchange** (compute nodes without a way out) looks like a slow start, and at its end like an idle block: it writes "idle" itself. Both are told apart. A running job is said to be unreachable when it has run `UNHEARD_S` (180 s), its mailbox was read and is empty, and its directory was read and holds no word of a start; one that is over, when its mailbox is still empty after the scheduler's word. The words ride on the next spend question, so another block is not approved unaware. hpc-bridge does not cancel such a job by itself: `stop_endpoint` does, or its idle window.
 - After a sleep of this machine the node and the scheduler are asked again before the next command (`woke`).
 

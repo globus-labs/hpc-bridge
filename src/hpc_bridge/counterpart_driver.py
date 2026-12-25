@@ -66,6 +66,7 @@ from .context import (
 from .context import serves as serves
 from .ledger import JOB_LIVE, Ledger, LedgerError
 from .ledger_session import ledger_if_any, ledger_of
+from .notices.block import _never_starts_notice
 from .runner import (
     _CANARY_USER,
     ARG_MAX_BYTES,
@@ -859,6 +860,9 @@ class NodeBlock:
         if self._node_refused is not None:
             return Cold(f"{self._node_refused}. The block's job {job} is ending.", job=job, state=self._state)
         if self._state in ("queued", "held", "reserved", ""):
+            if (kind := earlier._state("PENDING", self._reason)) in ("H", "N"):
+                return Cold(_never_starts_notice(self._app, job, self._reason, held=kind == "H"), job=job,
+                            state=self._state, reason=self._reason, stuck=True)
             why = f" ({self._reason})" if self._reason else ""
             return Cold(f"The block's job {job} is {self._state or 'queued'}{why}.", job=job, state=self._state,
                         reason=self._reason, queued=True)

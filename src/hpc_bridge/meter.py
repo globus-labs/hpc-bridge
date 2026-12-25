@@ -564,7 +564,9 @@ def parse_pbs(out: str) -> SchedView:
         ncpus = rl.get("ncpus")
         task = re.search(r"\[(\d+)\]", k)
         v.names.setdefault(base, str(j.get("Job_Name") or ""))
-        why = "held" if st == "H" else str(j.get("comment") or "")
+        why = str(j.get("comment") or "")
+        if st == "H":   # the comment is the only place where the site says what a held job lacks
+            why = f"held: {why}" if why else "held"
         if state == "PENDING" and why:
             v.reasons.setdefault(base, why)
         v.rows.setdefault(base, []).append(Row(
@@ -572,7 +574,7 @@ def parse_pbs(out: str) -> SchedView:
             elapsed_s=elapsed, limit_s=_pbs_secs(rl.get("walltime")), billing=None,
             partition=j.get("queue"), account=j.get("Account_Name"),
             exit_code=j.get("Exit_status") if isinstance(j.get("Exit_status"), int) else None,
-            reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
+            reason=why or None,
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
             nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
             started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at,

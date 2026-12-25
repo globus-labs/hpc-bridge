@@ -484,8 +484,8 @@ def _scheduler_of(app: AppCtx, rows: list[dict]) -> str:
 
 # Why a node job waits, in the scheduler's words (`meter.job_reading`'s reason), where it never starts as it is:
 # - a HOLD (JobHeldUser / JobHeldAdmin, JobHoldMaxRequeue, "launch failed requeued held", "job requeued in held state";
-#   the meter's "held" for a PBS job in state H): not until someone releases it;
-_HOLD_REASON = re.compile(r"JobHe?ld|JobHold|requeued.held|held state|^held$", re.I)
+#   the meter's "held", and the comment, for a PBS job in state H): not until someone releases it;
+_HOLD_REASON = re.compile(r"JobHe?ld|JobHold|requeued.held|held state|^held\b", re.I)
 # - a request that can never be met AS SUBMITTED (Slurm leaves such a job PENDING forever unless EnforcePartLimits
 #   rejects it at submit): a per-job limit of the partition, QOS or association, an invalid account or QOS, a QOS the
 #   association may not use, a constraint no node has, a dependency that can never be satisfied — and PBS Pro's own

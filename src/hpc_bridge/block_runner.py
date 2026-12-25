@@ -98,8 +98,8 @@ class Gone:
 @dataclass(frozen=True)
 class Cold:
     """Why a block is not up yet: `words` for the notice; its scheduler job, once it has one, in the scheduler's own
-    `state` and `reason`. `queued`: the scheduler has it and it has not started. `stuck`: nothing moves it on but
-    another call (it could not be submitted yet), so there is nothing to wait for."""
+    `state` and `reason`. `queued`: the scheduler has it, and starts it in its turn. `stuck`: it does not move on by
+    itself (it could not be submitted yet, or its job is held), so there is nothing to wait for."""
 
     words: str
     job: str | None = None
