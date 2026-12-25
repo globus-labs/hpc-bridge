@@ -317,9 +317,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
-- **A yes to a new block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
+- **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
-  ran on, with nothing left that could release it. Make the same call again once it has ended.
+  ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is
+  answered so too: its check could start one more. Make the same call again once it has ended.
 - **A batch whose rows were presumed lost ends once their block has** (SSH route). After a server restart such rows
   were left out of the look at the scheduler, so they were never settled and their batch never finished. They are now
   `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`.
