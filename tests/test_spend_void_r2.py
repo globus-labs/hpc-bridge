@@ -20,11 +20,7 @@ from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import MEP_UUID
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_batch_phase1 import _batch_app, _ok_report, _start
-from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
-    RECEIPT,
-    TIMED_OUT,
-    _short_gap,
-)
+from tests.test_rejected_words import RECEIPT, TIMED_OUT
 from tests.test_restart_block_record import _answer, _mep_server, _open
 
 _MAYBE = "may have queued a job"

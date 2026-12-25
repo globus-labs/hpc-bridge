@@ -475,12 +475,9 @@ async def test_an_empty_store_file_still_records_the_pin_at_bring_up(tmp_path):
 @pytest.mark.parametrize("code", ["ENOLCK", "EOPNOTSUPP"])
 def test_a_filesystem_with_no_locks_still_takes_the_stores_writes(monkeypatch, capsys, tmp_path, code):
     """Review round 2 (3): a state dir whose filesystem has no lock service failed every write with a bare errno;
-    those writes had worked, unlocked, before. They are written unlocked (still atomic), said once on stderr. The
-    record of sent checks still fails closed there: a lost update could hide a queued check."""
+    those writes had worked, unlocked, before. They are written unlocked (still atomic), said once on stderr."""
     import errno
     import fcntl
-
-    from hpc_bridge import state
 
     def no_locks(fd, op):
         raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
@@ -492,7 +489,6 @@ def test_a_filesystem_with_no_locks_still_takes_the_stores_writes(monkeypatch, c
     assert FacilityStore(tmp_path / "facilities.json").get("h") == {"ssh_host": "h"}
     err = capsys.readouterr().err
     assert err.count("no file locks") == 1 and str(tmp_path) in err and "lose an update" in err
-    assert state.SentCheckStore(tmp_path / "sent-checks").update("eid", [{"task_id": "t"}], set()) is False
 
 
 # --- review round 2: one read-modify-write under the lock --------------------------------------------------------------
@@ -657,22 +653,3 @@ async def test_a_store_that_cannot_be_written_stops_the_bring_up_before_it_acts(
     finally:
         read_only.chmod(0o700)
         (locked_out / "endpoints.json.lock").chmod(0o600)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="flock")
-def test_a_read_on_a_filesystem_with_no_locks_says_so_for_a_read(monkeypatch, tmp_path):
-    """Review round 3 (6): the record of sent checks, read where there are no file locks, said it "was not written"."""
-    import errno
-    import fcntl
-
-    from hpc_bridge import state
-
-    sent = state.SentCheckStore(tmp_path / "sent-checks")
-    assert sent.update("eid", [{"task_id": "t"}], set())               # written while locks work
-
-    def no_locks(fd, op):
-        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
-
-    monkeypatch.setattr(fcntl, "flock", no_locks)
-    rows, problem = sent.read("eid")
-    assert rows == [] and "no file locks" in problem and "not written" not in problem, problem

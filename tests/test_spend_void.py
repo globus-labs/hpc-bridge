@@ -12,20 +12,10 @@ confirmation; a block after it needs the user's yes again. A submit command that
 """
 import pytest
 
-from hpc_bridge import commands
 from hpc_bridge.runner import _failed_canary, _scheduler_refused, queued_cause, submit_answer
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.support.runners import _FakeRunner, _Res
-from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
-    _QUOTED,
-    _SLURM,
-    RECEIPT,
-    TIMED_OUT,
-    _released_none,
-    _short_gap,
-    _ssh_app,
-    _task_failure,
-)
+from tests.test_rejected_words import _QUOTED, _SLURM, RECEIPT, TIMED_OUT, _ssh_app, _task_failure
 
 # sbatch printed its receipt and still exited 1 (a site's wrapper failing after the submit): the job may exist
 RECEIPT_RC1 = _task_failure(f"{_SLURM}; recode=1, stdout=Submitted batch job 12345\n, stderr=sbatch: wrapper failed\n")
@@ -81,16 +71,16 @@ _KILLED = "the submit command was killed by a signal (recode=-9), and parsl read
 _MAY_BE_QUEUED = "The scheduler may have queued its job, which nothing here tracks — it may be billing. " + _HELD
 
 
-@pytest.mark.parametrize("exc, why", [(RECEIPT, _EXIT_0), (TIMED_OUT, _TIMED_OUT), (KILLED, _KILLED)],
-                         ids=["exit_0", "timed_out", "killed"])
+@pytest.mark.parametrize("exc, why, cause", [
+    (RECEIPT, _EXIT_0, "its submit command exited 0"), (TIMED_OUT, _TIMED_OUT, "its submit command timed out"),
+    (KILLED, _KILLED, "its submit command was killed by a signal")], ids=["exit_0", "timed_out", "killed"])
 async def test_a_submit_that_may_have_queued_holds_its_confirmation_sends_no_second_check_and_is_never_down(
-        monkeypatch, exc, why):
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+        exc, why, cause):
     app = _ssh_app()
     built = _compute_runners(app, exc)
     res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
     rt = app.shapes["compute"]
-    request = rt.user_endpoint_config["hpcb_block"]
+    request = rt.confirmed_at
     assert res.status == "provisioning" and res.block_state == "provisioning", res
     assert "REJECTED" not in res.notice and "was not created" not in res.notice and "bills nothing" not in res.notice
     assert res.notice.startswith(
@@ -102,21 +92,21 @@ async def test_a_submit_that_may_have_queued_holds_its_confirmation_sends_no_sec
     # a poll — with confirm_spend=True again too — sends no further check: no second job on the old yes
     for again in (await _ensure_endpoint_up(app), await _ensure_endpoint_up(app, confirm_spend=True)):
         assert again.status == "provisioning" and _HELD in again.notice, again
-    assert _checks(built) == 1 and rt.user_endpoint_config["hpcb_block"] == request
+    assert _checks(built) == 1 and rt.confirmed_at == request
     # run_shell's command is not sent; it fails, saying the same
     out = await _run_shell(app, "hostname", shape="compute")
     assert out.phase == "failed" and _HELD in out.notice and "REJECTED" not in out.notice
     assert _checks(built) == 1 and all(r.commands == [] for r in built)
-    # the stop releases the endpoint's blocks: never "nothing to cancel … REJECTED … no block was created"
-    real = commands._run_shell
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released_none)
+    # the stop has no way to cancel it, and says so: never "nothing to cancel … REJECTED … no block was created"
     stop = await _stop_endpoint(app)
-    assert stop.status == "down" and "REJECTED" not in stop.notice and "no block was created" not in stop.notice
+    assert stop.status == "draining" and stop.spend_stopped is False, stop
+    assert "REJECTED" not in stop.notice and "no block was created" not in stop.notice
+    assert (f"The block request on partition 'debug' may have queued a job: {cause}, and parsl read no job id, so a job "
+            "of it may be queued and billing") in stop.notice, stop.notice
     # …and ends the confirmation: a block after it is the user's yes again, a new block request
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", real)
     assert (await _ensure_endpoint_up(app)).status == "needs_confirmation"
     await _ensure_endpoint_up(app, confirm_spend=True)
-    assert app.shapes["compute"].user_endpoint_config["hpcb_block"] != request and _checks(built) == 2
+    assert app.shapes["compute"].confirmed_at != request and _checks(built) == 2
 
 
 async def test_a_timed_out_submit_on_a_facility_endpoint_is_held_and_says_its_stop_cancels_nothing(monkeypatch):
