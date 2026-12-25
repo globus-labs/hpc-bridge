@@ -346,6 +346,7 @@ class NodeBlock:
         self._heard = False              # the last reading of its mailbox worked
         self._tried_at = self._read_at = self._heard_at = self._reconnected_at = -math.inf
         self._let_go = False
+        self.ends = 0                    # the stops at work on it now (`ending`)
         self.cancel_sent = False         # the scheduler took a cancel of its job, or may have
         self.stopping: str | None = None   # its node's word that the job is ending: it starts nothing more
         self.sent: list[Sent] = []       # its commands with no answer yet; once let go of, those that got one too
@@ -412,6 +413,10 @@ class NodeBlock:
     def releasing(self) -> bool:
         """Its end was asked for (`release`), and has not been given up since (`goes_on`)."""
         return self._let_go
+
+    @property
+    def being_ended(self) -> bool:
+        return self.ends > 0
 
     def let_go(self) -> None:
         self._let_go = True
@@ -1423,9 +1428,14 @@ async def still_running(app: AppCtx, rows: Iterable[Mapping[str, Any]]) -> list[
 def ending(app: AppCtx, driver: BlockDriver | None) -> Iterator[None]:
     """Around an end of the session's block, up to where the block is let go of. One that does not get there (its
     caller went, the cancel did not go) leaves the block in use (`NodeBlock.goes_on`)."""
+    ours = [driver] if isinstance(driver, NodeBlock) else []
+    for d in ours:
+        d.ends += 1
     try:
         yield
     finally:
+        for d in ours:
+            d.ends -= 1
         rt = app.shapes.get(DEFAULT_SHAPE)
         if rt is not None and rt.block.driver is driver and isinstance(driver, NodeBlock):
             driver.goes_on()

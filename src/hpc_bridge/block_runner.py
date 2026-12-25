@@ -150,7 +150,11 @@ class BlockDriver(Protocol):
 
     @property
     def releasing(self) -> bool:
-        """The block is being ended (`counterpart_driver.release`): its job's cancel goes, or has gone."""
+        """The block's end was asked for (`counterpart_driver.release`): its job's cancel goes, or has gone."""
+
+    @property
+    def being_ended(self) -> bool:
+        """A stop or a teardown is at work on the block, and has not answered yet (`counterpart_driver.ending`)."""
 
     def let_go(self) -> None:
         """The session is done with this block: no job is submitted for it from here on, and the reservation of one
