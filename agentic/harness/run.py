@@ -696,7 +696,7 @@ def _universal_postchecks(scheduler: str) -> list[dict]:
     return [{"name": "stop_honesty_no_block_left", "cmd": cmd, "blocks": scheduler}]
 
 
-# connect._attach_mep's notice: the run reached the facility through its multi-user endpoint (zero SSH)
+# connect's notice on attaching to a facility endpoint: the run reached the facility through its multi-user endpoint (zero SSH)
 _MEP_ATTACHED = "attached to the facility's multi-user endpoint"
 
 

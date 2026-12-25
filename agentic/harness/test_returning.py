@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import tomllib
 import types
 from itertools import combinations
 from pathlib import Path
@@ -318,6 +319,16 @@ def test_the_image_carries_each_release_slot_or_says_it_does_not(tmp_path):
     assert 'for d in /opt/hpcb-prev/*/' in dockerfile and "|| exit 1" in dockerfile   # every slot, or the build fails
     assert "prev_release.py\" export" in (HERE.parent / "run_smoke.sh").read_text()
     assert "_export_previous_release()" in (HERE.parent / "run_suite.py").read_text()
+
+
+def test_the_image_copies_every_file_the_wheel_needs_before_it_is_built():
+    """`uv sync` builds hpc-bridge in the image's deps layer, from what was copied before it: a file pyproject ships in
+    the wheel and the Dockerfile forgets fails every new image (reach.md, from the day it was split off SKILL.md)."""
+    root = HERE.parents[1]
+    ships = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]["wheel"]
+    deps_layer = (root / "agentic" / "Dockerfile").read_text().split("RUN uv sync", 1)[0]
+    copied = " ".join(ln for ln in deps_layer.splitlines() if ln.startswith("COPY"))
+    assert ships["force-include"] and not [f for f in ships["force-include"] if f not in copied], copied
 
 
 def test_a_failed_export_is_said_loudly(monkeypatch, capsys):

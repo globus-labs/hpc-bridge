@@ -81,9 +81,9 @@ WORKDIR /work/hpc-bridge
 # bust this cache and recompile psutil every iteration.
 COPY pyproject.toml uv.lock ./
 COPY src ./src
-# The wheel force-includes skills/driving-hpc/SKILL.md (the guidance resource), so it must be present when `uv sync`
-# builds hpc-bridge — copy it in the deps layer (it changes rarely, so it barely affects caching).
-COPY skills/driving-hpc/SKILL.md ./skills/driving-hpc/SKILL.md
+# The wheel force-includes the two guidance files of skills/driving-hpc, so they must be present when `uv sync`
+# builds hpc-bridge: they are copied in the deps layer (they change rarely, so they barely affect caching).
+COPY skills/driving-hpc/SKILL.md skills/driving-hpc/reach.md ./skills/driving-hpc/
 RUN uv sync --extra integration
 # The rest of the repo (harness, scenarios, skill, .mcp.json, entrypoint).
 COPY . /work/hpc-bridge
