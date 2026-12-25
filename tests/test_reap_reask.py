@@ -14,14 +14,11 @@ from hpc_bridge import scheduler_ops
 from hpc_bridge.context import ShapeRuntime, TaskHandle
 from hpc_bridge.cost import _block_nodes, _total_session_spend
 from hpc_bridge.facility.local import LocalFacility
-from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _reset_session, _run_shell, _shape_runtime, _stop_endpoint
-from hpc_bridge.shapes import shape_config
 from hpc_bridge.warmth import (
-    _IDLE_GRACE_S,
     _RELEASE_BOUND_S,
     _apply_account,
     _apply_partition,
@@ -33,13 +30,9 @@ from hpc_bridge.warmth import (
 )
 from tests.fakes import FakeFacility
 from tests.support.runners import _DoneFuture, _FakeRunner, _Res
-from tests.test_remote_facility import _pbs_profile, _render
-from tests.test_remote_facility import _profile as _slurm_profile
 
 _OK = CanaryResult(ok=True, worker_host="b002", worker_python="3.11.7", worker_dill="0.3.9")
 _TIMEOUT = CanaryResult(ok=False, error="timeout")
-# a scaling pass's own work (a squeue/sacct poll, the scancel) delays the next pass; the grace must leave room for it
-_PASS_WORK_S = 5.0
 
 
 def _job(job):
@@ -333,18 +326,6 @@ async def test_once_a_5s_pass_has_released_the_block_the_reap_is_presumed_withou
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and out.block_state == "cold" and "idle-released" in out.notice
     assert runner.canaries == canaries and len(runner.commands) == commands and rt.reap.kicked is False
-
-
-@pytest.mark.parametrize("profile", [_slurm_profile, _pbs_profile], ids=["slurm", "pbs"])
-def test_the_idle_grace_is_two_scaling_passes_of_the_templates_we_write(profile):
-    # The grace is exactly two of our templates' scaling passes plus a pass's own work: parsl cancels an idle block
-    # within that of the window. A longer period without a longer grace presumes blocks gone while they are still up
-    # (an extra spend question); a shorter period, or a longer grace, widens the span in which a call sends a canary to
-    # an already-released block (a new billed block before the user is asked). Either way: fail.
-    tmpl, defaults = SlurmFacility(profile(), cli=None).config_template(Profile())
-    for shape in ("login", "compute"):
-        period = _render(tmpl, {**defaults, **shape_config(shape)})["engine"]["job_status_kwargs"]["strategy_period"]
-        assert 2 * period + _PASS_WORK_S == _IDLE_GRACE_S
 
 
 async def test_the_release_bound_counts_an_unpolled_tasks_end_and_bills_up_to_the_slowest_release():

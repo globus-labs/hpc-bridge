@@ -38,6 +38,7 @@ from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, personal_raw_problems
 from hpc_bridge.models import PartitionShape
 from tests.support import node_home
+from tests.test_resource_templates import _asks
 
 ALCF_PROXY = "http://proxy.alcf.anl.gov:3128"
 URL = "https://exchange.example.org/v1"
@@ -226,9 +227,7 @@ async def _ssh_facility(monkeypatch, entry_id: str, *, on: bool = True):
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")   # never reads the user's ssh config
     e = await _entry(entry_id)
     route = e.route("personal") if e.personal is not None else e
-    fac = stewards.bind_facility(_facility_from_entry(route, account=""), on)
-    fac.takes_resources = True   # its endpoint configured by this hpc-bridge: its template renders a block's size
-    return fac
+    return stewards.bind_facility(_facility_from_entry(route, account=""), on)
 
 
 def _uec(fac, **kw) -> dict:
@@ -240,7 +239,7 @@ def _uec(fac, **kw) -> dict:
 
 
 @pytest.mark.parametrize(("entry_id", "part"), [("expanse", "shared"), ("delta", "gpuA40x4"), ("delta", "cpu")])
-async def test_a_one_core_block_asks_2000_mb_at_the_same_bill_and_the_wire_sends_it(monkeypatch, entry_id, part):
+async def test_a_one_core_block_asks_2000_mb_at_the_same_bill_and_its_job_says_so(monkeypatch, entry_id, part):
     fac = await _ssh_facility(monkeypatch, entry_id)
     shape = resources.shape_of(fac.profile.partitions, part)
     assert shape is not None and shape.block_memory_mb == 2000
@@ -252,8 +251,8 @@ async def test_a_one_core_block_asks_2000_mb_at_the_same_bill_and_the_wire_sends
     assert _bill((entry_id, part), 1, 2000, gpus) == _bill((entry_id, part), 1, 1000, gpus)
     rate = resources.rate_of(size, shape, "slurm")
     assert rate is not None and rate[0] == pytest.approx(_bill((entry_id, part), 1, 2000, gpus)), rate
-    wire = fac.dispatch_uec(dict(uec))
-    assert "#SBATCH --mem=2000M" in (wire.get("scheduler_options") or ""), wire
+    asked = _asks(fac, **uec)
+    assert "#SBATCH --mem=2000M" in asked, asked
     assert stewards.footprint_ok(whole_node=size.whole_node, memory_gb=size.send_mem, cores=size.cores, shape=shape,
                                  block=True) is True
 
@@ -270,8 +269,8 @@ async def test_with_stewards_off_a_one_core_block_asks_no_block_memory(monkeypat
     size = fac.block_size(uec)
     assert size == resources.effective(uec, shape, channel="ssh", takes=True, scheduler="slurm"), size
     assert size.send_mem is None
-    wire = fac.dispatch_uec(dict(uec))
-    assert "mem_per_node" not in wire and "--mem" not in (wire.get("scheduler_options") or ""), wire
+    asked = _asks(fac, **uec)
+    assert "#SBATCH --cpus-per-task=1" in asked and not [ln for ln in asked if "--mem" in ln], asked
 
 
 async def test_a_rate_not_known_adds_no_memory(monkeypatch):

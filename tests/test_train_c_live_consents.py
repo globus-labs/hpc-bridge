@@ -5,6 +5,9 @@ refresh of the consent's own tokens). Either missing or not current (a refresh r
 ⇒ the sweep refuses with the exact command, `python -m live.run --globus-login`, which asks again whichever is not
 current, and only that one.
 
+A personal route's runs level needs the consent too, stewards or not: its compute block is a job of hpc-bridge's own,
+whose commands go to its node over the exchange (hpc_bridge.counterpart_driver.NodeBlock).
+
 Fake flows only (hpc_bridge.login.LoginFlow replaced): never the real token store, never a browser. The sweep is the
 `--stewards` runner of tests/test_live_stewards.py, every remote step a fake.
 """
@@ -116,3 +119,52 @@ def test_with_stewards_off_the_consent_is_never_read(cli, flows, monkeypatch):
     assert run.globus_state()["consent"] == ("missing", None)   # the product's default: stewards on
     monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
     assert run.globus_state() == {"login": ("works", None)}
+
+
+@pytest.mark.parametrize("state", ["missing", "expired"])
+def test_a_personal_routes_runs_need_the_consent_with_stewards_off(cli, flows, capsys, state):
+    if state == "missing":
+        flows[True].held = False
+    else:
+        flows[True].refresh = "expired"
+    assert _sweep(cli, "--no-stewards") == run.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert "the Academy exchange's consent: not " + ("stored" if state == "missing" else "current") in out, out
+    assert "Nothing was run." in out and out.count("Consent once") == 1
+    assert "a personal route's runs block" in out
+    # the same command as with stewards on, so the one command asks for the consent
+    command = out.split("(it asks again only what is not current): ")[1].splitlines()[0]
+    assert " -m live.run --globus-login --root " in command and "--no-stewards" not in command
+    assert not cli["fakes"]                                    # before any worker: nothing remote, nothing billed
+    assert _sweep(cli, "--globus-login") == run.EXIT_OK        # asks for it
+    assert (flows[False].started, flows[True].started) == (0, 1)
+    assert _sweep(cli, "--no-stewards", "--dry-run") == run.EXIT_OK
+    assert "current (each refreshed just now)" in capsys.readouterr().out
+
+
+def test_facility_routes_alone_or_the_free_level_need_no_consent_with_stewards_off(cli, flows, capsys):
+    flows[True].held = False
+    local = cli["tmp"] / "facilities.local.yaml"
+    lines = local.read_text().splitlines(keepends=True)
+    assert _sweep(cli, "--no-stewards", "--level", "connects", "--dry-run") == run.EXIT_OK   # the free level
+    assert "the Academy exchange's consent" not in capsys.readouterr().out
+    local.write_text("".join(ln for ln in lines if not ln.lstrip().startswith("personal: {partition")))
+    assert _sweep(cli, "--no-stewards", "--dry-run") == run.EXIT_OK   # its facility route's runs alone
+    out = capsys.readouterr().out
+    assert "the Academy exchange's consent" not in out and "hpc-bridge's login is current" in out, out
+
+
+def test_the_consent_is_read_with_stewards_off_only_for_a_personal_routes_block(cli, flows, monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "0")
+    flows[True].held = False
+    assert run.globus_state(node_blocks=True) == {"login": ("works", None), "consent": ("missing", None)}
+    assert run.globus_state(node_blocks=False) == {"login": ("works", None)}
+
+
+def test_a_login_with_stewards_off_says_the_consent_was_not_asked(cli, flows, capsys):
+    flows[True].held = False
+    assert _sweep(cli, "--globus-login", "--no-stewards") == run.EXIT_OK
+    out = capsys.readouterr().out
+    assert (flows[False].started, flows[True].started) == (0, 0)
+    assert "everything this sweep needs" not in out            # it does not know the sweep's routes
+    assert "the Academy exchange's consent was not asked" in out and "a personal route's runs block" in out

@@ -253,11 +253,12 @@ async def test_g4_a_block_of_one_and_a_half_gb_is_asked_of_slurm_in_megabytes():
 def test_g4_pbs_and_a_facility_template_get_what_they_take():
     from hpc_bridge import resources
     from hpc_bridge.models import PartitionShape
+    from tests.test_resource_templates import _asks, _pbs
 
     shape = PartitionShape(name="shared", kind="per_core", cores=128, memory_gb=256.0)
     uec = {resources.CORES: 2, resources.MEM: 1.5, resources.WHOLE: False, "compute": True}
-    pbs = resources.pbs_wire(uec, resources.effective(uec, shape, channel="ssh", scheduler="pbs"), shape)
-    assert "mem=1536mb" in pbs["select_options"], pbs
+    pbs = _asks(_pbs(partition="shared", partitions=(shape,)), **uec)
+    assert "#PBS -l select=1:ncpus=2:mem=1536mb" in pbs, pbs
     mep = resources.effective(uec, shape, channel="mep", takes=True)
     assert mep.memory_gb == 2.0 and mep.send_mem == 2, mep            # a template's GB key: whole, rounded UP
 
