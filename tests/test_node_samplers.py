@@ -95,6 +95,7 @@ def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_ho
     """Machines that share a home share its counterpart.json, and the last install's proxy is there (Crux and Sophia,
     live 2026-12-25). The job's own script, run: its steward's attach and its samplers, whichever launcher starts
     them, are told its own facility's way to the exchange, or that it has none."""
+    on.app.telemetry = True                                          # HPC_BRIDGE_TELEMETRY=0: no sampler starts
     on.app.facility.profile.scheduler = sched
     on.app.facility.profile.node_proxy = other                       # the last install: the other machine's
     installed = node_install.node_config(on.app, "https://exchange.example.invalid")
