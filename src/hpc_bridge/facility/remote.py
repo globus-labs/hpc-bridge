@@ -1569,20 +1569,6 @@ engine:
     max_blocks: 1
 """
 
-# What a block of an endpoint configured before Stage 11 wrote into its user endpoint's own log, and the numbers those
-# blocks drew.
-BLOCK_REQUEST_LOG = "running endpoint_setup command: true hpcb_block="  # Stage 11: goes at integration
-BLOCK_MAX = 2 ** 48  # Stage 11: goes at integration
-
-
-def block_number(value: object) -> int | None:  # Stage 11: goes at integration
-    """A block-request number as hpc-bridge draws it, or None — anything else (a string an earlier plugin drew, a bool,
-    a value out of range) names no user endpoint a stop or a probe can find. The one rule for every reader."""
-    if isinstance(value, int) and not isinstance(value, bool) and 0 < value < BLOCK_MAX:
-        return value
-    return None
-
-
 # The template's first line.
 _ENV_SETUP_LINE = re.compile(r"^# hpc-bridge env_setup: (.+)$", re.M)
 # The worker_init line of a template an earlier hpc-bridge wrote; its default literal is the endpoint's own as

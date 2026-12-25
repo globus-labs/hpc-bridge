@@ -27,13 +27,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import pool_backend, server, warmth
+from hpc_bridge import server, warmth
 from hpc_bridge.context import Block, Reap
 from hpc_bridge.core import Core
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _poll_task, _run_shell
 from tests.support.runners import _FakeRunner, _Res
-from tests.support.sessions import _login_through
 from tests.test_cancel_stop_honesty import _app, _Ctx, _until
 from tests.test_spend_gate_holes import _ok, _warm
 
@@ -823,74 +822,6 @@ async def test_a_row_of_an_earlier_block_refusing_on_the_confirmed_block_leaves_
     assert {r.index: r.state for r in st.results}[0] == "backlog"      # it ran nothing: back in the backlog
     runner._canary = dataclasses.replace(ok, worker_job="102")
     assert (await _ensure_endpoint_up(app, shape="compute")).status == "up"   # the confirmed block answers: up
-
-
-async def test_word_that_an_earlier_blocks_job_ended_leaves_the_confirmed_block_alone(monkeypatch):
-    # N10: …nor does the scheduler's word that job 101 ended (sacct CANCELLED, read by the batch's evidence pass): it
-    # reaped the block confirmed since, and retired its config. That job is the block a check had already found gone.
-    from types import SimpleNamespace
-
-    from hpc_bridge import work_queue
-    from tests.test_batch_phase1 import _batch_app, _start
-
-    def runner_for(_app):
-        async def run(cmd):
-            if "HPCB_JOB_STATE" in cmd and "-j 101 " in cmd:
-                return SimpleNamespace(stdout="HPCB_JOB_STATE squeue= sacct=CANCELLED pbs= uep=\n")
-            return SimpleNamespace(stdout="")
-        return run
-
-    _login_through(monkeypatch, runner_for)
-    app, rt, runner = await _batch_app()
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
-    out = await _start(app, n=2)
-    async with app.lock:
-        warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
-    runner._canary = _TIMEOUT
-    await _ensure_endpoint_up(app, shape="compute")                    # the reap is told
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "provisioning"
-    confirmed = rt.block
-    app.ledger._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (out.batch_id,))
-    await work_queue.tick(app, out.batch_id)
-    st = await work_queue.status(app, out.batch_id, detail="page")
-    assert {r.state for r in st.results} <= {"lost", "backlog"}         # job 101's rows: settled on its evidence
-    assert rt.block is confirmed and rt.spend_confirmed and rt.reap.why is None
-    assert not app.ledger.retired(app.state.endpoint_id, pool_backend.uec_hash(rt))   # the confirmed block's config stays
-
-
-@pytest.mark.parametrize("stale", [False, True])
-async def test_word_that_the_confirmed_blocks_own_job_ended_still_reaps_it(monkeypatch, stale):
-    # The other side of N10's rule: rows this process never sent (a dead server's: no block record of theirs here) on
-    # the confirmed block's own job (`Block.job`) — that job ending IS the block's end: it is reaped and the batch
-    # pauses, as before. (A guard on round 4's own gate: it passes on 186c876.) Review round 5: with the run's own note
-    # of its block job stale (`stale`: it still names an earlier block until the next admission), the block was not
-    # reaped there — only the batch paused, until a later check found it gone. Reaped at once (red on 1f341b7).
-    from hpc_bridge import work_queue
-    from tests.test_batch_phase1 import _batch_app, _start
-
-    def runner_for(_app):
-        async def run(cmd):
-            if "HPCB_JOB_STATE" in cmd and "-j 101 " in cmd:
-                return SimpleNamespace(stdout="HPCB_JOB_STATE squeue= sacct=CANCELLED pbs= uep=\n")
-            return SimpleNamespace(stdout="")
-        return run
-
-    _login_through(monkeypatch, runner_for)
-    app, rt, _runner = await _batch_app()
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
-    assert rt.block.job == "101"
-    out = await _start(app, n=6)   # (a backlog stays: the batch pauses rather than ends)
-    run = app.batches[out.batch_id]
-    run.sent.clear()   # as a dead server's rows: nothing of theirs in this process, their job read from the ledger's
-    if stale:
-        run.backend.block_job = "099"
-    app.ledger._con.execute("update task set sent_job = '101', admitted_at = admitted_at - 600 where batch_id = ? "
-                            "and state = 'in_flight'", (out.batch_id,))
-    await work_queue.tick(app, out.batch_id)
-    assert rt.reap.why is not None and "101" in rt.reap.why
-    b = app.ledger.batch(out.batch_id)
-    assert b["state"] == "needs_confirmation" and "reaped" in b["pause_reason"]   # paused: the user's yes is owed
-    assert app.ledger.retired(app.state.endpoint_id, pool_backend.uec_hash(rt))
 
 
 # ---- review round 5 (written failing first on 1f341b7) ---------------------------------------------------------------

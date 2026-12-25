@@ -704,6 +704,9 @@ def _runner_for(app: AppCtx, shape: str) -> BlockRunner:
             rt.runner_stale = False
             _void_warm(rt)
             return rt.runner
+        if serves(app) and rt.user_endpoint_config.get("compute"):   # this endpoint runs on its login node only
+            raise RuntimeError("this compute block has no scheduler job of hpc-bridge's own, and a compute command "
+                               "never runs on the login node. Nothing was sent")
         runner: Any = app.runner_factory(
             eid, user_endpoint_config=facility_uep(app).dispatch_uec(rt.user_endpoint_config),
             walltime=ceiling_s, timeout=sync_wait_s

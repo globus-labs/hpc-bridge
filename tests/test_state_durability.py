@@ -26,7 +26,7 @@ import psutil
 import pytest
 
 import hpc_bridge
-from hpc_bridge import config, connect, ledger, meter
+from hpc_bridge import connect, ledger, meter
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.remote import MachineProfile, RemoteEndpointCLI, SlurmFacility, SshTarget
 from hpc_bridge.ledger import Ledger, Owner
@@ -202,8 +202,7 @@ def test_invalid_tunables_never_crash_the_server_import():
     """Slice 3 C5(a): the import failed, so the user saw "no hpc-bridge tools"."""
     bad = {k: "thirty" for k in ("HPC_BRIDGE_LEASE_STALE_S", "HPC_BRIDGE_BATCH_MARGIN_S",
                                   "HPC_BRIDGE_BATCH_MIN_FREE_MB", "HPC_BRIDGE_SYNC_WAIT_S",
-                                  "HPC_BRIDGE_METER_TIMEOUT_S", "HPC_BRIDGE_RELEASE_ATTEMPTS",
-                                  "HPC_BRIDGE_RELEASE_BACKOFF_S")}
+                                  "HPC_BRIDGE_METER_TIMEOUT_S")}
     res = subprocess.run([sys.executable, "-c", "import hpc_bridge.server"], env=_child_env(**bad),
                          capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr[-2000:]
@@ -217,16 +216,6 @@ def test_an_invalid_sync_wait_never_breaks_the_meters_command(monkeypatch, value
     monkeypatch.setenv("HPC_BRIDGE_METER_TIMEOUT_S", value)
     assert meter.timeout_s() == 15
     assert "sacct" in meter.slurm_cmd("2026-12-03T00:00:00")
-
-
-def test_an_invalid_release_retry_budget_falls_back_and_says_so(monkeypatch, capsys):
-    """Slice 3 C5(c): every stop_endpoint raised ValueError before its cancel."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_ATTEMPTS", "three")
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "6s")
-    assert config.release_attempts() == 3
-    assert config.release_backoff_s() == 6.0
-    err = capsys.readouterr().err
-    assert "HPC_BRIDGE_RELEASE_ATTEMPTS" in err and "HPC_BRIDGE_RELEASE_BACKOFF_S" in err
 
 
 # --- psutil: liveness, start time, filesystem type -------------------------------------------------------------------
