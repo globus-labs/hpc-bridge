@@ -82,7 +82,7 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
     assert isinstance(pool.starter, str) and pool.starter
     # what a pool leaves to the protocol is only what the protocol answers itself
     left = {name for name, want in asked.items() if getattr(kind, name) is want}
-    assert left - {"facts", "look"} == {"next_block", "measure", "shares_worker", "frees_unknown"}
+    assert left - {"facts", "look"} == {"next_block", "measure", "shares_worker", "frees_unknown", "let_go"}
     assert ("facts" in left) is kind.own_jobs   # what is known of its own jobs is in the ledger, not in this process
 
 

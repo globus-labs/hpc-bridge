@@ -335,10 +335,6 @@ class CounterpartPoolBackend(PoolBackend):
     def dropped(self, app: AppCtx, sent: Sent) -> None:
         self.out.pop(sent.key, None)
 
-    def let_go(self, app: AppCtx, q: Queue) -> None:
-        self._stop_tasks()
-        self.out.clear()   # the ledger says what is out, should the queue come back here
-
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         return cast(Answer, result)
 

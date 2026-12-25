@@ -587,9 +587,6 @@ class MepPool(PoolBackend):
     async def withdraw(self, app: AppCtx, rec: Record) -> None:
         pass   # nothing here reaches its scheduler
 
-    def let_go(self, app: AppCtx, q: Queue) -> None:
-        pass
-
     # ---- what came back ----
 
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:

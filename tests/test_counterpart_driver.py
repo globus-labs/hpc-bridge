@@ -3222,16 +3222,6 @@ async def test_a_batch_whose_rows_have_not_gone_yet_is_aborted_without_one(pbs, 
     assert got.counts.done == 0, got
 
 
-@rowed
-async def test_the_other_kind_s_backend_sends_nothing_to_a_block_the_node_program_runs(w):
-    """A yes given while a batch ran brought a block of this kind: its rows wait for the resume that moves them."""
-    await _up(w)
-    bid = (await _until(w, (await _batch(w, cores=1)).batch_id)).batch_id
-    rec = ledger_of(w.app).batch(bid)
-    said = session_block.SessionBlock(bid, w.app.shapes["compute"]).room(w.app, w.app.batches[bid], rec)
-    assert isinstance(said, pool_backend.Pause) and not w.compute, said
-
-
 @pytest.mark.slow
 @rowed
 @pytest.mark.parametrize("again", [False, True], ids=["once", "idempotent"])
@@ -4010,15 +4000,39 @@ async def test_a_row_out_is_counted_once_and_shares_no_worker(w, tmp_path):
     assert (rt.batch_inflight, rt.block.rows) == (0, 0)
 
 
+async def _lease_lost(w, monkeypatch, bid):
+    """Another server has the batch's lease from now on: this one lets go of its rows."""
+    with monkeypatch.context() as m:
+        m.setattr(type(ledger_of(w.app)), "heartbeat", lambda self, *a, **k: False)
+        await work_queue.tick(w.app, bid)
+    assert bid not in w.app.batches
+
+
 @pytest.mark.slow
 @rowed
-@pytest.mark.parametrize("end", ["finish", "abort"])
+async def test_a_node_job_keeps_nothing_of_the_rows_another_server_took_over(w, tmp_path, monkeypatch):
+    """Rows let go of are kept only for a block whose end is presumed by the clock, which they hold off. A node job's end
+    is asked for: its rows still run, count nowhere here, and say nothing of the block that comes after it."""
+    got, go = await _held(w, tmp_path, 2)
+    rt = w.app.shapes["compute"]
+    assert (rt.batch_inflight, rt.block.rows) == (2, 2)
+    await _lease_lost(w, monkeypatch, got.batch_id)
+    assert w.app.let_go_rows == [] and (rt.batch_inflight, rt.block.rows) == (0, 0)
+    go.touch()
+    for i in range(2):
+        await _row_over(w, got.batch_id, i)
+    assert _began(tmp_path) == ["0", "1"]
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("end", ["finish", "abort", "let go"])
 @pytest.mark.parametrize(("first", "kind"), [("globus", "pbs"), ("node", "slurm")])
 async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first_one_has_out(
-        first, kind, end, tmp_path):
-    """A restart, and the block of the new yes is of the other kind (an older hpc-bridge sent the rows, or the facility's
-    entry names a scheduler only now, or no more), with two rows out: they stay with the kind that sent them, and the
-    third goes to the block that the new yes brought. Each runs once."""
+        first, kind, end, tmp_path, monkeypatch):
+    """A restart, and the block of the new yes is of the other kind (the batch moved to the facility's other route, or an
+    older hpc-bridge sent the rows), with two rows out: they stay with the kind that sent them, and the third goes to
+    the block that the new yes brought. Each runs once."""
     w = _world(kind, tmp_path)
     if first == "globus":
         _names_none(w)
@@ -4049,7 +4063,16 @@ async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first
     await _until(w2, bid, lambda _got: len(_began(tmp_path)) == 3)
     got = await _until(w2, bid, lambda got: got.counts.done == 1)
     assert _states(got) == ["done", "in_flight", "in_flight"] and _jobs(w2) == 1, got
+    left = q.backend.blocks_left(w2.app, q, led.batch(bid))   # the one block, once, and in its own kind's words
+    assert [b.how_to_end.startswith("stop_endpoint()") for b in left] == [first == "globus"], left
     assert len(g.futures) == (2 if first == "globus" else 1)
+    if end == "let go":   # to another server: of what this one sent, only a row of Globus Compute's is kept
+        await _lease_lost(w2, monkeypatch, bid)
+        assert [r.index for r in w2.app.let_go_rows] == ([] if first == "globus" else [2])
+        assert w2.app.shapes["compute"].batch_inflight == 0
+        go.touch()
+        await _served(g, len(g.futures) - 1)
+        return
     if end == "finish":
         go.touch()
     else:

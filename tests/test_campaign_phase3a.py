@@ -56,15 +56,17 @@ POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 300, "partit
 
 # ---- the world: a personal route, its login node a bash with a fake Slurm --------------------------------------------------
 
-def _world(tmp: Path, *, partitions=(WHOLE, PREEMPT), facility=None, before=None) -> SimpleNamespace:
+def _world(tmp: Path, *, partitions=(WHOLE, PREEMPT), scheduler="slurm", facility=None,
+           before=None) -> SimpleNamespace:
     """A server on a personal route of `fakehpc`, signed in to the exchange. `before`: the world of the server that ran
     here before it, whose scheduler, clock and exchange go on."""
-    sched = FakeSched(tmp / "sched", user="u") if before is None else before.sched
+    sched = FakeSched(tmp / "sched", scheduler=scheduler, user="u") if before is None else before.sched
     fac = facility
     if fac is None:
         prof = remote.MachineProfile(name="fakehpc", endpoint_name="hpc-bridge-fakehpc", env_setup="true",
-                                     interface="eth0", partition="main", account="", worker_init="true",
-                                     scheduler="slurm", partitions=tuple(partitions))
+                                     interface="eth0", partition=partitions[0].name if partitions else "main",
+                                     account="", worker_init="true", scheduler=scheduler,
+                                     partitions=tuple(partitions))
         meta = _Meta(remote.SlurmFacility(prof, cli=None).config_template(Profile())[0])
         fac = remote.SlurmFacility(prof, cli=None, client_factory=lambda: meta)
     app = AppCtx(facility=fac, profile=Profile())
