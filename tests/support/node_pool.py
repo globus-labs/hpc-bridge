@@ -25,14 +25,12 @@ from hpc_bridge import (
 )
 from hpc_bridge.ledger import Ledger, Owner
 
-FLAG = "HPC_BRIDGE_COUNTERPART_POOL"
 HOUR = 3600.0
 READS = ("sacct", "squeue", "qstat", "qselect", "scontrol")
 
 
 def quick(monkeypatch: Any, clock: Any) -> None:
-    """The flag on, a sign-in at hand, and every wait of a pool's pass short, on the world's clock."""
-    monkeypatch.setenv(FLAG, "1")
+    """A sign-in at hand, and every wait of a pool's pass short, on the world's clock."""
     monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("xchg", time.time() + 48 * HOUR))
     monkeypatch.setattr(counterpart, "exit_within", lambda s: None)   # they end this process
     monkeypatch.setattr(counterpart, "cancel_if_left", lambda *a: None)
@@ -95,15 +93,6 @@ class NodeSite:
         self.torn: list[tuple[str, list[str]]] = []
         self.fails: Exception | None = None
         self._wrong: dict[str, bool] = {}
-
-    @property
-    def tied(self) -> bool:
-        """A campaign opened now takes hpc-bridge's own pool, tied to its endpoint."""
-        return os.environ[FLAG] == "0"
-
-    @tied.setter
-    def tied(self, on: bool) -> None:
-        os.environ[FLAG] = "0" if on else "1"   # (`quick` puts it back after the test)
 
     # -- the machine --
 

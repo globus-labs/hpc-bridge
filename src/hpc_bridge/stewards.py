@@ -1162,19 +1162,18 @@ def use_block(app: AppCtx, uec: dict[str, Any], request: int) -> None:
         set_key(uec, key_of(got.mailbox, block_label(request)))
 
 
-async def prepare_pool(app: AppCtx, uec: Mapping[str, Any], *, walltime_s: float,
-                       facility: bool = False) -> Prepared | None:
-    """The placement for a campaign's pool blocks (its backend's `prepare`, off app.lock): one mailbox for the
-    campaign, every pool block's steward sending there. `uec`: the pool's runtime config (the footprint is read from
-    it). None with stewards off. `facility`: a facility endpoint's pool, which sends no lay-down task of its own (an
-    extra task beside its rows could make its user endpoint start one more block): its stewards use the install and the
-    credential the session's block laid down on the facility home, so it gets one only once this process's last
-    lay-down there covers its walltime and an hour (`installing` otherwise). Whether its template carries the steward
-    is the caller's check (mep_pool._place_steward)."""
+async def prepare_pool(app: AppCtx, uec: Mapping[str, Any], *, walltime_s: float) -> Prepared | None:
+    """The placement for the blocks of a campaign's pool on a facility endpoint (its backend's `prepare`, off
+    app.lock): one mailbox for the campaign, every pool block's steward sending there. `uec`: the pool's runtime config
+    (the footprint is read from it). None with stewards off. The pool sends no lay-down task of its own (an extra task
+    beside its rows could make its user endpoint start one more block): its stewards use the install and the credential
+    the session's block laid down on the facility home, so it gets one only once this process's last lay-down there
+    covers its walltime and an hour (`installing` otherwise). Whether its template carries the steward is the caller's
+    check (mep_pool._place_steward)."""
     if not app.stewards:
         return None
-    got = await prepare(app, "campaign", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec),
-                        facility=facility, needs_landed=facility)
+    got = await prepare(app, "campaign", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec), facility=True,
+                        needs_landed=True)
     return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
 
 

@@ -61,7 +61,7 @@ class LiveWork:
                 if endpoint_id is not None and c.get("endpoint_id") == endpoint_id and not c.get("untied")]
 
     def untied_at(self, facility: str) -> list[Row]:
-        """The campaigns of `facility` whose pool is tied to no endpoint (`PoolBackend.tied_to_endpoint`)."""
+        """The campaigns of `facility` whose pool is tied to no endpoint (`PoolBackend.own_jobs`)."""
         return [c for c in self.campaigns if c.get("untied") and c.get("facility") == facility]
 
     def blocks_of(self, camp: Row) -> list[Row]:
