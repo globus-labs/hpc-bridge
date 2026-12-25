@@ -1511,14 +1511,16 @@ async def test_a_refused_personal_route_names_the_registry_id_whatever_was_typed
 @pytest.mark.skipif(__import__("shutil").which("bash") is None, reason="needs bash")
 @pytest.mark.usefixtures("node_jobs")
 async def test_an_ssh_campaigns_abort_refusal_off_its_endpoint_says_nothing_of_facility_campaigns(tmp_path):
-    """Guard (kills A1): an SSH campaign refused an abort because another endpoint is bound is no facility campaign —
-    the refusal says nothing of staying drain-only on a facility endpoint, nor points at a route."""
+    """Guard (kills A1): an SSH campaign refused an abort because another facility is bound is no facility campaign —
+    the refusal says nothing of staying drain-only on a facility endpoint, nor points at a route: it says where to
+    connect."""
     from tests.test_campaign_phase3a import _opened, _world
 
     w = _world(tmp_path)
     out = await _opened(w.app)
-    w.app.state.endpoint_id = "22222222-3333-4444-5555-666666666666"   # another endpoint: no channel to its pool here
+    w.app.machine = "otherhpc"                                        # another facility: no channel to its pool here
+    w.app.state.endpoint_id = "22222222-3333-4444-5555-666666666666"
     r = await server._cancel(w.app, out.campaign.campaign_id, "abort")
     notice = r.notice or ""
-    assert r.status == "refused" and "drain-only" in notice, r
+    assert r.status == "refused" and "connect_facility to fakehpc first" in notice and "drain-only" not in notice, r
     assert "stays on the endpoint it started on" not in notice and "lifts these limits" not in notice, notice
