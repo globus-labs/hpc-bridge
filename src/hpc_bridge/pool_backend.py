@@ -90,6 +90,9 @@ class Queue:
     id: str
     backend: RowBackend
     sent: dict[str, Sent] = field(default_factory=dict)
+    # rows in flight on the record that the backend was never given: a pass a busy ledger cut off leaves them here, and
+    # the next one gives them back
+    unsent: set[RowRef] = field(default_factory=set)
     names: dict[str, set[str]] = field(default_factory=dict)   # batch id -> its rows' placeholder names
     groups: set[str] = field(default_factory=set)              # task groups on the record
     waiting: str | None = None                                 # why nothing is admitted now, for the answer

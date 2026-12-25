@@ -1183,12 +1183,14 @@ class Ledger:
                   memory_mb: int | None = None, gpus: int | None = None, concurrency: int | None = None,
                   pin: bool = True, pilot: int = 0, sized: bool | None = None,
                   sizing_defaulted: Iterable[str] = (), env: dict[str, Any] | None = None,
-                  campaign_id: str | None = None, backend: str | None = None) -> str:
+                  campaign_id: str | None = None, backend: str | None = None,
+                  blocks_seen: Iterable[str] = ()) -> str:
         """`cores` / `memory_mb` / `gpus` / `concurrency` (batch row sizing): each row's size and the most at once;
         `sized` (default: any of them given) — the batch is admitted against the block's measured pool. `env` (block
         environments): the env every row runs in, recorded as given (None: none). `campaign_id` (batch phase 3a): the
         campaign whose pool runs its rows (recorded in the same insert: never a batch the session's block would
-        take). `backend`: what runs the rows of a batch outside a campaign (`backends.kind_of`)."""
+        take). `backend`: what runs the rows of a batch outside a campaign (`backends.kind_of`). `blocks_seen`: the
+        jobs of the blocks it is known to run on already (`add_block_seen` adds the later ones)."""
         at = time.time() if now is None else now
         if sized is None:
             sized = any(v is not None for v in (cores, memory_mb, gpus, concurrency)) or bool(pilot)
@@ -1196,13 +1198,13 @@ class Ledger:
             c.execute("insert into batch (id, created_at, facility, endpoint_id, session_id, uec_hash, command, "
                       "script_hash, task_walltime_s, results_dir, idempotent, capacity, state, owner_host, owner_pid, "
                       "owner_start, heartbeat, cores, memory_mb, gpus, concurrency, pin, pilot, sized, "
-                      "sizing_defaulted, env, campaign_id, backend) "
-                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "sizing_defaulted, env, campaign_id, backend, blocks_seen) "
+                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (batch_id, at, facility, endpoint_id, session_id, uec_hash, command, script_hash,
                        float(task_walltime_s), results_dir, int(bool(idempotent)), int(capacity), state, owner.host,
                        owner.pid, owner.started, at, cores, memory_mb, gpus, concurrency, int(bool(pin)),
                        int(pilot or 0), int(bool(sized)), json.dumps(list(sizing_defaulted)),
-                       json.dumps(env) if env else None, campaign_id, backend))
+                       json.dumps(env) if env else None, campaign_id, backend, json.dumps(list(blocks_seen))))
             c.executemany("insert into task (batch_id, idx, row_json, state) values (?,?,?,'backlog')",
                           [(batch_id, i, json.dumps(r)) for i, r in enumerate(rows)])
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",

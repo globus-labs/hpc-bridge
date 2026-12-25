@@ -364,6 +364,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **`run_batch` no longer answers `refused` once its rows are recorded.** Where another hpc-bridge process held the
+  ledger for more than 10 s just after the batch was recorded, the answer said that nothing was recorded and gave no
+  `batch_id`, though the rows were there to run: a caller that called again ran each row twice. The answer now always
+  carries the `batch_id`, says that the rows are recorded and how many tasks are out, and to follow them with
+  `status('batch-…')`; and the batch's background loop runs, so the rows go out. The same for rows sent into a
+  campaign, for a resume or a new size of a batch, and for a campaign just opened or resumed. A ledger too busy to
+  record the batch at all still answers that nothing was recorded.
+  - A row marked as sent when the ledger went busy, and never sent, goes back to the backlog at the next pass. It had
+    stayed `in_flight` until its walltime had passed.
 - **A batch's default share of a block's memory follows the block.** A batch nobody gave a memory takes its share of the
   block it starts on. After a server restart, or on the batch's next block, a reading a few MB lower paused it as
   `needs_sizing`. The share is now cut by the little that is missing, or taken anew where not one row fits. A memory the
