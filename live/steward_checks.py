@@ -9,17 +9,20 @@ optional and asked apart from the login (`LoginFlow(exchange=True)`, Stewards.md
 (`run.globus_state`: each checked current by a real refresh). Each route that passes `runs` is then also watched
 (`Witness`):
 
-1. **The block's steward** (`watch_block`, once the block ran its command): its placement as the ledger records it
-   (`steward_box`: a mailbox, or why none — `small`, `unreachable`, `not_rendered`, `installing` …); where placed, its
-   mailbox read until its `started` (its host), then until a `heartbeat`, then one live `status()`; and an egress probe
-   from the block itself (`egress_cmd`: the exchange's address, directly, as the job's environment has it, and through
-   the registry's `node_proxy`), so a steward never heard is judged against whether the node can reach the exchange at
-   all. On an SSH route a steward placed and never heard has its log's tail read over the login node (free).
-2. **The end**: the route's stop is recorded (`recording`: every `end()` a steward is sent, its answer and our clock),
-   then the steward's rows read again (an `ending`?), and the scheduler's own record of the block's job read by its id
-   (`end_cmd`: sacct's End, PBS's obittime) — a personal route's over its own login node after the stop, a facility
-   route's over the same facility's personal route, as its bill is (runs.reconcile_later). `end()` accepted and the
-   scheduler's End within END_WINDOW_S of its answer is the end gone through the steward, confirmed.
+1. **The block's steward.** On an SSH route the block is a job of hpc-bridge's own, and the node program that runs its
+   commands is its steward: nothing is placed beside it, and nothing more is read here. What the runs level itself saw
+   judges it (`node`, runs.NodeRecord: its node reached the exchange, the stop ended its job, the scheduler's
+   accounting has the end). On a facility route the block is Globus Compute's, with a steward beside its worker
+   (`watch_block`, once the block ran its command): its placement as the ledger records it (`steward_box`: a mailbox,
+   or why none — `small`, `unreachable`, `not_rendered`, `installing` …); where placed, its mailbox read until its
+   `started` (its host), then until a `heartbeat`, then one live `status()`; and an egress probe from the block itself
+   (`egress_cmd`: the exchange's address, directly, as the job's environment has it, and through the registry's
+   `node_proxy`), so a steward never heard is judged against whether the node can reach the exchange at all.
+2. **The end** (a facility route): the route's stop is recorded (`recording`: every `end()` a steward is sent, its
+   answer and our clock), then the steward's rows read again (an `ending`?), and the scheduler's own record of the
+   block's job read by its id (`end_cmd`: sacct's End, PBS's obittime) over the same facility's personal route, as its
+   bill is (runs.reconcile_later). `end()` accepted and the scheduler's End within END_WINDOW_S of its answer is the
+   end gone through the steward, confirmed.
 3. **The job** (an SSH route only: Jobs mode is SSH-only): one tiny `submit_job` job (`JOB_COMMAND`, the route's runs
    block's `job`: one core, at most 3 minutes), its terms checked against its own cap and booked in the month before
    the one yes (`runs.Billed.submit_job_yes`, behind its own approval), followed by `status` until it ends; its steward
@@ -51,7 +54,7 @@ from live import connects, runs
 from live.connects import NoAnswer, Target, _within
 from live.manifest import JobConfig, RunsConfig
 
-STARTED_WAIT_S = {"facility": 420.0, "personal": 150.0, "brought": 150.0}   # a facility home's first lay-down: minutes
+STARTED_WAIT_S = 420.0        # a facility block's steward: its home's first lay-down is minutes
 HEARD_POLL_S = 10.0
 HEARTBEAT_WAIT_S = 75.0       # a steward's heartbeat comes every 30 s
 INSTALL_WAIT_S = 600.0        # the node program's install on an SSH route's facility home (a first venv build)
@@ -78,8 +81,9 @@ class Expect:
     """What the product should do with a route's block and job, read off the registry (the dry run's, and the verdict's
     yardstick), in the scheduler's MB as the product's footprint rule reads them (`stewards.footprint_ok`): the
     block's memory against a block's floor (stewards.BLOCK_MIN_MEM_MB: a job's 1000 MB beside the block's worker
-    pool), the job's against the 1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB),
-    the registry's `node_exchange` and whether it names a proxy. And what the stewards do to the block's bill: its
+    pool; an SSH route's block has neither, its node program being both: `node_program`), the job's against the
+    1000 MB a job needs to carry its node's steward process (stewards.STEWARD_MIN_MEM_MB), the registry's
+    `node_exchange` and whether it names a proxy. And what the stewards do to the block's bill: its
     memory without them (`block_default_mb`) and, where they raise it to the partition's block memory, the rate it
     bills at with and without (`block_rate`, the product's rate rule; `block_rate_same`: they agree)."""
     block_footprint: bool | None
@@ -91,6 +95,7 @@ class Expect:
     block_default_mb: float | None = None
     block_rate: str | None = None
     block_rate_same: bool | None = None
+    node_program: bool = False
 
 
 def _shape(entry: Any, partition: str | None) -> Any:
@@ -153,7 +158,7 @@ def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> 
         bmem = bdef = _memory_mb(shape, whole=True, cores=cfg.cores, memory_gb=None)
     else:
         bmem, bdef, rate, same = _block_memory(entry, shape, cores=cfg.cores, ssh=ssh)
-    block = True if whole else (None if bmem is None else bmem >= stewards.floor_mb(block=True))
+    block = True if whole or ssh else (None if bmem is None else bmem >= stewards.floor_mb(block=True))
     job = cfg.the_job()
     jshape = _shape(entry, job.partition or partition)
     jwhole = getattr(jshape, "kind", None) == "whole_node" or None
@@ -161,7 +166,7 @@ def expect(entry: Any, cfg: RunsConfig, partition: str | None, *, ssh: bool) -> 
     carries = (True if jwhole else (None if jmem is None else jmem >= stewards.STEWARD_MIN_MEM_MB)) if ssh else None
     compute = getattr(entry, "compute", None)
     return Expect(block, bmem, carries, jmem, getattr(compute, "node_exchange", None),
-                  bool(getattr(compute, "node_proxy", None)), bdef, rate, same)
+                  bool(getattr(compute, "node_proxy", None)), bdef, rate, same, ssh)
 
 
 def bill_words(e: Expect) -> str:
@@ -180,10 +185,12 @@ def bill_words(e: Expect) -> str:
 
 
 def expect_words(e: Expect, *, ssh: bool) -> str:
-    """The dry run's line of what the product should do."""
+    """The dry run's line of what the product should do (`ssh`: the job's part too)."""
     from hpc_bridge import stewards
 
-    if e.block_footprint is False:
+    if e.node_program:
+        block = "its own node program (the block is a job of hpc-bridge's own)"
+    elif e.block_footprint is False:
         block = (f"none expected (`small`: {e.block_memory_mb:g} MB a node, under a block's "
                  f"{stewards.BLOCK_MIN_MEM_MB} MB)")
     elif e.block_footprint is None:
@@ -360,13 +367,6 @@ def parse_end(scheduler: str | None, job: str, stdout: str) -> dict[str, Any]:
     return {**none, "read": True}
 
 
-def log_tail_cmd(job: Any) -> str:
-    """The login-shape command that reads the tail of a block's steward log on the facility home, by the block's job
-    id (node_install's `counterpart/jobs/<job>/steward.log`): local evidence for a steward never heard."""
-    j = runs._job(job)
-    return f'tail -n {_LOG_TAIL} "$HOME/.hpc-bridge/counterpart/jobs/{j}/steward.log" 2>&1; true'
-
-
 # a facility block's own view of its steward (no login node there): its job directory, its log, the install's log
 ON_BLOCK_LOG_CMD = ('d="$HOME/.hpc-bridge/counterpart"; j="$d/jobs/${SLURM_JOB_ID:-}${PBS_JOBID:-}"; '
                     f'ls -la "$j" 2>&1 | tail -n 8; tail -n {_LOG_TAIL} "$j/steward.log" 2>&1; '
@@ -401,28 +401,23 @@ class EndRecorder:
 
 class StewardApi(runs.Billed):
     """runs.Billed with what a stewards sweep reads of hpc-bridge's stewards (none of it bills): the node program's
-    install, the block's steward record, its mailbox read and its `status()`, the stop's `end()` calls recorded, a
-    job's status and cancel by its own id, the exchange's address and the registry's proxy for the egress probe."""
+    install, a facility block's steward record, its mailbox read and its `status()`, the stop's `end()` calls
+    recorded, a job's status and cancel by its own id."""
 
     async def install(self, app: Any, deadline: float) -> str | None:
         from hpc_bridge import stewards
 
         return await stewards._install(app, deadline)
 
-    def block_ref(self, app: Any, facility: bool) -> tuple[str | None, bool]:
-        """The session block's steward record (`<endpoint>/<hpcb_block>` on SSH, `<endpoint>/cfg:<hash>` on a
-        facility endpoint) and whether its config carries the steward key; read while the block is up (a facility
-        stop drops the shape)."""
+    def block_ref(self, app: Any) -> tuple[str | None, bool]:
+        """A facility block's steward record (`<endpoint>/cfg:<hash>`) and whether its config carries the steward key;
+        read while the block is up (a facility stop drops the shape)."""
         from hpc_bridge import stewards
 
         rt = getattr(app, "shapes", {}).get("compute")
         uec = dict(getattr(rt, "user_endpoint_config", None) or {})
         eid = getattr(getattr(app, "state", None), "endpoint_id", None)
-        if not eid:
-            return None, stewards.KEY in uec
-        if facility:
-            return stewards.facility_ref(app, eid, uec), stewards.KEY in uec
-        return (f"{eid}/{uec['hpcb_block']}" if uec.get("hpcb_block") is not None else None), stewards.KEY in uec
+        return stewards.facility_ref(app, eid, uec) if eid else None, stewards.KEY in uec
 
     def box(self, app: Any, kind: str, ref: str) -> dict[str, Any] | None:
         from hpc_bridge import ledger_session
@@ -471,11 +466,6 @@ class StewardApi(runs.Billed):
 
         await stewards.close_ended(app, budget_s=10.0)
 
-    def exchange_url(self, app: Any) -> str:
-        from hpc_bridge import exchange
-
-        return str(getattr(exchange.exchange_of(app), "url", None) or exchange.DEFAULT_URL)
-
     def written(self, app: Any) -> tuple[float, float | None] | None:
         """This process's last write of the bound facility home's credential (stewards.Local.written: when, its
         expiry) — a placement's, or a rotation's: the rotation check counts a rewrite only where it was this
@@ -485,15 +475,20 @@ class StewardApi(runs.Billed):
         eid = getattr(getattr(app, "state", None), "endpoint_id", None)
         return stewards.local(app).written.get(eid) if eid else None
 
-    def node_proxy(self, app: Any) -> str | None:
-        fac = getattr(app, "facility", None)
-        return getattr(getattr(fac, "profile", None), "node_proxy", None) or getattr(fac, "node_proxy", None)
-
 
 def origin(url: str) -> str:
     """The exchange's address as the probe asks it: its scheme and host (any answer is a reach)."""
     u = urlsplit(url)
     return f"{u.scheme}://{u.netloc}/" if u.scheme and u.netloc else url
+
+
+async def ask_egress(api: Any, app: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The egress probe, run on the block already confirmed (`run_compute`): what it says, and the answer as said."""
+    proxy = api.node_proxy(app)
+    sh = await _within(api.run_compute(app, egress_cmd(origin(api.exchange_url(app)), proxy)),
+                       time.monotonic() + CALL_S)
+    found = parse_egress(sh.stdout or "") if sh.phase == "complete" else {"reaches": None, "direct_ok": None}
+    return {**found, "proxy_named": bool(proxy)}, connects._said(sh)
 
 
 # ------------------------------------------------------------------------------------------- one route, watched
@@ -531,6 +526,7 @@ class Witness:
     raw: dict[str, Any] = field(default_factory=dict)
     ends: list[dict[str, Any]] = field(default_factory=list)
     ref: str | None = None
+    node: dict[str, Any] | None = None   # an SSH route's: the runs level's own (`Outcome.node`), set at its end
 
     @property
     def ssh(self) -> bool:
@@ -567,22 +563,25 @@ class Witness:
         out(f"{self.t.facility} ({self.t.route}): the node program on the facility home: "
             + ("in place" if why is None else f"not ready ({why})") + f" after {self.install['took_s']:g} s")
 
-    # -- 1. the block's steward, once the block ran its command
+    # -- 1. a facility block's steward, once the block ran its command
 
-    async def watch_block(self, api: Any, app: Any, blk: Any, sleep: Callable[[float], Awaitable[Any]],
+    async def watch_block(self, api: Any, app: Any, sleep: Callable[[float], Awaitable[Any]],
                           clock: Callable[[], float], out: Callable[[str], None]) -> None:
-        """Its placement, the egress probe, then (placed) its `started`, a heartbeat and a live `status()`."""
+        """Its placement, the egress probe, then (placed) its `started`, a heartbeat and a live `status()`. Nothing on
+        an SSH route: its block's node program is its steward, and the runs level reads it (runs.NodeRecord)."""
+        if self.ssh:
+            return
         try:
-            await self._watch_block(api, app, blk, sleep, clock, out)
+            await self._watch_block(api, app, sleep, clock, out)
         except (asyncio.CancelledError, KeyboardInterrupt):
             raise
         except Exception as exc:  # noqa: BLE001 - kept; the route goes on to its release
             self._err("block", exc)
 
-    async def _watch_block(self, api: Any, app: Any, blk: Any, sleep: Callable[[float], Awaitable[Any]],
+    async def _watch_block(self, api: Any, app: Any, sleep: Callable[[float], Awaitable[Any]],
                            clock: Callable[[], float], out: Callable[[str], None]) -> None:
         t0 = clock()
-        ref, key = api.block_ref(app, not self.ssh)
+        ref, key = api.block_ref(app)
         self.ref = ref
         box = (api.box(app, "block", ref) if ref else None) or {}
         b = self.block
@@ -593,10 +592,10 @@ class Witness:
             out(f"{self.t.facility} ({self.t.route}): the block's steward: none placed "
                 f"({box.get('why_none') or 'no record of one'}); the exchange from the node: {_reach(self.egress)}")
             return
-        # reads only until it is heard: a command of ours on a facility block would hold its lay-down (sent only at
-        # an idle moment) back; within the block's walltime, less a margin for the stop
+        # reads only until it is heard: a command of ours would hold its lay-down (sent only at an idle moment) back;
+        # within the block's walltime, less a margin for the stop
         walltime = runs._secs(self.ask.cfg.walltime) or 300
-        until = t0 + min(STARTED_WAIT_S.get(self.t.kind, 150.0), max(60.0, walltime - 90.0))
+        until = t0 + min(STARTED_WAIT_S, max(60.0, walltime - 90.0))
         heard: Mapping[str, Any] | None = None
         while True:
             await _within(api.read(app, "block", ref), time.monotonic() + CALL_S)
@@ -607,7 +606,7 @@ class Witness:
         if heard is None:
             b.update(heard=False, waited_s=round(clock() - t0, 1))
             await self._egress(api, app)
-            await self._why_silent(api, app, blk, sleep, clock)
+            await self._why_silent(api, app)
             out(f"{self.t.facility} ({self.t.route}): the block's steward: placed, NOT heard within "
                 f"{b['waited_s']:g} s; the exchange from the node: {_reach(self.egress)}")
             return
@@ -630,24 +629,11 @@ class Witness:
             + ("answered" if b["status_answered"] else "not answered"))
 
     async def _egress(self, api: Any, app: Any) -> None:
-        """The egress probe, on the block (a command on the block already confirmed: `run_compute`)."""
-        url = origin(api.exchange_url(app))
-        proxy = api.node_proxy(app)
-        sh = await _within(api.run_compute(app, egress_cmd(url, proxy)), time.monotonic() + CALL_S)
-        self.raw["egress"] = connects._said(sh)
-        self.egress = parse_egress(sh.stdout or "") if sh.phase == "complete" else {"reaches": None,
-                                                                                    "direct_ok": None}
-        self.egress["proxy_named"] = bool(proxy)
+        self.egress, self.raw["egress"] = await ask_egress(api, app)
 
-    async def _why_silent(self, api: Any, app: Any, blk: Any, sleep: Callable[[float], Awaitable[Any]],
-                          clock: Callable[[], float]) -> None:
-        """A steward placed and never heard: its log's tail (local evidence) — over the login node on an SSH route,
-        by the block's job id; on a facility route (no login node) from the block itself, with the install's log."""
-        if self.ssh:
-            if blk.job and runs.JOB_ID.fullmatch(blk.job):
-                tail = await connects._login(api, app, log_tail_cmd(blk.job), sleep, clock)
-                self.raw["steward_log"] = connects._said(tail)
-            return
+    async def _why_silent(self, api: Any, app: Any) -> None:
+        """A steward placed and never heard: its log's tail and the install's (local evidence), read from the block
+        itself (a facility route has no login node)."""
         sh = await _within(api.run_compute(app, ON_BLOCK_LOG_CMD), time.monotonic() + CALL_S)
         self.raw["steward_log"] = connects._said(sh)
 
@@ -664,7 +650,10 @@ class Witness:
             return contextlib.nullcontext()
 
     def after_stop(self, api: Any, app: Any) -> None:
-        """What the stop did through the steward: its `end()` answers, and the steward's row after (an `ending`?)."""
+        """What the stop did through a facility block's steward: its `end()` answers, and the steward's row after (an
+        `ending`?)."""
+        if self.ssh:
+            return
         b = self.block
         accepted = [e for e in self.ends if isinstance(e.get("answer"), dict) and e["answer"].get("cancelling")]
         b["end_calls"] = [{k: v for k, v in e.items() if k != "agent"} for e in self.ends]
@@ -683,8 +672,8 @@ class Witness:
 
     async def read_end(self, api: Any, app: Any, blk: Any, sleep: Callable[[float], Awaitable[Any]],
                        clock: Callable[[], float]) -> None:
-        """The scheduler's own record of the block's end (over `app`'s login node), polled while the job is still
-        listed; its End against the steward's `end()` answer."""
+        """The scheduler's own record of a facility block's end (over `app`'s login node: its facility's personal
+        route), polled while the job is still listed; its End against the steward's `end()` answer."""
         try:
             got = await self._read_end(api, app, blk.scheduler, blk.job, sleep, clock)
         except (asyncio.CancelledError, KeyboardInterrupt):
@@ -887,6 +876,7 @@ class Witness:
         out: dict[str, Any] = {"facility": self.t.facility, "route": self.t.route, "kind": self.t.kind,
                                "install": dict(self.install), "block": dict(self.block),
                                "egress": dict(self.egress), "job": dict(self.job) if self.job is not None else None,
+                               "node": dict(self.node) if self.node is not None else None,
                                "errors": list(self.errors)}
         if self.expect is not None:
             out["expect"] = {k: getattr(self.expect, k) for k in self.expect.__dataclass_fields__}
@@ -990,11 +980,12 @@ def verdicts(r: Mapping[str, Any]) -> dict[str, Any]:
     """Each part's verdict — pass, fail or info — and why, from a route's evidence (`Witness.result`): no steward is
     a pass when it is honest (a `why_none` the facts bear out, or a steward never heard on a node that cannot reach
     the exchange); a steward heard must report `started` and a heartbeat (a job: then its `exit`), and its end must go
-    through it, the scheduler confirming the time."""
+    through it, the scheduler confirming the time. An SSH route's block is judged by its own node (`_node_verdict`)."""
     b, eg, job = r.get("block") or {}, r.get("egress") or {}, r.get("job")
     exp = r.get("expect") or {}
     out: dict[str, Any] = {}
-    out["block"], out["block_why"] = _block_verdict(b, eg, exp, r.get("kind"))
+    out["block"], out["block_why"] = (_block_verdict(b, eg, exp) if r.get("kind") in (None, "facility") else
+                                      _node_verdict(r.get("node")))
     if job is not None:
         out["job"], out["job_why"] = _job_verdict(job, eg, exp)
     out["egress"] = ("no direct egress" if eg.get("direct_ok") is False else
@@ -1029,8 +1020,27 @@ def _honest_none(why: str | None, eg: Mapping[str, Any], exp: Mapping[str, Any],
     return "fail", f"no steward: `{why or 'no record of a placement'}`"
 
 
-def _block_verdict(b: Mapping[str, Any], eg: Mapping[str, Any], exp: Mapping[str, Any],
-                   kind: Any) -> tuple[str, str]:
+def _node_verdict(n: Mapping[str, Any] | None) -> tuple[str, str]:
+    """An SSH route's block, by what the runs level saw of its node (`runs.NodeRecord.result`): it answered over the
+    exchange, and the stop ended its job by the scheduler's own accounting."""
+    if n is None:
+        return "info", "not watched (its block was not asked for, or what its node did could not be read)"
+    if n.get("reached") is False:
+        return "fail", "its node program did not reach the exchange while its job ran"
+    if n.get("reached") is None:
+        return "info", ("its job ran, and its node program gave no answer" if n.get("ran") else
+                        "its job did not run: its node program was not heard")
+    if not n.get("stopped"):
+        return "fail", "its node program answered; its stop was not confirmed"
+    if not n.get("confirmed"):
+        return "info", ("its node program answered, and the stop ended the job; the scheduler's accounting was not "
+                        f"read ({n.get('why') or 'no accounting'})")
+    timed = f", {n['start_s']:g} s after its job began ({n['start_from']})" if n.get("start_s") is not None else ""
+    return "pass", (f"its node program answered{timed}; the stop ended the job, and the scheduler's accounting has "
+                    "its end")
+
+
+def _block_verdict(b: Mapping[str, Any], eg: Mapping[str, Any], exp: Mapping[str, Any]) -> tuple[str, str]:
     if not b:
         return "info", "not watched (the block did not run its command)"
     if not b.get("mailbox"):
