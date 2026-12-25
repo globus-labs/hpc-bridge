@@ -70,7 +70,7 @@ class JobSite:
 
     def run(self, n: int | None = None) -> None:
         """The nodes run what waits (`n`: that many of them), and write what each printed."""
-        from tests.test_campaign_phase3a import _BlockRunner
+        from tests.support.facility_pool import _BlockRunner
 
         for key in [k for k in self.given if k not in self.files][:n]:
             out: list[Any] = []
