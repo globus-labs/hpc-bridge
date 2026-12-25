@@ -1146,6 +1146,7 @@ class RemoteEndpointCLI:
         base = f"{self.remote_dir}/{name}"
         await self._write_file(f"{base}/config.yaml", manager_yaml)
         await self._write_file(f"{base}/user_config_template.yaml.j2", uep_yaml)
+        await self._write_file(f"{base}/user_config_schema.json", _LOGIN_SCHEMA)   # over the default of `configure`
 
     async def _write_file(self, path: str, content: str) -> None:
         # Double-quote (NOT shlex.quote) so the remote shell expands $HOME; content
@@ -1548,10 +1549,16 @@ class RemoteEndpointCLI:
 # template names no scheduler and is the same on Slurm and PBS.
 # Its first line is a YAML comment: the env_setup the endpoint was started with, which `configured_worker_init` reads
 # back from the published template, so that a teardown can still run the CLI there after the entry's env_setup changed.
+# Its second line refuses a config that asks for a compute block, as an hpc-bridge up to 0.1.39 on another computer of
+# the user's does: this template reads none of those keys, so its commands would run on the login node. `_LOGIN_SCHEMA`
+# refuses it first, in words the user can act on; the guard holds without that file. StrictUndefined makes the
+# undefined name an error. A string arrives quoted ('"LocalProvider"'), hence `in`, never `==`.
 # `strategy_period: 5` (parsl's default is 30): a new user endpoint starts its workers only on its first scaling pass,
 # one period after it starts, and the first answer over the login channel waits for it.
 _LOGIN_TEMPLATE = """\
 # hpc-bridge env_setup: @@ENV_SETUP@@
+{% if compute | default(false) or is_slurm | default(false) or 'LocalProvider' not in provider_type | \
+default('LocalProvider') %}{{ compute_blocks_require_newer_hpc_bridge }}{% endif -%}
 engine:
   type: GlobusComputeEngine
   run_in_sandbox: true
@@ -1568,6 +1575,23 @@ engine:
     min_blocks: 0
     max_blocks: 1
 """
+
+# What the endpoint accepts of a config, checked before the template is rendered (`user_config_schema.json`): anything,
+# since a login config carries the facility's defaults too, but the keys that ask for a compute block. The refusal
+# quotes the refused key's part of this and the asking hpc-bridge shows the first 600 characters of it: so each key says
+# what to do, first, and in few words.
+_UPGRADE = ("This endpoint runs login-node commands only. For compute blocks, upgrade hpc-bridge on the computer that "
+            "sent this (to a version after 0.1.39).")
+_LOGIN_SCHEMA = json.dumps({
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+        "compute": {"description": _UPGRADE, "type": "boolean", "enum": [False]},
+        "provider_type": {"description": _UPGRADE, "type": "string", "enum": ["LocalProvider"]},
+        "is_slurm": {"description": _UPGRADE, "type": "boolean", "enum": [False]},
+    },
+    "additionalProperties": True,
+}, indent=2) + "\n"
 
 # The template's first line.
 _ENV_SETUP_LINE = re.compile(r"^# hpc-bridge env_setup: (.+)$", re.M)

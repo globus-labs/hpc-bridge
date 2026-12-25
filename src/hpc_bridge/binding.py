@@ -443,8 +443,8 @@ def _select_words(line: str, scheduler: str | None) -> str:
                         + ([f"cpus_per_node={adv.cpus}"] if adv.cpus else []))
     out = f"write it as {said}" if said else "take the select out"
     if adv.cpus is None:
-        out += (", with cpus_per_node=<the cores per node> if it is not set (without it parsl's chunk asks for "
-                "ncpus=1)")
+        out += (", with cpus_per_node=<the cores per node> if it is not set (without it the block's chunk asks "
+                "for ncpus=1)")
     if adv.rest:
         out += f", and keep the line's other resources as {adv.rest[:120]!r} in scheduler_options"
     if re.search(r"(?<![\w])place=", line, re.I):   # taken out with the select (select_advice): hpc-bridge's to write
@@ -467,8 +467,8 @@ def _terms_refusal(line: str, was: str | None, scheduler: str | None = None) -> 
         return (head + "): sbatch reads a #PBS line as its own, and a select there would size the block behind "
                 f"hpc-bridge's node count — {_select_words(line, scheduler)}")
     if kind == "select":
-        return (head + "): parsl writes the block's own select=<nodes>:ncpus=… before scheduler_options, and a second "
-                f"select would replace it — {_select_words(line, scheduler)}")
+        return (head + "): hpc-bridge writes the block's own select=<nodes>:ncpus=… after the scheduler_options lines, "
+                f"which would replace this one — {_select_words(line, scheduler)}")
     if kind == "output":
         return (head + "; #SBATCH -o/--output): take it out — hpc-bridge gives sbatch the output file of each job it "
                 "submits (slurm-<job id>.out, in the job's own directory), and what sbatch is given stands over a "
@@ -487,8 +487,8 @@ def _terms_refusal(line: str, was: str | None, scheduler: str | None = None) -> 
                 "block holds and bills (a directive here would size the block behind the terms)")
     return (head + "; #SBATCH -t/--time/-N/--nodes, #PBS -l walltime=/nodes=): take it out — the block's walltime is "
             "details' `walltime` and its size is hpc-bridge's (one node per block), so the spend question names what "
-            "the block asks for (parsl writes both before scheduler_options, and a later directive would override "
-            "them)")
+            "the block asks for (hpc-bridge writes both itself, after the scheduler_options lines, and the scheduler "
+            "takes the last one)")
 
 
 def _directive_details(details: FacilityDetails) -> tuple[FacilityDetails, list[tuple[str, str]]]:
