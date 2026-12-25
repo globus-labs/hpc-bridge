@@ -42,6 +42,7 @@ from hpc_bridge import (
     earlier,
     governance,
     login,
+    meter,
     node_install,
     node_job,
     pool_backend,
@@ -311,6 +312,24 @@ async def test_a_submit_that_made_no_job_stands_until_a_reading_settles_it(pbs):
     assert (st.status, st.spend_stopped, job_hold(_row(pbs)), len(_rows(pbs))) == ("down", True, 0.0, 1), st
     st = await _yes(pbs)
     assert (st.status, len(_submits(pbs))) == ("provisioning", 2) and st.block_job_id, st
+
+
+async def test_a_block_that_may_have_been_a_job_counts_its_worst_case_in_what_was_spent(pbs, monkeypatch):
+    """qsub's answer was lost, and PBS lists no ended job here: whether one ran and is gone will never be known. Its row
+    is over, and the session's spend says what it may have billed, as a campaign block's does; not that nothing was."""
+    _both_clocks(monkeypatch)
+    date = pbs.stubs / "date"   # the login node's clock is the world's
+    date.write_text('#!/bin/sh\n[ "$1" = +%s ] && { echo "${HPCB_TEST_NOW%.*}"; exit 0; }\nexec /bin/date "$@"\n')
+    date.chmod(0o755)
+    pbs.sched.knob(lost_submit=True)
+    await _yes(pbs)
+    pbs.clock.advance(sched_channel.SUBMIT_SETTLE_S + 10)
+    led = ledger_of(pbs.app)
+    await governance.tick(pbs.app)
+    row = _row(pbs)
+    assert (row["state"], row["native_id"], job_hold(row)) == ("ended", None, 1.05) and governance.maybe_made(row), row
+    billed = governance.row_billed(led, row)
+    assert (billed.amount, billed.basis) == (1.05, meter.WORST_CASE)
 
 
 async def test_a_block_whose_submit_made_no_job_is_over_once_a_reading_says_so(pbs):

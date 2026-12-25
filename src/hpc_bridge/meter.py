@@ -795,11 +795,12 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
 def _unread(j: Mapping[str, Any]) -> Billed:
     """A row that is over and that no accounting read: not known — but a compute block, or a campaign's, whose scheduler
     job is known did come, so the session's spend never reads nothing for it: at most what the row holds (nothing, where
-    its release listed it as not started: spend_view._free_unstarted). So does a campaign's block that is over and may
-    have been a job (governance.MAYBE_MADE): no reading will say."""
+    its release listed it as not started: spend_view._free_unstarted). So does a block that is a job of hpc-bridge's
+    own, a campaign's or a session's (it has a mailbox: governance.is_own_job), once it is over and may have been a job
+    (governance.MAYBE_MADE): no reading will say."""
     source = j.get("source")
-    came = (source in ("pool_block", "campaign_block") and j.get("native_id")) or (
-        source == "campaign_block" and j.get("state") == "ended")
+    own = source == "campaign_block" or (source == "pool_block" and j.get("mailbox"))
+    came = (source in ("pool_block", "campaign_block") and j.get("native_id")) or (own and j.get("state") == "ended")
     return Billed(job_hold(dict(j)) if came else None, WORST_CASE)
 
 
