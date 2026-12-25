@@ -35,7 +35,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, cast
 
 from . import (
     chunk_evidence,
@@ -1080,13 +1080,16 @@ class CounterpartPoolBackend(PoolBackend):
         # What the scheduler answered with a refusal is still up; one asked for by its name alone has no answer of its
         # own, so it is only taken for sent once the scheduler lists it no more
         left = led.campaign_blocks(cid, states=JOB_LIVE)
+        if went != "sent":   # (no answer came back: `failed` names them all then, and none of them was refused)
+            self.at.pop("orphans", None)
+            return Ended(f"no answer came back: {said.error or 'the scheduler said nothing'}", went="maybe")
         if refused := [why for r in left if (why := said.failed.get(str(r.get("native_id")))) is not None]:
             self.at.pop("orphans", None)
             return Ended(f"the scheduler did not take the cancel: {refused[0]}",
                          went="none" if len(refused) == len(rows) else "maybe")
-        if went == "sent" and any(str(r["id"]) in names for r in left):
-            went = "maybe"
-        return Ended(said.text or said.error or "", went=cast(Literal["sent", "maybe", "none"], went))
+        if asked := [f"hpcb-{r['id']}" for r in left if str(r["id"]) in names]:
+            return Ended(f"the end of {', '.join(asked)}, asked for by name, was not seen yet", went="maybe")
+        return Ended("", went="sent")
 
     async def listing(self, app: AppCtx, rec: Record) -> Listing:
         """Its blocks that can still bill, after a reading of the scheduler. An abort's is quiet only once what its
@@ -1170,7 +1173,12 @@ class CounterpartPoolBackend(PoolBackend):
         return None
 
     def ended_words(self, ended: Ended) -> str:
-        return ("its blocks' jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")
+        why = f" ({ended.said})" if ended.said else ""
+        if ended.went == "none":
+            return f"its blocks' jobs not cancelled{why}"
+        if ended.went == "maybe":
+            return f"its blocks' jobs may not all be cancelled{why}"
+        return "its blocks' jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)"
 
     def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
                     choice: str | None) -> EndpointStatus:

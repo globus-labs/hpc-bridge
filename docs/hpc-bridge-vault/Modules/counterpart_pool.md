@@ -112,7 +112,8 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   answers its ticket; one that never had it runs the stand-in, and its rows go back to the backlog.
 - **`end`** cancels every block by its job id. A block whose submit was never answered is looked for by its name; the
   next reading finds it, or proves that it never was and frees its place ([[sched_channel]] "A job's submit"). A
-  cancel the scheduler refused, or could not be reached for, is never said to have gone (`went`), so a teardown does not go on over it.
+  cancel the scheduler refused, or could not be reached for, is never said to have gone (`went`), so a teardown does not
+  go on over it. One that no answer came back for may have run ("maybe"). `ended_words` says which it was.
   What the reading after the cancel says of a block stands. Every `ABORT_READ_S` it also asks, by their names, for the
   blocks the record calls refused or ended while one could still run: by name, since an old id may be another job's.
 - **`listing`** brings the rows up to date and is quiet only with nothing reserved or unanswered, and, in an abort, once

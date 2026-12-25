@@ -805,6 +805,31 @@ def test_a_cancel_the_scheduler_did_not_take_is_never_said_to_have_gone(site, sc
     assert asyncio.run(pool.end(site.app, site.camp())).went == "sent"
 
 
+@pytest.mark.parametrize("cancel", ["the scheduler does not take it", "no answer comes back"])
+def test_an_abort_says_its_blocks_are_cancelled_only_where_the_scheduler_took_the_cancel(site, scheduler, cancel):
+    site.open()
+    site.rows(2, "sleep 60")
+    site.up(1)
+    real, silent = sched_channel._login, [cancel == "no answer comes back"]
+
+    async def login(app, cmd):
+        if sched_channel.CANCEL_BEGIN in cmd and silent[0]:
+            return ShellOutcome(phase="running", block_state="warm", task_id="t-1", notice="no answer yet")
+        return await real(app, cmd)
+
+    site.mp.setattr(sched_channel, "_login", login)
+    if not silent[0]:
+        site.sched.knob(down=["scancel" if scheduler == "slurm" else "qdel"])
+    out = site.cancel("abort")
+    assert (out.status, out._went) == ("draining", "maybe" if silent[0] else "none"), out
+    assert ("may not all be cancelled" if silent[0] else "jobs not cancelled") in out.notice, out.notice
+    assert "jobs cancelled" not in out.notice and "call cancel(" in out.notice, out.notice
+    silent[0] = False
+    site.sched.knob(down=[])
+    out = site.cancel("abort")
+    assert out._went == "sent" and "jobs cancelled" in out.notice, out
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("history", [True, False])
 def test_a_block_the_reading_after_its_cancel_read_keeps_what_that_reading_said(site, scheduler, history):

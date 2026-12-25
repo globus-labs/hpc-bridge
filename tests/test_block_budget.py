@@ -189,6 +189,37 @@ async def test_a_ceiling_that_cannot_be_held_starts_no_block_and_the_question_sa
     assert f"A yes would be refused: {why}" in asked.notice, asked.notice
 
 
+@pytest.mark.parametrize("beside", ["nothing", "a budget of its jobs"])
+@pytest.mark.parametrize("kind", ["ssh", "mep"])
+async def test_a_yes_to_a_block_that_nothing_bounds_starts_no_job_and_the_question_says_so(
+        kind, beside, world, monkeypatch):  # noqa: F811
+    """Its walltime is not known, and no ceiling is set. A job of hpc-bridge's own is counted before it is submitted, as
+    any block in an envelope is: the question says that the yes comes to nothing, for the reason the yes then gives.
+    Globus Compute starts a facility endpoint's block with no row, as before."""
+    app, ask, *_ = await _on(kind, world, monkeypatch)
+    if beside != "nothing":
+        ledger_session.ledger_of(app).add_envelope(
+            "env-00000000feed", facility=governance.facility_key(app), account=None, unit="node-hours", cap=10.0,
+            deadline=time.time() + 86400, approved_by=app.session_token, owner=Owner.here())
+    asked = await _block(app, yes=False, **{**ask, "wall": ""})
+    assert asked.status == "needs_confirmation" and asked.envelope is None, asked
+    counted = kind == "ssh" or beside != "nothing"
+    assert ("A yes would start nothing: " in asked.notice) is counted, asked.notice
+    out = await _block(app, up=False, **{**ask, "wall": ""})
+    if not counted:
+        assert out.status == "up" and _rows(app) == [], out
+        return
+    assert (out.status, out.block_job_id, _rows(app)) == ("needs_confirmation", None, []), out
+    assert not app.shapes["compute"].spend_confirmed, out
+    why = out.notice.removeprefix("Nothing was started: ")
+    assert "walltime is not known" in why and why.endswith("walltime=."), out.notice   # …and what to name
+    assert f"A yes would start nothing: {why}" in asked.notice, (asked.notice, why)
+    if kind == "ssh":
+        assert world.sched.jobs() == {}, world.sched.jobs()
+    if beside == "nothing":
+        assert (await _block(app, wall="01:00:00")).status == "up"      # the walltime named: it starts
+
+
 # ---- D2: a block that does not fit adds its worst case ------------------------------------------------------------------
 
 async def test_a_second_blocks_yes_adds_its_worst_case_and_the_question_says_so(world):  # noqa: F811

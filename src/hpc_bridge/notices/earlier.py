@@ -177,12 +177,14 @@ def _earlier_released_note(jobs: list[str]) -> str:
             f" Jobs {', '.join(jobs)} were blocks an earlier hpc-bridge session had left running.")
 
 
-def _earlier_what(blocks: list[EarlierBlock]) -> str:
+def _earlier_jobs(blocks: list[EarlierBlock]) -> str:
     jobs = [b.job for b in blocks if b.job]
-    if not jobs:
-        return "a block request an earlier hpc-bridge session made"
-    return (f"block job {jobs[0]}" if len(jobs) == 1 else f"block jobs {', '.join(jobs)}") + \
-        ", which an earlier hpc-bridge session started"
+    return f"block job{'s' if len(jobs) > 1 else ''} {', '.join(jobs)}" if jobs else "a block request"
+
+
+def _earlier_what(blocks: list[EarlierBlock]) -> str:
+    return _earlier_jobs(blocks) + (", which an earlier hpc-bridge session started" if any(b.job for b in blocks) else
+                                    " an earlier hpc-bridge session made")
 
 
 def _earlier_cold_lead(blocks: list[EarlierBlock], facility: str | None, eid: str, *, reached: bool | None) -> str:
@@ -211,6 +213,28 @@ def _earlier_cold_leads(where: list[tuple[list[EarlierBlock], str | None, str]])
     return f"No endpoint was bound in this session; hpc-bridge's record names {named}, so this stop goes to each: "
 
 
+def _earlier_connect(facility: str | None) -> str:
+    return f"connect_facility({facility!r})" if facility else "connect_facility to its facility"
+
+
+def _earlier_no_stop(blocks: list[EarlierBlock], first: str) -> str:
+    """What ends those of `blocks` that no stop of this version can, now or later: the endpoint started them, so their
+    record names no job of hpc-bridge's own (`row`). `first`: what comes before the teardown that ends an older
+    version's. Empty: a stop ends them all."""
+    out = ""
+    for mep in (False, True):
+        if not (those := [b for b in blocks if b.row is None and b.mep is mep]):
+            continue
+        what, it, that = _earlier_jobs(those), "it", "that block"
+        if len(those) > 1:
+            it, that = "them", "those blocks"
+        out += (f" The facility endpoint started {what}, and hpc-bridge has no cancel channel there: no stop can end "
+                f"{it}. The facility's idle-release does, or the user's own cancel." if mep else
+                f" An older hpc-bridge had the endpoint start {what}, and no stop of this version can end {it}: "
+                f"{first}, then teardown_endpoint ends the endpoint and {that} with it (the user's call).")
+    return out
+
+
 def _earlier_teardown_unbound(blocks: list[EarlierBlock]) -> str:
     """A teardown with nothing bound reaches no endpoint: the blocks of servers that are gone, by hpc-bridge's record,
     which may still bill, and the stop that reaches them (review round 1: it had answered `down`). What a running
@@ -220,9 +244,12 @@ def _earlier_teardown_unbound(blocks: list[EarlierBlock]) -> str:
         by.setdefault(b.endpoint_id, []).append(b)
     named = "; ".join(f"{_earlier_what(bs)} on " + (f"{bs[0].facility!r} (endpoint {eid})" if bs[0].facility else
                                                      f"endpoint {eid}") for eid, bs in by.items())
-    return (f"hpc-bridge's record names {named}: it may still bill, and a teardown with nothing bound reaches no "
-            "endpoint, so spend is NOT confirmed stopped. stop_endpoint() reaches each recorded endpoint over its "
-            "login endpoint (no SSH) and releases what of ours is there.")
+    out = (f"hpc-bridge's record names {named}: it may still bill, and a teardown with nothing bound reaches no "
+           "endpoint, so spend is NOT confirmed stopped.")
+    if any(b.row is not None for b in blocks):
+        out += (" stop_endpoint() reaches each recorded endpoint over its login endpoint (no SSH) and releases what of "
+                "ours is there.")
+    return out + _earlier_no_stop(blocks, _earlier_connect(blocks[0].facility if len(by) == 1 else None))
 
 
 def _earlier_user_cancel(blocks: list[EarlierBlock], scheduler: str | None, host: str | None) -> str:
@@ -242,28 +269,31 @@ def _earlier_unreachable(blocks: list[EarlierBlock], facility: str | None, eid: 
     (`earlier._latest_end`): bounded, and never dropped unseen."""
     sched = next((b.scheduler for b in blocks if b.scheduler), None)
     where = f"{facility!r} (endpoint {eid})" if facility else f"endpoint {eid}"
-    again = f"connect_facility({facility!r})" if facility else "connect_facility to its facility"
-    login = " (it asks for the login)" if "Globus login" in why else ""
+    again = _earlier_connect(facility) + (" (it asks for the login)" if "Globus login" in why else "")
+    ours = [b for b in blocks if b.row is not None]
+    what = "it" if len(ours) == len(blocks) else _earlier_jobs(ours)
     return (f"Spend is NOT confirmed stopped: hpc-bridge's record names {_earlier_what(blocks)} on {where} — recorded, "
-            f"not reachable from here: {why}. {again}{login}, then stop_endpoint, releases it."
-            + _earlier_user_cancel(blocks, sched, host))
+            f"not reachable from here: {why}." + (f" {again}, then stop_endpoint, releases {what}." if ours else "")
+            + _earlier_no_stop(blocks, again) + _earlier_user_cancel(blocks, sched, host))
 
 
 def _earlier_live_stop(blocks: list[EarlierBlock], *, here: bool = True, op: str = "stop") -> str:
     """A recorded block a cold stop (or teardown: `op`) leaves alone: another server of this machine that still runs
     holds it (`here`), or a server of another machine (or another pid namespace sharing the state directory) whose
     state cannot be read here — and whose block the scheduler still lists, or could not be read."""
-    jobs = [b.job for b in blocks if b.job]
-    what = (f"block job {', '.join(jobs)}" if jobs else "a block request") + f" on endpoint {blocks[0].endpoint_id}"
+    what = f"{_earlier_jobs(blocks)} on endpoint {blocks[0].endpoint_id}"
+    releases = "" if any(b.mep for b in blocks) else " — that session's stop_endpoint releases it"
     if here:
         whose = (f"belongs to another hpc-bridge session that is still running ({blocks[0].owner}); this {op} leaves "
-                 "another session's work alone — that session's stop_endpoint releases it (or end that session, then "
-                 "call stop_endpoint here)")
+                 f"another session's work alone{releases}")
+        if all(b.row is not None for b in blocks):
+            whose += " (or end that session, then call stop_endpoint here)"
     else:
         whose = (f"was started by an hpc-bridge server on another machine ({blocks[0].owner_host or 'unknown'}), or in "
                  "another process namespace sharing this state directory: whether it still runs cannot be told from "
-                 f"here, so this {op} leaves it alone — that session's stop_endpoint releases it")
-    return f"Spend is NOT confirmed stopped: {what} {whose}."
+                 f"here, so this {op} leaves it alone{releases}")
+    return (f"Spend is NOT confirmed stopped: {what} {whose}."
+            + _earlier_no_stop(blocks, f"once that session has ended, {_earlier_connect(blocks[0].facility)}"))
 
 
 def _earlier_unread_stop(problem: str) -> str:

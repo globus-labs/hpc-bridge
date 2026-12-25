@@ -556,6 +556,35 @@ async def test_f1_a_teardown_with_nothing_bound_sends_nobody_to_stop_a_running_s
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("asked_by,call", [
+    ("an older version", "a stop beside its session"), ("an older version", "a stop that does not reach it"),
+    ("an older version", "a teardown"), ("a facility endpoint", "a stop beside its session"),
+    ("a facility endpoint", "a stop that does not reach it")])
+async def test_a_block_no_stop_here_can_end_is_never_said_to_end_by_one(
+        asked_by, call, world, node_jobs, monkeypatch):  # noqa: F811
+    """The endpoint started it (its record names no job of hpc-bridge's own), so a stop of this version sends nothing for
+    it, now or later: what does end it is said instead."""
+    native = await _block(world)
+    with Ledger.open()._tx() as c:
+        c.execute("update block set row = null, mep = ?", (int(asked_by == "a facility endpoint"),))
+    w2 = _later(world, first_runs=call == "a stop beside its session")
+    if call == "a stop that does not reach it":
+        async def none(*_a, **_kw):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(earlier, "_facility", none)
+    end = server._teardown_endpoint if call == "a teardown" else server._stop_endpoint
+    st = await end(w2.app, agent=Agent(id="coord"))
+    assert (st.status, st.block_job_id) == ("draining", native) and st.spend_stopped is not True, st
+    for wrong in ("then stop_endpoint, releases", "then call stop_endpoint here", "releases what of ours"):
+        assert wrong not in st.notice, st.notice
+    ends = "teardown_endpoint ends the endpoint and that block with it (the user's call)"
+    assert (ends in st.notice) is (asked_by == "an older version"), st.notice
+    assert asked_by == "an older version" or "no cancel channel" in st.notice, st.notice
+    assert _cancels(w2) == [] and len(_on_record(CAMP_EID)) == 1 and w2.sched.job(native)["state"] == "RUNNING"
+
+
+@pytest.mark.slow
 async def test_f2_a_cold_stop_that_reaches_no_endpoint_still_asks_about_the_callers_swarm(world, node_jobs, monkeypatch):  # noqa: F811
     native = await _block(world)
     w2 = _later(world, first_runs=True)                      # the earlier server still runs: its block is held

@@ -2337,10 +2337,17 @@ def _general_envelope(app: AppCtx, uec: dict[str, Any], agent_id: str) -> dict[s
     return next((e for e in _block_envelopes(app, uec.get("account"), agent_id) if not is_block_budget(e)), None)
 
 
-# Why a block is refused under HPC_BRIDGE_ENVELOPE_MAX where the ceiling cannot be applied to it: said by the refusal
-# (`block_admission`) and by the question before it (`budget_words`).
-_BLOCK_UNBOUNDED = ("HPC_BRIDGE_ENVELOPE_MAX is set, and nothing bounds what this block could bill (its walltime is "
-                    "not known): name walltime=.")
+def _unbounded(app: AppCtx, general: dict[str, Any] | None) -> str | None:
+    """Why a yes to a block that nothing bounds (`block_budget`: None) starts nothing, beside the envelope `general` of
+    this session's jobs or campaigns: said by that answer (`block_admission`) and by the question before it
+    (`budget_words`). None: Globus Compute starts it, with no row."""
+    if general is not None:
+        return (f"envelope {general['id']} is open, and this block's cost cannot be bounded (its partition's node size "
+                "or the walltime is not known), so it cannot be admitted against the envelope: name cores=/nodes= and "
+                "walltime=.")
+    by = ("HPC_BRIDGE_ENVELOPE_MAX is set" if ceiling() is not None else
+          "hpc-bridge counts each of its jobs in its ledger before it submits it" if serves(app) else None)
+    return by and f"{by}, and nothing bounds what this block could bill (its walltime is not known): name walltime=."
 
 
 def _ceiling_unheld(exc: LedgerError) -> str:
@@ -2370,8 +2377,8 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
     """What a spend question to `agent_id`'s conversation says of the session's budget: the envelope as it stands, its
     deadline the one the yes gives it — or, `proposed`, the one the yes would open — and one clause. No envelope where
     the block can have none (`block_budget`) or the ledger cannot be read: the question's terms then stand on their
-    own, or, where the operator set a ceiling or the block is a job of hpc-bridge's own, the clause says the yes would
-    start nothing and why, in the refusal's own words (`block_admission`)."""
+    own, or, where such a block does not start (`_unbounded`, `_cannot_count`, a ceiling), the clause says that the yes
+    would start nothing and why, in the words of the answer to it (`block_admission`)."""
     try:
         if (why := ceiling_unreadable()) is not None:
             return None, f" A yes would be refused: {why}."
@@ -2382,8 +2389,11 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         if ceiling() is not None:
             return None, f" A yes would be refused: {_ceiling_unheld(exc)}"
         return None, f" A yes would start nothing: {_cannot_count(exc)}." if serves(app) else ""
-    if b is None:   # (in a general envelope the yes is turned away for the envelope, whatever the ceiling)
-        return None, f" A yes would be refused: {_BLOCK_UNBOUNDED}" if ceiling() is not None and general is None else ""
+    if b is None:
+        if (no := _unbounded(app, general)) is None:
+            return None, ""
+        refused = ceiling() is not None and general is None
+        return None, f" A yes would {'be refused' if refused else 'start nothing'}: {no}"
     worst = b.said(b.price.worst)
     e, account = b.envelope, uec.get("account")
     if e is not None and not math.isfinite(b.held):
@@ -2571,9 +2581,9 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     the size THIS call confirms (its nodes, cores, partition, account: review B1), for its walltime (the one this call
     names, else the block's), never below the queue's minimum charge. None: reserved (`AppCtx.block_reserved`, which the
     bring-up hands to the block: warmth._provision), or nothing to reserve — a block already confirmed on these very
-    terms, a free shape, or a block that has no row: its walltime is not known, or no ledger can be opened here and
-    Globus Compute starts it (`_uncounted`: its hours are then the in-memory clock's: spend_view). Otherwise the answer:
-    why nothing was started."""
+    terms, a free shape, or a block of Globus Compute's that has no row: its walltime is not known (`_unbounded`), or no
+    ledger can be opened here (`_uncounted`); its hours are then the in-memory clock's (spend_view). Otherwise the
+    answer: why nothing was started."""
     from . import warmth
 
     if shape != "compute":
@@ -2596,13 +2606,13 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     except LedgerError as exc:
         return (_block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped
                 else _uncounted(app, shape, uec, exc))
-    if b is None and general is not None:
-        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                              notice=(f"Envelope {general['id']} is open, and this block's cost cannot be bounded (its "
-                                      "partition's node size or the walltime is not known), so it cannot be admitted "
-                                      "against the envelope: name cores=/nodes= and walltime=. Nothing was started."))
     if b is None:
-        return _block_refused(app, "envelope_ceiling", _BLOCK_UNBOUNDED) if capped else None
+        if (no := _unbounded(app, general)) is None:
+            return None
+        if capped and general is None:
+            return _block_refused(app, "envelope_ceiling", no)
+        return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
+                              notice=f"Nothing was started: {no}")
     out = await _admit_block(app, shape, uec, b)
     if (out is not None and out.reason not in ("endpoint_changed", CALL_IN_FLIGHT) and b.envelope is not None
             and float(b.envelope["deadline"]) <= sched_channel._now()):
