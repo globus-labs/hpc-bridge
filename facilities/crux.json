@@ -15,8 +15,8 @@
   "routes": {
     "facility": {
       "connects": {
-        "commit": "880b6e5",
-        "date": "2026-12-12",
+        "commit": "ae7c31f0",
+        "date": "2026-12-25",
         "evidence": {
           "detach": "down",
           "step": "connect"
@@ -24,18 +24,18 @@
         "reason": "attached; detached",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
-        "version": "0.1.35"
+        "sweep": "2026-12-25T23:23:29Z",
+        "version": "0.1.39"
       },
       "runs": {
-        "commit": "880b6e5",
-        "date": "2026-12-12",
+        "commit": "ae7c31f0",
+        "date": "2026-12-25",
         "evidence": {
           "block": "up",
           "cpus": 256,
           "detach": "down",
-          "gap": 0.1053,
-          "meter": 0.1759,
+          "gap": 0.0229,
+          "meter": 0.0935,
           "reconciled": true,
           "release": "draining",
           "step": "accounting",
@@ -44,14 +44,14 @@
         "reason": "runs: ran a command; spend reconciled",
         "result": "pass",
         "spend": 0.0706,
-        "sweep": "2026-12-12T19:14:01Z",
-        "version": "0.1.35"
+        "sweep": "2026-12-25T23:23:29Z",
+        "version": "0.1.39"
       }
     },
     "personal": {
       "connects": {
-        "commit": "880b6e5",
-        "date": "2026-12-12",
+        "commit": "ae7c31f0",
+        "date": "2026-12-25",
         "evidence": {
           "endpoint": "4.18.0",
           "phase": "needs_account",
@@ -64,17 +64,17 @@
         "reason": "login node up; login commands answered; torn down",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
-        "version": "0.1.35"
+        "sweep": "2026-12-25T23:23:29Z",
+        "version": "0.1.39"
       },
       "runs": {
-        "commit": "880b6e5",
-        "date": "2026-12-12",
+        "commit": "ae7c31f0",
+        "date": "2026-12-25",
         "evidence": {
           "block": "up",
           "cpus": 128,
-          "gap": -0.007,
-          "meter": 0.0047,
+          "gap": 0.0,
+          "meter": 0.01,
           "reconciled": true,
           "release": "down",
           "step": "accounting",
@@ -83,9 +83,9 @@
         },
         "reason": "runs: ran a command; spend reconciled",
         "result": "pass",
-        "spend": 0.0117,
-        "sweep": "2026-12-12T19:14:01Z",
-        "version": "0.1.35"
+        "spend": 0.01,
+        "sweep": "2026-12-25T23:23:29Z",
+        "version": "0.1.39"
       }
     }
   },

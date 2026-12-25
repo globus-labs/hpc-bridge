@@ -23,10 +23,10 @@ connect to Aurora
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
-| ALCF's own endpoint (no SSH) | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0706 node-hours) |
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
-| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0117 node-hours) |
+| ALCF's own endpoint (no SSH) | 2026-12-25 | ✓ connects | attached to the facility's endpoint and let go |
+| ALCF's own endpoint (no SSH) | 2026-12-25 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0706 node-hours) |
+| your own endpoint over SSH | 2026-12-25 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-25 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.01 node-hours) |
 
 **Try it.** Ask your agent:
 
@@ -156,10 +156,10 @@ connect to Bridges-2
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| Purdue's own endpoint (no SSH) | 2026-12-12 | ✓ connects | attached to the facility's endpoint and let go |
-| Purdue's own endpoint (no SSH) | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0384 SU) |
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
-| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0125 SU) |
+| Purdue's own endpoint (no SSH) | 2026-12-25 | ✓ connects | attached to the facility's endpoint and let go |
+| Purdue's own endpoint (no SSH) | 2026-12-25 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0381 SU) |
+| your own endpoint over SSH | 2026-12-25 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-25 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0112 SU) |
 
 **Try it.** Ask your agent:
 
@@ -226,4 +226,4 @@ connect to Midway3
 
 ---
 
-<sub>Checked by hpc-bridge's live runner with hpc-bridge 0.1.35 · [How the checks work](https://github.com/globus-labs/hpc-bridge/blob/main/docs/hpc-bridge-vault/Planned/Live%20facility%20testing.md)</sub>
+<sub>Checked by hpc-bridge's live runner with hpc-bridge 0.1.39 · [How the checks work](https://github.com/globus-labs/hpc-bridge/blob/main/docs/hpc-bridge-vault/Planned/Live%20facility%20testing.md)</sub>
