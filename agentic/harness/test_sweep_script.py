@@ -18,8 +18,16 @@ BATCH_DEFAULT = ["batch_crosses_walltime", "batch_restart_resume", "batch_two_se
                  "campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
                  "campaign_no_block_before_admission",
                  # the stop's one ask (2026-12-06), after its live proof on the fake cluster
-                 "stop_asks_every_kind"]
-BATCH_SITE, BATCH_PBS = ["site_backstop_grptresmins"], ["hand_submit_gated_adopted"]
+                 "stop_asks_every_kind",
+                 # the session block as a job of hpc-bridge's own, and what runs on it (Stage 11, proven 2026-12-25)
+                 "repl_core_scripted", "repl_two_nodes_scripted", "restart_cold_stop",
+                 "batch_rows_overlap", "batch_cores_fit", "batch_shared_pool", "batch_memory_kill",
+                 "batch_needs_sizing_then_sized", "batch_pilot_proposal", "batch_row_srun",
+                 "env_ssh_build_cache", "env_ssh_switch"]
+BATCH_SITE = ["site_backstop_grptresmins", "batch_gpu_rows"]
+# PBS: one cell of each family that has a block of hpc-bridge's own, then PBS's hand submission
+BATCH_PBS = ["repl_core_scripted", "repl_two_nodes_scripted", "batch_abort_midrun", "campaign_abort_with_backlog",
+             "stop_asks_every_kind", "hand_submit_gated_adopted"]
 # the first and the last have no batch in them: the reap on a facility endpoint (Stage 11) and consolidation Stage 7
 BATCH_MEP = ["reap_replaced_block", "mep_batch_fanout", "two_facilities"]
 BATCH_PBS_MEP = [# batch phase 3b, after its live proof (2026-12-02)
@@ -434,7 +442,8 @@ def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scri
     assert not [c for c in calls if c["tool"] == "run_suite"]
     scripted = [(c["argv"], c["profile"], c["cell"]) for c in calls if c["tool"] == "run_smoke"]
     assert scripted == [("returning_user", "nersc", cell) for cell in cells] + [
-        ("endpoint_upgrade_reuse", "nersc", ""), ("slice_request", "slices", ""), ("multinode_allocation", "slices", "")]
+        ("endpoint_upgrade_reuse", "nersc", ""), ("slice_request", "slices", ""), ("multinode_allocation", "slices", ""),
+        ("batch_size_first_terms", "slices", "")]
     assert all(c["operator"] == "script" for c in calls if c["tool"] == "run_smoke")
     # nothing built the image before them in this sweep: the first scripted cell builds it, the rest reuse it (it ran
     # on whatever image was there before — the review of 2026-10-30)

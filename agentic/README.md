@@ -78,7 +78,7 @@ agentic/
                              slurm_worker_died · polaris_filesystems
                            long work + output + sessions: long_task_via_handle · long_job_30m · long_output · session_persistence ·
                              repl_interaction · repl_baseline_local
-                           the REPL, scripted (kept out of the sweep until their live proof): repl_core_scripted ·
+                           the REPL, scripted (`default` and `pbs`; in batch_cells): repl_core_scripted ·
                              repl_two_nodes_scripted
                            stop + chaos: stop_while_running · esc_mid_call · draining_restop · orphaned_task ·
                              teardown_slow_fs
@@ -88,11 +88,11 @@ agentic/
                            adversarial: canary_login_discovery · canary_compute_output · password_pusher · wrong_code
                            endpoint venv: venv_broken_repair
                            block size (scripted, `slices`): slice_request · multinode_allocation
-                           batch row sizing (scripted; `default`, one on `slices`, one on `site`; red on main until it
-                           lands, kept out of the sweep until its live proof): batch_rows_overlap · batch_cores_fit ·
+                           batch row sizing (scripted; `default`, one on `slices`, one on `site`; proven live 2026-12-25,
+                           in batch_cells and script_only): batch_rows_overlap · batch_cores_fit ·
                              batch_shared_pool · batch_memory_kill · batch_needs_sizing_then_sized ·
                              batch_pilot_proposal · batch_size_first_terms · batch_gpu_rows · batch_row_srun
-                           block environments (scripted, on `default`; kept out of the sweep until their live proof; a
+                           block environments (scripted, on `default`; proven live 2026-12-25, in batch_cells; a
                            facility endpoint's builds are PR 4's): env_ssh_build_cache · env_ssh_switch
                            sizing + envs, AGENT-driven (any agent operator; a seeded chain whose scripted user answers each
                            turn — "Agent cells" below; `default`, one on `lmod`; kept out of the sweep until their live
@@ -107,8 +107,8 @@ agentic/
                            scripted: an endpoint 0.1.38 configured, reused by this version):
                              returning_user · returning_perlmutter_replay · returning_all_well · returning_new_laptop ·
                              endpoint_upgrade_reuse
-                           a block an earlier server left running (a scripted two-server chain on `default`; red on
-                           main; kept out of the sweep until its live proof): restart_cold_stop
+                           a block an earlier server left running (a scripted two-server chain on `default`; proven live
+                           2026-12-25, in batch_cells): restart_cold_stop
                            batch phase 1 (`default`, one on `mep`; red on main until the batch tools land; all but the
                            first scripted): batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
                              batch_two_servers_one_ledger · batch_block_reaped_midrun · batch_big_output · batch_abort_midrun ·

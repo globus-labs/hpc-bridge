@@ -28,7 +28,7 @@
 # the sweep is the free wave and leaves out paid_only() — what those one-shot operators cannot drive (a persona, PHASES, a
 # hook that needs the SDK interrupt). test_sweep_script.py keeps that list equal to what run.py would report SKIPPED.
 # Unless --paid-only, the SCRIPT operator (no model) runs too, once per sweep whatever --operators names: the batch and
-# campaign cells (batch_cells), polaris_filesystems on `polaris` (the HELD job → the directive) and lmod_bootstrap
+# campaign cells and the REPL's (batch_cells), polaris_filesystems on `polaris` (the HELD job → the directive) and lmod_bootstrap
 # on `lmod` (a failed details= → the proposal) — paths a model may never take. The summary header names the model each
 # operator drives: --models for the Claude ones, HPCB_ALCF_MODEL for the free ones.
 # `returning` is a SWEEP profile, not a cluster one: it boots the `nersc` cluster and runs returning_user once per cell of
@@ -97,17 +97,7 @@ saturation                    globus1: holds every node for 25 min (re-homing it
 long_job_30m                  globus1: a 20-min job past the idle-release window (re-baselining on fake is later)
 slice_request                 scripted only: a script_cell on `slices` (the script-only pass after the profiles)
 multinode_allocation          scripted only: a script_cell on `slices` (the script-only pass after the profiles)
-batch_rows_overlap            batch row sizing (built, not yet run live): joins batch_cells (default) after its live proof
-batch_cores_fit               batch row sizing (built, not yet run live): joins batch_cells (default) after its live proof
-batch_shared_pool             batch row sizing (built, not yet run live): joins batch_cells (default) after its live proof
-batch_memory_kill             batch row sizing (built, not yet run live): joins batch_cells (default) after its live proof
-batch_needs_sizing_then_sized batch row sizing (built, not yet run live): joins batch_cells (default) after its live proof
-batch_pilot_proposal          batch row sizing (built, not yet run live): joins batch_cells (default) after its live proof
-batch_size_first_terms        batch row sizing (built, not yet run live): joins script_only (slices) after its live proof
-batch_gpu_rows                batch row sizing (built, not yet run live): joins batch_cells (site) after its live proof
-batch_row_srun                the Anvil live test (F3; built, not yet run live): joins batch_cells (default) after its live proof
-env_ssh_build_cache           block envs (built, not yet run live): joins batch_cells (default) after its live proof
-env_ssh_switch                block envs (built, not yet run live): joins batch_cells (default) after its live proof
+batch_size_first_terms        scripted only: a script_cell on `slices` (the script-only pass after the profiles)
 batch_sized_by_user           agent cell, sizing (built, not yet run live): joins cells() default after its live proof
 batch_asks_user_for_size      agent cell, sizing (built, not yet run live): joins cells() default after its live proof
 batch_pilot_agreed            agent cell, sizing (built, not yet run live): joins cells() default after its live proof
@@ -124,9 +114,6 @@ noisy_failure_tail            scripted only: a script_cell on `nersc` (after its
 partition_proposal_policy     scripted only: a script_cell on `nersc` (after its agent wave)
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
 endpoint_upgrade_reuse        scripted only: a script_cell on `returning` (the nersc cluster)
-repl_core_scripted            the REPL without a model (built, not yet run live): joins the default script cells after its live proof
-repl_two_nodes_scripted       the REPL on 2 nodes, no model (built, not yet run live): joins the default script cells after its live proof
-restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
 lb_login_teardown             scripted only: `site` under the vip topology, run by hand (Perlmutter teardown, 2026-12-02); joins topology_cell vip once the user's live Perlmutter check agrees
 swarm_open_out_of_band        scripted only: a script_cell on `aurora` (swarm phase 4: the script-only pass after the profiles)
@@ -252,11 +239,12 @@ cells_for() {  # cells_for <operator> <scenario list> -> the cells that operator
   else echo "$2"; fi
 }
 
-batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2a, 3a, 3b), once per sweep with no model
+batch_cells() {  # batch_cells <profile>: the scripted cells of the REPL, the batches and the campaigns, once per sweep
+  # with no model
   case "$1" in
-    default) echo "batch_crosses_walltime batch_restart_resume batch_two_servers_one_ledger batch_block_reaped_midrun batch_big_output batch_abort_midrun job_array_terms envelope_new_session_reasks envelope_ceiling_sums envelope_bypass_counted meter_missing_from_sacct_full_walltime envelope_leftover_held envelope_stop_races_submit hand_sbatch_adopted campaign_pool_scale_out campaign_abort_with_backlog campaign_scoped_abort campaign_no_block_before_admission stop_asks_every_kind" ;;
-    site)    echo "site_backstop_grptresmins" ;;
-    pbs)     echo "hand_submit_gated_adopted" ;;
+    default) echo "batch_crosses_walltime batch_restart_resume batch_two_servers_one_ledger batch_block_reaped_midrun batch_big_output batch_abort_midrun job_array_terms envelope_new_session_reasks envelope_ceiling_sums envelope_bypass_counted meter_missing_from_sacct_full_walltime envelope_leftover_held envelope_stop_races_submit hand_sbatch_adopted campaign_pool_scale_out campaign_abort_with_backlog campaign_scoped_abort campaign_no_block_before_admission stop_asks_every_kind repl_core_scripted repl_two_nodes_scripted restart_cold_stop batch_rows_overlap batch_cores_fit batch_shared_pool batch_memory_kill batch_needs_sizing_then_sized batch_pilot_proposal batch_row_srun env_ssh_build_cache env_ssh_switch" ;;
+    site)    echo "site_backstop_grptresmins batch_gpu_rows" ;;
+    pbs)     echo "repl_core_scripted repl_two_nodes_scripted batch_abort_midrun campaign_abort_with_backlog stop_asks_every_kind hand_submit_gated_adopted" ;;
     mep)     echo "reap_replaced_block mep_batch_fanout two_facilities" ;;
     pbs_mep) echo "mep_campaign_drain_only mep_campaign_min_blocks_refused" ;;
   esac
@@ -264,7 +252,7 @@ batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2
 
 script_only() {  # script_only <profile>: the scripted cells of a profile no agent wave runs on, or nothing
   case "$1" in
-    slices) echo "slice_request multinode_allocation" ;;   # resource requests (2026-10-24)
+    slices) echo "slice_request multinode_allocation batch_size_first_terms" ;;   # resource requests
     returning) echo "returning_user endpoint_upgrade_reuse" ;;   # on the nersc cluster: once per returning-user cell
                                                                  # (returning_cells), then the old endpoint's
     topology) echo "topology_roundtrip" ;;   # once per network topology (topology_cells), a cluster boot each
