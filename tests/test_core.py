@@ -28,10 +28,11 @@ from tests.support.sessions import _facilities, _unbound_app
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "hpc_bridge"
 # bottom to top; server.py is above them all
-LAYERS = ("tool_titles", "facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls", "elsewhere",
-          "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "node_job", "counterpart_driver",
-          "session_block", "bring_up", "commands", "swarm_sched", "pool_tasks", "parsl_pool", "mep_pool",
-          "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping", "core")
+LAYERS = ("tool_titles", "block_runner", "facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls",
+          "elsewhere", "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "node_job",
+          "counterpart_driver", "session_block", "bring_up", "commands", "swarm_sched", "pool_tasks", "parsl_pool",
+          "mep_pool", "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping",
+          "core")
 
 
 def _tree(name: str) -> ast.Module:

@@ -214,7 +214,7 @@ async def submit(app: AppCtx, job: NodeJob) -> sched_jobs.JobSubmit:
     try:
         text = script(app, job)
     except ValueError as exc:   # a launcher the facility names and hpc-bridge has not, a directive it refuses
-        led.update_job(job.job_id, state="refused", reason=str(exc)[:300])
+        led.drop_reservation(job.job_id, reason=str(exc)[:300])
         return sched_jobs.JobSubmit("not_sent", "script_refused", why=str(exc), error=exc)
     ours = job.job_id not in app.jobs_admitting   # a stop meanwhile counts it as one that can still bill
     app.jobs_admitting.add(job.job_id)

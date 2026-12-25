@@ -529,6 +529,23 @@ async def test_a_script_that_cannot_be_written_as_asked_is_not_sent(tmp_path, si
     assert led.job(JOB)["state"] == "refused" and _submits(w) == [] and w.login.commands == []
 
 
+@pytest.mark.parametrize("opened_for", ["block", None])
+async def test_a_script_that_is_refused_gives_back_all_its_reservation_took(tmp_path, signed_in, opened_for):
+    """What the yes added to the cap goes back, and a budget opened for this block alone is closed with it."""
+    w = pbs_world(tmp_path, launch="mpiexec")
+    led, now = ledger_of(w.app), time.time()
+    led.add_envelope(ENV, facility=sched_channel.facility_key(w.app), account=None, unit="node-hours", cap=0.5,
+                     deadline=now + 6 * HOUR, approved_by="session-a", owner=Owner.here(), endpoint_id=EID,
+                     opened_for=opened_for)
+    led.reserve_job(ENV, JOB, session="session-a", worst_case=1.0, source="block", walltime_s=HOUR, rate=1.0,
+                    raise_cap=True, ceiling=50.0, ceiling_unit="node-hours")
+    assert (led.envelope(ENV)["cap"], led.job(JOB)["cap_added"]) == (1.5, 1.0)
+    assert (await node_job.submit(w.app, _job())).cause == "script_refused"
+    env, row = led.envelope(ENV), led.job(JOB)
+    assert (row["state"], row["cap_added"]) == ("refused", None) and "mpiexec" in row["reason"], row
+    assert (env["cap"], env["state"]) == (0.5, "closed" if opened_for else "open"), env
+
+
 async def test_a_job_being_submitted_is_one_a_stop_waits_for(pbs, monkeypatch):
     led, seen, real = _reserve(pbs), [], sched_jobs.write_job_script
 
