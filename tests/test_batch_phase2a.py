@@ -56,6 +56,7 @@ from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support import node_block
 from tests.support.runners import _DoneFuture, _FakeRunner, _Res
 
 _BASH = shutil.which("bash")
@@ -87,7 +88,7 @@ class _ShellRunner(_FakeRunner):
 
 
 def _app(tmp: Path, sched: FakeSched, *, scheduler: str = "slurm", mep: bool = False, partitions=None,
-         account_required: bool = False) -> AppCtx:
+         account_required: bool = False, exchange=None) -> AppCtx:
     f = FakeFacility()
     f.workers = 1
     if mep:
@@ -100,24 +101,30 @@ def _app(tmp: Path, sched: FakeSched, *, scheduler: str = "slurm", mep: bool = F
     app.machine = "fakehpc"
     app.scratch_root = str(tmp / "scratch")
     app.batch_autoloop = False
-    home = tmp / "home"
-    home.mkdir(exist_ok=True)
-    runner = _ShellRunner(sched, home)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    app.test_runner = runner
+    if mep:
+        home = tmp / "home"
+        home.mkdir(exist_ok=True)
+        runner = _ShellRunner(sched, home)
+        app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+        app.test_runner = runner
+        return app
+    # hpc-bridge's own endpoint: the login shape, and what a node job needs beyond the scheduler
+    app.test_world = node_block.equip(app, tmp, sched, exchange=exchange)
+    app.test_runner = app.test_world.login
     return app
 
 
 @pytest.fixture
-def world(tmp_path):
-    sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+def world(tmp_path, monkeypatch):
+    node_block.quick(monkeypatch, tmp_path)
+    return _app(tmp_path, FakeSched(tmp_path / "sched", user="u")).test_world
 
 
 @pytest.fixture
-def pbs(tmp_path):
+def pbs(tmp_path, monkeypatch):
+    node_block.quick(monkeypatch, tmp_path)
     sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]))
+    return _app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]).test_world
 
 
 async def _submit(app, **kw):
@@ -152,7 +159,7 @@ def _new_session(world, *, owner_gone: bool = True):
 
     if world.app.ledger is not None:
         world.app.ledger.close()
-    app2 = _app(world.tmp, world.sched)
+    app2 = _app(world.tmp, world.sched, exchange=world.exchange)
     app2.batch_owner = Owner(host=Owner.here().host, pid=os.getpid() + 100_000)
     app2.ledger = Ledger.open()
     app2.ledger.pid_alive = (lambda pid: pid != os.getpid()) if owner_gone else (lambda pid: True)
