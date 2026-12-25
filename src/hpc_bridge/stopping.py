@@ -936,6 +936,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     said += [ended._released] if ended._released else []
     if ended.status == "down":   # a server that ended may have left a reservation beside them, never submitted
         governance.end_gone_blocks(app, eid)
+        earlier.end_endpoint(app, eid, "stop", older=False)
         ended = _beside_older(app, eid, ended)
     return _beside_others(app, eid, ended)
 
