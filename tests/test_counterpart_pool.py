@@ -48,11 +48,22 @@ from hpc_bridge.notices import outcomes
 from hpc_bridge.pool_backend import PoolRefusal, Room, RowRef
 from tests.support.node_pool import HOUR, READS, another_server, kill, quick
 from tests.swarm_world import BASH, pbs_world, slurm_world
-from tests.test_campaign_phase3a import _opened, _rows
+from tests.test_campaign_phase3a import _open, _opened, _rows
 
 pytestmark = [pytest.mark.skipif(BASH is None, reason="needs bash")]
 
-WORLDS = {"pbs": pbs_world, "slurm": slurm_world}
+
+def _sized(world, kind):
+    """`world`, a block's size read there as on a facility hpc-bridge reaches over SSH (`SlurmFacility.block_size`)."""
+    def made(tmp, **kw):
+        w = world(tmp, **kw)
+        w.app.facility.block_size = lambda uec: resources.effective(
+            uec, resources.shape_of(w.app.facility.partitions, uec.get("partition")), channel="ssh", scheduler=kind)
+        return w
+    return made
+
+
+WORLDS = {"pbs": _sized(pbs_world, "pbs"), "slurm": _sized(slurm_world, "slurm")}
 POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 60, "partition": "capacity", "whole_node": True,
         "workers_per_node": 2}
 
@@ -89,6 +100,20 @@ def test_the_terms_bound_what_the_blocks_can_cost_and_what_is_shown_is_the_job_e
                           "memory_gb": 16.0, "gpus": None, "whole_node": True, "walltime": "01:00:00",
                           "workers_per_node": 2, "max_idletime": idle_s, "max_blocks": 2}
     assert "user endpoint" not in mine.own + mine.life and "hpcb_block" not in mine.own
+
+
+@pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
+@pytest.mark.parametrize("yes", [False, True])
+async def test_where_the_nodes_cannot_reach_the_exchange_no_campaign_is_offered(tmp_path, scheduler, yes):
+    """The registry says so (`node_exchange: none`). A block there would never take a chunk: said before any question
+    about spending or a consent, neither of which would help, with what works there."""
+    w = WORLDS[scheduler](tmp_path)
+    w.app.facility.profile.node_exchange = "none"
+    out = await _open(w.app, POOL, confirm_spend=yes)
+    assert (out.phase, out.reason, out.campaign, out.terms, out.envelope) == ("refused", "unreachable", None, None, None)
+    assert "submit_job" in out.notice and "nothing was opened" in out.notice, out
+    assert "hpc-bridge login" not in out.notice, out
+    assert not w.sched.jobs() and not work_queue._led(w.app).envelopes()
 
 
 # ---- the world -------------------------------------------------------------------------------------------------------
@@ -271,6 +296,24 @@ def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, known,
     rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
     head = sched_jobs.job_header(app, job_id="job-1", spec=counterpart_pool._spec(app, rec, 3600.0))
     assert [ln.split("select=")[1] for ln in head if "select=" in ln] == [select]
+
+
+@pytest.mark.parametrize(("kind", "known", "whole", "asks"), [
+    ("pbs", True, None, []), ("pbs", False, None, []), ("slurm", True, True, ["#SBATCH --exclusive"])])
+def test_a_block_asks_for_a_whole_node_only_where_its_terms_say_so(tmp_path, kind, known, whole, asks):
+    """Nothing was asked, and nobody knows what the queue gives a job (`known`: its cores, or not even those). On PBS
+    the queue's own placement decides, and the terms say that the size is not known; on Slurm they say exclusive, the
+    default. As for the session's block."""
+    q = PartitionShape(name="big", kind=None, cores=4, memory_gb=16.0, billing={"cpu": 0.25})
+    app = WORLDS[kind](tmp_path, partitions=(q,) if known else ()).app
+    app.facility.config_template = lambda profile: ("", {"partition": "big"} | ({} if known else {"cpus_per_node": 8}))
+    ask = {k: v for k, v in POOL.items() if k != "whole_node"} | {"partition": "big"}
+    plan = CounterpartPoolBackend().plan(app, work_queue.parse_pool(ask), time.time() + 24 * HOUR, "none")
+    rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
+    spec = counterpart_pool._spec(app, rec, 3600.0)
+    head = sched_jobs.job_header(app, job_id="job-1", spec=spec)
+    assert (plan.shown["whole_node"], spec.whole_node, spec.cores) == (whole, whole, 4 if known else 8)
+    assert [ln for ln in head if "place=" in ln or "--exclusive" in ln] == asks
 
 
 def _idle_out(site, node, first_s=None, look=None) -> None:

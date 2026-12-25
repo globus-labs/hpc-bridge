@@ -3291,8 +3291,10 @@ def _said_in_campaign(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail:
             text += f", {c[k]} {k}"
     text += "."
     if phase == "needs_confirmation":
-        text += (f" Paused ({reason}): it resumes when its campaign does — open_campaign(campaign_id='{cid}', "
-                 "confirm_spend=True), on the user's yes.")
+        why = backends.why_not_driven(camp) if camp else None
+        text += f" Paused ({reason}): " + (f"{why}." if why is not None else (
+            f"it resumes when its campaign does — open_campaign(campaign_id='{cid}', confirm_spend=True), on the "
+            "user's yes."))
     elif phase in ("waiting", "admitting") and cid and c.get("backlog"):
         waits = _why_it_waits(app, camp, bid, held)
         text += waits
@@ -3670,8 +3672,8 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
         _settle(app, q, key, answer)
     camp = led.campaign(camp["id"]) or camp
     seen = json.loads(camp.get("blocks_seen") or "[]")
-    if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: never taken for the
-        led.update_campaign(camp["id"], blocks_seen=json.dumps([*seen, *new]))   # REPL's block (governance.unclaimed)
+    if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: named with its blocks
+        led.update_campaign(camp["id"], blocks_seen=json.dumps([*seen, *new]))
     # `down` needs the backend's word that the pool is quiet (nothing of it can start a block again) AND the last send
     # and the abort past the pool's own grace: a send still in flight would start the pool again, whatever the listing
     # found (`PoolBackend.SEND_GRACE_S`; review round 1)

@@ -1343,7 +1343,8 @@ class CampaignResult(_OmitsNullReason):
     open or use, and `user_endpoint_config` — the template keys the pool would send, its own token added on the yes;
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
     (`reason`: mep — a facility endpoint whose template could not be read —, not_rendered — a key the pool needs that
-    the facility's template fixes otherwise —, schema, no_consent, no_facility, invalid, unbounded, envelope_limit,
+    the facility's template fixes otherwise —, schema, no_consent, unreachable — the facility's compute nodes cannot
+    reach the exchange the blocks take their work over —, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
     Globus login works, and the notice says how to sign in —, closed) | busy
     (`reason` login_channel_busy | meter_unread | installing | failed | endpoint_changed | call_in_flight: nothing

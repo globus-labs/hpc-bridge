@@ -78,7 +78,7 @@ class EarlierPool(MepPool):
 def why_not_driven(rec: Record) -> str | None:
     """Why this version does not run the campaign at all, or None: it was opened by an earlier one, on blocks a
     personal endpoint's Globus Compute started. Its config tells: only such a block's request had a number of its own
-    (`hpcb_block`)."""
+    (`hpcb_block`), and a released version wrote no `backend` in the record."""
     if rec.get("backend") == CounterpartPoolBackend.name or "hpcb_block" not in uec_of(rec):
         return None
     return (f"{rec['id']} was opened by an earlier hpc-bridge, on blocks this version cannot run, read or end: end it "
