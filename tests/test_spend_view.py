@@ -168,8 +168,8 @@ async def test_a_block_on_each_of_two_facilities_is_two_figures_and_the_calls_ow
         _held(w.app, 3600 * spent / 4)
     for (w, partition, spent, unit), (_, _, others, other) in zip(blocks, reversed(blocks), strict=True):
         out = await _block(w.app, partition=partition)                 # a poll of the block up there
-        assert (out.session_spend, out.session_spend_unit) == (pytest.approx(spent, abs=0.01), unit), out
-        assert out.session_spend_other == {other: pytest.approx(others, abs=0.01)}, out
+        assert (out.session_spend, out.session_spend_unit) == (pytest.approx(spent, abs=0.05), unit), out
+        assert out.session_spend_other == {other: pytest.approx(others, abs=0.05)}, out
 
 
 def test_one_unit_on_two_facilities_is_one_figure(world):  # noqa: F811

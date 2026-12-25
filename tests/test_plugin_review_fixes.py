@@ -466,7 +466,7 @@ async def test_tearing_down_does_not_claim_a_release_that_has_not_happened(monke
     app = _ssh_app(_Deletable())
     gate = asyncio.Event()
 
-    async def slow_end(a, fac, eid):   # (the end of the block's job, over the login channel)
+    async def slow_end(a, fac, eid, theirs):   # (the end of the block's job, over the login channel)
         await gate.wait()
 
     monkeypatch.setattr("hpc_bridge.stopping._teardown_node_jobs", slow_end)
@@ -483,7 +483,7 @@ async def test_a_stale_gate_result_is_not_replayed_after_the_code(monkeypatch, t
     app = _ssh_app(fac)
     gate = asyncio.Event()
 
-    async def slow_end(a, fac, eid):   # (the end of the block's job, over the login channel)
+    async def slow_end(a, fac, eid, theirs):   # (the end of the block's job, over the login channel)
         await gate.wait()
 
     monkeypatch.setattr("hpc_bridge.stopping._teardown_node_jobs", slow_end)
