@@ -579,19 +579,18 @@ async def test_a_teardown_whose_search_times_out_still_tries_the_stop(monkeypatc
 
     async def other(*a, **k):
         did.append("other")
-        return []
 
     async def deleted(name):
         return True
 
-    cli.stop, cli.cancel_blocks, cli.delete, cli.remove_uep_dirs = stop, other, deleted, other
+    cli.stop, cli.delete, cli.remove_uep_dirs = stop, deleted, other
     prof = MachineProfile(name="m", endpoint_name="hpc-bridge-m", env_setup=line, interface="ib0", partition="p",
                           account="", worker_init=line)
     res = await SlurmFacility(prof, cli).teardown("eid-1")
     assert did[0] == "stop" and res["stopped"] and cli._env_prefix() == line + " && "  # through the line itself
 
 
-async def test_a_teardown_with_no_working_venv_releases_blocks_and_says_so(monkeypatch):
+async def test_a_teardown_with_no_working_venv_stops_nothing_and_says_so(monkeypatch):
     from hpc_bridge.facility.remote import MachineProfile, SlurmFacility
 
     async def fake_find(run, mv, extra=()):
@@ -602,19 +601,15 @@ async def test_a_teardown_with_no_working_venv_releases_blocks_and_says_so(monke
     cli = _cli(line)
     did = []
 
-    async def cancel_blocks(eid, sched="slurm"):
-        did.append(("cancel", eid))
-        return ["7"]
-
     async def stop(name):
         did.append("stop")
         return 0, ""
 
-    cli.cancel_blocks, cli.stop = cancel_blocks, stop
+    cli.stop = stop
     prof = MachineProfile(name="m", endpoint_name="hpc-bridge-m", env_setup=line, interface="ib0", partition="p",
                           account="", worker_init=line)
     res = await SlurmFacility(prof, cli).teardown("eid-1")
-    assert did == [("cancel", "eid-1")]  # blocks released; no stop through a CLI that does not exist
+    assert did == []  # no stop through a CLI that does not exist
     assert res["stopped"] is False and not res["ssh_failed"]
     assert "no working globus-compute-endpoint venv" in res["error"] and "a teardown never builds one" in res["error"]
 
@@ -1143,9 +1138,9 @@ def _reconnected(tmp_path: Path, monkeypatch, *, current: str, started: str | No
     cli = RemoteEndpointCLI(SshTarget("login.example.edu", "u"), current)
 
     async def none(*a, **k):
-        return []
+        return None
 
-    cli.cancel_blocks, cli.remove_uep_dirs = none, none
+    cli.remove_uep_dirs = none
     return SlurmFacility(prof(current), cli, client_factory=_Client), home
 
 
@@ -1308,12 +1303,12 @@ async def test_a_teardown_that_fails_midway_still_drops_its_environment(tmp_path
     fac, home = _reconnected(tmp_path, monkeypatch, current="", started=started)
     await fac.adopt_endpoint("eid-1")
 
-    async def boom(eid, sched="slurm"):
+    async def boom(name):
         assert fac.cli._env_prefix() != ""  # the teardown's own choice is in force here
-        raise RuntimeError("scancel exploded")
+        raise RuntimeError("the stop exploded")
 
-    fac.cli.cancel_blocks = boom
-    with pytest.raises(RuntimeError, match="scancel exploded"):
+    fac.cli.stop = boom
+    with pytest.raises(RuntimeError, match="the stop exploded"):
         await fac.teardown("eid-1")
     assert fac.cli._env_prefix() == ""
 

@@ -150,7 +150,6 @@ class _Cli(RemoteEndpointCLI):
         super().__init__(target, "true")
         self.pool = pool
         self.closed: list[str] = []
-        self.cancelled: list[str] = []
 
     async def use_working_venv(self, started=None):
         return True, ""
@@ -158,10 +157,6 @@ class _Cli(RemoteEndpointCLI):
     async def status(self, name):   # `list`: globus-compute reads the SHARED pid file (fresh: a live manager touches it)
         d = self.pool.home / ".globus_compute" / name
         return "running" if (d / "daemon.pid").exists() else "configured" if d.exists() else None
-
-    async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
-        self.cancelled.append(endpoint_id)
-        return ["4711"]   # the scheduler is the cluster's: from any login node
 
     async def close(self):
         self.closed.append(self.target.host)
@@ -379,13 +374,6 @@ async def test_with_no_node_recorded_a_stop_that_failed_removes_nothing_and_says
     assert [c.split()[0] for c in pool.gce_ran_on(OTHER)] == ["stop"], pool.gce_ran_on(OTHER)
     assert res.status == "up" and res.notice.startswith("TEARDOWN FAILED — nothing was removed"), res.notice
     assert "no login node is recorded" in res.notice, res.notice
-
-
-async def test_a_teardown_that_reached_another_node_still_cancels_the_blocks_and_says_so(tmp_path, monkeypatch):
-    pool, fac = _world(tmp_path, monkeypatch, masters={PIN: OTHER})
-    res = await server._teardown_endpoint(_app(fac, monkeypatch))
-    assert fac.cli.cancelled == [EID], "the scheduler cancel (cluster-wide) was skipped"
-    assert "4711" in res.notice and pool.manager_runs(), res.notice
 
 
 async def test_the_way_to_the_right_node_says_it_may_take_several_logins(tmp_path, monkeypatch):

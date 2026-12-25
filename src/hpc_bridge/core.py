@@ -792,7 +792,7 @@ class Core:
         pin = manager.pin
         app = AppCtx(
             facility=bind_facility(facility, stewards),   # its blocks' block memory: stewards on only
-            profile=Profile(mode=config._env_mode(), uep_idle_heartbeats=config.uep_idle_heartbeats()),  # type: ignore[arg-type]
+            profile=Profile(mode=config._env_mode()),  # type: ignore[arg-type]
             state=EndpointState(endpoint_id=endpoint_id),
             scratch_root=binding._resolve_scratch_root(facility),
             charge_factor=config.charge_factor(),
