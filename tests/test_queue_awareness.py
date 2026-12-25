@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import commands, queues, scheduler_ops, server, terms
+from hpc_bridge import commands, login, queues, scheduler_ops, server, terms
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, quick_partition_raw_problems
 from hpc_bridge.facility import remote
@@ -248,25 +248,41 @@ async def test_connect_facility_states_the_quick_start_queue_with_the_next_block
 
 # ---- B. the estimated start: the commands, under a real shell --------------------------------------------------------
 
-WIRE = {"compute": True, "partition": "gpuA40x4", "account": DELTA_ACCOUNT, "walltime": "00:30:00",
-        "nodes_per_block": 1, "exclusive": False, "cores_per_node": 8, "mem_per_node": 16,
-        "scheduler_options": "#SBATCH --constraint=a40\n#SBATCH --gpus-per-node=1", "worker_init": "true"}
+def _own(sched: str = "slurm", **profile) -> AppCtx:
+    """A route whose blocks are jobs of hpc-bridge's own, with a constraint among the facility's own directives."""
+    prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="ib0",
+                                 partition="gpuA40x4", account=DELTA_ACCOUNT, worker_init="true", scheduler=sched,
+                                 **{"scheduler_options": "#SBATCH --constraint=a40", **profile})
+    return AppCtx(facility=SlurmFacility(prof, cli=None), profile=Profile())
 
 
-def test_the_test_submission_is_the_blocks_own_script_in_parsls_order():
-    """parsl's SlurmProvider: its template's nodes, time (whole minutes) and one task per node, then scheduler_options,
-    `--exclusive` unless false, partition, account, memory, CPUs per task. Output to /dev/null; `true` for a body."""
-    assert queues.test_only_script(WIRE) == [
-        "#!/bin/bash", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --output=/dev/null",
-        "#SBATCH --error=/dev/null", "#SBATCH --nodes=1", "#SBATCH --time=30", "#SBATCH --ntasks-per-node=1",
-        "#SBATCH --constraint=a40", "#SBATCH --gpus-per-node=1", "#SBATCH --partition=gpuA40x4",
-        f"#SBATCH --account={DELTA_ACCOUNT}", "#SBATCH --mem=16g", "#SBATCH --cpus-per-task=8", "true"]
-    whole = queues.test_only_script({"walltime": "01:00:59", "nodes_per_block": 2, "partition": "", "account": ""})
-    assert whole == ["#!/bin/bash", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --output=/dev/null",
-                     "#SBATCH --error=/dev/null", "#SBATCH --nodes=2", "#SBATCH --time=60",
-                     "#SBATCH --ntasks-per-node=1", "#SBATCH --exclusive", "true"]   # parsl's default: exclusive
-    assert queues.test_only_script({"walltime": "00:00:30"}) is None   # under a minute: --time=0 is no limit
-    assert queues.test_only_script({"walltime": None}) is None
+BLOCK = {"compute": True, "partition": "gpuA40x4", "account": DELTA_ACCOUNT, "walltime": "00:30:00",
+         "nodes_per_block": 1, "exclusive": False, "cores_per_node": 8, "mem_per_node": 16, "gpus_per_node": 1}
+
+
+def test_the_test_submission_asks_for_what_the_blocks_own_job_would():
+    """The directives of the job hpc-bridge submits (`sched_jobs.job_header`): the facility's own first, then the
+    block's size, walltime, queue and account. Output to /dev/null; `true` for a body; no `--deadline`, which is said
+    only as the job is written."""
+    assert queues.test_only_script(_own(), BLOCK) == [
+        "#!/bin/bash", "#SBATCH --constraint=a40", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --nodes=1",
+        "#SBATCH --time=00:30:00", "#SBATCH --no-requeue", "#SBATCH --partition=gpuA40x4",
+        f"#SBATCH --account={DELTA_ACCOUNT}", "#SBATCH --ntasks-per-node=1", "#SBATCH --cpus-per-task=8",
+        "#SBATCH --mem=16G", "#SBATCH --gres=gpu:1", "#SBATCH --output=/dev/null", "#SBATCH --error=/dev/null", "true"]
+    bare = _own(scheduler_options="")
+    whole = queues.test_only_script(bare, {"walltime": "01:00:59", "nodes_per_block": 2, "partition": "", "account": ""})
+    assert whole == ["#!/bin/bash", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --nodes=2",
+                     "#SBATCH --time=01:00:59", "#SBATCH --no-requeue", "#SBATCH --exclusive",
+                     "#SBATCH --output=/dev/null", "#SBATCH --error=/dev/null", "true"]   # the default: whole nodes
+    assert queues.test_only_script(bare, {"walltime": "00:00:30"}) is None   # under a minute: --time=0 is no limit
+    assert queues.test_only_script(bare, {"walltime": None}) is None
+
+
+def test_the_test_submission_weighs_the_walltime_the_facilitys_own_directives_set():
+    # `block_wall_s`, the terms' figure: the longer of the block's walltime and the one in scheduler_options
+    opts = "#SBATCH --time=02:00:00"
+    lines = queues.test_only_script(_own(scheduler_options=opts), {**BLOCK, "scheduler_options": opts})
+    assert [ln for ln in lines if "--time" in ln] == [opts, opts]   # the facility's own line, and the block's as long
 
 
 def _stub(bin_dir: Path, name: str, body: str) -> None:
@@ -287,8 +303,9 @@ def test_sbatch_test_only_gets_the_script_on_stdin_and_its_answer_is_read(tmp_pa
     _stub(bin_dir, "sbatch", 'cat > "$STUB/stdin"; echo "$*" > "$STUB/args"; echo "$SLURM_TIME_FORMAT" > "$STUB/fmt"\n'
                              'echo "sbatch: Job 4242 to start at $(( $(date +%s) + 720 )) using 8 processors on nodes '
                              'n001 in partition gpuA40x4" >&2\n')
-    out = _run(queues.test_only_cmd(WIRE), bin_dir)
-    assert (bin_dir / "stdin").read_text().splitlines() == queues.test_only_script(WIRE)
+    lines = queues.test_only_script(_own(), BLOCK)
+    out = _run(queues.test_only_cmd(lines), bin_dir)
+    assert (bin_dir / "stdin").read_text().splitlines() == lines
     assert (bin_dir / "args").read_text().strip() == "--test-only" and (bin_dir / "fmt").read_text().strip() == "%s"
     est = queues.read_estimate(out)
     assert est is not None and 715 <= est.start - est.now <= 725, out
@@ -297,12 +314,12 @@ def test_sbatch_test_only_gets_the_script_on_stdin_and_its_answer_is_read(tmp_pa
 
 @pytest.mark.skipif(_SH is None, reason="needs sh")
 def test_a_refused_or_silent_test_submission_gives_no_estimate(tmp_path):
-    bin_dir = tmp_path / "bin"
+    bin_dir, cmd = tmp_path / "bin", queues.test_only_cmd(queues.test_only_script(_own(), BLOCK))
     _stub(bin_dir, "sbatch", 'cat >/dev/null; echo "sbatch: error: Batch job submission failed: Invalid account" >&2;'
                              " exit 1\n")
-    assert queues.read_estimate(_run(queues.test_only_cmd(WIRE), bin_dir)) is None
+    assert queues.read_estimate(_run(cmd, bin_dir)) is None
     _stub(bin_dir, "sbatch", "cat >/dev/null\n")
-    assert queues.read_estimate(_run(queues.test_only_cmd(WIRE), bin_dir)) is None
+    assert queues.read_estimate(_run(cmd, bin_dir)) is None
 
 
 @pytest.mark.skipif(_SH is None, reason="needs sh")
@@ -388,7 +405,7 @@ async def test_a_slurm_arrays_estimate_is_its_first_pending_tasks_and_pbs_arrays
 
 class _Real(FakeFacility):
     """An SSH facility as the server sees one: it comes up warm (a fake), with a REAL SlurmFacility built from a
-    registry route — its config, its size mapping (dispatch_uec, block_size), its partitions and quick-start queues."""
+    registry route — its config, its size mapping (block_size), its partitions and quick-start queues."""
 
     def __init__(self, real: SlurmFacility) -> None:
         super().__init__()
@@ -400,23 +417,17 @@ class _Real(FakeFacility):
         self.quick_partition = real.quick_partition
         self.scheduler = real.profile.scheduler
 
-    @property
-    def takes_resources(self):
-        return True
-
     def config_template(self, profile):
         return self._real.config_template(profile)
-
-    def dispatch_uec(self, uec):
-        return self._real.dispatch_uec(uec)
 
     def block_size(self, uec):
         return self._real.block_size(uec)
 
 
 async def _delta_personal(monkeypatch, answer: str | None = None, *, delay: float = 0.0) -> tuple[AppCtx, list[str]]:
-    """Delta's personal route bound, its login shape up; every login command recorded, `sbatch --test-only` answered
-    with `answer` (after `delay` s)."""
+    """Delta's personal route bound, its login shape up and the exchange's consent given; every login command recorded,
+    `sbatch --test-only` answered with `answer` (after `delay` s)."""
+    monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("xchg-value-for-tests", time.time() + 86400))
     prof = remote.profile_from_catalog_entry(_entry("delta").route("personal"), user="u", account="")
     app = AppCtx(facility=_Real(SlurmFacility(prof, cli=None)), profile=Profile())
     _runners(app)
@@ -443,8 +454,9 @@ async def test_the_spend_question_carries_slurms_estimate_for_exactly_this_block
     res = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
     assert res.status == "needs_confirmation", res
     tests = [c for c in sent if "sbatch --test-only" in c]
-    assert tests == [queues.test_only_cmd(app.facility.dispatch_uec(app.shapes["compute"].user_endpoint_config))]
-    for line in ("#SBATCH --partition=gpuA40x4", f"#SBATCH --account={DELTA_ACCOUNT}", "#SBATCH --gpus-per-node=1"):
+    assert tests == [queues.test_only_cmd(
+        queues.test_only_script(app, app.shapes["compute"].user_endpoint_config))]
+    for line in ("#SBATCH --partition=gpuA40x4", f"#SBATCH --account={DELTA_ACCOUNT}", "#SBATCH --gres=gpu:1"):
         assert line in tests[0], tests[0]
     assert ("Slurm estimates a block on these terms would start ~" in res.notice
             and " facility time (in ~12 min) — its answer to sbatch --test-only, which submits nothing: an estimate, "
@@ -645,7 +657,8 @@ async def test_a_queued_jobs_status_says_when_the_scheduler_plans_to_start_it(tm
 def test_every_estimate_read_is_free_read_only_and_capped():
     """The commands hold no submit, no cancel, no change: `sbatch --test-only` (a query), squeue, qstat, date — each
     scheduler command under `timeout` where the login node has it."""
-    for cmd in (queues.test_only_cmd(WIRE), queues.queued_cmd("slurm", "1"), queues.queued_cmd("pbs", "1.s")):
+    for cmd in (queues.test_only_cmd(queues.test_only_script(_own(), BLOCK)), queues.queued_cmd("slurm", "1"),
+                queues.queued_cmd("pbs", "1.s")):
         assert cmd is not None and 'T="timeout 10"' in cmd and "$T " in cmd
         for verb in ("scancel", "qdel", "qsub", "scontrol", "qalter", "rm "):
             assert verb not in cmd, (verb, cmd)
