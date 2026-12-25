@@ -1461,6 +1461,27 @@ async def test_other_terms_beside_an_earlier_block_ask_first(pbs):
     assert (st.status, len(_submits(w2))) == ("needs_confirmation", 1) and native in st.notice, st
 
 
+async def test_a_yes_beside_an_earlier_block_that_no_row_counts_is_asked_again(pbs, monkeypatch):
+    """The user knows of the block an earlier server left and says yes to other terms while the ledger is busy: nothing
+    is submitted, and the answer names the block that runs on, never `down`."""
+    await _up(pbs)
+    native = _row(pbs)["native_id"]
+    w2 = _later(pbs)
+    assert native in (await _yes(w2, walltime="00:30:00")).notice
+
+    def busy(*_a, **_kw):
+        raise LedgerBusy("another process holds the ledger")
+
+    with monkeypatch.context() as held:
+        held.setattr(Ledger, "reserve_job", busy)
+        st = await _yes(w2, walltime="00:30:00")
+    assert (st.status, st.reason, st.block_state) == ("needs_confirmation", "ledger_unreadable", "cold"), st
+    assert native in st.notice and "was not submitted" in st.notice, st.notice
+    assert (len(_submits(w2)), _cancels(w2), w2.compute, _live(w2)) == (1, [], [], [native])
+    st = await _yes(w2, walltime="00:30:00")
+    assert (st.status, len(_submits(w2))) == ("provisioning", 2), st
+
+
 @pytest.mark.slow
 async def test_a_command_is_polled_after_a_restart(w):
     await _up(w)
@@ -1971,6 +1992,36 @@ async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged_and_name
     _deletes(w2)
     st = await stopping._teardown_endpoint(w2.app)
     assert st.status == "down" and not ledger_of(w2.app).open_blocks(EID), st
+
+
+@pytest.mark.slow
+async def test_an_older_version_s_block_is_named_by_its_job_beside_this_one_and_only_a_teardown_ends_it(w):
+    """Its record has the job, and no row of hpc-bridge's own: the question names it, and a stop ends this session's
+    block alone, sends nothing for the other and is never `down` beside it."""
+    led = ledger_of(w.app)
+    led.record_block(EID, "1", facility="f", entry=None, mep=False, scheduler=w.kind, uec_hash="h", partition="main",
+                     account=None, walltime_s=HOUR, session="older", owner_host=Owner.here().host,
+                     owner_pid=owner_of(w.app).pid + 1, owner_start=None, owner_ns=earlier._me_ns(),
+                     owner_machine=earlier._machine_id())
+    led.block_up(EID, "1", "990")
+    led.pid_alive = lambda p: p == owner_of(w.app).pid   # the server that asked for it has ended
+    asked = await bring_up._ensure_endpoint_up(w.app)
+    assert asked.status == "needs_confirmation" and "An older hpc-bridge's block job 990" in asked.notice, asked
+    mine = (await _yes(w)).block_job_id
+    st = await stopping._stop_endpoint(w.app)
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", False, "990"), st
+    assert w.sched.job(mine)["state"] == "CANCELLED" and f"released {mine}" in st.notice
+    assert _cancels(w) and not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
+    assert [(b["request"], b["job"]) for b in led.open_blocks(EID)] == [("1", "990")]
+    _deletes(w)
+    st = await stopping._teardown_endpoint(w.app)
+    assert st.status == "down" and not led.open_blocks(EID), st
+
+
+async def test_a_stop_with_no_block_on_the_endpoint_is_down_and_sends_no_cancel(w):
+    st = await stopping._stop_endpoint(w.app)
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("down", True, None), st
+    assert not _cancels(w) and not _submits(w)
 
 
 # ---- a long queue ----------------------------------------------------------------------------------------------------

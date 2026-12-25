@@ -94,7 +94,6 @@ from .commands import (  # noqa: F401 - re-exported for imports; PATCH commands.
 from .config import (  # noqa: F401 - re-exported: tests patch/import these on server
     CANARY_TIMEOUT_S,
     CANARY_TTL_S,
-    PROVISION_GRACE_S,
     SYNC_WAIT_S,
     TASK_CEILING_MARGIN_S,
     TRANSIENT_CONFLICT_LIMIT,
@@ -1174,8 +1173,8 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
     (the envelope is the approval); one that does not answers needs_confirmation (envelope_exhausted) — ask, never
     split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do. phase="busy"
-    (hpc-bridge's login channel was busy, what else the user runs could not be read yet, or the deadline could not be
-    said in the cluster's local time): nothing was opened or refused — the same call again shortly, no new yes.
+    (hpc-bridge's login channel was busy, what else the user runs could not be read yet, or the program each block runs
+    is not on the facility yet): nothing was opened or refused — the same call again shortly, no new yes.
     refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
     billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
     as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
@@ -1184,8 +1183,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or
     "abort" (drop the backlog and end ITS pool only). A paused campaign (a drain, a restart, another session)
-    resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True). An endpoint configured before
-    pools is refused (stale_template): teardown_endpoint, then connect_facility, to configure it again."""
+    resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True)."""
     return await _heartbeat(ctx, _call(ctx, facility).open_campaign(pool, envelope, confirm_spend, campaign_id,
                                                                     exclude_jobs), "open_campaign")
 

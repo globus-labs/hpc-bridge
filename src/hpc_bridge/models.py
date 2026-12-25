@@ -907,13 +907,12 @@ class EndpointStatus(_OmitsNullReason):
     # asked again on the endpoint bound now.)
     # draining: stop_endpoint did NOT confirm that spend stopped. The cases, which the notice and
     # `spend_stopped` tell apart:
-    #   - an endpoint hpc-bridge stood up over SSH: the block cancel was sent but not confirmed (the
-    #     login release channel was cold or busy, the pilot had not landed yet, or a dispatch reached
-    #     the block during the release), or it could NOT be sent (the release channel was busy with
-    #     another scheduler command of ours). Idle-release is the backstop, and calling stop_endpoint
-    #     again confirms (`spend_stopped` None: unknown).
-    #   - a facility multi-user endpoint: NO cancel was issued — hpc-bridge has no cancel channel
-    #     there. It stopped submitting; the block bills until the facility's idle-release or its
+    #   - a facility reached over SSH, where a block is a scheduler job of hpc-bridge's own: its cancel was sent but
+    #     not confirmed (the scheduler still lists it), or could NOT be sent (the login node did not answer, or was
+    #     busy with another scheduler command of ours). The job's own idle end and its walltime are the backstop, and
+    #     calling stop_endpoint again confirms (`spend_stopped` None: unknown).
+    #   - a facility multi-user endpoint, or an endpoint the user runs: NO cancel was issued — hpc-bridge has no
+    #     cancel channel there. It stopped submitting; the block bills until the facility's idle-release or its
     #     walltime. FINAL: calling again never yields "down". The notice names the block's scheduler
     #     job (`block_job_id`), the latest it can bill until, and the user's own cancel command
     #     (`spend_stopped` False while a block is presumed up or a check of ours is queued).
@@ -953,8 +952,8 @@ class EndpointStatus(_OmitsNullReason):
     # facility default). None for the login shape.
     account: str | None = None
     # The scheduler job id of the billed block this result is about, when hpc-bridge knows it: from the block's check
-    # once it is up; while it provisions on an SSH endpoint, the newest pilot job the scheduler lists for the endpoint
-    # (the one the notice's pilot verdict names — queued, HELD or starting); on a stop or a detach of a facility
+    # once it is up; while it provisions on a facility reached over SSH, the job hpc-bridge submitted for it (queued,
+    # HELD or starting); on a stop or a detach of a facility
     # endpoint, the block left running (the notice names the command that ends it); on a stop or a teardown that left
     # none of its own running, the new block another call confirmed meanwhile. None: unknown, or no block.
     block_job_id: str | None = None
@@ -1025,7 +1024,7 @@ class EndpointStatus(_OmitsNullReason):
     # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out (or landed, its
     # answer unread) when the answer was decided under the session's lock (`_watch`), no verdict that ends the polling
     # (bring_up._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
-    # past its five-minute notice, and no pilot the probe read as held, likely rejected or finished: what
+    # past its five-minute notice, and no job the scheduler holds: what
     # ensure_endpoint_up's `wait_s` watches (bring_up._wait_for_block). Never read from the notice's words
     _waits: bool = PrivateAttr(default=False)
     # (not on the wire) with `_waits`: the check this call's own pass left out (warmth.Watch), taken under the lock —
@@ -1343,15 +1342,15 @@ class CampaignResult(_OmitsNullReason):
     """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, the `envelope` it would
     open or use, and `user_endpoint_config` — the template keys the pool would send, its own token added on the yes;
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
-    (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
-    pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
+    (`reason`: mep — a facility endpoint whose template could not be read —, not_rendered — a key the pool needs that
+    the facility's template fixes otherwise —, schema, no_consent, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
     Globus login works, and the notice says how to sign in —, closed) | busy
-    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
-    and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
-    deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
-    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is under
-    way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
+    (`reason` login_channel_busy | meter_unread | installing | failed | endpoint_changed | call_in_flight: nothing
+    opened and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and
+    the program each block runs has to be on the facility; the session's endpoint changed while it was read; the same
+    call again shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is
+    under way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
     — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
@@ -1523,9 +1522,9 @@ class FacilityDetails(BaseModel):
         "chunk's resources (ngpus=4) go in `select_options`, the line's other resources (filesystems=…) on a line of "
         "their own; a block's cores, memory, GPUs and whole node are ensure_endpoint_up(cores=, memory_gb=, gpus=, "
         "whole_node=), never a directive here (#SBATCH --exclusive/-c/-n/--mem/--gres=gpu/--gpus, #PBS -l "
-        "place/ncpus/mem/ngpus). Never the pilot's output file (#SBATCH -o: hpc-bridge "
-        "finds and cancels its pilots by parsl's own) or error file (#SBATCH -e: where it reads why a pilot died), or "
-        "an array (#SBATCH -a, #PBS -J).",
+        "place/ncpus/mem/ngpus). Never the job's output file (#SBATCH -o: hpc-bridge "
+        "gives sbatch its own) or error file (#SBATCH -e: a job's errors go into that one), or an array "
+        "(#SBATCH -a, #PBS -J).",
         examples=["#PBS -l filesystems=home:eagle", "#SBATCH --constraint=gpu"],
     )
     amqp_port: int = Field(default=443, description="AMQPS port (443 is near-universally allowed).")

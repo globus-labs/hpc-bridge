@@ -290,16 +290,15 @@ _SLURM_NO_ARG = frozenset("hHIkOQsvVW")
 # `#PBS-Ax` are directives too): sbatch reads `#SLURM` as `#SBATCH`, and translates `#PBS` and `#BSUB` lines after its
 # own pass — so `#BSUB -q gpu` would override the partition parsl writes.
 _DIRECTIVE = re.compile(r"\s*#(SBATCH|SLURM|PBS|BSUB)(.*)")
-# What a directive the block's terms (or hpc-bridge's own hold on its pilots) cannot take sets, in a refusal's words.
+# What a directive the block's terms cannot take sets, in a refusal's words.
 TERMS_WORDS = {"account": "the account or the partition/queue", "queue": "the account or the partition/queue",
                "walltime": "the walltime or the node count", "nodes": "the walltime or the node count",
-               "select": "the node count (a select)", "output": "the pilot's output file",
-               "error": "the pilot's error file", "array": "a job array",
+               "select": "the node count (a select)", "output": "the job's output file",
+               "error": "the job's error file", "array": "a job array",
                "size": "the block's size (its cores, memory, GPUs or whole node)"}
-# Slurm short options for those, and their kinds: -o (the output file: parsl writes its own in the pilot's user
-# endpoint directory, the path squeue's StdOut shows, which hpc-bridge's probe and stop find the pilot by), -e (the
-# error file, beside it: where the probe reads why a pilot died) and -a (an array: several blocks behind one spend
-# question) besides the terms.
+# Slurm short options for those, and their kinds: -o (the output file: hpc-bridge gives sbatch its own for each job,
+# in the job's directory, and that stands over a directive), -e (the error file: a job's errors go into that one output
+# file) and -a (an array: several blocks behind one spend question) besides the terms.
 _SLURM_SHORT = {"A": "account", "p": "queue", "N": "nodes", "t": "walltime", "o": "output", "e": "error",
                 "a": "array"}
 
@@ -307,10 +306,9 @@ _SLURM_SHORT = {"A": "account", "p": "queue", "N": "nodes", "t": "walltime", "o"
 def _slurm_terms(toks: list[str]) -> str | None:
     """Slurm's options for the block's terms: -A/--account and -p/--partition (long options by any prefix sbatch
     accepts: --acco…, --part…; short ones bundled too, "-vA x"; its -q is the QOS), the size parsl writes before
-    scheduler_options and a later directive overrides (-N/--nodes, -t/--time), the pilot's files (-o/--output: parsl's
-    own carries the `uep.<eid>` marker squeue's StdOut shows — the stop cancels by it, the probe finds the pilot by it;
-    -e/--error: parsl's own, beside it, is where the probe reads why a dead pilot exited) and an array (-a/--array:
-    several blocks)."""
+    scheduler_options and a later directive overrides (-N/--nodes, -t/--time), the job's files (-o/--output:
+    hpc-bridge gives sbatch its own; -e/--error: a job's errors go into that one) and an array (-a/--array: several
+    blocks)."""
     for tok in toks:
         if m := re.match(r"--(acco|part)[a-z-]*(?:=|$)", tok):
             return "account" if m.group(1) == "acco" else "queue"
@@ -390,8 +388,8 @@ def _pbs_l_lists(toks: list[str]) -> list[str]:
 def _pbs_terms(toks: list[str]) -> str | None:
     """PBS's options for the block's terms: -A and -q, the time and size parsl writes as `-l walltime=…` and
     `-l select=…` before scheduler_options (a `-l` list naming walltime, nodes or nodect; select apart: its chunk
-    resources go in `select_options`), and an array (-J). -o and -e stay: a PBS pilot keeps the `uep.<eid>` marker in
-    its record's Submit_arguments (the script's path) whatever its output file."""
+    resources go in `select_options`), and an array (-J). -o and -e stay: hpc-bridge gives qsub its own (`-o … -j oe`),
+    which stand over them."""
     for tok in toks:
         if tok.startswith("-A"):
             return "account"
