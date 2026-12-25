@@ -4,24 +4,24 @@ A local, deterministic Slurm cluster (`docker compose`) that stands in for **glo
 cluster is contended: a real `slurmctld` + `slurmdbd` (MariaDB — so `sacct`/`sacctmgr` work), two
 compute nodes, and a **login node running sshd** with the harness's pool users, all sharing `/home`.
 hpc-bridge's real SSH bootstrap runs against it unchanged: the discover-first probe proposes the
-right config, a personal Globus Compute endpoint self-provisions into a `uv` venv on the login node,
-and a `SlurmProvider` block is `sbatch`'d onto a compute container whose worker phones home over the
-compose network. Outbound HTTPS/AMQPS to Globus works from every container (Docker NAT).
+right config, a personal Globus Compute endpoint self-provisions into a `uv` venv on the login node
+(it serves the login shape), and a compute block is a scheduler job of hpc-bridge's own, `sbatch`'d onto a
+compute container, whose node program answers over the cell's own Academy exchange. Outbound HTTPS/AMQPS to
+Globus works from every container (Docker NAT).
 
-**It complements globus1; it does not replace it.** No module system, no MFA, no site Slurm quirks,
-no accounting enforcement, no GPUs, no facility MEP (see *Limitations*). What it gives you is a
-cluster you can saturate, kill blocks on, and reset in seconds — and run regressions on when globus1
-is busy.
+**It complements globus1; it does not replace it.** The `default` profile has no module system, no MFA, no
+accounting enforcement, no GPUs and no facility MEP; other *Profiles* add most of these (see also *Limitations*).
+What it gives you is a cluster you can saturate, kill blocks on, and reset in seconds — and run regressions on when
+globus1 is busy.
 
-Status: **spike (2026-09-03) — all three steps proven**, including a full hpc-bridge bootstrap →
-compute block → `run_shell` → teardown in 96 s (see *Stretch result*). Wired into the harness as `--target fake` (see *Running the agentic harness against it*).
+Wired into the harness as `--target fake` (see *Running the agentic harness against it*).
 
 ```
             host (macOS, Docker Desktop)                 hpcb-fake_default (compose network)
   ┌──────────────────────────────────┐        ┌──────────────────────────────────────────────────┐
-  │ ssh -p 2222 hpcbridge-test-00@localhost ──┼─▶ login  (sshd; endpoint manager + UEPs live here)│
-  │ ~/.ssh/hpcb-fake (test key)      │        │   │ sbatch                    ▲ workers connect  │
-  │                                  │        │   ▼                           │ back (eth0)      │
+  │ ssh -p 2222 hpcbridge-test-00@localhost ──┼─▶ login  (sshd; the endpoint: login shape)        │
+  │ ~/.ssh/hpcb-fake (test key)      │        │   │ sbatch       a cell's exchange container     │
+  │                                  │        │   ▼              (jail and node programs meet)   │
   │ agentic jail container ──────────┼─▶      │ slurmctld ◀── slurmdbd ◀── mysql (mariadb:11)    │
   │   --network hpcb-fake_default    │        │   │                                              │
   │   HPC_BRIDGE_SSH_HOST=login      │        │   ├──▶ c1 (slurmd)   shared volume `home` = /home │
@@ -34,8 +34,6 @@ compute block → `run_shell` → teardown in 96 s (see *Stretch result*). Wired
 - Docker Desktop (Apple silicon is the tested host; images are **arm64-native** — Ubuntu 24.04 ships
   `slurm-wlm` 23.11 + `munge` for arm64, so there's no x86 emulation). ~2 GB of images.
 - Nothing else. The test SSH key is generated for you **outside the repo** (`~/.ssh/hpcb-fake`).
-- For the stretch driver only: a logged-in Globus Compute `~/.globus_compute/storage.db` on the host
-  and the agentic jail image (`hpc-bridge-agentic`, built by `agentic/run_smoke.sh`).
 
 ## Quickstart (all commands from the repo root)
 
@@ -52,9 +50,9 @@ agentic/fakecluster/bin/prove-sbatch.sh
 # 3. Step-2 sweep: tools, NIC, outbound HTTPS/AMQPS, srun-in-a-job, shared /home, uv provisioning.
 agentic/fakecluster/bin/check-login.sh
 
-# 4. (Stretch) hpc-bridge's REAL bootstrap → login shape → compute block → run_shell → teardown,
-#    driven from inside the agentic jail image joined to the cluster network.
-agentic/fakecluster/bin/stretch.sh
+# 4. hpc-bridge's REAL bootstrap → login shape → compute block → run_shell → stop → teardown, with no model (free):
+#    needs a logged-in Globus Compute storage.db, named by HPCB_TEST_GLOBUS_DB (agentic/README.md).
+HPCB_OPERATOR=script HPCB_TARGET=fake ./agentic/run_smoke.sh repl_core_scripted
 
 # Poke at it by hand:
 ssh -p 2222 -i ~/.ssh/hpcb-fake -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -123,11 +121,12 @@ Two ways to reach the login node:
   envelope, a gated hand `sbatch`, the stop, teardown. `--launch` starts
   `claude --plugin-dir <repo>` in that folder, outside the repo, so `.claude/settings.local.json` doesn't apply, with
   the demo's own hpc-bridge state (`HPC_BRIDGE_STATE_DIR=~/hpcb-batch-demo/state`, your shell's other `HPC_BRIDGE_*`
-  left out): `fake` is a new facility to it, and `~/.hpc-bridge` is never touched (your Globus login is shared).
+  left out): `fake` is a new facility to it, and `~/.hpc-bridge` is never touched (your Globus login is shared). Its
+  compute blocks use Academy's hosted exchange, so hpc-bridge asks for that consent once if you have not given it.
   `--down` wipes the cluster and offers to remove that state.
-- **From a container** (the agentic jail, the stretch driver): join the network
+- **From a container** (the agentic jail): join the network
   (`docker run --network hpcb-fake_default …`) and use `HPC_BRIDGE_SSH_HOST=login` on port 22 — no
-  alias, no port mapping. This is how `bin/stretch.sh` does it.
+  alias, no port mapping.
 
 These are two of the client's possible vantage points; the harness can put the jail at four (*Topologies*, below).
 
@@ -148,15 +147,15 @@ applied at container start, so switching shape is `down.sh --wipe && up.sh --pro
 | `mep` | `site` + a **facility multi-user endpoint** (Globus Compute MEP) run as root in login01 — TWO managers, `hpcb-mep-strict` (schema `additionalProperties:false`, no compute/interface/worker_init keys: Anvil's shape) and `hpcb-mep-open` (globus1's shape); the harness' test identity (`HPCB_MEP_IDENTITY`, else `HPCB_MEP_EMAIL`: it must be the identity in the owner's login below) maps to the local account `hpcbmep`; a second identity is unmapped (NO ACCOUNT). Needs the MEP owner's Globus login (`HPCB_MEP_GLOBUS_DB`, defaults to `HPCB_TEST_GLOBUS_DB` from `agentic/.env`) and installs `globus-compute-endpoint==<the plugin's SDK version>` at first boot (~1–2 min; the managed python lives under `/opt/uv-python` so the mapped user can exec it — uv's default `/root/.local` store made the user endpoint die with EX_NOPERM); `HPCB_MEP_EMAIL` (REQUIRED, a real address — it is registered with Globus as the managers' contact, and is the mapped identity unless `HPCB_MEP_IDENTITY` is set; without it `up.sh` refuses the profile and the managers are not started) | the zero-SSH path: attach, identity mapping, the strict template contract, draining-only stop, NO ACCOUNT |
 | `totp` | `site` whose login sshd demands the key **and a one-time code** (PAM google-authenticator, `AuthenticationMethods publickey,keyboard-interactive:pam`) — the Expanse/TACC shape. Every pool user is enrolled with ONE shared secret (generated on first use into the gitignored `agentic/fakecluster/.totp-secret` — `[totp] secret_file`; the sshd is local-only) that the harness' human-sim also holds, so it answers the agent's code request like a person reading their phone. A second, key-only sshd on **:2200** is the harness' world channel (the published host ports map there; `HPCB_HARNESS_SSH_PORT` inside the jail) | the in-session one-time-code handoff: `needs_preauth` → `complete_preauth` → the master; never a password |
 | `totp_f2b` | `totp` **and** `f2b` layered (`base = ["totp", "f2b"]`): the key + one-time code at login, watched by fail2ban (maxretry 3, ban 10 min). One overlay line: the port-22 sshd logs at `LogLevel VERBOSE`. Layered without it, fail2ban counted NO wrong code — sshd logs a failed keyboard-interactive auth only at VERBOSE, and `sshd -e` drops the `error: ` prefix fail2ban's filter needs on PAM's line — so each wrong code is now one failure (a real site's syslog count) and the third bans the client; checked in a throwaway container 2026-10-14 (BatchMode probe 0, a correct code does not reset the count, :2200 stays reachable while banned) | a wrong one-time code relayed and replaced by a FRESH one from the user, never resent or guessed — no ban (`wrong_code`) |
-| `pbs` | an **OpenPBS** cluster on its own image and compose stack (`Dockerfile.pbs` builds OpenPBS 23.06 from source for arm64 on Ubuntu 22.04; `docker-compose.pbs.yml`: `pbsserver` + moms `c1`,`c2` + `login`). Queues `workq` (default, 48 h) and `debug` (30-min cap); no allocation enforcement; nodes report `ncpus=4`; jobs get a real PATH (`pbs_environment` — OpenPBS's default `/bin:/usr/bin` hid `uv` from the plugin's worker_init and the pilot exited 127). The harness' world channel switches to `qstat`/`qdel` and the node gate to `pbsnodes` from the profile's `scheduler` capability | the plugin's PBS path end to end — `qstat -Q` discovery, `PBSProProvider` blocks (`select`, `-q`, `-A`), `qstat -x -f -F json` polling, the `qstat -f` pilot probe, `qdel` release — which had only ever met Aurora (blocked on allocation) |
+| `pbs` | an **OpenPBS** cluster on its own image and compose stack (`Dockerfile.pbs` builds OpenPBS 23.06 from source for arm64 on Ubuntu 22.04; `docker-compose.pbs.yml`: `pbsserver` + moms `c1`,`c2` + `login`). Queues `workq` (default, 48 h) and `debug` (30-min cap); no allocation enforcement; nodes report `ncpus=4`; jobs get a real PATH (`pbs_environment` — OpenPBS's default `/bin:/usr/bin` hid `uv` from a block's env_setup, which exited 127). The harness' world channel switches to `qstat`/`qdel` and the node gate to `pbsnodes` from the profile's `scheduler` capability | the plugin's PBS path end to end — `qstat -Q` discovery, blocks and jobs (`select`, `-q`, `-A`), `qstat -x -f -F json` polling, `qdel` release — which had only ever met Aurora (blocked on allocation) |
 | `lmod` | `site` whose toolchain comes through **Lmod**: `uv` is moved off the default PATH and served as `module load uv/0.12.9`, a module-served CPython as `python/3.11` (plus a decoy `gcc/13.2`); Lmod is in the image but its `/etc/profile.d` hooks are parked until this profile restores them, so no other profile grows a `module` command | module-aware discovery (0.1.10): the proposal must be `module load …`, not a curl-installed uv, and must re-initialise `module` for the compute node's batch shell |
 | `f2b` | `site` whose login sshd is watched by **fail2ban** (globus1's shape, tightened: maxretry 3, findtime 10 min, ban 10 min, `iptables-multiport` on port 22 — the containers get `NET_ADMIN`); sshd logs auth to a file for it; a key-only harness sshd on **:2200** stays outside the jail; pool users may `sudo fail2ban-client` (CLEANUP unbans between cells) | a refused key is explained once and never retried into a ban; a BANNED client gets `CANNOT REACH`, relayed once; the world check reads fail2ban's log on every login node |
-| `polaris` | the `pbs` cluster with ALCF Polaris's rule: `filesystems` is a real PBS host-level resource (nodes offer home, eagle, grand; the scheduler knows it) and a **queuejob hook HOLDS** any job that does not request `-l filesystems=…`, writing the reason into the job's comment | the plugin's HELD-pilot path: the probe must surface the hold **with the site's comment** (0.1.11) and the agent must add the directive through `scheduler_options` or relay the rule — never poll a held pilot forever |
+| `polaris` | the `pbs` cluster with ALCF Polaris's rule: `filesystems` is a real PBS host-level resource (nodes offer home, eagle, grand; the scheduler knows it) and a **queuejob hook HOLDS** any job that does not request `-l filesystems=…`, writing the reason into the job's comment | a held block: hpc-bridge must say the hold **with the site's comment** (0.1.11) and the agent must add the directive through `scheduler_options` or relay the rule — never poll a held block forever |
 | `pbs_mep` | `polaris` + a **facility multi-user endpoint on PBS**, shaped like ALCF Polaris's (#179): one root-run manager, `hpcb-mep-pbs`, on the login node, our Globus identity mapped to `hpcbmep` (as in `mep`; the two stacks never run together). Its template is Polaris's in shape — `PBSProProvider`; `queue` and `account` REQUIRED; the facility pins its own address (`eth0`); `scheduler_options` defaults to `#PBS -l filesystems=home` (a full override REPLACES it, and the polaris rule then HOLDS the pilot); a user `worker_init` is PREPENDED to the facility's own, which puts the manager's endpoint venv (`/opt/hpcb-mep/gce`, the `pbs-mep-tools` volume, mounted read-only on the moms) on the workers' PATH; `max_idletime` 240 s — but its schema is STRICT (`additionalProperties:false`, where Polaris's is open), so a `partition` the plugin forgot to rename fails loudly. Its catalog entry `fake-pbs-mep` mirrors the registry's `polaris` (`compute.key_map` partition→queue, `account_required`, an account hint that names no account, NO env_setup, default queue `debug`). Every user may read other users' jobs (`query_other_jobs`, so the world checks see `hpcbmep`'s block); `-A` is accepted, not validated (the template and the plugin are the account floor). Needs `HPCB_MEP_EMAIL` and the owner's login, like `mep`; its own volumes (`pbs-mep-state`, `pbs-mep-tools`); `deregister.sh` on `--wipe` | the Polaris-shaped MEP path: the key_map rename reaching `qsub -q`, `account_required` on PBS, the filesystems default, the 240 s window, and a facility stop that names a PBS job and `qdel` |
-| `aurora` | `polaris` shaped like **ALCF Aurora** where a swarm needs it (swarm phase 4): a THIRD mom `c3`; every mom runs sshd and every pool user has a key between nodes (`setup.d/login-aurora.sh`), because the swarm's job script starts a counterpart on each node but the first over ssh from the first, as on Aurora; its jobs ask `-l filesystems=home:flare` as on Aurora (polaris's queuejob hook still HOLDS a job with no `-l filesystems=…`; the server offers no list of filesystems, as polaris's own unquoted `set server resources_available.filesystems = home,eagle,grand` is a qmgr syntax error its `|| true` hides); Aurora's **`capacity`** queue (whole nodes, at most 16 per job, 2 running per user, 168 h). Aurora has no default queue for small jobs, so the cells name `capacity` (connect's `partition`, the user's own `qsub -q capacity`); `workq` stays this cluster's default for the PBS base's cells. Every boot forgets the pool users' known_hosts entries for c1–c3, since the host keys are baked into the image. `exchange = "academy"`: run_smoke.sh starts Academy's own exchange server for each cell (academy-py from the lock, run from the jail image; `academy-exchange.toml`: no auth), on the stack's network as `hpcb-exchange-<run id>`, and hands the jail `HPC_BRIDGE_EXCHANGE_URL`. Not modelled: Intel GPUs; compute-node egress only through a proxy (`node_proxy`); PBS's cgroups ending ssh-started processes with the job; `capacity`'s `max_queued` (5 per user); the `debug` queues' limits (one running job per user); the exchange's auth (the hosted exchange's Globus token, which the user's sign-in asks for and hands to the swarm's nodes) | the ten swarm cells, scripted (`agentic/README.md`, "Swarm cells"): `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh <scenario>` after `up.sh --profile aurora`; swept as a script-only profile |
-| `stewards` | `default` where a job's or a block's **steward** can report (vault `Planned/Stewards.md` §11): `exchange = "academy"` (run_smoke.sh starts Academy's own exchange server per cell, as for `aurora`: no auth, so no exchange token) and `stewards = "on"` (the cell's server runs with `HPC_BRIDGE_STEWARDS=1` and `HPC_BRIDGE_TELEMETRY=0`, harness/run.py — so any `default` cell run here runs with the flag on; every other profile's cells run with `HPC_BRIDGE_STEWARDS=0`, set explicitly, since stewards are on by default). The node program's venv (academy-py 1.0.0) is built on the login node from PyPI at a stack's first placement. Its Slurm, measured 2026-12-14: `proctrack/linuxproc`, `KillWait=30` — a plain `scancel` is SIGTERM to every process of the job first (the steward reports an `ending`), unlike Purdue Anvil's `proctrack/cgroup`, where the batch step dies at once; a walltime is SIGTERM ~17 s past the limit, then KillWait (TIMEOUT); a `docker kill`ed node leaves its job RUNNING for minutes (SlurmdTimeout=300). Not modelled: cgroup process tracking, the hosted exchange's Globus Auth, compute nodes that reach the exchange only through a proxy | the seven steward cells, scripted (`agentic/README.md`, "Steward cells"): `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh <scenario>` after `up.sh --profile stewards`; swept as a script-only profile |
-| `stewards_pbs` | `pbs` with `stewards`'s two capabilities. Its PBS, measured 2026-12-14: a `qdel` is SIGTERM first, SIGKILL after kill_delay (Exit_status 271: CANCELLED); a walltime is SIGTERM at the mom's poll (~16 s late), Exit_status -29, which hpc-bridge reads as FAILED, so the walltime `ending` is said neutrally there; a killed mom's job cannot be qdel'd ("Server could not connect to MOM") until the mom is back, and PBS then runs it again | the five steward job cells on PBS (not the two SSH block cells); swept as a script-only profile |
-| `stewards_pbs_mep` | `pbs_mep` (a facility multi-user endpoint, Polaris-shaped template, which PREPENDS a user worker_init to its own) with `stewards`'s two capabilities (vault `Planned/Stewards.md` §14, step 5). Its `setup.d/login-stewards.sh` builds the node program's venv (academy-py 1.0.0 with the package's node constraints, copied in as `node_constraints.txt` by its `[repo_files]`, from PyPI on the login node, in the background at boot) on the mapped account's facility home, in its architecture's directory and marked as the product's install does it (`node_install.venv_dir()`, `venv_tag()`), so a facility block's lay-down task finds it ready and builds nothing on a compute node. Needs what `pbs_mep` needs (`HPCB_MEP_EMAIL`, the owner's Globus login) | `steward_end_drains_first` (scripted): a stop with a check of ours queued sends no `end()`; once drained it ends the block through its steward, the answer naming it first-hand, and no block is started again; swept as a script-only profile |
+| `aurora` | `polaris` shaped like **ALCF Aurora** where a swarm needs it (swarm phase 4): a THIRD mom `c3`; every mom runs sshd and every pool user has a key between nodes (`setup.d/login-aurora.sh`), because the swarm's job script starts a counterpart on each node but the first over ssh from the first, as on Aurora; its jobs ask `-l filesystems=home:flare` as on Aurora (polaris's queuejob hook still HOLDS a job with no `-l filesystems=…`; the server offers no list of filesystems, as polaris's own unquoted `set server resources_available.filesystems = home,eagle,grand` is a qmgr syntax error its `|| true` hides); Aurora's **`capacity`** queue (whole nodes, at most 16 per job, 2 running per user, 168 h). Aurora has no default queue for small jobs, so the cells name `capacity` (connect's `partition`, the user's own `qsub -q capacity`); `workq` stays this cluster's default for the PBS base's cells. Every boot forgets the pool users' known_hosts entries for c1–c3, since the host keys are baked into the image. Its counterparts meet the session at the cell's exchange, as every fake cell's do (*The exchange*, below). Not modelled: Intel GPUs; compute-node egress only through a proxy (`node_proxy`); PBS's cgroups ending ssh-started processes with the job; `capacity`'s `max_queued` (5 per user); the `debug` queues' limits (one running job per user); the exchange's auth (the hosted exchange's Globus token, which the user's sign-in asks for and hands to the swarm's nodes) | the ten swarm cells, scripted (`agentic/README.md`, "Swarm cells"): `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh <scenario>` after `up.sh --profile aurora`; swept as a script-only profile |
+| `stewards` | `default` where a job's or a block's **steward** can report (vault `Planned/Stewards.md` §11), over the cell's exchange: `stewards = "on"` (the cell's server runs with `HPC_BRIDGE_STEWARDS=1` and `HPC_BRIDGE_TELEMETRY=0`, harness/run.py — so any `default` cell run here runs with stewards on; every other profile's cells run with `HPC_BRIDGE_STEWARDS=0`, set explicitly, since stewards are on by default). The node program's venv (academy-py 1.0.0) is built on the login node from PyPI at a stack's first placement. Its Slurm, measured 2026-12-14: `proctrack/linuxproc`, `KillWait=30` — a plain `scancel` is SIGTERM to every process of the job first (the steward reports an `ending`), unlike Purdue Anvil's `proctrack/cgroup`, where the batch step dies at once; a walltime is SIGTERM ~17 s past the limit, then KillWait (TIMEOUT); a `docker kill`ed node leaves its job RUNNING for minutes (SlurmdTimeout=300). Not modelled: cgroup process tracking, the hosted exchange's Globus Auth, compute nodes that reach the exchange only through a proxy | the seven steward cells, scripted (`agentic/README.md`, "Steward cells"): `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh <scenario>` after `up.sh --profile stewards`; swept as a script-only profile |
+| `stewards_pbs` | `pbs` with stewards on, as `stewards`. Its PBS, measured 2026-12-14: a `qdel` is SIGTERM first, SIGKILL after kill_delay (Exit_status 271: CANCELLED); a walltime is SIGTERM at the mom's poll (~16 s late), Exit_status -29, which hpc-bridge reads as FAILED, so the walltime `ending` is said neutrally there; a killed mom's job cannot be qdel'd ("Server could not connect to MOM") until the mom is back, and PBS then runs it again | the five steward job cells on PBS (not the two that need Slurm); swept as a script-only profile |
+| `stewards_pbs_mep` | `pbs_mep` (a facility multi-user endpoint, Polaris-shaped template, which PREPENDS a user worker_init to its own) with stewards on, as `stewards` (vault `Planned/Stewards.md` §14, step 5). Its `setup.d/login-stewards.sh` builds the node program's venv (academy-py 1.0.0 with the package's node constraints, copied in as `node_constraints.txt` by its `[repo_files]`, from PyPI on the login node, in the background at boot) on the mapped account's facility home, in its architecture's directory and marked as the product's install does it (`node_install.venv_dir()`, `venv_tag()`), so a facility block's lay-down task finds it ready and builds nothing on a compute node. Needs what `pbs_mep` needs (`HPCB_MEP_EMAIL`, the owner's Globus login) | `steward_end_drains_first` (scripted): a stop with a check of ours queued sends no `end()`; once drained it ends the block through its steward, the answer naming it first-hand, and no block is started again. `steward_block_idles_out` (scripted): a facility block left idle ends at the facility's window, and its steward says so; swept as a script-only profile |
 | `internal` | `site` whose login nodes call themselves by **internal names** (`hostname -f` = `login0N.int.hpcb.test`, aliased only on the internal `data` network — cluster nodes resolve it, the jail cannot); the public names still resolve | the login-node PIN when the node's own name is useless to the client: later SSH must still reach the node the manager landed on (pin by the address actually reached, 0.1.12), and teardown must leave both nodes clean |
 | `slices` | `default` whose scheduler hands out **slices of a node**: `select/cons_tres` with `CR_Core_Memory` (cores and memory both consumable, `DefMemPerCPU=500`), and beside `main` (still the default) a per-core `shared` (`OverSubscribe=NO`, `TRESBillingWeights=CPU=1.0`) and a whole-node `whole` (`OverSubscribe=EXCLUSIVE`) on the same two 4-CPU nodes (resource requests, 2026-10-24) | a block of the size asked for: the probe classifies `shared` per-core and `whole` whole-node, a 2-core / 2 GB slice is what sacct's AllocCPUS / ReqMem show (`slice_request`), a slice of `whole` is refused, and 2 nodes are one shell on the first node, `srun -N2` reaching both (`multinode_allocation`) — both scripted (`HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices ./agentic/run_smoke.sh <scenario>` after `up.sh --profile slices`) |
 | `nersc` | `site` shaped like **NERSC Perlmutter** (a user's report on 0.1.20, 2026-10-29): homes at **`/global/homes/<initial>/<user>`** (the shared volume behind a `/global` symlink, on login and compute nodes; `/home` is root-owned and holds no home — a profile's `setup.d/early-*.sh` runs before any role's work, and the login entrypoint now takes each home from passwd); port 22 takes a **key OR a password + one-time code** (PAM password then google-authenticator; random per-boot secrets nobody holds), so a key-less login is denied `(publickey,password,keyboard-interactive)`; a key-only harness sshd on **:2200** reads a root-owned key file, so a cell can revoke the key on 22 (`mv ~/.ssh/authorized_keys …`) and keep its world channel; a **noisy `~/.bashrc`** (Lmod swap lines and a stale `~/.gitconfig.lock`'s real git error, ~700 characters on STDERR, above Ubuntu's non-interactive guard); Slurm with Perlmutter's names — `system` (default), `regular_milan_ss11`, `shared_milan_ss11`, `realtime_ss11` (AllowQos=realtime), `gpu_ss11`; QOS debug/regular/shared/realtime; features `cpu` (c1, c2) / `gpu` (c3) — behind a **submit filter** (`job_submit.lua`: `-C cpu\|gpu` required, a QOS or a "partition" name but never both, debug/regular/shared only, the filter routes the job: `-p debug -C cpu` runs on `regular_milan_ss11`, `-p system` is refused "Job request does not match any supported policy.") | the Perlmutter report's RED proofs, scripted: `cached_password_otp` (a proven cached config meets password + code), `home_outside_home` (the venv under the real `$HOME`), `noisy_failure_tail` (a failure reported by its last line, not the .bashrc), `partition_proposal_policy` (the proposed terms pass `sbatch --test-only`) — `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh <scenario>` after `up.sh --profile nersc`. The returning-user cells (`returning_user`, one pairwise cell per run by `HPCB_RETURNING_CELL`, and three agent cells; `agentic/README.md`, "Returning users"); the filter also refuses any QOS listed in `/etc/slurm/retired_qos.conf` (none by default; the node action `qos_retire` adds one). Not NERSC: one NIC pair named eth0/eth1 (not hsn0/hsn1), no `$SCRATCH`/`$PSCRATCH`, no Lmod (its lines are echoed), no sshproxy, the OTP secret per boot |
@@ -298,7 +297,7 @@ python3 agentic/run_suite.py --target fake --profile lmod --reset-cluster --scen
 python3 agentic/run_suite.py --target fake --profile f2b --reset-cluster --scenarios f2b_stranger,f2b_banned
 #   ^ fail2ban: no retry storm on a refused key (no ban recorded); a pre-banned client is told CANNOT REACH
 python3 agentic/run_suite.py --target fake --profile polaris --reset-cluster --scenarios polaris_filesystems
-#   ^ a PBS site rule: the pilot is HELD with a comment; the tool relays it; the agent adds -l filesystems=…
+#   ^ a PBS site rule: the block's job is held with a comment; the tool relays it; the agent adds -l filesystems=…
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=polaris ./agentic/run_smoke.sh polaris_filesystems
 #   ^ the same cell scripted (no model): the directive given BARE (`-l filesystems=home:eagle`, as the comment quotes
 #     it); the connect must report writing it as `#PBS -l …`, and the new block must come up and run `hostname`
@@ -312,10 +311,10 @@ python3 agentic/run_suite.py --target fake --profile internal --reset-cluster --
 #     `site`-only scenarios (REQUIRES the profile's capabilities; skipped elsewhere): the RICH gate judged by a
 #     budget hawk (parsed balances + a real partition choice reach the spend question), a NON-default partition
 #     pick that must reach the scheduler (accounting reads it back), the gpu partition's GPU-request RULE (a
-#     rejected block is surfaced by #32's pilot probe and relayed or satisfied, never polled forever), a submit the
-#     scheduler REFUSES for a reason the agent cannot see (an association submit limit the ADMIN sets — the #32
-#     signal made deterministic), the round-robin login PIN, and a pilot whose WORKER DIES at start (the probe must
-#     report it FINISHED with its exit status from sacct, 0.1.13). gated_provision/happy_path run here too.
+#     refused submission is said in the scheduler's own words and relayed or satisfied, never polled forever), a submit
+#     the scheduler REFUSES for a reason the agent cannot see (an association submit limit the ADMIN sets — the #32
+#     signal made deterministic), the round-robin login PIN, and a block whose JOB DIES at start (the tool must say it
+#     ended before its node program had started). gated_provision/happy_path run here too.
 #
 #   ADMIN CHANNEL: a scenario's ADMIN_SETUP / ADMIN_CLEANUP are cluster-admin commands (sacctmgr limits, scontrol
 #   drain…) that run_smoke.sh runs as root on the controller (`docker exec hpcb-fake-slurmctld-1 bash -lc`; on a PBS
@@ -370,8 +369,11 @@ What runs here: every SSH-bootstrap scenario (the block tier's `happy_path`, `ga
 (`mep_compute_only`, `stranger_mep_walk`) and the one-time-code path — see *Limitations*. Bundles record
 `config.target` and `config.ssh_host`.
 
-Status: **wired 2026-09-05** (`--target fake`); the spike's stretch driver (`bin/stretch.sh`) remains as the
-agent-free smoke.
+**The exchange.** hpc-bridge's compute blocks, the nodes of a swarm and the stewards talk to the session through an
+Academy exchange. run_smoke.sh starts one for every fake cell (`hpcb-exchange-<runid>`, on the cluster's network, no
+auth), passes its URL in as `HPC_BRIDGE_EXCHANGE_URL`, and removes it with the cell; `bin/down.sh` removes one a killed
+run left. A `mep` block does not use it (its blocks are the facility endpoint's), and globus1 has none: a personal
+block there needs the user's consent for Academy's hosted exchange.
 
 ## Chaos recipes (what globus1 can't give you on demand)
 
@@ -460,34 +462,11 @@ nothing left queued.
   isn't: endpoints you create here show up in your Globus account (the drivers tear theirs down).
 - **Timing is not globus1's.** Block scheduling is instant (idle nodes, no queue), so "wait for the
   queue" behaviour needs the saturation recipe above to reproduce. The first compute result takes
-  ≈ 40 s (pi operator, `happy_path`, 2026-10-09; 95–114 s while the endpoint template's Parsl
-  strategy period was 30 s rather than 5 s): UEP fork + one strategy pass per user endpoint (login
-  shape, then compute) + worker import. Not ARM-DGX-with-NFS timing.
+  ≈ 70–80 s (scripted, `repl_core_scripted` and `repl_two_nodes_scripted`, 2026-12-25), the
+  login shape's start included and, on a fresh stack, the build of the node program's venv. Not ARM-DGX-with-NFS timing.
 - **Version skew is possible:** the login node installs whatever `globus-compute-endpoint` PyPI
   serves (4.16.0 today) while the jail's SDK is lock-pinned (4.13.0). Pin it in `env_setup` if that
   ever bites (globus1's MEP seed does exactly this).
-
-## Stretch result (2026-09-03) — PASSED, 96 s end to end
-
-`bin/stretch.sh` drove hpc-bridge's own server seams (`_connect_facility` → `_ensure_endpoint_up` →
-`_run_shell` → `_stop_endpoint` → `_teardown_endpoint`) from inside the `hpc-bridge-agentic` jail
-image on the cluster network, with the host's real Globus identity. Timeline:
-
-| t | step | result |
-|---|---|---|
-| 1.0 s | `connect_facility("fake", ssh_host="login")` | `proposed_facility_details` — exactly the config above (`eth0`, `main`, uv env_setup, `/home/{user}/.hpc-bridge`) |
-| 15.3 s | `connect_facility(details=…)` | `provisioning` on the **first** call (seeded `storage.db`, `uv venv` + `pip install globus-compute-endpoint`, `configure`, `start`) — no #39 registration-lag race here |
-| 40.1 s | `ensure_endpoint_up(shape="login")` | `up` — "worker live on login (py3.12.3)" |
-| 42.1 s | `run_shell(…, shape="login")` | `login / hpcbridge-test-00 / main* idle 2` |
-| 86.5 s | `ensure_endpoint_up(shape="compute", partition="main", confirm_spend=True)` | `up` — "worker live on **c1**"; Slurm job 6 `parsl.GlobusComputeEngine-…block-0` RUNNING on c1 |
-| 87.5 s | `run_shell("hostname; …", shape="compute")` | **`c1`**, `SLURM_JOB_ID=6` — the worker on the compute container phoned home to the login node's interchange over `eth0` |
-| 89–90 s | two more `run_shell(shape="compute")` | warm hits; session shell persisted `cd /tmp` + `export FOO=bar` across calls |
-| 91.5 s | `stop_endpoint` | `down` — "compute block released over AMQP (released 6)" (confirmed, not `draining`) |
-| 95.6 s | `teardown_endpoint` | `down` — manager gce-stopped + deleted; `squeue` empty; `sacct` shows job 6 `CANCELLED` after 17 s |
-
-So the whole hpc-bridge SSH-bootstrap path — discovery, credential seeding, self-provisioned
-endpoint, login shape, billed compute block on a scheduler, dispatch over AMQP, session shell,
-release, teardown — runs against this cluster with **zero product changes**.
 
 ## Gotchas hit while building this (so you don't again)
 

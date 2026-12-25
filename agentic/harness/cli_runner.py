@@ -83,8 +83,8 @@ async def run_turn_process(argv: list[str], *, cwd: str, env: dict[str, str], ti
     return rc or 0, out_b.decode(errors="replace"), err_b.decode(errors="replace")
 _UV = "/usr/local/bin/uv"
 # What the hpc-bridge server needs from the jail's env; Codex and Hermes filter the child env, so it is named explicitly.
-# HPC_BRIDGE_EXCHANGE_URL: the fake cluster's own Academy exchange (a profile with `exchange = "academy"`: run_smoke.sh
-# starts one per cell and sets it), where a swarm's counterparts and hpc-bridge meet.
+# HPC_BRIDGE_EXCHANGE_URL: the fake cluster's own Academy exchange (run_smoke.sh starts one per cell and sets it), where
+# hpc-bridge meets the node programs of its compute blocks, of a swarm's nodes and of the stewards.
 _PASSTHROUGH = (
     "HOME", "HPC_BRIDGE_USER_DIR", "GLOBUS_COMPUTE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY",
     "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_MACHINE", "HPC_BRIDGE_SEARCH_INDEX",

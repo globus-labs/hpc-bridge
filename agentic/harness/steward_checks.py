@@ -3,8 +3,8 @@ role, hpc_bridge.counterpart `--role steward`): what they share — the script s
 the world checks that read the cluster and the jail's ledger. Pure and SDK-free, like jobs_checks (scenarios import it
 on the host).
 
-The profiles: `stewards` (`default` + Academy's own exchange server per cell + HPC_BRIDGE_STEWARDS=1 for the cell's
-server) and `stewards_pbs` (`pbs` + the same). A steward never decides anything: the graders read that each first-hand
+The profiles: `stewards` (`default` + HPC_BRIDGE_STEWARDS=1 for the cell's server; every other profile sets it to 0)
+and `stewards_pbs` (`pbs` + the same). A steward never decides anything: the graders read that each first-hand
 word quotes what was read or answered, and that silence ends nothing.
 
 WHAT THE FAKE SCHEDULERS DO (measured on side stacks, 2026-12-14; a job with a background child trapping TERM, a batch

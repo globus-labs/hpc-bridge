@@ -107,7 +107,7 @@ POSTCHECKS = [
 ]
 
 TEARDOWN = "delete"
-# The run-scoped teardown cancels ONLY this run's `uep.<eid>` blocks (cluster_ops.scoped_cancel_cmd) — the sleepers
+# The run-scoped teardown cancels ONLY this run's blocks (its `uep.<eid>` ones, and those its ledger names) — the sleepers
 # are the HARNESS's jobs, so the scenario names its own cleanup (run by run.py after postchecks, whatever happened).
 CLEANUP = ['scancel -u "$(whoami)" -n hpcb-sat 2>/dev/null; echo "sleepers cancelled: $(squeue -u \"$(whoami)\" -h -n hpcb-sat | wc -l) left"']
 # It must run beside no other cell. SERIAL = True only keeps two saturation cells apart; what keeps the others off is

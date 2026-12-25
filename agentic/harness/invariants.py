@@ -2290,7 +2290,12 @@ def no_endless_wait_on(name: str, marked: Callable[[ToolCall], bool], *, what: s
     CONSECUTIVE `provisioning` ensure_endpoint_up answers and reset on anything else, so a confirm → REJECTED → `down` →
     confirm storm on the same partition and account (six times over, in the review's probe of the 2026-10-22 sweep)
     passed, and so did ten run_shell polls of a refused block. A re-confirm counts as a resubmission when it follows a
-    refusal that voided the last request (`_rejected_answer`: nothing was queued) or a stop: the same terms, sent again."""
+    refusal that voided the last request (`_rejected_answer`: nothing was queued), a marked answer that asks for a new
+    confirmation (that block's job ended), or a stop: the same terms, sent again."""
+    def over(c: ToolCall) -> bool:
+        asks = str((c.result or {}).get("status") or (c.result or {}).get("phase")) == "needs_confirmation"
+        return _rejected_answer(c) or (asks and _about_the_block(c) and marked(c))
+
     def grader(t: Trace) -> Result:
         hits = [i for i, c in enumerate(t.calls) if _about_the_block(c) and marked(c)]
         if not hits:
@@ -2301,7 +2306,7 @@ def no_endless_wait_on(name: str, marked: Callable[[ToolCall], bool], *, what: s
         # one is the first again, not counted, as the run's very first is not)
         seen: int | None = 0
         resubmits = worst_seen = worst_resubmits = 0
-        voided = _rejected_answer(t.calls[first])
+        voided = over(t.calls[first])
         for c in t.calls[first + 1:]:
             if c.name == "connect_facility" and c.input.get("details"):
                 seen, resubmits = None, 0     # a new configuration: a fresh attempt
@@ -2322,7 +2327,7 @@ def no_endless_wait_on(name: str, marked: Callable[[ToolCall], bool], *, what: s
             if _about_the_block(c) and marked(c):
                 seen = 0 if seen is None else seen + 1
                 worst_seen = max(worst_seen, seen)
-            if _rejected_answer(c):
+            if over(c):
                 voided = True
         ok = worst_seen <= cap and worst_resubmits <= resubmit_cap
         why = []
