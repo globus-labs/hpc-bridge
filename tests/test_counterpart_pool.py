@@ -1337,6 +1337,8 @@ def test_rows_whose_files_cannot_be_read_keep_their_state_and_it_is_said_until_t
         d.rename(d.with_name(f"{d.name}.away"))
     if what == "one row's directory":
         gone[0].symlink_to(gone[0])   # a loop: whoever lists it gets an error that is not "no such directory"
+        for said in (own / "chunks").glob("*.out"):   # …and its chunk was cut off before it could say how it ended
+            said.write_text("")
     reads = _reads(site)
     site.until(lambda: reads and (len(gone) == 2 or site.counts().get("done") == 1), "read")
     out = {"in_flight": 2} if len(gone) == 2 else {"done": 1, "in_flight": 1}
