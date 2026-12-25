@@ -365,11 +365,14 @@ _RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null
 # started it is gone), and PIPE, where that end reached the reader of the command's output before its shell. They write
 # the status themselves, for a command with an EXIT trap of its own too. bash runs a trap once the child in front has
 # ended; one that ignores the signal is waited for, up to the KILL, which leaves no status. A trap the command sets
-# for itself replaces ours, and then the status is what it makes of it. No one is known to send INT: it has none.
+# for itself (`trap - TERM` too) replaces ours, and then the status is what it makes of it. No one is known to send INT:
+# it has none.
 # From there on they are `:`, not ignored: what an EXIT trap starts would ignore them too, `timeout`'s TERM included.
 _ENDED_BY = {"TERM": 143, "HUP": 129, "PIPE": 141}
 _ENDS = " ".join(_ENDED_BY)
-SIGNALLED = (137, *_ENDED_BY.values())   # the exit codes of a command that a signal ended (137: a KILL)
+# The exit codes of a command that a signal ended (137: a KILL). 141 is also what `... | head -1` ends with under
+# `pipefail`, with nothing wrong and everything saved: whoever words one must allow for that.
+SIGNALLED = (137, *_ENDED_BY.values())
 _RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n"
               "trap 'printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\" 2>/dev/null' EXIT\n"
               + "".join(f"trap 'trap : {_ENDS}; printf \"{rc}\\n\" >| \"$__hb_rcf\" 2>/dev/null; exit {rc}' {sig}\n"

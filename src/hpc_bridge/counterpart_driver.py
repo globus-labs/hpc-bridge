@@ -1086,6 +1086,11 @@ class NodeBlock:
             return got
         if why is None:
             return got
+        if got.returncode == 141:   # an ordinary status under `pipefail` too, and it may have ended long before
+            return replace(got, notice="Exit 141 is a broken pipe. Either a pipeline whose reader stopped early "
+                                       "(`... | head -1`) ended with it, and nothing is wrong, or its block's end "
+                                       f"ended the reader of its output first ({why}), and its output may end part of "
+                                       "the way.")
         return replace(got, notice=f"Its block's end stops every command on it, and {why}. This one was ended by a "
                                    f"signal then (exit {got.returncode}), so its output may end part of the way.")
 

@@ -688,12 +688,16 @@ async def test_poll_task_by_uuid_falls_back_to_the_session_dir_once_rest_cannot_
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-@pytest.mark.parametrize("command, rc, cut", [
-    ("(exit 0); touch MARK; sleep 1", 143, True), ("(exit 0); touch MARK; sleep 1", 129, True),
-    ("touch MARK; exit 5", 5, False)], ids=["a TERM", "a HUP", "neither"])
-async def test_poll_task_never_reads_a_command_its_block_cut_as_a_success(tmp_path, monkeypatch, command, rc, cut):
+@pytest.mark.parametrize("command, rc, cut, said", [
+    ("(exit 0); touch MARK; sleep 1", 143, True, "ended by a signal"),
+    ("(exit 0); touch MARK; sleep 1", 129, True, "ended by a signal"),
+    ("touch MARK; set -o pipefail; seq 100000 | head -1", 141, False, "a pipeline whose reader stopped early"),
+    ("touch MARK; exit 5", 5, False, None)], ids=["a TERM", "a HUP", "a pipeline's own broken pipe", "neither"])
+async def test_poll_task_never_reads_a_command_its_block_cut_as_a_success(tmp_path, monkeypatch, command, rc, cut,
+                                                                          said):
     """The block's end signals every process on it. The command's shell leaves the signal's exit code, not that of the
-    last thing it had run, and poll_task, which has only that to go by, says what such a code means."""
+    last thing it had run, and poll_task, which has only that to go by, says what such a code means. 141 is also what
+    `… | head -1` ends with under `pipefail`, with nothing wrong: it is not said to have been cut."""
     from hpc_bridge import ledger_session, server, session_shell
 
     root, mark = tmp_path / "root", tmp_path / "mark"
@@ -715,7 +719,8 @@ async def test_poll_task_never_reads_a_command_its_block_cut_as_a_success(tmp_pa
                                                result_key="k1", state_dir=str(root), handle=None)
     got = await server._poll_task(app, tid, 0)
     assert (got.phase, got.exit_code) == ("complete", rc), got
-    assert ("ended by a signal" in (got.notice or "")) is cut, got.notice
+    whats = [w for w in ("ended by a signal", "a pipeline whose reader stopped early") if w in (got.notice or "")]
+    assert whats == ([said] if said else []), got.notice
 
 
 def test_ledger_schema_is_sqlite_wal(tmp_path, monkeypatch):
