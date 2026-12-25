@@ -45,8 +45,7 @@ REFUSED = _task_failure(f"{_SLURM}; recode=1, stdout=, stderr={PM}\n", py=_PY)
 
 # --- #6: the check carried the refusal ---------------------------------------------------------------------------------
 
-async def test_6_a_refusal_the_check_carries_is_down_and_quotes_the_policy_line(monkeypatch):
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+async def test_6_a_refusal_the_check_carries_is_down_and_quotes_the_policy_line():
     app = _ssh_app()
     _refusing(app, REFUSED)
     res = await _ensure_endpoint_up(app, partition="debug", account="m0000", confirm_spend=True)
@@ -89,10 +88,9 @@ def test_7_a_constraint_passes_the_terms_and_size_refusals(given):
     assert resources.options_size(written) == resources.options_size(None)   # no size read into the terms
 
 
-async def test_7c_the_terms_empty_queue_sent_back_keeps_no_partition(monkeypatch):
+async def test_7c_the_terms_empty_queue_sent_back_keeps_no_partition():
     # a session bound with partition "" (the probe's proposal on a NERSC-like site): an agent that sends the terms' queue
     # back as partition="" keeps it — the same block, no refusal as an invalid name; a name still switches
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app = _ssh_app()
     rt = server._shape_runtime(app, "compute")
     rt.user_endpoint_config["partition"] = ""
@@ -399,10 +397,9 @@ def test_7a_the_tests_stop_when_their_time_is_up_and_say_so(monkeypatch, tmp_pat
     assert any("took no terms tried (then a test did not answer in time)" in n for n in notes)
 
 
-async def test_7c_the_spend_terms_say_the_scheduler_routes_a_block_with_no_partition_and_name_a_gpu_type(monkeypatch):
+async def test_7c_the_spend_terms_say_the_scheduler_routes_a_block_with_no_partition_and_name_a_gpu_type():
     # partition "" + a constraint: not "the facility's default partition" — on NERSC that is `system`, while the block
     # goes where the node type routes it; a GPU node type is said, never understated
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     # what a facility brought with details= partition "" binds as (the profile these terms read)
     byo = profile_from_catalog_entry(binding._entry_from_details("pm", FacilityDetails(
         **_BYO, partition="", scheduler_options="#SBATCH --constraint=cpu")), user="alice", account="m0000")

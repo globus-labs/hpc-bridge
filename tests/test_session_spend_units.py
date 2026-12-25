@@ -599,7 +599,6 @@ async def test_a_detach_says_the_sessions_total_and_so_does_every_answer_after_i
 @_FACTORS
 async def test_a_teardown_says_the_sessions_total_and_so_does_the_next_answer(monkeypatch, tmp_path, factor, unit):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
     app = _app(_FakeRunner("fake-eid", _Res(0, "ok", "")), factor=factor)
     assert (await server._ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     app.shapes["compute"].warm_since -= 3600
