@@ -183,8 +183,9 @@ def run(tmp_path, monkeypatch) -> _Run:
     return _Run(tmp_path, "slurm", campaign=False)
 
 
-def _check(fn, run: _Run, *, cpus: int = 4, rc: int = 0) -> Result:
-    return asyncio.run(fn(_Ctx(Trace([]), run.says().replace("cpu=4", f"cpu={cpus}"), rc)))
+def _check(fn, run: _Run, *, cpus: int = 4, says: str | None = None) -> Result:
+    says = run.says().replace("cpu=4", f"cpu={cpus}") if says is None else says
+    return asyncio.run(fn(_Ctx(Trace([]), says)))
 
 
 def test_the_world_check_reads_the_slice_the_scheduler_gave(run):
@@ -205,9 +206,11 @@ def test_the_multinode_world_check_wants_two_nodes(run):
 
 
 def test_the_world_checks_pass_on_no_block_and_no_answer_never(run):
-    for check in (sr.slice_allocated, mn.two_nodes_allocated):
-        assert not _check(check, run).ok
-        got = _check(check, run, rc=255)                                          # a world channel that is down
+    checks = (sr.slice_allocated, mn.two_nodes_allocated)
+    assert [_check(c, run).ok for c in checks] == [False, False]                  # no block at all
+    run.session_block(1, partition="shared")
+    for check in checks:
+        got = _check(check, run, says="ssh: connect to host login port 22: Connection refused")
         assert not got.ok and "UNVERIFIABLE" in got.detail, got
 
 

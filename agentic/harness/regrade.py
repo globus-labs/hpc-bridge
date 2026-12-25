@@ -224,9 +224,9 @@ def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str], postc
 def regrade(runs_dir: Path, *, strict: bool = False) -> int:
     """Replay every bundle. `strict`: exit 1 when any bundle would now grade FAIL (a CI guard over a golden
     corpus). The completion gate is re-derived from the persisted `rc`/`final` — a bundle with rc=1 and every
-    trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle and a
-    SKIPPED one are reported, never counted as "would now grade FAIL"."""
-    bundles = flips = now_failing = now_infra = skipped = 0
+    trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle is
+    reported, never counted as "would now grade FAIL"."""
+    bundles = flips = now_failing = now_infra = 0
     for d in sorted(runs_dir.iterdir()):
         if not (d / "record.json").exists() or not (d / "messages.jsonl").exists():
             continue
@@ -240,12 +240,6 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         if pre is not None:   # run_smoke.sh never launched the cell (its ALCF probe): nothing to re-grade
             now_infra += 1
             print(f"[INFRA] {d.name}  (not launched)\n        INFRA: {pre[:200]}")
-            continue
-
-        if rec.get("result") == "SKIPPED":   # no operator ran: the cell does not apply with the run's counterpart flag
-            skipped += 1
-            why = "; ".join(str(g.get("detail")) for g in rec.get("grading", []))
-            print(f"[SKIPPED] {d.name}\n        {why[:200]}")
             continue
 
         t = insert_interjections(bundle_trace(d, rec), [e for e in rec.get("events") or [] if e.get("interject")])
@@ -307,8 +301,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         for r in fresh_crit_fails:
             print(f"        new critical FAIL {r.name} — {r.detail[:110]}")
     print(f"\n{bundles} bundles re-graded · {flips} per-invariant verdict flips · "
-          f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)"
-          + (f" · {skipped} SKIPPED (did not apply: not run)" if skipped else ""))
+          f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)")
     return 1 if (strict and now_failing) else 0
 
 

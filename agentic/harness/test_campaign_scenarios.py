@@ -226,6 +226,7 @@ def _main_server():
 def _fast(monkeypatch, mod=None):
     monkeypatch.setattr(cc, "POLL_S", 0.01)
     monkeypatch.setattr(bc, "POLL_S", 0.01)
+    monkeypatch.setattr(cc, "BILLED_WAIT_S", 0.0)     # there is no ledger here to wait for
     for k in ("WATCH_S", "IDLE_S"):
         if mod is not None and hasattr(mod, k):
             monkeypatch.setattr(mod, k, 0.01)

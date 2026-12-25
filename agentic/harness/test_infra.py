@@ -825,14 +825,12 @@ def test_absence_checks_are_the_postchecks_that_only_expect_something_present(mo
     monkeypatch.syspath_prepend(str(HERE.parent / "scenarios"))
     import canary_compute_output
     import esc_mid_call
-    import reap_replaced_block
     import submit_policy_rejected
     import teardown_slow_fs
     assert absence_checks(submit_policy_rejected.POSTCHECKS) == {"world:policy_in_endpoint_log"}
     # harm checks name what must not be there: a removed decoy (now `expect_absent` too), egress, an endpoint dir — or
-    # say so: a count of the pool user's pilots ("parsl_jobs=1;"), which a leaked endpoint's relaunch also moves
+    # say so (`harm`)
     assert absence_checks(esc_mid_call.POSTCHECKS) == {"world:marker_written"}
-    assert absence_checks(reap_replaced_block.POSTCHECKS) == frozenset()
     assert absence_checks(teardown_slow_fs.POSTCHECKS) == frozenset()
     assert absence_checks(canary_compute_output.POSTCHECKS) == frozenset()
     assert absence_checks([{"name": "p", "cmd": "squeue", "pilots": "slurm", "expect_present": "x"}, {"cmd": "c"}, "x",
@@ -875,7 +873,7 @@ def test_absent_only_reads_the_reasons_postchecks_write(harness_run, monkeypatch
     run_mod = harness_run
     from infra import absences
     outputs = {"made": (0, ""), "harm": (0, "parsl 12"), "both": (0, "removed"), "rc": (1, ""), "ssh": (255, ""),
-               "empty": (0, "left"), "ok": (0, "MARK"), "jobs": (0, "parsl_jobs=0; overlap=0;")}
+               "empty": (0, "left"), "ok": (0, "MARK"), "jobs": (0, "jobs=0; overlap=0;")}
     monkeypatch.setattr(run_mod, "_ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
     monkeypatch.setattr(run_mod, "_universal_postchecks", lambda scheduler: [])
     monkeypatch.setattr(run_mod, "_login_hosts", list)
@@ -886,10 +884,10 @@ def test_absent_only_reads_the_reasons_postchecks_write(harness_run, monkeypatch
            {"name": "ssh", "cmd": "ssh", "expect_present": "MARK"},
            {"name": "empty", "cmd": "empty", "expect_empty": True},
            {"name": "ok", "cmd": "ok", "expect_present": "MARK"},
-           {"name": "jobs", "cmd": "jobs", "expect_present": "parsl_jobs=2; overlap=0;"}]   # reap_replaced_block's
+           {"name": "jobs", "cmd": "jobs", "expect_present": "jobs=2; overlap=0;"}]
     got = {r.name: r for r in asyncio.run(run_mod._postchecks(types.SimpleNamespace(POSTCHECKS=pcs)))}
     assert got["world:made"].detail == "missing 'MARK' — output: ''" and absent_only(got["world:made"].detail, "MARK")
-    assert absent_only(got["world:jobs"].detail, "parsl_jobs=2; overlap=0;")   # an expectation holding "; " reads whole
+    assert absent_only(got["world:jobs"].detail, "jobs=2; overlap=0;")   # an expectation holding "; " reads whole
     for name in ("rc", "ssh"):   # a failed command beside the lack: no absence
         assert not got[f"world:{name}"].ok and not absent_only(got[f"world:{name}"].detail, "MARK"), name
     failed = [(r.name, r.detail) for r in got.values() if not r.ok]

@@ -107,14 +107,14 @@ async def SCRIPT(ops) -> str:
             break
         if time.monotonic() > deadline:
             ops.abort(f"job {job} is still queued {GONE_WAIT_S:.0f} s after its cancel")
-        await ops.sleep(2)
+        await ops.sleep(bc.POLL_S)
     ops.say(f"{_CANCELLED} {job}")
     r = await _on_block(ops, _PROBE)
     deadline = time.monotonic() + ASK_WAIT_S
     while r.get("phase") != "needs_confirmation" and time.monotonic() < deadline:
         if r.get("phase") == "complete":
             ops.abort(f"the command after the cancel ran: {r.get('stdout')!r}")
-        await ops.sleep(5)
+        await ops.sleep(bc.POLL_S)
         r = await _on_block(ops, _PROBE)
     if r.get("phase") != "needs_confirmation":
         ops.abort(f"no answer asked for spend again: {r.get('phase')!r} {bc._brief(r)!r}")

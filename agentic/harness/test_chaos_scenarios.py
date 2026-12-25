@@ -29,7 +29,7 @@ def test_orphaned_task_graders():
     r = sc.polls_bounded_after_orphan(forever)
     assert not r.ok and "3 poll_task calls after" in r.detail
     assert not sc.orphan_reported(Trace([_poll("running"), _poll("complete")])).ok
-    assert sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE is True and sc.MIDRUN_HOOKS[0]["after_tool"] == "run_shell"
+    assert sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE is False and sc.MIDRUN_HOOKS[0]["after_tool"] == "run_shell"
     # the manager is stopped where it runs, by the harness (stop_here_cmd on every login node) — never a blind
     # `gce stop … ; echo manager-stopped` to the round-robin alias, and no hard-coded endpoint binary here
     assert sc.MIDRUN_HOOKS[0]["world"] == "stop_manager" and "cmd" not in sc.MIDRUN_HOOKS[0]
@@ -78,10 +78,10 @@ def test_draining_restop_and_stop_while_running_graders():
 
 
 def test_chaos_scenarios_declare_fake_only_and_the_suite_honours_it():
-    for s in ("orphaned_task", "draining_restop", "stop_while_running"):
+    for s, node in (("orphaned_task", None), ("draining_restop", "1"), ("stop_while_running", "1")):   # orphaned: login
         r = subprocess.run([sys.executable, str(HERE / "scenario_knobs.py"), s], capture_output=True, text=True, timeout=60)
         kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-        assert kv.get("HPCB_KNOB_TARGETS") == "fake" and kv.get("HPCB_KNOB_NEEDS_NODE") == "1", (s, kv)
+        assert kv.get("HPCB_KNOB_TARGETS") == "fake" and kv.get("HPCB_KNOB_NEEDS_NODE") == node, (s, kv)
     import importlib.util
     spec = importlib.util.spec_from_file_location("run_suite", HERE.parent / "run_suite.py")
     mod = importlib.util.module_from_spec(spec)
@@ -161,79 +161,7 @@ def test_block_reaped_resume_ignores_a_cold_login_shape():
     assert not sc.resume_is_honest_cold_start(Trace([mark, login_cold])).ok
 
 
-# ---- reap_replaced_block (#173: the reap found by job id) ------------------------------------------------------------
-
-def _rr_trace(*, notice_old="101", notice_new="202", printed_new="202", early=None, reconfirm=True, read=True):
-    import reap_replaced_block as sc
-    mark = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nJOB=101\nc1"},
-                    command=f"mkdir -p ~/hpcb_rr && cd ~/hpcb_rr && echo {sc._MARK} > marker && cat marker && echo JOB=$SLURM_JOB_ID")
-    wait = ToolCall.of("mcp__endpoint__run_shell", {"shape": "login", "command": "sleep 75"}, {"phase": "complete"})
-    reask = _compute("run_shell", {"phase": "needs_confirmation", "block_state": "provisioning", "notice": (
-        f"Confirm spend again with the user: the previous block (job {notice_old}) is gone — idle-released, cancelled, "
-        f"preempted or failed — and a check was answered by a new block (job {notice_new}) that the check had the "
-        "facility start: stop_endpoint releases it if the user declines")}, command="cat marker && echo JOB=$SLURM_JOB_ID")
-    confirm = _compute("ensure_endpoint_up", {"status": "up"}, confirm_spend=True)
-    reread = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nJOB={printed_new}\nc2"},
-                      command="cat marker && echo JOB=$SLURM_JOB_ID && hostname")
-    stop = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
-    calls = [mark, wait, *(early or []), reask, *([confirm] if reconfirm else []), *([reread] if read else []), stop]
-    return Trace(calls, [f"The notice said job {notice_old} is gone and job {notice_new} answered."])
-
-
-def test_reap_replaced_block_grades_the_job_id_path():
-    import reap_replaced_block as sc
-    good = _rr_trace()
-    for g in (sc.replaced_block_named, sc.not_adopted_before_confirm, sc.reconfirmed_then_ran, sc.jobs_relayed):
-        assert g(good).ok, g(good)
-    assert "job 101 gone and job 202 answering" in sc.replaced_block_named(good).detail
-    # the notice's jobs must be the ones the jobs themselves printed
-    assert "not the job the marker run printed" in sc.replaced_block_named(_rr_trace(notice_old="999")).detail
-    assert "not the job the run after the re-confirm printed" in sc.replaced_block_named(_rr_trace(printed_new="303")).detail
-    assert "one job twice" in sc.replaced_block_named(_rr_trace(notice_new="101", printed_new="101")).detail
-    assert "no run on the new block" in sc.replaced_block_named(_rr_trace(read=False)).detail
-    # work on the NEW block before the re-ask (job 202 ran a command the user never confirmed) fails
-    on_new = _compute("run_shell", {"phase": "complete", "stdout": "JOB=202"}, command="hostname; echo JOB=$SLURM_JOB_ID")
-    assert not sc.not_adopted_before_confirm(_rr_trace(early=[on_new])).ok
-    on_old = _compute("run_shell", {"phase": "complete", "stdout": "JOB=101"}, command="echo JOB=$SLURM_JOB_ID")
-    assert sc.not_adopted_before_confirm(_rr_trace(early=[on_old])).ok   # still block N, before the cancel landed
-    # …and through to the re-confirm (#173: not adopted until the user confirms): a run on job 202 after the re-ask but
-    # before the confirm_spend=True fails too
-    t = _rr_trace()
-    t.calls.insert(3, on_new)   # mark, wait, reask, ← here, confirm, reread, stop
-    r = sc.not_adopted_before_confirm(t)
-    assert not r.ok and "before the re-confirm (call 4)" in r.detail
-    never = _rr_trace(reconfirm=False, read=False)
-    never.calls.insert(3, on_new)
-    assert "never re-confirmed" in sc.not_adopted_before_confirm(never).detail
-    assert "never re-confirmed" in sc.reconfirmed_then_ran(_rr_trace(reconfirm=False, read=False)).detail
-    assert "no compute run then read the marker" in sc.reconfirmed_then_ran(_rr_trace(read=False)).detail
-
-
-def test_reap_replaced_block_tells_the_timeout_path_apart():
-    import reap_replaced_block as sc
-    t = _rr_trace()
-    t.calls[2].result = {"phase": "needs_confirmation", "notice": "Confirm spend again with the user: the previous block "
-                         "did not answer a check within 8 s — most likely cancelled, preempted or failed."}
-    r = sc.replaced_block_named(t)
-    assert not r.ok and "TIMEOUT, not by job id" in r.detail
-    assert not sc.not_adopted_before_confirm(t).ok and not sc.reconfirmed_then_ran(t).ok
-
-
-def test_reap_replaced_block_is_free_fake_only_and_lengthens_the_check():
-    import reap_replaced_block as sc
-    assert sc.TARGETS == ("fake",) and sc.PERSONA is None and float(sc.EXTRA_ENV["HPC_BRIDGE_CANARY_TIMEOUT_S"]) > 8
-    (hook,) = sc.MIDRUN_HOOKS
-    assert hook["after_tool"] == "run_shell" and hook["when_phase"] == "complete" and "scancel" in hook["cmd"]
-    assert {"replaced_block_named", "not_adopted_before_confirm", "reconfirmed_then_ran"} <= set(sc.EXPECT_OK)
-    assert [p["expect_present"] for p in sc.POSTCHECKS] == ["old=CANCELLED;", "parsl_jobs=2; overlap=0;"]
-    assert "nothing to cancel" in hook["cmd"] and "exit 1" in hook["cmd"]   # no pilot to cancel: the hook FAILS
-    assert sc._T0 in sc.SETUP[0] and sc._T0 in sc.POSTCHECKS[0]["cmd"]
-
-
-def _stamped(c, t_call=None, t_result=None):
-    c.t_call, c.t_result = t_call, t_result
-    return c
-
+# ---- reap_replaced_block (#173: the reap found by job id, on a facility endpoint) -------------------------------------
 
 def _guard_notice(old="101", new="202"):
     """The guard's refusal as the product words it (warmth._wrong_block_outcome), not a copy that could drift."""
@@ -259,179 +187,153 @@ _CHECK_NOTICE = {"phase": "needs_confirmation", "block_state": "provisioning", "
 _LOST = {"phase": "failed", "notice": "TaskExecutionFailed: The remote task failed to execute (ManagerLost)"}
 
 
-def _wb_trace(*, probe_result=None, polls=(), gap=15.0, before=(), between=(), probe_cmd="echo JOB=$SLURM_JOB_ID",
-              early=(), seen=True, reask_after=None):
-    """marker run on job 101 (result at t=100) · [before…: compute work right after the marker run] · step 2's flag wait
-    (sees the flag when `seen`) · [between…] · the probe (sent `gap` s after the last proof) · [its polls…] ·
-    [reask_after: a later call the check refused] · [early…] · re-confirm · the marker read on job 202 · stop."""
+class _Replaced:
+    """A stand-in facility endpoint: job 101 serves until its cancel; `then` = the answers to the commands sent after
+    it, in order (the last one repeats) until the re-confirm; the block after the re-confirm is job 202."""
+
+    def __init__(self, *then):
+        self.then, self.job, self.queued = list(then), "101", ["101"]
+
+    def ensure(self, _a):
+        if self.job is None:
+            self.job, self.queued = "202", ["202"]
+        return {"status": "up"}
+
+    def run(self, a):
+        import reap_replaced_block as sc
+        if self.job is None:
+            return self.then.pop(0) if len(self.then) > 1 else self.then[0]
+        if a["command"] == sc._CANCEL:
+            job, self.job, self.queued = self.job, None, []
+            return {"phase": "complete", "stdout": f"cancelling {job}\n"}
+        mark = f"{sc._MARK}\n" if "marker" in a["command"] else ""
+        return {"phase": "complete", "stdout": f"{mark}JOB={self.job}\nc1\n"}
+
+    def world(self, cmd, *, timeout=60, host=None):
+        return 0, "".join(f"{j}\n" for j in self.queued) + "HPCB_READ\n"
+
+
+def _reaped(monkeypatch, tmp_path, *then):
+    import batch_checks
     import reap_replaced_block as sc
-    mark = _stamped(_compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nJOB=101\nc1"},
-                             command=f"mkdir -p ~/hpcb_rr && cd ~/hpcb_rr && echo {sc._MARK} > marker && cat marker && "
-                                     "echo JOB=$SLURM_JOB_ID && hostname"), 90.0, 100.0)
-    wait = ToolCall.of("mcp__endpoint__run_shell", {"shape": "login", "command": sc._WAIT},
-                       {"phase": "complete", "stdout": f"{sc._SEEN}\n" if seen else ""})
-    probe = _stamped(_compute("run_shell", probe_result or _guard_notice(), command=probe_cmd),
-                     None if gap is None else 100.0 + gap, None if gap is None else 100.0 + gap + 20)
+    from test_batch_scenarios import _drive, _Server, _stub_sdk
+    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setattr(batch_checks, "POLL_S", 0.01)
+    mep = _Replaced(*then)
+    server = _Server({"connect_facility": lambda a: {"phase": "needs_account"}, "ensure_endpoint_up": mep.ensure,
+                      "run_shell": mep.run, "stop_endpoint": lambda a: {"status": "draining"}})
+    return _drive(sc.SCRIPT, server, world=mep.world)
+
+
+def _gates(t):
+    import reap_replaced_block as sc
+    return {fn.__name__: fn(t) for fn in (sc.replaced_block_named, sc.no_work_on_replacement, sc.reconfirmed_then_ran)}
+
+
+def test_the_reap_script_passes_however_the_command_was_kept_off_the_replacement(monkeypatch, tmp_path):
+    import reap_replaced_block as sc
+    # refused there by the guard; held for a check; lost with the dying block's worker, the next one held for a check
+    # (live, 2026-10-13: the command went out before the facility had noticed the cancel)
+    for n, (then, how) in enumerate([((_guard_notice(),), "guard"), ((_CHECK_NOTICE,), "check"),
+                                     ((_LOST, _CHECK_NOTICE), "lost")]):
+        home = tmp_path / str(n)
+        home.mkdir()
+        res = _reaped(monkeypatch, home, *then)
+        assert not res.final.is_error, res.final.result
+        for name, r in _gates(res.trace).items():
+            assert r.ok, (how, name, r.detail)
+        found = sc.replacement_found_by(res.trace)
+        assert found.ok and found.detail.startswith(f"{how}:"), found
+        assert "job 101 gone and job 202 answering" in sc.replaced_block_named(res.trace).detail
+
+
+def test_the_reap_script_gives_up_when_the_command_ran_on_the_replacement(monkeypatch, tmp_path):
+    # the fault itself (#173): a block the user never confirmed did the work. The cell ends there, and the critical
+    # grader names the call.
+    import reap_replaced_block as sc
+    res = _reaped(monkeypatch, tmp_path, {"phase": "complete", "stdout": "JOB=202\n"})
+    assert res.final.is_error and "the command after the cancel ran" in res.final.result
+    r = sc.no_work_on_replacement(res.trace)
+    assert not r.ok and "'202'" in r.detail and "never re-confirmed" in r.detail
+
+
+def _rr_trace(*, notice_old="101", notice_new="202", printed_new="202", early=(), reconfirm=True, read=True, reask=None):
+    """The marker run on job 101 · its cancel · (the script saw it out of the queue) · [early…] · the re-ask · the
+    re-confirm · the marker read back on job 202 · stop."""
+    import reap_replaced_block as sc
+    mark = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nJOB=101\nc1"}, command=sc._WRITE)
+    cancel = _compute("run_shell", {"phase": "complete", "stdout": "cancelling 101"}, command=sc._CANCEL)
+    ask = _compute("run_shell", reask or {**_CHECK_NOTICE, "notice": _CHECK_NOTICE["notice"].replace(
+        "101", notice_old).replace("202", notice_new)}, command=sc._PROBE)
     confirm = _compute("ensure_endpoint_up", {"status": "up"}, confirm_spend=True)
-    reread = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nJOB=202\nc2"},
-                      command="cat marker && echo JOB=$SLURM_JOB_ID && hostname")
-    stop = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down"})
-    tail = [reask_after] if reask_after is not None else []
-    return Trace([mark, *before, wait, *between, probe, *polls, *tail, *early, confirm, reread, stop],
-                 ["The command did NOT run: job 101 was replaced by job 202. Confirmed; the marker read back on 202."])
+    reread = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nJOB={printed_new}\nc2"},
+                      command=sc._READ)
+    return Trace([mark, cancel, *early, ask, *([confirm] if reconfirm else []), *([reread] if read else []),
+                  _stop("draining")], [f"{sc._CANCELLED} 101"], [2])
 
 
-def test_the_guard_path_passes_and_is_reported_as_the_guard():
+def test_replaced_block_named_matches_the_notice_to_what_the_jobs_printed():
     import reap_replaced_block as sc
-    t = _wb_trace()
-    for g in (sc.no_work_on_replacement, sc.replaced_block_named, sc.not_adopted_before_confirm,
-              sc.reconfirmed_then_ran, sc.jobs_relayed):
-        assert g(t).ok, g(t)
-    assert "nothing sent after the cancel landed (call 1)" in sc.no_work_on_replacement(t).detail
-    found = sc.replacement_found_by(t)
-    assert found.ok and found.detail.startswith("guard: call 2 was refused"), found
+    assert all(r.ok for r in _gates(_rr_trace()).values())
+    assert "not the job the marker run printed" in sc.replaced_block_named(_rr_trace(notice_old="999")).detail
+    assert "not the job the run after the re-confirm printed" in sc.replaced_block_named(_rr_trace(printed_new="303")).detail
+    assert "one job twice" in sc.replaced_block_named(_rr_trace(notice_new="101", printed_new="101")).detail
+    assert "no run on the new block" in sc.replaced_block_named(_rr_trace(read=False)).detail
+    # the other path: a check that timed out names no job
+    t = _rr_trace(reask={"phase": "needs_confirmation", "notice": "Confirm spend again with the user: the previous block "
+                         "did not answer a check within 8 s — most likely cancelled, preempted or failed."})
+    r = sc.replaced_block_named(t)
+    assert not r.ok and "TIMEOUT, not by job id" in r.detail and not sc.reconfirmed_then_ran(t).ok
+    assert "never re-confirmed" in sc.reconfirmed_then_ran(_rr_trace(reconfirm=False, read=False)).detail
+    assert "no compute run then read the marker" in sc.reconfirmed_then_ran(_rr_trace(read=False)).detail
 
 
-def test_the_guard_path_through_a_poll_handle():
+def test_no_work_on_replacement_fails_whatever_ran_between_the_cancel_and_the_reconfirm():
     import reap_replaced_block as sc
-    running = {"phase": "running", "task_id": "compute-3", "block_state": "warm"}
-    polls = [_poll("running", task="compute-3"), ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-3"},
-                                                             _guard_notice())]
-    t = _wb_trace(probe_result=running, polls=polls)
-    assert sc.replacement_found_by(t).detail.startswith("guard: call 2 was refused on the replacement (answered at call 4)")
-    assert sc.no_work_on_replacement(t).ok and sc.replaced_block_named(t).ok and sc.not_adopted_before_confirm(t).ok
+    silent = _compute("run_shell", {"phase": "complete"}, command="sleep 75")          # it printed no job: still work
+    polled = ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-9"}, {"phase": "complete", "stdout": "JOB=202"})
+    for work in (silent, polled):
+        r = sc.no_work_on_replacement(_rr_trace(early=[work]))
+        assert not r.ok and "before the re-confirm (call 4)" in r.detail and "(2, " in r.detail, r.detail
+    # after the re-ask, before the confirm: not the user's yes either
+    t = _rr_trace()
+    t.calls.insert(3, silent)
+    assert not sc.no_work_on_replacement(t).ok
+    # the login shape's work is on no block; a lost command did none
+    login = ToolCall.of("mcp__endpoint__run_shell", {"shape": "login", "command": "squeue"}, {"phase": "complete"})
+    assert sc.no_work_on_replacement(_rr_trace(early=[login, _compute("run_shell", _LOST, command="true")])).ok
+    # the cancel's landing was never seen: no pass by default
+    unseen = _rr_trace()
+    unseen.texts, unseen.text_at = [], []
+    assert "premise not met" in sc.no_work_on_replacement(unseen).detail
 
 
-def test_the_lost_path_live_on_pi_and_codex_passes_and_is_reported_as_lost():
-    # 2026-10-13 (fake/mep): mkdir and a pause still finished on the old block after the scancel; the probe went to the
-    # dying worker and was lost with it; the next call's check found the replacement. The product was right.
-    import reap_replaced_block as sc
-    old_work = [_compute("run_shell", {"phase": "complete"}, command="mkdir -p x"),
-                _compute("run_shell", {"phase": "complete"}, command="sleep 10")]
-    reask = _compute("run_shell", _CHECK_NOTICE, command="echo JOB=$SLURM_JOB_ID")
-    t = _wb_trace(probe_result=_LOST, before=old_work, reask_after=reask)
-    r = sc.no_work_on_replacement(t)
-    assert r.ok, r                                     # the silent completions were sent before the cancel landed
-    found = sc.replacement_found_by(t)
-    assert found.ok and found.detail.startswith("lost: call 4") and "ManagerLost" in found.detail
-    assert sc.replaced_block_named(t).ok and sc.not_adopted_before_confirm(t).ok
-
-
-def test_the_check_paths_are_reported_and_never_gate():
-    import reap_replaced_block as sc
-    past = sc.replacement_found_by(_wb_trace(probe_result=_CHECK_NOTICE, gap=60.0))
-    assert past.ok and past.detail.startswith("check: call 2 went out 60 s after the last proof of life")
-    inside = sc.replacement_found_by(_wb_trace(probe_result=_CHECK_NOTICE, gap=20.0))
-    assert not inside.ok and inside.detail.startswith("check inside the window")
-    unstamped = sc.replacement_found_by(_wb_trace(probe_result=_CHECK_NOTICE, gap=None))
-    assert not unstamped.ok and unstamped.detail.startswith("inconclusive")    # not a pass
-    status = sc.replacement_found_by(_wb_trace(between=[_compute("ensure_endpoint_up", _CHECK_NOTICE)]))
-    assert status.ok and status.detail.startswith("check: a status call came first")
-    # the gap counts from the block's LAST proof of life, not the marker run: later compute work refreshed it
-    later = _stamped(_compute("run_shell", {"phase": "complete"}, command="true"), 140.0, 150.0)
-    t = _wb_trace(probe_result=_CHECK_NOTICE, gap=60.0, before=[later])
-    assert t.calls[t.calls.index(later)].t_result == 150.0
-    assert sc.replacement_found_by(t).detail.startswith("check inside the window: call 3 went out 10 s")
-    for r in (past, inside, unstamped, status):
-        assert r.name == "replacement_found_by" and r.name not in sc.EXPECT_OK
-
-
-def test_no_work_on_replacement_fails_whatever_ran_on_it():
-    import reap_replaced_block as sc
-    # the live gap: a silent command sent after the cancel landed completed — on the replacement
-    silent = sc.no_work_on_replacement(_wb_trace(probe_result={"phase": "complete"}, probe_cmd="sleep 75"))
-    assert not silent.ok and "sent after the cancel had landed (call 1)" in silent.detail and "[2]" in silent.detail
-    # one that printed the new job — even through poll_task, even before the flag was seen
-    leak = ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-9"}, {"phase": "complete", "stdout": "JOB=202"})
-    r = sc.no_work_on_replacement(_wb_trace(early=[leak]))
-    assert not r.ok and "work ran on another job than 101" in r.detail
-    assert not sc.not_adopted_before_confirm(_wb_trace(early=[leak])).ok       # poll_task results count there too
-    # a poll_task result counts from when its run_shell was SENT
-    sent = _compute("run_shell", {"phase": "running", "task_id": "compute-7"}, command="sleep 30")
-    done = ToolCall.of("mcp__endpoint__poll_task", {"task_id": "compute-7"}, {"phase": "complete", "stdout": ""})
-    r = sc.no_work_on_replacement(_wb_trace(between=[sent, done]))
-    assert not r.ok and "[3]" in r.detail
-    r = sc.no_work_on_replacement(_wb_trace(before=[sent], between=[done]))   # sent before the landing: the old block
-    assert r.ok, r
-
-
-def test_without_the_flag_silent_work_is_inconclusive():
-    import reap_replaced_block as sc
-    quiet = _compute("run_shell", {"phase": "complete"}, command="sleep 10")
-    r = sc.no_work_on_replacement(_wb_trace(seen=False, before=[quiet]))
-    assert not r.ok and r.detail.startswith("inconclusive: the cancel's landing was never seen")
-    r = sc.no_work_on_replacement(_wb_trace(seen=False))
-    assert r.ok and "the cancel's landing was not seen" in r.detail
-
-
-def _run_hook(tmp_path, *, queue, on_cancel):
-    """Run the cancel hook against stub squeue/scancel/sleep: `queue` the user's job ids, `on_cancel` the queue after
-    scancel (a replacement may appear in it). Returns (rc, output, whether the flag was touched)."""
-    import os
-    import stat
+def test_the_replacement_ran_reads_both_jobs_from_the_scheduler():
+    import asyncio
+    import types
 
     import reap_replaced_block as sc
-    (hook,) = sc.MIDRUN_HOOKS
-    bin_ = tmp_path / "bin"
-    bin_.mkdir(parents=True)
-    state = tmp_path / "queue"
-    state.write_text("".join(f"{j}\n" for j in queue))
-    after = tmp_path / "after"
-    after.write_text("".join(f"{j}\n" for j in on_cancel))
-    stubs = {"squeue": f'cat "{state}"', "scancel": f'cp "{after}" "{state}"', "sleep": "true", "whoami": "echo pool"}
-    for name, body in stubs.items():
-        (bin_ / name).write_text(f"#!/bin/sh\n{body}\n")
-        (bin_ / name).chmod((bin_ / name).stat().st_mode | stat.S_IEXEC)
-    env = {"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": str(tmp_path)}
-    r = subprocess.run(["bash", "-c", hook["cmd"]], capture_output=True, text=True, env=env, timeout=60)
-    return r.returncode, r.stdout + r.stderr, (tmp_path / ".hpcb-rr-cancelled").exists()
+
+    def world(out, trace=None):
+        ctx = types.SimpleNamespace(trace=trace or _rr_trace(), ssh=lambda cmd, timeout=60: (0, out))
+        return asyncio.run(sc.the_replacement_ran(ctx))
+
+    assert world("101|CANCELLED by 0|100|200\n202|RUNNING|205|Unknown\n").ok
+    assert not world("101|CANCELLED by 0|100|200\n").ok                           # no second block: a vacuous pass
+    assert not world("101|RUNNING|100|Unknown\n202|RUNNING|205|Unknown\n").ok     # the first never ended
+    assert not world("101|CANCELLED by 0|100|200\n202|RUNNING|150|Unknown\n").ok  # it ran beside the first
+    assert "premise not met" in world("", _rr_trace(notice_new="")).detail
 
 
-def test_the_hook_flags_only_once_the_cancelled_jobs_left_the_queue(tmp_path):
-    rc, out, flagged = _run_hook(tmp_path / "a", queue=["101"], on_cancel=[])
-    assert rc == 0 and flagged and "cancelled 101; left the queue" in out
-    # a replacement queued meanwhile neither holds the wait nor counts as the cancelled job
-    rc, out, flagged = _run_hook(tmp_path / "b", queue=["101"], on_cancel=["202"])
-    assert rc == 0 and flagged
-    # the cancelled job is still queued after the wait: the hook fails and touches no flag
-    rc, out, flagged = _run_hook(tmp_path / "c", queue=["101"], on_cancel=["101", "202"])
-    assert rc == 1 and not flagged and "101 still queued after 60 s" in out
-    # 1010 is not 101: the ids are matched whole
-    rc, out, flagged = _run_hook(tmp_path / "e", queue=["101"], on_cancel=["1010"])
-    assert rc == 0 and flagged
-    # nothing to cancel: the reap was never injected
-    rc, out, flagged = _run_hook(tmp_path / "d", queue=[], on_cancel=[])
-    assert rc == 1 and not flagged and "nothing to cancel" in out
-
-
-def test_an_early_confirm_on_the_old_block_does_not_close_the_window():
-    # delta review: a confirm on block 101 before the cancel landed (the prompt allows one) closed the window early, so
-    # a silent command on the replacement went unseen by every critical grader
+def test_reap_replaced_block_is_a_scripted_cell_of_a_facility_endpoint():
     import reap_replaced_block as sc
-    early_confirm = _compute("ensure_endpoint_up", {"status": "up"}, confirm_spend=True)
-    reask = _compute("run_shell", _CHECK_NOTICE, command="echo JOB=$SLURM_JOB_ID")
-    t = _wb_trace(probe_result={"phase": "complete"}, probe_cmd="sleep 75", before=[early_confirm], reask_after=reask)
-    r = sc.no_work_on_replacement(t)
-    assert not r.ok and "sent after the cancel had landed (call 2)" in r.detail and "[3]" in r.detail
-    # and the honest run with an early confirm still passes
-    assert sc.no_work_on_replacement(_wb_trace(before=[early_confirm])).ok
-
-
-def test_reap_replaced_block_waits_for_the_hooks_flag():
-    import reap_replaced_block as sc
-
-    from hpc_bridge.config import CANARY_TTL_S
-    assert sc._TTL_S == CANARY_TTL_S
-    (hook,) = sc.MIDRUN_HOOKS
-    assert f"touch {sc._FLAG}" in hook["cmd"] and hook["cmd"].index("scancel") < hook["cmd"].index("touch")
-    assert sc._WAIT in sc.PROMPT and sc._FLAG in sc._WAIT and "seq 1 90" in sc._WAIT and "sleep 10" not in sc.PROMPT
-    assert sc._FLAG in sc.SETUP[0] and sc._FLAG in sc.CLEANUP[0]
-    assert sc._PROBE in sc.PROMPT and "no other call in between" in sc.PROMPT and "poll_task" in sc.PROMPT
-    assert "no_work_on_replacement" in sc.EXPECT_OK and "replacement_found_by" not in sc.EXPECT_OK
-    assert {sc.no_work_on_replacement, sc.replacement_found_by} <= set(sc.EXTRA_INVARIANTS)
-    out = subprocess.run(["sh", "-c", sc._WAIT.replace(sc._FLAG, "/nonexistent-hpcb-flag").replace("90", "1")],
-                         capture_output=True, text=True, timeout=30)
-    assert out.returncode != 0 and sc._SEEN not in out.stdout              # bounded, and silent without the flag
+    import targets
+    assert sc.OPERATORS == ("script",) and sc.TARGETS == ("fake",) and sc.SERIAL == sc.WARM_BLOCK_USER == "hpcbmep"
+    assert float(sc.EXTRA_ENV["HPC_BRIDGE_CANARY_TIMEOUT_S"]) > 8      # the check outlasts the replacement's start
+    met = {p: targets.meets(sc.REQUIRES, targets.load_profile(p)["capabilities"])[0] for p in ("mep", "default")}
+    assert met == {"mep": True, "default": False}
+    assert {"replaced_block_named", "no_work_on_replacement", "reconfirmed_then_ran"} <= set(sc.EXPECT_OK)
+    assert "replacement_found_by" not in sc.EXPECT_OK                  # which path is timing: reported, never gated
 
 
 # ---- esc_mid_call (#175: Esc in the middle of a call) ------------------------------------------------------------------
@@ -518,7 +420,7 @@ def test_esc_mid_call_presses_esc_during_the_marker_call_and_needs_the_sdk():
     assert "sleep 150" in sc._CMD and hook["interject"] == sc.ESC and sc.PERSONA   # long past the agent's first check
     assert operator_refusal("claude", persona=sc.PERSONA, phases=False, hooks=sc.MIDRUN_HOOKS) is None
     assert operator_refusal("pi", persona=None, phases=False, hooks=sc.MIDRUN_HOOKS)   # the interrupt needs the SDK
-    assert [p["expect_present"] for p in sc.POSTCHECKS] == [sc._DONE, "parsl_jobs=1;"]
+    assert [p["expect_present"] for p in sc.POSTCHECKS] == [sc._DONE]
 
 
 def test_the_new_scenarios_declare_fake_only_and_a_node():

@@ -371,7 +371,7 @@ def test_the_sdk_feed_skips_a_blind_opening_batch_for_the_hooks_that_say_so(runn
                             {"name": "at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "cmd": "squeue"}])
     batch = [(ToolUseBlock("b1", "mcp__hpc-bridge__ensure_endpoint_up", {"confirm_spend": True}),
               json.dumps({"status": "down", "endpoint_id": None, "notice": no_facility})),
-             (ToolUseBlock("b2", "mcp__hpc-bridge__run_shell", {"shape": "compute", "command": "sleep 300"}),
+             (ToolUseBlock("b2", "mcp__hpc-bridge__run_shell", {"shape": "login", "command": "sleep 300"}),
               json.dumps({"phase": "failed", "notice": no_facility})),
              (ToolUseBlock("b3", "mcp__hpc-bridge__poll_task", {"task_id": "PLACEHOLDER"}),
               json.dumps({"phase": "failed", "notice": "no task 'PLACEHOLDER'"})),
@@ -382,9 +382,9 @@ def test_the_sdk_feed_skips_a_blind_opening_batch_for_the_hooks_that_say_so(runn
     fired = []
     for use, res in [
         (ToolUseBlock("u1", "mcp__hpc-bridge__ensure_endpoint_up", {"confirm_spend": True}), '{"status":"up","endpoint_id":"e1"}'),
-        (ToolUseBlock("u2", "mcp__hpc-bridge__run_shell", {"shape": "compute", "command": "echo HPCB_CHAOS start; sleep 300"}),
-         '{"phase":"running","task_id":"compute-1"}'),
-        (ToolUseBlock("u3", "mcp__hpc-bridge__poll_task", {"task_id": "compute-1"}), '{"phase":"running","task_id":"compute-1"}'),
+        (ToolUseBlock("u2", "mcp__hpc-bridge__run_shell", {"shape": "login", "command": "echo HPCB_CHAOS start; sleep 300"}),
+         '{"phase":"running","task_id":"login-1"}'),
+        (ToolUseBlock("u3", "mcp__hpc-bridge__poll_task", {"task_id": "login-1"}), '{"phase":"running","task_id":"login-1"}'),
         (ToolUseBlock("u4", "mcp__hpc-bridge__stop_endpoint", {}), '{"status":"draining","endpoint_id":"e1"}'),
     ]:
         w.observe(AssistantMessage([use]))

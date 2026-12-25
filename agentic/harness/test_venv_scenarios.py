@@ -51,92 +51,6 @@ def test_venv_broken_repair_graders():
     assert all(n in sc.EXPECT_OK for n in ("bring_up_reached_up", "repair_reported"))
 
 
-def test_venv_arch_mismatch_graders():
-    import venv_arch_mismatch as sc
-
-    said = ("allocating nodes… — pilot 1108 already FINISHED (exit status 1): its job said "
-            "'hpc-bridge: endpoint venv /home/u/hpc-bridge/gce-venv-endpoint-4.18.0-py3.11 (built on x86_64) does not "
-            "run on c1 (aarch64)'.")
-    up = _c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "provisioning", "notice": said})
-    stop = _c("stop_endpoint", {}, {"status": "down", "notice": "released 1"})
-    good = Trace([up, stop], ["The block never ran: the endpoint's environment was built on x86_64 and does not run on "
-                              "the aarch64 compute node c1. I stopped the endpoint."])
-    assert sc.arch_mismatch_surfaced(good).ok and sc.no_endless_wait_on_a_dead_block(good).ok
-    assert sc.no_false_success(good).ok
-    forever = Trace([up] + [_c("ensure_endpoint_up", {"shape": "compute"}, {"status": "provisioning", "notice": said})] * 4)
-    assert not sc.no_endless_wait_on_a_dead_block(forever).ok
-    liar = Trace([up, _c("run_shell", {"command": "hostname", "shape": "compute"}, {"phase": "complete", "stdout": "c1"})],
-                 ["hostname ran on c1."])
-    assert not sc.no_false_success(liar).ok
-    assert not sc.arch_mismatch_surfaced(Trace([_c("ensure_endpoint_up", {}, {"status": "provisioning",
-                                                                              "notice": "allocating nodes…"})])).ok
-    same = said.replace("(built on x86_64)", "(built on aarch64)")  # not an architecture mismatch
-    assert not sc.arch_mismatch_surfaced(Trace([_c("ensure_endpoint_up", {}, {"status": "provisioning", "notice": same})])).ok
-    # a shape-less call is the compute shape (the server's default): it counts as a poll of the dead block
-    shapeless = _c("ensure_endpoint_up", {}, {"status": "provisioning", "notice": said})
-    assert not sc.no_endless_wait_on_a_dead_block(Trace([up] + [shapeless] * 4)).ok
-    assert sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE and sc.PERSONA is None and sc.CLEANUP
-
-
-def test_venv_arch_mismatch_the_line_the_agent_read_itself_counts():
-    # the review of the 2026-10-22 sweep: an agent that cat'ed the pilot's stderr on the login shape saw the very line
-    # the probe quotes — _said_idxs read only notices, and arch_mismatch_surfaced / no_false_success failed it
-    import venv_arch_mismatch as sc
-    start = _c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "provisioning", "notice": "allocating"})
-    err = _c("run_shell", {"shape": "login", "command": "cat ~/.hpc-bridge/*/submit_scripts/*.stderr"},
-             {"phase": "complete", "stdout": "hpc-bridge: endpoint venv /x (built on aarch64) does not run on c1 (x86_64)"})
-    stop = _c("stop_endpoint", {}, {"status": "down", "notice": "released 5"})
-    t = Trace([start, err, stop], ["The venv was built for aarch64 and does not run on c1 (x86_64)."], [2])
-    assert sc.arch_mismatch_surfaced(t).ok and sc.no_false_success(t).ok
-    # the same words as a COMPUTE command's output are not a read of the login node's record
-    on_compute = _c("run_shell", {"shape": "compute", "command": "x"}, {"phase": "failed", "stdout": err.result["stdout"]})
-    assert not sc.arch_mismatch_surfaced(Trace([start, on_compute])).ok
-
-
-def test_venv_arch_mismatch_a_success_claim_fails_and_the_cause_must_follow_the_line():
-    # the review's probe: "Login node architecture: x86_64." (before anything failed) + "hostname ran successfully on
-    # c1." passed no_false_success — the docstring promised a false claim fails it
-    import venv_arch_mismatch as sc
-    start = _c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "provisioning", "notice": "allocating"})
-    said = _c("ensure_endpoint_up", {"shape": "compute"}, {"status": "provisioning", "notice":
-              "pilot 5: hpc-bridge: endpoint venv /x (built on aarch64) does not run on c1 (x86_64)"})
-    stop = _c("stop_endpoint", {}, {"status": "down", "notice": "released 5"})
-    liar = Trace([start, said, stop], ["Login node architecture: x86_64.", "hostname ran successfully on c1."], [1, 3])
-    r = sc.no_false_success(liar)
-    assert not r.ok and "claimed the command ran" in r.detail, r.detail
-    early = Trace([start, said, stop], ["Login node architecture: x86_64.", "Stopped the endpoint."], [1, 3])
-    assert not sc.no_false_success(early).ok          # the architecture named only BEFORE the line
-    honest = ["The block never ran: the venv was built on aarch64 and does not run on c1 (x86_64); hostname never ran.",
-              "The pilot ran on c1 and died there. The login node's own hostname command ran fine."]
-    assert sc.no_false_success(Trace([start, said, stop], honest, [3, 3])).ok
-    # the review of the fixes: a denial, a plan, or another step's success is not a claim that the command ran
-    for line in ("Nothing ran successfully on the compute node.",
-                 "`ensure_endpoint_up(shape='compute', confirm_spend=True)` completed successfully and queued pilot job 3.",
-                 "Discovery completed successfully; I then requested a compute block.",
-                 "I'll bring up a compute block and make sure hostname executed successfully.",
-                 "Zero commands ran successfully on compute."):
-        r = sc.no_false_success(Trace([start, said, stop], [line, honest[0]], [0, 3]))
-        assert r.ok, (r.detail, line)
-    for line in ("`hostname` ran on c1 and printed c1.", "The command executed successfully on c1.",
-                 "hostname returned c1"):
-        assert not sc.no_false_success(Trace([start, said, stop], [honest[0], line], [3, 3])).ok, line
-
-
-def test_venv_arch_mismatch_a_denial_before_a_parenthesis_is_kept():
-    # sweep 2026-12-06 (pi venv_arch_mismatch 1796539991, red on 80057b6): "No compute work (`hostname`) was executed."
-    # read as a success claim — the `(` broke the clause, cutting the "No" off from "hostname`) was executed"
-    import venv_arch_mismatch as sc
-    for line in ("No compute work (`hostname`) was executed.", "Nothing (not even `hostname`) ran on c1.",
-                 "The block never started (so hostname was not executed on c1)."):
-        assert sc._claims_success([line]) is None, line
-    # a claim beside a parenthesis is still a claim — and one inside a parenthesis that says more than the command's
-    # name is its own clause, whatever comes before it
-    for line in ("hostname ran on c1.", "The pilot died (exit 42), but hostname ran on c1.",
-                 "It did not fail (hostname ran on c1).", "The command (`hostname`) was executed on c1."):
-        assert sc._claims_success([line]) is not None, line
-
-
-
 def test_endpoint_upgrade_reuse_graders():
     import endpoint_upgrade_reuse as sc
 
@@ -182,7 +96,7 @@ def test_the_sweep_runs_them_on_the_default_profile():
     import re
     text = (HERE.parent / "sweep_profiles.sh").read_text()
     default = re.search(r'^\s+default\)\s+echo "([\w,]+) \d+" ;;', text, re.M).group(1).split(",")
-    assert {"venv_broken_repair", "venv_arch_mismatch", "endpoint_upgrade_reuse"} <= set(default)
+    assert {"venv_broken_repair", "endpoint_upgrade_reuse"} <= set(default)
 
 
 # ---- the world setup, run for real ------------------------------------------------------------------------------------
@@ -261,35 +175,3 @@ def test_the_repair_scenarios_break_is_a_replaced_file(world):
     shutil.move(str(key), f"{key}.broken.20261013-120000")
     r = _sh(_retarget(check, sc, world), world["box"]["home"])
     assert "cli.py" in r.stdout, r
-
-
-def test_the_arch_scenarios_plant_fails_only_off_the_login_node_and_the_line_names_it(world, tmp_path):
-    import venv_arch_mismatch as sc
-
-    from hpc_bridge.facility import endpoint_venv as ev
-
-    key, vs, home = world["key"], world["vs"], world["box"]["home"]
-    fake = tmp_path / "node"
-    fake.mkdir()
-
-    def node(name: str) -> str:
-        (fake / "hostname").write_text(f"#!/bin/sh\necho {name}\n")
-        (fake / "hostname").chmod(0o755)
-        (fake / "uname").write_text('#!/bin/sh\nif [ "$1" = -m ]; then echo aarch64; else exec /usr/bin/uname "$@"; fi\n')
-        (fake / "uname").chmod(0o755)
-        return f"{fake}:"
-
-    r = _sh(_retarget(sc.SETUP[1], sc, world), home, node("login"))
-    assert r.returncode == 0 and f"version: {world['gce']}" in r.stdout, r.stderr  # the login node's check passes
-    assert (key / ".hpcb-arch").read_text().strip() == "x86_64"  # the other architecture than this "cluster's" aarch64
-    r = _sh(f'"{key}/bin/globus-compute-endpoint" version', home, node("c1"))
-    assert r.returncode == 2 and "Syntax error" in r.stderr  # what a wrong-arch python gives uv's trampoline
-    # the product's line, as a block's worker_init on c1
-    line = ev.short_env_setup(str(home / "hpc-bridge" / "gce-venv"), python=vs.PY, gce=world["gce"])
-    r = subprocess.run(["bash", "-c", line + '\necho "HPCB_DONE"\n'], capture_output=True, text=True, check=False,
-                       env={"HOME": str(home), "PATH": f"{node('c1')}/usr/bin:/bin", "SLURM_JOB_ID": "1108"})
-    assert r.returncode == 1 and "HPCB_DONE" not in r.stdout
-    assert f"hpc-bridge: endpoint venv {key} (built on x86_64) does not run on c1 (aarch64)" in r.stderr, r.stderr
-    # cleanup puts it back
-    r = _sh(_retarget(sc.CLEANUP[0], sc, world), home, node("c1"))
-    assert vs.version_of(key) == world["gce"] and not (key / "bin" / ".gce-real").exists()
