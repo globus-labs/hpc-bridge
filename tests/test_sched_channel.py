@@ -728,6 +728,14 @@ def _run(w, cmd: str) -> str:
     return subprocess.run([str(BASH), "-c", cmd], capture_output=True, text=True, env=w.login.env(), timeout=60).stdout
 
 
+def _not_run(w, said: str) -> None:
+    """The submit's directory kept it from running the submit command, and the shell says why: that is no word of the
+    scheduler's."""
+    why, mark, _ = said.partition(sched_channel.SUBMIT_NOT_RUN)
+    assert mark and why.strip() and "1234" not in said
+    assert sched_channel.submit_verdict(w.scheduler, said) is None
+
+
 def test_a_submit_that_cannot_claim_its_directory_sends_nothing(w):
     d = Path(w.home) / "job"
     d.mkdir()
@@ -736,12 +744,32 @@ def test_a_submit_that_cannot_claim_its_directory_sends_nothing(w):
         said = _run(w, sched_channel.submit_once(f"'{d}'", "echo 1234"))
     finally:
         d.chmod(0o700)
-    assert sched_channel.submit_verdict(w.scheduler, said) == "" and "1234" not in said
+    _not_run(w, said)
 
 
 def test_a_submit_in_a_directory_that_is_not_there_sends_nothing(w):
-    said = _run(w, sched_channel.submit_once(f"'{w.home}/gone'", "echo 1234"))
-    assert sched_channel.submit_verdict(w.scheduler, said) == "" and "1234" not in said
+    _not_run(w, _run(w, sched_channel.submit_once(f"'{w.home}/gone'", "echo 1234")))
+
+
+@pytest.mark.parametrize("broken", ["cd", "ln"])
+async def test_a_submit_its_directory_kept_from_running_is_not_the_schedulers_refusal(w, wire, monkeypatch, broken):
+    """Nothing reached the scheduler: the caller is told that, and the login node's own words for why."""
+    real, d = wire.login, Path(sched_jobs.job_dir(w.app, JOB).replace("$HOME", str(w.home)))
+
+    async def login(app, cmd):
+        if "HPCB_SUBMIT_RC" in cmd:
+            if broken == "cd":
+                d.rename(d.with_name("elsewhere"))
+            else:
+                cmd = 'ln() { echo "ln: failed to create symbolic link: No space left on device" >&2; return 1; }; ' + cmd
+        return await real(app, cmd)
+
+    monkeypatch.setattr(sched_channel, "_login", login)
+    got = await _submit(w)
+    assert (got.fate, got.cause) == ("not_sent", "script_refused")
+    assert {"cd": "No such file", "ln": "No space left"}[broken] in got.why and _submitter(w) in got.why
+    assert w.sched.submitted() == []
+    _is_settled(w, ledger_of(w.app).job(JOB))
 
 
 @pytest.mark.parametrize("ln", ["", "File exists", "Already exists"])   # this machine's own, GNU's words, uutils'

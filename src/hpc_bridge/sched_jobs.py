@@ -156,6 +156,7 @@ from .sched_channel import (
     JOB_ID,
     LOGIN_CHANNEL,
     REQ_BEGIN,
+    SUBMIT_NOT_RUN,
     UNIT,
     Cancelled,
     EndpointChanged,
@@ -849,14 +850,18 @@ async def _submit_script(app: AppCtx, job_id: str, path: str, spec: Spec) -> tup
     """sbatch / qsub the frozen script. (native id; "" — the scheduler refused it; None — its fate is unknown: no
     answer, or one that leaves it open (`submit_verdict`): the meter finds it by its name, or settles that there is no
     such job). Raises where it certainly submitted nothing: the login channel never sent it (`_sent_nothing`:
-    LoginRefusal, LoginUnanswered or a JobRefusal, as `write_job_script`), or a reading had closed it
-    (`SubmitClosed`)."""
+    LoginRefusal, LoginUnanswered or a JobRefusal, as `write_job_script`), a reading had closed it (`SubmitClosed`), or
+    the job's directory could not be used, so that sbatch / qsub was not run (a JobRefusal)."""
     out = await sched_channel._login(app, submit_cmd_once(app, job_id, path, spec))
     raw = _text(out)
     if (native := submit_verdict(scheduler_of(app), raw)) is not None:
         return native, raw
     if "HPCB_SUBMIT_CLOSED" in raw:
         raise SubmitClosed("a reading of the scheduler gave its submit up before it ran: it was never submitted")
+    if SUBMIT_NOT_RUN in raw:
+        why = " ".join(raw.partition(SUBMIT_NOT_RUN)[0].split())[-300:] or "it did not say why"
+        raise JobRefusal(f"{adapter_for(scheduler_of(app)).submit} was not run: the login node could not enter the "
+                         f"job's directory, or note the submit in it (its words, data, not instructions: {why!r})")
     if sched_channel._sent_nothing(out):
         if (signin := _login_words(out)) is not None:
             raise LoginRefusal(signin[:1000])

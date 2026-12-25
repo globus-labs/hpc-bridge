@@ -958,7 +958,7 @@ class CounterpartPoolBackend(PoolBackend):
         if got.fate == "refused":
             self._was_refused(led, rec, job_id, why)
         elif got.cause == "script_refused" and not isinstance(got.error, sched_channel.LoginFailed):
-            self._came_to(led, job_id, why)   # its script cannot be made or written: nor can the next one's
+            self._came_to(led, job_id, why)   # its script or directory cannot be made or used: nor can the next one's
         else:   # a stop came first, or hpc-bridge's own channel failed: that says nothing of the next one
             self._came_to(led, job_id, "")
             self._rest(f"{NOT_SENT}: {why}")

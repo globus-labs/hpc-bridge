@@ -351,7 +351,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   `Modules/sched_channel.md`, "A job's submit"). Also: an error that leaves it open whether the scheduler took the job
   (a timed-out connection) is no longer read as a refusal; a submit that was certainly not sent releases its
   reservation at once; an `sbatch` or `qsub` that takes over 3 minutes is ended and its job looked for; and an answer
-  about such a job says that it is looked for by its name, never that it is listed or bills until a time.
+  about such a job says that it is looked for by its name, never that it is listed or bills until a time. And a job
+  directory the login node cannot enter or write in (a full disk) is said as that, not as the scheduler's refusal.
 - **A process that is over no longer counts as work on a swarm's node** (`counterpart._Command.live`). One that a
   finished command left in its process group, on a node where nothing collects orphans (a container whose first process
   is `slurmd`), kept the node "running" work for as long as its job.

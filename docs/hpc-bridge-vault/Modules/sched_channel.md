@@ -31,6 +31,7 @@ No clock of this machine has a part in it. One clock is used, the login node's, 
 - **Errors that leave it open** (`_UNSURE`, one short list for each scheduler): the connection to the scheduler timed out or failed, perhaps after the request went. Such a submit is looked for by its name. Any other non-zero exit is a refusal.
 - **When a reading closes a submit:** every `submit_unknown` row at the first reading; a `reserved` row only once a stop or cancel asked for it, or when it is older than `STALE_RESERVATION_S` and no admission of this server holds it. At most `SUBMITS_CLOSED_MAX` a reading, the latest first.
 - **A submit that finds itself closed** (`SubmitClosed`) answers `not_sent`: nothing was submitted.
+- **A directory that cannot be used is not the scheduler's refusal.** Where the login node cannot enter the job's directory, or cannot make the link (a full disk, no right to write), `sbatch` or `qsub` is not run and the submit says `SUBMIT_NOT_RUN`: the answer is `not_sent`, cause `script_refused`, with the shell's words quoted. A link that is there but cannot be read proves nothing (`unknown`).
 - **Who uses it:** `submit_job` and a campaign's own blocks ([[sched_jobs]] `submit_reserved`). A swarm's submit is decided by its own code ([[swarm_sched]]). A facility endpoint's blocks are not submitted this way.
 - **Limits.** The job's directory must be one file system for all login nodes, as its script's is already.
 
