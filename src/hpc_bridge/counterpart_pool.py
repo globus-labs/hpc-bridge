@@ -107,6 +107,7 @@ NOT_TAKEN = "HPCB_NOT_TAKEN"
 SLOTS_FILE = "chunk_slots.sh"
 STATUS_FILE = "/proc/self/status"
 TOPOLOGY_DIR = "/sys/devices/system/cpu"
+DEV_DIR = "/dev"
 SIGN_IN = "call authenticate(stewards=True) and give the user its link"
 UNREACHED = "its program most likely could not reach the Academy exchange from its node"
 NOT_BOUND = "no endpoint of its facility is bound here"
@@ -1205,7 +1206,7 @@ def slot_script(*, workers: int, gpus: int, token: str) -> str:
     CPUs and of the `gpus` a node has (chunk_slots.sh). `token` names the lock directory on the node."""
     text = row_engine.without_comment_lines(row_engine.read_wrapper(name=SLOTS_FILE))
     for name, value in {"WORKERS": workers, "WAIT": SLOT_WAIT_S, "GPUS": gpus, "TOKEN": token, "STATUS": STATUS_FILE,
-                        "TOPOLOGY": TOPOLOGY_DIR}.items():
+                        "TOPOLOGY": TOPOLOGY_DIR, "DEV": DEV_DIR}.items():
         text = text.replace(f"@@{name}@@", str(value))
     return text
 

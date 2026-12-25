@@ -70,7 +70,9 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   Its id is on all its rows, written in one transaction, before it is first handed over (`_on_record`): **a chunk with
   no id on any row was never sent**, and its rows go back to the backlog.
 - It takes one of the block's slots, and that slot's share of the CPUs and GPUs the job has: `chunk_slots.sh`, put
-  before the chunk's script. With fewer GPUs than slots, neighbours share one.
+  before the chunk's script. With fewer GPUs than slots, neighbours share one. The share is said in the variables
+  that name the job's GPUs already, and in no other: on an AMD node only in `ROCR_VISIBLE_DEVICES` where that is one of
+  them, or none is set, since HIP reads `CUDA_VISIBLE_DEVICES` as numbers among the devices that one leaves.
 - Its whole output is written to `<job directory>/chunks/<chunk id>.out`. What the exchange carries inline is only the
   end of it, so a cut output is read from that file, over the login shape: no `HPCB_RESULT` line is lost.
 - **A missing answer proves nothing.** While the scheduler has the block, its chunks are asked for again under the same

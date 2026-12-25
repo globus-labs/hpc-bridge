@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -1368,11 +1369,14 @@ DEVICES = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MASK")
 
 
 def _shares(tmp_path, monkeypatch, n, *, workers=2, gpus=0, cpus="0-7", cores=0, env=None, flock=True, wait_s=20,
-            holds=1.0) -> list[dict[str, str]]:
+            holds=1.0, dev=()) -> list[dict[str, str]]:
     """What each of `n` chunks started at once is given: the slot script in real bash, with a `taskset` that writes down
-    what it was asked. `cores`: CPUs c and c + cores are two threads of one core."""
+    what it was asked. `cores`: CPUs c and c + cores are two threads of one core. `dev`: the devices the node has."""
     bin_dir, status, topo = tmp_path / "bin", tmp_path / "status", tmp_path / "topology"
     bin_dir.mkdir()
+    (tmp_path / "dev").mkdir()
+    for name in dev:
+        (tmp_path / "dev" / name).touch()
     status.write_text(f"Name:\tbash\nCpus_allowed:\tff\nCpus_allowed_list:\t{cpus}\n")
     for cpu in range(2 * cores):
         here = topo / f"cpu{cpu}" / "topology"
@@ -1387,6 +1391,7 @@ def _shares(tmp_path, monkeypatch, n, *, workers=2, gpus=0, cpus="0-7", cores=0,
         (bin_dir / "flock").chmod(0o755)
     monkeypatch.setattr(counterpart_pool, "STATUS_FILE", str(status))
     monkeypatch.setattr(counterpart_pool, "TOPOLOGY_DIR", str(topo))
+    monkeypatch.setattr(counterpart_pool, "DEV_DIR", str(tmp_path / "dev"))
     monkeypatch.setattr(counterpart_pool, "SLOT_WAIT_S", wait_s)
     show = 'echo "$__hs_n" > "$OUT.slot"; echo "$#" > "$OUT.args"; ' + "".join(
         f'echo "${{{name}-unset}}" > "$OUT.{name}"; ' for name in DEVICES) + f"sleep {holds}"
@@ -1422,6 +1427,31 @@ def test_each_slot_has_its_share_of_the_gpus(tmp_path, monkeypatch, workers, gpu
                   env={"CUDA_VISIBLE_DEVICES": given} if given else None)
     assert sorted(g["CUDA_VISIBLE_DEVICES"] for g in got) == want
     assert sorted(g["slot"] for g in got) == [str(n) for n in range(workers)]
+
+
+@pytest.mark.parametrize(("dev", "given", "shared"), [
+    ("nvidiactl", ["CUDA"], ["CUDA"]), ("nvidiactl", ["CUDA", "ROCR", "ZE"], ["CUDA", "ROCR", "ZE"]),
+    ("nvidiactl", [], ["CUDA", "ZE"]),
+    ("kfd", ["ROCR"], ["ROCR"]), ("kfd", ["CUDA", "ROCR"], ["ROCR"]), ("kfd", ["CUDA"], ["CUDA"]), ("kfd", [], ["ROCR"]),
+    ("dri", ["ZE"], ["ZE"]), ("dri", [], ["CUDA", "ZE"])])
+def test_only_the_variables_that_name_a_nodes_gpus_are_shared(tmp_path, monkeypatch, dev, given, shared):
+    """HIP on an AMD node looks for the numbers in CUDA_VISIBLE_DEVICES among the devices ROCR_VISIBLE_DEVICES leaves it,
+    numbered anew: a later slot, with "2,3" in both, would find none."""
+    names = {name.split("_")[0]: name for name in DEVICES}
+    got, = _shares(tmp_path, monkeypatch, 1, gpus=4, env={names[g]: "0,1,2,3" for g in given}, dev=[dev], holds=0)
+    assert [g for g in names if got[names[g]] == "0,1"] == shared
+
+
+@pytest.mark.parametrize(("mode", "slot"), [(0o700, "0"), (0o2700, "0"), (0o2770, ""), (0o750, "")])
+def test_the_slots_directory_is_this_users_alone_also_where_it_inherits_a_group(tmp_path, monkeypatch, mode, slot):
+    """A directory made below one with the setgid bit has that bit too; it is as private as before."""
+    d = tmp_path / f"hpcb-chunks-{os.getuid()}-7-t"
+    d.mkdir()
+    os.chown(d, -1, os.getgid())
+    d.chmod(mode)
+    assert stat.S_IMODE(d.stat().st_mode) == mode
+    got, = _shares(tmp_path, monkeypatch, 1, holds=0)
+    assert (got["slot"], got["stderr"] == "") == (slot, bool(slot))
 
 
 @pytest.mark.slow
