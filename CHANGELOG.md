@@ -344,12 +344,14 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A job whose submit got no answer is settled.** When the login node did not answer an `sbatch` or `qsub`, the job
   stayed `submit_unknown` for ever if there was none: its worst case stayed in the envelope, `cancel`, `stop_endpoint`
   and `teardown_endpoint` answered `draining` without end, and a campaign of one block
-  (`HPC_BRIDGE_COUNTERPART_POOL=1`) stopped. Now the next reading of the scheduler finds the job, or proves that there is
-  none and that the submit can no longer run; the job is then `refused` and holds nothing. A submit runs at most once,
-  however late it arrives (vault `Modules/sched_channel.md`, "A job's submit"). Also: an error that leaves it open whether
-  the scheduler took the job (a timed-out connection) is no longer read as a refusal; a submit that was certainly not
-  sent releases its reservation at once; an `sbatch` or `qsub` that takes over 3 minutes is ended and its job looked for;
-  and an answer about such a job says that it is looked for by its name, never that it is listed or bills until a time.
+  (`HPC_BRIDGE_COUNTERPART_POOL=1`) stopped. Now the next reading of the scheduler finds the job, or proves that there
+  is none and that the submit can no longer run; the job is then `refused` and holds nothing. Where the scheduler
+  forgets ended jobs (PBS) and the submit did run, it may never be known whether there was one: the job is then `ENDED`
+  and its worst case stays counted. A submit runs at most once, however late it arrives (vault
+  `Modules/sched_channel.md`, "A job's submit"). Also: an error that leaves it open whether the scheduler took the job
+  (a timed-out connection) is no longer read as a refusal; a submit that was certainly not sent releases its
+  reservation at once; an `sbatch` or `qsub` that takes over 3 minutes is ended and its job looked for; and an answer
+  about such a job says that it is looked for by its name, never that it is listed or bills until a time.
 - **A process that is over no longer counts as work on a swarm's node** (`counterpart._Command.live`). One that a
   finished command left in its process group, on a node where nothing collects orphans (a container whose first process
   is `slurmd`), kept the node "running" work for as long as its job.

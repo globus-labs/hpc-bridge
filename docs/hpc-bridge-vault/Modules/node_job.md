@@ -18,7 +18,7 @@
 |---|---|---|
 | `submitted` | the scheduler gave a job id (`native`) | `queued`, with its id at once |
 | `refused` | the scheduler said no, in its words (`why`) | `refused`: it holds nothing |
-| `unknown` | no receipt, or an error that leaves it open whether there is a job | `submit_unknown`: it keeps its reservation and is never sent again. The next reading finds the job by its name `hpcb-<job id>`, or proves that there is none, and then the row is `refused` ([[sched_channel]] "A job's submit") |
+| `unknown` | no receipt, or an error that leaves it open whether there is a job | `submit_unknown`: it keeps its reservation and is never sent again. The next reading finds the job by its name `hpcb-<job id>`, or proves that there is none, and then the row is `refused`; where the scheduler's history is too short to prove it, the row is `ended` at its worst case ([[sched_channel]] "A job's submit") |
 | `not_sent` | nothing reached the scheduler (`cause`: the login channel busy or silent, the endpoint changed, a stop came first, the script refused) | `refused`: it holds nothing |
 
 - **Hearing that it started**, two ways:

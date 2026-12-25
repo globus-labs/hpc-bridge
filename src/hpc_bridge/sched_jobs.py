@@ -97,6 +97,7 @@ from .governance import (
     is_past,
     job_info,
     keeps_open,
+    maybe_made,
     native_words,
     open_envelope,
     own_block_refusal,
@@ -1217,6 +1218,7 @@ async def _admit(app: AppCtx, e: dict[str, Any], spec: Spec, *, confirm_spend: b
         whole = {j["id"] for j in held_rows if j.get("source") == "campaign" and j.get("state") in JOB_LIVE}
         ended_hold = sum(job_hold(j) - float(j.get("charged") or 0.0) for j in held_rows
                          if j.get("campaign_job") not in whole   # (what its block frees goes back to an open campaign)
+                         and not maybe_made(j)            # (no reading frees one that may never have been a job)
                          and (j.get("state") == "ended"   # …and a block let go of that nothing has been read of yet
                               or (j.get("state") == "reserved" and j.get("released_at") is not None)))
         ask = ("Ask the user: raise the cap (submit_job(…, envelope={cap: …}, confirm_spend=True)) or wait for jobs to "
@@ -1404,8 +1406,10 @@ async def _write_and_submit(app: AppCtx, e: dict[str, Any], spec: Spec, job_id: 
                          envelope=envelope_info(app, led.envelope(e["id"]) or e),
                          notice=(f"{job_id}: the submit did not say which job it took, so it may be queued: it keeps "
                                  f"its reservation while the meter looks for it by its name (hpcb-{job_id}), and is "
-                                 "refused, holding nothing, once a reading proves that there is no such job. A stop "
-                                 f"cancels it by that name. Check status('{job_id}'); it is never submitted again."))
+                                 "refused, holding nothing, once a reading proves that there is no such job (a "
+                                 "scheduler that forgets its ended jobs may never prove it: then it is ended, and its "
+                                 f"worst case stays counted). A stop cancels it by that name. Check "
+                                 f"status('{job_id}'); it is never submitted again."))
     if out.cancelled is not None:   # a stop or cancel came while the submit was in flight: it was cancelled at once
         await tick(app, envelope_ids=[e["id"]])
         row = led.job(job_id) or row
@@ -1502,6 +1506,9 @@ async def status(app: AppCtx, ident: str) -> BatchStatus:
                     f"{fig_up(info.charged + info.committed)} {info.unit} is held until a reading settles it, and it "
                     "still counts as able to bill (its script did not ask no requeue, so the scheduler may have run "
                     f"it again): cancel('{ident}', 'abort') ends it if it runs.")
+        elif maybe_made(row):   # it may never have been a job, and no reading will say
+            note = (f"{ident} bills nothing more: {info.reason} (up to {fig_up(info.charged + info.committed)} "
+                    f"{info.unit}).")
         elif info.state == "ENDED":   # ended, how not known (`_end_unlisted`): held as last read, never "more" (r2, R3)
             note = (f"{ident} ({row.get('native_id')}) has ended — the scheduler lists it no more, and it is not known "
                     "whether the cancel or the job itself ended it; up to "
@@ -1909,9 +1916,11 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain", *,
     what = _cancel_words(said, [j for j in rows if j["id"] in {t["id"] for t in targets} and j.get("native_id")],
                          drain=mode == "drain", sched=scheduler_of(app),
                          again=f"call cancel('{ident}', '{mode}') again") if acting and natives else ""
-    if not what and names and all((led.job(n) or {}).get("state") == "refused" for n in names):
-        # the reading just made settled them: there is no such job, whatever became of the cancel by name
-        what = "; ".join(f"{n} made no job ({(led.job(n) or {}).get('reason')})" for n in names)
+    unnamed = [led.job(n) or {} for n in names]
+    if not what and unnamed and all(j.get("state") == "refused" or maybe_made(j) for j in unnamed):
+        # the reading just made settled them: there is no such job now, whatever became of the cancel by name
+        what = "; ".join(f"{j['id']}: {j['reason']}" if maybe_made(j) else f"{j['id']} made no job ({j['reason']})"
+                         for j in unnamed)
     if not what and acting and said.unrun is not None:   # a cancel by name alone the login channel did not run (r2, S2)
         what = (f"the cancel by name may or may not have reached the scheduler ({said.unrun}) — call cancel('{ident}', "
                 f"'{mode}') again shortly" if said.maybe_sent else

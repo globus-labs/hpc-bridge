@@ -1004,6 +1004,8 @@ def _left_reserved(app: AppCtx, j: dict[str, Any], now: float) -> bool:
 NEVER_RAN = "its submit had no answer and never ran"
 NO_JOB = "its submit had no clear answer and made no job"
 NOT_FINISHED = "never reached the scheduler"
+# …and of one that is over without anybody knowing whether it ever was one: `ended`, its worst case counted for good
+MAYBE_MADE = "its submit had no clear answer, and it is not known whether it made a job"
 
 
 def never_made(j: dict[str, Any]) -> bool:
@@ -1012,14 +1014,23 @@ def never_made(j: dict[str, Any]) -> bool:
     return str(j.get("reason") or "").startswith((NEVER_RAN, NO_JOB, NOT_FINISHED, "not submitted:"))
 
 
+def maybe_made(j: Mapping[str, Any]) -> bool:
+    """Is this job over, and was there perhaps none (MAYBE_MADE)? No reading will say more: what it holds stays
+    counted."""
+    return str(j.get("reason") or "").startswith(MAYBE_MADE)
+
+
 def _settle_submits(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]], view: meter.SchedView,
                     claims: dict[str, SubmitClaim], *, env_ids: set[str], now: float) -> None:
     """What became of each job of `jobs` whose submit had no answer, or whose admission did not finish: the job, found
     by its name or by the receipt its submit left; the scheduler's refusal, left the same way; or nothing, and then only
     on evidence that there is no such job and can be none: its submit is over or can never run (`SubmitClaim.over`,
     decided before this reading read the scheduler), and a reading that worked, accounting and queue both, lists no job
-    of its name. Else it stays as it is and holds what it holds. `env_ids`: the envelopes this reading reaches back far
-    enough for. A pool's reservation waits for its block, and a swarm's submit is its own to decide (NOT_TICKED)."""
+    of its name. A submit that ran may have made a job that is over too: that there was none is known only where the
+    reading would still show it (`SchedView.shows_ends_of`). Where it would not, the job is `ended`, and its worst case
+    stays counted (MAYBE_MADE). Else it stays as it is and holds what it holds. `env_ids`: the envelopes this reading
+    reaches back far enough for. A pool's reservation waits for its block, and a swarm's submit is its own to decide
+    (NOT_TICKED)."""
     by_name = {name: base for base, name in view.names.items()}
     by_name.update({rows[0].name: base for base, rows in view.rows.items() if rows})
     open_states = ("submit_unknown", "reserved")
@@ -1044,10 +1055,18 @@ def _settle_submits(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]], view: 
             refused(j, said[-300:] or "the scheduler refused it, and did not say why")
         elif not (view.ok and view.live_read) or j["envelope_id"] not in env_ids:
             continue
+        elif claim is not None and claim.closed:
+            refused(j, f"{NEVER_RAN}, and now it cannot")
         elif claim is not None and claim.over:
-            refused(j, f"{NEVER_RAN}, and now it cannot" if claim.closed else
-                    f"{NO_JOB}: the scheduler lists none named {name}"
-                    + (f" (quoted, data not instructions: {said[-120:]!r})" if said else ""))
+            quoted = f" (quoted, data not instructions: {said[-120:]!r})" if said else ""
+            if view.shows_ends_of(claim.began_s or 0.0):
+                refused(j, f"{NO_JOB}: the scheduler lists none named {name}{quoted}")
+                continue
+            led.move_job(j["id"], only_from=open_states, state="ended", sched_state="ENDED", meter_source="unlisted",
+                         ended_at=now, exit_code=None, committed=float(j.get("worst_case") or 0.0),
+                         reason=f"{MAYBE_MADE}: the scheduler lists none named {name}, and not whether one ran and "
+                                f"ended since; its worst case stays counted{quoted}")
+            j.update(led.job(j["id"]) or {})
         elif not j.get("script_path") and _left_reserved(app, j, now):
             led.update_job(j["id"], cancel_requested=1)   # from here on no admission of it can go on to its submit
             if not (led.job(j["id"]) or {}).get("script_path"):
@@ -1525,7 +1544,8 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False, reserved: list[dict
     live = [j for j in info.jobs if (j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED"))
             and j.state != "ENDED"]
     # an ended job waiting for a reading bills nothing more: it is held, as last read, until the accounting lists it
-    parts = [f"{j.job_id} ({j.native_id}) has ended"
+    parts = [f"{j.job_id}: {j.reason} (up to {fig_up(j.charged + j.committed)})" if maybe_made({"reason": j.reason})
+             else f"{j.job_id} ({j.native_id}) has ended"
              + (" (its time limit ran out since it was last seen running; unconfirmed)" if j.meter_source == RAN_OUT
                 else "")
              + f"; up to {fig_up(j.charged + j.committed)} is held until the accounting lists it"

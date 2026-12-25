@@ -752,7 +752,8 @@ class CounterpartPoolBackend(PoolBackend):
             if isinstance(left, node_job.Refused):
                 self._came_to(led, jid, _no_start(left))
             elif left is None and not row.get("lead_agent"):
-                self._came_to(led, jid, f"{name} ended before it said it had started ({how})")
+                self._came_to(led, jid, f"{name} left no sign that it ran ({row['reason']})" if governance.maybe_made(
+                    row) else f"{name} ended before it said it had started ({how})")
             elif unread is None:
                 self._came_to(led, jid, f"{name} ran and was never heard here ({how}): {UNREACHED}")
             elif pool_terms._now() - float(row.get("ended_at") or 0.0) >= ABORT_READ_S:

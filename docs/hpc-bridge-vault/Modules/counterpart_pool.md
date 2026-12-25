@@ -36,8 +36,8 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 | The block | How it is known | Its row |
 |---|---|---|
 | worked | it took a chunk: its node gave a ticket for one, or left a chunk's files | `took_at` |
-| came to nothing | the scheduler refused it with no other block up or queued; its script could not be made or written; it ended and was never heard over the exchange; or it took no chunk though one was offered to it, or rows waited since before its submit | `came_to_nothing`: why |
-| neither | it had nothing to run; hpc-bridge cancelled it; it was refused beside another block; or its submit never reached the scheduler, or got no clear answer | `came_to_nothing` empty |
+| came to nothing | the scheduler refused it with no other block up or queued; its script could not be made or written; it ended and was never heard over the exchange; its submit got no clear answer, the scheduler cannot say whether there was a job, and nothing on disk says that it ran (`governance.maybe_made`: its worst case may have been billed); or it took no chunk though one was offered to it, or rows waited since before its submit | `came_to_nothing`: why |
+| neither | it had nothing to run; hpc-bridge cancelled it; it was refused beside another block; or its submit never reached the scheduler, or got no clear answer and there was no job (`never_made`) | `came_to_nothing` empty |
 
 - **That a block said it started is not enough**, nor is a `node0.json` in its directory: a node that cannot reach the
   exchange writes one too. The reasons name that as the likely cause.

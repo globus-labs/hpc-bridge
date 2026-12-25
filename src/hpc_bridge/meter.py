@@ -280,6 +280,17 @@ class SchedView:
     # squeue that did not answer is UNREAD, never "it lists nothing" (#368 review round 1)
     live_read: bool = True
 
+    def shows_ends_of(self, ago_s: float) -> bool:
+        """Would this read still list a job of the user's that ended up to `ago_s` ago? Slurm's accounting keeps what
+        ended. PBS drops an ended job after a while of the site's choosing, or keeps none: shown only by one it still
+        lists that ended longer ago (by ZONE_MARGIN_S more where nothing shows its times read true: `verified`)."""
+        if not self.ok or self.source == "sacct":
+            return self.ok
+        if self.clock is None:
+            return False
+        before = self.clock - ago_s - (0.0 if self.verified else ZONE_MARGIN_S)
+        return any(r.ended_at is not None and r.ended_at <= before for rows in self.rows.values() for r in rows)
+
 
 def tres(spec: str, key: str) -> float | None:
     m = re.search(rf"(?:^|,){re.escape(key)}=([0-9.]+)", spec or "")
@@ -782,8 +793,11 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
 def _unread(j: Mapping[str, Any]) -> Billed:
     """A row that is over and that no accounting read: not known — but a compute block, or a campaign's, whose scheduler
     job is known did come, so the session's spend never reads nothing for it: at most what the row holds (nothing, where
-    its release listed it as not started: spend_view._free_unstarted)."""
-    came = j.get("source") in ("pool_block", "campaign_block") and j.get("native_id")
+    its release listed it as not started: spend_view._free_unstarted). So does a campaign's block that is over and may
+    have been a job (governance.MAYBE_MADE): no reading will say."""
+    source = j.get("source")
+    came = (source in ("pool_block", "campaign_block") and j.get("native_id")) or (
+        source == "campaign_block" and j.get("state") == "ended")
     return Billed(job_hold(dict(j)) if came else None, WORST_CASE)
 
 
