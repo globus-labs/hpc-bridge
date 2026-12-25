@@ -277,7 +277,7 @@ def record_up(app: AppCtx, rt: ShapeRuntime, job: str | None, since: float) -> N
 def end_endpoint(app: AppCtx, eid: str, how: str, *, older: bool = True) -> None:
     """The endpoint's blocks are gone: its records close, but those of the node jobs whose ledger row still stands
     (another session's, which it left alone). `older`: those of blocks that name no row too, which an older version had
-    the endpoint start (a teardown ends them with it, a stop does not: `left_by_older`)."""
+    the endpoint start (after a teardown nothing can be learnt of them: `left_by_older`; a stop leaves them)."""
     view = app.earlier.pop(eid, None)
     try:
         led = _ledger(app)
@@ -378,7 +378,8 @@ def _records(app: AppCtx, eid: str | None = None) -> tuple[list[dict], str | Non
 
 def left_by_older(app: AppCtx, eid: str) -> tuple[list[dict], str | None]:
     """The open records on a personal route's endpoint of blocks that are no job of hpc-bridge's own: an older version
-    had the endpoint start them, and this one does not end them (a teardown does). (rows, problem), as `_records`."""
+    had the endpoint start them, and this one does not end them (they normally end with their endpoint).
+    (rows, problem), as `_records`."""
     rows, problem = _records(app, eid)
     return [r for r in rows if not r.get("row") and not r.get("mep")], problem
 

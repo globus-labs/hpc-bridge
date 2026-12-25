@@ -291,3 +291,6 @@ async def test_d_a_facility_endpoint_batch_held_by_presumed_lost_rows_says_what_
     app.ledger._con.execute("update task set state = 'presumed_lost' where state = 'in_flight'")
     text = work_queue._status_of(app, bid).notice or ""
     assert "presumed lost" in text and "keeps its slot" in text and f"cancel('{bid}')" in text
+    app.batches.pop(bid)   # …and from a server that does not run the batch: its record says what runs its rows
+    text = work_queue._status_of(app, bid).notice or ""
+    assert "keeps its slot" in text and f"cancel('{bid}')" in text, text

@@ -45,6 +45,12 @@ def kind_of(backend: RowBackend) -> str:
     return backend.now.name if isinstance(backend, Handover) else backend.name
 
 
+def on_own_jobs(batch: Record, backend: RowBackend | None) -> bool:
+    """Whether a batch outside a campaign has its rows on a job of hpc-bridge's own (`RowBackend.own_jobs`): by what
+    runs it here, or, where another server runs it, by its record."""
+    return backend.own_jobs if backend is not None else batch.get("backend") == CounterpartSessionBlock.name
+
+
 def for_opening(app: AppCtx) -> PoolBackend:
     """The pool a campaign opened now would run on, by the bound endpoint's kind."""
     return MepPool() if facility_caps(app).facility_endpoint else CounterpartPoolBackend()
@@ -70,8 +76,8 @@ class EarlierPool(MepPool):
         if st.status == "down":
             st.status, st.spend_stopped = "draining", None
         st.notice = (f"Nothing more is admitted: {named(recs)}. An earlier hpc-bridge opened them, on blocks nothing "
-                     "here can read: each ends with its endpoint (teardown_endpoint), or by itself when idle, at the "
-                     f"latest at its walltime. {st.notice or ''}").strip()
+                     "here can read or cancel: each ends by itself when idle, at the latest at its walltime, and "
+                     f"normally with its endpoint (teardown_endpoint). {st.notice or ''}").strip()
         return st
 
 
@@ -82,8 +88,8 @@ def why_not_driven(rec: Record) -> str | None:
     if rec.get("backend") == CounterpartPoolBackend.name or "hpcb_block" not in uec_of(rec):
         return None
     return (f"{rec['id']} was opened by an earlier hpc-bridge, on blocks this version cannot run, read or end: end it "
-            "with the version that opened it, or with teardown_endpoint, which ends its endpoint and those blocks with "
-            "it; otherwise each block ends by itself when idle, at the latest at its walltime")
+            "with the version that opened it. Each block ends by itself when idle, at the latest at its walltime, and "
+            "normally with its endpoint (teardown_endpoint)")
 
 
 def for_campaign(app: AppCtx, rec: Record) -> PoolBackend:

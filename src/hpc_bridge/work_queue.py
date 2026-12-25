@@ -3225,7 +3225,7 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
             parts.append(f"{c[k]} {k.replace('_', ' ')}")
     text = "; ".join(parts) + "."
     if (c.get("presumed_lost") and c.get("backlog") and state not in ("done", "cancelled")
-            and q is not None and not q.backend.own_jobs):
+            and not backends.on_own_jobs(b, q.backend if q is not None else None)):
         # by design (Ledger.reserve's by_sender): a Globus Compute endpoint can still deliver it late, and then it runs
         text += (" On this endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "

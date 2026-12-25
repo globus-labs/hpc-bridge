@@ -30,6 +30,7 @@ from hpc_bridge import (
     bring_up,
     calls,
     commands,
+    config,
     connect,
     core,
     cost,
@@ -2024,13 +2025,16 @@ async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged_and_name
     assert ledger_of(w2.app).open_blocks(EID)                              # …until a teardown, or its latest end
     _deletes(w2)
     st = await stopping._teardown_endpoint(w2.app)
-    assert st.status == "down" and not ledger_of(w2.app).open_blocks(EID), st
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", None, None), st
+    assert "its job id is not on record" in st.notice and "nothing here confirmed that" in st.notice, st.notice
+    assert w2.app.state.endpoint_id is None and not ledger_of(w2.app).open_blocks(EID), st
 
 
 @pytest.mark.slow
-async def test_an_older_version_s_block_is_named_by_its_job_beside_this_one_and_only_a_teardown_ends_it(w):
+async def test_an_older_version_s_block_is_named_by_its_job_and_nothing_says_that_it_ended(w, monkeypatch):
     """Its record has the job, and no row of hpc-bridge's own: the question names it, and a stop ends this session's
-    block alone, sends nothing for the other and is never `down` beside it."""
+    block alone, sends nothing for the other and is never `down` beside it. A teardown sends nothing for it either: its
+    answer names the job once more, for the user to look at, also where the call that started it no longer waited."""
     led = ledger_of(w.app)
     led.record_block(EID, "1", facility="f", entry=None, mep=False, scheduler=w.kind, uec_hash="h", partition="main",
                      account=None, walltime_s=HOUR, session="older", owner_host=Owner.here().host,
@@ -2047,8 +2051,22 @@ async def test_an_older_version_s_block_is_named_by_its_job_beside_this_one_and_
     assert _cancels(w) and not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
     assert [(b["request"], b["job"]) for b in led.open_blocks(EID)] == [("1", "990")]
     _deletes(w)
+    deletes, slow = w.app.facility.teardown, asyncio.Event()
+
+    async def teardown(eid, **kw):
+        await slow.wait()
+        return await deletes(eid, **kw)
+
+    w.app.facility.teardown = teardown
+    monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.2)
+    assert (await stopping._teardown_endpoint(w.app)).status == "tearing_down"
+    slow.set()
+    await asyncio.wait_for(asyncio.shield(w.app.teardown_task), 20)
     st = await stopping._teardown_endpoint(w.app)
-    assert st.status == "down" and not led.open_blocks(EID), st
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", None, "990"), st
+    assert "nothing here confirmed that" in st.notice and "endpoint fully torn down" in st.notice, st.notice
+    assert not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
+    assert w.app.state.endpoint_id is None and not led.open_blocks(EID), st
 
 
 async def test_a_stop_with_no_block_on_the_endpoint_is_down_and_sends_no_cancel(w):

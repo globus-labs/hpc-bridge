@@ -49,6 +49,11 @@ def _earlier_fate(app: AppCtx, b: EarlierBlock) -> str:
     return "once it starts it bills until it idle-releases after its last task"
 
 
+# What a teardown does to a block an older hpc-bridge had the endpoint start: nothing here cancels it, or reads its end.
+TEARDOWN_ENDS_OLDER = ("teardown_endpoint takes the endpoint down (the user's call): a block that it started normally "
+                       "ends with it, but nothing here can confirm that")
+
+
 def _older_block_note(b: EarlierBlock, where: str) -> str:
     """A block that an older hpc-bridge had this endpoint start (no job of hpc-bridge's own: no row): this version
     neither reads nor ends it. The words of `stopping._beside_older`, which a stop says of it."""
@@ -60,8 +65,8 @@ def _older_block_note(b: EarlierBlock, where: str) -> str:
         check, cancel = by_user.format(user="$USER"), cancel.format(job="<job>")
     return (f"An older hpc-bridge's {what} is on record for this endpoint, on {where}: it may still run and bill, and "
             f"this version cannot read it or end it. The user checks it with `{check}` and ends it with `{cancel}` in "
-            "their own terminal on the facility; teardown_endpoint ends the endpoint and that block with it (the "
-            "user's call). A yes to the next block's terms starts a second block beside it, and both bill.")
+            f"their own terminal on the facility; {TEARDOWN_ENDS_OLDER}. A yes to the next block's terms "
+            "starts a second block beside it, and both bill.")
 
 
 def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, unread: str | None = None) -> str:
@@ -219,19 +224,17 @@ def _earlier_connect(facility: str | None) -> str:
 
 def _earlier_no_stop(blocks: list[EarlierBlock], first: str) -> str:
     """What ends those of `blocks` that no stop of this version can, now or later: the endpoint started them, so their
-    record names no job of hpc-bridge's own (`row`). `first`: what comes before the teardown that ends an older
-    version's. Empty: a stop ends them all."""
+    record names no job of hpc-bridge's own (`row`). `first`: what comes before the teardown that an older
+    version's normally ends with. Empty: a stop ends them all."""
     out = ""
     for mep in (False, True):
         if not (those := [b for b in blocks if b.row is None and b.mep is mep]):
             continue
-        what, it, that = _earlier_jobs(those), "it", "that block"
-        if len(those) > 1:
-            it, that = "them", "those blocks"
+        what, it = _earlier_jobs(those), "it" if len(those) == 1 else "them"
         out += (f" The facility endpoint started {what}, and hpc-bridge has no cancel channel there: no stop can end "
                 f"{it}. The facility's idle-release does, or the user's own cancel." if mep else
                 f" An older hpc-bridge had the endpoint start {what}, and no stop of this version can end {it}: "
-                f"{first}, then teardown_endpoint ends the endpoint and {that} with it (the user's call).")
+                f"the user's own cancel does. Or {first}, then {TEARDOWN_ENDS_OLDER}.")
     return out
 
 

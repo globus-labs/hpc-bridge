@@ -9,8 +9,9 @@ installed plugin only when that version changes); git tags mark releases.
 
 - **Stop your compute blocks and campaigns first** (`stop_endpoint`, `cancel("camp-…")`), on every facility reached over
   SSH. A block an earlier version started there is named afterwards, but this version never cancels or reuses it, and it
-  bills until it ends. An open campaign of an earlier version is not run: end it with the version that opened it, or with
-  `teardown_endpoint`.
+  bills until it ends: when idle, or at its walltime. It normally ends with its endpoint too (`teardown_endpoint`), but
+  hpc-bridge cannot confirm that and says so, with the command to check it. An open campaign of an earlier version is
+  not run: end it with the version that opened it.
 - **Upgrade hpc-bridge on every computer that shares an endpoint.** An endpoint this version configures serves the login
   node only, with no compute template, so an older version's compute commands would run on the login node.
 - **Compute on a facility you reach over SSH now needs your consent to the Academy exchange**, and compute nodes that

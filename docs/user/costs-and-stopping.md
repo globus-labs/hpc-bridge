@@ -203,9 +203,9 @@ against the scheduler before it starts anything:
 
 Only blocks started from this machine by a session that is gone are reused or released; a block another session is
 still using, or another machine started, is named and never touched. A block that an **older version of hpc-bridge**
-started on your own endpoint is named too, but never cancelled or reused: cancel it yourself with the command shown, or
-tear the endpoint down. On a facility-run endpoint the earlier block is named but can't be checked or cancelled, like
-any block there.
+started on your own endpoint is named too, but never cancelled or reused: cancel it yourself with the command shown. It
+normally ends with its endpoint too, but hpc-bridge cannot confirm that after a teardown: check with the command. On a
+facility-run endpoint the earlier block is named but can't be checked or cancelled, like any block there.
 
 ## If you walk away
 

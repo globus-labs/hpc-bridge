@@ -54,7 +54,7 @@ from .models import (
     LoginFootprint,
 )
 from .notices.connect import _explain_provision_error, _needs_preauth_result
-from .notices.earlier import _earlier_teardown_unbound, _earlier_unread_stop
+from .notices.earlier import TEARDOWN_ENDS_OLDER, _earlier_teardown_unbound, _earlier_unread_stop
 from .notices.phrases import (
     _scheduler_cmds,
 )
@@ -954,21 +954,26 @@ def _beside_older(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
         raise LedgerError(problem)
     if not rows:
         return st
+    named, job, by_user = _older_block(rows)
+    st.status, st.spend_stopped, st.block_job_id = "draining", False, job
+    st.notice = (f"Spend is NOT confirmed stopped: {named} may still run and bill, and this version cannot end it. "
+                 f"{by_user}; {TEARDOWN_ENDS_OLDER}. The rest is done: {st.notice or ''}")
+    return st
+
+
+def _older_block(rows: list[dict]) -> tuple[str, str | None, str]:
+    """The blocks of these records, which an older hpc-bridge had the endpoint start: their name, the job to name in
+    the answer, and the user's own check and cancel."""
+    cancel, check, by_user = _scheduler_cmds(rows[0].get("scheduler"))
     jobs = [str(r["job"]) for r in rows if r.get("job")]
     if jobs:
         named = f"a block that an older hpc-bridge started through this endpoint (scheduler job {', '.join(jobs)})"
-        check, cancel = sched_jobs.by_hand(jobs[0], scheduler_of(app))
+        check, cancel = check.format(job=jobs[0]), cancel.format(job=" ".join(jobs))
     else:
         named = "a block that an older hpc-bridge asked for through this endpoint (its job id is not on record)"
-        cancel, _check, by_user = _scheduler_cmds(facility_meta(app).scheduler)
         check, cancel = by_user.format(user="$USER"), cancel.format(job="<job>")
-    st.status, st.spend_stopped = "draining", False
-    st.block_job_id = jobs[0] if jobs else None
-    st.notice = (f"Spend is NOT confirmed stopped: {named} may still run and bill, and this version cannot end it. The "
-                 f"user checks it with `{check}` and ends it with `{cancel}` in their own terminal on the facility; "
-                 "teardown_endpoint ends the endpoint and that block with it (the user's call). The rest is done: "
-                 + (st.notice or ""))
-    return st
+    return named, jobs[0] if jobs else None, (
+        f"The user checks it with `{check}` and ends it with `{cancel}` in their own terminal on the facility")
 
 
 def _beside_others(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
@@ -1799,7 +1804,8 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
 
 
 def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
-    """A FINISHED teardown's result is worth replaying only if it is the 'down' of the endpoint still in question.
+    """A FINISHED teardown's result is worth replaying only if it is the end of the endpoint still in question: its
+    'down', or the 'draining' that names an older version's block (`_finish_teardown`).
     A one-time-code gate or a failure is a request to act and call again — answering the next call with it again
     would loop (the code may have been completed since); a 'down' for an endpoint a later run_shell replaced
     would leave the new one untouched (review 2026-10-05).
@@ -1818,10 +1824,10 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
         return False
     # A real `down` always cleared the state; a bound endpoint (even with the same id — `gce start` re-adopts its
     # endpoint.json after a failed delete) means there is something to tear down now, not a result to replay.
-    if res.status == "down":
-        return app.state.endpoint_id is None
-    return not app.teardown_asked_code and app.state.endpoint_id is not None \
-        and app.state.endpoint_id == app.teardown_eid
+    if app.state.endpoint_id is None:
+        return res.status in ("down", "draining")
+    return (res.status != "down" and not app.teardown_asked_code
+            and app.state.endpoint_id == app.teardown_eid)
 
 
 async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
@@ -1960,9 +1966,10 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         cost.all_gone(app, eid, asked=asked)
         governance.end_gone_blocks(app, eid)
+        older, _unread = earlier.left_by_older(app, eid)   # (unread: `_teardown_jobs` reads it again, and says so)
         earlier.end_endpoint(app, eid, "teardown")   # their records close
     gone = report.get("footprint") if isinstance(report, dict) else None
-    return EndpointStatus(
+    st = EndpointStatus(
         status="down",
         block_state="cold",
         endpoint_id=eid,
@@ -1970,6 +1977,12 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
         "Do NOT call run_shell now (it would provision a new endpoint).",
         login_footprint=gone if isinstance(gone, LoginFootprint) else None,
     )
+    if older:   # nothing cancelled such a block, and nothing here can read it any more
+        named, job, by_user = _older_block(older)
+        st.status, st.spend_stopped, st.block_job_id = "draining", None, job
+        st.notice = (f"Spend is NOT confirmed stopped: {named} normally ends with its endpoint, but nothing here "
+                     f"confirmed that, and no later call can. {by_user}. The rest is done: {st.notice}")
+    return st
 
 
 def _teardown_failed(app: AppCtx, eid: str, why: str, *, ssh_denial: bool = False, fac: Any = None,

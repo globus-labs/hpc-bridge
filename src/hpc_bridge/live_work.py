@@ -172,8 +172,9 @@ def _ledger_batch_ids(app: AppCtx) -> list[str]:
 def unknown_note(app: AppCtx) -> str | None:
     """The batches with a submit of unknown fate: its POST may have reached the service — in a task group the client
     never learnt — so the task may be queued, and the endpoint can start a block to run it. A row holds the stop from
-    its failure until its result or its copy's came back; absence from the groups we know is no evidence. A stop is
-    never `down` while one holds it — this names them. None when there is none."""
+    its failure until its result or its copy's came back; absence from the groups we know is no evidence. A stop of an
+    endpoint whose blocks Globus Compute starts is never `down` while one holds it — this names them. None when there
+    is none."""
     parts = []
     for bid in _ledger_batch_ids(app):
         try:

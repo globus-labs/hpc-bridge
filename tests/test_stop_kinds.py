@@ -578,7 +578,7 @@ async def test_a_block_no_stop_here_can_end_is_never_said_to_end_by_one(
     assert (st.status, st.block_job_id) == ("draining", native) and st.spend_stopped is not True, st
     for wrong in ("then stop_endpoint, releases", "then call stop_endpoint here", "releases what of ours"):
         assert wrong not in st.notice, st.notice
-    ends = "teardown_endpoint ends the endpoint and that block with it (the user's call)"
+    ends = "a block that it started normally ends with it, but nothing here can confirm that"
     assert (ends in st.notice) is (asked_by == "an older version"), st.notice
     assert asked_by == "an older version" or "no cancel channel" in st.notice, st.notice
     assert _cancels(w2) == [] and len(_on_record(CAMP_EID)) == 1 and w2.sched.job(native)["state"] == "RUNNING"

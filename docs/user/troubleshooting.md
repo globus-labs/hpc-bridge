@@ -105,9 +105,9 @@ Lustre or GPFS, as a home on a login node usually is. Set
 `HPC_BRIDGE_STATE_DIR` to a local directory, where the agent's server starts, and restart.
 
 **"An older hpc-bridge's block … is on record"**. You upgraded while a block of the older version was still up. This
-version does not cancel or reuse it. Run the cancel command the message gives, or ask for a teardown of the endpoint. If
-you use the same endpoint from another computer, upgrade hpc-bridge there too: an older version would run its compute
-commands on the login node.
+version does not cancel or reuse it. Run the cancel command the message gives. A teardown of the endpoint normally ends
+the block too, but hpc-bridge cannot confirm it, so check with the command it shows. If you use the same endpoint from
+another computer, upgrade hpc-bridge there too: an older version would run its compute commands on the login node.
 
 ## While a block is starting
 
