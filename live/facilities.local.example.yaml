@@ -19,7 +19,8 @@
 #               queue_wait_min  how long it may wait to start before it is stopped (default 90: waiting is free)
 #               job             `--stewards` only (live/steward_checks.py): the one tiny job on an SSH route,
 #                               `sleep 60; hostname` — {partition, cores (1-4, default 1), gpus (0-1), memory_gb,
-#                               walltime (at most 00:03:00, the default), cap (the block's unit; default the block's)}
+#                               walltime (default 00:03:00, at most 00:05:00: ALCF's queues take no less),
+#                               cap (the block's unit; default the block's)}
 #             A route with no account or no runs block is skipped at the runs level.
 # scrub: more strings never to publish. Your local login name and the login names your ~/.ssh/config gives each host
 #   are scrubbed already, as are these accounts and hosts.

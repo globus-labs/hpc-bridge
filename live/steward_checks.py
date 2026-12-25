@@ -24,7 +24,7 @@ optional and asked apart from the login (`LoginFlow(exchange=True)`, Stewards.md
    bill is (runs.reconcile_later). `end()` accepted and the scheduler's End within END_WINDOW_S of its answer is the
    end gone through the steward, confirmed.
 3. **The job** (an SSH route only: Jobs mode is SSH-only): one tiny `submit_job` job (`JOB_COMMAND`, the route's runs
-   block's `job`: one core, at most 3 minutes), its terms checked against its own cap and booked in the month before
+   block's `job`: one core, 3 minutes, at most 5), its terms checked against its own cap and booked in the month before
    the one yes (`runs.Billed.submit_job_yes`, behind its own approval), followed by `status` until it ends; its steward
    must report `started`, then its `exit` (rc 0), and the scheduler says COMPLETED. A job still listed when the runner
    is done with it (or interrupted) is cancelled through hpc-bridge, by its own id, shielded.

@@ -748,7 +748,8 @@ def test_a_runs_block_takes_a_job_within_the_stewards_sweeps_limits():
     j = parse({"cores": 1, "memory_gb": 2, "cap": "0.06 SU"}).job
     assert j == manifest.JobConfig(cap=manifest.Cap(0.06, "SU"), cores=1, memory_gb=2.0, walltime="00:03:00")
     assert manifest._runs_block({"cap": "0.5 SU"}, False, "x").the_job().cap == manifest.Cap(0.5, "SU")
-    for job, match in (({"walltime": "00:04:00"}, "walltime"), ({"cores": 5}, "cores"), ({"gpus": 1}, "opt-in"),
+    assert parse({"walltime": "00:05:00"}).job.walltime == "00:05:00"   # the shortest that ALCF's queues take
+    for job, match in (({"walltime": "00:06:00"}, "walltime"), ({"cores": 5}, "cores"), ({"gpus": 1}, "opt-in"),
                        ({"cap": "0.1 node-hours"}, "block's unit"), ({"nodes": 2}, "unknown"),
                        ({"memory_gb": 64}, "memory_gb")):
         with pytest.raises(manifest.ManifestError, match=match):
