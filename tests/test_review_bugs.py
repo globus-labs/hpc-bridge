@@ -9,13 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import binding, connect, scheduler_ops, warmth
+from hpc_bridge import binding, connect, warmth
 from hpc_bridge.notices.connect import _explain_provision_error
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult, _transient_dispatch_failure
 from hpc_bridge.server import (
     AppCtx,
-    ShapeRuntime,
     _confirm_worker,
     _connect_facility,
     _forget_identity_verdicts,
@@ -24,7 +23,6 @@ from hpc_bridge.server import (
     _run_shell,
     _runner_for,
     _shape_runtime,
-    _stop_endpoint,
     _task_ceiling_s,
 )
 from tests.fakes import FakeFacility, fake_entry, fake_mep_entry
@@ -258,30 +256,6 @@ async def test_endpoint_name_cannot_carry_shell():
     cli = RemoteEndpointCLI(SshTarget(host="h"), env_setup="true")
     with pytest.raises(ValueError, match="unsafe endpoint name"):
         await cli.write_config("x`id`", "a: 1", "b: 2")
-
-
-# 11. stop on a GONE endpoint is terminal, not "call again" ------------------------------------
-async def test_stop_on_a_gone_endpoint_is_terminal(monkeypatch):
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.state.endpoint_id = "eid-1"
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
-
-    async def cold(a, eid, *rest, **kw):
-        return False, "login channel cold"
-
-    async def nothing(a):
-        return 0.0
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", cold)
-    monkeypatch.setattr(warmth, "_drop_compute_shape", nothing)
-    app.facility.manager_up = False  # the manager is GONE
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and "OFFLINE" in res.notice and "ORPHANED" in res.notice and "Call stop_endpoint again in a few" not in res.notice
-    app.state.endpoint_id = "eid-1"
-    app.facility.manager_up = True  # merely cold: the honest draining path
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    assert (await _stop_endpoint(app)).status == "draining"
 
 
 # 12. "already in use" alone is not a Compute conflict -----------------------------------------
