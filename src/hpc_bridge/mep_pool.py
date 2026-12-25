@@ -63,6 +63,7 @@ from .pool_terms import (
     slot_words,
     worst_case,
 )
+from .runner import LOST_WORKER
 from .sched_adapter import adapter_for
 from .sched_channel import fig, iso_utc
 from .terms import billing_cost, block_size, cost_line, gpu_line_refusal
@@ -608,7 +609,8 @@ class MepPool(PoolBackend):
                 self.old_runners.append(self.runner)
                 self.runner = None
             return None
-        return Answer(error=f"{type(exc).__name__}: {exc}")   # the endpoint's verdict on the whole task
+        text = f"{type(exc).__name__}: {exc}"   # the endpoint's verdict on the whole task
+        return Answer(error=text, lost=bool(LOST_WORKER.search(text)))
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
         if answer.near_end is None or answer.reports or self.rec is None:

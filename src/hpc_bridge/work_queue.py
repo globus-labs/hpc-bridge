@@ -98,6 +98,7 @@ from .models import (
     BlockFacts,
     CampaignInfo,
     CampaignResult,
+    CampaignTerms,
     CancelResult,
     Elsewhere,
     EndpointStatus,
@@ -137,6 +138,8 @@ from .terms import (
 BATCH_ID = re.compile(r"^batch-[0-9a-f]{12}$")
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
+MAX_LOST_RETRIES = 3                   # how often a row is sent again after a try that died with no exit code
+MAX_LOST_RETRIES_OUTLIVED = 2          # … where its block ran on after it: nothing but the row is left to blame
 
 
 def presumed_lost(*, admitted_at: float, block_seen_at: float | None, task_walltime_s: float, now: float,
@@ -411,7 +414,8 @@ def _walls(camp: dict[str, Any]) -> list[float]:
 
 
 def _backlog(led: Any, cid: str) -> int:
-    return sum(led.counts(b["id"]).get("backlog", 0) for b in led.campaign_batches(cid) if b["state"] == "admitting")
+    """The campaign's rows that may go out now."""
+    return sum(led.due(cid).values())
 
 
 def _chunk_now(led: Any, camp: dict[str, Any]) -> int:
@@ -624,6 +628,47 @@ def _refresh_campaign(app: AppCtx, camp: dict[str, Any]) -> dict[str, Any]:
 def refused(reason: str, *, bid: str | None = None, notice: str | None = None) -> BatchStatus:
     return BatchStatus(batch_id=bid, phase="refused", reason=reason,
                        notice=f"Nothing was recorded or started: {reason}" + (f" {notice}" if notice else ""))
+
+
+def _recorded(app: AppCtx, bid: str, said: str, exc: Exception, *, rows: int = 0) -> BatchStatus:
+    """The answer of a call whose record was made (`said`: what is on it) and a later step of which failed: the batch's
+    own, never a refusal. Told that nothing was recorded, the caller sends the rows again and each runs twice."""
+    try:
+        out = _status_of(app, bid)
+    except Exception:  # noqa: BLE001 - it cannot be read now either: what this call knows of it
+        out = BatchStatus(batch_id=bid, phase="waiting", tasks=rows)
+    out.notice = (f"{bid}: {said}. This call could not finish: {_cut_words(exc)}. Do not send its rows again: follow "
+                  f"it with status('{bid}', wait_s=60). {out.notice or ''}").strip()
+    return out
+
+
+def _campaign_recorded(app: AppCtx, cid: str, said: str, exc: Exception,
+                       terms: CampaignTerms | None) -> CampaignResult:
+    """`_recorded` for a campaign, just opened or resumed: its worst case is held, so opened again it is held twice."""
+    out = CampaignResult(phase="open", terms=terms)
+    with contextlib.suppress(Exception):   # what cannot be read now either is left out
+        camp = _led(app).campaign(cid)
+        assert camp is not None
+        _live(app, camp)
+        out.campaign, out.envelope = campaign_info(app, camp), _envelope_of(app, camp)
+    out.notice = (f"{cid}: {said}. This call could not finish: {_cut_words(exc)}. Do not open another for the same "
+                  f"work: follow it with status('{cid}'), and send its rows with run_batch(command, rows, "
+                  f"campaign_id='{cid}').")
+    return out
+
+
+def _cut_words(exc: Exception) -> str:
+    """Why a call ended after its record was made. A busy ledger's own text is for one that wrote nothing: it says to
+    make the call again."""
+    if isinstance(exc, LedgerBusy):
+        return "another hpc-bridge process was writing to the ledger"
+    return f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
+def _tasks_out(q: Queue | None, bid: str) -> int:
+    """How many tasks of the batch this process has out."""
+    return 0 if q is None else sum(any(row.batch_id == bid for row in sent.rows) for sent in q.sent.values())
+
 
 _HOW_TO_SIZE = ("Size the rows the sbatch way: cores= (CPUs per row, as -c counts them), memory_gb= (per row; a row is "
                 "killed at it), gpus= (per row) and concurrency= (at most this many rows at once, as --array=…%N). "
@@ -867,14 +912,21 @@ async def run_batch(app: AppCtx, *, ensure_up: block_terms.EnsureUp, command: st
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], now=_now(),
                   cores=sized.cores, memory_mb=memory_mb, gpus=sized.gpus, concurrency=sized.concurrency,
                   pin=sized.pin, pilot=pilot, sized=asked is not None or bool(pilot), sizing_defaulted=defaulted,
-                  env=env_record, backend=backends.kind_of(block))
-    if known.job:   # what its first check saw, on the record (a restart's presumption counts from it)
-        led.add_block_seen(bid, known.job)
+                  env=env_record, backend=backends.kind_of(block),
+                  # what its first check saw (a restart's presumption counts from it)
+                  blocks_seen=[known.job] if known.job else [])
     q = app.batches[bid] = Queue(bid, block)
-    async with app.lock:
-        admitted = _admit(app, q)
-    _start_loop(app, q)
-    out = _status_of(app, bid, detail="summary", offset=0, limit=50)
+    try:
+        async with app.lock:
+            admitted = _admit(app, q)
+        out = _status_of(app, bid, detail="summary", offset=0, limit=50)
+    except Exception as exc:  # noqa: BLE001 - its rows are on the record: said, whatever failed after
+        out = _recorded(app, bid, f"its {len(rows)} row(s) are recorded, and go out by themselves", exc,
+                        rows=len(rows))
+        out.admitted, out.block = _tasks_out(q, bid), st.block
+        return out
+    finally:   # however this ends, a dropped call too: the rows are the loop's to send
+        _start_loop(app, q)
     out.admitted = admitted
     out.block = st.block
     if out.block is not None and derived is not None and asked is not None:
@@ -968,10 +1020,17 @@ async def _run_in_campaign(app: AppCtx, cid: str, *, command: Any, rows: Any, ta
                   session_id=session_id, owner=ledger_session.owner_of(app), facility=facility_key(app),
                   script_hash=hashlib.sha256(command.encode()).hexdigest()[:16], sized=False, env=env_rec,
                   campaign_id=cid)
-    async with app.lock:
-        admitted = _admit_in(app, cid)
-    _start_loop(app, app.campaigns.get(cid))
-    out = _status_of(app, bid)
+    try:
+        async with app.lock:
+            admitted = _admit_in(app, cid)
+        out = _status_of(app, bid)
+    except Exception as exc:  # noqa: BLE001 - its rows are on the record: said, whatever failed after
+        out = _recorded(app, bid, f"its {len(rows)} row(s) are recorded in {cid}, and go out by themselves", exc,
+                        rows=len(rows))
+        out.admitted = _tasks_out(app.campaigns.get(cid), bid)
+        return out
+    finally:   # however this ends, a dropped call too: the rows are the loop's to send
+        _start_loop(app, app.campaigns.get(cid))
     out.admitted = admitted
     out.notice = (f"{bid}: {len(rows)} row(s) accepted into {cid}; {admitted} task(s) sent now, at most {out.capacity} "
                   f"out at once ({out.chunk} row(s) a task; the window grows as its blocks report their workers). "
@@ -1022,6 +1081,22 @@ def _pilot_done_proposal(app: AppCtx, q: Queue, b: dict[str, Any]) -> None:
 
 async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureUp, confirm_spend: bool,
                         resize: dict[str, Any] | None = None) -> BatchStatus:
+    """run_batch(batch_id=…): a paused batch resumed, or its rows given another size. What the call put on the record
+    before a later step failed is what it answers; a call that recorded nothing raises."""
+    recorded: list[str] = []
+    try:
+        return await _resume_steps(app, bid, ensure_up=ensure_up, confirm_spend=confirm_spend, resize=resize,
+                                   recorded=recorded)
+    except Exception as exc:
+        if not recorded:
+            raise
+        said = f"{' and '.join(recorded)} {'is' if len(recorded) == 1 else 'are'} recorded"
+        return _recorded(app, bid, said + (", and it goes on by itself" if "its resume" in recorded else ""), exc)
+
+
+async def _resume_steps(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureUp, confirm_spend: bool,
+                        resize: dict[str, Any] | None, recorded: list[str]) -> BatchStatus:
+    """`_resume_batch`'s steps. `recorded`: what they have put on the record, in words."""
     if not BATCH_ID.match(bid):
         return refused(f"{bid!r} is not a batch id (batch-<12 hex>)", bid=bid)
     led = _led(app)
@@ -1077,6 +1152,8 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
                          concurrency=merged.concurrency, pin=int(merged.pin), sized=1, pilot=0, proposal=None,
                          pilot_saved=None, size_owed=0,
                          sizing_defaulted=json.dumps(["memory_gb"] if merged.memory_mb is None else []))
+        recorded.append("its new size")
+        led.fresh_tries(bid)   # what killed its rows may be the size they had
         b = led.batch(bid)
     # the size still owed is the LEDGER's — the sizing pause's flag, its pending proposal — never the state alone: a
     # pause that had overwritten needs_sizing let a yes resume the rows at the size that was the problem (review R2-B)
@@ -1125,8 +1202,7 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         # nobody saw) — a yes for another, or for none shown, is answered with the terms
         st0 = await ensure_up(app, False, size=derived)
         if st0.block is None or not sz.is_derived(st0.block, derived):
-            return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
-                            notice=st0.notice)
+            return _no_derived_block(bid, st0, resized=resize is not None)
         app.batch_quoted.add(block_terms.quote_key(app, derived))
         out = _status_of(app, bid)
         out.phase, out.block = "needs_confirmation", st0.block
@@ -1157,8 +1233,7 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         return out
     if derived is not None and st.status in ("needs_confirmation", "needs_account") and not sz.is_derived(st.block,
                                                                                                        derived):
-        return refused("the block derived from the batch's rows cannot be asked for here", bid=bid,
-                        notice=st.notice)
+        return _no_derived_block(bid, st, resized=resize is not None)
     if derived is not None and sized_as is not None and st.block is not None:
         st.block.derived_from = derived.words(sized_as)
     if st.status in ("needs_confirmation", "needs_account"):
@@ -1205,26 +1280,34 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
         if q.loop is not None:   # it may be deep in a check of the block before: the next one starts afresh
             q.loop.cancel()
             q.loop = None
-    led.update_batch(bid, state="admitting", pause_reason=None, uec_hash=h, endpoint_id=app.state.endpoint_id,
-                     cancel_requested=None, needs_yes=None, backend=backends.kind_of(block))
-    led.event(bid, "batch.resume", {"by": str(owner)})
-    ledger_session.journal({"event": "batch.resume", "batch_id": bid})
-    wall = float(led.batch(bid)["task_walltime_s"])
-    left = q.backend.facts().left_s
-    if confirm_spend and left is not None and not row_engine.admit_ok(left, wall):
-        q.next_block = True   # the block in front cannot take a row: the yes is for the next one
-        try:
+    try:
+        led.update_batch(bid, state="admitting", pause_reason=None, uec_hash=h, endpoint_id=app.state.endpoint_id,
+                         cancel_requested=None, needs_yes=None, backend=backends.kind_of(block))
+        recorded.append("its resume")
+        led.event(bid, "batch.resume", {"by": str(owner)})
+        ledger_session.journal({"event": "batch.resume", "batch_id": bid})
+        wall = float(led.batch(bid)["task_walltime_s"])
+        left = q.backend.facts().left_s
+        if confirm_spend and left is not None and not row_engine.admit_ok(left, wall):
+            q.next_block = True   # the block in front cannot take a row: the yes is for the next one
             receipt = await _maybe_switch(app, q)
-        finally:   # a call dropped in there may have moved the batch on: it goes on by itself
-            _start_loop(app, q)
-        if receipt is not None:
-            st = receipt
-    async with app.lock:
-        admitted = _admit(app, q)
-    _start_loop(app, q)
+            if receipt is not None:
+                st = receipt
+        async with app.lock:
+            admitted = _admit(app, q)
+    finally:   # however this ends, a dropped call too: the batch goes on by itself
+        _start_loop(app, q)
     out = _status_of(app, bid)
     out.admitted, out.block = admitted, st.block
     out.notice = f"{bid} resumed: {admitted} admitted now. " + (out.notice or "")
+    return out
+
+
+def _no_derived_block(bid: str, st: EndpointStatus, *, resized: bool) -> BatchStatus:
+    """A resume whose block, derived from the rows' size, cannot be asked for: a size the call gave is kept."""
+    out = refused("the block derived from the batch's rows cannot be asked for here", bid=bid, notice=st.notice)
+    if resized:
+        out.notice = f"Its new size is recorded, and nothing was started: {out.reason} {st.notice or ''}".strip()
     return out
 
 
@@ -1253,9 +1336,13 @@ async def _resume_in_campaign(app: AppCtx, bid: str, *, confirm_spend: bool) -> 
                           "confirm_spend=True).")
             return out
         led.update_batch(bid, state="admitting", pause_reason=None)
-        async with app.lock:
-            _admit_in(app, cid)
-        _start_loop(app, app.campaigns.get(cid))
+        try:
+            async with app.lock:
+                _admit_in(app, cid)
+        except Exception as exc:  # noqa: BLE001 - it is resumed on the record: said, whatever failed after
+            return _recorded(app, bid, "its resume is recorded, and it goes on by itself", exc)
+        finally:
+            _start_loop(app, app.campaigns.get(cid))
     return _status_of(app, bid)
 
 
@@ -1633,12 +1720,23 @@ async def _record_open(app: AppCtx, b: PoolBackend, e: dict[str, Any], plan: Poo
                      max_idletime_s=plan.idle_s, deadline=float(e["deadline"]),
                      at_deadline=str(e.get("at_deadline") or "drain"), envelope_id=e["id"], job_id=job_id,
                      block_request=ready.token, backend=b.name, untied=b.own_jobs)
+    try:
+        return _opened(app, b, e, plan, cid, ready, terms)
+    except Exception as exc:  # noqa: BLE001 - it is on the record, its worst case held: said, whatever failed after
+        return _campaign_recorded(app, cid, "it is open", exc, terms)
+    finally:   # its deadline acts with no tool call (review round 1)
+        _start_loop(app, app.campaigns.get(cid))
+
+
+def _opened(app: AppCtx, b: PoolBackend, e: dict[str, Any], plan: PoolPlan, cid: str, ready: OpenPool,
+            terms: CampaignTerms) -> CampaignResult:
+    """The answer for a campaign just recorded: its steward's row, and its queue here."""
+    led = _led(app)
     if ready.steward is not None:
         stewards.keep_box(app, "campaign", cid, ready.steward)   # its steward's row, now that its record exists
     camp = led.campaign(cid)
     assert camp is not None
     _live(app, camp)
-    _start_loop(app, app.campaigns.get(cid))   # its deadline acts with no tool call (review round 1)
     ledger_session.journal({"event": "campaign.open", "campaign_id": cid, "max_blocks": plan.spec.max_blocks,
                             "worst_case": terms.worst_case})
     info = governance.envelope_info(app, led.envelope(e["id"]) or e)
@@ -1715,21 +1813,32 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
     own = ledger_session.owner_of(app)
     led.update_campaign(cid, session=app.session_token, owner_host=own.host, owner_pid=own.pid,
                         owner_start=own.started, heartbeat=_now())
-    camp = _set_campaign_state(app, {**camp, "session": app.session_token}, "resume", reason=None)
+    try:
+        return await _resume_now(app, {**camp, "session": app.session_token}, terms)
+    except Exception as exc:
+        now = led.campaign(cid)
+        if now is None or now["state"] != "open":
+            raise
+        return _campaign_recorded(app, cid, "its resume is recorded", exc, terms)
+    finally:   # however this ends: while the campaign is not closed, its rows and its deadline are the loop's
+        _start_loop(app, app.campaigns.get(cid))
+
+
+async def _resume_now(app: AppCtx, camp: dict[str, Any], terms: CampaignTerms | None) -> CampaignResult:
+    """`_resume_campaign`'s last step: the campaign, its own by now, open again, and its rows admitted."""
+    led, cid = _led(app), str(camp["id"])
+    camp = _set_campaign_state(app, camp, "resume", reason=None)
     q = _live(app, camp)   # the queue the pause left here, if one did: what it has out, its runner, what its pool said
     q.last_recover = q.last_unsent = 0.0   # the service is asked now
     try:
-        try:
-            async with _one_pass(q, LOCK_WAIT_S):
-                await _pull(app, q)
-                await _reconcile(app, q)
-                _finish(app, q)
-        except PassBusy:   # the loop's own pass is asking
-            pass
-        async with app.lock:
-            admitted = _admit_in(app, cid)
-    finally:   # however this ends: while the campaign is not closed, its rows and its deadline are the loop's
-        _start_loop(app, app.campaigns.get(cid))
+        async with _one_pass(q, LOCK_WAIT_S):
+            await _pull(app, q)
+            await _reconcile(app, q)
+            _finish(app, q)
+    except PassBusy:   # the loop's own pass is asking
+        pass
+    async with app.lock:
+        admitted = _admit_in(app, cid)
     camp = led.campaign(cid) or camp
     if camp["state"] in ("aborting", "closed"):   # by another call, while this one asked the service
         return _refused_campaign("closed", f"{cid} is {camp['state']}: another call ended it while it was being "
@@ -2074,6 +2183,7 @@ def _fill_batch(app: AppCtx, q: Queue, b: dict[str, Any], room: Room) -> int:
     q.held_by = _held_by_note(led, rows.holders, q.backend.frees_unknown(app))
     if q.held_by and not _held(led.counts(bid)):
         q.waiting = q.held_by
+    q.unsent.update(RowRef(bid, t.index, t.attempt) for t in rows)
     names = _names_of(led, q, bid)
     session = session_shell.Session(str(b["session_id"] or "default"), app.scratch_root)
     return sum(_send(app, q, b, t.index, t.attempt, t.row, names, session, facts, slot=room.slot) for t in rows)
@@ -2114,13 +2224,16 @@ def _send(app: AppCtx, q: Queue, b: dict[str, Any], index: int, attempt: int, ro
                                     attempt=attempt, task_walltime_s=wall, session=session,
                                     fields=row_engine.row_values(row, index, names), slot=slot,
                                     env_sh=env_sh, env_nonce=nonce)
+    ref = RowRef(bid, index, attempt)
     try:
-        sent = q.backend.send(app, q, (RowRef(bid, index, attempt),), script, _row_key(index, attempt))
+        sent = q.backend.send(app, q, (ref,), script, _row_key(index, attempt))
     except Exception as exc:  # noqa: BLE001 - it was never sent (`RowBackend.send`)
         led.settle(bid, index, attempt, "backlog", only_from=("in_flight",))
+        q.unsent.discard(ref)
         print(f"hpc-bridge: batch {bid} row {index} was not sent ({type(exc).__name__}: {exc})", file=sys.stderr)
         return False
     q.sent[sent.key] = sent
+    q.unsent.discard(ref)
     tid = getattr(sent.handle, "task_id", None)
     known: dict[str, Any] = {"task_id": str(tid)} if tid else {}
     led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=facts.job,
@@ -2183,18 +2296,16 @@ def _fill_campaign(app: AppCtx, q: Queue, camp: dict[str, Any], room: Room) -> i
     sent = 0
     left = PASS_MAX_BYTES
     for _ in range(win):
-        bs = [b for b in led.campaign_batches(cid) if b["state"] == "admitting"]
+        due = led.due(cid)
         cands = []
-        for b in bs:
-            c = led.counts(b["id"])
-            if c.get("backlog", 0):
+        for b in led.campaign_batches(cid):
+            if b["id"] in due:
                 out = len({t["chunk"] for t in led.tasks(b["id"], states=HOLDING) if t.get("chunk")})
                 cands.append((out, float(b["created_at"]), b))
         if not cands:
             break
         _o, _t, b = min(cands, key=lambda x: (x[0], x[1]))
-        backlog = sum(led.counts(x["id"]).get("backlog", 0) for _a, _b2, x in cands)
-        k = next_chunk(_walls(camp), window=win, backlog=backlog)
+        k = next_chunk(_walls(camp), window=win, backlog=sum(due.values()))
         chunk = "c" + secrets.token_hex(8)
         try:
             rows = led.reserve_chunk(cid, b["id"], ledger_session.owner_of(app), k, window=win, chunk=chunk,
@@ -2204,6 +2315,8 @@ def _fill_campaign(app: AppCtx, q: Queue, camp: dict[str, Any], room: Room) -> i
             break
         if not rows:
             break
+        refs = [RowRef(b["id"], t.index, t.attempt) for t in rows]
+        q.unsent.update(refs)
         session = session_shell.Session(str(b.get("session_id") or "default"), app.scratch_root)
         need = float(b["task_walltime_s"]) + row_engine.WRAPPER_TAIL_S + row_engine.MARGIN_S if room.check_left else 0.0
         build = functools.partial(row_engine.chunk_script, str(b["command"]), results_dir=str(b["results_dir"]),
@@ -2213,27 +2326,25 @@ def _fill_campaign(app: AppCtx, q: Queue, camp: dict[str, Any], room: Room) -> i
         script = build([(t.index, t.attempt, t.row) for t in rows])
         while len(script) > left and len(rows) > 1:   # over what this pass may still send: its last rows go back
             keep = max(1, min(len(rows) - 1, len(rows) * max(0, left) // len(script)))
-            for t in rows[keep:]:
-                led.unsend(b["id"], t.index, t.attempt)
-            rows = rows[:keep]
+            _give_back(app, q, refs[keep:])
+            rows, refs = rows[:keep], refs[:keep]
             script = build([(t.index, t.attempt, t.row) for t in rows])
         if len(script) > left and sent:   # not one row fits what is left: the next pass sends it
-            for t in rows:
-                led.unsend(b["id"], t.index, t.attempt)
+            _give_back(app, q, refs)
             break
         left -= len(script)
         try:
-            task = q.backend.send(app, q, tuple(RowRef(b["id"], t.index, t.attempt) for t in rows), script, chunk)
+            task = q.backend.send(app, q, tuple(refs), script, chunk)
         except Exception as exc:  # noqa: BLE001 - never sent: the rows go back as they were
-            for t in rows:
-                led.unsend(b["id"], t.index, t.attempt)
+            _give_back(app, q, refs)
             print(f"hpc-bridge: campaign {cid} chunk was not sent ({type(exc).__name__}: {exc})", file=sys.stderr)
             break
         q.sent[chunk] = task
+        q.unsent.difference_update(refs)
         led.update_campaign(cid, last_send_at=_now())
         tid = getattr(task.handle, "task_id", None)
         if tid:
-            led.set_task_ids([(b["id"], t.index, t.attempt) for t in rows], str(tid))
+            led.set_task_ids(refs, str(tid))
             task.noted = True
         for t in rows:
             ledger_session.journal({"event": "batch.admit", "batch_id": b["id"], "campaign_id": cid, "index": t.index,
@@ -2244,6 +2355,14 @@ def _fill_campaign(app: AppCtx, q: Queue, camp: dict[str, Any], room: Room) -> i
         led.update_campaign(cid, heartbeat=_now())
         _note_sends(app, q)
     return sent
+
+
+def _give_back(app: AppCtx, q: Queue, rows: Collection[RowRef]) -> None:
+    """Rows reserved and never handed to the backend, back as they were: to the backlog, or as their batch ended."""
+    led = _led(app)
+    for row in rows:
+        led.unsend(*row, state=_ended_state(led.batch(row.batch_id)))
+        q.unsent.discard(row)
 
 
 # ---- what came back --------------------------------------------------------------------------------------------------
@@ -2281,7 +2400,8 @@ def _note_sends(app: AppCtx, q: Queue) -> None:
 
 
 def _collect(app: AppCtx, q: Queue) -> None:
-    """Every send of this process's that came back, into the ledger."""
+    """Every send of this process's that came back, into the ledger, and what a pass before this one never sent."""
+    _give_back(app, q, sorted(q.unsent))
     back = [sent for sent in q.sent.values() if sent.handle.done()]
     _note_sends(app, q)
     for sent in back:
@@ -2363,14 +2483,30 @@ def _report_fields(rep: row_engine.TaskReport) -> dict[str, Any]:
 
 
 def _no_answer(app: AppCtx, bid: str, index: int, attempt: int, why: str, /, *, retry: str | None,
-               evidence: str | None = None, event: str = "lost", **about: Any) -> None:
+               evidence: str | None = None, event: str = "lost", died: bool = False, outlived: bool = False,
+               **about: Any) -> None:
     """A row whose result will never come: sent again, on the evidence `retry`, where that is given (its batch is
-    idempotent), else lost, saying `why`."""
+    idempotent), else lost, saying `why`. `died`: a worker had it, and what ran it went away. That counts against the
+    row, which may be what ends its worker or its block each time: after MAX_LOST_RETRIES more tries it is lost too
+    (MAX_LOST_RETRIES_OUTLIVED once its block `outlived` it). The last of them goes out by itself (`Ledger.due`), so a
+    row that only stood beside such a one is not lost with it."""
+    led, tries = _led(app), dict[str, int]()
+    if died and retry is not None:
+        row = led.task(bid, index) or {}
+        n = int(row.get("lost_tries") or 0) + 1
+        tries = {"lost_tries": n,
+                 "last_try": int(n >= (MAX_LOST_RETRIES_OUTLIVED if outlived else MAX_LOST_RETRIES))}
+        if row.get("last_try"):
+            files = f"{row_engine.batch_dir(str(led.batch(bid)['results_dir']), bid)}/tasks/{index}/"
+            retry, event = None, "lost"
+            why = evidence = (f"it was sent to a worker {n} times and no try left an exit code, so it is not sent "
+                              f"again. Run it by itself, with more memory, and look at its files in {files}. The last "
+                              f"try: {why}")
     if retry is not None:
-        _led(app).settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=retry)
+        led.settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=retry, **tries)
     else:
-        _led(app).settle(bid, index, attempt, "lost", only_from=HOLDING, settled_by=f"evidence: {why}",
-                         evidence=why if evidence is None else evidence)
+        led.settle(bid, index, attempt, "lost", only_from=HOLDING, settled_by=f"evidence: {why}",
+                   evidence=why if evidence is None else evidence, **tries)
     ledger_session.event(bid, "batch.settle", index, attempt, event, **about)
 
 
@@ -2417,10 +2553,11 @@ def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent 
         q.backend.learn(app, q, sent, answer)
         why = answer.error or "its task ended with no result for it"
         again = bool(b.get("idempotent")) and _ended_state(b) == "backlog"
+        died = answer.error is None or answer.lost   # any other error says that the chunk ran nothing
         for idx, attempt in by:
             if (idx, attempt) not in done:
                 _no_answer(app, bid, idx, attempt, why[:390], retry=why if again else None, evidence=why[:400],
-                           campaign_id=q.id, why=why[:200])
+                           died=died, outlived=answer.outlived, campaign_id=q.id, why=why[:200])
         led.update_campaign(q.id, walls=json.dumps(walls[-WALLS_KEPT:]))
 
 
@@ -2442,13 +2579,14 @@ def _note_chunk_blocks(led: Ledger, camp: dict[str, Any], bid: str, answer: Answ
         led.update_campaign(camp["id"], **upd)
 
 
-def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, *, lost: bool) -> None:
+def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, *, lost: bool,
+                    outlived: bool) -> None:
     """The service said the row's task failed. `lost`: its word names a worker or a manager that died."""
     led = _led(app)
     if lost:
         b = led.batch(q.id)
         again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
-        _no_answer(app, q.id, index, attempt, text[:200], evidence=text[:1000],
+        _no_answer(app, q.id, index, attempt, text[:200], evidence=text[:1000], died=True, outlived=outlived,
                    retry=f"retry on evidence: {text[:300]}" if again else None, event="retry" if again else "lost")
         return
     led.settle(q.id, index, attempt, "failed", only_from=HOLDING, settled_by="result", tail=text[-4000:],
@@ -2464,7 +2602,7 @@ def _settle_row(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer,
         led.unsend(bid, index, attempt, state=_ended_state(led.batch(bid)))
         return
     if answer.error is not None:
-        _settle_failure(app, q, index, attempt, answer.error, lost=answer.lost)
+        _settle_failure(app, q, index, attempt, answer.error, lost=answer.lost, outlived=answer.outlived)
         return
     if answer.refused is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
         state = _ended_state(led.batch(bid))
@@ -2911,7 +3049,7 @@ def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
             ledger_session.event(q.id, "batch.unheld", row.idx, row.attempt, state, reason=v.why)
             continue
         _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if again else None,
-                   reason=v.why)
+                   died=True, reason=v.why)
         for sent in [x for x in q.sent.values() if row in x.rows]:
             _drop(app, q, sent)
     if v.pause is not None and led.batch(q.id)["state"] in PAUSABLE_STATES:

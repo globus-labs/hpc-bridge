@@ -90,6 +90,9 @@ class Queue:
     id: str
     backend: RowBackend
     sent: dict[str, Sent] = field(default_factory=dict)
+    # rows in flight on the record that the backend was never given: a pass a busy ledger cut off leaves them here, and
+    # the next one gives them back
+    unsent: set[RowRef] = field(default_factory=set)
     names: dict[str, set[str]] = field(default_factory=dict)   # batch id -> its rows' placeholder names
     groups: set[str] = field(default_factory=set)              # task groups on the record
     waiting: str | None = None                                 # why nothing is admitted now, for the answer
@@ -154,10 +157,10 @@ class Answer:
     `unstarted`: the rows it never started, which go back to the backlog unrun; `near_end`: since their block was too
     near its end for them. `refused`: it reached a block it was not sent to and ran nothing; `refusal_job`: that block's
     job, where it said one; `refusal_why`: why the block it was sent to is gone, where the refusal shows that. `error`:
-    the service's own word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a
-    task that is one row's command gave, as (exit code, stdout, stderr). `pause`: what the answer means for admission,
-    once its rows are settled. All a backend has to `learn` from it is in it, so an answer read twice, or beside
-    others, says the same."""
+    the service's own word that the task failed; `lost`: that word names a worker or manager that died, so its rows had
+    started; `outlived`: their block ran on after them. `shell`: what a task that is one row's command gave, as (exit
+    code, stdout, stderr). `pause`: what the answer means for admission, once its rows are settled. All a backend has to
+    `learn` from it is in it, so an answer read twice, or beside others, says the same."""
 
     key: str | None = None
     reports: list[TaskReport] = field(default_factory=list)
@@ -168,6 +171,7 @@ class Answer:
     refusal_why: str | None = None
     error: str | None = None
     lost: bool = False
+    outlived: bool = False
     shell: tuple[int | None, str, str] | None = None
     pause: Pause | None = None
 

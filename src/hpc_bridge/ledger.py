@@ -934,7 +934,9 @@ _TASK_FIELDS = ("rc", "tail", "stderr_tail", "stdout_path", "stdout_bytes", "tru
                 # the Anvil live test: its runnable-thread looks (F1), and whether it ran srun steps (F3)
                 "r_samples", "r_over", "srun",
                 # batch phase 3a: the chunk a campaign's row went out in
-                "chunk")
+                "chunk",
+                # the tries that started and died with no exit code, and whether the next one is the last
+                "lost_tries", "last_try")
 # Columns a ledger written by an earlier build may lack: added on open (a new ledger too: its tables are created as
 # the first build wrote them, then these are added).
 _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
@@ -973,7 +975,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                            ("sent_host", "text"), ("sent_pid", "integer"), ("sent_start", "text"),
                            # batch phase 3a: the chunk (one Globus task) a campaign's row went out in; its rows share
                            # its task id
-                           ("chunk", "text")],
+                           ("chunk", "text"),
+                           # how many tries of the row started and left no exit code, and whether it has one more
+                           # only (work_queue.MAX_LOST_RETRIES), which goes out by itself (`_due`)
+                           ("lost_tries", "integer default 0"), ("last_try", "integer default 0")],
                   # swarm phase 2: the agents whose yes covers the envelope (JSON; none: the implicit agent's)
                   "envelope": [("max_concurrent_blocks", "integer"), ("agents", "text"),
                                # the one spend system, step 4: "block" for the budget a compute block's own yes opened
@@ -1184,12 +1189,14 @@ class Ledger:
                   memory_mb: int | None = None, gpus: int | None = None, concurrency: int | None = None,
                   pin: bool = True, pilot: int = 0, sized: bool | None = None,
                   sizing_defaulted: Iterable[str] = (), env: dict[str, Any] | None = None,
-                  campaign_id: str | None = None, backend: str | None = None) -> str:
+                  campaign_id: str | None = None, backend: str | None = None,
+                  blocks_seen: Iterable[str] = ()) -> str:
         """`cores` / `memory_mb` / `gpus` / `concurrency` (batch row sizing): each row's size and the most at once;
         `sized` (default: any of them given) — the batch is admitted against the block's measured pool. `env` (block
         environments): the env every row runs in, recorded as given (None: none). `campaign_id` (batch phase 3a): the
         campaign whose pool runs its rows (recorded in the same insert: never a batch the session's block would
-        take). `backend`: what runs the rows of a batch outside a campaign (`backends.kind_of`)."""
+        take). `backend`: what runs the rows of a batch outside a campaign (`backends.kind_of`). `blocks_seen`: the
+        jobs of the blocks it is known to run on already (`add_block_seen` adds the later ones)."""
         at = time.time() if now is None else now
         if sized is None:
             sized = any(v is not None for v in (cores, memory_mb, gpus, concurrency)) or bool(pilot)
@@ -1197,13 +1204,13 @@ class Ledger:
             c.execute("insert into batch (id, created_at, facility, endpoint_id, session_id, uec_hash, command, "
                       "script_hash, task_walltime_s, results_dir, idempotent, capacity, state, owner_host, owner_pid, "
                       "owner_start, heartbeat, cores, memory_mb, gpus, concurrency, pin, pilot, sized, "
-                      "sizing_defaulted, env, campaign_id, backend) "
-                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "sizing_defaulted, env, campaign_id, backend, blocks_seen) "
+                      "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (batch_id, at, facility, endpoint_id, session_id, uec_hash, command, script_hash,
                        float(task_walltime_s), results_dir, int(bool(idempotent)), int(capacity), state, owner.host,
                        owner.pid, owner.started, at, cores, memory_mb, gpus, concurrency, int(bool(pin)),
                        int(pilot or 0), int(bool(sized)), json.dumps(list(sizing_defaulted)),
-                       json.dumps(env) if env else None, campaign_id, backend))
+                       json.dumps(env) if env else None, campaign_id, backend, json.dumps(list(blocks_seen))))
             c.executemany("insert into task (batch_id, idx, row_json, state) values (?,?,?,'backlog')",
                           [(batch_id, i, json.dumps(r)) for i, r in enumerate(rows)])
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
@@ -1605,8 +1612,7 @@ class Ledger:
             mine_use = use.pop(batch_id, [0, 0, 0])
             others = sum(holds.values())
             peers = self._peers(c, batch_id, b["endpoint_id"], uec_hash, owner, seen)
-            backlog = int(c.execute("select count(*) from task where batch_id = ? and state = 'backlog' and "
-                                    "(not_before is null or not_before <= ?)", (batch_id, at)).fetchone()[0])
+            backlog = self._due(c, at, batch_id=batch_id).get(batch_id, 0)
             waiting = [r for r in peers if _waiting(r, at)]
             rank = {str(r["id"]): (out.get(str(r["id"]), 0), float(r["last"] or 0.0), str(r["id"])) for r in waiting}
             measure = self._measure_of(c, b["endpoint_id"], uec_hash, block_job) if b["cores"] is not None else None
@@ -1682,7 +1688,7 @@ class Ledger:
             if len(rows) < take:
                 have = {r["idx"] for r in rows}
                 rows += [r for r in c.execute("select * from task where batch_id = ? and state = 'backlog' and "
-                                              "(not_before is null or not_before <= ?) order by idx limit ?",
+                                              "(not_before is null or not_before <= ?) order by last_try, idx limit ?",
                                               (batch_id, at, take + len(have)))
                          if r["idx"] not in have]
             got = Reserved([], holders=holds if refused else {})
@@ -1767,6 +1773,43 @@ class Ledger:
         for r in self._con.execute("select state, count(*) from task where batch_id = ? group by state", (batch_id,)):
             out[str(r[0])] = int(r[1])
         return out
+
+    @staticmethod
+    def _due(c: sqlite3.Connection, at: float, *, batch_id: str | None = None,
+             campaign_id: str | None = None) -> dict[str, int]:
+        """How many rows may go out now, by batch: of one batch, or of a campaign (its admitting batches, the oldest
+        first). A row on its last try goes after all the others and by itself, one at a time with nothing of the queue
+        beside it: what dies with it then died of nothing else."""
+        whose, arg = (("t.batch_id = ?", batch_id) if batch_id is not None else
+                      ("t.batch_id in (select id from batch where campaign_id = ?)", campaign_id))
+        rows, last, busy = dict[str, int](), list[str](), False
+        for bid, admits, state, last_try, n in c.execute(
+                "select t.batch_id, b.state = 'admitting', t.state, t.last_try, count(*) from task t "
+                f"join batch b on b.id = t.batch_id where {whose} and (t.state = 'in_flight' or (t.state = 'backlog' "
+                "and (t.not_before is null or t.not_before <= ?))) group by t.batch_id, t.state, t.last_try "
+                "order by b.created_at", (arg, at)):
+            if state == "in_flight":
+                if last_try:
+                    return {}
+                busy = True
+            elif campaign_id is not None and not admits:
+                continue
+            elif last_try:
+                last.append(str(bid))
+            else:
+                rows[str(bid)] = int(n)
+        return rows or ({last[0]: 1} if last and not busy else {})
+
+    def due(self, campaign_id: str) -> dict[str, int]:
+        """How many rows of each of the campaign's batches may go out now (`_due`)."""
+        return self._due(self._con, time.time(), campaign_id=campaign_id)
+
+    def fresh_tries(self, batch_id: str) -> None:
+        """The batch's rows that are not settled start their count of lost tries again."""
+        ended = ",".join(repr(s) for s in TERMINAL)
+        with self._tx(immediate=True) as c:
+            c.execute(f"update task set lost_tries = 0, last_try = 0 where batch_id = ? and state not in ({ended})",
+                      (batch_id,))
 
     def cancel_backlog(self, batch_id: str, *, now: float | None = None) -> int:
         at = time.time() if now is None else now
@@ -2411,7 +2454,8 @@ class Ledger:
                       now: float | None = None) -> list[TaskRow]:
         """THE admission point of a campaign: in ONE BEGIN IMMEDIATE transaction, check that the campaign is open and
         this session's, that its config was not retired (a stop, an abort), and that its window has a free task —
-        then move up to `n` backlog rows of `batch_id` to in_flight as one chunk, each with its next attempt."""
+        then move up to `n` backlog rows of `batch_id` that may go now (`_due`) to in_flight as one chunk, each with
+        its next attempt."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             camp = c.execute("select state, session, envelope_id from campaign where id = ?",
@@ -2426,9 +2470,10 @@ class Ledger:
                 raise RetiredConfig(f"the campaign's config {uec_hash} was retired")
             if self._chunks_out(c, campaign_id) >= max(1, int(window)):
                 return []
+            n = min(max(1, int(n)), self._due(c, at, campaign_id=campaign_id).get(batch_id, 0))
             rows = c.execute("select idx, row_json, attempt from task where batch_id = ? and state = 'backlog' and "
-                             "(not_before is null or not_before <= ?) order by idx limit ?",
-                             (batch_id, at, max(1, int(n)))).fetchall()
+                             "(not_before is null or not_before <= ?) order by last_try, idx limit ?",
+                             (batch_id, at, n)).fetchall()
             got: list[TaskRow] = []
             for r in rows:
                 att = int(r["attempt"] or 0) + 1

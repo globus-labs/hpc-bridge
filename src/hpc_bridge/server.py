@@ -1065,9 +1065,9 @@ async def run_batch(
     Spend: the same floor as ensure_endpoint_up — an unconfirmed block answers phase="needs_confirmation" with `block`
     (nothing recorded); confirm_spend=True confirms ONE block, as there. When the block ends (its walltime, a reap, a
     stop, a server restart) the batch pauses at needs_confirmation with a `reason`; resume it only after the user's yes
-    with run_batch(batch_id=…, confirm_spend=True). `idempotent=True` lets a row lost with its worker run again; it
-    also decides whether rows killed at the default memory (the block's share, not a size the user chose) run again
-    once the user resizes the batch — without it they stay failed.
+    with run_batch(batch_id=…, confirm_spend=True). `idempotent=True` lets a row lost with its worker run again
+    (3 times at most, then it is `lost`); it also decides whether rows killed at the default memory (the block's share,
+    not a size the user chose) run again once the user resizes the batch — without it they stay failed.
     `env` (as ensure_endpoint_up's; omitted: the session's env) is the batch's own: every row runs in it, the session's
     stays the session's, and no new block is asked for; a row whose env is gone from its node runs nothing and waits
     for its rebuild. A batch's env is fixed at its start: env= with batch_id= is refused.
