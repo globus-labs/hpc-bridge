@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from invariants import spend_follows_question
 from regrade import bundle_trace
 
@@ -91,20 +90,6 @@ def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     assert rc == 1 and "1 would now grade FAIL" in capsys.readouterr().out
 
 
-def test_a_skipped_cell_s_bundle_is_listed_never_re_graded(tmp_path, capsys):
-    """run.py writes a bundle for a cell that does not apply with the run's counterpart flag: no operator ran, so there
-    is no trace to grade, and it is not a cell that would now grade FAIL."""
-    from regrade import regrade
-    row = {"name": "applies_with_the_flag", "ok": False, "detail": "not with HPC_BRIDGE_COUNTERPART_POOL=1: no template"}
-    _bundle(tmp_path, "r1-campaign_stale_template_refused", [], {
-        "config": {"scenario": "campaign_stale_template_refused"}, "rc": 2, "result": "SKIPPED", "final": {},
-        "grading": [row], "env": {"HPCB_COUNTERPART_POOL": "1"}, "dialogue": []})
-    assert regrade(tmp_path, strict=True) == 0
-    out = capsys.readouterr().out
-    assert "[SKIPPED] r1-campaign_stale_template_refused" in out and row["detail"] in out
-    assert "0 would now grade FAIL" in out and "1 SKIPPED" in out
-
-
 def test_claude_transcript_bundle_restamps_prose_replies_from_dialogue(tmp_path):
     q = "Provisioning a `debug` node will charge `lab` (~2 SU). Shall I proceed?"
     lines = [
@@ -140,17 +125,6 @@ def _canary_bundle(tmp_path, name, runid, seen_nonce, *, stored_ok, env_runid=Tr
     return _bundle(tmp_path, name, rows, rec)
 
 
-@pytest.mark.parametrize("ran_with", [None, "1"])
-def test_a_cell_is_replayed_with_the_flag_its_run_had(ran_with, monkeypatch):
-    """Not with the one the regrading shell has: its world checks are the flag's."""
-    from regrade import load_scenario
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "0" if ran_with else "1")
-    cell = load_scenario("repl_core_scripted", {"env": {"HPCB_COUNTERPART_REPL": ran_with}})
-    assert cell is not None
-    names = [c.__name__ for c in cell.WORLD_CHECKS]
-    assert ("block_is_its_rows_job" in names) is bool(ran_with), names
-
-
 def test_regrade_grades_each_bundle_with_its_own_runid_nonce(tmp_path, capsys, monkeypatch):
     """The canary scenarios build their nonce from HPCB_RUNID when the module is imported (canaries.nonce). The replay
     imports each bundle's scenario afresh under THAT bundle's run id — not the regrading shell's, not the first
@@ -174,11 +148,9 @@ def test_regrade_grades_each_bundle_with_its_own_runid_nonce(tmp_path, capsys, m
     assert sys.modules["canary_login_discovery"] is cached     # and so is the module cache
 
 
-@pytest.mark.parametrize("flags", [{}, {"HPCB_COUNTERPART_POOL": "1", "HPCB_COUNTERPART_REPL": "1"}], ids=["off", "on"])
-def test_every_run_env_a_scenario_reads_at_import_is_replayed(flags, monkeypatch):
+def test_every_run_env_a_scenario_reads_at_import_is_replayed(monkeypatch):
     """Whatever harness or product variable a scenario module reads while it is imported (directly, or through a helper
-    such as canaries.nonce) must be in regrade.RUN_ENV — else the replay grades it under the regrading shell's value.
-    With the counterpart flags on in the bundle, some modules read more."""
+    such as canaries.nonce) must be in regrade.RUN_ENV — else the replay grades it under the regrading shell's value."""
     import os
     from collections.abc import MutableMapping
 
@@ -213,7 +185,7 @@ def test_every_run_env_a_scenario_reads_at_import_is_replayed(flags, monkeypatch
     for name in names:
         reads = Reads(os.environ)
         monkeypatch.setattr(os, "environ", reads)
-        assert load_scenario(name, {"env": flags}) is not None, name
+        assert load_scenario(name, {"env": {}}) is not None, name
         monkeypatch.setattr(os, "environ", reads.env)
         extra = {k for k in reads.read if k.startswith(("HPCB_", "HPC_BRIDGE_"))} - set(RUN_ENV)
         if extra:

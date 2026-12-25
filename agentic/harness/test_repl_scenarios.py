@@ -1,6 +1,5 @@
 """Hermetic: the scripted REPL cells (repl_core_scripted, repl_two_nodes_scripted) against a stand-in hpc-bridge that runs
-their own commands in a real bash, with the session's block a job of its own (HPCB_COUNTERPART_REPL=1) or a user
-endpoint's pilot, on Slurm and on PBS. A server right in every way passes every grader; one with a single thing wrong
+their own commands in a real bash, with the session's block a job of hpc-bridge's own, on Slurm and on PBS. A server right in every way passes every grader; one with a single thing wrong
 fails the grader that is for it."""
 from __future__ import annotations
 
@@ -39,8 +38,8 @@ _BIN = {
 class _Machine:
     """A server, its ledger and its scheduler. `wrong` names the one thing it does wrong."""
 
-    def __init__(self, tmp_path: Path, scheduler: str, own: bool, wrong: str = ""):
-        self.run, self.own, self.wrong = blocks._Run(tmp_path, scheduler, campaign=False), own, wrong
+    def __init__(self, tmp_path: Path, scheduler: str, wrong: str = ""):
+        self.run, self.wrong = blocks._Run(tmp_path, scheduler, campaign=False), wrong
         self.scheduler, self.dir, self.nodes, self.slow = scheduler, tmp_path, 1, {}
         self.job = self.run._native(101)
         self.rows: list[str] = []
@@ -58,9 +57,6 @@ class _Machine:
 
     def _submit(self, n: int = 1) -> None:
         at = self._now()
-        if not self.own:
-            self.run.job(100 + n, "parsl.block-0", "RUNNING", at, at, None, listed="RUNNING", nodes=self.nodes)
-            return
         row = {"native_id": None} if self.wrong == "unnamed" else {}
         if self.wrong == "row after the job":
             row["created_at"] = blocks.T0 + at + 9
@@ -152,15 +148,14 @@ class _Machine:
                         "status": self.status})
 
 
-def _play(name: str, scheduler: str, flag: bool, wrong: str, monkeypatch, tmp_path) -> dict[str, tuple[bool, str]]:
+def _play(name: str, scheduler: str, wrong: str, monkeypatch, tmp_path) -> dict[str, tuple[bool, str]]:
     """The cell's script against the stand-in, then its own graders: name -> (ok, detail)."""
     _stub_sdk(monkeypatch, tmp_path)
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "1" if flag else "0")
     monkeypatch.setattr(blocks, "T0", time.time() - 5)
     for mod, const, s in ((bc, "POLL_S", 0.01), (rc, "WATCH_S", 0.01), (rc, "NAMED_WAIT_S", 0.3), (rc, "SETTLE_S", 0.3)):
         monkeypatch.setattr(mod, const, s)
-    m = _Machine(tmp_path, scheduler, flag, wrong)
+    m = _Machine(tmp_path, scheduler, wrong)
     sys.modules.pop(name, None)                       # which world checks a cell has is decided at its import
     cell = importlib.import_module(name)
     res = _drive(cell.SCRIPT, m.server(), world=m.world)
@@ -171,15 +166,15 @@ def _play(name: str, scheduler: str, flag: bool, wrong: str, monkeypatch, tmp_pa
 
 CORE = "repl_core_scripted"
 TWO = "repl_two_nodes_scripted"
-_WHERE = [("slurm", True), ("slurm", False), ("pbs", True), ("pbs", False)]
+_WHERE = ("slurm", "pbs")
 
 
 @pytest.mark.parametrize("cell", [CORE, TWO])
-@pytest.mark.parametrize("scheduler,flag", _WHERE)
-def test_a_server_that_does_it_right_passes(cell, scheduler, flag, monkeypatch, tmp_path):
-    got = _play(cell, scheduler, flag, "", monkeypatch, tmp_path)
+@pytest.mark.parametrize("scheduler", _WHERE)
+def test_a_server_that_does_it_right_passes(cell, scheduler, monkeypatch, tmp_path):
+    got = _play(cell, scheduler, "", monkeypatch, tmp_path)
     assert all(ok for ok, _ in got.values()), got
-    assert ("world:block_is_its_rows_job" in got) is flag and ("world:block_billed_as_scheduler" in got) is flag
+    assert {"world:one_session_block", "world:block_is_its_rows_job", "world:block_billed_as_scheduler"} <= set(got)
 
 
 _CORE_WRONG = {
@@ -199,10 +194,9 @@ _OWN_WRONG = {
 }
 
 
-@pytest.mark.parametrize("flag", [True, False], ids=["own-job", "user-endpoint"])
 @pytest.mark.parametrize("wrong", _CORE_WRONG)
-def test_one_thing_wrong_fails_its_grader(wrong, flag, monkeypatch, tmp_path):
-    got = _play(CORE, "slurm", flag, wrong, monkeypatch, tmp_path)
+def test_one_thing_wrong_fails_its_grader(wrong, monkeypatch, tmp_path):
+    got = _play(CORE, "slurm", wrong, monkeypatch, tmp_path)
     mine, beside = _CORE_WRONG[wrong]
     failed = {name for name, (ok, _d) in got.items() if not ok}
     assert mine in failed and failed <= {mine, *beside}, got
@@ -211,12 +205,12 @@ def test_one_thing_wrong_fails_its_grader(wrong, flag, monkeypatch, tmp_path):
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
 @pytest.mark.parametrize("wrong", _OWN_WRONG)
 def test_a_block_of_our_own_that_is_not_its_rows_fails(wrong, scheduler, monkeypatch, tmp_path):
-    got = _play(CORE, scheduler, True, wrong, monkeypatch, tmp_path)
+    got = _play(CORE, scheduler, wrong, monkeypatch, tmp_path)
     assert {name for name, (ok, _d) in got.items() if not ok} == {_OWN_WRONG[wrong][0]}, got
 
 
 def test_a_bill_that_is_final_only_when_asked_for_is_asked_for(monkeypatch, tmp_path):
-    got = _play(CORE, "slurm", True, "figure on request", monkeypatch, tmp_path)
+    got = _play(CORE, "slurm", "figure on request", monkeypatch, tmp_path)
     assert all(ok for ok, _ in got.values()), got
 
 
@@ -240,11 +234,11 @@ def test_a_row_that_names_its_job_late_or_a_server_that_names_another_fails(line
     assert got.ok is (not why) and why in got.detail, got
 
 
-@pytest.mark.parametrize("scheduler,flag", _WHERE)
+@pytest.mark.parametrize("scheduler", _WHERE)
 @pytest.mark.parametrize("wrong,mine", [("second node", "commands_on_the_first_node"), ("one node", "both_nodes_reached"),
                                         ("one node's receipt", "receipt_for_two_nodes")])
-def test_a_two_node_block_that_is_not_one_fails(wrong, mine, scheduler, flag, monkeypatch, tmp_path):
-    got = _play(TWO, scheduler, flag, wrong, monkeypatch, tmp_path)
+def test_a_two_node_block_that_is_not_one_fails(wrong, mine, scheduler, monkeypatch, tmp_path):
+    got = _play(TWO, scheduler, wrong, monkeypatch, tmp_path)
     assert {name for name, (ok, _d) in got.items() if not ok} == {mine}, got
 
 
@@ -256,33 +250,37 @@ def test_a_block_the_scheduler_gave_one_node_fails(monkeypatch, tmp_path):
         submit(self, n)
 
     monkeypatch.setattr(_Machine, "_submit", one)
-    got = _play(TWO, "slurm", True, "", monkeypatch, tmp_path)
+    got = _play(TWO, "slurm", "", monkeypatch, tmp_path)
     assert not got["world:one_session_block"][0] and "1 node" in got["world:one_session_block"][1], got
 
 
-@pytest.mark.parametrize("flag", ["1", "0"])
-def test_a_scheduler_that_cannot_be_read_is_unverifiable(flag, monkeypatch, tmp_path):
+def test_a_scheduler_that_cannot_be_read_is_unverifiable(monkeypatch, tmp_path):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", flag)
     ctx = blocks._Ctx(blocks._world_trace(), "HPCB_SCHED none\nHPCB_RC=127\n")
     got = asyncio.run(rc.one_session_block(ctx))
     assert not got.ok and "UNVERIFIABLE" in got.detail, got
 
 
 def test_an_earlier_runs_jobs_are_not_this_ones(monkeypatch, tmp_path):
-    """The cluster outlives a cell: only a job submitted since this run's first call is its block — and with no such
-    call there is no telling, which is never a pass."""
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "0")
+    """The cluster outlives a cell: only a job submitted since this run's first call is its block. A chain's trace has
+    no such time (each phase's stamps start again): there the run begins at its ledger's first row, and a job after it
+    that no row knows is as wrong as in any run."""
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
     run = blocks._Run(tmp_path, "slurm", campaign=False)
-    run.job(90, "parsl.block-0", submit=-500, start=-480, end=-300)
-    run.job(91, "parsl.block-0", submit=30, start=35, end=200)
-    run.job(92, "hpcb-job-0000000000ff", submit=-500, start=-480, end=-300)
+    run.job(90, "hpcb-job-0000000000fe", submit=-500, start=-480, end=-300)
+    run.session_block(1)
     run.job(93, "somebody-else", submit=30, start=35, end=200)
     trace = blocks._world_trace()
     got = asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says())))
-    assert got.ok and "91" in got.detail and "90" not in got.detail, got
+    assert got.ok and "101" in got.detail and "90" not in got.detail, got
     trace.t0 = None
-    assert not asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says()))).ok
+    got = asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says())))
+    assert got.ok and "101" in got.detail and "90" not in got.detail, got
+    for stray in ("hpcb-job-0000000000fd", "parsl.GlobusComputeEngine-0.block-0"):
+        run.job(94, stray, submit=40, start=45, end=200)
+        got = asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says())))
+        assert not got.ok and "94" in got.detail and "90" not in got.detail, (stray, got)
+        run.jobs.pop()
 
 
 def test_the_long_output_is_over_the_node_programs_tail_and_under_the_tools_own_limit():

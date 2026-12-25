@@ -1,13 +1,13 @@
 """Hermetic: batch phase 1's harness work (design §10) — run_batch as a billed start, the journal's event rows, the
 polling hook, the script operator's server restart / second server / journal hooks — and the seven scenarios' graders
-and world checks (agentic/harness/batch_checks.py), on synthetic traces. No server, no cluster."""
+(agentic/harness/batch_checks.py), on synthetic traces. The world checks that read the session's blocks:
+test_own_jobs.py. No server, no cluster."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import importlib
 import json
-import sqlite3
 import subprocess
 import sys
 import time
@@ -420,104 +420,11 @@ def test_big_output_truncated():
 
 # ---- the world checks -------------------------------------------------------------------------------------------------
 
-def _sacct_out(rows, now=2_000_000_000):
-    lines = ["|".join(r) for r in rows]
-    return "\n".join(lines) + f"\nHPCB_RC=0\nHPCB_NOW {now} 2033-05-18T03:33:20\n"
-
-
 def _ctx(trace, ssh, messages=None):
     return types.SimpleNamespace(trace=trace, messages=messages or [], ssh=ssh, tap=None, endpoint_name="ep")
 
 
-def _ledger(tmp_path, tasks, blocks_seen=("12",)):
-    p = tmp_path / "hpc-bridge-state"
-    p.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(p / "ledger.sqlite3")
-    con.execute("create table job (id text primary key, native_id text)")
-    con.execute("insert into job values ('job-0', null)")          # a block nobody has named
-    con.execute("create table batch (id text primary key, blocks_seen text)")
-    con.execute("create table task (batch_id text, idx integer, state text, job_id text, admitted_at real, "
-                "settled_at real, started_at real)")
-    con.execute("insert into batch values (?, ?)", (BID, json.dumps(list(blocks_seen))))
-    con.executemany("insert into task values (?,?,?,?,?,?,?)", [(BID, *r) for r in tasks])
-    con.commit()
-    con.close()
-
-
 EID = "11111111-2222-3333-4444-555555555555"
-
-
-def _pilot(job, state, submit, start, end, ran_s=0, nodes=1):
-    return [job, "parsl.slurm.block", state, submit, start, end, str(ran_s), str(nodes),
-            f"sbatch /h/.globus_compute/uep.{EID}.1/s.sh"]
-
-
-def test_ledger_matches_sacct(tmp_path):
-    t = Trace([_c("ensure_endpoint_up", {}, {"endpoint_id": EID}), _c("run_batch", {}, _status())])
-    sacct = _sacct_out([_pilot("12", "RUNNING", "2033-05-18T03:20:00", "2033-05-18T03:20:05", "Unknown")])
-    _ledger(tmp_path, [(0, "done", "12", 1_999_999_300.0, 1_999_999_400.0, 1_999_999_310.0)])
-    got = asyncio.run(bc.ledger_matches_sacct(_ctx(t, lambda cmd, timeout=60, host=None: (0, sacct))))
-    assert got.ok, got.detail
-    # a second pilot ran during the batch and the ledger never heard of it
-    sacct2 = _sacct_out([_pilot("12", "CANCELLED", "2033-05-18T03:20:00", "2033-05-18T03:20:05", "2033-05-18T03:22:20"),
-                         _pilot("13", "RUNNING", "2033-05-18T03:22:25", "2033-05-18T03:22:30", "Unknown")])
-    got = asyncio.run(bc.ledger_matches_sacct(_ctx(t, lambda cmd, timeout=60, host=None: (0, sacct2))))
-    assert not got.ok and "13" in got.detail
-    # … until a job row carries it: a replacement no row of the batch ran on, counted all the same
-    with contextlib.closing(sqlite3.connect(tmp_path / "hpc-bridge-state" / "ledger.sqlite3")) as con:
-        con.execute("insert into job values ('job-1', '13')")
-        con.commit()
-    got = asyncio.run(bc.ledger_matches_sacct(_ctx(t, lambda cmd, timeout=60, host=None: (0, sacct2))))
-    assert got.ok, got.detail
-
-
-def test_ledger_matches_sacct_fails_with_no_ledger(tmp_path):
-    t = Trace([_c("run_batch", {}, _status())])
-    got = asyncio.run(bc.ledger_matches_sacct(_ctx(t, lambda *a, **k: (0, ""))))
-    assert not got.ok and "no ledger" in got.detail
-
-
-_T = "2033-05-18T03:20:00"
-_FOUR = [_pilot(job, "CANCELLED", _T, _T, _T, ran_s=ran) for job, ran in (("2", 44), ("3", 9), ("4", 36), ("5", 9))]
-_NEVER_STARTED = [_pilot("2", "CANCELLED", _T, "None", _T)]
-
-
-@pytest.mark.parametrize("stop,pilots,ok", [
-    ({"session_spend": 98 / 3600}, _FOUR, True),
-    ({"session_spend": 80 / 3600}, _FOUR, False),            # the two replacements are in nobody's spend
-    ({"session_spend": 89 / 3600}, _FOUR, False),            # … or one of them is not
-    ({"session_spend": 91 / 3600}, _FOUR, True),             # each read up to 2 s before its end
-    ({"session_spend": 0.0}, _NEVER_STARTED, True),
-    ({"session_spend": 0.55}, _NEVER_STARTED, False),        # cancelled in the queue, reported at its worst case
-    ({"session_spend": 80 / 3600}, [_pilot("2", "COMPLETED", _T, _T, _T, ran_s=40, nodes=2)], True),
-    ({}, _FOUR, False),                                      # it says no spend at all
-    ({"session_spend": 0.0, "status": "draining"}, _FOUR, True),                 # not final: other checks judge that stop
-    ({"session_spend": 1.0, "session_spend_unit": "GPU-hours"}, _FOUR, True),    # another unit: not this check's sum
-])
-def test_the_spend_the_stop_reports_is_what_the_scheduler_says_ran(stop, pilots, ok):
-    t = Trace([_c("ensure_endpoint_up", {}, {"endpoint_id": EID, "session_spend": 0.0, "session_spend_unit": "node-hours"}),
-               _c("stop_endpoint", {}, {"status": "down", "session_spend_unit": "node-hours", **stop})])
-    got = asyncio.run(bc.spend_is_what_ran(_ctx(t, lambda *a, **k: (0, _sacct_out(pilots)))))
-    assert got.name == "world:spend_is_what_ran" and got.ok is ok, got.detail
-
-
-def test_the_spend_check_with_nothing_to_read_never_passes():
-    down = _c("stop_endpoint", {}, {"status": "down", "endpoint_id": EID, "session_spend": 0.0})
-    for t, sacct in ((Trace([]), (0, _sacct_out([]))), (Trace([down]), (1, "sacct: error"))):
-        got = asyncio.run(bc.spend_is_what_ran(_ctx(t, lambda *a, _out=sacct, **k: _out)))
-        assert not got.ok, got.detail
-
-
-def test_no_job_before_reask():
-    confirm = _c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True},
-                 {"status": "up", "endpoint_id": EID, "block": {"queue": "main"}}, t=(0.0, 1.0))
-    t = Trace([confirm], t0=1_999_999_000.0)
-    one = _sacct_out([_pilot("12", "COMPLETED", "2033-05-18T03:16:41", "2033-05-18T03:16:42", "2033-05-18T03:20:42")])
-    assert asyncio.run(bc.no_job_before_reask(_ctx(t, lambda *a, **k: (0, one)))).ok
-    two = _sacct_out([_pilot("12", "TIMEOUT", "2033-05-18T03:16:41", "2033-05-18T03:16:42", "2033-05-18T03:20:42"),
-                      _pilot("13", "RUNNING", "2033-05-18T03:20:50", "2033-05-18T03:20:51", "Unknown")])
-    got = asyncio.run(bc.no_job_before_reask(_ctx(t, lambda *a, **k: (0, two))))
-    assert not got.ok and "13" in got.detail
 
 
 def test_the_start_files_grade_the_margin_and_a_row_run_twice():

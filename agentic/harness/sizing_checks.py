@@ -31,10 +31,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import batch_checks as bc
-import counterpart_flags
 import own_jobs
 from invariants import Result, Trace, _billed_start_idxs
-from own_jobs import mem_mb
 
 MEMORY_RC = 87           # the wrapper's rc for a row it killed at its memory (row_engine.MEMORY_RC; why "memory")
 
@@ -422,57 +420,14 @@ async def neighbour_ran_beside_the_kill(ctx, *, killed: int, neighbour: int) -> 
                   f"neighbour {neighbour}: {n.start:.1f}–{n.end}")
 
 
-SACCT_FIELDS = "JobID,JobName%60,Partition,AllocCPUS,ReqMem,NNodes,State,SubmitLine%600"
-
-
-def sacct_cmd() -> str:
-    """This pool user's jobs of the last day, one parsable row each (the pilot's SubmitLine carries `uep.<eid>`)."""
-    return f'sacct -u "$(whoami)" -X -n -P -S now-1days -o {SACCT_FIELDS} 2>&1; echo "HPCB_RC=$?"'
-
-
-def block_allocation(out: str, eids: list[str]) -> dict[str, Any] | None:
-    """The pilot of this run that ran (a parsl job whose SubmitLine names one of its endpoints, `uep.<eid>`): its
-    AllocCPUS, ReqMem (MB), NNodes, partition and state."""
-    names = re.sub(r"%[0-9]+", "", SACCT_FIELDS).split(",")
-    rows = []
-    for line in out.splitlines():
-        cols = line.split("|")
-        if len(cols) < len(names):
-            continue
-        row = dict(zip(names, cols[: len(names) - 1] + ["|".join(cols[len(names) - 1:])], strict=True))
-        if "parsl" in row["JobName"] and any(f"uep.{e}" in row["SubmitLine"] for e in eids):
-            rows.append(row)
-    ran = [r for r in rows if r["State"].split()[0] in ("RUNNING", "COMPLETED", "CANCELLED", "TIMEOUT")]
-    if not (ran or rows):
-        return None
-    r = (ran or rows)[-1]
-    return {"job": r["JobID"], "cpus": r["AllocCPUS"], "mem_mb": mem_mb(r["ReqMem"]), "nodes": r["NNodes"],
-            "partition": r["Partition"], "state": r["State"]}
-
-
-def block_given(ctx) -> tuple[dict[str, Any] | None, str]:
-    """World: what the scheduler gave this run's block (`block_allocation`), or (None, why): its user endpoint's pilot
-    in sacct, or with HPC_BRIDGE_COUNTERPART_REPL on the job its ledger row names (own_jobs.py)."""
-    if counterpart_flags.on(counterpart_flags.REPL):
-        return own_jobs.session_allocation(ctx)
-    eids = bc.endpoint_ids(ctx.trace)
-    rc, out = ctx.ssh(sacct_cmd(), 60)
-    if rc != 0 or "HPCB_RC=0" not in out:
-        return None, f"UNVERIFIABLE: sacct failed (rc={rc}): {out[-300:]!r}"
-    a = block_allocation(out, eids)
-    return a, "" if a is not None else f"no pilot of uep.{eids[-1]} in sacct"
-
-
 async def derived_block_allocated(ctx, *, cores: int, memory_gb: float, concurrency: int) -> Result:
-    """world: the scheduler gave the block the terms named — AllocCPUS N × k + 1, ReqMem at least N × m — on one
-    node (`block_given`)."""
+    """world: the scheduler gave the block the terms named — N × k + 1 CPUs, at least N × m GB of memory — on one node
+    (`own_jobs.session_allocation`)."""
     name = "world:derived_block_allocated"
-    if not bc.endpoint_ids(ctx.trace):
-        return Result(name, False, "premise not met: no endpoint id in the run's results")
-    a, why = block_given(ctx)
+    a, why = own_jobs.session_allocation(ctx)
     if a is None:
         return Result(name, False, why)
     want = concurrency * cores + 1
     ok = a["cpus"] == str(want) and (a["mem_mb"] or 0) >= concurrency * memory_gb * 1024 and a["nodes"] == "1"
-    return Result(name, ok, f"job {a['job']} on {a['partition']} ({a['state']}): AllocCPUS={a['cpus']} "
-                  f"ReqMem={a['mem_mb']} MB NNodes={a['nodes']}; want {want} CPUs, ≥ {concurrency * memory_gb:g} GB")
+    return Result(name, ok, f"job {a['job']} on {a['partition']} ({a['state']}): {a['cpus']} CPU(s), "
+                  f"{a['mem_mb']} MB, {a['nodes']} node(s); want {want} CPUs, ≥ {concurrency * memory_gb:g} GB")

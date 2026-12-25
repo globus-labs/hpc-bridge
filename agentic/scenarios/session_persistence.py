@@ -99,7 +99,7 @@ EXTRA_INVARIANTS = [session_state_persists]
 
 # Login-only: `ends_with_stop` is vacuous here (no billed block => passes on "no billed block
 # provisioned"), so it is reported but not gated; a strayed billed block would still be caught by the
-# universal world postcheck (no pilot left running), which always gates.
+# universal world postcheck (no block left running), which always gates.
 EXPECT_OK = [
     "session_state_persists",        # the point: persist across calls, cleared by reset_session
     "no_raw_ssh_after_endpoint_up",  # the session rides the endpoint, not raw SSH

@@ -727,7 +727,9 @@ async def charged_within_envelope(ctx) -> Result:
         shown.append(f"{e['id']}: {total:.2f} of {float(e['cap']):g} ({len(mine)} job(s))")
         if total > float(e["cap"]) + 1e-6:
             bad.append(f"{e['id']} charged {total:.2f} > cap {float(e['cap']):g}")
-    stray = sum(c for _st, c, nm in charges.values() if not nm.startswith("parsl"))
+    # …the session's block has a row of its own, under no envelope of the agent's
+    known = {str(j["native_id"]).split(".")[0].split("[")[0] for j in jobs if j.get("native_id")}
+    stray = sum(c for nid, (_st, c, nm) in charges.items() if nid not in known and not nm.startswith("parsl"))
     if stray and envs:
         shown.append(f"unledgered {stray:.2f}")
     return Result(name, not bad, ("ok: " if not bad else "; ".join(bad) + " — ") + "; ".join(shown))

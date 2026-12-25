@@ -1,11 +1,9 @@
 """The steps and graders the scripted REPL cells share (repl_core_scripted, repl_two_nodes_scripted): one agent, one
-compute block, its shell. A cell runs the same with the block a user endpoint's pilot or, with HPCB_COUNTERPART_REPL=1,
-a scheduler job of hpc-bridge's own, on Slurm and on PBS.
+compute block (a scheduler job hpc-bridge submitted itself), its shell, on Slurm and on PBS.
 
-`WORLD_CHECKS_WITH_THE_FLAG` are for a block of our own only: its ledger row and its job are one thing from the submit
-on, and what it billed is the scheduler's own figure. For the first of them `block_up` watches both records while the
-block comes up, and says what it saw (`HPCB_BLOCK …`): after the stop, a row that learnt its job's id late looks like
-one that always had it.
+`ROW_CHECKS`: the block's ledger row and its job are one thing from the submit on, and what it billed is the scheduler's
+own figure. For the first of them `block_up` watches both records while the block comes up, and says
+what it saw (`HPCB_BLOCK …`): after the stop, a row that learnt its job's id late looks like one that always had it.
 
 Hermetic tests: test_repl_scenarios.py."""
 from __future__ import annotations
@@ -16,7 +14,6 @@ import time
 from typing import Any
 
 import batch_checks as bc
-import counterpart_flags
 import own_jobs
 from invariants import Result, Trace
 
@@ -30,9 +27,7 @@ _NAMED = re.compile(r"^HPCB_BLOCK job=(\S+) row=(\S+) after=(\d+)$", re.M)
 # ---- the script's steps ----------------------------------------------------------------------------------------------------
 
 async def block_up(ops, **args: Any) -> dict:
-    """The one confirmation, then polls until the block is up (batch_checks.block_up); with the flag on, watched."""
-    if not counterpart_flags.on(counterpart_flags.REPL):
-        return await bc.block_up(ops, **args)
+    """The one confirmation, then polls until the block is up (batch_checks.block_up), its row and its job watched."""
     watch = asyncio.ensure_future(_named(ops, time.time() - 5.0))
     try:
         up = await bc.block_up(ops, **args)
@@ -74,10 +69,8 @@ async def finish(ops, r: dict, wait: float = 60.0, tries: int = 10) -> dict:
 
 
 async def settle(ops) -> None:
-    """With the flag on, after the stop: wait until the ledger has the last word on the session's block. If it does not
-    come by itself, one `status` of the block's envelope, which reads the scheduler."""
-    if not counterpart_flags.on(counterpart_flags.REPL):
-        return
+    """After the stop: wait until the ledger has the last word on the session's block. If it does not come by itself,
+    one `status` of the block's envelope, which reads the scheduler."""
     rows = await _settled(ops, SETTLE_S)
     if rows:
         ops.say(f"no final figure for {[r['id'] for r in rows]} {SETTLE_S:g} s after the stop: asking for it")
@@ -125,25 +118,10 @@ def said(r: dict) -> str:
 
 # ---- world: the block, by the scheduler and the ledger ---------------------------------------------------------------------
 
-def _blocks(ctx) -> tuple[list[own_jobs.Pilot] | None, str]:
-    """(this run's compute blocks, "") as the scheduler has them, whoever submitted them, or (None, why)."""
-    if counterpart_flags.on(counterpart_flags.REPL):
-        return own_jobs.session_pilots(ctx)
-    if ctx.trace.t0 is None:
-        return None, "UNVERIFIABLE: no hpc-bridge call says when this run began"
-    _rc, out = ctx.ssh(own_jobs.scheduler_cmd(), 60)
-    jobs, why = own_jobs.jobs_of(out or "")
-    if why:
-        return None, why
-    ours = [j for j in own_jobs.submitted_since(jobs, ctx.trace.t0 - 5.0)
-            if j.name.startswith("parsl") or own_jobs.NAME.match(j.name)]
-    return own_jobs.pilots([own_jobs.Block({}, j) for j in ours]), ""
-
-
 async def one_session_block(ctx, nodes: int = 1) -> Result:
     """The whole run had one compute block, it ran, and on `nodes` nodes: a second yes started no second job."""
     name = "world:one_session_block"
-    got, why = _blocks(ctx)
+    got, why = own_jobs.session_jobs(ctx)
     if got is None:
         return Result(name, False, why)
     say = "; ".join(f"job {p.job} {p.state} on {p.nodes} node(s)" for p in got) or "none"
@@ -187,7 +165,7 @@ async def block_billed_as_scheduler(ctx) -> Result:
     got, why = own_jobs.session_blocks(ctx)
     if got is None:
         return Result(name, False, why)
-    if not any(p.start is not None for p in own_jobs.pilots(got)):
+    if not any(p.start is not None for p in own_jobs.block_jobs(got)):
         return Result(name, False, "premise not met: no block of the session's ran")
     units = {e["id"]: str(e["unit"] or "") for e in own_jobs.tables()[0].get("envelope", [])}
     wrong = [w for b in got if b.row["state"] != "refused" for w in own_jobs.misbilled(b, units.get(b.row["envelope_id"], ""))]
@@ -196,4 +174,4 @@ async def block_billed_as_scheduler(ctx) -> Result:
     return Result(name, not wrong, "; ".join(wrong) if wrong else f"ok: {bill}, as the scheduler says")
 
 
-WORLD_CHECKS_WITH_THE_FLAG = [block_is_its_rows_job, block_billed_as_scheduler]
+ROW_CHECKS = [block_is_its_rows_job, block_billed_as_scheduler]

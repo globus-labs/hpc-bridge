@@ -1,7 +1,7 @@
 # `pbs` = an OpenPBS cluster (the ALCF Polaris/Aurora scheduler family): pbs_server + two moms + a login node, on its
 # own image (Dockerfile.pbs; OpenPBS built from source for arm64) and compose stack (docker-compose.pbs.yml — a profile
-# may name its base compose file). The plugin's PBS path — `qstat -Q` discovery, PBSProProvider blocks
-# (`#PBS -l select=N:ncpus=M`, `-q`, `-A`), `qstat -x -f -F json` polling, the `qstat -f` pilot probe, `qdel` release —
+# may name its base compose file). The plugin's PBS path — `qstat -Q` discovery, blocks and jobs
+# (`#PBS -l select=N:ncpus=M`, `-q`, `-A`), `qstat -x -f -F json` polling, `qdel` release —
 # had only ever run against Aurora (blocked on allocation): here it runs end to end. Queues: `workq` (default, 2 days)
 # and `debug` (30-min cap); no allocation enforcement (`-A` accepted); nodes report ncpus=4.
 name = "pbs"

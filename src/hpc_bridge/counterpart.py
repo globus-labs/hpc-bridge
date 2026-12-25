@@ -1671,7 +1671,7 @@ def parse_steward_args(argv: list[str]) -> dict[str, Any]:
     p.add_argument("--payload", action="store_true")         # there is a payload exit to watch (job.sh's)
     p.add_argument("--t0", type=_lenient_time)               # the job script's start, for the timings
     p.add_argument("--hb-s", type=_positive, default=HB_S)
-    # a facility endpoint's block (hpc_bridge.stewards.snippet, wait=True): the credential comes by a task on the block
+    # a facility endpoint's block (hpc_bridge.stewards.snippet): the credential comes by a task on the block
     # itself, after its worker started — given, it registers only with a credential whose expiry is stated beside it,
     # and waits for one (step 6: until its job ends — `wait_newer_credential`; the value, its walltime, is kept so the
     # config sent stays the same across builds)

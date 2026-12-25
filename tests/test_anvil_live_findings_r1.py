@@ -38,6 +38,7 @@ async def _restarted(tmp_path, *, size_owed: bool):
     return later(w, _sized_app()), bid
 
 
+@pytest.mark.slow
 async def test_r1_3_a_new_size_and_the_yes_in_one_call_never_start_an_unquoted_block(tmp_path):
     """The reviewer's run: resized to 8 CPUs × 8 at once with confirm_spend=True after a restart, a 65-CPU, 34 GB block
     started that no answer had quoted. Now the call quotes it (needs_confirmation, `derived_from`), and the next yes

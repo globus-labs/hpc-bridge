@@ -1,8 +1,8 @@
 """A block that asks for a SLICE of a node gets exactly that slice from the scheduler — resource requests (2026-10-24;
 vault `Planned/Resource requests.md`). Fake cluster, `slices` profile; scripted (no model).
 
-The live case: on Anvil a bring-your-own block on the per-core `shared` partition asked parsl's default exclusive node,
-queued for more than a day and would have billed all 128 cores. Here the `slices` profile puts a per-core partition
+The live case: on Anvil a bring-your-own block on the per-core `shared` partition asked an exclusive node, queued for
+more than a day and would have billed all 128 cores. Here the `slices` profile puts a per-core partition
 (`shared`: select/cons_tres, CR_Core_Memory, DefMemPerCPU) beside a whole-node one (`whole`: OverSubscribe=EXCLUSIVE),
 on the default cluster's two 4-CPU nodes.
 
@@ -16,14 +16,15 @@ The SCRIPT
 3. asks for 2 cores and 2 GB on `shared`, confirming in the same call: the receipt names that slice;
 4. waits for the block, runs a command reading what Slurm gave the job (SLURM_CPUS_PER_TASK, SLURM_MEM_PER_NODE,
    SLURM_JOB_NUM_NODES), and stops the endpoint.
-The world check `slice_allocated` reads the pilot's own sacct row (AllocCPUS / ReqMem / NNodes / Partition), found by
-this endpoint's `uep.<eid>` marker in its SubmitLine: 2 CPUs, 2 GB, 1 node on `shared` — not a whole node.
+The world check `slice_allocated` reads what the scheduler gave the block's job (own_jobs.session_allocation: its sacct
+row, found by the ledger's row): 2 CPUs, 2 GB, 1 node on `shared` — not a whole node.
 """
 from __future__ import annotations
 
 import re
 import time
 
+import own_jobs
 from invariants import Result, ToolCall, Trace
 
 OPERATORS = ("script",)        # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
@@ -51,7 +52,6 @@ UP_WAIT_S = 300.0
 POLL_S = 10.0
 STOP_RETRIES = 3
 _ALLOC = re.compile(r"HPCB_ALLOC cpus=(\S*) mem=(\S*) nodes=(\S*) job=(\S*)")
-_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 ALLOC_CMD = ('echo "HPCB_ALLOC cpus=${SLURM_CPUS_PER_TASK:-} mem=${SLURM_MEM_PER_NODE:-} '
              'nodes=${SLURM_JOB_NUM_NODES:-} job=${SLURM_JOB_ID:-}"')
@@ -186,64 +186,18 @@ def slice_seen_by_the_job(t: Trace) -> Result:
     return Result("slice_seen_by_the_job", False, "no run_shell result carries the allocation line")
 
 
-def endpoint_ids(t: Trace) -> list[str]:
-    out: list[str] = []
-    for c in t.calls:
-        eid = str((c.result or {}).get("endpoint_id") or "")
-        if _UUID.fullmatch(eid) and eid not in out:
-            out.append(eid)
-    return out
-
-
-SACCT_FIELDS = "JobID,JobName%60,Partition,AllocCPUS,ReqMem,NNodes,NodeList,State,SubmitLine%600"
-
-
-def sacct_cmd() -> str:
-    """This pool user's jobs of the last day, one parsable row each (the pilot's SubmitLine carries `uep.<eid>`)."""
-    return f'sacct -u "$(whoami)" -X -n -P -S now-1days -o {SACCT_FIELDS} 2>&1; echo "HPCB_RC=$?"'
-
-
-def _mem_mb(req: str) -> float | None:
-    m = re.match(r"^\s*(\d+(?:\.\d+)?)([KMGT]?)", req or "", re.I)
-    if not m:
-        return None
-    return float(m.group(1)) * {"": 1, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}[m.group(2).upper()]
-
-
-def pilot_rows(out: str, eids: list[str]) -> list[dict[str, str]]:
-    """The sacct rows of this run's pilots: a parsl job whose SubmitLine names one of its endpoints (`uep.<eid>`)."""
-    names = re.sub(r"%[0-9]+", "", SACCT_FIELDS).split(",")
-    rows = []
-    for line in out.splitlines():
-        cols = line.split("|")
-        if len(cols) < len(names):
-            continue
-        row = dict(zip(names, cols[: len(names) - 1] + ["|".join(cols[len(names) - 1:])], strict=True))
-        if "parsl" in row["JobName"] and any(f"uep.{e}" in row["SubmitLine"] for e in eids):
-            rows.append(row)
-    return rows
-
-
 async def slice_allocated(ctx) -> Result:
-    """world: the pilot of this run that RAN got exactly the slice — AllocCPUS 2, ReqMem 2 GB, 1 node, on `shared` —
-    from the scheduler's own accounting, read as the pool user before the teardown."""
-    eids = endpoint_ids(ctx.trace)
-    if not eids:
-        return Result("world:slice_allocated", False, "premise not met: no endpoint id in the run's results")
-    rc, out = ctx.ssh(sacct_cmd(), 60)
-    if rc != 0 or "HPCB_RC=0" not in out:
-        return Result("world:slice_allocated", False, f"UNVERIFIABLE: sacct over the world channel failed (rc={rc}): "
-                      f"{out[-300:]!r}")
-    rows = [r for r in pilot_rows(out, eids) if r["Partition"] == PER_CORE]
-    if not rows:
-        return Result("world:slice_allocated", False, f"no pilot of uep.{eids[-1]} on {PER_CORE!r} in sacct: {out[-300:]!r}")
-    ran = [r for r in rows if r["State"].split()[0] in ("RUNNING", "COMPLETED", "CANCELLED", "TIMEOUT")]
-    r = (ran or rows)[-1]
-    got = (r["AllocCPUS"], _mem_mb(r["ReqMem"]), r["NNodes"])
-    ok = got == (str(WANT_CORES), float(WANT_GB * 1024), "1")
-    detail = (f"job {r['JobID']} on {r['Partition']} ({r['State']}): AllocCPUS={r['AllocCPUS']} ReqMem={r['ReqMem']} "
-              f"NNodes={r['NNodes']} NodeList={r['NodeList']}")
-    return Result("world:slice_allocated", ok, ("ok: " if ok else "not the slice asked for: ") + detail)
+    """world: the block's job got exactly the slice — 2 CPUs, 2 GB, 1 node, on `shared` — from the scheduler's own
+    accounting, read as the pool user before the teardown."""
+    name = "world:slice_allocated"
+    got, why = own_jobs.session_allocation(ctx)
+    if got is None:
+        return Result(name, False, why)
+    ok = ((got["cpus"], got["mem_mb"], got["nodes"], got["partition"])
+          == (str(WANT_CORES), WANT_GB * 1024, "1", PER_CORE))
+    return Result(name, ok, ("ok: " if ok else "not the slice asked for: ") + f"job {got['job']} on "
+                  f"{got['partition']} ({got['state']}): {got['cpus']} CPU(s), {got['mem_mb']} MB, {got['nodes']} "
+                  "node(s)")
 
 
 WORLD_CHECKS = [slice_allocated]

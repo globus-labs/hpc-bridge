@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import pytest
 
+from tests.support import node_block
 from tests.swarm_world import pbs_world
 from tests.test_swarm_phase2 import COORD, W1, _fake_globus
 from tests.test_swarm_phase3 import SHARED, _as, _assign, _on, _running
@@ -47,7 +48,6 @@ def _swarm_qsubs(w) -> list:
 
 async def test_on_a_network_filesystem_the_single_agents_stop_and_bring_up_still_answer(tmp_path, monkeypatch):
     from hpc_bridge import ledger, server
-    from tests.support import node_block
 
     node_block.quick(monkeypatch, tmp_path)                   # signed in to the exchange, as a node job needs
     w = pbs_world(tmp_path)

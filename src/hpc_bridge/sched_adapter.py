@@ -12,7 +12,7 @@ A leaf: it imports nothing of hpc_bridge at import time (the meter's command and
 strict leaves (`uep_template`, `resources`) can read it too.
 
 Not here: `counterpart.py`'s own scancel / qdel — it is uploaded to the nodes and runs where hpc_bridge cannot be
-imported — and the scheduler-specific UEP templates (`facility.remote`), which hold Parsl's provider configuration.
+imported.
 """
 from __future__ import annotations
 

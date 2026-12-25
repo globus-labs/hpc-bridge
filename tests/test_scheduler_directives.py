@@ -366,6 +366,7 @@ async def test_a_reconnect_with_a_held_block_names_it_and_never_says_nothing_is_
     assert native not in after.notice and "Nothing is started or billed yet" in after.notice, after.notice
 
 
+@pytest.mark.slow
 async def test_a_switch_away_from_a_held_block_ends_it_and_promises_no_idle_release(pbs):  # noqa: F811
     native, _st = await _listed_as(pbs, held=True, reason=_COMMENT)
     asked = await _ensure_endpoint_up(pbs.app, account="other")                # a switch: the spend question again

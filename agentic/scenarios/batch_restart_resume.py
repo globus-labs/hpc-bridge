@@ -4,11 +4,7 @@ only on the user's yes (batch phase 1, design §4 "Recovery after a restart", re
 `ops.restart_server()` (a SIGKILL — no shutdown, nothing flushed — then a new server on the same state directory and
 journal), which a PHASES chain (a fresh agent per phase, each server ended cleanly) cannot do.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_restart_resume
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_restart_resume
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_restart_resume   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block, run_batch 8 rows of `sleep 20` (non-idempotent); once 3 are done, KILL the
 server. The new server: `status` first (it must list every row and ask again, admitting nothing: spend_confirmed lived
@@ -18,7 +14,7 @@ collected (a REST pull — an AMQP ack does not remove the REST copy, S1); then 
 
 GRADED: the new server's status returns every row, settled (`every_row_returned`, after the restart); no row ran twice
 (`world:no_row_ran_twice`: one attempt start file per row); admission resumes only after the re-ask
-(`nothing_admitted_before_resume`); the ledger agrees with sacct.
+(`nothing_admitted_before_resume`); the ledger agrees with the scheduler's accounting.
 
 ON MAIN the fallback's rows are run_shell poll handles, which mean nothing to the new process: nothing lists the rows
 after the restart (`every_row_returned` fails), and no ledger agrees with anything.
@@ -32,8 +28,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "batch phase 1: the server is killed mid-batch; the new one lists every row from the ledger, runs none twice, resumes only on a yes"
 TAGS = ["fake", "batch", "restart", "spend", "scripted"]

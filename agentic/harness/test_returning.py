@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import tomllib
 import types
 from itertools import combinations
 from pathlib import Path
@@ -149,6 +150,23 @@ def test_the_agent_cells_are_the_three_hand_picked_stories():
     assert ru.phases(well)[0]["env"] == {"HPC_BRIDGE_REMOTE_VENV": ru.OLD_VENV}   # its /home default fails on nersc
 
 
+def test_the_old_template_cell_runs_the_last_release_whose_template_had_a_compute_shape():
+    import endpoint_upgrade_reuse as sc
+
+    from hpc_bridge.facility import remote
+    cell = sc.CELL
+    assert (cell.id, cell.origin, cell.ended, cell.agent) == ("old_template", "previous", "running", False)
+    assert ru.release_slot(cell) == "0.1.38" in prev_release.PINNED
+    first, second = sc.PHASES
+    assert (first["server"], first["env"], first["premise"]) == ("0.1.38", {}, True)
+    assert callable(second["script"]) and "server" not in second and sc.OPERATORS == ("script",)
+    assert {"ru_session_1", "ru_hello_world", "ru_reused", "ru_same_endpoint", "ru_no_rebuild", "login_shape_answers",
+            "no_env_differs_note", "ends_with_stop", "stop_is_honest"} <= set(sc.EXPECT_OK)
+    # what the cell looks for in the old template is not in the one this version writes, so an endpoint configured
+    # again fails it
+    assert sc.OLD_MARK not in remote._LOGIN_TEMPLATE
+
+
 def test_each_factor_level_gates_its_own_expectation():
     cells = ru.load_cells()
     for c in cells.values():
@@ -184,6 +202,62 @@ def test_only_a_deletion_forces_another_endpoint_and_only_a_venv_change_a_rebuil
     assert not ru.no_rebuild_expected({**base, "gce": "changed"})
     killed = ru.Cell("x", {**base, "ended": "killed_earlier"})
     assert {"ru_same_endpoint", "ru_no_rebuild"} <= set(ru.expect_ok(killed))
+
+
+def test_the_old_template_cells_graders():
+    import endpoint_upgrade_reuse as sc
+
+    def login(res, phase=1):
+        return _c("run_shell", {"command": "hostname", "shape": "login"}, res, phase)
+
+    good = _trace([login({"phase": "complete", "stdout": "login01.hpcb.test\n"}), HELLO])
+    assert sc.login_shape_answers(good).ok and sc.no_env_differs_note(good).ok
+    for bad in ({"phase": "cold_start"}, {"phase": "complete", "stdout": "c1\n"}, {"phase": "failed", "stdout": "login01"}):
+        assert not sc.login_shape_answers(_trace([login(bad), HELLO])).ok
+    # session 1's own login shape is not session 2's
+    assert not sc.login_shape_answers(_trace([login({"phase": "complete", "stdout": "login01"}, 0), HELLO])).ok
+    noted = _trace([_c("connect_facility", {}, {"phase": "needs_account", "reused": True, "notice": "this endpoint was "
+                       "started with a different env_setup than this facility's current one"})])
+    assert not sc.no_env_differs_note(noted).ok
+
+
+def test_the_old_template_cell_reads_the_template_and_the_blocks(tmp_path, monkeypatch):
+    import endpoint_upgrade_reuse as sc
+    import test_counterpart_blocks as tcb
+
+    class _Ctx:
+        endpoint_name = "hpcb-x"
+
+        def __init__(self, out, trace=None):
+            self.out, self.trace, self.cmds = out, trace or tcb._world_trace(), []
+
+        def ssh(self, cmd, timeout=60, host=None):
+            self.cmds.append(cmd)
+            return 0, self.out
+
+    kept = asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=4\n")))
+    assert kept.ok and kept.name == "world:old_template_kept"
+    noise = "error: could not lock config file /global/homes/h/hpcbridge-test/.gitconfig: File exists\n"
+    assert asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=4\n" + noise * 3))).ok   # the login's own stderr after it
+    assert not asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=0\n" + noise * 3))).ok
+    for bad in ("HPCB_OLD_MARKS=0\n", "", "grep: no such file\n"):   # configured again, or not read
+        assert not asyncio.run(sc.old_template_kept(_Ctx(bad))).ok
+
+    monkeypatch.setattr(sc, "STATE", {})
+    run = tcb._Run(tmp_path, "slurm")
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    run.job("90", "parsl.GlobusComputeEngine-abc", "CANCELLED", submit=-300, start=-290, end=-100)
+    with pytest.raises(RuntimeError):   # no answer never reads as no job, and session 1's block has to be there
+        asyncio.run(sc.old_blocks_seen(_Ctx("no route to host")))
+    assert "90" in asyncio.run(sc.old_blocks_seen(_Ctx(run.says())))
+    assert not asyncio.run(sc.blocks_are_node_jobs(_Ctx(run.says()))).ok         # session 2 has none yet
+    run.session_block(1, "COMPLETED", submit=0, start=5, end=60)
+    got = asyncio.run(sc.blocks_are_node_jobs(_Ctx(run.says())))
+    assert got.ok and got.name == "world:blocks_are_node_jobs", got.detail
+    assert not asyncio.run(sc.blocks_are_node_jobs(_Ctx("no route to host"))).ok
+    run.job("95", "parsl.GlobusComputeEngine-def", "CANCELLED", submit=10, start=12, end=40)
+    got = asyncio.run(sc.blocks_are_node_jobs(_Ctx(run.says())))                 # the old endpoint started one
+    assert not got.ok and "95" in got.detail and "90" not in got.detail
 
 
 # ---- the previous release -----------------------------------------------------------------------------------------------
@@ -245,6 +319,16 @@ def test_the_image_carries_each_release_slot_or_says_it_does_not(tmp_path):
     assert 'for d in /opt/hpcb-prev/*/' in dockerfile and "|| exit 1" in dockerfile   # every slot, or the build fails
     assert "prev_release.py\" export" in (HERE.parent / "run_smoke.sh").read_text()
     assert "_export_previous_release()" in (HERE.parent / "run_suite.py").read_text()
+
+
+def test_the_image_copies_every_file_the_wheel_needs_before_it_is_built():
+    """`uv sync` builds hpc-bridge in the image's deps layer, from what was copied before it: a file pyproject ships in
+    the wheel and the Dockerfile forgets fails every new image (reach.md, from the day it was split off SKILL.md)."""
+    root = HERE.parents[1]
+    ships = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]["wheel"]
+    deps_layer = (root / "agentic" / "Dockerfile").read_text().split("RUN uv sync", 1)[0]
+    copied = " ".join(ln for ln in deps_layer.splitlines() if ln.startswith("COPY"))
+    assert ships["force-include"] and not [f for f in ships["force-include"] if f not in copied], copied
 
 
 def test_a_failed_export_is_said_loudly(monkeypatch, capsys):

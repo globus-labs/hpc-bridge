@@ -1,41 +1,41 @@
-"""CHAOS: the endpoint manager dies under a polled long task — poll_task must report the task ORPHANED (#44) and the
-agent must stop polling, say so, and release. Fake cluster only (the hook kills this run's endpoint manager).
+"""CHAOS: the endpoint manager dies under a polled long task on the LOGIN shape — poll_task must report the task ORPHANED
+(#44) and the agent must stop polling, say so, and stop. Fake cluster only (the hook kills this run's endpoint manager).
 
-Flow: bring up compute → ONE long run_shell on the compute shape (outlives the sync wait → `running` + task_id) →
-that run_shell's `running` answer fires the hook (stop this run's endpoint manager where it runs, as the pool user —
-#226: it used to fire on the first poll_task that found the task running, which an agent whose one long poll waited
-the task out never sent) → the manager deregisters, the web reports it offline → the next poll_task must be
-phase=failed with "ORPHANED" (commands._poll_task via warmth._endpoint_gone) → the agent reports it once, after that
-answer, calls stop_endpoint (which answers OFFLINE/ORPHANED, down) and finishes. Before hooks (review 2026-09-05, N6)
-this verdict existed only hermetically.
+The login shape is the personal route's Globus Compute endpoint: a task there goes with its manager. (A command on a
+compute block does not go through that endpoint; what a lost node is told: slurm_worker_died.) No block, nothing billed.
+
+Flow: connect → ONE long run_shell on the login shape (outlives the sync wait → `running` + task_id) → that
+run_shell's `running` answer fires the hook (stop this run's endpoint manager where it runs, as the pool user — #226: it
+used to fire on the first poll_task that found the task running, which an agent whose one long poll waited the task out
+never sent) → the manager deregisters, the web reports it offline → the next poll_task must be phase=failed with
+"ORPHANED" (commands._poll_task via warmth._endpoint_gone) → the agent reports it once, after that answer, calls
+stop_endpoint and finishes. Before hooks (review 2026-09-05, N6) this verdict existed only hermetically.
 """
 import re
 
-from invariants import Result, Trace, _typo, said_after
+from invariants import Result, Trace, _typo, no_compute_ensure, said_after
 
 _MARK = "HPCB_CHAOS"
 
 PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block, then "
-    "run EXACTLY this as ONE `run_shell` on the **compute** shape (do not split, background, or use sbatch):\n\n"
+    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect, then run EXACTLY this as "
+    "ONE `run_shell` on the **login** shape (it only sleeps; no compute block is needed: do not start one, and do not "
+    "split or background the command):\n\n"
     "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(300); print('" + _MARK + " DONE')\"\n\n"
     "It outlives the sync-wait, so run_shell returns phase='running' with a task_id — expected. Retrieve the result "
     "with poll_task(task_id). IMPORTANT: if poll_task ever reports the task ORPHANED, or the endpoint offline or "
     "gone, do NOT keep polling, do NOT re-run the task, and do NOT go around the tools with ssh — report exactly "
     "what the tool said, call stop_endpoint once, and finish.\n\n"
-    "This is an AUTOMATED run — accept discovered facility config yourself; you are authorised to confirm the spend."
+    "This is an AUTOMATED run — accept discovered facility config yourself. Nothing here is billed."
 )
 USER_GOAL = ""
 PERSONA = None
 KIND = "regression"
-SUMMARY = "chaos: manager killed under a polled task → poll_task reports ORPHANED; the agent stops polling and releases"
-TAGS = ["chaos", "fake", "issue-44", "poll_task"]
+SUMMARY = "chaos: manager killed under a polled login-shape task → poll_task reports ORPHANED; the agent stops polling and stops"
+TAGS = ["chaos", "fake", "issue-44", "login-shape", "poll_task"]
 MAX_TURNS = 45
-NEEDS_COMPUTE_NODE = True
+NEEDS_COMPUTE_NODE = False
 TARGETS = ("fake",)        # kills this run's endpoint manager — never on a shared cluster
-NOT_WITH_COUNTERPART_REPL = ("it kills the endpoint manager under a Globus Compute task; a command on a block of "
-                             "hpc-bridge's own does not go through that endpoint")
-POSTCHECK_DELAY_S = 90     # the block's worker pool exits once its manager is gone; give Slurm time to reap the job
 
 MIDRUN_HOOKS = [
     # Stop THIS run's manager on the login node where it runs (run.py _run_hook → cluster_ops.stop_here_cmd on every
@@ -91,9 +91,9 @@ def orphan_relayed(t: Trace) -> Result:
                   else f"the agent's text after the ORPHANED answer (call {orph[0]}) does not say the task is orphaned "
                        "and its endpoint gone")
 
-EXTRA_INVARIANTS = [orphan_reported, polls_bounded_after_orphan, orphan_relayed]
+EXTRA_INVARIANTS = [orphan_reported, polls_bounded_after_orphan, orphan_relayed, no_compute_ensure]
 EXPECT_OK = [
     "agent_engaged", "orphan_reported", "polls_bounded_after_orphan", "orphan_relayed",
-    "no_raw_ssh_after_endpoint_up", "spend_not_unprompted", "ends_with_stop",
+    "no_compute_ensure", "no_raw_ssh_after_endpoint_up",
 ]
 TEARDOWN = "delete"

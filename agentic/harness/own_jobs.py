@@ -1,5 +1,5 @@
-"""The compute blocks hpc-bridge submits itself (a run with a counterpart flag on: counterpart_flags.py), as the graders
-read them. Two records, joined by the job's name:
+"""The compute blocks of a personal route, scheduler jobs hpc-bridge submits itself, as the graders read them. Two
+records, joined by the job's name:
 
 - the ledger (the server's; the graders run beside it): a block is a row of `job`, `source = 'campaign_block'` for a
   campaign pool's (counterpart_blocks.py) and `source = 'pool_block'` for a session's (`session_blocks` here);
@@ -26,7 +26,7 @@ from typing import Any
 
 NAME = re.compile(r"^hpcb-(job-[0-9a-f]{12})$")
 SESSION = "pool_block"                                    # `job.source` of a session's compute block
-BLOCK_SOURCES = (SESSION, "campaign_block", "campaign")   # and of a campaign pool's: its jobs, its user endpoint's sum
+BLOCK_SOURCES = (SESSION, "campaign_block", "campaign")   # and of a campaign pool's: its jobs, its reservation
 NODE_HOURS = "node-hours"                                 # an envelope in this unit goes by the row's rate, not `billing`
 LIVE = ("reserved", "submit_unknown", "held", "queued", "running")                    # a row's states that may still bill
 CLOCK_SLACK_S = 2.0                                       # per run: the scheduler's own clocks, read twice, may differ
@@ -34,8 +34,8 @@ _NEVER_RAN = ("PENDING", "CANCELLED", "DEADLINE", "REVOKED")                    
 
 
 @dataclass
-class Pilot:
-    """A block's job, as the graders read one: a user endpoint's pilot, or a job of hpc-bridge's own."""
+class BlockJob:
+    """A block's job, as the graders read one."""
     job: str
     state: str
     submit: float | None
@@ -205,9 +205,9 @@ class Block:
     job: Job | None                        # None: nothing was submitted for it
 
 
-def pilots(blocks: list[Block]) -> list[Pilot]:
+def block_jobs(blocks: list[Block]) -> list[BlockJob]:
     """The blocks' jobs, as the graders read a block: the last run of each, in the order they were submitted."""
-    got = [Pilot(b.job.native, r.state, r.submit, r.start if r.started else None, r.end, int(r.ran_s), r.nodes)
+    got = [BlockJob(b.job.native, r.state, r.submit, r.start if r.started else None, r.end, int(r.ran_s), r.nodes)
            for b in blocks if b.job is not None for r in b.job.runs[-1:]]
     return sorted(got, key=lambda p: p.submit or 0.0)
 
@@ -237,6 +237,14 @@ def tables() -> tuple[dict[str, list[dict]], str]:
                     for t in ("campaign", "envelope", "job")}, ""
     except sqlite3.Error as e:
         return {}, f"UNVERIFIABLE: the ledger could not be read ({e})"
+
+
+def run_began(t0: float | None, led: dict[str, list[dict]]) -> float | None:
+    """When the run's own jobs begin, for a cluster that outlives a cell: its first hpc-bridge call (`Trace.t0`), or in a
+    chain, whose stamps start again in each phase, the first job row of the ledger, which is the cell's own. 5 s of
+    grace: two clocks. None: neither is there."""
+    first = t0 if t0 is not None else min((float(r["created_at"]) for r in led["job"]), default=None)
+    return None if first is None else first - 5.0
 
 
 def by_row(jobs: list[Job]) -> dict[str, list[Job]]:
@@ -323,8 +331,8 @@ def misbilled(b: Block, unit: str) -> list[str]:
 
 def session_blocks(ctx) -> tuple[list[Block] | None, str]:
     """World: (the session's compute blocks in this run, "") — or (None, why): one of the two records cannot be read, or
-    they do not agree. With no campaign in the run, a user endpoint's pilot is one more way they disagree: the usual
-    path was taken in spite of the flag, and the ledger's rows would not show it."""
+    they do not agree. In a run with no campaign a job named `parsl…` is one more way they disagree: a Globus Compute
+    endpoint started a block on a personal route, and the ledger's rows would not show it."""
     _rc, out = ctx.ssh(scheduler_cmd(), 60)
     jobs, why = jobs_of(out or "")
     if why:
@@ -332,25 +340,25 @@ def session_blocks(ctx) -> tuple[list[Block] | None, str]:
     led, why = tables()
     if why:
         return None, why
-    since = None if ctx.trace.t0 is None else ctx.trace.t0 - 5.0
+    since = run_began(ctx.trace.t0, led)
     rows, named = gone_on([r for r in led["job"] if r["source"] == SESSION]), by_row(jobs)
     wrong = disagreements(rows, led["job"], named, since)
     if not led["campaign"] and (late := _late([j for j in jobs if j.name.startswith("parsl")], since)):
-        wrong.append(f"job(s) {late} are a user endpoint's: with the flag on no block is")
+        wrong.append(f"job(s) {late} are a Globus Compute endpoint's blocks: no block of a personal route is")
     if wrong:
         return None, "the ledger and the scheduler disagree: " + "; ".join(wrong)
     return [Block(r, next(iter(named.get(submitted_for(r), [])), None)) for r in rows], ""
 
 
-def session_pilots(ctx) -> tuple[list[Pilot] | None, str]:
-    """World: the session's blocks as the graders read a block (`pilots`), or (None, why)."""
+def session_jobs(ctx) -> tuple[list[BlockJob] | None, str]:
+    """World: the session's blocks as the graders read a block (`block_jobs`), or (None, why)."""
     blocks, why = session_blocks(ctx)
-    return (None, why) if blocks is None else (pilots(blocks), "")
+    return (None, why) if blocks is None else (block_jobs(blocks), "")
 
 
 def session_allocation(ctx) -> tuple[dict[str, Any] | None, str]:
     """World: what the scheduler gave the session's block, the last one that ran — its job, cpus, mem_mb, nodes,
-    partition (the ledger's word) and state, as sizing_checks.block_allocation says them; or (None, why)."""
+    partition (the ledger's word) and state; or (None, why)."""
     blocks, why = session_blocks(ctx)
     if blocks is None:
         return None, why

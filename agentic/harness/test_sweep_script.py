@@ -16,11 +16,20 @@ BATCH_DEFAULT = ["batch_crosses_walltime", "batch_restart_resume", "batch_two_se
                  "hand_sbatch_adopted",
                  # batch phase 3a's campaign cells, after their live proof (2026-12-01)
                  "campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
-                 "campaign_no_block_before_admission", "campaign_stale_template_refused",
+                 "campaign_no_block_before_admission",
                  # the stop's one ask (2026-12-06), after its live proof on the fake cluster
-                 "stop_asks_every_kind"]
-BATCH_SITE, BATCH_PBS = ["site_backstop_grptresmins"], ["hand_submit_gated_adopted"]
-BATCH_MEP = ["mep_batch_fanout", "two_facilities"]   # the second: consolidation Stage 7, no batch in it
+                 "stop_asks_every_kind",
+                 # the session block as a job of hpc-bridge's own, and what runs on it (Stage 11, proven 2026-12-25)
+                 "repl_core_scripted", "repl_two_nodes_scripted", "restart_cold_stop",
+                 "batch_rows_overlap", "batch_cores_fit", "batch_shared_pool", "batch_memory_kill",
+                 "batch_needs_sizing_then_sized", "batch_pilot_proposal", "batch_row_srun",
+                 "env_ssh_build_cache", "env_ssh_switch"]
+BATCH_SITE = ["site_backstop_grptresmins", "batch_gpu_rows"]
+# PBS: one cell of each family that has a block of hpc-bridge's own, then PBS's hand submission
+BATCH_PBS = ["repl_core_scripted", "repl_two_nodes_scripted", "batch_abort_midrun", "campaign_abort_with_backlog",
+             "stop_asks_every_kind", "hand_submit_gated_adopted"]
+# the first and the last have no batch in them: the reap on a facility endpoint (Stage 11) and consolidation Stage 7
+BATCH_MEP = ["reap_replaced_block", "mep_batch_fanout", "two_facilities"]
 BATCH_PBS_MEP = [# batch phase 3b, after its live proof (2026-12-02)
                  "mep_campaign_drain_only", "mep_campaign_min_blocks_refused"]
 # the `topology` sweep profile: (network topology, the cluster profile it boots), in the sweep's order — one boot and one
@@ -137,8 +146,8 @@ def test_the_free_wave_leaves_out_exactly_what_the_free_operators_cannot_drive()
                 refused.add(n)
         assert set(paid) == refused, {"paid_only but drivable": sorted(set(paid) - refused),
                                       "not drivable, missing from paid_only": sorted(refused - set(paid))}
-    assert "esc_mid_call" in paid and "reap_replaced_block" not in paid   # the Esc needs the SDK; the reap is free
-    assert {"reap_replaced_block", "esc_mid_call"} <= set(_cells()["default"])
+    assert "esc_mid_call" in paid and "orphaned_task" not in paid   # the Esc needs the SDK; a kill by command does not
+    assert {"orphaned_task", "esc_mid_call"} <= set(_cells()["default"])
 
 
 def test_the_free_wave_filter_keeps_order_and_drops_paid_cells(tmp_path):
@@ -146,9 +155,9 @@ def test_the_free_wave_filter_keeps_order_and_drops_paid_cells(tmp_path):
     fn = re.search(r"^paid_only\(\) \{.*?\n\}\n", SWEEP.read_text(), re.S | re.M).group(0)
     script = tmp_path / "f.sh"
     script.write_text(fn + 'scen="$1"\ntr \',\' \'\\n\' <<< "$scen" | grep -vxF -f <(paid_only) | paste -sd, -\n')
-    out = subprocess.run(["bash", str(script), "happy_path,gated_provision,reap_replaced_block,esc_mid_call,long_output"],
+    out = subprocess.run(["bash", str(script), "happy_path,gated_provision,orphaned_task,esc_mid_call,long_output"],
                          capture_output=True, text=True, timeout=30)
-    assert out.stdout.strip() == "happy_path,reap_replaced_block,long_output", out
+    assert out.stdout.strip() == "happy_path,orphaned_task,long_output", out
     assert 'grep -vxF -f <(paid_only)' in SWEEP.read_text()   # the same filter the sweep runs
 
 
@@ -178,8 +187,8 @@ n_ok = sum(s not in infra | setup | crash for s in scen)
 print(f"==== SUITE: {n_ok}/{len(scen) - n_infra} passed" + (f" · {n_infra} infra" if n_infra else "") + " ====")
 '''
 _STUB_SMOKE = r'''#!/usr/bin/env bash
-printf '{"tool": "run_smoke", "argv": "%s", "operator": "%s", "phase": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "topology": "%s"}\n' \
-  "$*" "${HPCB_OPERATOR:-}" "${HPCB_RELAUNCH_PHASE:-}" "${HPCB_FAKE_PROFILE:-}" "${HPCB_RETURNING_CELL:-}" \
+printf '{"tool": "run_smoke", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "topology": "%s"}\n' \
+  "$*" "${HPCB_OPERATOR:-}" "${HPCB_FAKE_PROFILE:-}" "${HPCB_RETURNING_CELL:-}" \
   "${HPCB_SKIP_BUILD:-}" "${HPCB_FAKE_TOPOLOGY:-}" >> "$STUB_LOG"
 echo "RESULT: OK"
 '''
@@ -239,21 +248,17 @@ def test_operators_boot_each_profile_once_and_run_its_free_cells_per_operator(tm
         assert _arg(c, "--scenarios").split(",") == want
     assert {c["wait"] for c in suites} == {"120"}                    # HPCB_ALCF_WAIT_S reaches every cell's suite
     smokes = [c for c in calls if c["tool"] == "run_smoke"]
-    # spend_gate_enforced per operator, then queued_check_relaunch ONCE (both phases) under the script operator, and
-    # lmod_bootstrap ONCE under it on lmod (the review of the 2026-10-22 sweep: the failed-details path every sweep)
-    assert [(c["argv"], c["operator"], c["phase"]) for c in smokes] == [
-        ("spend_gate_enforced", op, "") for op in ("pi", "codex", "hermes21")] + [
-        ("queued_check_relaunch", "script", "second"), ("queued_check_relaunch", "script", "first"),
-        *((b, "script", "") for b in BATCH_DEFAULT), ("lmod_bootstrap", "script", ""),
-        *((b, "script", "") for b in BATCH_MEP)]
+    # spend_gate_enforced per operator, then the scripted cells ONCE under the script operator, and lmod_bootstrap ONCE
+    # under it on lmod (the review of the 2026-10-22 sweep: the failed-details path every sweep)
+    assert [(c["argv"], c["operator"]) for c in smokes] == [
+        ("spend_gate_enforced", op) for op in ("pi", "codex", "hermes21")] + [
+        *((b, "script") for b in BATCH_DEFAULT), ("lmod_bootstrap", "script"), *((b, "script") for b in BATCH_MEP)]
     assert [c["profile"] for c in smokes if c["argv"] == "lmod_bootstrap"] == ["lmod"]
     # every summary row names its operator; INFRA counted apart, per operator
     rows = [ln for ln in summary.splitlines() if "RESULT:" in ln]
     assert rows and all(ln.lstrip().startswith(("[pi] ", "[codex] ", "[hermes21] ", "[script] ")) for ln in rows)
     assert "    [script] lmod_bootstrap (script) — RESULT: OK" in summary
-    assert f"## totals [script] — OK {3 + len(BATCH_DEFAULT) + len(BATCH_MEP)} · FAILED 0 · INFRA 0 " in summary
-    assert {p.name.split("-", 3)[-1] for p in (root / "agentic" / "runs").glob("sweep-*-default-qcr-*.log")} == {
-        "default-qcr-second.log", "default-qcr-first.log"}
+    assert f"## totals [script] — OK {1 + len(BATCH_DEFAULT) + len(BATCH_MEP)} · FAILED 0 · INFRA 0 " in summary
     for op in ("pi", "codex", "hermes21"):
         n_ok = sum(1 for ln in rows if ln.lstrip().startswith(f"[{op}] ") and "RESULT: OK" in ln)
         assert f"## totals [{op}] — OK {n_ok} · FAILED 0 · INFRA 1 " in summary
@@ -310,7 +315,7 @@ def test_without_the_flags_the_sweep_runs_as_before_and_counts_infra_apart(tmp_p
     n_ok = sum("RESULT: OK" in ln for ln in rows)
     assert f"## totals — OK {n_ok} · FAILED 0 · INFRA 1 " in summary
     assert sorted(p.name.split("-", 3)[-1] for p in (root / "agentic" / "runs").glob("sweep-*.log")) == sorted([
-        "default-qcr-first.log", "default-qcr-second.log", "default-spend_gate.log", "default.log",
+        "default-spend_gate.log", "default.log",
         *(f"default-script-{b}.log" for b in BATCH_DEFAULT), "lmod-script-lmod_bootstrap.log", "lmod.log"])
 
 
@@ -329,8 +334,8 @@ def test_the_totals_count_setup_failed_and_crashed_rows(tmp_path):
     r, _, summary, _ = _sweep(tmp_path, "--profiles", "default", STUB_INFRA="happy_path",
                               STUB_SETUP="gated_provision,spend_refusal", STUB_CRASH="endpoint_reuse")
     assert r.returncode == 0, r.stdout + r.stderr
-    # + spend_gate_enforced, queued_check_relaunch's two phases and the batch cells (stub: OK)
-    n = len(_cells()["default"]) + 3 + len(BATCH_DEFAULT)
+    # + spend_gate_enforced and the batch cells (stub: OK)
+    n = len(_cells()["default"]) + 1 + len(BATCH_DEFAULT)
     assert (f"## totals — OK {n - 4} · FAILED 0 · INFRA 1 (the model endpoint failed: not graded) · SETUP FAILED 2 · "
             f"CRASHED 1 (no RESULT line) · other 0") in summary
 
@@ -429,7 +434,7 @@ def test_a_suite_whose_image_did_not_build_lists_every_cell_as_infra():
 
 def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scripted_cells(tmp_path):
     # `slices` and `returning` carry no agent wave: the sweep boots each one's cluster (`returning` boots `nersc`), runs
-    # its scripted cells — returning_user once per cell of the checked-in table — and wipes it
+    # its scripted cells — returning_user once per cell of the checked-in table, then the old endpoint's — and wipes it
     import returning
     cells = list(returning.load_cells())
     r, calls, summary, _ = _sweep(tmp_path, "--operators", "pi,codex", "--profiles", "returning,slices")
@@ -437,7 +442,8 @@ def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scri
     assert not [c for c in calls if c["tool"] == "run_suite"]
     scripted = [(c["argv"], c["profile"], c["cell"]) for c in calls if c["tool"] == "run_smoke"]
     assert scripted == [("returning_user", "nersc", cell) for cell in cells] + [
-        ("slice_request", "slices", ""), ("multinode_allocation", "slices", "")]
+        ("endpoint_upgrade_reuse", "nersc", ""), ("slice_request", "slices", ""), ("multinode_allocation", "slices", ""),
+        ("batch_size_first_terms", "slices", "")]
     assert all(c["operator"] == "script" for c in calls if c["tool"] == "run_smoke")
     # nothing built the image before them in this sweep: the first scripted cell builds it, the rest reuse it (it ran
     # on whatever image was there before — the review of 2026-10-30)
