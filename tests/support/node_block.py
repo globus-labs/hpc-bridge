@@ -17,6 +17,8 @@ import pytest
 
 from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job
 from hpc_bridge.context import facility_meta
+from hpc_bridge.ledger import Ledger, Owner
+from hpc_bridge.ledger_session import owner_of
 from tests.fake_sched import FakeSched
 from tests.support import node_home
 from tests.swarm_world import HOSTS, FakeClock, FakeExchange, LoginRunner, _stubs, slurm_stub
@@ -81,6 +83,21 @@ def equip(app: Any, tmp: Path, sched: Any, *, clock: FakeClock | None = None,
 def on_node(app: Any, tmp: Path) -> SimpleNamespace:
     """`equip` on a fake scheduler of the kind the app's facility names, for a file whose app is its own helper's."""
     return equip(app, tmp, FakeSched(tmp / "sched", user="u", scheduler=facility_meta(app).scheduler))
+
+
+def later(w: Any, app: Any) -> SimpleNamespace:
+    """A later server on the facility and the state directory of `w`, whose own server is gone: `app`, new from the
+    file's helper, with nothing of the first one's memory."""
+    if w.app.ledger is not None:
+        w.app.ledger.close()
+        w.app.ledger = None
+    w2 = equip(app, w.tmp, w.sched, clock=w.clock, exchange=w.exchange)
+    pid = owner_of(w.app).pid + 100_000   # each server has a process of its own, and only the last one's is alive
+    app.batch_owner = Owner(host=Owner.here().host, pid=pid)
+    app.ledger = Ledger.open()
+    app.ledger.pid_alive = lambda p: p == pid
+    app.ledger.lease_stale_s = 0.0
+    return w2
 
 
 def installed(w: Any) -> None:
