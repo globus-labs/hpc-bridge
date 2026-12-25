@@ -413,9 +413,12 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A command cut by its block's end no longer reads as `complete`, exit code 0** (`session_shell.wrap`). A shell that a
   signal ended left the exit code of the last thing it had run, mostly 0, and `poll_task` read that from the session's
   directory once the service had no result. It now leaves 143 (TERM) or 129 (HUP), or 141 (PIPE: the reader of its
-  output was ended first), and `poll_task` says that a signal ended the command and that its output may be partial. A
-  command that had ended by itself keeps its own exit code, and its directory and variables are saved, also where the
-  signal comes while they are being saved.
+  output was ended first), and `poll_task` says that a signal ended the command and that its output may be partial. Of a
+  141 it names both causes, since `... | head -1` ends with it under `pipefail` too, with nothing wrong. A command that
+  had ended by itself keeps its own exit code, and its directory and variables are saved, also where the signal comes
+  while they are being saved. One cost: a `kill $!` right after `( ... ) &`, with no command between the two, now misses
+  the subshell about one time in ten, and it runs to its end (on bash 4 it can miss a plain `sleep 60 &` too). With a
+  program run between the two (`/bin/true`) none is missed.
 - **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
   ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is
