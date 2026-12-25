@@ -1754,6 +1754,9 @@ def test_a_block_still_queued_at_the_campaigns_deadline_is_cancelled(site, sched
     assert site.states() == ["queued"] and site.counts() == {"backlog": 1}   # hours in the queue: nothing is resent
     said = asyncio.run(server._status(site.app, site.cid)).notice or ""
     assert "1 in the queue" in said and f"no block of the campaign has started yet ({site.queued()[0]}" in said, said
+    st = asyncio.run(server._status(site.app, bid))                          # its batch says what its rows wait for
+    assert st.phase == "waiting" and f"no block of the campaign has started yet ({site.queued()[0]}" in st.reason, st
+    assert st.reason in st.notice, st
     site.w.clock.t = site.camp()["deadline"] + 1
     site.until(lambda: not site.queued(), "the job gone from the queue")
     site.until(lambda: not site.blocks(*JOB_LIVE), "its row too")

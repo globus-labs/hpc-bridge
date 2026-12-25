@@ -14,6 +14,7 @@ from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import governance, meter, row_engine
 from hpc_bridge.models import CampaignPool, EnvelopeRequest
+from hpc_bridge.pool_backend import Wait
 from tests.support.clocks import batch_clock
 from tests.support.job_pool import RATE, JobSite, job_site
 from tests.test_batch_phase1 import (
@@ -988,7 +989,7 @@ async def test_a_batch_on_the_record_is_never_answered_as_refused(monkeypatch, s
     assert await _runs_to_its_end(app, runner, b["id"]) == [1, 1, 1]
 
 
-@pytest.mark.parametrize("step", ["unknown_holding", "counts"])
+@pytest.mark.parametrize("step", ["unknown_holding", "batch"])
 async def test_rows_reserved_beside_another_batch_go_out_though_the_ledger_is_busy_next(monkeypatch, step):
     """Two of the four find room beside the other batch, and the ledger is busy when the answer says who holds the
     rest: the two were never sent, and are given back."""
@@ -1699,25 +1700,26 @@ def test_a_last_try_has_its_block_to_itself(tmp_path, sized):
 
 class _Beside:
     """Batches that share one block, the session's or a campaign's, whose rows of index 0 kill it: the two of one row
-    each are on their last try, `first` out and `second` waiting."""
+    each are on their last try, `first` out and `second` waiting. `one`: `first` alone, and room for one task."""
 
     def __init__(self, w, app, cid: str | None) -> None:
         self.w, self.app, self.cid = w, app, cid
         self.bids: list[str] = []
 
     @classmethod
-    async def set_up(cls, w, where: str) -> _Beside:
+    async def set_up(cls, w, where: str, *, one: bool = False) -> _Beside:
         if where == "campaign":
-            it = cls(w, w.app, (await _opened(w.app)).campaign.campaign_id)
+            pool = {**POOL, "max_blocks": 1} if one else POOL
+            it = cls(w, w.app, (await _opened(w.app, pool)).campaign.campaign_id)
         else:
-            it = cls(w, (await _batch_app(workers=6))[0], None)
-        for _ in range(2):
+            it = cls(w, (await _batch_app(workers=1 if one else 6))[0], None)
+        for _ in range(1 if one else 2):
             await it.start(1)
         for _ in range(3):
             await it.end(dies=True)
         [it.first] = {row.batch_id for s in it.sent() for row in s.rows}
-        [it.second] = set(it.bids) - {it.first}
-        assert [it.app.ledger.task(bid, 0)["state"] for bid in (it.first, it.second)] == ["in_flight", "backlog"]
+        it.second = next((bid for bid in it.bids if bid != it.first), None)
+        assert [it.app.ledger.task(bid, 0)["state"] for bid in it.bids if bid != it.first] == ["backlog"] * (not one)
         return it
 
     async def start(self, n: int):
@@ -1758,8 +1760,9 @@ async def test_a_batch_that_waits_for_a_last_try_says_so_and_how_to_stop_waiting
     st = await server._status(it.app, more.batch_id)
     for said in (more, st):
         assert (said.phase, said.counts.backlog, said.counts.in_flight) == ("waiting", 4, 0), said
-        for words in ("row 0", it.first, "last one, by itself", "when it has ended", f"cancel('{it.first}'"):
+        for words in ("row 0", it.first, "last one, by itself", "when it has ended", f"cancel('{it.first}', 'abort')"):
             assert words in said.reason and words in said.notice, (words, said)
+        assert "beside it" not in said.notice, said.notice   # nothing promises that here
         assert said.notice.count("by itself") == 1, said.notice
     own = await server._status(it.app, it.first)
     assert own.phase == "admitting" and "by itself" not in (own.notice or ""), own   # nothing of it waits
@@ -1824,3 +1827,107 @@ async def test_a_last_try_whose_batch_admits_no_more_holds_back_only_another_las
     assert led.task(it.second, 0)["state"] == "in_flight"
     await it.end()
     assert _states(it.app, it.second) == {0: "done"}
+
+
+@pytest.mark.parametrize("left", ["submit_unknown", "presumed_lost"])
+@pytest.mark.parametrize("where", ["campaign", "session"])
+async def test_a_last_try_waits_for_no_row_of_unknown_fate(world, where, left):  # noqa: F811
+    """Nothing may ever settle such a row: a last try that waited for it would never go out."""
+    it = await _Beside.set_up(world, where)
+    led = it.app.ledger
+    assert led.settle(it.first, 0, led.task(it.first, 0)["attempt"], left, unknown_since=time.time())
+    await it.tick()
+    assert led.task(it.first, 0)["state"] == left and led.task(it.second, 0)["state"] == "in_flight"
+
+
+@pytest.mark.parametrize("mep", [True, False])
+async def test_a_failed_submit_of_a_batch_since_ended_holds_no_last_try_back(mep):
+    from hpc_bridge import server, work_queue
+
+    app, _rt, runner = await _batch_app(workers=6, mep=mep)
+    runner.fail_submit_of = {0}
+    gone = (await _start(app, n=1)).batch_id
+    for _ in range(3):
+        await work_queue.tick(app, gone)
+    await server._cancel(app, gone, "abort")
+    assert _states(app, gone) == {0: "submit_unknown"} and app.ledger.batch(gone)["state"] == "cancelled"
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    await _on_one_block(app, {bid: {0}}, bid)
+    assert _states(app, bid) == {0: "lost", 1: "done"}
+
+
+def test_rows_of_unknown_fate_keep_their_slots_from_a_last_try(tmp_path):
+    led = _ledger(tmp_path)
+    a, b, c = [_add(led, f"batch-00000000000{x}", n=3, capacity=3) for x in "abc"]
+
+    def out(bid, n=3):
+        got = led.reserve(bid, _owner(), n, uec_hash="uec-1")
+        return [t.index for t in got], got.holders, got.by_itself
+
+    assert out(b, 2) == ([0, 1], {}, False)
+    for idx in (0, 1):
+        assert led.settle(b, idx, 1, "submit_unknown", unknown_since=1.0)
+    led._con.execute("update task set last_try = 1 where batch_id = ?", (a,))
+    assert out(c, 1) == ([0], {}, False)
+    assert out(a) == ([], {c: 1}, True)                                 # it waits for the row in flight alone
+    assert led.settle(c, 0, 1, "submit_unknown", unknown_since=1.0)
+    assert out(a) == ([], {b: 2, c: 1}, False)                          # the window is full of the others
+    assert led.settle(c, 0, 1, "submit_unknown", unheld="its block ended")
+    assert out(a) == ([0], {}, False)
+
+
+@pytest.mark.parametrize(("where", "one"), [("campaign", False), ("session", False), ("campaign", True),
+                                            ("session", True)])
+async def test_what_still_waits_once_the_last_trys_batch_is_drained_has_a_reason(world, where, one):  # noqa: F811
+    """Rows that go out all the same are not all of them: another last try waits on, and so does any row where the
+    slice has room for one task. Each says for what, and what is said to end the wait ends it."""
+    from hpc_bridge import server
+
+    it = await _Beside.set_up(world, where, one=one)
+    waits = (await it.start(4)).batch_id if one else it.second
+    await server._cancel(it.app, it.first, "drain")
+    for _ in range(3):
+        await it.tick()
+    st = await server._status(it.app, waits)
+    assert (st.phase, st.counts.in_flight, bool(st.counts.backlog)) == ("waiting", 0, True), st
+    assert st.reason and st.reason in st.notice and st.reason == st.reason.strip(), st
+    assert ("by itself" in st.reason) == (not one), st.reason
+    assert it.first in st.reason and "cancel('<id>', 'abort')" in st.reason, st.reason
+    if where == "campaign" and not one:
+        whole = await server._status(it.app, it.cid)
+        assert "by itself" in whole.notice, whole.notice
+    await it.end()
+    st = await server._status(it.app, waits)
+    assert st.counts.in_flight and st.reason is None and "by itself" not in st.notice, st
+
+
+async def test_a_last_try_that_waits_for_its_campaigns_blocks_says_so(world, monkeypatch):  # noqa: F811
+    """Nothing is in flight that it could wait for: the pool keeps it back, and the pool's reason is the one given."""
+    from hpc_bridge import server
+
+    it = await _Beside.set_up(world, "campaign")
+    monkeypatch.setattr(it.app.campaigns[it.cid].backend, "room", lambda *_a: Wait("no block of it has started yet"))
+    await it.end()
+    st = await server._status(it.app, it.second)
+    assert (st.phase, st.counts.backlog, st.reason) == ("waiting", 1, "Its rows wait: no block of it has started yet."), st
+    whole = await server._status(it.app, it.cid)
+    assert "by itself" not in st.notice + whole.notice, whole.notice
+
+
+async def test_what_was_said_of_a_last_try_is_not_said_once_the_block_itself_admits_nothing():
+    """The last try ended, and the block has too little time left for another row: only that is said."""
+    from hpc_bridge import server, work_queue
+
+    app, _rt, _runner = await _batch_app(workers=6)
+    a = (await _start(app, n=1, idempotent=True)).batch_id
+    await _on_one_block(app, {a: {0}}, a, blocks=3)
+    assert app.ledger.task(a, 0)["last_try"]
+    b = (await _start(app, n=3, idempotent=True, walltime=60.0)).batch_id
+    assert "by itself" in (await server._status(app, b)).reason
+    app.batches[b].next_block = True
+    for bid in (a, b):
+        app.batches[bid].backend.block_end_at = work_queue._now() + 30
+    await _on_one_block(app, {}, a, b, blocks=1)
+    st = await server._status(app, b)
+    assert (st.phase, st.counts.backlog) == ("waiting", 3) and "too little for a row" in st.reason, st
+    assert "by itself" not in f"{st.reason} {st.notice}", st

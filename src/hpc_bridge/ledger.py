@@ -433,7 +433,7 @@ class Reserved(list[TaskRow]):
     """`reserve`'s answer: the rows it moved to in_flight, and — when the block's other rows refused it slots its own
     window had room for — those batches, {batch id: rows holding the block} (named to the user, never silently held).
     `last_try`: the row (batch id, index) on its last try beside which nothing goes out. `by_itself`: the batch's next
-    row is on its last try, and waits until the block has no other row."""
+    row is on its last try, and waits until no other is in flight on the block; `holders` are then those with one."""
 
     def __init__(self, rows: Iterable[TaskRow] = (), *, holders: dict[str, int] | None = None,
                  last_try: tuple[str, int] | None = None, by_itself: bool = False) -> None:
@@ -1379,17 +1379,18 @@ class Ledger:
         One scan, on the partial index `task_holding_by_uec` (a row from before `sent_uec` was set at admission is
         read by its batch's config). `by_sender` False (a facility endpoint): a row's slot follows its batch's lease
         holder, as before sent_* was recorded — a gone server's row there can still be delivered late and run."""
-        holds, out, _use, _alone = self._on_block_use(c, endpoint_id, uec_hash, block_job, at, margin_s, owner, seen,
-                                                      by_sender=by_sender)
+        holds, out, *_ = self._on_block_use(c, endpoint_id, uec_hash, block_job, at, margin_s, owner, seen,
+                                            by_sender=by_sender)
         return holds, out
 
     def _on_block_use(self, c: sqlite3.Connection, endpoint_id: str | None, uec_hash: str, block_job: str | None,
                       at: float, margin_s: float, owner: Owner | None, seen: dict[tuple[str, int, str | None], bool],
-                      *, by_sender: bool = True
-                      ) -> tuple[dict[str, int], dict[str, int], dict[str, list[int]], tuple[str, int] | None]:
+                      *, by_sender: bool = True) -> tuple[dict[str, int], dict[str, int], dict[str, list[int]],
+                                                          dict[str, int], tuple[str, int] | None]:
         """`_on_block`, and per batch what its holding rows hold of the block's pool (batch row sizing): [CPUs, memory
-        MB, GPUs] — each attempt's own `req_*`, else its batch's size, else one CPU. And the row in flight there on
-        its last try, (batch id, index), while its batch admits: the block is its own until it ends."""
+        MB, GPUs] — each attempt's own `req_*`, else its batch's size, else one CPU — and how many of them are known
+        to be in flight. And the row in flight there on its last try, (batch id, index), while its batch admits: the
+        block is its own until it ends."""
         states = ", ".join(f"'{s}'" for s in HOLDING)
         # whose liveness a row's slot follows: the server that SENT it (`sent_*`, set by `reserve`), else — a row from
         # before that was recorded — its batch's lease holder. Never the holder that took the lease over: a dead
@@ -1410,6 +1411,7 @@ class Ledger:
         holds: dict[str, int] = {}
         out: dict[str, int] = {}
         use: dict[str, list[int]] = {}
+        flying: dict[str, int] = {}
         alone: tuple[str, int] | None = None
         for r in c.execute(f"select {cols} t.sent_uec = ? union all select {cols} t.sent_uec is null and "
                            "o.uec_hash = ?", (endpoint_id, uec_hash, endpoint_id, uec_hash)):
@@ -1428,11 +1430,13 @@ class Ledger:
                 u[0] += int(r["rc"] or 1)
                 u[1] += int(r["rm"] or 0)
                 u[2] += int(r["rg"] or 0)
-                if r["last_try"] and r["state"] == "in_flight" and r["batch_state"] == "admitting":
-                    alone = bid, int(r["idx"])
+                if r["state"] == "in_flight":
+                    flying[bid] = flying.get(bid, 0) + 1
+                    if r["last_try"] and r["batch_state"] == "admitting":
+                        alone = bid, int(r["idx"])
             if r["state"] == "in_flight" or (r["state"] == "submit_unknown" and r["unheld"] is None):
                 out[bid] = out.get(bid, 0) + 1
-        return holds, out, use, alone
+        return holds, out, use, flying, alone
 
     def block_holders(self, batch_id: str, *, uec_hash: str, block_job: str | None = None, owner: Owner | None = None,
                       margin_s: float = HOLD_MARGIN_S, now: float | None = None,
@@ -1598,9 +1602,11 @@ class Ledger:
         the block, then the one that admitted less recently, then the lower id: one order whoever reads it, so two
         waiters never defer to each other. The answer carries the other batches holding the block (`holders`).
         A row on its last try has the block to itself, so that what dies with it died of nothing else: it goes out
-        after the others, once nothing holds the block, and until it ends nothing goes out beside it, of any batch.
-        One whose batch admits no more (cancelled, drained, paused) holds back only the last try of another. Batches
-        that have only last tries left take turns, behind any that waits with other rows.
+        after the others, once no row is known to be in flight there, and until it ends nothing goes out beside it, of
+        any batch. One whose batch admits no more (cancelled, drained, paused) holds back only the last try of another.
+        Batches that have only last tries left take turns, behind any that waits with other rows. A row of unknown fate
+        or presumed lost keeps its slot, but no last try waits for it: nothing may ever settle it. If it runs after
+        all, it may be beside a last try, and the one can take the other down.
         `by_sender` False — a facility endpoint, where a dead server's row can still be delivered late and run: every
         row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
         The holders' liveness is read before the transaction (`_liveness`: never `ps` inside the write lock)."""
@@ -1622,20 +1628,21 @@ class Ledger:
                 return self._held_by(c, bid, owner, seen, at=at, margin_s=margin_s, by_sender=by_sender)
 
             held = held_by(batch_id)
-            holds, out, use, alone = self._on_block_use(c, b["endpoint_id"], uec_hash, block_job, at, margin_s, owner,
-                                                        seen, by_sender=by_sender)
+            holds, out, use, flying, alone = self._on_block_use(c, b["endpoint_id"], uec_hash, block_job, at, margin_s,
+                                                                owner, seen, by_sender=by_sender)
             mine_on = holds.pop(batch_id, 0)
             mine_use = use.pop(batch_id, [0, 0, 0])
+            mine_flying = flying.pop(batch_id, 0)
             others = sum(holds.values())
             peers = self._peers(c, batch_id, b["endpoint_id"], uec_hash, owner, seen, at)
             due = {bool(r[0]): int(r[1]) for r in c.execute(
                 "select last_try, count(*) from task where batch_id = ? and state = 'backlog' and "
                 "(not_before is null or not_before <= ?) group by last_try", (batch_id, at))}
             only_last = set(due) == {True}
-            by_itself = only_last and alone is None and mine_on + others > 0
+            by_itself = only_last and alone is None and (mine_flying > 0 or bool(flying))
             shut = by_itself or alone is not None        # nothing of this batch goes out now, whatever room there is
             backlog = 1 if only_last else due.get(False, 0)
-            if shut and (alone[0] == batch_id if alone is not None else mine_on > 0):
+            if shut and (alone[0] == batch_id if alone is not None else mine_flying > 0):
                 backlog = 0                              # it waits for its own rows: no other batch refuses it
             waiting = [r for r in peers if _waiting(r, at)]
             rank = {str(r["id"]): (not r["ordinary"], out.get(str(r["id"]), 0), float(r["last"] or 0.0), str(r["id"]))
@@ -1705,7 +1712,8 @@ class Ledger:
             take = fair
             c.execute("update batch set want_at = ? where id = ?", (at if refused else None, batch_id))
             if take <= 0:
-                return Reserved([], holders=holds if refused else {}, last_try=alone if due else None,
+                waits_for = {bid: n for bid, n in holds.items() if bid in flying} if by_itself else holds
+                return Reserved([], holders=waits_for if refused else {}, last_try=alone if due else None,
                                 by_itself=by_itself)
             want = list(indices or [])
             rows = []
@@ -1805,8 +1813,9 @@ class Ledger:
     @staticmethod
     def _due(c: sqlite3.Connection, at: float, campaign_id: str) -> dict[str, int]:
         """How many rows of each of a campaign's admitting batches may go out now, the oldest batch first. A row on its
-        last try goes after all the others and by itself, one at a time with nothing of the campaign beside it: what
-        dies with it then died of nothing else. Once its batch admits no more it holds back only another last try."""
+        last try goes after all the others and by itself, one at a time with nothing of the campaign known to be in
+        flight beside it: what dies with it then died of nothing else. Once its batch admits no more it holds back only
+        another last try."""
         rows, last, busy = dict[str, int](), list[str](), False
         for bid, admits, state, last_try, n in c.execute(
                 "select t.batch_id, b.state = 'admitting', t.state, t.last_try, count(*) from task t "
@@ -1837,10 +1846,11 @@ class Ledger:
             (campaign_id,)).fetchone()
         return None if r is None else (str(r[0]), int(r[1]))
 
-    def only_last_tries(self, batch_id: str) -> bool:
-        """Whether every row left in the batch's backlog is on its last try."""
-        r = self._con.execute("select min(last_try) from task where batch_id = ? and state = 'backlog'",
-                              (batch_id,)).fetchone()
+    def only_last_tries(self, qid: str) -> bool:
+        """Whether every row left in the backlog is on its last try: a batch's, or that of a campaign's batches that
+        still admit."""
+        r = self._con.execute("select min(last_try) from task where state = 'backlog' and batch_id in (select id from "
+                              "batch where id = ? or (campaign_id = ? and state = 'admitting'))", (qid, qid)).fetchone()
         return bool(r[0])
 
     def fresh_tries(self, batch_id: str) -> None:

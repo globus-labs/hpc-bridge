@@ -2952,7 +2952,7 @@ async def test_a_row_that_finds_no_free_cpu_goes_back_and_runs_later(pbs, tmp_pa
     first, go = await _held(pbs, tmp_path, 1, up=False, cores=wide)
     (tmp_path / "second").mkdir()
     led = ledger_of(pbs.app)
-    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}))   # a row this ledger knows nothing of
+    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}, {}, None))   # a row this ledger knows nothing of
     second = await _batch(pbs, f"echo ran >> {tmp_path}/second/mark", 1, cores=1, concurrency=1)
     await _until(pbs, second.batch_id, lambda _got: int(led.task(second.batch_id, 0)["attempt"]) >= 3)
     assert not (tmp_path / "second" / "mark").exists()

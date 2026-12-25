@@ -149,6 +149,7 @@ async def test_a_block_too_near_its_end_gets_nothing_until_it_ends_or_idle_relea
     b = await _rows(app, cid, n=2)
     st = await server._status(app, b.batch_id)
     assert st.counts.backlog == 2, st.counts
+    assert st.phase == "waiting" and "too near its end" in st.reason and st.reason in st.notice, st
     sent = _sent(app)
     now[0] += 31
     await server._status(app, b.batch_id)
