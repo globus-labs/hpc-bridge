@@ -14,7 +14,6 @@ import functools
 import json
 import math
 import os
-import pwd
 import random
 import re
 import shlex
@@ -62,6 +61,7 @@ from hpc_bridge.ledger_session import ledger_of, owner_of
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import EndpointStatus, PartitionShape, ShellOutcome
 from tests.fakes import fake_entry
+from tests.support import node_block
 from tests.support.node_pool import READS, _under, kill
 from tests.swarm_world import BASH, EID, HOSTS, FakeClock, new_server, pbs_world, slurm_stub, slurm_world
 from tests.test_batch_phase1 import _BashRunner, _canary
@@ -78,18 +78,7 @@ SHARED = PartitionShape(name="shared", kind="fractional", cores=16, memory_gb=64
 
 @pytest.fixture(autouse=True)
 def quick(monkeypatch, tmp_path):
-    """The flag on, a sign-in to the exchange, the product's waits short, and the home of a node's commands the one the
-    login shape has: after a reconnect both keep their files under it."""
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
-    monkeypatch.setattr(login, "exchange_token",
-                        lambda app_factory=None: ("xchg-value-for-tests", time.time() + 48 * HOUR))
-    monkeypatch.setattr(node_job, "CALL_TIMEOUT_S", 0.3)
-    for name, value in {"POLL_WAIT_S": 0.0, "POLL_GAP_S": 0.02, "QUIET_S": 0.05, "QUIET_MAX_S": 0.1, "HEAR_EVERY_S": 0.0,
-                        "READ_EVERY_S": 0.0, "RETRY_EVERY_S": 0.0, "RELIST_EVERY_S": 0.02, "MEASURE_S": 5.0,
-                        # a block let go of is looked at by the calls alone, unless the test is `watched`
-                        "LEAVING_EVERY_S": HOUR}.items():
-        monkeypatch.setattr(counterpart_driver, name, value)
+    node_block.quick(monkeypatch, tmp_path)
 
 
 @pytest.fixture
@@ -101,7 +90,7 @@ def watched(monkeypatch, quick):
 
 def _world(kind, tmp_path, **kw):
     w = WORLDS[kind](tmp_path, **kw)
-    assert Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir), "a node's commands would write in the real ~/.hpc-bridge"
+    node_block.own_home()
     w.kind = kind
     w.app.facility.config_template = lambda profile: ("", {
         "partition": "capacity", "walltime": "01:00:00", "nodes_per_block": 1, "max_workers_per_node": 2})
@@ -144,39 +133,8 @@ def _row(w) -> dict:
     return rows[0]
 
 
-async def _yes(w, **said):
-    return await bring_up._ensure_endpoint_up(w.app, confirm_spend=True, **said)
-
-
-async def _up(w, *, hosts=HOSTS[:1], **said):
-    """A block the user approved, running, its node up."""
-    st = await _yes(w, **said)
-    for _ in range(100):   # (on a busy machine the call may be over before its submit is)
-        if st.block_job_id is not None:
-            break
-        await asyncio.sleep(0.1)
-        st = await bring_up._ensure_endpoint_up(w.app)
-    assert st.status == "provisioning", st
-    w.exchange.start(w, hosts=hosts, native=st.block_job_id)
-    st = await bring_up._ensure_endpoint_up(w.app)
-    assert st.status == "up", st
-    return st
-
-
-def _ran(w, native, seconds) -> None:
-    """The scheduler's figure for `native`: `seconds` of a node, at the queue's rate (one unit a node-hour)."""
-    began = w.sched.job(native)["start_time"]
-    end = {"end_time": began + seconds} if w.sched.job(native).get("end_time") else {}
-    w.sched.set(native, elapsed=seconds, billing=1, **end)
-
-
-async def _sh(w, command, session="default", **said):
-    out = await commands._run_shell(w.app, command, session, agent_call=True, **said)
-    for _ in range(200):
-        if out.phase != "running":
-            return out
-        out = await commands._poll_task(w.app, out.task_id, wait=0.5)
-    raise AssertionError(out)
+# the calls that take a block from the yes to a node that answers (tests/support/node_block.py)
+_yes, _up, _ran, _sh = node_block.yes, node_block.up, node_block.ran, node_block.sh
 
 
 # ---- the whole way ---------------------------------------------------------------------------------------------------
