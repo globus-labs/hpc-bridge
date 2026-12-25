@@ -138,6 +138,7 @@ async def test_a_request_is_what_the_block_asks_for_and_it_persists_for_the_sess
     assert (_compute(app)[CORES], _compute(app)[MEM]) == (2, 2) and again.block.cores_per_node == 2
 
 
+@pytest.mark.slow
 async def test_a_size_change_is_a_term_switch_and_the_terms_can_come_back(tmp_path):
     w = on_node(_app(), tmp_path / "a")
     app = w.app

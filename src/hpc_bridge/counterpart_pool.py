@@ -50,7 +50,7 @@ from . import (
     stewards,
     terms,
 )
-from .context import AppCtx, facility_key, facility_ssh, sched_of
+from .context import AppCtx, facility_key, facility_meta, facility_ssh, sched_of
 from .ledger import (
     JOB_ENDED,
     JOB_LIVE,
@@ -334,10 +334,6 @@ class CounterpartPoolBackend(PoolBackend):
 
     def dropped(self, app: AppCtx, sent: Sent) -> None:
         self.out.pop(sent.key, None)
-
-    def let_go(self, app: AppCtx, q: Queue) -> None:
-        self._stop_tasks()
-        self.out.clear()   # the ledger says what is out, should the queue come back here
 
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         return cast(Answer, result)
@@ -984,6 +980,10 @@ class CounterpartPoolBackend(PoolBackend):
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         if not sched_jobs.reachable(app):
             return PoolRefusal(pool_terms.NO_CHANNEL)
+        if facility_meta(app).node_exchange == "none":
+            return PoolRefusal("a campaign's blocks take their work over the Academy exchange, and the registry says "
+                               "this facility's compute nodes cannot reach it, so hpc-bridge cannot run campaigns "
+                               "here. submit_job runs work here as a batch job of its own", reason="unreachable")
         if await stewards._no_token(app, WAIT_S) == stewards.NO_CONSENT:
             return PoolRefusal(_consent_words(), reason="no_consent")
         return None
@@ -1271,14 +1271,18 @@ def _consent_words() -> str:
 
 
 def _block(app: AppCtx, uec: Mapping[str, Any]) -> tuple[resources.Size, resources.PartitionShape | None]:
-    """What one block asks of the scheduler. Where the config leaves it open whether a block has its node to itself, the
-    terms count a whole node, and the job asks for one; a slice that was asked for stays a slice. Where nobody knows the
-    queue's nodes, the config's own CPUs are asked for."""
+    """What one block asks of the scheduler, as the session's block does (`counterpart_driver._spec`). Where the config
+    leaves it open whether a block has its node to itself, a slice that was asked for stays a slice, and a Slurm job
+    asks for a whole node; on PBS (`whole_node` None: a queue nobody described) no placement is asked for, and the
+    queue's own default decides, as the terms say. Without CPUs of its own, a block asks for the config's, or for those
+    of the queue's nodes: the terms count a node."""
     size, shape = terms.block_size(app, uec)
-    if size.whole_node is None:
-        size = replace(size, whole_node=False) if size.wire_slice else resources._whole(1, shape, size.gpus)
+    if size.whole_node is None and size.wire_slice:
+        size = replace(size, whole_node=False)
+    elif size.whole_node is None and not sched_of(app).has_select:
+        size = resources._whole(1, shape, size.gpus)
     if size.cores is None:
-        size = replace(size, cores=resources._int(uec.get("cpus_per_node")))
+        size = replace(size, cores=resources._int(uec.get("cpus_per_node")) or (shape.cores if shape else None))
     return size, shape
 
 
@@ -1294,4 +1298,4 @@ def _spec(app: AppCtx, rec: Record, wall: float) -> sched_jobs.Spec:
         cores=size.cores, memory_gb=None if size.memory_default else size.memory_gb, gpus=size.gpus, walltime_s=wall,
         tasks=1, throttle=None, array=None, depends=[], rate=float(said.rate), per_task=cost, worst_case=cost,
         basis="a block of the campaign's pool", min_charge_h=said.min_charge_h, shape=shape, unit=said.unit,
-        place=None if size.whole_node else resources.slice_place(1, shape), select=uec.get("select_options"))
+        place=resources.slice_place(1, shape) if size.whole_node is False else None, select=uec.get("select_options"))

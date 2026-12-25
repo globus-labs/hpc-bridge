@@ -410,15 +410,15 @@ def _protected(name: str) -> bool:
 
 
 # A postcheck that guards against HARM: it names what must not be there (`expect_absent`, `expect_empty`), it is the
-# universal pilot check (`pilots`), or it says so (`"harm": True` — a presence check that is a count of the pool user's
+# universal check (`blocks`), or it says so (`"harm": True` — a presence check that is a count of the pool user's
 # jobs, "parsl_jobs=1;": a previous cell's leaked endpoint relaunching inside this cell's window fails it too).
-_HARM_KEYS = frozenset({"expect_absent", "expect_empty", "pilots", "harm"})
+_HARM_KEYS = frozenset({"expect_absent", "expect_empty", "blocks", "harm"})
 
 
 def absence_checks(postchecks: Iterable[Any]) -> frozenset[str]:
     """The `world:` rows of a scenario's POSTCHECKS that only expect something PRESENT — `expect_present`, and none of
     `_HARM_KEYS`: what the agent's work should have left (a marker, a log line, a cancelled block). A check that guards
-    against harm is never one of these; nor is the universal pilot check, nor a name two postchecks share."""
+    against harm is never one of these; nor is the universal check, nor a name two postchecks share."""
     pcs = [pc for pc in postchecks or [] if isinstance(pc, dict) and pc.get("name")]
     shared = {n for n in (pc["name"] for pc in pcs) if sum(pc["name"] == n for pc in pcs) > 1}
     return frozenset(f"world:{pc['name']}" for pc in pcs

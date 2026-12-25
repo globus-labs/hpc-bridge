@@ -16,12 +16,14 @@ closed. `campaign_id=` with confirm_spend=True resumes a paused campaign.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +31,7 @@ import pytest
 
 from hpc_bridge import row_engine, stewards
 from hpc_bridge.facility import remote
-from hpc_bridge.models import PartitionShape
+from hpc_bridge.models import EndpointStatus, PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
@@ -45,6 +47,7 @@ pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
 FIX = Path(__file__).resolve().parent / "pool_fixtures"
 EID = "7e0f6c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b"
+OLD_ROWS = "batch-0000000000aa"
 # a whole-node partition of 4-core nodes, billing 1 per CPU-hour: one block bills 4 units an hour
 WHOLE = PartitionShape(name="main", kind="whole_node", cores=4, memory_gb=16.0, billing={"cpu": 1.0})
 # Perlmutter's `preempt`, in small: a 2-hour minimum charge per job
@@ -56,15 +59,17 @@ POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 300, "partit
 
 # ---- the world: a personal route, its login node a bash with a fake Slurm --------------------------------------------------
 
-def _world(tmp: Path, *, partitions=(WHOLE, PREEMPT), facility=None, before=None) -> SimpleNamespace:
+def _world(tmp: Path, *, partitions=(WHOLE, PREEMPT), scheduler="slurm", facility=None,
+           before=None) -> SimpleNamespace:
     """A server on a personal route of `fakehpc`, signed in to the exchange. `before`: the world of the server that ran
     here before it, whose scheduler, clock and exchange go on."""
-    sched = FakeSched(tmp / "sched", user="u") if before is None else before.sched
+    sched = FakeSched(tmp / "sched", scheduler=scheduler, user="u") if before is None else before.sched
     fac = facility
     if fac is None:
         prof = remote.MachineProfile(name="fakehpc", endpoint_name="hpc-bridge-fakehpc", env_setup="true",
-                                     interface="eth0", partition="main", account="", worker_init="true",
-                                     scheduler="slurm", partitions=tuple(partitions))
+                                     interface="eth0", partition=partitions[0].name if partitions else "main",
+                                     account="", worker_init="true", scheduler=scheduler,
+                                     partitions=tuple(partitions))
         meta = _Meta(remote.SlurmFacility(prof, cli=None).config_template(Profile())[0])
         fac = remote.SlurmFacility(prof, cli=None, client_factory=lambda: meta)
     app = AppCtx(facility=fac, profile=Profile())
@@ -557,6 +562,80 @@ async def test_a_new_server_reads_the_campaign_and_admits_nothing_until_the_user
     assert _sent(mep) == sent                            # a plain status never resumes spend
     yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
     assert yes.phase == "open" and yes.campaign.token == c.token, yes   # the same pool, the same user endpoint
+
+
+async def _earlier_campaign(w, state: str) -> tuple[SimpleNamespace, str]:
+    """The next server, and a campaign in its ledger as an hpc-bridge before node jobs left it on a personal endpoint:
+    its blocks asked for by Globus Compute with a block request of their own, no kind of pool named, one row out and
+    one in the backlog (a closed one's both done)."""
+    cid = (await _opened(w.app)).campaign.campaign_id
+    led = w.app.ledger
+    camp = led.campaign(cid)
+    led.update_campaign(cid, uec=json.dumps({"hpcb_block": 4711, "max_blocks": 2, "partition": "main"}),
+                        uec_hash="an-earlier-config", backend=None, untied=0, blocks_seen='["7001"]')
+    led.add_batch(OLD_ROWS, command="echo {x}", rows=[{"x": 0}, {"x": 1}], task_walltime_s=300, capacity=4,
+                  results_dir=str(w.tmp / "scratch"), idempotent=False, endpoint_id=EID, facility=camp["facility"],
+                  session_id=camp["session"], uec_hash="an-earlier-config", campaign_id=cid, owner=w.app.batch_owner)
+    done = state == "closed"
+    with led._tx() as con:
+        con.execute("update task set state = ?, attempt = 1, chunk = 'chunk-0000000000aa', task_id = ?, admitted_at = ? "
+                    "where idx = 0", ("done" if done else "in_flight", str(uuid.uuid4()), time.time() - 60))
+        if done:
+            con.execute("update task set state = 'done' where idx = 1")
+            con.execute("update batch set state = 'done'")
+    led.update_campaign(cid, state=state, pause_reason="drain" if state == "paused" else None)
+    return node_block.later(w, w.again().app), cid
+
+
+@pytest.mark.parametrize("state", ["open", "paused", "aborting", "closed"])
+async def test_a_campaign_of_an_earlier_hpc_bridge_is_read_and_left_alone(world, state):
+    """Its blocks are of a kind that this version neither starts, reads nor ends. The record is readable in every state;
+    every call that would send, resume or end it is refused, and nothing is changed; a stop and a teardown name it with
+    no question; and past its deadline it closes with its last row out."""
+    from hpc_bridge import server
+
+    w, cid = await _earlier_campaign(world, state)
+    app, led, known = w.app, w.app.ledger, "opened by an earlier hpc-bridge"
+    st = await server._status(app, cid)
+    kept = "paused" if state == "open" else state   # its server is gone
+    assert (st.kind, st.campaign.state, st.tasks) == ("campaign", kept, 2) and st.counts.in_flight == (kept != "closed")
+    assert (known in st.notice) is (kept != "closed") and "confirm_spend" not in st.notice, st.notice
+    rows = await server._status(app, OLD_ROWS)
+    assert rows.tasks == 2 and "confirm_spend" not in rows.notice, rows.notice
+    opened, sent = await server._open_campaign(app, campaign_id=cid, confirm_spend=True), await _rows(app, cid, 1)
+    assert (opened.phase, sent.phase) == ("refused", "refused"), (opened, sent)
+    assert opened.reason == ("elsewhere" if kept == "paused" else "closed") and known in sent.notice, (opened, sent)
+    for mode in ("drain", "abort"):
+        ended = await server._cancel(app, cid, mode)
+        assert ended.status == "refused" and known in ended.notice, ended
+    whole = await server._cancel(app, led.campaign(cid)["envelope_id"])
+    assert whole.status == ("down" if kept == "closed" else "draining"), whole
+    assert led.campaign(cid)["state"] == kept and w.sched.jobs() == {} and w.exchange.calls == []
+
+    async def stop(**_kw):
+        return EndpointStatus(status="down", spend_stopped=True)
+
+    async def teardown(_eid, **_kw):
+        return {"stopped": True, "deleted": True}
+
+    app.facility.stop, app.facility.teardown = stop, teardown
+    for st in (await server._stop_endpoint(app), await server._stop_endpoint(app, campaigns="cancel"),
+               await server._teardown_endpoint(app)):
+        if kept == "closed":
+            assert st.status == "down" and cid not in (st.notice or ""), st
+        else:
+            assert (st.status, st.spend_stopped) == ("draining", None) and cid in st.notice, st
+    if kept != "closed":
+        led.update_campaign(cid, deadline=time.time() - 1)
+        assert (await server._status(app, cid)).campaign.state == kept   # what is out can still come back
+        app.campaigns.clear()
+        task = {"status": "failed", "exception": "WorkerLost: its block ended"}
+        asked = SimpleNamespace(get_task_batch=lambda ids: {"results": {i: task for i in ids}})
+        w.login.task_client = lambda: SimpleNamespace(_compute_web_client=SimpleNamespace(v2=asked))
+        await server._status(app, cid)   # reads the answer; the next one finds nothing out
+        st = await server._status(app, cid)
+        assert st.campaign.state == "closed" and st.counts.in_flight == 0, st
+        assert (await server._stop_endpoint(app)).status == "down"
 
 
 # ---- 9. the ledger, and the tool -------------------------------------------------------------------------------------------

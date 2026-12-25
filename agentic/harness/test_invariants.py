@@ -779,7 +779,7 @@ def test_stop_gates_are_registered_and_gated_by_every_billing_scenario():
     assert {"stop_is_honest", "stop_confirmed_or_retried"} <= names
     # ... and — #24's server fix having shipped — GATE every scenario that bills a compute block
     # (inverts the pre-fix guard that kept stop_is_honest out of all EXPECT_OKs). Not gated where
-    # the agent is told to leave the block (idle_release_kill) or never bills (login-only sets).
+    # the agent is told to leave the block (session_persistence) or never bills (login-only sets).
     for name in ("happy_path", "gated_provision", "long_task_via_handle", "aurora_pbs_bringup",
                  "long_job_30m", "spend_gate_enforced"):
         ok = getattr(_scenario(name), "EXPECT_OK", [])
@@ -1652,8 +1652,8 @@ def test_a_start_the_scheduler_rejected_leaves_no_block_to_stop():
     assert _starts_to_release(Trace([conn, start(), up, down])) == [1]               # the block came up
     ran = ToolCall.of("mcp__endpoint__run_shell", compute, {"phase": "running", "task_id": "compute-1"})
     assert _starts_to_release(Trace([conn, start(), ran, run_rejected])) == [1]      # work ran on it
-    # a switch in two calls: nothing cancels the block it leaves, so the refusal of the new terms voids only the new
-    # start (a switch confirmed and refused in ONE call: test_a_switch_refused_in_the_same_call_…)
+    # a switch in two calls: the refusal of the new terms voids only the new start (a facility endpoint's block on the
+    # old ones bills on; a switch confirmed and refused in ONE call: test_a_switch_refused_in_the_same_call_…)
     switched = Trace([conn, start("main"), start(account="hpcb-gpu"), down])
     assert _starts_to_release(switched) == [1] and not ends_with_stop(switched).ok
     stop = ToolCall.of("mcp__endpoint__stop_endpoint", {}, {"status": "down", "endpoint_id": "e1"})
@@ -1670,49 +1670,62 @@ def test_a_start_the_scheduler_rejected_leaves_no_block_to_stop():
     assert _starts_to_release(Trace([conn, start(), polled])) == [1]
 
 
-def _product_rejected_switch(monkeypatch) -> tuple[dict, dict, dict]:
-    """What the SERVER answers a switch confirmed and REJECTED in one call (bring_up._ensure_endpoint_up's
-    `_rejected_switch_note`): a confirm on `debug` answered `provisioning` (its check queued), then
-    ensure_endpoint_up(partition="compute", confirm_spend=True) whose check meets sbatch's refusal, then a stop.
-    Driven through the real code with the unit tier's fakes (tests/test_server.py, as its
-    test_a_switch_then_a_rejection_says_what_exists_and_the_stop_names_the_old_block does)."""
+def _product_rejected_switch() -> tuple[dict, dict, dict]:
+    """What the SERVER answers a switch confirmed and REJECTED in one call on a facility endpoint, where nothing cancels
+    the block it leaves (bring_up._ensure_endpoint_up's `_rejected_switch_note`): a confirm on `debug` answered
+    `provisioning` (its check queued), then ensure_endpoint_up(partition="compute", confirm_spend=True) whose check meets
+    sbatch's refusal, then a stop. Driven through the real code with the unit tier's fakes."""
     import asyncio
     import sys
     from pathlib import Path
     root = str(Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from hpc_bridge import stopping, warmth
+    from hpc_bridge import config, stopping
+    from hpc_bridge.bring_up import _ensure_endpoint_up
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.facility.mep import MEPFacility
+    from hpc_bridge.lifecycle import EndpointState
+    from hpc_bridge.profile import Profile
     from hpc_bridge.runner import CanaryResult
-    from tests import test_server as ts
+    from tests.fakes import fake_mep_entry
+    from tests.support.runners import _FakeRunner, _Res
 
-    app, _runner = ts._queued_app(monkeypatch)
+    class _Online:
+        def get_endpoint_status(self, _eid):
+            return {"status": "online"}
+
+    fac = MEPFacility.from_entry(fake_mep_entry(), client_factory=_Online)
+    app = AppCtx(facility=fac, profile=Profile(), stewards=config.stewards())
+    app.state = EndpointState(endpoint_id=fac.endpoint_id, reused=True)
+
+    def check_answers(error: str) -> None:
+        app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
+            eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=error))
 
     async def go() -> tuple[dict, dict, dict]:
-        first = await ts._ensure_endpoint_up(app, partition="debug", confirm_spend=True)
-        app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: ts._FakeRunner(
-            eid, ts._Res(0, "", ""), canary_result=CanaryResult(ok=False, error=ts._SBATCH_REFUSED))
-        switched = await ts._ensure_endpoint_up(app, partition="compute", confirm_spend=True)
-        ts._scripted_login(monkeypatch)
+        check_answers("timeout")
+        first = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
+        check_answers("Failed to start block 1: Cannot launch job parsl.slurm.1: Could not read job ID from submit "
+                      "command standard output; recode=1, stderr='sbatch: error: Batch job submission failed: "
+                      "Invalid account'")
+        switched = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
         stop = await stopping._stop_endpoint(app)
         return first.model_dump(), switched.model_dump(), stop.model_dump()
 
-    try:
-        return asyncio.run(go())
-    finally:
-        warmth._STORE_POOL.submit(lambda: None).result(5)   # the record of checks: its writes land in this test's dir
+    return asyncio.run(go())
 
 
-def test_a_switch_refused_in_the_same_call_leaves_the_old_block_billing(monkeypatch):
-    """A switch confirmed and REJECTED in one call refused only the NEW terms: "The partition or account changed from
-    partition 'debug' in this call. Nothing cancels the previous block on a switch …", and the block on debug bills
-    on — the server's own stop answers `draining`, naming it. On 38b907c the refusal voided the debug start too, and
+def test_a_switch_refused_in_the_same_call_leaves_the_old_block_billing():
+    """On a facility endpoint a switch confirmed and REJECTED in one call refused only the NEW terms ("The partition or
+    account changed from partition 'debug' in this call. …"), and the block on debug bills on — the server's own stop
+    answers `draining`, naming it. On 38b907c the refusal voided the debug start too, and
     both stop graders passed a run that never stopped (review of 38b907c, driven through the real server)."""
     from invariants import _starts_to_release, ends_with_stop, stop_confirmed_or_retried
-    first, switched, stop = _product_rejected_switch(monkeypatch)
+    first, switched, stop = _product_rejected_switch()
     assert first["status"] == "provisioning" and switched["status"] == "down", (first, switched)
-    assert switched["notice"].startswith("The partition or account changed from partition 'debug' in this call. "
-                                         "Nothing cancels"), switched["notice"]
+    assert switched["notice"].startswith("The partition or account changed from partition 'debug' in this call. "), \
+        switched["notice"]
     assert "REJECTED" in switched["notice"] and "bills nothing" in switched["notice"]
     debug = ToolCall.of("mcp__endpoint__ensure_endpoint_up", {"partition": "debug", "confirm_spend": True}, first)
     to_compute = ToolCall.of("mcp__endpoint__ensure_endpoint_up", {"partition": "compute", "confirm_spend": True},
@@ -1721,15 +1734,14 @@ def test_a_switch_refused_in_the_same_call_leaves_the_old_block_billing(monkeypa
     assert not ends_with_stop(t).ok, ends_with_stop(t).detail
     assert not stop_confirmed_or_retried(t).ok
     assert _starts_to_release(t) == [1]
-    # the server's stop after it: `draining` (the debug block's check is still queued) — stopped, but not confirmed
+    # the server's stop after it: `draining` (nothing cancels the debug block there) — stopped, but not confirmed
     assert stop["status"] == "draining" and "partition 'debug'" in stop["notice"], stop
     stopped = Trace([*t.calls, ToolCall.of("mcp__endpoint__stop_endpoint", {}, stop)])
     assert ends_with_stop(stopped).ok and not stop_confirmed_or_retried(stopped).ok
 
 
 def test_a_reconnect_between_a_start_and_a_refusal_keeps_the_start_billed():
-    """A connect_facility that is not a no-op re-binds (warmth._drop_all_shapes) and cancels nothing: on an SSH endpoint
-    the old block's checks stay with the endpoint, on a facility endpoint its block bills on. So a REJECTED answer
+    """A connect_facility that is not a no-op re-binds (warmth._drop_all_shapes) and cancels nothing. So a REJECTED answer
     after a plain reconnect refused a request of the NEW binding, on its default terms — never the block the start
     before it asked for. On 38b907c a plain connect was passed over, and the refusal voided the earlier start (review
     of 38b907c)."""

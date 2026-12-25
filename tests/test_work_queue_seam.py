@@ -112,9 +112,6 @@ class _Nodes(PoolBackend):
     def dropped(self, app, sent):
         return
 
-    def let_go(self, app, q):
-        return
-
     def read(self, app, q, sent, result):
         got = row_engine.parse_chunk(result)
         return Answer(key=got.chunk, reports=got.reports, unstarted=got.unstarted)

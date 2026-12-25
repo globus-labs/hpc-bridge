@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """The ADMIN TAP: the scheduler as the cluster's ADMIN sees it, sampled every few seconds while a cell runs — for a world
-check that must not take hpc-bridge's word for anything (queued_check_relaunch: did the endpoint submit a NEW pilot
-after `stop_endpoint` answered `down`?).
+check that must not take hpc-bridge's word for anything (the value study: which jobs ran, and for how long).
 
 The admin channel exists only on the HOST (targets.py: `docker exec` into the fake cluster's controller, as root), while
 the graders run in the jail, so the two halves meet in the runs volume both mount (run_smoke.sh: `agentic/runs` on the
@@ -11,20 +10,10 @@ host is `/work/hpc-bridge/agentic/runs` in the jail):
   removes the file on exit. Every `every_s` seconds it runs the scenario's command through the admin channel
   (`{user}` = the cell's pool user, as ADMIN_SETUP's) and adds one JSON line: {"t": host epoch, "rc", "out"}. The file
   is replaced whole each time (`publish`), never appended to. It watches the pid that started it (`--parent-pid`): a run_smoke.sh killed outright (SIGKILL: no EXIT trap) would
-  otherwise leave it sampling — and holding pilots — for MAX_RUN_S; it then exits and removes its files itself. Its
+  otherwise leave it sampling for MAX_RUN_S; it then exits and removes its files itself. Its
   pid is in `<tap file>.pid`, which run_suite's emergency cleanup reads to stop the tap of a cell it abandons.
 - JAIL — run.py hands the file (HPCB_ADMIN_TAP) to the scenario's WORLD_CHECKS as a `TapReader`; they wait for the
   samples they need and parse them (`parse_slurm_sample`). The bundle keeps every sample (`admin-tap.jsonl`).
-- ASKING FOR JOBS BY ID — a world check that knows job ids (the cell's own pilot) writes them to `<tap file>.ids`
-  (`TapReader.request_ids`); the host tap then adds the scenario's `ids_cmd` (`{ids}` = those ids) to every sample and
-  takes one at once, its rows under their own tag (`HPCB_J`): a lookup by a KNOWN id can never see a relaunch (its id
-  is unknown), so it says what became of a job, never that the sampling could see one.
-- ASKING FOR A HOLD — a script that must keep an endpoint's NEXT pilots from ever starting writes `<tap file>.hold`
-  (`TapReader.request_hold`: the endpoint's `uep.<eid>` marker and the first job id to hold); the host tap then adds the
-  scenario's `hold_cmd` (`{marker}`, `{from}`) to every sample — `scontrol hold` as the admin on each PENDING job of that
-  marker from that id on — and takes one at once. A hold cannot catch a job an idle node starts within a second of its
-  sbatch; the scenario keeps such jobs PENDING first (queued_check_relaunch: a singleton dependency), and the hold then
-  keeps them from ever running, whatever else ends.
 
 EVERY QUERY SAYS HOW IT ENDED: each runs as `{ query; echo "HPCB_RC $?"; } 2>&1 | sed 's/^/<tag> /'` — the sample's
 own `rc` is the last sed's — and a tagged line that is not a job row (a Slurm error) is an error of that sample. A
@@ -44,7 +33,6 @@ scenario_knobs.py imports on the host).
 from __future__ import annotations
 
 import argparse
-import asyncio
 import contextlib
 import json
 import math
@@ -54,7 +42,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,51 +60,6 @@ SINCE_MARGIN_S = 300                # `{since}`: the window sacct starts this lo
 def _stop(_signum, _frame) -> None:
     # SystemExit from inside subprocess.run kills its child (`docker exec`) and unwinds: the tap ends at once
     raise SystemExit(0)
-
-
-_JOB_ID = re.compile(r"^[0-9]{1,12}(?:_[0-9]{1,8})?$")
-MAX_IDS = 32
-
-
-def ids_path(out: Path | str) -> Path:
-    """Where the jail asks the host tap for jobs by id: beside the tap file."""
-    out = Path(out)
-    return out.with_name(out.name + ".ids")
-
-
-def read_ids(path: Path) -> list[str]:
-    """The job ids asked for — only scheduler job ids (digits, an array's `_n`), at most MAX_IDS, sorted: the file
-    comes from the jail and the ids go into a root shell on the controller."""
-    try:
-        words = path.read_text().split()
-    except OSError:
-        return []
-    return sorted({w for w in words if _JOB_ID.match(w)}, key=lambda w: (len(w), w))[:MAX_IDS]
-
-
-_MARKER = re.compile(r"^uep\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[0-9a-f-]{36})?$")
-
-
-def is_marker(marker: str) -> bool:
-    """A whole endpoint marker, `uep.<eid>` (or `uep.<eid>.<uep id>`) — never a bare `uep.`, which every pilot matches."""
-    return bool(_MARKER.match(marker or ""))
-
-
-def hold_path(out: Path | str) -> Path:
-    """Where a script asks the host tap to hold an endpoint's next pilots: beside the tap file."""
-    out = Path(out)
-    return out.with_name(out.name + ".hold")
-
-
-def read_hold(path: Path) -> tuple[str, str] | None:
-    """(marker, first job id) asked for, or None — only an endpoint marker and a job id pass: they go into a root shell."""
-    try:
-        words = path.read_text().split()
-    except OSError:
-        return None
-    if len(words) == 2 and _MARKER.match(words[0]) and words[1].isdigit() and len(words[1]) <= 12:
-        return words[0], words[1]
-    return None
 
 
 def pid_path(out: Path | str) -> Path:
@@ -145,8 +88,8 @@ def publish(out: Path, text: str) -> None:
 
 
 def tap_files(out: Path | str) -> list[Path]:
-    """Every file of a tap: the samples (and their next content), the id and hold requests, the pid."""
-    return [Path(out), _new_path(out), ids_path(out), hold_path(out), pid_path(out)]
+    """Every file of a tap: the samples (and their next content), the pid."""
+    return [Path(out), _new_path(out), pid_path(out)]
 
 
 _START_PPID = os.getppid()   # the process that started this one (run_smoke.sh, when it passes its own pid)
@@ -166,14 +109,12 @@ def alive(pid: int | None) -> bool:
     return not (pid == _START_PPID and os.getppid() != pid)
 
 
-def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float = MAX_RUN_S, ids_cmd: str = "",
-        hold_cmd: str = "", parent_pid: int | None = None,
+def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float = MAX_RUN_S, parent_pid: int | None = None,
         run: Callable[[list[str]], tuple[int, str]] | None = None, sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic, parent_alive: Callable[[int | None], bool] = alive) -> int:
     """Run `admin + [cmd]` every `every_s` seconds (the first at once) and add one sample per run to `out` (`publish`), until
-    signalled, `max_s` has passed, or `parent_pid` is gone (then it removes its files: nobody else will). With ids asked
-    for (`ids_path`) and an `ids_cmd`, or a hold asked for (`hold_path`) and a `hold_cmd`, each sample runs those too,
-    and a new request is answered at once rather than at the next tick. Returns the number of samples written."""
+    signalled, `max_s` has passed, or `parent_pid` is gone (then it removes its files: nobody else will). Returns the
+    number of samples written."""
     def _run(argv: list[str]) -> tuple[int, str]:
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=SAMPLE_TIMEOUT_S, stdin=subprocess.DEVNULL)
@@ -185,30 +126,6 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
 
     run = run or _run
     t0 = clock()
-    asked, held = ids_path(out), hold_path(out)
-
-    def requests() -> tuple[list[str], tuple[str, str] | None]:
-        return (read_ids(asked) if ids_cmd else []), (read_hold(held) if hold_cmd else None)
-
-    def sample_once(elapsed: float) -> tuple[list[str], tuple[str, str] | None]:
-        ids, hold = requests()
-        # `{since}`: the window opens at the tap's own start — the cell's jobs, not another cell's two hours of history
-        # (a multi-line `sbatch --wrap` SubmitLine, an array or a het job of the pool user's past is not this cell's)
-        parts = [cmd.replace("{since}", f"now-{int(elapsed) + SINCE_MARGIN_S}")]
-        if hold:   # first: a pilot it holds is then in this very sample, as held
-            parts.insert(0, hold_cmd.replace("{marker}", hold[0]).replace("{from}", hold[1]))
-        if ids:
-            parts.append(ids_cmd.replace("{ids}", ",".join(ids)))
-        rc, text = run([*admin, "; ".join(parts)])
-        sample: dict = {"t": round(time.time(), 3), "rc": rc, "out": text[-OUT_CAP:]}
-        if ids:
-            sample["ids"] = ids
-        if hold:
-            sample["hold"] = list(hold)
-        lines.append(json.dumps(sample) + "\n")
-        publish(out, "".join(lines))
-        return ids, hold
-
     lines: list[str] = []
     orphaned = False
     with contextlib.suppress(OSError):
@@ -216,13 +133,15 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
     out.touch()
     try:
         while not orphaned and (elapsed := clock() - t0) < max_s:
-            asked_now = sample_once(elapsed)
-            for _ in range(max(1, math.ceil(every_s))):   # a second at a time: a new request is answered at once
+            # `{since}`: the window opens at the tap's own start — the cell's jobs, not another cell's two hours of history
+            # (a multi-line `sbatch --wrap` SubmitLine, an array or a het job of the pool user's past is not this cell's)
+            rc, text = run([*admin, cmd.replace("{since}", f"now-{int(elapsed) + SINCE_MARGIN_S}")])
+            lines.append(json.dumps({"t": round(time.time(), 3), "rc": rc, "out": text[-OUT_CAP:]}) + "\n")
+            publish(out, "".join(lines))
+            for _ in range(max(1, math.ceil(every_s))):   # a second at a time: a dead parent is noticed at once
                 sleep(min(1.0, every_s))
                 if not parent_alive(parent_pid):
                     orphaned = True
-                    break
-                if requests() != asked_now:
                     break
     finally:
         # orphaned: run_smoke.sh died without its EXIT trap — nobody else will remove the tap's files
@@ -249,9 +168,7 @@ def main(argv: list[str]) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, _stop)
     tap(args.out, admin, str(knob["cmd"]).replace("{user}", args.user),
-        every_s=float(knob.get("every_s") or DEFAULT_EVERY_S), max_s=args.max_s,
-        ids_cmd=str(knob.get("ids_cmd") or "").replace("{user}", args.user),
-        hold_cmd=str(knob.get("hold_cmd") or "").replace("{user}", args.user), parent_pid=args.parent_pid)
+        every_s=float(knob.get("every_s") or DEFAULT_EVERY_S), max_s=args.max_s, parent_pid=args.parent_pid)
     return 0
 
 
@@ -277,12 +194,11 @@ def read_samples(path: Path | None) -> list[dict]:
 
 
 # The window sacct (slurm-wlm 23.11.4 on the fake controller, verified by hand 2026-10-15): without `-s` it lists the
-# jobs that were ELIGIBLE in the window, and a pilot held by `--begin` never is — `-S now-2hours` alone listed nothing
-# for the first live run's cancelled pilot; with `-s` but no END time (`-E now`) it lists nothing at all; with both it
-# lists the jobs that have ENDED in the window, held ones included once cancelled. It does NOT list a held job that is
-# still PENDING: in both live phase-`second` bundles the held relaunch was in squeue in 38 samples and in sacct once,
-# after its cancel. `squeue -t all` is what sees a pending relaunch; the window sacct sees the finished ones. These six
-# states are the ones verified there.
+# jobs that were ELIGIBLE in the window, and a job held by `--begin` never is — `-S now-2hours` alone listed nothing for
+# such a job once cancelled; with `-s` but no END time (`-E now`) it lists nothing at all; with both it lists the jobs
+# that have ENDED in the window, held ones included once cancelled. It does NOT list a held job that is still PENDING:
+# `squeue -t all` is what sees a pending job; the window sacct sees the finished ones. These six states are the ones
+# verified there.
 SACCT_STATES = "CA,CD,F,PD,R,TO"
 _SACCT_FIELDS = "JobID,JobName,State,Submit,Start,End,SubmitLine"
 _TIMES = "TZ=UTC SLURM_TIME_FORMAT=%s"
@@ -296,9 +212,8 @@ def _tagged(query: str, tag: str) -> str:
 def slurm_sample_cmd(*, history: str = "{since}") -> str:
     """One Slurm sample through the admin channel, as tagged lines (`parse_slurm_sample`): the controller's clock, the
     pool user's jobs in the controller (`HPCB_Q`: `squeue -t all` — queued and running, AND those finished within
-    MinJobAge, 300 s on the fake profiles, so a pilot cancelled between two samples is still seen; `%o` is the batch
-    script — a parsl pilot's sits under `uep.<eid>.<…>/submit_scripts/`, so it carries the endpoint's marker, as the
-    StdOut path does for scheduler_ops._release_cmd), and its accounting from `history` (default `{since}`, which the
+    MinJobAge, 300 s on the fake profiles, so a job cancelled between two samples is still seen; `%o` is the batch
+    script), and its accounting from `history` (default `{since}`, which the
     tap fills with its own start) to now, the jobs that ENDED in SACCT_STATES (`HPCB_A`; SubmitLine names the same
     script). Each query ends with its own exit status. Times in epoch seconds
     (SLURM_TIME_FORMAT=%s, glibc's strftime); TZ=UTC so a Slurm that ignores the format prints ISO times in UTC, which
@@ -307,20 +222,6 @@ def slurm_sample_cmd(*, history: str = "{since}") -> str:
             + _tagged(f"{_TIMES} squeue -u {{user}} -h -t all -o '%i|%T|%V|%r|%o'", "HPCB_Q") + "; "
             + _tagged(f"{_TIMES} sacct -u {{user}} -X -n -P -S {history} -E now -s {SACCT_STATES} -o {_SACCT_FIELDS}",
                       "HPCB_A"))
-
-
-def slurm_ids_cmd() -> str:
-    """The tap's `ids_cmd` for Slurm: the jobs asked for by id (`{ids}`) from accounting, under their own tag
-    (`HPCB_J`) — `sacct -j` finds a job whatever its eligibility or age, but only a job whose id is already known."""
-    return _tagged(f"{_TIMES} sacct -j {{ids}} -X -n -P -o {_SACCT_FIELDS}", "HPCB_J")
-
-
-def slurm_hold_cmd() -> str:
-    """The tap's `hold_cmd` for Slurm: `scontrol hold` (as the admin: reason JobHeldAdmin) on every PENDING job of the pool
-    user whose batch script carries `{marker}`, from job id `{from}` on, once each; `HPCB_HELD <id>` says so."""
-    return ("for j in $(squeue -u {user} -h -t PD -o '%i|%r|%o' 2>/dev/null "
-            "| awk -F'|' -v m={marker} -v f={from} 'index($3,m) && $1+0 >= f+0 && $2 != \"JobHeldAdmin\" {print $1}'); "
-            "do scontrol hold \"$j\" && echo \"HPCB_HELD $j\"; done")
 
 
 def slurm_time(raw: str) -> float | None:
@@ -341,7 +242,7 @@ class SlurmJob:
     job_id: str
     state: str                    # the first word (sacct says `CANCELLED by 0`)
     submit: float | None          # epoch seconds, the controller's clock
-    command: str                  # squeue's batch script / sacct's SubmitLine: where the `uep.<eid>` marker is
+    command: str                  # squeue's batch script / sacct's SubmitLine: whose job it is
     source: str                   # "squeue" | "sacct"
     reason: str = ""              # squeue: why it is PENDING (BeginTime, Resources, …)
     name: str = ""                # sacct: JobName
@@ -357,9 +258,6 @@ class SlurmSample:
     queue: list[SlurmJob] = field(default_factory=list)     # HPCB_Q: squeue -t all
     history: list[SlurmJob] = field(default_factory=list)   # HPCB_A: the window sacct
     error: str = ""               # why this sample is not CLEAN (a query that failed or did not end, no clock); "" if it is
-    held: list[str] = field(default_factory=list)   # jobs the tap's hold_cmd held in this sample (`HPCB_HELD <id>`)
-    by_id: list[SlurmJob] = field(default_factory=list)     # HPCB_J: sacct -j <known ids> — never evidence of sight
-    by_id_error: str = ""         # the by-id lookup failed (report-only: it never makes the sample unclean)
     skipped: int = 0              # lines of a query that ended 0 that are not job rows (a multi-line SubmitLine)
 
     @property
@@ -369,9 +267,8 @@ class SlurmSample:
         return not self.error
 
 
-_STREAMS = {"HPCB_Q": "squeue", "HPCB_A": "the window sacct", "HPCB_J": "sacct -j"}
-_REQUIRED = ("HPCB_Q", "HPCB_A")   # the sampling's own queries: each must report how it ended
-# A row's job id as Slurm prints it: plain (every pilot of ours), an array task or a pending array (`42_7`,
+_STREAMS = {"HPCB_Q": "squeue", "HPCB_A": "the window sacct"}   # the sample's queries: each must report how it ended
+# A row's job id as Slurm prints it: plain (every block of ours), an array task or a pending array (`42_7`,
 # `42_[1-3]`), a het job component (`43+0`). Read leniently: such a row is a job (not an error), never ours.
 _ROW_ID = re.compile(r"^[0-9]+(?:_(?:[0-9]+|\[[0-9,%\-]+\])|\+[0-9]+)?$")
 
@@ -387,24 +284,22 @@ def _job_row(tag: str, rest: str, now: float | None) -> SlurmJob | None:
     if len(f) == 7 and _ROW_ID.match(f[0].strip()):
         return SlurmJob(job_id=f[0].strip(), name=f[1].strip(), state=(f[2].split() or ["?"])[0],
                         submit=slurm_time(f[3]), start=slurm_time(f[4]), end=slurm_time(f[5]),
-                        command=f[6].strip(), source="sacct" if tag == "HPCB_A" else "sacct-j", seen_at=now)
+                        command=f[6].strip(), source="sacct", seen_at=now)
     return None
 
 
 def parse_slurm_sample(sample: dict) -> SlurmSample:
-    """One tap sample from `slurm_sample_cmd` (+ `ids_cmd`, `hold_cmd`) → its clock, queue, history and by-id rows.
-    The sample is not `clean` when one of the sampling's own queries (squeue, the window sacct) failed — its exit status
-    not 0, its lines (the Slurm error the pipeline's sed would otherwise swallow) quoted — or reported no exit status,
-    when the admin command failed, or when there is no clock. A query that ended 0 may print lines that are not job rows
-    (a multi-line SubmitLine): skipped, not errors. The by-id lookup is report-only: its failure is `by_id_error`, never
-    an unclean sample. Job rows are kept either way (a relaunch an unclean sample lists is still one)."""
+    """One tap sample from `slurm_sample_cmd` → its clock, queue and history. The sample is not `clean` when one of its
+    queries (squeue, the window sacct) failed — its exit status not 0, its lines (the Slurm error the pipeline's sed would
+    otherwise swallow) quoted — or reported no exit status, when the admin command failed, or when there is no clock. A
+    query that ended 0 may print lines that are not job rows (a multi-line SubmitLine): skipped, not errors. Job rows are
+    kept either way (a job an unclean sample lists is still one)."""
     out = str(sample.get("out") or "")
     now: float | None = None
     rows: dict[str, list[SlurmJob]] = {t: [] for t in _STREAMS}
     rcs: dict[str, str] = {}
     noise: dict[str, list[str]] = {t: [] for t in _STREAMS}
     errors: list[str] = []
-    held: list[str] = []
     lines = out.splitlines()
     for line in lines:   # the clock first: every job row is stamped with it
         tag, _, rest = line.partition(" ")
@@ -412,9 +307,7 @@ def parse_slurm_sample(sample: dict) -> SlurmSample:
             now = slurm_time(rest)
     for line in lines:
         tag, _, rest = line.partition(" ")
-        if tag == "HPCB_HELD" and _JOB_ID.match(rest.strip()):
-            held.append(rest.strip())
-        elif tag in _STREAMS:
+        if tag in _STREAMS:
             if rest.startswith("HPCB_RC "):
                 rcs[tag] = rest.split(" ", 1)[1].strip()
             elif (job := _job_row(tag, rest, now)) is not None:
@@ -425,23 +318,19 @@ def parse_slurm_sample(sample: dict) -> SlurmSample:
     def said(tag: str) -> str:
         return f" ({' | '.join(noise[tag])[:200]!r})" if noise[tag] else ""
 
-    for tag in _REQUIRED:
+    for tag in _STREAMS:
         if tag not in rcs:
             errors.append(f"{_STREAMS[tag]} reported no exit status (it did not run to its end){said(tag)}")
         elif rcs[tag] != "0":
             errors.append(f"{_STREAMS[tag]} exited {rcs[tag]}{said(tag)}")
-    j_rc = rcs.get("HPCB_J")
-    by_id_error = (f"sacct -j exited {j_rc}{said('HPCB_J')}" if j_rc not in (None, "0") else
-                   f"sacct -j reported no exit status{said('HPCB_J')}" if j_rc is None and noise["HPCB_J"] else "")
-    skipped = sum(len(noise[t]) for t in _REQUIRED if rcs.get(t) == "0")
+    skipped = sum(len(noise[t]) for t in _STREAMS if rcs.get(t) == "0")
     rc = sample.get("rc")
     if rc not in (0, None):
         errors.insert(0, f"admin command rc={rc}: {out.strip()[-200:]!r}")
     if now is None:
         errors.insert(0, f"no controller clock in the sample: {out.strip()[-160:]!r}")
     return SlurmSample(t=sample.get("t"), now=now, queue=rows["HPCB_Q"], history=rows["HPCB_A"],
-                       error="; ".join(errors), held=held, by_id=rows["HPCB_J"], by_id_error=by_id_error,
-                       skipped=skipped)
+                       error="; ".join(errors), skipped=skipped)
 
 
 class TapReader:
@@ -452,44 +341,6 @@ class TapReader:
 
     def samples(self) -> list[SlurmSample]:
         return [parse_slurm_sample(s) for s in read_samples(self.path)]
-
-    def request_hold(self, marker: str, from_job: str | int) -> bool:
-        """Ask the host tap to hold every PENDING job of `marker` (an endpoint's `uep.<eid>`) from job id `from_job` on
-        (its `hold_cmd`). False without a tap, for an invalid marker or id, or when the file cannot be written."""
-        line = f"{marker} {from_job}"
-        if self.path is None or not _MARKER.match(marker) or not str(from_job).isdigit():
-            return False
-        try:
-            hold_path(self.path).write_text(line + "\n")
-        except OSError:
-            return False
-        return True
-
-    def request_ids(self, ids: list[str]) -> bool:
-        """Ask the host tap to look these jobs up by id from now on (its `ids_cmd`). False without a tap, with no valid
-        id, or when the file cannot be written."""
-        ok = [i for i in ids if _JOB_ID.match(str(i))]
-        if self.path is None or not ok:
-            return False
-        try:
-            ids_path(self.path).write_text(" ".join(ok) + "\n")
-        except OSError:
-            return False
-        return True
-
-    async def wait_until(self, now: float, *, deadline_s: float, poll_s: float = 5.0,
-                         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                         clock: Callable[[], float] = time.monotonic) -> list[SlurmSample]:
-        """Wait until a CLEAN sample's controller clock reaches `now` — or `deadline_s` seconds pass — and return every
-        sample: an unclean one covers nothing, so the wait goes on past it. Returns at once without a tap."""
-        if self.path is None:
-            return []
-        t_end = clock() + max(0.0, deadline_s)
-        while True:
-            got = self.samples()
-            if any(s.clean and s.now is not None and s.now >= now for s in got) or clock() >= t_end:
-                return got
-            await sleep(min(poll_s, max(0.0, t_end - clock())))
 
 
 if __name__ == "__main__":

@@ -53,10 +53,6 @@ _CELL_ENV_KEEP_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_
                            "HPCB_HERMES_ACP",   # drive hermes over one persistent ACP session (not -z replay)
                            "HPCB_BENCHMARK",    # HPCB_BENCHMARK_MODE: operator-preference graders → report-only
                            "HPCB_CLAUDE_ACP",   # the claude-acp operator's model pin (a whole-suite choice, like HPCB_ALCF_*)
-                           "HPCB_RELAUNCH_",    # queued_check_relaunch's knobs (which phase; the watch): set for that cell
-                                                # only — scrubbed, HPCB_RELAUNCH_PHASE=first ran phase `second` (live)
-                           "HPCB_COUNTERPART_",  # counterpart_flags.py: which compute paths the servers start with, one
-                                                # choice for the invocation — scrubbed, every cell would prove Parsl's
                            "HPCB_JAIL_IMAGE")   # a side run's own jail image tag (run_smoke.sh): built once, run by every cell
 
 

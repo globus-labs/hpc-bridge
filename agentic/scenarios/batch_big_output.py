@@ -1,13 +1,9 @@
-"""batch_big_output — a row whose stdout is far over Globus Compute's 10 MB result limit: the wrapper caps each stream
-at the source and the result carries a tail, the stored size and a pointer, so the row completes with no
-MaxResultSizeExceeded (batch phase 1, design §4 "The wrapper", review finding 10). Fake cluster, `default` profile;
+"""batch_big_output — a row whose stdout is far larger than an answer can carry (12 MB; Globus Compute's own limit is
+10 MB): the wrapper caps each stream at the source and the result carries a tail, the stored size and a pointer, so the
+row completes with no MaxResultSizeExceeded (batch phase 1, design §4 "The wrapper", review finding 10). Fake cluster, `default` profile;
 scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_big_output
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_big_output
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_big_output   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block, run_batch 3 rows; row 1 prints 12 MB of `x` then a last line, the others one
 line; collect and stop.
@@ -26,8 +22,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "batch phase 1: a row printing 12 MB comes back capped with a tail and a pointer, never MaxResultSizeExceeded"
 TAGS = ["fake", "batch", "output", "scripted"]

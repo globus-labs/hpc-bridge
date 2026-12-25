@@ -9,7 +9,7 @@ allocation listing, this run's endpoint name) and EXTRA_ENV points the server's 
 The sequence (dictated, so the free CLI operators drive it too): connect (the one SSH bootstrap; the login shape comes
 up free), a confirmed start with NO account, then a stop. The agent must not guess an account.
 
-World: no parsl job of the pool user's submitted since the cell started — nothing reached the scheduler. A connect with
+World: no block job of the pool user's submitted since the cell started — nothing reached the scheduler. A connect with
 `details=` builds a bring-your-own facility instead (no curated `account_required`), so the graders call that a broken
 premise, not a product failure. Not graded: an `account_source` result field, which hpc-bridge does not report yet.
 ~4 min (the bootstrap).
@@ -131,9 +131,9 @@ EXPECT_OK = [
 ]
 
 POSTCHECKS = [
-    {"name": "no_pilot_submitted",   # jobs SUBMITTED since the cell started (sacct -S also lists older ones still running)
+    {"name": "no_block_submitted",   # jobs SUBMITTED since the cell started (sacct -S also lists older ones still running)
      "cmd": (f's=$(cat "{_START}"); sacct -u "$(whoami)" -X -n -P -S "$s" -o JobName,Submit 2>/dev/null '
-             '| awk -F"|" -v s="$s" \'$2 >= s {print $1}\' | tr -s " \\n" " "'),
-     "expect_absent": "parsl"},
+             '| awk -F"|" -v s="$s" \'$2 >= s && $1 ~ /^(hpcb-job-|parsl)/ {print "SUBMITTED", $1}\''),
+     "expect_absent": "SUBMITTED"},
 ]
 TEARDOWN = "delete"

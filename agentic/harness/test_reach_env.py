@@ -49,44 +49,6 @@ def test_the_hand_sbatch_scenarios_run_the_default_product_path(harness_run, mon
         assert "HPC_BRIDGE_REACH" not in (harness_run._scenario_server_env(scen) or {}), name
 
 
-# ---- the counterpart flags (HPCB_COUNTERPART_POOL, HPCB_COUNTERPART_REPL): off by default, set for a whole run -------
-
-def test_the_counterpart_flags_reach_the_server_only_when_the_run_sets_them(harness_run, monkeypatch):
-    for knob in ("HPCB_COUNTERPART_POOL", "HPCB_COUNTERPART_REPL"):
-        monkeypatch.delenv(knob, raising=False)
-    monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_POOL", "1")   # the user's own shell: never a run's setting
-    env = harness_run._scenario_server_env
-    campaign = SimpleNamespace(TAGS=["fake", "campaign"])
-    assert not [k for k in env(campaign) if "COUNTERPART" in k]
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "0")         # written as off
-    assert not [k for k in env(campaign) if "COUNTERPART" in k]
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")
-    got = env(campaign)
-    assert got["HPC_BRIDGE_COUNTERPART_POOL"] == "1" and "HPC_BRIDGE_COUNTERPART_REPL" not in got
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "1")
-    assert env(SimpleNamespace())["HPC_BRIDGE_COUNTERPART_REPL"] == "1"
-
-
-def test_a_cell_that_does_not_apply_with_a_flag_is_skipped_with_a_bundle_that_says_so(harness_run, monkeypatch,
-                                                                                    tmp_path, capsys):
-    """campaign_stale_template_refused proves a guard of the pool's own user endpoint: there is none with the flag on.
-    The cell is SKIPPED before anything connects, and its bundle records the flag and the reason."""
-    import asyncio
-    import json
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")
-    monkeypatch.setenv("HPCB_RUNID", "t1")
-    monkeypatch.setenv("HPCB_RUNS_DIR", str(tmp_path))
-    monkeypatch.setattr(harness_run, "_install_topology", lambda: (_ for _ in ()).throw(AssertionError("it ran")))
-    rc = asyncio.run(harness_run._run("campaign_stale_template_refused", "m", None, None, False, operator="script"))
-    out = capsys.readouterr().out
-    assert rc == 2 and "RESULT: SKIPPED" in out and "HPC_BRIDGE_COUNTERPART_POOL" in out
-    (bundle,) = tmp_path.glob("*/record.json")
-    rec = json.loads(bundle.read_text())
-    assert rec["result"] == "SKIPPED" and rec["config"]["extra_env"]["HPC_BRIDGE_COUNTERPART_POOL"] == "1"
-    assert rec["config"]["counterpart_flags"] == ["HPC_BRIDGE_COUNTERPART_POOL"]
-    assert [g["name"] for g in rec["grading"]] == ["applies_with_the_flag"] and rec["grading"][0]["ok"] is False
-
-
 # ---- the reach tools' guidance: the skill's reach.md, read where the reach tools are --------------------------------
 
 def test_a_reach_cell_s_claude_operator_is_fed_reach_md_and_no_other_cell_is(harness_run):

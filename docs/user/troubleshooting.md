@@ -82,18 +82,38 @@ same moment and the other one's arrived first but does not work. Connect again; 
 minute. Nothing was changed; connect again shortly.
 
 **"this endpoint was started with a different env_setup"**. The facility's `env_setup` (or `venv_dir`) was changed,
-but the endpoint was already running and is being reused, so its blocks keep the environment it was started with.
-That only matters if its blocks fail or you meant the change: then ask the agent to tear the endpoint down and
-connect again.
+but the endpoint was already running and is being reused. The next block or job takes the current setup; the endpoint
+and its login-node commands keep the old one. If those fail, or you changed `venv_dir`, ask the agent to tear the
+endpoint down and connect again.
 
 **"no working globus-compute-endpoint venv of hpc-bridge's"** (teardown). A teardown never builds an environment.
 It runs the endpoint's command in the environment the endpoint was started with, even after a reconnect changed
-`env_setup`, and none under `~/hpc-bridge/` answered. The endpoint's blocks were cancelled; stop the `globus-compute-endpoint`
+`env_setup`, and none under `~/hpc-bridge/` answered. Your blocks' jobs were cancelled; stop the `globus-compute-endpoint`
 process on the login node yourself, and the next connect builds a fresh environment.
+
+**"there is no consent to it"** (a compute block on your own endpoint). Your block's commands travel through the Academy
+exchange, and you have not given the consent for it. Open the link the agent gives you, or ask the agent to ask again
+(`authenticate(stewards=True)`), then say yes to the block again. Nothing was submitted or billed. With
+`HPC_BRIDGE_STEWARDS=0` the consent is not asked: turn stewards on once to give it.
+
+**"the facility's compute nodes cannot reach it"**. The registry says these nodes cannot reach the exchange, so no
+block or campaign is offered. Ask the agent to run the work as a batch job (`submit_job`), or use the facility's own
+endpoint if it has one.
+
+**"hpc-bridge counts each of its jobs in its ledger before it submits it"**, with "cannot live on … a network
+filesystem" (and the spend question says a yes would start nothing). Your state directory (`~/.hpc-bridge`) is on NFS,
+Lustre or GPFS, as a home on a login node usually is. Set
+`HPC_BRIDGE_STATE_DIR` to a local directory, where the agent's server starts, and restart.
+
+**"An older hpc-bridge's block … is on record"**. You upgraded while a block of the older version was still up. This
+version does not cancel or reuse it. Run the cancel command the message gives, or ask for a teardown of the endpoint. If
+you use the same endpoint from another computer, upgrade hpc-bridge there too: an older version would run its compute
+commands on the login node.
 
 ## While a block is starting
 
-**"allocating nodes"** is a normal queue wait; the agent polls. Two variants are not:
+**"The block's job … is queued"** (your own endpoint) or **"allocating nodes"** (a facility-run endpoint) is a normal
+queue wait; the agent polls. Two variants are not:
 
 - **"Not a queue wait: fix the config/partition"**: the scheduler refused the request, usually a
   partition or account the facility does not accept. Change it and try again.
@@ -110,18 +130,19 @@ fails until you log in again, and a connect to a facility-run endpoint may add t
 readable. Nothing is wrong with the facility, its configuration or the partition. Ask the agent to force a fresh
 Globus login (`authenticate(force=True)`), complete it in the browser, then carry on.
 
-**A pilot "already FINISHED" whose job said "hpc-bridge: endpoint venv <path> (built on <arch>) does not run on
-<node> (<arch>)"**. The compute node cannot use the environment hpc-bridge built on the login node, and the job
-stopped there rather than fail later; a new block fails the same way. If the two architectures differ (built on
-`x86_64`, the node `aarch64`, as on a cluster with x86 login nodes and Arm compute nodes), that partition's nodes are a
-different CPU type from the login node, and rebuilding does not help: the environment is built on the login node
-again. Choose a partition of the login node's type, or the facility's own multi-user endpoint if `list_facilities`
-shows one (its workers bring their own environment). Changing `env_setup` does not fix it: the running endpoint keeps
-the environment it was started with, and an empty or hand-written one only means hpc-bridge builds no venv. If the
-facility provides an environment for both (a site `module load`), tear the endpoint down first, then connect with that
-`env_setup`. hpc-bridge cannot yet build a second environment for them. If they match, the
-environment runs on the login node but not on that node (the line above it in the job's error output says why): ask
-the agent to tear the endpoint down and connect again, which rebuilds it if it is broken on the login node too.
+**The block's job ends with "has no node program venv that runs on <architecture>"**, or says the Python it was built
+with is not on the node. The node program's environment is built on the login node, and the compute node is a different
+CPU type (x86 login nodes with Arm compute nodes, say) or lacks that Python. Choose a partition of the login node's
+type, or for a missing Python put one in your home there (`uv python install 3.12`) and remove the directory the message
+names, so it is built again. A facility-run endpoint, where there is one, brings its own environment.
+
+**"never reached the Academy exchange"**. The job runs, and bills, but its node program could not connect, so no command
+can go to it. The compute nodes most likely have no way out to the internet. Stop it (`stop_endpoint`), read what the
+job wrote in the directory the message names, and ask the facility whether nodes need a proxy. Another block would most
+likely do the same.
+
+**"hpc-bridge's node program is still being installed"**. The first block on a facility builds the program's environment
+in your home there. Nothing bills until the job is submitted; wait, or call again.
 
 ## During and after work
 
@@ -132,7 +153,8 @@ expected for anything longer than about two minutes.
 Reconnect and run it again.
 
 **Stop reports "draining"** on a facility-run endpoint. That is the honest final state; the
-facility's idle timeout reclaims the block. See [Costs and stopping](costs-and-stopping.md).
+facility's idle timeout reclaims the block. On your own endpoint it means a job is not confirmed gone: ask the agent to
+stop again, or use the command it gives. See [Costs and stopping](costs-and-stopping.md).
 
 ## The agent has no hpc-bridge tools
 

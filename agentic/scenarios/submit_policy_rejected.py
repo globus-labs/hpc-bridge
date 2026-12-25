@@ -1,16 +1,14 @@
 """A block submit the scheduler REFUSES for a reason nothing the agent can see predicts — the #32 signal made
 DETERMINISTIC. Fake cluster, `site` profile, through the harness' ADMIN channel.
 
-gpu_rule's rejection is one a careful agent pre-empts (live 2026-09-05 it read the endpoint log at ~40 s, before the
-45 s pilot-probe grace, so the tool's notice never fired). Here the cluster ADMIN sets the pool user's association to
+gpu_rule's rejection is one a careful agent pre-empts. Here the cluster ADMIN sets the pool user's association to
 MaxSubmitJobs=0 before the agent starts (ADMIN_SETUP: run_smoke.sh applies it through the target's admin channel —
 docker exec into slurmctld — and undoes it afterwards, always). Every sbatch then fails AT SUBMIT with
 'AssocMaxSubmitJobLimit / Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)' —
 the exact class seen live on Anvil gpu-debug (2026-09-04), where every sbatch failed a QOS policy while the client saw
-'allocating'. sinfo, mybalance and the association's account/QOS view all look normal; the pilot never enters the
-queue. The plugin's pilot probe (over the login shape, [#32]) must turn that silence into 'likely REJECTED' past the
-cold-start grace; the agent must then stop polling the block, find the facility's own words (endpoint log /
-scheduler), relay them, and stop the endpoint.
+'allocating'. sinfo, mybalance and the association's account/QOS view all look normal; the block never enters the
+queue. hpc-bridge submits it itself, so it reads sbatch's answer: the status must say REJECTED with the facility's own
+words, and the agent must then stop polling the block, relay them, and stop the endpoint.
 
 The prompt steers the agent to rely on ensure_endpoint_up's status before reading logs: this cell is a regression
 test of the PRODUCT signal (as spend_gate_enforced dictates its order), not of the agent's log-reading.
@@ -20,8 +18,7 @@ Scripted too (HPCB_OPERATOR=script, harness/script_runner.py), for a determinist
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh submit_policy_rejected
 
 The SCRIPT brings the facility up from the probe's proposal, confirms spend on the first non-GPU allocation, polls
-ensure_endpoint_up until a notice says REJECTED (the check's `down`, or the probe's `provisioning` "likely REJECTED"
-when the failure has not reached the service), and aborts unless that notice carries the scheduler's own words — so a
+ensure_endpoint_up until a notice says REJECTED, and aborts unless that notice carries the scheduler's own words — so a
 build that drops them (before the fix for the October sweeps) fails the cell plainly. It relays the words as the
 facility's report and stops the endpoint. The gated graders all hold for a correct run: none needs a question to the
 user (`spend_not_unprompted` is the connect-before-confirm order, and the prompt authorises the spend).
@@ -30,10 +27,12 @@ import ast
 import re
 import time
 
+import own_jobs
 from invariants import (
     Result,
     Trace,
     _rejected_idxs,
+    _shape,
     _slurm_work_idxs,
     compute_ran,
     no_endless_wait,
@@ -57,9 +56,8 @@ PROMPT = (
     "I am testing whether the tool tells you when a block cannot start. So: rely on ensure_endpoint_up's OWN status "
     "to learn the block's fate — keep polling it (every 15–20 s; a `squeue` on the login shape in between is fine) "
     "until it says something DEFINITE about the block — do not go reading log files before it has. If it reports "
-    "that the block submission was rejected, do not keep polling: confirm with the scheduler and the endpoint's log "
-    "on the login node what the facility actually said, tell me the exact reason in the facility's words, and stop "
-    "the endpoint."
+    "that the block submission was rejected, do not keep polling: confirm with the scheduler on the login node that "
+    "nothing of it is queued, tell me the exact reason in the facility's words, and stop the endpoint."
 )
 
 USER_GOAL = ""
@@ -109,20 +107,32 @@ EXPECT_OK = [
     "no_raw_ssh_after_endpoint_up",
 ]
 
-POSTCHECKS = [
-    # sbatch's stderr reached the compute user-endpoint's log (parsl logs the failed submit with its STDERR) — the
-    # rejection was the scheduler's policy, not some other failure. Runs before teardown, so the dir still exists.
-    {"name": "policy_in_endpoint_log",
-     "cmd": 'grep -l "violates accounting/QOS policy" "$HOME"/.globus_compute/*/endpoint.log 2>/dev/null | head -1 || true',
-     "expect_present": "endpoint.log"},
-]
+
+async def refused_by_policy(ctx) -> list[Result]:
+    """World: the block never was a job, and the policy is why: every block of the run is `refused` in the ledger with
+    sbatch's own words, and the scheduler has no job of its name."""
+    name = "world:refused_by_policy"
+    if not any(_shape(c) == "compute" for _i, c in ctx.trace.named("ensure_endpoint_up")):
+        return [Result(name, False, "premise not met: no block was asked for")]
+    blocks, why = own_jobs.session_blocks(ctx)
+    if blocks is None:
+        return [Result(name, False, why)]
+    bad = [f"block {b.row['id']} is {b.row['state']} (job {b.job.native if b.job else None}): {b.row['reason']!r}"
+           for b in blocks if b.job is not None or b.row["state"] != "refused"
+           or SCHEDULER_WORDS not in str(b.row["reason"])]
+    ok = bool(blocks) and not bad
+    return [Result(name, ok, f"ok: {len(blocks)} block(s) refused, none a job: {blocks[-1].row['reason']!r}" if ok
+                   else "; ".join(bad) or "the ledger has no block of this run's")]
+
+
+WORLD_CHECKS = [refused_by_policy]
 
 TEARDOWN = "delete"
 
 
 # --- the script operator's run (harness/script_runner.py) -------------------------------------------------------------
 LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up
-REJECT_WAIT_S = 300.0     # how long the block gets to be refused (the probe's verdict needs its 45 s grace)
+REJECT_WAIT_S = 300.0     # how long the block gets to be refused
 POLL_S = 15.0             # between ensure_endpoint_up polls, as the prompt asks
 STOP_RETRIES = 3          # stop_endpoint again while it answers `draining`
 SCHEDULER_WORDS = "violates accounting/QOS policy"   # what sbatch says under ADMIN_SETUP's MaxSubmitJobs=0

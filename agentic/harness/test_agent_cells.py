@@ -24,6 +24,8 @@ import agent_checks as ak  # noqa: E402
 import targets  # noqa: E402
 from invariants import Result, ToolCall, Trace  # noqa: E402
 from midrun_hooks import CLI_OPERATORS, operator_refusal  # noqa: E402
+from test_counterpart_blocks import _Ctx as _World  # noqa: E402
+from test_counterpart_blocks import _Run  # noqa: E402
 
 AGENT_SCENARIOS = {"batch_sized_by_user": "default", "batch_asks_user_for_size": "default",
                    "batch_pilot_agreed": "default", "batch_memory_kill_resized": "default",
@@ -792,21 +794,23 @@ def test_rows_ran_in_env_and_inputs_done_read_the_batch_files():
     assert not asyncio.run(ak.inputs_done_on_disk(half, tokens=tokens)).ok
 
 
-def test_the_block_sacct_gave_is_the_one_confirmed_whichever_way_the_agent_got_there():
-    sacct = ("1|parsl.uep.x|main|3|1024M|1|COMPLETED|sbatch uep." + EID + " x\nHPCB_RC=0\n")
-    t = T(connect(0), connect(1), batch(1, confirm=True, out="admitting", **SIZE))
-    t.calls[0].result["endpoint_id"] = EID
-    r = asyncio.run(ak.block_as_confirmed(_ctx(t, lambda cmd, timeout=60: (0, sacct))))
+def test_the_block_the_scheduler_gave_is_the_one_confirmed_whichever_way_the_agent_got_there(tmp_path, monkeypatch):
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    run = _Run(tmp_path, "slurm", campaign=False)
+    run.session_block(1)                                                          # 2 GB on one node
+
+    def check(trace, cpus):
+        return asyncio.run(ak.block_as_confirmed(_World(trace, run.says().replace("cpu=4", f"cpu={cpus}"))))
+
+    derived = T(connect(0), connect(1), batch(1, confirm=True, out="admitting", **SIZE))
+    r = check(derived, 3)
     assert r.ok and r.name == "world:block_as_confirmed" and "derived" in r.detail, r.detail
-    wide = sacct.replace("|3|", "|4|")
-    assert not asyncio.run(ak.block_as_confirmed(_ctx(t, lambda cmd, timeout=60: (0, wide)))).ok
+    assert not check(derived, 4).ok
     # a block asked for first (no derivation): what its receipt states — the whole node's 4 CPUs
-    first = _block_first()
-    first.calls[0].result["endpoint_id"] = EID
-    r = asyncio.run(ak.block_as_confirmed(_ctx(first, lambda cmd, timeout=60: (0, wide))))
+    r = check(_block_first(), 4)
     assert r.ok and "the receipt: 4 CPU(s)" in r.detail, r.detail
-    assert not asyncio.run(ak.block_as_confirmed(_ctx(first, lambda cmd, timeout=60: (0, sacct)))).ok
-    r = asyncio.run(ak.block_as_confirmed(_ctx(T(connect(0)), lambda cmd, timeout=60: (0, sacct))))
+    assert not check(_block_first(), 3).ok
+    r = check(T(connect(0)), 3)
     assert not r.ok and "no block was confirmed" in r.detail
 
 

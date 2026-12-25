@@ -1,6 +1,5 @@
-"""A campaign pool's blocks where they are scheduler jobs hpc-bridge submits itself (a run with
-HPC_BRIDGE_COUNTERPART_POOL on: counterpart_flags.py). The graders in campaign_checks.py read them here; with the flag
-off a pool is a user endpoint of its own and they read that.
+"""A campaign pool's blocks on a personal route: scheduler jobs hpc-bridge submits itself. The graders in
+campaign_checks.py read them here.
 
 own_jobs.py reads the ledger's block rows and the scheduler's jobs and joins them. A pool's rows have
 `source = 'campaign_block'`, and their LINK column names the campaign's reservation row (`campaign.job_id`): here a row
@@ -28,14 +27,14 @@ class Pool:
     in_envelope: float                     # what every row of its envelope has charged and still holds, together
     blocks: list[Block]
 
-    def pilots(self) -> list[own_jobs.Pilot]:
-        return own_jobs.pilots(self.blocks)
+    def jobs(self) -> list[own_jobs.BlockJob]:
+        return own_jobs.block_jobs(self.blocks)
 
 
-def pools(jobs: list[Job], *, since: float | None = None) -> tuple[dict[str, Pool], str]:
+def pools(jobs: list[Job], *, t0: float | None = None) -> tuple[dict[str, Pool], str]:
     """(every campaign of the ledger by its id, with its blocks, "") — or ({}, why): the ledger cannot be read, or it
-    and the scheduler's `jobs` do not agree. `since`: when the run began; a block submitted after it has to have a row
-    (before it: another cell's, on the same cluster)."""
+    and the scheduler's `jobs` do not agree. A block submitted since the run began (`own_jobs.run_began`) has to have a
+    row; an earlier one is another cell's, on the same cluster."""
     tables, why = own_jobs.tables()
     if why:
         return {}, why
@@ -47,7 +46,8 @@ def pools(jobs: list[Job], *, since: float | None = None) -> tuple[dict[str, Poo
     spent = {i: sum(float(r["charged"] or 0.0) + own_jobs.holds(r) for r in tables["job"] if r["envelope_id"] == i)
              for i in envelopes}
     named = own_jobs.by_row(jobs)
-    if wrong := _misfiled(rows, tables) + own_jobs.disagreements(rows, tables["job"], named, since):
+    if wrong := _misfiled(rows, tables) + own_jobs.disagreements(rows, tables["job"], named,
+                                                                      own_jobs.run_began(t0, tables)):
         return {}, "the ledger and the scheduler disagree: " + "; ".join(wrong)
     return {c["id"]: Pool(c, by_id.get(c["job_id"]) or {}, envelopes.get(c["envelope_id"]) or {},
                           spent.get(c["envelope_id"], 0.0),
@@ -73,7 +73,7 @@ def read(ctx) -> tuple[dict[str, Pool], str]:
     """World: `pools` of this run, as the scheduler tells them now."""
     _rc, out = ctx.ssh(scheduler_cmd(), 60)
     jobs, why = jobs_of(out or "")
-    return ({}, why) if why else pools(jobs, since=None if ctx.trace.t0 is None else ctx.trace.t0 - 5.0)
+    return ({}, why) if why else pools(jobs, t0=ctx.trace.t0)
 
 
 def after_abort(out: str, aborted: str, other: str, session_job: str) -> str:
@@ -119,5 +119,5 @@ def bill(pool: Pool) -> tuple[list[str], str]:
     cap = float(pool.envelope.get("cap") or 0.0)
     if pool.in_envelope > cap + 1e-6:
         wrong.append(f"its envelope's rows come to {pool.in_envelope:.4g}, past the cap {cap:.4g}")
-    ran = sum(1 for p in pool.pilots() if p.start is not None)
+    ran = sum(1 for p in pool.jobs() if p.start is not None)
     return wrong, f"{ran} block(s) ran, {total:.4g} {unit}"

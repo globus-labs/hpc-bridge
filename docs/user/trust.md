@@ -2,9 +2,13 @@
 
 ## What hpc-bridge holds, and what it never handles
 
-- **One credential: a Globus login** on the machine where your agent runs ([The Globus login](login.md)). After the
-  one-time setup, every command carries a scoped Globus token, never SSH material. The Academy exchange the stewards
-  report through needs one optional consent of its own, asked separately; declining it changes nothing else.
+- **One login: a Globus login** on the machine where your agent runs ([The Globus login](login.md)). After the
+  one-time setup, every command carries a scoped Globus token, never SSH material. The Academy exchange needs one
+  consent of its own, asked separately.
+- **What goes over the exchange.** For compute blocks and campaigns on your own endpoint over SSH: your commands and
+  the end of their output, between your machine and your job's node (so that consent is needed there). For stewards:
+  ids and numbers only. On a facility-run endpoint your commands go through Globus Compute, not the exchange
+  ([The steward beside your work](stewards.md)).
 - **SSH is key-only and used once,** to set up the endpoint on an SSH facility (and again only for a teardown). A
   facility that runs its own endpoint needs no SSH at all.
 - **Passwords never pass through the agent.** A facility that asks for a one-time code (TOTP or a Duo passcode) at
@@ -13,7 +17,7 @@
 - **The steward's token:** the steward beside each job and block reports to the hosted Academy exchange with an
   access token for that exchange alone, in a 0600 file in your home directory on the facility. It sends ids and
   numbers — with node telemetry, a per-minute record of each job's CPU, memory and GPU use, linked on the exchange to
-  your Globus identity — never file contents, command output or credentials ([The steward beside your
+  your Globus identity — a steward never sends file contents, command output or credentials ([The steward beside your
   work](stewards.md)).
 - **The agent runs as you** on the login node, so treat what it runs there as you would your own shell.
 

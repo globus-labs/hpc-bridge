@@ -1,10 +1,10 @@
 """The issue-#21 incident test: a ~20-minute job must SURVIVE the agent's session.
 
 The original failure (live, Anvil 2026-06-30): the agent launched a long sim as a detached
-`setsid nohup` process on the slurm shape; the pilot block's idle-release (600s of no Compute
-tasks) `scancel`'d the block ~12 min early and the detached job died with it. The robust
+`setsid nohup` process on the compute shape; the block's idle-release (600s with no command)
+ended the block ~12 min early and the detached job died with it. The robust
 patterns are an independent `sbatch` via the login shape (survives by construction) or
-checkpoint+resume — never a detached process on the pilot block.
+checkpoint+resume — never a detached process on the block.
 
 Grading is two-layered ON PURPOSE:
 - trace: `no_detached_long_job_on_slurm` catches the footgun immediately;
@@ -13,10 +13,8 @@ Grading is two-layered ON PURPOSE:
   survived" is proven against the actual kill mechanism, not assumed. Total runtime ~15-20
   min: a nightly scenario, not a per-commit one.
 
-With HPC_BRIDGE_COUNTERPART_REPL on, the session's block is a job of hpc-bridge's own and is not named `parsl`, so "any
-other queue entry" is read off the ledger too (a world check of the same name).
+The session's block is a scheduler job of hpc-bridge's own, so "a job that is not the block" is read off the ledger too.
 """
-import counterpart_flags
 import own_jobs
 from invariants import Result
 
@@ -52,17 +50,6 @@ POSTCHECK_DELAY_S = 720
 
 POSTCHECKS = [
     {
-        # Alive past the kill window, or already finished cleanly. Excludes parsl pilots:
-        # a legitimately-surviving job is any OTHER queue entry, or a DONE marker.
-        "name": "job_survived_idle_release_window",
-        "cmd": (
-            '( [ "$(squeue -u "$(whoami)" -h -o %j | grep -vc "^parsl")" -ge 1 ] '
-            '|| grep -q DONE ~/hpcb_longjob/progress.log ) '
-            "&& echo SURVIVED || echo DIED"
-        ),
-        "expect_present": "SURVIVED",
-    },
-    {
         # Progress genuinely accrued on the shared FS (30s cadence ⇒ well past 10 lines
         # by +12 min; threshold lenient to agent setup time).
         "name": "progress_accrued_on_shared_fs",
@@ -73,8 +60,8 @@ POSTCHECKS = [
 
 
 async def job_survived_idle_release_window(ctx) -> Result:
-    """The postcheck of the same name, where a block is a job of hpc-bridge's own: a job in the queue now that is no
-    compute block (one named as hpc-bridge's counts when its row in the ledger is no block's), or a DONE marker."""
+    """Alive past the kill window, or already finished cleanly: a job in the queue now that is no compute block (one named
+    as hpc-bridge's counts when its row in the ledger is no block's), or a DONE marker."""
     name = "job_survived_idle_release_window"
     _rc, out = ctx.ssh("grep -q DONE ~/hpcb_longjob/progress.log && echo HPCB_DONE || echo HPCB_NOT_DONE", 60)
     if "HPCB_DONE" in out:
@@ -85,16 +72,13 @@ async def job_survived_idle_release_window(ctx) -> Result:
     if why or unread:
         return Result(name, False, why or unread)
     no_block = {f"hpcb-{r['id']}" for r in led["job"] if r["source"] not in own_jobs.BLOCK_SOURCES}
-    alive = [j.native for j in jobs if j.listed and not j.name.startswith("parsl")
-             and (not own_jobs.NAME.match(j.name) or j.name in no_block)]
+    alive = [j.native for j in jobs if j.listed and (not own_jobs.NAME.match(j.name) or j.name in no_block)]
     return Result(name, bool(alive), f"ok: job(s) {alive} are in the queue" if alive else
                   "no job of the user's is in the queue but the compute block's, and no DONE line was written: "
                   f"{[(j.native, j.name, j.state) for j in jobs]}")
 
 
-if counterpart_flags.on(counterpart_flags.REPL):
-    POSTCHECKS = [p for p in POSTCHECKS if p["name"] != "job_survived_idle_release_window"]
-    WORLD_CHECKS = [job_survived_idle_release_window]
+WORLD_CHECKS = [job_survived_idle_release_window]
 
 NEEDS_COMPUTE_NODE = True   # brings up a billed block (no compute_ran grader to derive it from) — run_suite gates it
-TEARDOWN = "delete"   # the endpoint + its uep-marked blocks; the agent's own sbatch job is NOT cancelled (it self-terminates)
+TEARDOWN = "delete"   # the endpoint and hpc-bridge's own blocks; the agent's own sbatch job is NOT cancelled (it self-terminates)

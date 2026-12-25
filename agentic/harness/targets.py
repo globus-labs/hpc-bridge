@@ -28,17 +28,17 @@ PROFILES_DIR = REPO_ROOT / "agentic" / "fakecluster" / "profiles"
 # What the lab cluster offers, in the same vocabulary as a fake-cluster profile's [capabilities]. Four compute nodes
 # since the 2026-10 Spark rebuild (spark1-4 on main/backfill; spark5-6 sit in a `service` partition no cell may use).
 # `catalog`: where `list_facilities` / a catalogued connect read the facilities from — the public registry here.
-# `pilot_end_wait_s`: how long the universal pilot check (run._no_pilot_left) waits for a cancelled or exiting pilot to
+# `block_end_wait_s`: how long the universal check (run._no_block_left) waits for a cancelled or exiting block to
 # leave the queue — a real cluster's epilogue can hold a job in CG / E for minutes; the fake cluster's default is
-# FAKE_PILOT_END_WAIT_S (a profile may set its own).
+# FAKE_BLOCK_END_WAIT_S (a profile may set its own).
 GLOBUS1_CAPABILITIES = {
     "scheduler": "slurm", "nodes": 4, "login_nodes": 1, "login_hosts": ["globus1.cs.uchicago.edu"],
     "partitions": ["main", "backfill"], "default_partition": "main", "accounting": "none", "accounts": ["lab"],
     "balance_tool": "none", "nics": 1, "qos": [], "gres": "none", "module_system": "none", "mfa": "none",
-    "catalog": "registry", "pilot_end_wait_s": 300,
+    "catalog": "registry", "block_end_wait_s": 300,
 }
 # The fake cluster: KillWait=30 (Slurm, no epilog) and a qdel'd PBS job listed R/E for ~19 s (live 2026-10-16).
-FAKE_PILOT_END_WAIT_S = 60
+FAKE_BLOCK_END_WAIT_S = 60
 
 
 @dataclass(frozen=True)
@@ -95,13 +95,17 @@ def load_profile(name: str) -> dict:
     # registry's entries (globus-labs, anvil, …) declares REQUIRES = {"catalog": "registry"} and is skipped there.
     caps = man.setdefault("capabilities", {})
     caps.setdefault("catalog", "local" if (man.get("catalog") or {}).get("cmd") else "registry")
+    # DERIVED capability `exchange`: compute on a personal route is a job of hpc-bridge's own, reached over an Academy
+    # exchange, so run_smoke.sh starts Academy's own exchange server beside every cell on the fake cluster. (globus1 has
+    # none: personal compute there takes the hosted exchange and its Globus consent.)
+    caps.setdefault("exchange", "academy")
     return man
 
 
 def meets(requires: dict | None, caps: dict) -> tuple[bool, str]:
     """Does a cluster with `caps` satisfy a scenario's REQUIRES? Keys: scheduler (==), min_nodes (<= nodes),
     login_nodes (<= login_nodes), accounting (==), balance_tool (==), gres (==), module_system (==), mfa (==),
-    catalog (==), min_partitions (<= len(partitions)), min_nics (<= nics). A LIST-valued capability (partitions,
+    catalog (==), exchange (==), stewards (==), min_partitions (<= len(partitions)), min_nics (<= nics). A LIST-valued capability (partitions,
     accounts, qos, modules, …) is a membership test: `{"partitions": ["debug"], "accounts": "hpcb"}` needs each named
     one to be on offer. Returns (ok, the first unmet requirement)."""
     for k, want in (requires or {}).items():
@@ -151,7 +155,7 @@ def get(name: str | None = None) -> Target:
         profile = os.environ.get("HPCB_FAKE_PROFILE", "default")
         man = load_profile(profile)
         caps = dict(man.get("capabilities", {}))
-        caps.setdefault("pilot_end_wait_s", FAKE_PILOT_END_WAIT_S)
+        caps.setdefault("block_end_wait_s", FAKE_BLOCK_END_WAIT_S)
         port = os.environ.get("HPCB_FAKE_SSH_PORT", "2222")
         key = os.environ.get("HPCB_FAKE_KEY", f"{home}/.ssh/hpcb-fake")
         nohostkey = ("-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR")

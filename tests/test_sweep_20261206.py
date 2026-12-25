@@ -42,6 +42,7 @@ def _pools(world) -> list:  # noqa: F811
     return [j.get("native_id") for j in world.app.ledger.jobs() if j.get("source") == "pool_block"]
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_p1_the_sessions_starting_block_is_its_own_never_offered_for_exclusion(world):  # noqa: F811
     """Red on 80057b6: job 95's proposal said "not started by hpc-bridge" and invited exclude_jobs."""
@@ -329,6 +330,7 @@ def test_r1_s2_a_pilot_the_earlier_read_found_is_an_earlier_sessions_block(world
     assert f"job 41 {_ANOTHER_OWN}" in (governance.own_block_refusal(world.app, ["41"]) or "")
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r1_s3_a_block_confirmed_inside_an_envelope_is_its_reservation_counted_once(world):  # noqa: F811
     """Red on 15c645a (review probe test_c): a block confirmed inside the envelope was counted twice while it started
@@ -481,6 +483,7 @@ def test_r2_fs2_a_live_sessions_block_is_another_sessions_never_an_earlier_ones(
 # R3-S1: the way out of the unread-exclusion refusal ended only when a reading listed the job.
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(world):  # noqa: F811
     """Red on 0333b2a (review probe test_relink_to_a_closed_envelopes_reservation_hides_the_block): E1's block (its
@@ -503,6 +506,7 @@ async def test_r3_b1_a_closed_envelopes_reservation_never_hides_a_later_block(wo
     assert abs(own.spent + own.committed - 16.8) < 1e-6, own   # 4 nodes × 4 × (1 h + 3 min)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
 @pytest.mark.parametrize("came_up", [True, False], ids=["came-up", "never-up"])
 async def test_r3_b1_a_reservation_never_stands_for_a_block_it_was_not_made_for(world, came_up):  # noqa: F811
@@ -584,7 +588,7 @@ async def test_r4_a_block_left_running_after_its_envelope_ends_is_counted_by_the
     if c is not None:
         assert "Nothing of it can bill now" not in (c.notice or ""), c.notice
         assert f"the session's compute block it admitted (job {j}) is still running and billing" in c.notice, c.notice
-        assert "stop_endpoint releases it" in c.notice, c.notice
+        assert "stop_endpoint ends it" in c.notice, c.notice
     before = governance._ledger(world.app).envelope(e1)
     node_block.ran(world, j, 1800, billing=4)   # the block keeps billing
     ask = await _submit(world.app, command="sleep 60")

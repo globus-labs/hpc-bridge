@@ -574,14 +574,14 @@ def test_a_journal_hook_skips_the_blind_opening_batch_and_fires_on_the_call_it_i
     _cli_jail(tmp_path, monkeypatch)
     no_facility = "No facility connected yet: connect_facility('f') only PROPOSED a config"
     rows = [("ensure_endpoint_up", {"confirm_spend": True}, {"status": "down", "endpoint_id": None, "notice": no_facility}),
-            ("run_shell", {"shape": "compute", "command": "sleep 300"}, {"phase": "failed", "notice": no_facility}),
+            ("run_shell", {"shape": "login", "command": "sleep 300"}, {"phase": "failed", "notice": no_facility}),
             ("poll_task", {"task_id": "PLACEHOLDER"}, {"phase": "failed", "notice": "no task 'PLACEHOLDER'"}),
             ("stop_endpoint", {}, {"status": "down", "endpoint_id": None, "notice": "no endpoint was up"}),
             ("connect_facility", {"facility": "f", "details": {}}, {"phase": "provisioning"}),
             ("ensure_endpoint_up", {"confirm_spend": True}, {"status": "up", "endpoint_id": "e1"}),
-            ("run_shell", {"shape": "compute", "command": "python3 -c \"print('HPCB_CHAOS start')…\""},
-             {"phase": "running", "task_id": "compute-1"}),
-            ("poll_task", {"task_id": "compute-1"}, {"phase": "running", "task_id": "compute-1"}),
+            ("run_shell", {"shape": "login", "command": "python3 -c \"print('HPCB_CHAOS start')…\""},
+             {"phase": "running", "task_id": "login-1"}),
+            ("poll_task", {"task_id": "login-1"}, {"phase": "running", "task_id": "login-1"}),
             ("stop_endpoint", {}, {"status": "draining", "endpoint_id": "e1"})]
 
     async def fake_turn(argv, *, cwd, env, timeout_s):

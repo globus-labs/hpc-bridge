@@ -6,19 +6,17 @@
 #   * Aurora's filesystems rule, from `polaris`: a job that does not request `-l filesystems=…` is HELD, so a job asks
 #     `-l filesystems=home:flare` as on Aurora (the PBS server offers no list: setup.d/server-z-aurora.sh says why)
 #   * Aurora's `capacity` queue for small multi-node jobs: whole nodes, at most 16 per job, 2 running per user, 168 h
-#   * the EXCHANGE: `exchange = "academy"` makes run_smoke.sh start Academy's own exchange server (academy-py from the
-#     lock, in the jail image) for the cell, on the cluster's network, with no auth; the server and every counterpart
-#     reach it as HPC_BRIDGE_EXCHANGE_URL. The hosted exchange's Globus Auth is the one thing left out
+#   * the exchange the counterparts report to is the cell's own, as on every profile (run_smoke.sh); the hosted
+#     exchange's Globus Auth is the one thing left out
 # Not modelled: Aurora's Intel GPUs, compute nodes that reach the internet only through a proxy (`node_proxy`), and
 # PBS's cgroups ending ssh-started processes with the job (a counterpart on another node ends by its own dead-man
 # switch here, or the cell's CLEANUP). The swarm's counterpart venv is built on the login node from PyPI at the first
 # swarm of a stack, as on Aurora.
 name = "aurora"
-description = "polaris + a third node, sshd between nodes, Aurora's `capacity` queue and `flare`, and an Academy exchange per cell: the swarm cells"
+description = "polaris + a third node, sshd between nodes, Aurora's `capacity` queue and `flare`: the swarm cells"
 base = "polaris"
 
 [capabilities]
 nodes = 3
 partitions = ["workq", "debug", "capacity"]
 filesystems = ["home", "eagle", "grand", "flare"]
-exchange = "academy"          # run_smoke.sh starts Academy's exchange server for each cell (the swarm cells REQUIRE it)

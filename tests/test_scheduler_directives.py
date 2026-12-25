@@ -167,7 +167,6 @@ async def test_a_long_refused_line_keeps_its_remedy_in_the_connect(monkeypatch):
 
 def _connect_app(monkeypatch):
     """An SSH (PBS) facility of the user's own, to connect to: its login shape warms, and no block is asked for."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     f = _PbsFacility()
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
@@ -366,6 +365,7 @@ async def test_a_reconnect_with_a_held_block_names_it_and_never_says_nothing_is_
     assert native not in after.notice and "Nothing is started or billed yet" in after.notice, after.notice
 
 
+@pytest.mark.slow
 async def test_a_switch_away_from_a_held_block_ends_it_and_promises_no_idle_release(pbs):  # noqa: F811
     native, _st = await _listed_as(pbs, held=True, reason=_COMMENT)
     asked = await _ensure_endpoint_up(pbs.app, account="other")                # a switch: the spend question again
