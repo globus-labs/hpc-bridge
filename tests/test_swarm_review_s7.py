@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import pytest
 
+from tests.support import node_block
 from tests.swarm_world import pbs_world
 from tests.test_swarm_phase2 import COORD, W1, _fake_globus
 from tests.test_swarm_phase3 import SHARED, _as, _assign, _on, _running
@@ -48,6 +49,7 @@ async def test_on_a_network_filesystem_the_single_agents_stop_and_bring_up_still
     from hpc_bridge import ledger, server
 
     w = pbs_world(tmp_path)
+    node_block.quick(monkeypatch, tmp_path)                   # signed in to the exchange, which a block's job needs
     w.app.ledger = None                                       # a single agent: nothing opened the ledger yet
     monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs")  # its state dir is on NFS (a lab workstation's home)
     st = await server._stop_endpoint(w.app)                  # the spend-stopping path: never an exception
@@ -55,6 +57,7 @@ async def test_on_a_network_filesystem_the_single_agents_stop_and_bring_up_still
     w.app.ledger = None
     out = await _as(w.app, None, "ensure_endpoint_up")       # the billed shape, asked with no yes
     assert out.status == "needs_confirmation", out
+    assert "A yes would start nothing" in out.notice and "network filesystem" in out.notice, out.notice
 
 
 async def test_a_single_agents_look_for_swarms_never_creates_the_ledger(tmp_path, monkeypatch):
