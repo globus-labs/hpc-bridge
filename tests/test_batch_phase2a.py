@@ -52,7 +52,6 @@ import pytest
 
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
@@ -603,17 +602,20 @@ async def test_stop_jobs_keep_releases_the_blocks_leaves_the_jobs_and_is_never_d
     from hpc_bridge import server
 
     job, ids = await _two_billing_jobs(world)
+    block = (await node_block.up(world, partition="main", walltime="01:00:00")).block_job_id
     st = await server._stop_endpoint(world.app, jobs="keep")
     assert st.status == "draining" and st.spend_stopped is not True, st
     notice = st.notice or ""
     assert all(j in notice for j in ids) and job.job.job_id in notice and job.envelope.envelope_id in notice, notice
-    assert "cancel(" in notice and world.sched.calls("scancel") == []          # the jobs run on
-    assert any("-O" in c for c in world.sched.calls("squeue"))                 # the endpoint's blocks: released as today
+    cancelled = [c for c in world.sched.calls("scancel") if any(j in c for j in (*ids, block))]
+    assert "cancel(" in notice and cancelled and not any(j in c for c in cancelled for j in ids)   # the jobs run on …
+    assert all(block in c for c in cancelled), cancelled                       # … and the block is over
     env = await server._status(world.app, job.envelope.envelope_id)
     assert env.phase == "draining" and set(env.envelope.job_ids) >= {job.job.job_id}, env
+    before = len(node_block.submitted(world))
     late = await _submit(world.app, command="sleep 60", confirm_spend=False)
     assert late.phase == "needs_confirmation", late                          # nothing new is admitted after a stop
-    assert len(world.sched.calls("sbatch")) == 2
+    assert len(node_block.submitted(world)) == before
     ended = await server._cancel(world.app, job.envelope.envelope_id, "abort")
     assert all(any(j in c for c in world.sched.calls("scancel")) for j in ids), ended
 
@@ -992,29 +994,18 @@ async def test_an_unread_tick_never_stops_a_running_array_s_clock(world, monkeyp
         assert (j.billed, j.billed_basis) == (pytest.approx(12.0), "clock"), j       # 4.0 + 4 × 4/h × 0.5 h
 
 
-async def _block_in_envelope(world, monkeypatch, *, linked: bool):
+async def _block_in_envelope(world, *, up: bool):
     """A job's envelope open, then the compute block confirmed inside it: its `pool_block` reservation (4.2: 4/h × 1 h
-    and the 3 min a facility may bill past it) — and, `linked`, its block's own job known (a worker answered on it),
-    running 15 minutes, which the next reading links to the reservation (governance._link_block). The block's job writes
-    under its user endpoint's directory (`uep.<endpoint id>…`), as Parsl's do, so a stop's real release finds and
-    cancels it (scheduler_ops._release_cmd)."""
-    from hpc_bridge import server
-    from tests.test_batch_phase2a_r1 import _capture_provision
-
+    and the 3 min a facility may bill past it) on the block's own job, which has run 15 minutes, its node `up` or never
+    heard from."""
     out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 100})
-    rt = server._shape_runtime(world.app, "compute")
-    rt.user_endpoint_config["walltime"] = "01:00:00"
-    await _capture_provision(monkeypatch, world.app)
-    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")
-    rt.spend_confirmed = True
-    uep = f"/home/u/.globus_compute/uep.{world.app.state.endpoint_id}.0123/submit_scripts"
-    blk = world.sched.add_job(name="parsl.slurm.1", state="RUNNING", elapsed=900, timelimit_min=60, billing=4,
-                              stdout=f"{uep}/parsl.slurm.1.submit.stdout")
-    if linked:
-        rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), blk, time.monotonic()
+    st = await node_block.yes(world, partition="main", walltime="01:00:00")
+    if up:
+        assert (await node_block.came_up(world, st)).status == "up"
     else:
-        rt.last_canary = CanaryResult(ok=False, error="no worker answered in time")   # it was asked for
-    return out, blk
+        world.sched.set(st.block_job_id, state="RUNNING", start_time=time.time())
+    node_block.ran(world, st.block_job_id, 900, billing=4)
+    return out, st.block_job_id
 
 
 def _reservation(world) -> dict:
@@ -1024,14 +1015,14 @@ def _reservation(world) -> dict:
     return r
 
 
-async def test_a_linked_block_reservation_is_metered_and_a_stop_charges_what_it_billed(world, monkeypatch):
+async def test_a_linked_block_reservation_is_metered_and_a_stop_charges_what_it_billed(world):
     """Step 2: once a block's job is linked to its reservation, the meter reads it as it reads a job — the envelope
     says what the block billed — and a stop no longer charges its worst case: the stop's own last read, after the
     release, settles it at what the scheduler says it ran. Red on 6e32375 (never read; its worst case, 4.2, charged at
     the stop)."""
     from hpc_bridge import server
 
-    out, blk = await _block_in_envelope(world, monkeypatch, linked=True)
+    out, blk = await _block_in_envelope(world, up=True)
     e = (await server._status(world.app, out.envelope.envelope_id)).envelope
     r = _reservation(world)
     assert (r["native_id"], r["meter_source"], r["state"]) == (blk, "sacct", "running"), r
@@ -1046,13 +1037,12 @@ async def test_a_linked_block_reservation_is_metered_and_a_stop_charges_what_it_
     assert e.spent == pytest.approx(4 * 1200 / 3600, abs=1e-3) and e.spent_worst_case == 0.0, e
 
 
-async def test_a_block_no_worker_answered_from_is_charged_what_the_job_its_stop_cancelled_ran(world, monkeypatch):
-    """A block whose worker never answered has no job of its own on record, so nothing read it, and a stop charged its
-    whole worst case (4.2). The stop's own release cancels that job, though: its reservation is linked to it, and the
-    stop's last read settles it at what the scheduler says it ran (15 min at 4/h)."""
+async def test_a_block_whose_node_never_answered_is_charged_what_the_job_its_stop_cancelled_ran(world):
+    """The stop's own cancel ends its job, and the stop's last read settles its reservation at what the scheduler says
+    it ran (15 min at 4/h), never at its worst case (4.2)."""
     from hpc_bridge import server
 
-    out, blk = await _block_in_envelope(world, monkeypatch, linked=False)
+    out, blk = await _block_in_envelope(world, up=False)
     await server._stop_endpoint(world.app, jobs="cancel")
     r = _reservation(world)
     assert (r["state"], r["meter_source"], r["native_id"]) == ("cancelled", "sacct", blk), r
@@ -1061,33 +1051,34 @@ async def test_a_block_no_worker_answered_from_is_charged_what_the_job_its_stop_
     assert e.spent_worst_case == 0.0 and e.spent == pytest.approx(1.0, abs=0.01), e
 
 
-async def test_a_block_nothing_was_ever_seen_of_holds_nothing_after_its_stop_is_confirmed(world, monkeypatch):
-    """No worker answered, and the release found no job of the endpoint's to cancel: no block came of the yes, so its
-    reservation is refused, and what that yes added to the budget goes with it."""
+async def test_a_block_that_never_ran_holds_nothing_after_its_stop_is_confirmed(world):
+    """Its job was cancelled in the queue, by somebody else, before the stop looked: nothing is charged, and what the
+    yes to it added to the budget goes with it."""
     from hpc_bridge import server
 
-    out, blk = await _block_in_envelope(world, monkeypatch, linked=False)
-    world.sched.set(blk, state="CANCELLED")   # gone before the stop looked: the release lists nothing
+    out = await _confirmed(world.app, command="sleep 3600", envelope={"cap": 100})
+    blk = (await node_block.yes(world, partition="main", walltime="01:00:00")).block_job_id
+    assert _reservation(world)["committed"] == pytest.approx(4.2), _reservation(world)
+    world.sched.set(blk, state="CANCELLED", elapsed=0)
     st = await server._stop_endpoint(world.app, jobs="cancel")
     assert st.status == "down", st
-    assert _reservation(world)["state"] == "refused", _reservation(world)
+    r = _reservation(world)
+    assert (r["native_id"], r["committed"], r["charged"] or 0.0) == (blk, 0.0, 0.0), r
     e = (await server._status(world.app, out.envelope.envelope_id)).envelope
-    assert e.committed == 0.0, e
+    assert (e.committed, e.spent) == (0.0, 0.0), e
 
 
-async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_draining_until_a_reading_settles_it(
-        world, monkeypatch):
-    """Review of #426, F2 (R2), on the stop's real release path: the release cancels the block's job (found by its user
-    endpoint's marker), and the stop's own last read still lists it on its way out (COMPLETING), so its reservation is
-    still live: its envelope stays `draining` — never `closed` while it holds a live reservation (`governance.keeps_open`) —
-    and what still bills names it. A later reading that finds it ended settles it at what it ran, and the envelope
+async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_draining_until_a_reading_settles_it(world):
+    """Review of #426, F2 (R2): the stop cancels the block's job, and its own last read still lists it on its way out
+    (COMPLETING), so its reservation is still live: its envelope stays `draining` — never `closed` while it holds a live
+    reservation (`governance.keeps_open`) — and what still bills names it. A later reading that finds it ended settles it at what it ran, and the envelope
     closes. Red on 6e32375 (its worst case charged at the stop, `closed`) and on 2c54d41 (`closed` while it ran)."""
     from hpc_bridge import ledger_session, server
 
-    out, blk = await _block_in_envelope(world, monkeypatch, linked=True)
+    out, blk = await _block_in_envelope(world, up=True)
     await server._status(world.app, out.envelope.envelope_id)               # linked and read: running 15 min
     world.sched.set(out.job.native_id, state="COMPLETED", elapsed=60)       # its job is over: the block is left
-    world.sched.knob(cancel_lag=3)                                          # a scancel'd job stays listed a while
+    world.sched.knob(cancel_lag=1000)                                       # a scancel'd job stays listed a while
     await server._stop_endpoint(world.app, jobs="cancel")
     assert any(blk in call for call in world.sched.calls("scancel")), world.sched.calls("scancel")   # released
     led = ledger_session.ledger_of(world.app)
@@ -1100,10 +1091,8 @@ async def test_after_a_stop_a_metered_block_reservation_keeps_its_envelope_drain
     c = await server._cancel(world.app, out.envelope.envelope_id, "drain")
     assert c.status == "draining" and r["id"] in (c.notice or ""), c
     assert "Nothing of it can bill now" not in (c.notice or ""), c.notice
-    for _ in range(4):                                                      # until a reading finds it ended
-        st = await server._status(world.app, out.envelope.envelope_id)
-        if st.envelope.state == "closed":
-            break
+    world.sched.set(blk, cancel_reads=0)                                    # it ended
+    st = await server._status(world.app, out.envelope.envelope_id)
     r = _reservation(world)
     assert st.envelope.state == "closed" and (r["state"], r["committed"]) == ("cancelled", 0.0), (st.envelope, r)
     assert r["charged"] == pytest.approx(1.0) and st.envelope.spent_worst_case == 0.0, r     # what it ran: 15 min

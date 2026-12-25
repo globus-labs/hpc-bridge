@@ -239,8 +239,8 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
     )
 
 
-# The login-shape session the scheduler ops (block release, pilot probe, allocation listing) run in — never one of the
-# agent's: an agent command still running in its own session must not make the stop's scancel "busy", and an internal
+# The login-shape session the scheduler ops (a job's submit, cancel and listing) run in — never one of the agent's:
+# an agent command still running in its own session must not make the stop's scancel "busy", and an internal
 # op that outlives its sync-wait must not occupy the agent's session. The prefix is reserved: an agent call may not
 # use it (`_reserved_session_outcome`), or its command could make the scheduler ops wait.
 _RESERVED_SESSION_PREFIX = "_hpc-bridge"

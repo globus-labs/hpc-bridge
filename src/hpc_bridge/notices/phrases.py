@@ -44,13 +44,13 @@ def _uep_exit_s(app: AppCtx) -> int | None:
     return got[2] if got else None
 
 
-def _skipped_end(app: AppCtx, *, their: bool = False, end: str | None = None) -> str:
+def _skipped_end(app: AppCtx) -> str:
     """The clause that follows a text naming a min_blocks-0 block's idle release as its end: S6 saw it skipped after an
     external cancel, the block then held to its user endpoint's exit — at the latest to its walltime
     (`uep_template.skipped_end`)."""
     from .. import uep_template
 
-    return uep_template.skipped_end(_uep_exit_s(app), their=their, end=end)
+    return uep_template.skipped_end(_uep_exit_s(app))
 
 
 def _wall_clock(wall: float) -> str:

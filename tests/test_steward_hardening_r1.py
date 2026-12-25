@@ -82,7 +82,7 @@ def _home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
 def _as_an_older_version_left_it(home: Path) -> tuple[Path, Path]:
     """A facility home as an older version left it: a WORKING venv (its build `venv-0`, the link to it, its package, a
     marker that names no build), an older node program, and the home's lay-down marker `laid` (every facility pool
-    block's steward waits for it, then runs `node-python`: stewards.snippet(wait=True)). The home's directory, and its
+    block's steward waits for it, then runs `node-python`: stewards.snippet). The home's directory, and its
     architecture's within it."""
     d = home / NH
     a = d / ARCH

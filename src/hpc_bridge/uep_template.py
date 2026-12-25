@@ -211,15 +211,13 @@ def uep_exit_of(text: str | None, wire: dict[str, Any], *, runtime: dict[str, An
         return None
 
 
-def skipped_end(usual_s: float | None, *, their: bool = False, end: str | None = None) -> str:
+def skipped_end(usual_s: float | None, *, end: str = "at its walltime") -> str:
     """What ends a min_blocks-0 block when its idle release is skipped — S6 saw a block relaunched after an external
     cancel held past max_idletime to its user endpoint's exit: that exit where the template fixes it (`usual_s`, the
     usual end after the last result), and in any case the block's walltime (`end`: "at its walltime" and any detail).
     A clause to follow the text that names the idle release."""
-    end = end or f"at {'their' if their else 'its'} walltime"
-    its = "their" if their else "its"
     if usual_s:
-        return (f" — or, if that is skipped (as after an external cancel), when {its} user endpoint exits, about "
+        return (f" — or, if that is skipped (as after an external cancel), when its user endpoint exits, about "
                 f"{max(1, round(usual_s / 60))} min after the last result, and at the latest {end}")
     return f" — or, if that is skipped (as after an external cancel), at the latest {end}"
 

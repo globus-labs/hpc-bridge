@@ -368,7 +368,7 @@ def _parse_canary(stdout: str) -> tuple[str | None, str | None, str | None]:
 
 
 # How much of each output stream a tool result hands the AGENT, in characters: its end, cut by `dispatch.for_agent`
-# with a marker saying what was dropped (hpc-bridge's own consumers — the pilot probe, the allocation parsers — read
+# with a marker saying what was dropped (hpc-bridge's own consumers — the job reads, the allocation parsers — read
 # the uncut text). Sized for what hosts put in front of the model (2026-10): Claude Code moves an MCP result over
 # 50,000 chars to a file (its own Bash keeps ~30,000 inline) and Hermes spills one over 50,000; Codex middle-cuts
 # past ~10,000 tokens by default and Pi past 20 KiB. One full stream plus the JSON around it (~17,500) fits all

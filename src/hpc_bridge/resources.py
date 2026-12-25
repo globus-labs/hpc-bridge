@@ -721,11 +721,6 @@ def merge_select(base: str | None, mem: float | None, gpus: int | None) -> str |
     return ":".join(pairs) or None
 
 
-# Stage 11: goes at integration
-def _with_line(options: str | None, line: str) -> str:
-    return f"{options.rstrip()}\n{line}" if options and options.strip() else line
-
-
 # A whole-node PBS request — a job's, a swarm's, a block's — asks this placement: each chunk on a host
 # of its own (scatter), no other job on it (excl). PBS counts a node's CPUs as it sees them: Polaris's 64 (32 cores × 2
 # threads), Crux's 256 for 128 cores. So a chunk of the catalog's cores is part of a node to it, and `place=excl` alone

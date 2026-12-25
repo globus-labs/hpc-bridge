@@ -125,7 +125,7 @@ def _login_reader(app: AppCtx, on: str | None = None, *, idle_only: bool = True)
     comes back `failed`
     with nothing sent. Never a warm-up, a canary, a repair or a bootstrap: no SSH, and no other facility's login node
     after a re-bind (`_not_up_for_read`, under app.lock in the dispatch's own locked step). The other internal reads
-    (earlier.refresh, the pilot probe) could take it in place of `_login_runner` in one line (idle_only=False to keep
+    (earlier.refresh) could take it in place of `_login_runner` in one line (idle_only=False to keep
     queuing behind the worker)."""
     read = _Read(on if on is not None else app.state.endpoint_id, idle_only)
 

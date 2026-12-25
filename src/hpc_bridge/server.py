@@ -94,7 +94,6 @@ from .commands import (  # noqa: F401 - re-exported for imports; PATCH commands.
 from .config import (  # noqa: F401 - re-exported: tests patch/import these on server
     CANARY_TIMEOUT_S,
     CANARY_TTL_S,
-    PROVISION_GRACE_S,
     SYNC_WAIT_S,
     TASK_CEILING_MARGIN_S,
     TRANSIENT_CONFLICT_LIMIT,
@@ -1184,8 +1183,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or
     "abort" (drop the backlog and end ITS pool only). A paused campaign (a drain, a restart, another session)
-    resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True). An endpoint configured before
-    pools is refused (stale_template): teardown_endpoint, then connect_facility, to configure it again."""
+    resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True)."""
     return await _heartbeat(ctx, _call(ctx, facility).open_campaign(pool, envelope, confirm_spend, campaign_id,
                                                                     exclude_jobs), "open_campaign")
 
