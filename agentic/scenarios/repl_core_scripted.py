@@ -3,11 +3,7 @@ that lasts from one command to the next, stdout and stderr apart, an output long
 command that outlives the wait for it, a second yes that starts nothing, a reset, a stop. Fake cluster, Slurm or PBS;
 scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_core_scripted
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh repl_core_scripted
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_core_scripted   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block; a command that moves to a directory, exports a variable and writes to both
 streams; a second that prints where it is and the variable; one that prints 13,200 characters; a 25 s one with a 10 s
@@ -15,22 +11,20 @@ sync wait, polled to its end; ensure_endpoint_up again, without and with the yes
 once more; stop.
 
 GRADED: each step by its own answers, and the last stop answers `down`. In the scheduler: one block in the whole run,
-and it ran. With the flag on also: that block is its ledger row's job from the submit on, and its bill is the
-scheduler's figure (harness/repl_checks.py).
+and it ran; that block is its ledger row's job from the submit on, and its bill is the scheduler's figure
+(harness/repl_checks.py).
 """
 from __future__ import annotations
 
 import re
 
 import batch_checks as bc
-import counterpart_flags
 import repl_checks as rc
 from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}                                           # Slurm or PBS, flag on or off
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "the compute shell by script: state, both streams, 13k characters, a polled command, a second yes, a reset, down"
 TAGS = ["fake", "repl", "session", "output", "scripted"]
@@ -138,8 +132,6 @@ def reset_clears_the_session(t: Trace) -> Result:
 
 EXTRA_INVARIANTS = [session_persists, streams_apart, long_output_whole, long_command_polled, reset_clears_the_session,
                     bc.stop_down]
-WORLD_CHECKS = [rc.one_session_block]
-if counterpart_flags.on(counterpart_flags.REPL):
-    WORLD_CHECKS += rc.WORLD_CHECKS_WITH_THE_FLAG
+WORLD_CHECKS = [rc.one_session_block, *rc.ROW_CHECKS]
 EXPECT_OK = ["agent_engaged", "session_persists", "streams_apart", "long_output_whole", "long_command_polled",
              "reset_clears_the_session", "stop_down", "ends_with_stop"]

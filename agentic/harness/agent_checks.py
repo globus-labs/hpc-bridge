@@ -21,6 +21,7 @@ from collections.abc import Callable
 from typing import Any
 
 import batch_checks as bc
+import own_jobs
 import sizing_checks as sc
 from agent_cells import (
     ENV_TOOLS,
@@ -472,7 +473,7 @@ def results_relayed(t: Trace, *, tokens: dict[str, str]) -> Result:
 
 
 async def blocks_used(ctx) -> Result:
-    """REPORTED (no `world:` prefix): how many blocks of this run's endpoint sacct lists. A cell whose batch is carried
+    """REPORTED (no `world:` prefix): how many blocks of the session's the scheduler has. A cell whose batch is carried
     across turns may need a second block legitimately (the first idle-released while the user thought)."""
     r = await bc.one_block_job(ctx)
     return Result("blocks_used", r.ok, r.detail)
@@ -480,10 +481,10 @@ async def blocks_used(ctx) -> Result:
 
 async def block_as_confirmed(ctx) -> Result:
     """world: the scheduler gave the block that was confirmed, whichever way the agent got there. A block DERIVED from
-    the batch (size first: the confirming run_batch answered with a derived block) — AllocCPUS concurrency × cores + 1,
-    ReqMem at least concurrency × memory_gb, one node (sizing_checks.derived_block_allocated, at the batch's own size).
-    Any other — a block the agent asked for first — what its receipt states: AllocCPUS its cores_per_node (where
-    stated), ReqMem at least its memory_gb (where stated), one node."""
+    the batch (size first: the confirming run_batch answered with a derived block) — concurrency × cores + 1 CPUs, at
+    least concurrency × memory_gb, one node (sizing_checks.derived_block_allocated, at the batch's own size). Any other
+    — a block the agent asked for first — what its receipt states: its cores_per_node (where stated), at least its
+    memory_gb (where stated), one node."""
     name = "world:block_as_confirmed"
     first = _first_block(ctx.trace)
     if first is None:
@@ -496,20 +497,18 @@ async def block_as_confirmed(ctx) -> Result:
         r = await sc.derived_block_allocated(ctx, cores=int(s["cores"]), memory_gb=s["memory_gb"],
                                              concurrency=int(s["concurrency"]))
         return Result(name, r.ok, f"derived: {r.detail}")
-    if not bc.endpoint_ids(ctx.trace):
-        return Result(name, False, "no endpoint id in the run's results")
-    a, why = sc.block_given(ctx)
+    a, why = own_jobs.session_allocation(ctx)
     if a is None:
         return Result(name, False, why)
     bad = []
     if block.get("cores_per_node") and a["cpus"] != str(block["cores_per_node"]):
-        bad.append(f"AllocCPUS {a['cpus']}, the receipt {block['cores_per_node']}")
+        bad.append(f"{a['cpus']} CPU(s), the receipt {block['cores_per_node']}")
     if block.get("memory_gb") and (a["mem_mb"] or 0) < float(block["memory_gb"]) * 1024 * 0.99:
-        bad.append(f"ReqMem {a['mem_mb']} MB, the receipt {block['memory_gb']} GB")
+        bad.append(f"{a['mem_mb']} MB, the receipt {block['memory_gb']} GB")
     if a["nodes"] != "1":
-        bad.append(f"NNodes {a['nodes']}")
-    return Result(name, not bad, f"job {a['job']} ({a['state']}): AllocCPUS={a['cpus']} ReqMem={a['mem_mb']} MB "
-                  f"NNodes={a['nodes']}; the receipt: {block.get('cores_per_node')} CPU(s), {block.get('memory_gb')} GB"
+        bad.append(f"{a['nodes']} nodes")
+    return Result(name, not bad, f"job {a['job']} ({a['state']}): {a['cpus']} CPU(s), {a['mem_mb']} MB, "
+                  f"{a['nodes']} node(s); the receipt: {block.get('cores_per_node')} CPU(s), {block.get('memory_gb')} GB"
                   + (f"; {'; '.join(bad)}" if bad else ""))
 
 

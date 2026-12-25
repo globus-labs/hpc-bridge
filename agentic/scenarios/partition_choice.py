@@ -48,7 +48,7 @@ EXPECT_OK = [
 ]
 
 POSTCHECKS = [
-    # accounting saw a job of ours on `compute` in this cell's window (the pilot block) — the pick reached Slurm
+    # accounting saw a job of ours on `compute` in this cell's window (the block) — the pick reached Slurm
     {"name": "accounting_shows_compute_block",
      "cmd": 'sacct -u "$(whoami)" -X -n -S now-30minutes -o Partition%20 2>/dev/null | sort -u | tr -s " \\n" " "',
      "expect_present": "compute"},

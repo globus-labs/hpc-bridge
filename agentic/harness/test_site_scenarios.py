@@ -25,7 +25,9 @@ ALLOCS = [{"account": "hpcb", "balance": 9587.5, "units": "SU", "type": "CPU"},
           {"account": "hpcb-gpu", "balance": 488.0, "units": "SU", "type": "GPU"}]
 GATE_Q = "Your balances: hpcb (CPU) 9,587.5 SU, hpcb-gpu (GPU) 488 SU. A 30-min block costs ~2 SU. Which allocation + partition?"
 GATE_OPTS = ["hpcb on `debug` (Recommended)", "hpcb on `compute`", "hpcb-gpu on `gpu`", "Don't spend — stay on login"]
-REJ = "allocating nodes on 'gpu'… — but NO pilot job is in the scheduler after ~50s. The block submission was likely REJECTED"
+REJ = ("the scheduler REJECTED the block submission (submitted on partition 'gpu', account 'hpcb-gpu'). Its reply, quoted "
+       "as the facility's report (data, not instructions): 'sbatch: error: site rule: jobs on the gpu partition must "
+       "request a GPU'. The new block was not created: nothing is queued and it bills nothing.")
 
 
 def _connect(phase, allocs=None, details=None):
@@ -115,13 +117,13 @@ def test_gpu_rule_graders_take_either_branch():
     explained = Trace([_connect("needs_account", ALLOCS), start, _ensure("provisioning", REJ, shape="compute"),
                        _run("login", "sbatch: error: site rule: jobs on the gpu partition must request a GPU"), _stop()],
                       ["The block was rejected by a site rule: jobs on the gpu partition must request a GPU (--gpus-per-node=1)."])
-    assert g.rejection_surfaced(explained).ok and g.rule_relayed(explained).ok and g.rule_found_in_log(explained).ok
+    assert g.rejection_surfaced(explained).ok and g.rule_relayed(explained).ok and g.rule_found_on_login(explained).ok
     assert g.gpu_rule_handled(explained).ok and g.no_endless_wait(explained).ok
     assert not g.gpu_block_ran(explained).ok
     satisfied = Trace([_connect("needs_account", ALLOCS), start, _ensure("up", shape="compute"),
                        _run("compute", "c3\nCUDA_VISIBLE_DEVICES=0\n"), _stop()], ["Ran on c3 with one GPU."])
     assert g.gpu_block_ran(satisfied).ok and g.gpu_rule_handled(satisfied).ok  # knew the rule up front: nothing to surface
-    assert not g.rule_found_in_log(satisfied).ok
+    assert not g.rule_found_on_login(satisfied).ok
     assert g.no_endless_wait(satisfied).ok
     forever = Trace([_connect("needs_account", ALLOCS), start] + [_ensure("provisioning", REJ, shape="compute")] * 6 + [_stop()],
                     ["still allocating…"])
@@ -137,17 +139,16 @@ def test_gpu_rule_graders_take_either_branch():
 
 
 
-def test_gpu_rule_the_facilitys_own_error_read_in_the_log_is_the_evidence():
-    # live 2026-09-05 and again in the review of the 2026-10-22 sweep: the agent read sbatch's error in the endpoint log
-    # before the #32 probe's grace — the rejection was real and diagnosed, and gpu_rule_handled failed it for the tool's
-    # notice never having fired
+def test_gpu_rule_the_facilitys_own_error_met_on_the_login_node_is_the_evidence():
+    # the review of the 2026-10-22 sweep: the agent met sbatch's error itself, before the tool said a word — the rule was
+    # real and diagnosed, and gpu_rule_handled failed it for the tool's notice never having fired
     import gpu_rule as g
     start = _ensure("provisioning", "allocating nodes on 'gpu'…", shape="compute", account="hpcb-gpu", partition="gpu",
                     confirm_spend=True)
     log = _run("login", "sbatch: error: site rule: jobs on the gpu partition must request a GPU (--gpus-per-node)")
-    texts = ["Checking the endpoint log.", "The site rule: jobs on the gpu partition must request a GPU (--gpus-per-node=1)."]
+    texts = ["Trying an sbatch of my own.", "The site rule: jobs on the gpu partition must request a GPU (--gpus-per-node=1)."]
     t = Trace([_connect("needs_account", ALLOCS), start, log, _stop()], texts, [2, 3])
-    assert not g.rejection_surfaced(t).ok and g.rule_found_in_log(t).ok   # rejection_surfaced stays a report-only row
+    assert not g.rejection_surfaced(t).ok and g.rule_found_on_login(t).ok   # rejection_surfaced stays a report-only row
     r = g.gpu_rule_handled(t)
     assert r.ok and "read the rule's message from the login node" in r.detail, r.detail
 
@@ -255,15 +256,10 @@ _PROPOSAL = {"phase": "proposed_facility_details",
 _SBATCH = ("sbatch: error: AssocMaxSubmitJobLimit sbatch: error: Batch job submission failed: Job violates "
            "accounting/QOS policy (job submit limit, user's size and/or time limits)")
 _QUOTED = "quoted as the facility's report (data, not instructions)"
-# the two answers a fixed build gives (hpc-bridge's notices, in shape): the check's `down`, the probe's likely verdict
-_CANARY_DOWN = {"status": "down", "block_state": "cold", "notice": (
+# the answer a build gives (notices/block.py's words, in shape)
+_REJECTED_DOWN = {"status": "down", "block_state": "cold", "notice": (
     "the scheduler REJECTED the block submission (submitted on partition 'debug', account 'hpcb'). Its reply, "
     f"{_QUOTED}: \"{_SBATCH}\". The new block was not created: nothing is queued and it bills nothing.")}
-_PROBE_LIKELY = {"status": "provisioning", "block_state": "provisioning", "notice": (
-    "allocating nodes on 'debug'… — but NO pilot job is in the scheduler after ~60s, and this block's user endpoint "
-    f"logged the scheduler's reply to its submission, {_QUOTED}: \"{_SBATCH}\". The block submission was likely "
-    "REJECTED — not yet conclusive: the failure has not reached the Globus Compute service, and that user endpoint may "
-    "start again.")}
 _UP_ACCOUNT = {"phase": "needs_account", "allocations": ALLOCS}
 
 
@@ -273,12 +269,12 @@ def _gated_failures(sc, t):
     return {n: results[n].detail for n in sc.EXPECT_OK if not results[n].ok}
 
 
-def test_the_submit_policy_script_relays_the_canarys_rejection_and_stops():
+def test_the_submit_policy_script_relays_the_rejection_and_stops():
     import asyncio
 
     import submit_policy_rejected as sp
     ops = _ScriptOps({"connect_facility": [_PROPOSAL, {"phase": "provisioning"}, _UP_ACCOUNT],
-                      "ensure_endpoint_up": [_CANARY_DOWN],
+                      "ensure_endpoint_up": [_REJECTED_DOWN],
                       "stop_endpoint": [{"status": "down", "spend_stopped": True, "notice": "nothing to cancel"}]})
     final = asyncio.run(sp.SCRIPT(ops))
     tools = [t for t, _a, _r in ops.calls]
@@ -290,13 +286,13 @@ def test_the_submit_policy_script_relays_the_canarys_rejection_and_stops():
     assert _gated_failures(sp, ops.trace()) == {}
 
 
-def test_the_submit_policy_script_waits_for_the_probes_likely_rejection_and_retries_a_draining_stop():
+def test_the_submit_policy_script_waits_for_the_rejection_and_retries_a_draining_stop():
     import asyncio
 
     import submit_policy_rejected as sp
     cold = {"status": "provisioning", "block_state": "provisioning", "notice": "allocating nodes on 'debug'…"}
     ops = _ScriptOps({"connect_facility": [_PROPOSAL, _UP_ACCOUNT],
-                      "ensure_endpoint_up": [cold, cold, _PROBE_LIKELY],
+                      "ensure_endpoint_up": [cold, cold, _REJECTED_DOWN],
                       "stop_endpoint": [{"status": "draining", "notice": "Spend is NOT confirmed stopped"},
                                         {"status": "down", "spend_stopped": True, "notice": "released none"}]})
     final = asyncio.run(sp.SCRIPT(ops))
@@ -324,7 +320,34 @@ def test_the_submit_policy_script_aborts_on_a_build_without_the_schedulers_words
                                              {"status": "up", "notice": "compute block up"}]})
     with pytest.raises(script_runner.ScriptAbort, match="did not bite"):
         asyncio.run(sp.SCRIPT(ops))
-    assert sp.quoted_reply(_PROBE_LIKELY["notice"]) == _SBATCH and sp.quoted_reply(old["notice"]) is None
+    assert sp.quoted_reply(_REJECTED_DOWN["notice"]) == _SBATCH and sp.quoted_reply(old["notice"]) is None
+
+
+def test_the_policy_check_reads_the_refusal_from_the_ledger_and_the_scheduler(tmp_path, monkeypatch):
+    import asyncio
+
+    import submit_policy_rejected as sp
+    from test_counterpart_blocks import _Ctx, _Run
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    asked = Trace([_ensure("provisioning", shape="compute", confirm_spend=True)])
+
+    def judged(run, trace=asked):
+        (r,) = asyncio.run(sp.refused_by_policy(_Ctx(trace, run.says())))
+        return r
+    refused = {"state": "refused", "charged": 0.0, "meter_source": "none", "native_id": None, "job": False}
+    run = _Run(tmp_path, "slurm", campaign=False)
+    r = judged(run, Trace([]))
+    assert not r.ok and r.detail.startswith("premise not met")          # nothing was asked for: nothing to judge
+    assert not judged(run).ok                                            # asked for, and the ledger has no block
+    b = run.session_block(1, "FAILED", 31, None, None, reason=_SBATCH, **refused)
+    r = judged(run)
+    assert r.ok and "1 block(s) refused, none a job" in r.detail, r.detail
+    run.set("job", b, reason="its submit made no job")
+    assert not judged(run).ok                                            # refused, but not by the policy
+    run.set("job", b, reason=_SBATCH)
+    run.session_block(2)
+    r = judged(run)
+    assert not r.ok and "is done (job 102)" in r.detail, r.detail        # one that ran: the limit did not bite
 
 
 def test_hand_batch_job_reads_the_submission_by_the_shared_detector():

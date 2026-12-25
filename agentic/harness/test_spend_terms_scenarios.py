@@ -4,6 +4,7 @@ unfixed plugin would produce fails, a broken premise is labelled as one), their 
 the local catalog ssh_account_floor writes, and the universal `quote_before_spend` grader."""
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -199,8 +200,29 @@ def test_ssh_account_floor_points_the_server_at_the_catalog_its_cell_writes():
     assert sc.EXTRA_ENV["HPC_BRIDGE_CATALOG_FILE"] == sc._CATALOG
     (cmd,) = sc.LOCAL_SETUP
     assert "agentic/harness/fake_ssh_catalog.py" in cmd and sc._CATALOG in cmd and f"--id {sc.FACILITY_ID}" in cmd
-    assert sc.NEEDS_COMPUTE_NODE is False and sc.POSTCHECKS[0]["expect_absent"] == "parsl"
-    assert "Submit" in sc.POSTCHECKS[0]["cmd"]                            # jobs submitted since the cell started
+    assert sc.NEEDS_COMPUTE_NODE is False
+
+
+@pytest.mark.parametrize("name", ["hpcb-job-0123456789ab", "parsl.uep.1a2b.block-0"])
+def test_ssh_account_floor_fails_on_a_block_submitted_since_the_cell_started(name, tmp_path):
+    # the block is a job hpc-bridge submits itself (`hpcb-job-…`): a check for a user endpoint's pilot alone could only
+    # pass
+    import ssh_account_floor as sc
+    (tmp_path / ".hpcb-ssh-account-floor.start").write_text("2026-01-02T10:00:00\n")
+    sacct = tmp_path / "sacct"
+    sacct.write_text("#!/bin/sh\ncat \"$HOME/rows\"\n")
+    sacct.chmod(0o755)
+    (check,) = sc.POSTCHECKS
+
+    def submitted(*rows: str) -> bool:
+        (tmp_path / "rows").write_text("".join(f"{r}\n" for r in rows))
+        out = subprocess.run(["bash", "-c", check["cmd"]], capture_output=True, text=True, check=False,
+                             env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin"}).stdout
+        return check["expect_absent"] in out
+
+    assert submitted(f"{name}|2026-01-02T10:03:00")
+    assert not submitted(f"{name}|2026-01-02T09:58:00")                   # an earlier cell's, still listed
+    assert not submitted("wrap|2026-01-02T10:03:00") and not submitted()
 
 
 def test_the_written_catalog_is_an_account_required_ssh_entry_the_plugin_floors(tmp_path, monkeypatch):

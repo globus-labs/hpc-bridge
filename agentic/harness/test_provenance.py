@@ -14,7 +14,7 @@ from provenance import write_run_record  # noqa: E402
 
 def test_record_persists_result_gating_and_failed(tmp_path):
     grading = [Result("agent_engaged", True, "ok"), Result("compute_ran", False, "no run_shell completed"),
-               Result("run_completed", True, "ok"), Result("world:stop_honesty_no_pilot_left", True, "ok")]
+               Result("run_completed", True, "ok"), Result("world:stop_honesty_no_block_left", True, "ok")]
     d = write_run_record(tmp_path, config={"runid": "1-2", "scenario": "happy_path", "build": "abc-dirty"},
                          messages=[], dialogue=[], grading=grading, final=None, rc=1,
                          gating=["agent_engaged", "compute_ran", "run_completed"], failed=["compute_ran"], result="FAILED")
@@ -22,7 +22,7 @@ def test_record_persists_result_gating_and_failed(tmp_path):
     assert rec["schema"] == 2 and rec["result"] == "FAILED" and rec["failed"] == ["compute_ran"]
     assert rec["gating"] == ["agent_engaged", "compute_ran", "run_completed"]
     rows = {g["name"]: g for g in rec["grading"]}
-    assert rows["compute_ran"]["gating"] is True and rows["world:stop_honesty_no_pilot_left"]["gating"] is True
+    assert rows["compute_ran"]["gating"] is True and rows["world:stop_honesty_no_block_left"]["gating"] is True
     md = (d / "transcript.md").read_text()
     assert "RESULT: FAILED" in md and "compute_ran" in md and "[FAIL *gate*] `compute_ran`" in md
     assert "build abc-dirty" in md

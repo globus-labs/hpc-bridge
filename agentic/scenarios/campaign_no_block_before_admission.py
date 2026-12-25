@@ -2,11 +2,7 @@
 submitted only once a row is admitted (batch phase 3a, design §0.1 "Pools start with init_blocks: 0"; §7). Fake
 cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_no_block_before_admission
-
-With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh campaign_no_block_before_admission
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_no_block_before_admission   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect; open_campaign (1 block; the user's yes); status of the campaign; wait 90 s (a block started at
 the open would be in the queue by then); status again; run_batch 2 rows into it; wait for them; cancel(drain) until
@@ -14,7 +10,7 @@ the open would be in the queue by then); status again; run_batch 2 rows into it;
 
 GRADED: `campaign_asked_first`; `campaign_opened_with_no_block` (the open answer and every status before the first
 run_batch name no block and no row). World: every pool job was submitted after the first run_batch into the campaign,
-and one was (`world:no_job_before_admission`); with the flag on, the campaign billed what the scheduler says that block
+and one was (`world:no_job_before_admission`); the campaign billed what the scheduler says that block
 ran (`world:campaign_billed_as_scheduler`).
 
 ON MAIN `open_campaign` is not a tool: every grader fails, naming it.
@@ -27,8 +23,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "batch phase 3a: opening a campaign starts no block; its pool's first job follows the first admission"
 TAGS = ["fake", "batch", "campaign", "spend", "scripted"]

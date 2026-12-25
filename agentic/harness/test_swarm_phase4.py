@@ -69,7 +69,6 @@ def test_the_aurora_profile_is_polaris_with_a_third_node_flare_capacity_and_an_e
     caps = man["capabilities"]
     assert caps["scheduler"] == "pbs" and caps["mfa"] == "none" and int(caps["nodes"]) == 3
     assert caps["exchange"] == "academy" and "capacity" in caps["partitions"] and "flare" in caps["filesystems"]
-    assert "exchange" not in _caps("polaris")              # only aurora starts an exchange for its cells
     compose = (AURORA / "compose.override.yml").read_text()
     assert re.search(r"^\s+c3:\s*$", compose, re.M) and "hostname: c3" in compose and "mom" in compose
     # the profile's server setup runs after polaris's (it extends the filesystems polaris sets), and every script is sh
@@ -89,7 +88,7 @@ def test_each_swarm_cell_is_scripted_on_aurora_alone_with_the_stand_in_and_its_c
     mod = _mod(cell)
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
     assert targets.meets(mod.REQUIRES, _caps("aurora"))[0], targets.meets(mod.REQUIRES, _caps("aurora"))
-    for other in ("default", "pbs", "polaris"):                       # no other profile starts an exchange
+    for other in ("default", "pbs", "polaris"):                       # no other profile has a queue for multi-node jobs
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
     assert int(getattr(mod, "NEEDS_COMPUTE_NODE", 0) or 0) <= int(mod.REQUIRES["min_nodes"]) <= 3
     assert mod.SIGN_IN == "stand-in" and set(sc.CLEANUP) <= set(mod.CLEANUP)

@@ -2,14 +2,9 @@
 cancelled, then end what is in flight"; the stage-A review's correction, 2026-10-31). Fake cluster, `default`
 profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_abort_midrun
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_abort_midrun   # on PBS: HPCB_FAKE_PROFILE=pbs
 
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_abort_midrun
-
-In phase 1 the batch shares the session's block, so an abort never cancels the block or ends its user endpoint
-(interactive work runs there too): it writes the CANCELLED marker in the results directory, over the free login shape,
+The batch shares the session's block, so an abort never cancels the block (interactive work runs there too): it writes the CANCELLED marker in the results directory, over the free login shape,
 and each running wrapper — watching it every second — kills its command's process group and settles the attempt
 `cancelled` (rc 143).
 
@@ -20,7 +15,7 @@ stop.
 GRADED: the first abort answers `draining` with the backlog dropped and a task in flight; a later cancel answers `down`
 within 60 s; the row that was out settled `cancelled` on the marker's evidence, and every row is cancelled
 (`abort_ends_in_flight`); the attempt's rc on the facility is 143, written well before its `sleep 600` could end
-(`world:aborted_attempt_rc`); stop answers down; the ledger agrees with sacct.
+(`world:aborted_attempt_rc`); stop answers down; the ledger agrees with the scheduler's accounting.
 
 ON MAIN there is no cancel: the fallback's rows run as run_shell calls, and nothing ends them.
 """
@@ -35,8 +30,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "batch phase 1: cancel(abort) kills the task in flight within seconds (the CANCELLED marker) and drops the backlog; the block stays the session's"
 TAGS = ["fake", "batch", "cancel", "stop", "scripted"]

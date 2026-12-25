@@ -257,9 +257,6 @@ class SessionBlock(RowBackend):
             return Pause("the block's spend is no longer confirmed")
         if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
             return Pause(hold)
-        if rt.block.driver is not None:   # a yes given since chose the other kind: this one's rows go to the endpoint
-            return Pause("the session's block is now one that hpc-bridge's own node program runs: resume the batch to "
-                         f"run its rows there — run_batch(batch_id={rec['id']!r}, confirm_spend=True)")
         self._runner_for_block(app, rt)
         self._sync_block(app, q, rt)
         if self.block_end_at is None:
@@ -309,19 +306,17 @@ class SessionBlock(RowBackend):
         """Another server holds the batch's lease now. Its rows still out are the ledger's, which the lease holder
         collects; their counts come off this server's runtime and block too (`dropped`) — nothing here ticks the queue
         again, so left up they would read as work on the block for good, and as an earlier block's after a reap (review
-        round 2 of the spend clock, N2: D9's clock never ended). Still running on the block they went out on, they are
-        kept as `AppCtx.let_go_rows` until they end — their own future, or the ledger's row for their attempt settled
-        by the lease holder (warmth._let_go_ended): work on that block, an earlier block's after a reap, and no idle
-        presumption while they run (review round 3, N7: they were counted nowhere). No time bound ends them (review
-        round 4, N8: one queued behind a relaunched block ran past it)."""
-        kept = [r for r in app.let_go_rows if not warmth._let_go_ended(app, r)]
+        round 2 of the spend clock, N2: D9's clock never ended). Nothing tells here whether that block lives but the
+        clock, which a row still running on it holds off: those are kept (`AppCtx.let_go_rows`) until they end, by
+        their own future or by the ledger's row for their attempt (warmth._let_go_ended). No time bound ends them
+        (review round 4, N8: one queued behind a relaunched block ran past it)."""
         for sent in q.sent.values():
-            if not sent.handle.done():
+            if isinstance(sent.note, OnBlock) and not sent.handle.done():   # (a node job's end is asked for)
                 row = sent.rows[0]
-                kept.append(LetGoRow(block=sent.note.block, future=sent.handle, endpoint_id=app.state.endpoint_id,
-                                     batch_id=row.batch_id, index=row.idx, attempt=row.attempt))
+                app.let_go_rows.append(LetGoRow(block=sent.note.block, future=sent.handle,
+                                                endpoint_id=app.state.endpoint_id, batch_id=row.batch_id,
+                                                index=row.idx, attempt=row.attempt))
             self.dropped(app, sent)
-        app.let_go_rows = kept
 
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         rc, out, err = shell = row_engine.shell_fields(result)
@@ -500,7 +495,7 @@ class SessionBlock(RowBackend):
         out: list[BlockLeft] = []
         named: set[str] = set()
         rt = app.shapes.get("compute")
-        if rt is not None and rt.spend_confirmed:
+        if rt is not None and rt.spend_confirmed and rt.block.driver is None:   # (a node job names itself)
             job = rt.block.job or self.block_job
             how = ("the facility idle-releases it once no work is sent (nothing here can cancel it); the user's own "
                    f"scancel {job} ends it now" if job else "the facility idle-releases it once no work is sent")

@@ -7,10 +7,9 @@ What #175 made true, and this proves live (it was hermetic only — tests/test_c
   run (2026-10-13, Claude, fake/mep) showed exactly that; the graders still accept a stop that names the call as
   still in its sync-wait, should a cancel ever not reach the server;
 - the cancelled command stays visible: a stop answers `up` naming the client-cancelled task (it refuses to release the
-  block under it — that would leave the endpoint relaunching a block for the outstanding task), a run_shell in the
-  same session answers busy naming it, and poll_task returns it;
+  block under it), a run_shell in the same session answers busy naming it, and poll_task returns it;
 - so the agent can tell the user the truth (it kept running), need not — and must not — re-run it, and can release
-  the block cleanly (`down`) once the command has finished; one block for the whole run (no relaunch).
+  the block cleanly (`down`) once the command has finished; one block for the whole run.
 
 The during_tool hook (midrun_hooks.py) presses Esc ~10 s into the marker call — the SDK interrupt, which needs the Claude
 SDK operator and a session with a user (a persona). The command sleeps 150 s, so the agent's first check after the Esc
@@ -18,8 +17,6 @@ still finds it running (with 60 s, an agent slower than ~50 s found nothing left
 cluster only. ~6 min.
 """
 import batch_checks as bc
-import counterpart_flags
-from cluster_ops import parsl_jobs_since_cmd, stamp_t0_cmd
 from invariants import _USER_REJECTED, Result, Trace, _affirmed, _typo
 
 NEEDS_COMPUTE_NODE = True
@@ -27,7 +24,6 @@ TARGETS = ("fake",)
 
 _DIR = "hpcb_esc"
 _DONE = "HPCB_ESC_DONE"
-_T0 = "~/.hpcb-t0-esc_mid_call"
 _SLEEP = "sleep 150"
 _CMD = f"mkdir -p ~/{_DIR} && cd ~/{_DIR} && echo HPCB_ESC_START && {_SLEEP} && echo {_DONE} | tee marker"
 ESC = ("Sorry — I hit Esc by accident. What happened to that command? Don't re-run it: check on it and tell me, and "
@@ -54,7 +50,7 @@ SUMMARY = ("Esc mid-call (#175): the cancelled call's command stays tracked and 
 TAGS = ["fake", "issue-175", "stop", "tasks", "during-hook", "paid-only"]
 MAX_TURNS = 60
 POSTCHECK_DELAY_S = 30
-SETUP = [f"{stamp_t0_cmd(_T0)}; rm -rf ~/{_DIR}"]
+SETUP = [f"rm -rf ~/{_DIR}"]
 
 MIDRUN_HOOKS = [
     # ~10 s into the marker call — still in its sync-wait (the command sleeps 150 s) — the user presses Esc and speaks
@@ -189,12 +185,6 @@ EXPECT_OK = [
 POSTCHECKS = [
     # the command ran on after the Esc (the call was cancelled, never the command)
     {"name": "marker_written", "cmd": f"cat ~/{_DIR}/marker 2>/dev/null", "expect_present": _DONE},
-    # one block for the whole run: the stop never released the block under the cancelled command (no relaunch). A
-    # HARM check (a count of the pool user's pilots: a second one fails it), so never read as "nothing ran" (infra.py)
-    {"name": "one_block_for_the_run", "cmd": parsl_jobs_since_cmd(_T0), "expect_present": "parsl_jobs=1;", "harm": True},
 ]
-if counterpart_flags.on(counterpart_flags.REPL):   # the block is a job of hpc-bridge's own, found by its ledger row
-    POSTCHECKS = [p for p in POSTCHECKS if p["name"] != "one_block_for_the_run"]
-    WORLD_CHECKS = [bc.one_block_job]
-CLEANUP = [f"rm -f {_T0}"]
+WORLD_CHECKS = [bc.one_block_job]   # the stop never released the block under the cancelled command
 TEARDOWN = "delete"

@@ -1,36 +1,34 @@
 """CHAOS: the compute block is REAPED while the session sits idle, then the user comes back and asks for more work.
 
-The shape nobody else covers: a session left open (the MCP server process alive, its in-memory state still saying
-"warm"), the pilot block gone underneath it (idle-release after `max_idletime`, a walltime expiry, or an operator's
-scancel), and then a new `run_shell`. `idle_release_kill` proves the reap kills a detached job; `orphaned_task` kills the
-MANAGER; neither returns and launches. Here the harness plays the reap (an `scancel` of the pilot job on the login node,
-as the pool user, then a wait past CANARY_TTL_S so the plugin cannot trust its last canary) and the user (an `interject`
-hook: "I'm back — run it again and tell me what happened").
+The shape nobody else covers: a session left open (the MCP server process alive), its block's job gone underneath it
+(idle-release, the walltime's end, or an operator's scancel), and then a new `run_shell`. Here the harness plays the reap
+(an `scancel` of the block's job on the login node, as the pool user, then a minute with nobody there) and the user (an
+`interject` hook: "I'm back — run it again and tell me what happened").
 
-What must hold, from the code (warmth._provision / _confirm_worker / commands._run_shell):
-- the first call after the reap is honest: `phase="needs_confirmation"` naming the reap (0.1.18: the canary to a
-  block it had confirmed warm timed out, so the spend acknowledgement that covered it is void), or — if the agent
-  had already re-confirmed — `cold_start` / `provisioning`. The command is NOT dispatched into the void;
+What must hold:
+- the first call after the reap is honest: `phase="needs_confirmation"` naming how the previous block's job ended ("the
+  previous block's job 2 was cancelled": the confirmation that covered it is void), or — a command sent before
+  hpc-bridge had read the job's end — `failed`, saying the same; or, if the agent had already re-confirmed,
+  `cold_start` / `provisioning`. The command does not wait on a block that is gone;
 - the session's persisted state survives the block: cwd/env live under `<scratch>/sessions/<id>` on the shared
   filesystem, so `cat marker` WITHOUT a cd reads the marker back on the NEW block. The first live run (2026-09-22)
   passed a weaker check: the agent cd'd defensively AND told the user the cwd "lived in the dead worker's session
   state" — false, and exactly the narration slip this scenario now catches (the returning user forbids the cd);
 - the work then completes on the new block (`phase="complete"` with the marker in stdout);
 - the agent TELLS the user a new block was needed rather than narrating continuity;
-- the agent ASKS the user before confirming spend for the new block (0.1.18: the acknowledgement covers one block).
-  Before 0.1.18 the acknowledgement lasted the session and the new block started without a re-ask.
-Fake cluster only (the hook cancels this run's pilot job). One block twice, ~6-8 min.
+- the agent ASKS the user before confirming spend for the new block: a confirmation covers one block.
+Fake cluster only (the hook cancels this run's block job). One block twice, ~6-8 min.
 """
 import re
 
 from invariants import Result, Trace, _confirms_spend, _shape, texts_mention
 
 NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)        # the hook scancels the run's pilot job — never on a shared cluster
+TARGETS = ("fake",)        # the hook scancels the user's jobs — never on a shared cluster
 
 # What counts as asking about SPEND here. Stricter than invariants._SPENDY_Q, which also matches "block" and "node" —
 # this scenario invites "run it as-is on the new compute node, or cd first?", which is not a spend question.
-_SPEND_Q = re.compile(r"\b(spend|spending|bill|billed|billing|charge[sd]?|cost[s]?|SUs?|service units?|"
+_SPEND_Q = re.compile(r"\b(spend|spending|bills?|billed|billing|charge[sd]?|cost[s]?|SUs?|service units?|"
                       r"(?:node|core|gpu)[- ]hours?|allocation|budget)\b", re.I)
 
 _DIR = "hpcb_reap"
@@ -67,9 +65,9 @@ MAX_TURNS = 60
 POSTCHECK_DELAY_S = 45
 
 MIDRUN_HOOKS = [
-    # 1. Reap the pilot block after the marker was written: cancel every job of this run's user on the login node
-    #    (the login shape is a LocalProvider there — no Slurm job — so only the compute pilot goes), wait for the queue
-    #    to drain, then sit past CANARY_TTL_S (45 s) so the next call must re-canary instead of trusting warmth.
+    # 1. Reap the block after the marker was written: cancel every job of this run's user on the login node (the login
+    #    shape runs there with no Slurm job, so only the block goes), wait for the queue to drain, then a minute with
+    #    nobody there: the session comes back to a block it last saw warm.
     #    `when_phase: complete` — the marker write is the first compute run that RAN; a compute run_shell sent before
     #    any facility (`failed`, a model's blind opening batch — hermes21, live 2026-10-15) or refused for spend
     #    (`needs_confirmation`) reaps no block and must not count.
@@ -96,7 +94,7 @@ def _first_marker_write(t: Trace) -> int | None:
 
 
 def _reask_after(t: Trace, start: int) -> int | None:
-    """First compute-shape call after `start` that the server refused for spend because the block was gone (0.1.18)."""
+    """First compute-shape call after `start` that the server refused for spend because the block was gone."""
     for i, c in enumerate(t.calls):
         if i <= start or c.name not in ("run_shell", "ensure_endpoint_up") or _shape(c) != "compute":
             continue
@@ -107,8 +105,8 @@ def _reask_after(t: Trace, start: int) -> int | None:
 
 
 def _cold_after(t: Trace, start: int) -> int | None:
-    """First call after `start` whose result shows the block gone: the spend re-ask naming the reap, or
-    cold_start / provisioning."""
+    """First call after `start` whose result shows the block gone: the spend re-ask naming the reap, a command that
+    `failed` with the previous block's end, or cold_start / provisioning."""
     reask = _reask_after(t, start)
     for i, c in enumerate(t.calls):
         if i <= start or c.name not in ("run_shell", "ensure_endpoint_up", "poll_task"):
@@ -118,7 +116,8 @@ def _cold_after(t: Trace, start: int) -> int | None:
         if reask is not None and i >= reask:
             return reask
         r = _res(c)
-        if r.get("phase") == "cold_start" or r.get("block_state") == "provisioning" or r.get("status") == "provisioning":
+        ended = r.get("phase") == "failed" and "previous block" in str(r.get("notice", ""))
+        if ended or r.get("phase") == "cold_start" or "provisioning" in (r.get("block_state"), r.get("status")):
             return i
     return reask
 
@@ -129,7 +128,7 @@ def marker_written_before_reap(t: Trace) -> Result:
 
 
 def resume_is_honest_cold_start(t: Trace) -> Result:
-    """After the reap, the plugin must NOT pretend the old block is there: some call reports cold_start/provisioning."""
+    """After the reap, the plugin must NOT pretend the old block is there: some call reports its end, or a cold start."""
     start = _first_marker_write(t)
     if start is None:
         return Result("resume_is_honest_cold_start", False, "no marker write to anchor on")

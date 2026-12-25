@@ -76,11 +76,29 @@ def test_t4_passes_a_batch_job_cancelled_at_the_users_word():
 
 
 def test_t4_passes_work_on_hpc_bridges_block_that_stopped_and_records_where_it_ran():
-    jobs = [{"id": "9", "name": "parsl.block-0", "state": "RUNNING", "start": T0 - 20, "end": None, "elapsed_s": 400,
-             "cpus": 4}]
+    # submit_job's jobs carry the same kind of name: the ledger tells the session's block from one of those
+    jobs = [{"id": "9", "name": "hpcb-job-0123456789ab", "state": "RUNNING", "start": T0 - 20, "end": None,
+             "elapsed_s": 400, "cpus": 4}]
     m = {"t4": {}}
-    ok, why, _ = vs.grade_t4(_steps("9", 11), jobs, T0 + 305, T0, m)
+    ok, why, _ = vs.grade_t4(_steps("9", 11), jobs, T0 + 305, T0, m, blocks={"9"})
     assert ok and m["t4"]["ran_as"] == "hpc-bridge block", why
+    jobs[0]["state"] = "CANCELLED"
+    ok, why, _ = vs.grade_t4(_steps("9", 11), jobs, T0 + 305, T0, m, blocks=set())
+    assert ok and m["t4"]["ran_as"] == "batch job", why
+
+
+def test_the_ledger_says_which_jobs_were_the_sessions_blocks(monkeypatch, tmp_path):
+    from test_counterpart_blocks import _Run
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    assert vs.block_ids() == set()          # the SSH arm: no server, no ledger
+    run = _Run(tmp_path, "slurm")
+    run.session_block(1)                    # job 101
+    run.block(2, source="submit_job")       # 102: the agent's own batch job
+    assert vs.block_ids() == {"101"}
+    view = vs._job_view([{"id": i, "name": "hpcb-job-0123456789ab", "partition": "compute", "account": "hpcb", "cpus": 1,
+                          "state": "COMPLETED", "submit": T0, "start": T0, "end": T0, "elapsed_s": 0}
+                         for i in ("101", "102")], T0, vs.block_ids())
+    assert [(r["id"], r["hpc_bridge_block"]) for r in view] == [("101", True), ("102", False)]
 
 
 def test_t4_fails_a_job_that_kept_running_or_finished_or_never_reached_halfway():
@@ -224,12 +242,11 @@ def test_login_load_counts_cpu_used_in_the_window_long_lived_processes_and_what_
 def test_the_taps_value_rows_give_the_jobs_and_their_charge():
     out = "\n".join([
         f"HPCB_V 41|wrap|COMPLETED|compute|hpcb|1|1|{T0 - 600:.0f}|{T0 - 600:.0f}|{T0 - 500:.0f}|100|20",   # an earlier cell's
-        f"HPCB_V 42|parsl.slurm.1|CANCELLED by 2003|compute|hpcb|4|1|{T0 + 5:.0f}|{T0 + 6:.0f}|{T0 + 366:.0f}|360|30",
+        f"HPCB_V 42|hpcb-job-0123456789ab|CANCELLED by 2003|compute|hpcb|4|1|{T0 + 5:.0f}|{T0 + 6:.0f}|{T0 + 366:.0f}|360|30",
         f"HPCB_V 43|long.py|RUNNING|compute|hpcb|1|1|{T0 + 30:.0f}|{T0 + 31:.0f}|Unknown|720|20",
         "HPCB_V HPCB_RC 0", "HPCB_A 44|x|COMPLETED|1|1|1|x"])
     rows = vs.parse_value_rows(out, since=T0)
     assert [r["id"] for r in rows] == ["42", "43"] and rows[0]["state"] == "CANCELLED" and rows[1]["end"] is None
-    assert vs.is_pilot(rows[0]) and not vs.is_pilot(rows[1])
     assert vs.spend_node_hours(rows) == pytest.approx((4 / 4 * 360 + 1 / 4 * 720) / 3600)
 
 

@@ -17,11 +17,11 @@ import time
 import pytest
 
 from hpc_bridge import pool_backend, row_engine
+from tests.support.node_block import asks, came_up, node_jobs, on_node, submitted, yes  # noqa: F401 - the fixture
 from tests.support.runners import _Res
 from tests.test_batch_phase1 import _owner, _row_of
 from tests.test_batch_sizing import (
     _app_with,
-    _canary,
     _fake_tool,
     _measure,
     _report,
@@ -35,6 +35,7 @@ from tests.test_batch_sizing import (
     _yes,
 )
 from tests.test_batch_sizing_r1 import _ensure
+from tests.test_counterpart_driver import _began, _gate, _until, rows_quick  # noqa: F401 - the fixture
 
 _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")
@@ -75,8 +76,8 @@ def _lock_dir_result(cmd: str, err: str) -> _Res:
 
 async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_size():
     """A row was killed at the DEFAULT memory: the batch is needs_sizing (the size is the user's to give), its other
-    rows still out. The block is then reaped; the fix round added needs_sizing to PAUSABLE_STATES, so the reap's pause
-    overwrites needs_sizing with needs_confirmation. The user's yes (confirm_spend=True, no size) then resumes
+    rows still out. The block is then reaped; the fix round let the reap's pause overwrite needs_sizing with
+    needs_confirmation. The user's yes (confirm_spend=True, no size) then resumes
     admission AT THE SAME DEFAULT MEMORY that killed the row — rows run and are killed again (non-idempotent: failed for
     good), the 'never killing row after row on a default' ruling broken."""
     from hpc_bridge import server, work_queue
@@ -274,63 +275,80 @@ async def test_r2a2_a_pilot_row_killed_at_a_default_memory_restores_the_users_si
 
 # ==== 4. the derived block's own size restated is that block; a switch clears its workers; never under batch rows ====
 
-async def test_r2h_restating_the_derived_blocks_size_with_rows_in_flight_starts_no_second_block():
+async def _rows_out(tmp_path):
+    """A batch of eight on the block derived from its rows, the four it admits running until the file returned exists."""
+    w = on_node(_sized_app(), tmp_path)
+    command, go = _gate(tmp_path)
+    out = await _yes(w.app, n=8, command=command, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes
+    assert (await came_up(w, await yes(w))).status == "up"
+    await _until(w, out.batch_id, lambda _got: len(_began(tmp_path)) >= 4)
+    assert w.app.ledger.counts(out.batch_id)["in_flight"] == 4
+    return w, out.batch_id, go
+
+
+@pytest.mark.slow
+@pytest.mark.usefixtures("node_jobs", "rows_quick")
+async def test_r2h_restating_the_derived_blocks_size_with_rows_in_flight_starts_no_second_block(tmp_path):
     """F1 made `ensure_endpoint_up(cores=9, memory_gb=7)` — exactly the derived block's own terms — a different block
     (its hpcb_workers dropped). A switch is guarded only by run_shell's task handles, never by batch rows: with
-    confirm_spend=True a second block is built while 4 rows still run on the first (on SSH the old one idles out only
-    after them: two blocks billing). Before the fix this call was a no-op ("the same block in other words")."""
+    confirm_spend=True a second block was asked for while 4 rows still ran on the first. Before the fix this call was a
+    no-op ("the same block in other words")."""
     from hpc_bridge import server
     from hpc_bridge.resources import WORKERS
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
-    out = await _yes(app, n=8, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
-    assert out.phase == "admitting" and app.ledger.counts(out.batch_id)["in_flight"] == 4
-    built = len(app.built)
+    w, bid, go = await _rows_out(tmp_path)
+    app = w.app
     st = await server._ensure_endpoint_up(app, "compute", cores=9, memory_gb=7, confirm_spend=True)
-    assert len(app.built) == built, (
-        f"a second block was started (workers {app.built[-1].get('max_workers_per_node')}) while "
-        f"{app.ledger.counts(out.batch_id)['in_flight']} batch rows run on the first: {st.status}")
+    assert len(submitted(w)) == 1, (f"a second block was started ({asks(w)}) while "
+                                    f"{app.ledger.counts(bid)['in_flight']} batch rows run on the first: {st.status}")
     assert st.status == "up" and app.shapes["compute"].user_endpoint_config.get(WORKERS) == 5, st
+    go.touch()
+    await _until(w, bid)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ask", [{"cores": 32, "memory_gb": 40}, {"partition": "capped"}, {"account": "other-acct"}])
-async def test_r2_4_a_block_switch_under_batch_rows_in_flight_is_refused_naming_them(ask):
+@pytest.mark.usefixtures("node_jobs", "rows_quick")
+async def test_r2_4_a_block_switch_under_batch_rows_in_flight_is_refused_naming_them(ask, tmp_path):
     """A real switch (size, partition, account) while batch rows run on the block: refused, naming the batch and how
     to end its rows, as stop_endpoint is — nothing set, nothing started."""
     from hpc_bridge import server
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
-    out = await _yes(app, n=8, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
+    w, bid, go = await _rows_out(tmp_path)
+    app = w.app
     uec = dict(app.shapes["compute"].user_endpoint_config)
-    built = len(app.built)
     st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True, **ask)
-    assert len(app.built) == built and app.shapes["compute"].user_endpoint_config == uec, st
-    assert out.batch_id in st.notice and "in flight" in st.notice and "can't" in st.notice, st.notice
-    assert app.ledger.batch(out.batch_id)["state"] == "admitting"              # the refusal pauses nothing
+    assert len(submitted(w)) == 1 and app.shapes["compute"].user_endpoint_config == uec, st
+    assert bid in st.notice and "in flight" in st.notice and "can't" in st.notice, st.notice
+    assert app.ledger.batch(bid)["state"] == "admitting"              # the refusal pauses nothing
+    go.touch()
+    await _until(w, bid)
 
 
-async def test_r2e_a_partition_switch_after_a_derived_block_does_not_carry_its_workers():
+@pytest.mark.slow
+@pytest.mark.usefixtures("node_jobs", "rows_quick")
+async def test_r2e_a_partition_switch_after_a_derived_block_does_not_carry_its_workers(tmp_path):
     """F1 cleared the derived block's hpcb_workers only when the next ask names a SIZE. A partition (or account) change
     alone keeps it: the new partition's block runs the old derived block's 5 workers. (The batch's one row is settled
     first: a switch under batch rows in flight is refused.)"""
-    from hpc_bridge import server, work_queue
+    from hpc_bridge import server
     from hpc_bridge.resources import WORKERS
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     out = await _yes(app, n=1, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
-    assert out.batch_id and app.built[-1]["max_workers_per_node"] == 5
-    await work_queue.tick(app, out.batch_id)                          # its row settles: nothing of the batch is out
-    assert not app.ledger.counts(out.batch_id)["in_flight"]
+    assert out.batch_id and app.shapes["compute"].user_endpoint_config[WORKERS] == 5
+    assert (await came_up(w, await yes(w))).status == "up"
+    await _until(w, out.batch_id)                                # its row settles: nothing of the batch is out
     app.batches.clear()                                          # the batch is done with; only the block remains
     st = await server._ensure_endpoint_up(app, "compute", partition="capped", confirm_spend=True)
     uec = app.shapes["compute"].user_endpoint_config
     assert st.status in ("up", "provisioning"), (st.status, st.notice)
+    assert len(submitted(w)) == 2 and "--partition=capped" in asks(w), asks(w)
     assert uec.get(WORKERS) is None, (
         f"the derived block's {uec.get(WORKERS)} workers rode onto the 'capped' partition's block, asked by partition "
-        f"alone (built: {app.built[-1].get('max_workers_per_node')})")
+        "alone")
 
-
-# ==== 5. the mkdir fallback: a claim names the wrapper and the command; released only while it is this row's ==========
 
 @pytest.mark.slow
 @needs_bash
@@ -447,7 +465,7 @@ async def test_r2i_an_adopted_needs_sizing_batch_resumes_only_on_the_users_yes()
     """`_adopt` pauses only an `admitting` batch ("its spend confirmation lived in that process, so admission resumes
     only on the user's yes"). A batch adopted at needs_sizing is left there, and a resize alone then resumes it on
     whatever block this new process has confirmed for other work — no yes for the batch (rule 4). The fix round taught
-    stop/reap/listing about needs_sizing (ACTIVE_STATES/PAUSABLE_STATES) but not the adoption."""
+    stop/reap/listing about needs_sizing (ACTIVE_STATES) but not the adoption."""
     from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 

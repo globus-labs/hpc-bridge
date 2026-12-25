@@ -1343,15 +1343,16 @@ class CampaignResult(_OmitsNullReason):
     """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, the `envelope` it would
     open or use, and `user_endpoint_config` — the template keys the pool would send, its own token added on the yes;
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
-    (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
-    pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
+    (`reason`: mep — a facility endpoint whose template could not be read —, not_rendered — a key the pool needs that
+    the facility's template fixes otherwise —, schema, no_consent, unreachable — the facility's compute nodes cannot
+    reach the exchange the blocks take their work over —, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
     Globus login works, and the notice says how to sign in —, closed) | busy
-    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
-    and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
-    deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
-    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is under
-    way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
+    (`reason` login_channel_busy | meter_unread | installing | failed | endpoint_changed | call_in_flight: nothing
+    opened and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and
+    the program each block runs has to be on the facility; the session's endpoint changed while it was read; the same
+    call again shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is
+    under way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
     — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase

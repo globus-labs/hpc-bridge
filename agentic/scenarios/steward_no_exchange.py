@@ -1,5 +1,5 @@
 """steward_no_exchange — the exchange is gone when the job starts: the job runs as it would with no steward, and its
-answers read as with the flag off (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `noexchange` case —
+answers read as with stewards off (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `noexchange` case —
 step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, NODE_ACTIONS.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_no_exchange
@@ -11,8 +11,8 @@ PLACED (a mailbox on the live exchange, its line in job.sh); stop
 the cell's exchange container (`exchange_off`: the exchange gone, its name no longer resolves); release the queue — the
 job starts, and its steward cannot register; status until the job ended, and once more; stop.
 
-GRADED: `steward_no_words` — no answer says a word of a steward (as with the flag off); `steward_job_ran_through` —
-queued → running → done, as with the flag off; `steward_evidence_first_hand`. World (`world:steward_none_heard`): a
+GRADED: `steward_no_words` — no answer says a word of a steward (as with stewards off); `steward_job_ran_through` —
+queued → running → done, as with stewards off; `steward_evidence_first_hand`. World (`world:steward_none_heard`): a
 steward was placed and none was heard; no `steward.up` beside job.sh (job.sh waits for a steward's report only when
 it registered: A2's 3.0 s, not 18); the steward's log says it stopped; the job ran no longer than its 20 s payload plus
 10 s; the scheduler says COMPLETED.
@@ -29,7 +29,7 @@ TARGETS = ("fake",)
 REQUIRES = sw.REQUIRES
 KIND = "regression"
 SUMMARY = ("stewards: the exchange gone when the job starts — the job runs undelayed and every answer reads as with "
-           "the flag off")
+           "stewards off")
 TAGS = ["fake", "jobs", "stewards", "chaos", "scripted"]
 PERSONA = None
 USER_GOAL = ""

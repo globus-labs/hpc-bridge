@@ -355,9 +355,10 @@ class RowBackend(Protocol):
         ...
 
     def let_go(self, app: AppCtx, q: Queue) -> None:
-        """Another server runs this queue from now on, and collects what is out. A slice that counts its work here goes
-        on counting what is still out on it, until it ends."""
-        ...
+        """Another server runs this batch from now on, and collects what is out: nothing of it is counted here. (Never
+        a campaign's: no server holds one alone.)"""
+        for sent in q.sent.values():
+            self.dropped(app, sent)
 
     # -- what came back --
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:

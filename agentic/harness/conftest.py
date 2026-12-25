@@ -16,9 +16,8 @@ HERE = Path(__file__).resolve().parent
 
 @pytest.fixture(autouse=True)
 def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
-    """Some of these tests drive the server's real code in-process (a teardown, a stop): its local state — the record
-    of checks sent included — goes to a tmp dir, never the developer's real ~/.hpc-bridge (found 2026-10-16: the
-    teardown scenarios left an empty ~/.hpc-bridge/sent-checks/). As in tests/conftest.py."""
+    """Some of these tests drive the server's real code in-process (a teardown, a stop): its local state goes to a tmp
+    dir, and the guard refuses the developer's real ~/.hpc-bridge (hpc_bridge.state). As in tests/conftest.py."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "hpc-bridge-state"))
     monkeypatch.setenv("HPC_BRIDGE_TEST_GUARD", "1")
     # a developer's shared socket dir (the live runner's ~/.hpc-bridge/cm) never reaches a test (as tests/conftest.py)
@@ -134,15 +133,6 @@ def _never_the_real_globus_compute_store():
 def _never_the_real_control_dir():
     yield
     assert not _CM_TOUCHED, f"harness tests touched the real SSH control dir: {sorted(set(_CM_TOUCHED))[:10]}"
-
-
-@pytest.fixture(autouse=True, scope="session")
-def _never_the_real_state_dir():
-    real = Path.home() / ".hpc-bridge" / "sent-checks"
-    before = set(real.iterdir()) if real.is_dir() else None
-    yield
-    after = set(real.iterdir()) if real.is_dir() else None
-    assert after == before, f"harness tests wrote into the real {real}"
 
 
 @pytest.fixture

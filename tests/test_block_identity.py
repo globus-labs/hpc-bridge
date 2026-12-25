@@ -523,13 +523,17 @@ async def test_a_batch_whose_lease_another_server_took_leaves_no_counts_behind(m
     assert not warmth._earlier_block_work(app, "compute", rt) and rt.warm_since is None
 
 
-async def _let_go_world(monkeypatch):
-    """A confirmed batch block runs two rows, and another server takes the batch's lease: this one lets the run go
-    (`live_work.let_go`) with both rows still running on the endpoint. Returns (app, rt, runner)."""
+GLOBUS_BLOCKS = pytest.mark.parametrize("mep", [True, False], ids=["a facility's endpoint", "an endpoint the user runs"])
+
+
+async def _let_go_world(monkeypatch, mep):
+    """A confirmed batch block that Globus Compute started runs two rows, and another server takes the batch's lease:
+    this one lets the run go (`live_work.let_go`) with both rows still running on the endpoint. Returns (app, rt,
+    runner)."""
     from hpc_bridge import ledger_session, work_queue
     from tests.test_batch_phase1 import _batch_app, _start
 
-    app, rt, runner = await _batch_app()
+    app, rt, runner = await _batch_app(mep=mep)
     assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
     out = await _start(app, n=2)
     monkeypatch.setattr(type(ledger_session.ledger_of(app)), "heartbeat", lambda self, *a, **k: False)
@@ -540,7 +544,8 @@ async def _let_go_world(monkeypatch):
     return app, rt, runner
 
 
-async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monkeypatch):
+@GLOBUS_BLOCKS
+async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monkeypatch, mep):
     # review round 3 (N7): the rows of a run let go still run on the endpoint, where the next block's check queues
     # behind them — as D9 supposes — but they were counted nowhere, so its clock never started. Kept (`let_go_rows`)
     # until they end. Review round 4 (N8): round 3 also ended them at a guessed bound (walltime + hold margin from the
@@ -548,7 +553,7 @@ async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monk
     # future, or the ledger's row settled by the server that holds the batch now.
     from hpc_bridge import ledger, ledger_session
 
-    app, rt, runner = await _let_go_world(monkeypatch)
+    app, rt, runner = await _let_go_world(monkeypatch, mep)
     async with app.lock:
         warmth._mark_reaped(app, rt, "the block was found gone (a test's reap)", None)
     runner._canary = _TIMEOUT
@@ -568,9 +573,10 @@ async def test_rows_a_let_go_batch_still_runs_are_earlier_work_after_a_reap(monk
     assert not warmth._earlier_block_work(app, "compute", rt)
 
 
-async def test_rows_a_let_go_batch_still_runs_hold_off_the_idle_presumption(monkeypatch):
+@GLOBUS_BLOCKS
+async def test_rows_a_let_go_batch_still_runs_hold_off_the_idle_presumption(monkeypatch, mep):
     # …and while they run they hold its block busy, as the batch's own rows do: it is never presumed idle-released
-    app, rt, runner = await _let_go_world(monkeypatch)
+    app, rt, runner = await _let_go_world(monkeypatch, mep)
     back = (warmth._idle_window(app) or 0) + warmth._IDLE_GRACE_S + 60.0
     for name in ("warm_confirmed_at", "last_proof_at"):
         if getattr(rt.block, name) is not None:
