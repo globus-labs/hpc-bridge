@@ -2340,6 +2340,39 @@ async def test_a_batch_with_a_row_on_a_live_block_does_not_only_wait_for_reads(m
     assert st.phase == "admitting" and st.reason is None, st
 
 
+async def test_a_config_the_ledger_was_too_busy_to_retire_is_retired_at_the_next_pass(monkeypatch):
+    """The scheduler says the block ended, and the ledger is busy as its config is to be retired: nothing is half done.
+    The next pass retires the config, settles the rows, marks the block gone and pauses the batch."""
+    from hpc_bridge import work_queue
+    from hpc_bridge.ledger import LedgerBusy
+
+    clock = [time.time()]
+    batch_clock(monkeypatch, lambda: clock[0])
+    _login_through(monkeypatch, _login_fake([], sacct="CANCELLED"))
+    app, rt, runner = await _batch_app(workers=3)
+    bid = (await _start(app, n=4)).batch_id
+    runner.futures[0].fail(RuntimeError("SDK thread quit unexpectedly."))   # its result: only a read can bring it
+    config = work_queue.uec_hash(rt)
+    real = app.ledger.retire
+
+    def busy(*_a, **_kw):
+        monkeypatch.setattr(app.ledger, "retire", real)
+        raise LedgerBusy("the ledger is busy")
+
+    monkeypatch.setattr(app.ledger, "retire", busy)
+    clock[0] += 60
+    with pytest.raises(LedgerBusy):
+        await work_queue.tick(app, bid)
+    first = [r["state"] for r in app.ledger.tasks(bid)], rt.reap.why, app.ledger.batch(bid)["state"]
+    clock[0] += 2
+    await work_queue.tick(app, bid)
+    assert app.ledger.retired("fake-eid", config)
+    assert first == (["in_flight"] * 2 + ["backlog"] * 2, None, "admitting")
+    assert rt.reap.why and not rt.spend_confirmed
+    assert app.ledger.batch(bid)["state"] == "needs_confirmation"
+    assert [r["state"] for r in app.ledger.tasks(bid)][1:] == ["lost", "backlog", "backlog"]
+
+
 @pytest.mark.parametrize("answer, state", [("its worker died", "lost"), ("it ran nothing", "cancelled")])
 async def test_no_answer_puts_a_row_of_an_aborted_batch_back_in_its_backlog(answer, state):
     """An idempotent batch is aborted with two rows out. A task whose worker died, or that refused to run on a block it
