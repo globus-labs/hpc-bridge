@@ -551,6 +551,7 @@ async def test_an_install_still_running_is_installing_and_the_next_placement_wai
     got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=HOUR, footprint_ok=True)
     assert got == stewards.Placement(None, "installing")
     gate.set()
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 30.0)   # (this one goes on to write the credential, by a real shell)
     got = await stewards.place(on.app, "job", "job-0123456789ad", walltime_s=HOUR, footprint_ok=True)
     assert got.mailbox is not None
     assert calls == [stewards.STEWARD_SESSION]   # one install, never a second copy beside it
