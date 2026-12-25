@@ -82,8 +82,10 @@ def test_each_pool_answers_everything_the_queue_asks(kind):
     assert isinstance(pool.starter, str) and pool.starter
     # what a pool leaves to the protocol is only what the protocol answers itself
     left = {name for name, want in asked.items() if getattr(kind, name) is want}
-    assert left - {"facts", "look"} == {"next_block", "measure", "shares_worker", "frees_unknown", "let_go"}
+    assert left - {"facts", "look", "never_starts"} == {
+        "next_block", "measure", "shares_worker", "frees_unknown", "let_go"}
     assert ("facts" in left) is kind.own_jobs   # what is known of its own jobs is in the ledger, not in this process
+    assert ("never_starts" in left) is not kind.own_jobs   # the scheduler's word on a held job is had for its own only
 
 
 def test_the_one_difference_the_queue_asks_about_is_whose_jobs_the_blocks_are():

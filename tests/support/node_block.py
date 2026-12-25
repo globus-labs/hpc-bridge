@@ -74,6 +74,8 @@ def equip(app: Any, tmp: Path, sched: Any, *, clock: FakeClock | None = None,
     clock = clock or LiveClock()
     w = SimpleNamespace(tmp=tmp, sched=sched, home=home, app=app, stubs=_stubs(tmp), clock=clock)
     w.login = LoginRunner(w)
+    if app.state.endpoint_id:   # it answers for the endpoint the app is bound to, or a call on it is held to be another's
+        w.login.endpoint_id = app.state.endpoint_id
     if sched.load()["scheduler"] == "slurm":
         slurm_stub(w)
     w.exchange = exchange or FakeExchange(clock)
