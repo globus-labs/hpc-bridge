@@ -8,12 +8,11 @@ Within one server process the hold held, but five paths around it forgot it:
 3. the idle presumption reaped a held block that had been up before, and the re-ask dropped the job that may be queued;
 4. a facility endpoint's stop after a hold said "No block of ours is known to be running there";
 5. a reconnect after a hold said "Nothing is started or billed yet".
-The held request is marked on the durable record (`held`), so a later server names it and never reuses it; run_batch
+The held request is marked on the durable record (`held`), so a later server names it and never reuses it (item 2 of
+tests/test_spend_void_r2.py; a node job's is found by its name: tests/test_counterpart_driver.py); run_batch
 refuses on a held block, recording nothing; the presumption leaves a held block alone; and a stop or a reconnect names
 the job that may be queued.
 """
-import pytest
-
 from hpc_bridge import server
 from hpc_bridge.runner import CanaryResult, _failed_canary
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
@@ -24,33 +23,8 @@ from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse 
     _short_gap,
     _ssh_app,
 )
-from tests.test_restart_block_record import EID, _answer, _connect, _listing, _open, _server, _Slurm
+from tests.test_restart_block_record import _mep_server
 from tests.test_spend_void import _HELD, _checks, _compute_runners
-
-
-@pytest.mark.parametrize("exc", [RECEIPT, TIMED_OUT], ids=["exit_0", "timed_out"])
-@pytest.mark.parametrize("landed", [True, False], ids=["job_listed", "no_pilot_yet"])
-async def test_1_a_later_server_names_a_held_request_and_never_reuses_it(monkeypatch, exc, landed):
-    fac = _Slurm()
-    s1 = _server(monkeypatch, fac, canary=_failed_canary(exc), earlier_dead=False)
-    await _connect(s1)
-    assert (await _ensure_endpoint_up(s1, confirm_spend=True)).status == "provisioning"
-    n = int(s1.shapes["compute"].user_endpoint_config["hpcb_block"])
-    assert [r["held"] for r in _open(EID)] == [
-        "its submit command timed out" if exc is TIMED_OUT else "its submit command exited 0"]
-    # the server ends; a later one binds the same endpoint
-    s2 = _server(monkeypatch, fac, canary=_answer("100"))
-    res, _ = await _connect(s2, _listing("99", n=n, state="PENDING", reason="Priority") if landed else "")
-    assert "reuses it" not in res.notice and "may have queued a job" in res.notice, res.notice
-    assert ("job 99" in res.notice) is landed
-    assert "starts a second block beside it" in res.notice
-    # the yes is asked again, naming it; the yes after that is a NEW block request — never a check to the held one
-    first = await _ensure_endpoint_up(s2, confirm_spend=True)
-    assert first.status == "needs_confirmation" and "may have queued a job" in first.notice
-    second = await _ensure_endpoint_up(s2, confirm_spend=True)
-    built = [u.get("hpcb_block") for u in s2.built if u.get("compute")]
-    assert n not in built and built, (built, n)
-    assert "Reused block" not in (second.notice or "") and "no second block was started" not in (second.notice or "")
 
 
 async def test_2_run_batch_on_a_held_block_is_refused_with_the_held_words_and_records_nothing(monkeypatch):
@@ -119,12 +93,12 @@ async def test_4_a_facility_stop_after_a_hold_names_the_held_block_and_ends_the_
 
 
 async def test_5_a_reconnect_after_a_hold_names_the_job_that_may_be_queued(monkeypatch):
-    fac = _Slurm()
-    s1 = _server(monkeypatch, fac, canary=_failed_canary(RECEIPT), earlier_dead=False)
-    await _connect(s1)
-    assert (await _ensure_endpoint_up(s1, confirm_spend=True)).status == "provisioning"
-    again, _ = await _connect(s1)
+    s1 = _mep_server(monkeypatch, earlier_dead=False)
+    _compute_runners(s1, RECEIPT)
+    await server._connect_facility(s1, "globus1")
+    assert (await _ensure_endpoint_up(s1, partition="compute", confirm_spend=True)).status == "provisioning"
+    again = await server._connect_facility(s1, "globus1")
     assert "Nothing is started or billed yet" not in again.notice, again.notice
     assert "Nothing new is started or billed by this connect" in again.notice
-    assert ("its submit command exited 0, and parsl read no job id, so a job of it may be queued and billing"
-            in again.notice), again.notice
+    assert ("its block request may have queued a job (its submit command exited 0, and parsl read no job id), which was "
+            "not cancelled" in again.notice), again.notice

@@ -30,7 +30,9 @@ from hpc_bridge.notices.spend import _needs_account_notice, _switch_fate, _unapp
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell, _shape_runtime, _stop_endpoint
+from tests.fake_sched import FakeSched
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support import node_block
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
 
@@ -57,66 +59,66 @@ def _ssh_entry(*, scheduler: str = "slurm", account_required: bool = True, id: s
                                 "compute": e.compute.model_copy(update={"scheduler": scheduler})})
 
 
-def _ssh_app(monkeypatch, entry=None, *, account: str = "") -> AppCtx:
+def _ssh_world(monkeypatch, tmp_path, entry=None, *, account: str = ""):
     """A REAL SlurmFacility built from a catalog entry (binding._facility_from_entry), its endpoint already up (no
-    bootstrap), with a fake runner that records every config it is built with."""
+    bootstrap): its block is a node job of the entry's (fake) scheduler."""
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
-    fac = binding._facility_from_entry(entry or _ssh_entry(), account=account)
+    node_block.quick(monkeypatch, tmp_path)
+    entry = entry or _ssh_entry()
+    fac = binding._facility_from_entry(entry, account=account)
     assert isinstance(fac, SlurmFacility)
     fac._client_factory = _Web
     app = AppCtx(facility=fac, profile=Profile())
     app.state = EndpointState(endpoint_id="eid-1", reused=True)
-    app.built = []
+    return node_block.equip(app, tmp_path, FakeSched(tmp_path / "sched", scheduler=entry.compute.scheduler, user="u"))
 
-    def factory(eid, user_endpoint_config=None, **_kw):
-        app.built.append(dict(user_endpoint_config or {}))
-        return _FakeRunner(eid, _Res(0, "ok", ""), canary_result=_ok())
 
-    app.runner_factory = factory
-    return app
+def _submitted(w) -> list:
+    return w.sched.calls("sbatch") + w.sched.calls("qsub")
 
 
 # --- the account floor on an SSH facility ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
-async def test_an_account_required_ssh_entry_starts_nothing_without_an_account(monkeypatch, scheduler):
-    app = _ssh_app(monkeypatch, _ssh_entry(scheduler=scheduler))
+async def test_an_account_required_ssh_entry_starts_nothing_without_an_account(monkeypatch, tmp_path, scheduler):
+    w = _ssh_world(monkeypatch, tmp_path, _ssh_entry(scheduler=scheduler))
+    app = w.app
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "needs_account" and res.block_state == "cold" and res.account is None
-    assert app.built == []                                       # no runner, nothing submitted
+    assert _submitted(w) == []
     assert app.shapes["compute"].spend_confirmed is False          # the re-call with account= re-gates cleanly
     # run_shell takes the same floor before any dispatch
     out = await _run_shell(app, "hostname")
-    assert out.phase in ("needs_confirmation", "needs_account") and app.built == []
-    res = await _ensure_endpoint_up(app, shape="compute", account="abc123", confirm_spend=True)
-    assert res.status == "up" and app.built[-1]["account"] == "abc123"
+    assert out.phase in ("needs_confirmation", "needs_account") and _submitted(w) == []
+    res = await node_block.up(w, shape="compute", account="abc123")
+    assert res.account == w.sched.job(res.block_job_id)["account"] == "abc123"
 
 
-async def test_the_floor_takes_the_facilitys_own_configured_account(monkeypatch):
+async def test_the_floor_takes_the_facilitys_own_configured_account(monkeypatch, tmp_path):
     # the startup pin's HPC_BRIDGE_ACCOUNT (or a preset for the machine it names) is the facility's default account:
     # it is what the block is charged to, so the floor must not ask for another
-    app = _ssh_app(monkeypatch, account="abc123")
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "up" and app.built[-1]["account"] == "abc123"
+    w = _ssh_world(monkeypatch, tmp_path, account="abc123")
+    res = await node_block.up(w)
+    assert w.sched.job(res.block_job_id)["account"] == "abc123"
 
 
-async def test_an_ssh_entry_that_needs_no_account_is_unchanged(monkeypatch):
-    app = _ssh_app(monkeypatch, _ssh_entry(account_required=False))
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+async def test_an_ssh_entry_that_needs_no_account_is_unchanged(monkeypatch, tmp_path):
+    w = _ssh_world(monkeypatch, tmp_path, _ssh_entry(account_required=False))
+    assert (await node_block.up(w)).status == "up"
 
 
-async def test_a_bring_your_own_facility_keeps_todays_behaviour(monkeypatch):
+async def test_a_bring_your_own_facility_keeps_todays_behaviour(monkeypatch, tmp_path):
     # a session entry has no curated account_required: hpc-bridge does not know, so it never floors the start
     entry = binding._entry_from_details("mine", FacilityDetails(
         ssh_host="login.example.edu", interface="ib0", env_setup="module load x", scratch_root="/scratch/{user}",
         partition="batch"))
-    app = _ssh_app(monkeypatch, entry)
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    w = _ssh_world(monkeypatch, tmp_path, entry)
+    assert (await node_block.up(w)).status == "up"
 
 
-async def test_the_needs_account_notice_points_an_ssh_user_at_the_login_shape(monkeypatch):
-    app = _ssh_app(monkeypatch)
+async def test_the_needs_account_notice_points_an_ssh_user_at_the_login_shape(monkeypatch, tmp_path):
+    app = _ssh_world(monkeypatch, tmp_path).app
     notice = (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).notice
     assert "LOGIN NAME is not an account" in notice and "ensure_endpoint_up(account=" in notice
     assert "shape='login'" in notice and "connect_facility" in notice   # where an SSH user finds the account

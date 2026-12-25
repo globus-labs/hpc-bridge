@@ -33,9 +33,10 @@ from __future__ import annotations
 
 import io
 import re
-from types import SimpleNamespace
 
 import pytest
+
+from tests.support import node_block
 
 NAN, INF = float("nan"), float("inf")
 NON_FINITE = [NAN, INF, -INF]
@@ -207,12 +208,12 @@ def test_an_envelope_whose_hold_is_not_finite_holds_everything(tmp_path):
 # ================================================================================================================
 
 @pytest.fixture
-def jobs_world(tmp_path):
+def jobs_world(tmp_path, monkeypatch):
     from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app
 
-    sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+    node_block.quick(monkeypatch, tmp_path)
+    return _app(tmp_path, FakeSched(tmp_path / "sched", user="u")).test_world
 
 
 def _envelopes(app) -> list[dict]:
@@ -325,15 +326,15 @@ async def test_run_batch_refuses_a_size_that_is_not_a_finite_number(arg, v):
 
 @pytest.mark.parametrize("arg", ["cores", "memory_gb", "gpus", "nodes"])
 @pytest.mark.parametrize("v", NON_FINITE, ids=NON_FINITE_IDS)
-async def test_ensure_endpoint_up_refuses_a_size_that_is_not_a_finite_number(arg, v):
+async def test_ensure_endpoint_up_refuses_a_size_that_is_not_a_finite_number(jobs_world, arg, v):
     """Main already refused these (resources.requested); pinned: nothing set or started."""
+    from hpc_bridge import ledger_session
     from hpc_bridge.server import _ensure_endpoint_up
-    from tests.test_resource_requests import _app
 
-    app = _app()
-    out = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True, **{arg: v})
-    assert out.status != "up" and f"invalid {arg}" in (out.notice or ""), out
-    assert app.built == []
+    app = jobs_world.app
+    out = await _ensure_endpoint_up(app, shape="compute", partition="shared", confirm_spend=True, **{arg: v})
+    assert out.status not in ("up", "provisioning") and f"invalid {arg}" in (out.notice or ""), out
+    assert jobs_world.sched.calls("sbatch") == [] and ledger_session.ledger_of(app).jobs() == []
 
 
 # ================================================================================================================

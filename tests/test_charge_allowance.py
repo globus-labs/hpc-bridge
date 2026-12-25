@@ -15,11 +15,11 @@ from __future__ import annotations
 
 import re
 import time
-from types import SimpleNamespace
 
 import pytest
 
 from tests.fake_sched import FakeSched
+from tests.support import node_block
 from tests.test_batch_phase2a import _app as _jobs_app
 from tests.test_batch_phase2a import _confirmed, _submit
 from tests.test_mep_stop_names_block import clock  # noqa: F401 - a pytest fixture, by name
@@ -28,9 +28,9 @@ ALLOW = "3 min a facility may bill past it"
 
 
 @pytest.fixture
-def world(tmp_path):
-    sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_jobs_app(tmp_path, sched))
+def world(tmp_path, monkeypatch):
+    node_block.quick(monkeypatch, tmp_path)
+    return _jobs_app(tmp_path, FakeSched(tmp_path / "sched", user="u")).test_world
 
 
 def _flat(text: str | None) -> str:
@@ -55,11 +55,13 @@ def test_the_allowance_is_three_minutes_flat_on_every_walltime_and_never_below_a
 
 # ---- a REPL compute block's terms --------------------------------------------------------------------------------------
 
-async def test_a_compute_blocks_terms_count_the_walltime_and_the_allowance_said_once():
+async def test_a_compute_blocks_terms_count_the_walltime_and_the_allowance_said_once(tmp_path, monkeypatch):
     from hpc_bridge.server import _ensure_endpoint_up
     from tests.test_resource_requests import _app
 
-    res = await _ensure_endpoint_up(_app(), shape="compute", walltime="01:00:00")
+    node_block.quick(monkeypatch, tmp_path)
+    w = node_block.equip(_app(), tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    res = await _ensure_endpoint_up(w.app, shape="compute", walltime="01:00:00")
     b = res.block
     assert (b.walltime, b.max_node_hours, b.max_charge, b.charge_basis) == ("01:00:00", 1.05, 8.4, "8 cores × 1.05 h")
     said = f"at most 1.05 node-hours: the walltime and {ALLOW}; at most 8.4 billing units: 8 cores × 1.05 h"

@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job
+from tests.support.node_pool import kill
 from tests.swarm_world import HOSTS, FakeClock, FakeExchange, LoginRunner, _stubs, slurm_stub
 
 HOUR = 3600.0
@@ -82,14 +83,19 @@ async def yes(w: Any, **said: Any) -> Any:
     return await bring_up._ensure_endpoint_up(w.app, confirm_spend=True, **said)
 
 
-async def came_up(w: Any, st: Any, *, hosts: tuple[str, ...] = HOSTS[:1]) -> Any:
+async def came_up(w: Any, st: Any, *, hosts: tuple[str, ...] = HOSTS[:1], **said: Any) -> Any:
     """What `ensure_endpoint_up` says once the job that its answer `st` submitted runs and its node said so; `st` itself
-    when it submitted none (a question, a refusal, a block already up)."""
+    when it submitted none (a question, a refusal, a block already up) or the job ended meanwhile. `said`: what the
+    second call is asked with (`agent`)."""
     if st.status != "provisioning" or st.block_job_id is None:
         return st
     own_home()
-    w.exchange.start(w, hosts=hosts, native=st.block_job_id)
-    return await bring_up._ensure_endpoint_up(w.app)
+    state = w.sched.job(st.block_job_id)["state"]
+    if state == "PENDING":
+        w.exchange.start(w, hosts=hosts, native=st.block_job_id)
+    elif state != "RUNNING":
+        return st
+    return await bring_up._ensure_endpoint_up(w.app, **said)
 
 
 async def up(w: Any, *, hosts: tuple[str, ...] = HOSTS[:1], **said: Any) -> Any:
@@ -113,6 +119,15 @@ def ran(w: Any, native: str, seconds: float, *, billing: float = 1) -> None:
     began = w.sched.job(native)["start_time"]
     end = {"end_time": began + seconds} if w.sched.job(native).get("end_time") else {}
     w.sched.set(native, elapsed=seconds, billing=billing, **end)
+
+
+def job_ended(w: Any, native: str, state: str = "COMPLETED") -> None:
+    """The scheduler ends `native`: every process of it goes at once, and its nodes answer nothing any more."""
+    for node in [node for node in w.exchange.nodes.values() if str(node.native).split(".")[0] == native.split(".")[0]]:
+        kill(node)
+        w.exchange.dead.add(node.id)
+    began = w.sched.job(native)["start_time"]
+    w.sched.set(native, state=state, end_time=began + w.sched.job(native)["elapsed"] if began else w.clock.t)
 
 
 async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any:

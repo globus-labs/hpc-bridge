@@ -149,12 +149,14 @@ async def test_a_receipt_with_a_nonzero_exit_is_held_too_and_never_called_reject
 
 @pytest.mark.parametrize("exc", [RECEIPT, TIMED_OUT], ids=["exit_0", "timed_out"])
 async def test_a_held_submit_keeps_its_block_request_on_the_record_for_a_later_server(monkeypatch, exc):
-    from tests.test_restart_block_record import EID as REC_EID
-    from tests.test_restart_block_record import _connect, _open, _server, _Slurm
+    from hpc_bridge import server
+    from tests.fakes import MEP_UUID
+    from tests.test_restart_block_record import _mep_server, _open
 
-    s1 = _server(monkeypatch, _Slurm(), canary=_failed_canary(exc), earlier_dead=False)
-    await _connect(s1)
-    st = await _ensure_endpoint_up(s1, confirm_spend=True)
+    s1 = _mep_server(monkeypatch, earlier_dead=False)
+    _compute_runners(s1, exc)
+    await server._connect_facility(s1, "globus1")
+    st = await _ensure_endpoint_up(s1, partition="compute", confirm_spend=True)
     assert st.status == "provisioning" and _HELD in st.notice
-    rows = _open(REC_EID)
-    assert [r["request"] for r in rows] == [str(s1.shapes["compute"].user_endpoint_config["hpcb_block"])]
+    rows = _open(MEP_UUID)
+    assert len(rows) == 1 and rows[0]["held"], rows

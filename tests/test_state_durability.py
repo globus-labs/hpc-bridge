@@ -26,15 +26,16 @@ import psutil
 import pytest
 
 import hpc_bridge
-from hpc_bridge import config, connect, ledger, meter
+from hpc_bridge import config, connect, ledger, meter, server
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.remote import MachineProfile, RemoteEndpointCLI, SlurmFacility, SshTarget
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.server import _ensure_endpoint_up
 from hpc_bridge.state import EndpointRecord, FacilityStore, LoginNodeStore
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_remote_facility import _BootstrapCLI, _FakeRemoteCLI, _kinds, _no_endpoints
 from tests.test_remote_facility import _profile as _remote_profile
-from tests.test_restart_block_record import _connect, _server, _Slurm
+from tests.test_restart_block_record import _mep_server
 
 SRC = str(Path(hpc_bridge.__file__).resolve().parents[1])   # the code under test, for a child process
 
@@ -300,34 +301,35 @@ def test_the_state_dirs_filesystem_is_read_from_psutils_mount_table(monkeypatch,
     assert ledger.fs_type("/homeward") == "apfs"
 
 
-# --- #7: the record of billed blocks, when it cannot be kept ---------------------------------------------------------
+# --- #7: the record of billed blocks, when it cannot be kept (on a facility endpoint; a node job is not submitted
+# without a row of its own: tests/test_block_budget.py) ---------------------------------------------------------------
 
 
 async def test_a_block_that_could_not_be_recorded_on_a_network_filesystem_is_said(monkeypatch):
     """Probe p_nfs: with the state dir on NFS the record wrote nothing and said nothing; connect said "Nothing is
     started or billed yet" to a session that could not know. Now connect and the confirming answer both say it."""
-    app = _server(monkeypatch, _Slurm(), earlier_dead=False)
+    app = _mep_server(monkeypatch, earlier_dead=False)
     app.ledger.close()
     app.ledger = None
     monkeypatch.setattr(ledger, "fs_type", lambda _p: "nfs4")      # what the mount table says for an NFS home
-    res, _ = await _connect(app)
+    res = await server._connect_facility(app, "globus1")
     assert "Nothing is started or billed yet" not in res.notice
     assert "cannot record billed blocks for later sessions" in res.notice and "nfs4" in res.notice
-    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    out = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
     assert "This block could not be recorded for later sessions" in (out.notice or "")
     assert "stop it (stop_endpoint) before you leave" in out.notice and "HPC_BRIDGE_STATE_DIR" in out.notice
 
 
 async def test_a_block_whose_record_write_failed_is_said_once(monkeypatch):
     """Any other write failure printed one stderr line per process, which reaches neither the user nor the agent."""
-    app = _server(monkeypatch, _Slurm(), earlier_dead=False)
+    app = _mep_server(monkeypatch, earlier_dead=False)
 
     def full(*_a, **_kw):
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(Ledger, "record_block", full)
-    await _connect(app)
-    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    await server._connect_facility(app, "globus1")
+    out = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
     assert "This block could not be recorded for later sessions" in (out.notice or "")
     assert "database or disk is full" in out.notice
     again = await _ensure_endpoint_up(app)
@@ -341,14 +343,16 @@ async def test_a_block_whose_record_failed_is_said_on_the_login_expired_answer_t
 
     dead = CanaryResult(ok=False, error="AuthAPIError: ('POST', 'https://auth.globus.org/v2/oauth2/token', None, 400)",
                         login_expired=True)
-    app = _server(monkeypatch, _Slurm(), earlier_dead=False, canary=dead)
+    app = _mep_server(monkeypatch, earlier_dead=False)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""),
+                                                                                   canary_result=dead)
 
     def full(*_a, **_kw):
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(Ledger, "record_block", full)
-    await _connect(app)
-    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    await server._connect_facility(app, "globus1")
+    out = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
     assert "log" in (out.notice or "").lower()                  # the login-expired answer
     assert "This block could not be recorded for later sessions" in out.notice
 
