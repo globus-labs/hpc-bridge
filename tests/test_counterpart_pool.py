@@ -964,9 +964,16 @@ def test_what_a_campaign_cost_is_the_schedulers_figure_and_0_when_no_block_ran(s
 
 @pytest.mark.slow
 def test_a_campaign_runs_on_after_a_teardown_that_keeps_it(site):
-    """The endpoint and its login node's things go; the blocks are jobs of their own, and what they do is still read."""
+    """It asks first, and ends nothing meanwhile. Kept, the endpoint and its login node's things go; the blocks are jobs
+    of their own, and what they do is still read."""
     bid, node = one_block(site, 2, HELD)
     site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    eid = site.app.state.endpoint_id
+    st = asyncio.run(server._teardown_endpoint(site.app))
+    assert (st.status, st.endpoint_id) == ("needs_confirmation", eid) and 'campaigns="keep"' in st.notice, st
+    assert site.camp()["state"] == "open" and site.states() == ["running"] and site.app.state.endpoint_id == eid
+    assert site.sched.job(node.native)["state"] == "RUNNING"
+    assert not [c for c in site.sched.calls() if c[0] in ("scancel", "qdel")]
     st = asyncio.run(server._teardown_endpoint(site.app, campaigns="keep"))
     assert st.status == "draining" and "qdel 1001" in (st.notice or "")
     assert site.camp()["state"] == "paused" and site.states() == ["running"]

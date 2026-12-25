@@ -13,12 +13,10 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from globus_compute_sdk.errors import TaskExecutionFailed
 from mcp.server.fastmcp import FastMCP
 
 from hpc_bridge import (
     binding,
-    config,
     connect,
     core,
     display,
@@ -55,6 +53,7 @@ from hpc_bridge.runner import CanaryResult
 from hpc_bridge.warmth import _shape_runtime
 from tests.fake_sched import FakeSched
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support import node_block
 from tests.support.runners import _FakeRunner, _PendingFuture, _Res
 from tests.support.sessions import _Ctx, _facilities, _scripted_login, _unbound_app
 from tests.swarm_world import EID, pbs_world
@@ -140,6 +139,7 @@ async def test_a_teardowns_code_is_asked_for_under_the_facility_s_key(monkeypatc
     session, bound = _facilities("polaris", "anvil")                          # anvil is the default
     fac = bound["polaris"].facility
     fac.auth_method, fac.cli = "mfa-otp", SimpleNamespace(target=_target("login.polaris"))
+    fac.scheduler = "pbs"                                                     # …where hpc-bridge stood it up
     bound["polaris"].bound_entry = _polaris().route("personal")
     opened: list[str] = []
     monkeypatch.setattr("hpc_bridge.preauth.open_master_with_code",
@@ -423,16 +423,14 @@ async def test_a_stop_names_what_the_other_facility_still_has_up(monkeypatch):
     pending = _FakeRunner("ep-delta", None, pending=True)
     _shape_runtime(session.app.on(bound["delta"]), "compute").runner = pending
     assert (await session.call(facility="delta").run_shell("sleep 60")).phase == "running"
-    _scripted_login(monkeypatch)   # the login node's side of the stops: nothing to release
-
     stopped = await session.call(facility="anvil").stop_endpoint()
-    assert stopped.status in ("down", "draining")
+    assert stopped.status == "draining"                                      # (nothing can cancel a block there)
     (kept,) = stopped.elsewhere
     assert (kept.facility, kept.endpoint_id, kept.commands) == ("delta", "ep-delta", 1), kept
     assert kept.block_state != "cold" and kept.stop == "stop_endpoint(facility='delta')"
     assert bound["delta"].tasks and not pending.closed                      # untouched
     line = display.headline(stopped, display.Call("stop_endpoint", facility="anvil"))
-    assert "stopped here · delta still up" in line, line
+    assert "delta still up" in line, line
     # …and once nothing is left up there, the answer has no `elsewhere` at all
     pending.futures[0].finish(_Res(0, "", ""))
     session.app.on(bound["delta"]).tasks.clear()
@@ -476,17 +474,27 @@ async def test_a_stop_with_nothing_here_names_a_running_servers_block_on_a_conne
     assert not log                                                           # named, and left alone
 
 
-async def test_a_stop_that_was_not_confirmed_is_named_by_the_next_one_elsewhere(monkeypatch):
-    session, bound = _facilities("anvil", "delta")
-    assert (await session.call(facility="anvil").run_shell("hostname")).phase == "complete"
-    bound["anvil"].shapes["compute"].block.job = "4242"
-    monkeypatch.setattr(config, "release_backoff_s", lambda: 0.0)
-    _scripted_login(monkeypatch, releases=[None] * 9)                        # a cold channel: not confirmed
-    assert (await session.call(facility="anvil").stop_endpoint()).status == "draining"
-    _scripted_login(monkeypatch)                                             # it answers again
-    (kept,) = (await session.call(facility="delta").stop_endpoint()).elsewhere
-    assert (kept.facility, kept.block_state, kept.block_job_id) == ("anvil", "warm", "4242"), kept
-    assert (await session.call(facility="anvil").stop_endpoint()).status == "down"
+@pytest.mark.slow
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("tool", ["stop_endpoint", "teardown_endpoint"])
+@pytest.mark.parametrize("started", [True, False])
+async def test_a_job_that_a_stop_could_not_cancel_is_named_by_the_next_one_elsewhere(tmp_path, monkeypatch, started,
+                                                                                     tool):
+    node_block.quick(monkeypatch, tmp_path)
+    session, _scheds = _two_schedulers(tmp_path)
+    w = session.app.test_world                                               # anvil's
+    w.app = session.call(facility="anvil").app                               # (delta is the default)
+    up = await (node_block.up if started else node_block.yes)(w, partition="main", walltime="01:00:00")
+    assert up.status == ("up" if started else "provisioning"), up
+    native = up.block_job_id
+    w.sched.knob(down=["scancel"])
+    assert (await getattr(session.call(facility="anvil"), tool)()).status == "draining"
+    st = await session.call(facility="delta").stop_endpoint()
+    (kept,) = st.elsewhere
+    assert (st.status, kept.facility, kept.block_job_id) == ("down", "anvil", native), st
+    assert kept.block_state == ("warm" if started else "provisioning"), kept
+    w.sched.knob(down=[])
+    assert (await getattr(session.call(facility="anvil"), tool)()).status == "down"
     assert "elsewhere" not in (await session.call(facility="delta").stop_endpoint()).model_dump()
 
 
@@ -512,65 +520,21 @@ def _campaign(app: AppCtx, facility: str) -> str:
     return CID
 
 
-async def _nothing() -> None:
-    return None
-
-
 async def _still_up(session: Core, on: str) -> list[Elsewhere]:
     """What a stop of `on` names on the session's other facilities."""
     return (await session.call(facility=on).stop_endpoint()).elsewhere
 
 
-async def test_a_teardown_waiting_for_a_code_keeps_naming_the_block_it_did_not_confirm(monkeypatch):
+async def test_a_check_still_queued_after_a_stop_is_named():
+    """The endpoint can start a block for it."""
     session, bound = _facilities("anvil", "delta")
-    assert (await session.call(facility="anvil").run_shell("hostname")).phase == "complete"
-    bound["anvil"].shapes["compute"].block.job = "4242"
-
-    async def gate(app, eid, **_kw):
-        return EndpointStatus(status="up", block_state="cold", endpoint_id=eid, notice="needs a one-time code")
-
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", gate)
-    monkeypatch.setattr(config, "release_backoff_s", lambda: 0.0)
-    _scripted_login(monkeypatch, releases=[None] * 9)                        # a cold channel: not confirmed
-    assert (await session.call(facility="anvil").teardown_endpoint()).status == "up"
-    _scripted_login(monkeypatch)
-    (kept,) = await _still_up(session, "delta")
-    assert (kept.facility, kept.block_state, kept.block_job_id) == ("anvil", "warm", "4242"), kept
-
-
-async def test_a_block_still_coming_up_when_its_stop_was_not_confirmed_is_named(monkeypatch):
-    """No job of it was seen yet: nothing was known in the scheduler, and it was named nowhere."""
-    session, bound = _facilities("anvil", "delta")
-    monkeypatch.setattr(config, "release_backoff_s", lambda: 0.0)
-    queued = _FakeRunner("ep-anvil", None, canary_result=CanaryResult(ok=False, error="timeout"))
-    bound["anvil"].shapes.clear()
-    session.app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: queued
-    up = await session.call(facility="anvil").ensure_endpoint_up(confirm_spend=True)
-    assert up.status == "provisioning"
-    _scripted_login(monkeypatch, releases=[None] * 9)
-    assert (await session.call(facility="anvil").stop_endpoint()).status == "draining"
-    queued.checks[0].fail(TaskExecutionFailed("BadStateException", "0"))      # its check, given up since
-    _scripted_login(monkeypatch)
-    (kept,) = await _still_up(session, "delta")
-    assert (kept.facility, kept.block_state) == ("anvil", "provisioning"), kept
-    assert (await session.call(facility="anvil").stop_endpoint()).status == "down"
-    assert "elsewhere" not in (await session.call(facility="delta").stop_endpoint()).model_dump()
-
-
-async def test_a_check_still_queued_after_a_confirmed_release_is_named(monkeypatch):
-    """The release was confirmed and the stop `draining`: that endpoint can start a block for it."""
-    session, bound = _facilities("anvil", "delta")
-    monkeypatch.setattr(config, "release_backoff_s", lambda: 0.0)
     queued = _FakeRunner("ep-anvil", None, canary_result=CanaryResult(ok=False, error="timeout"))
     bound["anvil"].shapes.clear()
     session.app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: queued
     await session.call(facility="anvil").ensure_endpoint_up(confirm_spend=True)
-    _scripted_login(monkeypatch)
     assert (await session.call(facility="anvil").stop_endpoint()).status == "draining"
     (kept,) = await _still_up(session, "delta")
     assert (kept.facility, kept.block_state) == ("anvil", "provisioning"), kept
-    queued.checks[0].fail(TaskExecutionFailed("BadStateException", "0"))      # the endpoint gave it up
-    assert "elsewhere" not in (await session.call(facility="delta").stop_endpoint()).model_dump()
 
 
 async def test_a_batch_row_the_service_may_have_queued_is_named(monkeypatch):
@@ -597,16 +561,12 @@ def _behind(app: AppCtx) -> _PendingFuture:
     return fut
 
 
-async def test_a_block_still_counted_after_its_endpoint_was_torn_down_is_named(monkeypatch):
+async def test_a_block_still_counted_after_its_endpoint_was_torn_down_is_named():
     session, bound = _facilities("anvil", "delta")
     anvil = session.app.on(bound["anvil"])
     work = _behind(anvil)
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *_a, **_kw: _nothing())
-    monkeypatch.setattr(config, "release_backoff_s", lambda: 0.0)
-    _scripted_login(monkeypatch, releases=[None] * 9)
     assert (await session.call(facility="anvil").teardown_endpoint()).status == "down"
     assert anvil.state.endpoint_id is None and anvil.left_behind
-    _scripted_login(monkeypatch)
     st = await session.call(facility="delta").stop_endpoint()
     (kept,) = st.elsewhere
     assert (kept.facility, kept.block_state, kept.block_job_id) == ("anvil", "warm", "4242"), kept
