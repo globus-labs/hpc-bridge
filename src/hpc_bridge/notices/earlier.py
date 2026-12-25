@@ -152,16 +152,21 @@ def _earlier_reused_note(b: EarlierBlock) -> str:
 def _earlier_beside_note(blocks: list[EarlierBlock], *, pool: bool = False) -> str:
     """Earlier servers' blocks still billing on the endpoint, beside the NEW block a confirming answer started — or,
     `pool`, beside the blocks a campaign's pool starts."""
+    # (no row: a facility endpoint's, or one an older version had this one start)
+    theirs = [b for b in blocks if b.row is None]
+    if theirs and len(theirs) < len(blocks):
+        return (_earlier_beside_note([b for b in blocks if b.row is not None], pool=pool)
+                + _earlier_beside_note(theirs, pool=pool))
     jobs = [j for b in blocks for j in b.job_ids]
     which = f"block job {jobs[0]} still bills" if len(jobs) == 1 else f"block jobs {', '.join(jobs)} still bill"
-    whose = _who(next((b for b in blocks if not b.ours), blocks[0]))
-    if any(b.row is None for b in blocks):   # (a facility endpoint's, or one an older version had this one start)
+    whose, it = _who(next((b for b in blocks if not b.ours), blocks[0])), "it" if len(jobs) == 1 else "them"
+    if theirs:
         started = "the blocks this campaign's pool starts" if pool else "this one"
-        return (f"{whose}'s {which} on this endpoint, beside {started}: the endpoint started it, so stop_endpoint "
-                "cannot end it — the user cancels it on the facility. ")
+        return (f"{whose}'s {which} on this endpoint, beside {started}: the endpoint started {it}, so "
+                f"stop_endpoint cannot end {it} — the user cancels {it} on the facility. ")
     if pool:   # a stop that keeps the campaign (campaigns="keep") spares its pool, never the earlier block
         return (f"{whose}'s {which} on this endpoint, beside the blocks this campaign's pool "
-                f"starts: stop_endpoint cancels {'it' if len(jobs) == 1 else 'them'}, and the pool's blocks too unless "
+                f"starts: stop_endpoint cancels {it}, and the pool's blocks too unless "
                 "it keeps the campaign (campaigns=\"keep\"); say it to the user with these terms. ")
     return (f"{whose}'s {which} beside this one: stop_endpoint cancels every block of this "
             "endpoint, both included. ")
