@@ -10,8 +10,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 - **The latest release is 0.1.39** (tag `v0.1.39`). `pyproject.toml` and `.claude-plugin/plugin.json` still say 0.1.39.
 - **`main` holds the unreleased work for 0.2.0.** The CHANGELOG's Unreleased section describes it. Its "Before you
   upgrade" list is what users must be told.
-- **All 11 consolidation stages are merged.** The last is Stage 11 (#442), after the queue and signal fixes (#441). The
-  plan of record is vault `Planned/Consolidation blueprint 2026-12.md`.
+- **All 11 consolidation stages are merged.** The last is Stage 11 (#442), after the queue and signal fixes (#441). Small
+  follow-ups to it came next. The plan of record is vault `Planned/Consolidation blueprint 2026-12.md`.
+- **Next:** live checks of a few routes, then the 0.2.0 release, then a review of `agentic/`.
 - **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -24,7 +25,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
 | DeltaAI | Passed. Its node reached the exchange directly. |
 | Sophia | Login-node steps passed. The block never left the queue, so **whether its nodes reach the exchange is not known.** |
 
-No other route has been checked live since Stage 11. ALCF's Polaris, Crux and Sophia share one home directory.
+No other route has been checked live since Stage 11. ALCF's Polaris, Crux and Sophia share one home directory, so each
+script says its own facility's way to the exchange (`node_install.proxy_word`): the settings file there holds whichever
+machine's was installed last.
 
 ## The architecture in one page
 
@@ -134,8 +137,6 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 
 ## Open limits and follow-ups
 
-A branch with small follow-ups (`fix/post-stage11`) is in progress and not merged. Everything here is true of `main`.
-
 ### Stage 11 and personal-route blocks
 
 - Sophia: find out whether its compute nodes reach the exchange.
@@ -144,11 +145,9 @@ A branch with small follow-ups (`fix/post-stage11`) is in progress and not merge
 - The node program's environment is in the facility home (`~/.hpc-bridge/counterpart/`). `venv_dir` does not move it.
   Its first install needs PyPI from the login node.
 - A block or campaign left by an older version is named, never cancelled or reused. It bills until it ends.
-- **Shared `$HOME` and the proxy:** block and swarm job scripts carry their facility's own proxy. The steward and
-  sampler lines of `submit_job` jobs (`sched_jobs`) and a facility block's steward (`stewards.py`) do not set
-  `HPCB_COUNTERPART_PROXY`. They read the shared settings file, which another machine may have written last.
-- `run_batch` on the session's own block does not say that the block's job is held. Its rows wait.
-- A refused campaign does not mention a block it had just started.
+- **Shared `$HOME` and the proxy:** a facility endpoint whose entry names no proxy does not say so to its block's
+  steward, which would keep its blocks' config as it is. That matters only if such a home is shared with a machine that
+  has a proxy; none is today.
 - On PBS without job history an ended job is never listed, so its worst case stays held.
 - With PBS, `nodes=2` on nodes of unknown size may put both on one host.
 - A stop that first waits for a submit can take up to 90 s.
@@ -159,13 +158,9 @@ A branch with small follow-ups (`fix/post-stage11`) is in progress and not merge
   a row still out does not close once its endpoint is torn down.
 - Wording: a campaign block waiting on a site limit shows no reason; the note on a dead block omits its exit status;
   "It may have run part of the way" is said of a command sent after the job had gone.
-- Clean-up: `SKILL.md` says the login shape has one worker (it has two, `shapes.LOGIN_WORKERS`); four test files still
-  set removed settings; no caller in `src/` uses `state._locked` without `unlocked_ok=True`; `CLAUDE.md`'s count of slow
-  test functions is behind (434 collected).
 
 ### Facility endpoints
 
-- Switching terms, confirmed and then rejected in the same call, does not say that the old block still bills.
 - A tool call cancelled during the sync wait leaves its command running on a Globus Compute block.
 - The spend meter counts the config's nodes, not a size set by a template's own `scheduler_options` line
   (`cost._block_nodes`). No live template carries one.
