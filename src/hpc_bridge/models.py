@@ -52,7 +52,7 @@ SessionSpendUnit = Annotated[SpendUnit | None, Field(description=(
 SessionSpendBasis = Annotated[BilledBasis | None, Field(description=(
     "Where session_spend comes from: \"scheduler\" (its accounting, as last read), \"clock\" (some of it is a "
     "running or released block's own time, held or since the last reading) or \"worst_case\" (some of it was never "
-    "read and is counted at the most it could bill). null: nothing billed yet."))]
+    "read, or not since it waited in the queue, and is counted at the most it could bill). null: nothing billed yet."))]
 SessionSpendOther = Annotated[dict[str, float] | None, Field(description=(
     "What this session billed in units other than session_spend_unit (another facility's allocation), by unit. Never "
     "add them together. null: nothing."))]
@@ -509,11 +509,12 @@ class JobInfo(BaseModel):
     spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case
     is held). `billed_basis`: where that figure comes from — scheduler (the accounting, as last read at `read_at`),
     clock (it runs, and its clock — its rate × the time since the start the scheduler reported, to its walltime and
-    its hold — says more than that reading: the accounting lags) or worst_case (nothing read: `billed` None, not read
-    yet; a figure, a reservation charged its worst case at its close; 0, a refused job). `committed` stays the
-    scheduler's (its hold less `charged`); its envelope's `committed` is its hold less `spent`, so while a clock runs
-    the jobs' sum is more than the envelope's by the clocks (`EnvelopeInfo.spent_clock`). `read_at`: when the meter last
-    read the scheduler's accounting of it (ISO UTC; None: never)."""
+    its hold — says more than that reading: the accounting lags) or worst_case (nothing read, or, of a job that is
+    over, nothing since it waited in the queue: `billed` None, not known yet; a figure, a reservation charged its worst
+    case at its close; 0, a refused job). `committed` stays the scheduler's (its hold less `charged`); its envelope's
+    `committed` is its hold less `spent`, so while a clock runs the jobs' sum is more than the envelope's by the clocks
+    (`EnvelopeInfo.spent_clock`). `read_at`: when the meter last read the scheduler's accounting of it (ISO UTC; None:
+    never)."""
 
     job_id: str
     native_id: str | None = None
@@ -598,9 +599,9 @@ class EnvelopeInfo(BaseModel):
     while a row runs, the larger of the scheduler's last reading and its own clock (the user's D4). `spent_clock`: how
     much of `spent` is by those clocks — the accounting's own figure lags, and catches up by the job's end;
     `spent_worst_case`: how much is reservations charged their whole worst case at their close, never read (a
-    campaign's pool; a compute block's whose job no reading read); the rest is the scheduler's accounting. `read_at`:
-    when the meter last read the scheduler's accounting for it (ISO UTC; None: never — a facility endpoint's is never
-    read)."""
+    campaign's pool; a block's whose job no reading read, or none since it waited in the queue: until one lists it, it
+    may have started and billed); the rest is the scheduler's accounting. `read_at`: when the meter last read the
+    scheduler's accounting for it (ISO UTC; None: never — a facility endpoint's is never read)."""
 
     envelope_id: str
     state: Literal["proposed", "open", "exhausted", "draining", "closed"]

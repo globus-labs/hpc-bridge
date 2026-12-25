@@ -16,6 +16,7 @@ from dataclasses import replace
 import pytest
 
 from hpc_bridge import (
+    counterpart_driver,
     display,
     governance,
     ledger_session,
@@ -341,9 +342,10 @@ async def test_jobs_cancelled_before_they_ran_bill_nothing(world):  # noqa: F811
     assert len(set(waiting)) == 2 and _said(app)["session_spend"] == 0.0
 
 
-async def test_a_stop_that_could_not_confirm_loses_nothing_of_the_next_ones_figure(world):  # noqa: F811
+async def test_a_stop_that_could_not_confirm_loses_nothing_of_the_next_ones_figure(world, monkeypatch):  # noqa: F811
     """The first stop let go of the block with its cancel unconfirmed; the second one's cancelled its job."""
     app = world.app
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 0.5)               # how long it waits for the job to go
     await _ran(world)
     [row] = _rows(app)
     world.sched.knob(down=["scancel"])
@@ -409,18 +411,38 @@ async def test_a_live_servers_block_stays_on_its_own_row(world):  # noqa: F811
         (True, theirs, pytest.approx(4.2)), (False, mine, pytest.approx(1.0, abs=0.01))], _rows(app)
 
 
+async def _may_have_billed_until_listed(w, job: str, out) -> None:
+    """`out`: the stop cancelled block `job` in the queue, and the accounting does not list it. All that is known is that
+    it waited when it was last read, and that the queue lists it no more: it may have started in between. So it says and
+    holds its worst case, however often it is read, until a reading lists it."""
+    app = w.app
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", pytest.approx(4.2), "worst_case"), out
+    await governance.tick(app)
+    [row] = _rows(app)
+    assert (row["native_id"], row["state"], job_hold(row)) == (job, "ended", pytest.approx(4.2)), row
+    info = governance.envelope_info(app, ledger_session.ledger_of(app).envelope(row["envelope_id"]))
+    assert (info.spent, info.spent_worst_case, info.committed) == (pytest.approx(4.2), pytest.approx(4.2), 0.0), info
+    w.sched.knob(hide_sacct=[])
+    await governance.tick(app)
+
+
 @pytest.mark.parametrize("listed", [True, False])
-async def test_a_job_last_seen_in_the_queue_has_billed_nothing(world, listed):  # noqa: F811
-    """Its job waits, and the user asks what another partition would cost, then stops. The accounting may list no job
-    that was never eligible to start (`listed`: a later start time, a hold), and the queue none that is cancelled."""
+async def test_a_job_last_seen_in_the_queue_is_free_once_the_accounting_says_so(world, listed):  # noqa: F811
+    """Its job waits, and the user asks what another partition would cost, which ends it, then stops. The accounting may
+    list no job that was never eligible to start (`listed`: a later start time, a hold), and the queue none that is
+    cancelled."""
     app = world.app
     job = (await _block(app)).block_job_id
     if not listed:
         world.sched.knob(hide_sacct=[job])
     out = await _block(app, partition="shared", yes=False)
-    assert (out.status, out.session_spend) == ("needs_confirmation", 0.0), out
+    assert (out.status, out.session_spend) == ("needs_confirmation", 0.0 if listed else pytest.approx(4.2)), out
     out = await server._stop_endpoint(app, jobs="cancel")
-    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", 0.0, None), out
+    if listed:
+        assert (out.status, out.session_spend, out.session_spend_basis) == ("down", 0.0, None), out
+    else:
+        await _may_have_billed_until_listed(world, job, out)
+    assert _said(app)["session_spend"] == 0.0
     assert [(r["native_id"], job_hold(r)) for r in _rows(app)] == [(job, 0.0)], _rows(app)
 
 
@@ -435,17 +457,35 @@ async def test_a_job_that_started_after_it_was_last_seen_waiting_is_never_free(w
     assert (out.session_spend, out.session_spend_basis) == (pytest.approx(4.2), "worst_case"), out
 
 
+async def test_a_job_last_seen_waiting_that_a_stop_could_not_cancel_is_never_free(world, monkeypatch):  # noqa: F811
+    """It started since the last poll, and the cancel did not go through: it may bill on, and the accounting does not
+    list it. The answer says so, with its worst case."""
+    app = world.app
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 0.5)
+    job = (await _block(app)).block_job_id
+    assert (await _block(app)).status == "provisioning"
+    _starts_unheard(world, job, 30)
+    world.sched.knob(hide_sacct=[job], down=["scancel"])
+    out = await server._stop_endpoint(app, jobs="cancel")
+    assert (out.status, out.session_spend, out.session_spend_basis) == ("draining", pytest.approx(4.2), "worst_case"), out
+    assert [(r["state"] in JOB_LIVE, job_hold(r)) for r in _rows(app)] == [(True, pytest.approx(4.2))], _rows(app)
+
+
 @pytest.mark.parametrize("listed", [True, False])
-async def test_a_block_cancelled_before_it_started_has_billed_nothing(world, listed):  # noqa: F811
-    """No poll came before the stop, and the accounting may never list the job (`listed`). The stop's own reading, and
-    any later one, leave nothing billed and nothing held, and its budget closes."""
+async def test_a_block_cancelled_before_it_started_is_free_once_the_accounting_says_so(world, listed):  # noqa: F811
+    """No poll came before the stop, and the accounting may be late to list the job (`listed`). The reading that lists it
+    cancelled with no start, the stop's own or a later one, leaves nothing billed and nothing held, and its budget is
+    closed."""
     app = world.app
     job = (await _block(app)).block_job_id
     if not listed:
         world.sched.knob(hide_sacct=[job])
     out = await server._stop_endpoint(app, jobs="cancel")
-    assert (out.status, out.session_spend, out.session_spend_basis) == ("down", 0.0, None), out
-    await governance.tick(app)
+    if listed:
+        assert (out.status, out.session_spend, out.session_spend_basis) == ("down", 0.0, None), out
+        await governance.tick(app)
+    else:
+        await _may_have_billed_until_listed(world, job, out)
     assert _said(app)["session_spend"] == 0.0
     assert not ledger_session.ledger_of(app).envelopes(facility=governance.facility_key(app), states=("open", "draining"))
     assert [(r["native_id"], job_hold(r)) for r in _rows(app)] == [(job, 0.0)], _rows(app)

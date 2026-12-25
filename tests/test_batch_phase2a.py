@@ -885,6 +885,59 @@ def test_one_billed_figure_per_row_says_where_it_comes_from():
     assert (b.amount, b.basis) == (pytest.approx(1.0), "clock"), b
 
 
+@pytest.mark.parametrize("counts,charged,committed,ended_as,billed", [
+    # its only reading found it waiting: what came after is not known, so up to what it holds, or no figure at all
+    ({"PENDING": 1}, 0.0, 4.2, "ended", (4.2, "worst_case")),
+    ({"PENDING": 10}, 0.0, 42.0, "ended", (42.0, "worst_case")),
+    # read running with nothing billed yet (its first second), or one task of it: it had started, the reading stands
+    ({"RUNNING": 1}, 0.0, 4.2, "ended", (0.0, "scheduler")),
+    ({"RUNNING": 1, "PENDING": 9}, 0.1, 41.9, "ended", (0.1, "scheduler")),
+    # an earlier run of it was billed, and it waited to run again: it had started, the reading stands
+    ({"PENDING": 1}, 0.5, 4.2, "ended", (0.5, "scheduler")),
+    # the scheduler's last word: cancelled with no start, nothing billed and nothing more to bill
+    ({"CANCELLED": 1}, 0.0, 0.0, "cancelled", (0.0, "scheduler")),
+    # still in the queue: nothing billed so far
+    ({"PENDING": 1}, 0.0, 4.2, "queued", (0.0, "scheduler")),
+])
+@pytest.mark.parametrize("source", ["pool_block", "campaign_block", "submit_job"])
+def test_a_reading_made_while_the_job_waited_says_nothing_of_what_came_after(source, counts, charged, committed,
+                                                                             ended_as, billed):
+    """A job that is over, whose only reading found it in the queue, may have started since: that reading's 0 is not
+    what it billed. A block's row then says at most what it holds, a job's that it is not known. The state the reading
+    found decides (`array_counts`), never its 0: a job read running can have billed nothing yet."""
+    from hpc_bridge import meter
+
+    t0 = 1_800_000_000.0
+    row = {"id": "job-1", "source": source, "state": ended_as, "native_id": "1001", "rate": 4.0, "tasks": 1,
+           "walltime_s": 3600, "worst_case": 4.2, "charged": charged, "committed": committed, "metered_at": t0,
+           "array_counts": json.dumps(counts), "meter_source": "unlisted" if ended_as == "ended" else "sacct"}
+    amount, basis = billed
+    if source == "submit_job" and basis == "worst_case":
+        amount = None
+    b = meter.billed(row, t0 + 3600)
+    assert (b.amount, b.basis, b.final) == (amount, basis, ended_as == "cancelled"), b
+
+
+@pytest.mark.parametrize("read,counts,billed", [
+    (None, {}, (4.2, "worst_case")),                 # never read
+    (-60, {"PENDING": 1}, (4.2, "worst_case")),      # read waiting, then let go of: it may run since
+    (+60, {"PENDING": 1}, (0.0, "scheduler")),       # read waiting after that: nothing billed so far
+    (-60, {"RUNNING": 1}, (0.0, "scheduler")),       # read in its first second: what it was read at
+])
+def test_a_block_let_go_of_that_may_still_run_is_never_said_to_be_free(read, counts, billed):
+    """A stop could not cancel its job, or a switch let go of it: the row is live, and what it billed is as unknown as
+    that of one that is over, until a reading made since says."""
+    from hpc_bridge import meter
+
+    t0 = 1_800_000_000.0
+    row = {"id": "job-1", "source": "pool_block", "state": "queued", "native_id": "1001", "rate": 4.0, "tasks": 1,
+           "walltime_s": 3600, "worst_case": 4.2, "charged": 0.0, "committed": 4.2, "released_at": t0,
+           "metered_at": None if read is None else t0 + read, "array_counts": json.dumps(counts),
+           "meter_source": "squeue"}
+    b = meter.billed(row, t0 + 3600)
+    assert (b.amount, b.basis, b.final) == (*billed, False), b
+
+
 async def test_the_envelope_spends_its_rows_billed_figures_labelled_and_says_when_the_meter_read(world, monkeypatch):
     """Step 1: the envelope's `spent` sums its rows' ONE billed figures (each job's `billed`, with its basis) and says
     when the meter last read the accounting; a job running past that reading counts its clock (D4) — `spent_clock` says

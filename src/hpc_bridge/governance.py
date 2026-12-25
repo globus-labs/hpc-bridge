@@ -1409,7 +1409,7 @@ def spent_words(info: EnvelopeInfo, e: dict[str, Any], rows: list[dict[str, Any]
                 "scheduler reported")
     if info.spent_worst_case > 0:
         out += (f"; {fig(info.spent_worst_case)} {info.unit} of it is reservations charged their worst case at their "
-                "close (never read)")
+                "close (not read since their jobs may have started)")
     return out + ". "
 
 
