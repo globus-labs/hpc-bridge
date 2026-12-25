@@ -527,6 +527,16 @@ async def test_without_a_consent_to_the_exchange_no_block_is_offered(w, monkeypa
     assert not _submits(w) and not ledger_of(w.app).envelopes()
 
 
+async def test_where_the_nodes_cannot_reach_the_exchange_no_block_is_offered(w):
+    """The registry says so (`node_exchange: none`): a block there would bill until it was given up and never answer."""
+    w.app.facility.node_exchange = "none"
+    for said in ({}, {"confirm_spend": True}):
+        st = await bring_up._ensure_endpoint_up(w.app, **said)
+        assert (st.status, "submit_job" in st.notice, "nothing bills" in st.notice) == ("down", True, True), st
+        assert "hpc-bridge login" not in st.notice, st   # no consent would help
+    assert not _submits(w) and not ledger_of(w.app).envelopes()
+
+
 async def test_an_install_that_is_still_running_loses_nothing(w, monkeypatch):
     real, ready = stewards.make_ready, [False]
 

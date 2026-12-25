@@ -118,12 +118,20 @@ UNREACHED = "never reached the Academy exchange"   # what is said of a node prog
 
 # ---- which blocks ----------------------------------------------------------------------------------------------------
 
-async def consent_missing(app: AppCtx) -> str | None:
-    """Why no node job can be offered yet, in words for the user: the node program answers over the Academy exchange,
-    and hpc-bridge holds no consent of the user's to it. None: nothing stands in the way. Asked before the spend, so
-    no block is approved that could not be used. Where hpc-bridge asks the user for that consent itself, it is asked
-    here (`login_gate.ask_exchange_consent`: its link rides on this answer)."""
-    if not serves(app) or (no := await stewards.consent(app)) is None or no.state != "no_consent":
+async def cannot_offer(app: AppCtx) -> str | None:
+    """Why no node job can be offered here, in words for the user: the node program answers over the Academy exchange,
+    and the registry says this facility's compute nodes cannot reach it, or hpc-bridge holds no consent of the user's to
+    it. None: nothing stands in the way. Asked before the spend, so no block is approved that could not be used. Where
+    hpc-bridge asks the user for that consent itself, it is asked here (`login_gate.ask_exchange_consent`: its link
+    rides on this answer)."""
+    if not serves(app):
+        return None
+    if facility_meta(app).node_exchange == "none":
+        return ("The compute block's commands go to its node over the Academy exchange, and the registry says this "
+                "facility's compute nodes cannot reach it, so a block here would bill and never answer. submit_job "
+                "runs work here as a batch job of its own, and the login shape works. Nothing was submitted, and "
+                "nothing bills.")
+    if (no := await stewards.consent(app)) is None or no.state != "no_consent":
         return None
     await login_gate.ask_exchange_consent(app)
     return ("The compute block's commands go to its node over the Academy exchange, and there is no consent to it: "

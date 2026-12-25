@@ -436,7 +436,7 @@ async def _ensure_up_pass(
     if shape == DEFAULT_SHAPE and warmth.WATCH.get() is None:
         drivers = counterpart_driver.Drivers(app)
         up = app.shapes.get(shape)
-        if (up is None or not up.spend_confirmed) and (why := await counterpart_driver.consent_missing(app)):
+        if (up is None or not up.spend_confirmed) and (why := await counterpart_driver.cannot_offer(app)):
             return calls._set_nothing(_nothing_there(app, why))
     try:
         asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
