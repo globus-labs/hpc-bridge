@@ -48,7 +48,7 @@ from hpc_bridge.models import PartitionShape, ShellOutcome
 from hpc_bridge.notices import outcomes
 from hpc_bridge.pool_backend import PoolRefusal, Room, RowRef
 from tests.support.node_pool import HOUR, READS, another_server, kill, quick
-from tests.swarm_world import BASH, pbs_world, slurm_world
+from tests.swarm_world import BASH, blind_to_strangers, pbs_world, slurm_world
 from tests.test_campaign_phase3a import _open, _opened, _rows
 
 pytestmark = [pytest.mark.skipif(BASH is None, reason="needs bash")]
@@ -515,7 +515,8 @@ def _mute(site) -> None:
     and ends the job once it has had nothing to run for the block's idle time."""
     native = site.queued()[0]
     assert not site.ex.start(site.w, hosts=("node-1",), native=native, skip=(0,))
-    node = counterpart.Node(**counterpart.parse_args(site.ex.started[-1][1:]), host="node-1", clock=site.w.clock)
+    node = blind_to_strangers(
+        counterpart.Node(**counterpart.parse_args(site.ex.started[-1][1:]), host="node-1", clock=site.w.clock))
     site.tick(2)
     _idle_out(site, node, look=node.tick)
     counterpart.keep_time(node)   # says why it ended

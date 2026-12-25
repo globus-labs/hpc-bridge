@@ -47,6 +47,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from hpc_bridge import counterpart
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
@@ -211,6 +212,20 @@ def _stubs(root: Path) -> Path:
     return d
 
 
+def blind_to_strangers(node: counterpart.Node) -> counterpart.Node:
+    """A process of this machine that `node` may not read (one just starting, on Linux: another test's) is none of its
+    job's. A node on its own keeps its job for such a one, as it may be a command's (`Node._idle`): here it would only
+    make a test's idle time run again."""
+    def read(path: str) -> bytes:
+        try:
+            return counterpart.read_environ(path)
+        except PermissionError:
+            return b""
+
+    node.read_environ = read
+    return node
+
+
 # ---- the exchange --------------------------------------------------------------------------------------------------
 
 class FakeExchange:
@@ -352,7 +367,6 @@ class FakeExchange:
         clock), runs its frozen job.sh under bash (the job's nodefile, its $PBS_JOBID, the stub launchers), waits for
         one counterpart per host, and makes each a live `Node` here — except the nodes in `skip`, whose counterparts
         never come up."""
-        from hpc_bridge import counterpart
 
         self._sched = w.sched
         job = swarm_job(w) if native is None else w.sched.job(native)
@@ -386,7 +400,8 @@ class FakeExchange:
             kw = counterpart.parse_args(args[1:])      # args[0]: the shipped counterpart.py
             if kw["node"] in skip:
                 continue
-            node = counterpart.Node(**kw, host=host or hosts[0], clock=self.clock, proxy=cfg.get("proxy"))
+            node = blind_to_strangers(
+                counterpart.Node(**kw, host=host or hosts[0], clock=self.clock, proxy=cfg.get("proxy")))
             self.nodes[node.id] = node
             made.append(node)
         for node in made:
