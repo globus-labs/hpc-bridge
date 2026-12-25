@@ -29,7 +29,9 @@ sbatch/qsub is refused), `no_receipt` (the next sbatch or qsub exits 0 printing 
 `lost_submit` (the next qsub exits 0 printing nothing and makes no job), `qsub_hang` (every qsub waits that many seconds
 before it reads the state: a submit in flight), `qselect_fail` (qselect cannot reach the server, rc 1, while set),
 `qstat_tz` (qstat prints its times in that zone whatever TZ says, as a site's qstat might), `no_history` (a PBS server
-with job_history_enable off: `-x` lists no ended job). sacct honours `-S` (a
+with job_history_enable off: `-x` lists no ended job), `qdel_exit` (the Exit_status of a running job that was qdel'd,
+271 unless told: PBS Pro on ALCF's Crux gives a job whose script ended on the TERM its own 143, live 2026-12-25). sacct
+honours `-S` (a
 `now-<seconds>` or a time: a job that ended before it is not listed) and prints `End` as an epoch under
 SLURM_TIME_FORMAT=%s; a PBS job shows its `ctime` (its submit) and, with `mtime` (epoch), that. PBS: `cancel_lag` keeps a qdel'd running job listed as exiting (`E`)
 for that many qstat reads; a job with `start_time` (epoch) shows it as `stime`, as qstat -f does, and its used walltime
@@ -542,6 +544,8 @@ def scancel(argv: list[str], st: dict[str, Any]) -> int:
             j["cancel_reads"] = lag if j["state"] == "RUNNING" else 0
             if j["state"] == "RUNNING" and j.get("start_time"):
                 j["end_time"] = _now()
+            if j["state"] == "RUNNING":
+                j["qdel_exit"] = st["knobs"].get("qdel_exit", 271)
             j["state"] = "CANCELLED"
     return rc
 
@@ -693,7 +697,7 @@ def _pbs_job(j: dict[str, Any], task: Any = None) -> dict[str, Any]:
     if state == "F" and raw == "CANCELLED" and not j.get("start_time") and not used:
         out["substate"] = 91   # qdel'd while still queued: no Exit_status at all (the probe of 2026-12-15)
     elif state == "F":
-        out["Exit_status"] = 0 if raw == "COMPLETED" else 271 if raw == "CANCELLED" else 1
+        out["Exit_status"] = 0 if raw == "COMPLETED" else j.get("qdel_exit", 271) if raw == "CANCELLED" else 1
         if j.get("end_time"):   # when PBS recorded its end (qstat -x keeps it), in the reader's zone like stime
             out["obittime"] = time.ctime(float(j["end_time"]))
     if j.get("mtime"):   # when the server last changed the job (never before its end)

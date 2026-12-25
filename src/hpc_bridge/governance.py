@@ -393,6 +393,13 @@ def _state_of(r: meter.Reading, row: dict[str, Any]) -> str:
     return str(row.get("state"))
 
 
+def _ended_by_our_cancel(r: meter.Reading, j: Mapping[str, Any]) -> bool:
+    """The node job of `j` (it has a mailbox) ended on the TERM of a cancel hpc-bridge asked for: its script's exit is
+    then 143, which PBS Pro records as it is (Crux, live 2026-12-25; OpenPBS says 271, Slurm CANCELLED). A swarm's job
+    has a rule of its own (`swarm_sched._ended_by_our_stop`)."""
+    return r.state == "FAILED" and r.exit_code == 128 + 15 and bool(j.get("cancel_requested") and j.get("mailbox"))
+
+
 def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float, *,
                    sent: float | None = None) -> bool:
     """One meter reading of ledger job `j` written to its row (and to `j`): what it charged and can still charge, its
@@ -413,6 +420,8 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
     if (sent is not None and j.get("state") not in JOB_LIVE and j.get("meter_source") != RAN_OUT
             and float(j.get("ended_at") or 0.0) >= sent):
         return False
+    if _ended_by_our_cancel(r, j):
+        r = replace(r, state="CANCELLED", counts={"CANCELLED": 1})
     # one the walltime bound ended (`end_ran_out`) that squeue lists live again: its scheduler's word wins — running
     # only while squeue says it runs (review round 1, P3: a requeued job listed PENDING had read phase running)
     revived = r.source == "squeue" and r.live and j.get("meter_source") == RAN_OUT

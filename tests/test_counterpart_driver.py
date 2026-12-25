@@ -579,6 +579,23 @@ async def test_the_spend_of_a_block_that_a_stop_ended_does_not_go_on(w, monkeypa
         assert (await core._status(w.app)).session_spend == pytest.approx(st.session_spend, abs=0.005)
 
 
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_a_stopped_block_whose_script_ended_on_the_term_is_not_a_failure(pbs, stopped):
+    """PBS Pro's Exit_status of it is the script's own 143, not a qdel's 271 (Crux, live 2026-12-25)."""
+    pbs.sched.knob(qdel_exit=143)
+    await _up(pbs)
+    pbs.sched.set(_row(pbs)["native_id"], start_time=pbs.clock.t)
+    pbs.clock.advance(60)
+    if stopped:
+        assert (await stopping._stop_endpoint(pbs.app)).status == "down"
+    else:   # somebody else's qdel, or its own end: not known to be ours
+        pbs.sched.set(_row(pbs)["native_id"], state="CANCELLED", end_time=pbs.clock.t, qdel_exit=143)
+    await governance.tick(pbs.app)
+    row = _row(pbs)
+    assert (row["state"], row["sched_state"], row["exit_code"]) == (
+        ("cancelled", "CANCELLED", 143) if stopped else ("failed", "FAILED", 143)), row
+
+
 async def test_the_answer_after_a_submit_does_not_wait_out_a_silent_accounting(w, monkeypatch):
     """The login node answers all but the accounting's read: the job is said as submitted, and a later reading has more."""
     monkeypatch.setattr(governance, "READ_SOON_S", 0.2)

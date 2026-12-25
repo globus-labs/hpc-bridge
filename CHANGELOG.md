@@ -52,6 +52,8 @@ What you see:
 - Machines that share one home directory (ALCF's Polaris, Crux and Sophia) no longer take each other's proxy setting: a
   block's or a swarm's job script tells the node program its own facility's way to the exchange. Before, the last
   machine a block was started on decided it for all, and a block on another could come up, bill and never answer.
+- A block or a campaign's block that hpc-bridge stopped reads "cancelled" on PBS Pro too (ALCF's Crux). Its exit code
+  there is 143, and it had read "failed".
 - Where the registry says a facility's compute nodes cannot reach the exchange (`node_exchange: none`), no block or
   campaign is offered, and the answer names `submit_job`.
 - A registry entry's `max_blocks`, `init_blocks` and `available_accelerators` do nothing on this route, and
