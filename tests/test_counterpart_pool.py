@@ -1372,6 +1372,60 @@ def test_a_row_killed_on_a_block_that_runs_on_is_not_said_to_have_lost_its_block
     assert "block ended" not in site.led.tasks(bid)[1]["evidence"]
 
 
+def _starts(site, bid) -> list[int]:
+    """How often each row of the batch started."""
+    return [sum(a.parent.name == str(t["idx"]) for a in site.attempts(bid)) for t in site.led.tasks(bid)]
+
+
+@pytest.mark.slow
+def test_a_row_that_dies_on_blocks_that_run_on_is_given_up_after_three_tries(site):
+    bid, _node = one_block(site, 3, "[ {x} != 1 ] || kill -9 $$; echo {x}", idempotent=True)
+    site.until(lambda: site.counts() == {"done": 2, "lost": 1}, "settled", timeout_s=60)
+    row = site.led.tasks(bid)[1]
+    assert (row["state"], row["lost_tries"], _starts(site, bid)) == ("lost", 3, [1, 3, 1])
+    assert "3 times" in row["settled_by"] and "whose block ran on" in row["settled_by"], row["settled_by"]
+    assert site.states() == ["running"] and site.camp()["state"] == "open"
+
+
+@pytest.mark.slow
+def test_a_row_that_ends_its_block_each_time_is_lost_and_the_one_beside_it_is_done(site):
+    """Row 0 takes its node down, and with it whatever runs there. A server that starts in between goes on counting."""
+    site.mp.setattr(counterpart_pool, "REST_S", 0.0)
+    site.open({"max_blocks": 1})
+    bid = site.rows(4, "if [ {x} = 0 ]; then touch @/down; sleep 60; fi; sleep 0.5; "
+                       "if [ -e @/down ]; then sleep 60; fi; echo {x}", idempotent=True)
+    for n in range(4):
+        node, = site.up(1)
+        site.until((site.dir / "down").exists, "the node taken down")
+        if n == 3:   # its last try: nothing else is out, and the row that waits for its own is not sent beside it
+            site.tick(3)
+            assert site.counts() == {"in_flight": 1, "backlog": 1, "done": 2}
+        else:
+            site.until(lambda n=n: _starts(site, bid)[1] == n + 1, "the other started beside it")
+        site.end(node.native, "FAILED")
+        (site.dir / "down").unlink()
+        site.until(lambda: not site.counts().get("in_flight"), "its end seen")
+        if n == 1:   # (the user's yes after it gives a row no more tries)
+            site.restart()
+            assert asyncio.run(server._open_campaign(site.app, campaign_id=site.cid, confirm_spend=True)).phase == "open"
+    site.up(1)
+    site.until(lambda: site.counts() == {"done": 3, "lost": 1}, "settled")
+    assert site.results(bid)[0] == "lost" and _starts(site, bid) == [4, 4, 1, 1]
+    assert "4 times" in (said := site.led.tasks(bid)[0]["settled_by"]) and "its block ended before it did" in said, said
+    assert site.camp()["state"] == "open"
+
+
+def test_rows_that_go_out_one_at_a_time_ask_for_one_block(site):
+    """Three rows on their last try: any other three take two blocks of two slots."""
+    site.open()
+    bid = site.rows(3, idempotent=True)
+    for i in range(3):
+        assert site.led.settle(bid, i, 0, "backlog", last_try=1)
+    site.until(site.queued, "a block submitted")
+    site.tick(4)
+    assert len(site.blocks()) == 1
+
+
 @pytest.mark.slow
 def test_a_row_cut_by_its_blocks_cancel_is_said_to_have_lost_its_block(site):
     """The node program ends what it runs as its job is cancelled, and answers for a few seconds more, with the job
@@ -1624,14 +1678,16 @@ def _account(tmp_path, *states, over=lambda job: True, job="7.pbs", **kw):
     return chunk_evidence.account("k1", list(files.rows), "", files, over, **kw)
 
 
-def test_a_chunk_whose_block_is_over_is_told_row_by_row(tmp_path):
-    said = _account(tmp_path, "over", "started", "none")
+@pytest.mark.parametrize("outlived", [False, True])
+def test_a_chunk_whose_block_is_over_is_told_row_by_row(tmp_path, outlived):
+    said = _account(tmp_path, "over", "started", "none", outlived=outlived)
     assert ([r.index for r in said.reports], said.unstarted, bool(said.error)) == ([0], [2], True)
+    assert (said.lost, said.outlived) == (True, outlived)
 
 
 def test_a_cancelled_chunks_cut_off_row_is_not_lost(tmp_path):
     said = _account(tmp_path, "over", "started", "none", cancelled=True)
-    assert ([r.index for r in said.reports], said.unstarted, said.error) == ([0], [1, 2], None)
+    assert ([r.index for r in said.reports], said.unstarted, said.error, said.lost) == ([0], [1, 2], None, False)
 
 
 @pytest.mark.parametrize("states", [("started",), ("none",), ("over", "none")])
@@ -1930,6 +1986,8 @@ class AnyOrder:
         assert set(names) <= {f"hpcb-{r['id']}" for r in self.site.blocks()}, "a job no row says"
         if self.site.camp()["state"] == "closed":
             assert not self.up(), self.site.said()
+        out = [t for t in self.site.led.campaign_holding(self.site.cid) if t["state"] == "in_flight"]
+        assert len(out) <= 1 or not any(t["last_try"] for t in out), f"a last try beside others: {out}"
         for bid, (kind, twice) in self.batches.items():
             for t in self.site.led.tasks(bid):
                 at = (bid, t["idx"], t["state"])
@@ -1980,7 +2038,8 @@ class AnyOrder:
             self.resume()
             self.holds()
         for bid, (_kind, twice) in self.batches.items():
-            assert self.aborted or not twice or "lost" not in self.site.results(bid).values(), self.site.results(bid)
+            lost = [t for t in self.site.led.tasks(bid) if t["state"] == "lost"]   # (one that never got to its end)
+            assert self.aborted or not twice or all(t["lost_tries"] > work_queue.MAX_LOST_RETRIES_OUTLIVED for t in lost), lost
             assert self.ended or "lost" not in self.site.results(bid).values(), "nothing was cut off"
         self.aborted |= self.kept   # the rows still waiting are cancelled now
         for _ in range(5):

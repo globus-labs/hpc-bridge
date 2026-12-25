@@ -1393,3 +1393,192 @@ async def test_a_restarted_server_takes_up_an_untied_campaign_from_its_record(wo
             break
     assert st.counts.done == 10 and st.counts.lost == 0, st
     assert (await server._cancel(w2.app, c.campaign_id, "abort")).status == "down" and not jobs.up()
+
+
+# ---- a row that kills what runs it -----------------------------------------------------------------------------------
+
+DIED = "parsl.executors.high_throughput.errors.ManagerLost: Task failure due to loss of manager"
+
+
+def _by_itself(app, q) -> bool:
+    """Whether a row on its last try is out; nothing else of its queue is then."""
+    rows = [row for s in q.sent.values() for row in s.rows]
+    last = [row for row in rows if app.ledger.task(row.batch_id, row.idx).get("last_try")]
+    assert not last or len(rows) == 1, f"{last} went out beside others: {rows}"
+    return bool(last)
+
+
+async def _blocks(app, qid: str, finish, *kills: int, workers: int = 4, blocks: int = 100) -> list[list[int]]:
+    """The queue's blocks one after another, `blocks` at most, until nothing is out: on each the first tasks out run
+    side by side, one a worker, and a row of `kills` takes its whole node down, each task there with it. The rows on
+    each block that went down."""
+    from hpc_bridge import work_queue
+
+    q, down = app.campaigns.get(qid) or app.batches[qid], []
+    for _ in range(blocks):
+        out = list(q.sent.values())[:workers]
+        if not out:
+            break
+        here = [row.idx for s in out for row in s.rows]
+        dies = not set(kills).isdisjoint(here)
+        down += [here] if dies else []
+        for s in out:
+            if dies:
+                s.handle.fail(TaskExecutionFailed(DIED, "0"))
+            else:
+                s.handle.finish(finish(s))
+        await work_queue.tick(app, qid)
+        _by_itself(app, q)
+    return down
+
+
+async def _pool_batch(w, n: int = 24, *, c=None, **kw):
+    """An idempotent batch of a campaign on a facility's pool, and what runs its chunks."""
+    c = c or (await _opened(w.app)).campaign
+    b = await _rows(w.app, c.campaign_id, n, idempotent=True, **kw)
+    [runner] = _pool_runners(w, c.token)
+
+    def finish(sent):
+        return _ran(w, runner.commands[runner.futures.index(sent.handle)])
+    return c, b, finish
+
+
+def _states(app, bid: str) -> dict[int, str]:
+    return {r["idx"]: r["state"] for r in app.ledger.tasks(bid)}
+
+
+@pytest.mark.parametrize("kills", [(0,), (7,), (0, 1), (3, 20)])
+async def test_a_row_that_kills_its_block_is_the_only_one_lost(world, kills):  # noqa: F811
+    """The rows beside it go down with it and are sent again with it: they are done all the same, wherever it is."""
+    c, b, finish = await _pool_batch(world)
+    down = await _blocks(world.app, c.campaign_id, finish, *kills)
+    assert _states(world.app, b.batch_id) == {i: "lost" if i in kills else "done" for i in range(24)}
+    assert [here for here in down if len(here) == 1][-len(kills):] == [[i] for i in kills]
+    assert world.app.ledger.campaign(c.campaign_id)["state"] == "open"
+
+
+async def test_a_row_that_kills_its_block_is_the_only_one_lost_of_a_session_batch():
+    app, _rt, _runner = await _batch_app(workers=4)
+    bid = (await _start(app, n=9, idempotent=True)).batch_id
+    down = await _blocks(app, bid, lambda s: _ok_report(*map(int, s.key.split("."))), 2)
+    assert _states(app, bid) == {i: "lost" if i == 2 else "done" for i in range(9)}
+    assert sum(2 in here for here in down) == 4 and down[-1] == [2] and app.ledger.batch(bid)["state"] == "done"
+
+
+async def test_a_row_is_sent_again_three_times_at_most_and_says_why(world):  # noqa: F811
+    from hpc_bridge import server, work_queue
+
+    c, b, finish = await _pool_batch(world, 6)
+    down = await _blocks(world.app, c.campaign_id, finish, 0)
+    row = world.app.ledger.task(b.batch_id, 0)
+    assert (row["state"], row["lost_tries"], row["attempt"], work_queue.MAX_LOST_RETRIES) == ("lost", 4, 4, 3)
+    assert sum(0 in here for here in down) == 4
+    st = await server._status(world.app, b.batch_id, detail="page")
+    assert (st.phase, st.counts.lost, st.counts.done, st.counts.backlog) == ("done", 1, 5, 0), st
+    said, = [r for r in st.results if r.index == 0]
+    assert said.state == "lost" and said.settled_by.startswith("evidence: "), said
+    for words in ("4 times", "no try", "exit code", "by itself", "memory", "ManagerLost", f"{b.batch_id}/tasks/0/"):
+        assert words in said.settled_by, (words, said.settled_by)
+
+
+@pytest.mark.parametrize(("said", "tries", "last"), [
+    ({"unstarted": True}, 0, 0),
+    ({"error": "RuntimeError: the submit failed"}, 0, 0),
+    ({"error": "the chunk could not run: no results directory"}, 0, 0),
+    ({}, 1, 0),                                           # its task ended, and said nothing of the row
+    ({"error": DIED, "lost": True}, 1, 0),
+    ({"error": "it was killed", "lost": True, "outlived": True}, 1, 0)])
+async def test_only_a_try_that_started_and_died_is_counted(world, said, tries, last):  # noqa: F811
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import Answer
+
+    c, b, _finish = await _pool_batch(world, 6)
+    q = world.app.campaigns[c.campaign_id]
+    key, sent = next(iter(q.sent.items()))
+    said = {**said, "unstarted": [r.idx for r in sent.rows]} if "unstarted" in said else said
+    work_queue._settle(world.app, q, key, Answer(**said), sent)
+    row = world.app.ledger.task(b.batch_id, sent.rows[0].idx)
+    assert (row["state"], row["lost_tries"], row["last_try"]) == ("backlog", tries, last), row
+
+
+@pytest.mark.parametrize(("unheld", "tries"), [(False, 1), (True, 0)])
+async def test_a_block_that_ended_with_a_row_counts_for_it_and_one_that_never_had_it_does_not(unheld, tries):
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import RowRef, Verdict
+
+    app, _rt, _runner = await _batch_app(workers=4)
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    work_queue._settle_verdict(app, app.batches[bid], Verdict(rows=(RowRef(bid, 0, 1),), why="its block ended",
+                                                              unheld=unheld))
+    row = app.ledger.task(bid, 0)
+    assert (row["state"], row["lost_tries"]) == ("in_flight" if unheld else "backlog", tries), row
+
+
+@pytest.mark.parametrize(("outlived", "starts"), [(False, 4), (True, 3)])
+async def test_a_row_killed_while_its_block_ran_on_is_given_up_sooner(world, outlived, starts):  # noqa: F811
+    """Nothing but the row itself is left to blame."""
+    from hpc_bridge import work_queue
+    from hpc_bridge.pool_backend import Answer
+
+    c, b, _finish = await _pool_batch(world, 1)
+    q = world.app.campaigns[c.campaign_id]
+    for n in range(1, 9):
+        [(key, sent)] = q.sent.items()
+        assert _by_itself(world.app, q) == (n == starts)
+        work_queue._settle(world.app, q, key, Answer(error="it was killed", lost=True, outlived=outlived), sent)
+        q.sent.clear()
+        if world.app.ledger.task(b.batch_id, 0)["state"] != "backlog":
+            break
+        await work_queue.tick(world.app, c.campaign_id)
+    row = world.app.ledger.task(b.batch_id, 0)
+    assert (row["state"], row["lost_tries"], n) == ("lost", starts, starts), row
+
+
+async def test_rows_whose_blocks_only_reached_their_end_go_out_together_again(world):  # noqa: F811
+    c, b, finish = await _pool_batch(world, 8)
+    q, led = world.app.campaigns[c.campaign_id], world.app.ledger
+    out = len(q.sent)
+    assert out > 1
+    for n in (1, 2):
+        await _blocks(world.app, c.campaign_id, finish, *range(8), workers=out, blocks=1)
+        assert len(q.sent) == out and max(r["lost_tries"] for r in led.tasks(b.batch_id)) == n
+    assert not await _blocks(world.app, c.campaign_id, finish)
+    assert set(_states(world.app, b.batch_id).values()) == {"done"}
+
+
+async def test_rows_that_never_died_go_before_a_last_try_and_their_batch_does_not_wait_for_it(world):  # noqa: F811
+    """A second batch of the campaign, given its rows while one of the first is held back for a try of its own."""
+    from hpc_bridge import work_queue
+
+    c, b, finish = await _pool_batch(world, 2)
+    q, led = world.app.campaigns[c.campaign_id], world.app.ledger
+    for _ in range(3):
+        await _blocks(world.app, c.campaign_id, finish, 0, 1, blocks=1)
+    assert _by_itself(world.app, q)
+    (_c, more, _f), held = await _pool_batch(world, 8, c=c), dict(q.sent)
+    await work_queue.tick(world.app, c.campaign_id)
+    assert q.sent == held and led.counts(more.batch_id)["backlog"] == 8   # nothing goes out beside it
+    for s in held.values():
+        s.handle.fail(TaskExecutionFailed(DIED, "0"))
+    await work_queue.tick(world.app, c.campaign_id)
+    out = {row.batch_id for s in q.sent.values() for row in s.rows}
+    assert out == {more.batch_id} and led.counts(b.batch_id) == {**led.counts(b.batch_id), "lost": 1, "backlog": 1}
+    await _blocks(world.app, c.campaign_id, finish)
+    assert sorted(_states(world.app, b.batch_id).values()) == ["done", "lost"]
+    assert set(_states(world.app, more.batch_id).values()) == {"done"}
+
+
+async def test_a_new_size_starts_a_rows_count_again():
+    from hpc_bridge import server
+
+    app, _rt, _runner = await _batch_app(workers=4)
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    led = app.ledger
+    for _ in range(3):
+        await _blocks(app, bid, None, 0, 1, blocks=1)
+    await server._cancel(app, bid, "drain")
+    await server._run_batch(app, batch_id=bid, confirm_spend=True)          # the yes alone gives it no more tries
+    assert [(r["lost_tries"], r["last_try"]) for r in led.tasks(bid)] == [(3, 1)] * 2
+    await server._cancel(app, bid, "drain")
+    await server._run_batch(app, batch_id=bid, cores=1, memory_gb=2.0, confirm_spend=True)
+    assert [(r["lost_tries"], r["last_try"]) for r in led.tasks(bid)] == [(0, 0)] * 2
