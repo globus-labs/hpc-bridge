@@ -694,7 +694,7 @@ class _OmitsNullReason(ToolAnswer):
 _OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint", "session_spend_basis", "session_spend_other"})
 # …when it is empty: what the session has up on its other facilities (EndpointStatus.elsewhere)
 _OMITTED_WHEN_EMPTY = frozenset({"elsewhere"})
-# …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
+# …and a LoginStatus's exchange-consent fields (LoginStatus), so a login's own answer carries none of them
 _CONSENT_FIELDS = frozenset({"consent", "consent_stands", "oauth_error"})
 
 
@@ -1653,11 +1653,11 @@ ConsentOutcome = Literal["given", "held", "unchecked", "asked", "declined", "lap
 
 
 class LoginStatus(ToolAnswer):
-    """Result of authenticate() / complete_login(): where the Globus login stands — or, for the stewards' optional
-    exchange consent (authenticate(stewards=True), complete_login(code, stewards=True); vault `Planned/Stewards.md` §8,
-    B), where that consent stands, never said as the login's: `consent` (the outcome, which the headline reads: never
-    "Globus login failed"), `consent_stands` (after this answer, a consent that works is stored, so stewards are on:
-    a declined, lapsed or failed re-ask leaves an earlier one standing; None: not checked), and `oauth_error` (the
+    """Result of authenticate() / complete_login(): where the Globus login stands — or, for the consent to the Academy
+    exchange (authenticate(stewards=True), complete_login(code, stewards=True); vault `Planned/Stewards.md` §8, B),
+    where that consent stands, never said as the login's: `consent` (the outcome, which the headline reads: never
+    "Globus login failed"), `consent_stands` (after this answer, a consent that works is stored: a declined, lapsed or
+    failed re-ask leaves an earlier one standing; None: not checked), and `oauth_error` (the
     error code Globus redirected back with — any error redirect without a code reads as a decline, so this tells
     `access_denied`, the Deny button, from anything else). The three are left out of a login's own answer."""
 

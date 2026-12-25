@@ -316,7 +316,7 @@ def _facilities(items: list[CatalogSummary], call: Call) -> str:
     return f"{head}: {', '.join(ids)}" if ids else head
 
 
-# The stewards consent's own outcomes (LoginStatus.consent): never said as the Globus login's (train C: a declined
+# The exchange consent's own outcomes (LoginStatus.consent): never said as the Globus login's (train C: a declined
 # consent re-ask read "Globus login failed"). An ask that gave no new consent says what stands (`consent_stands`).
 _CONSENT_HEADS = {"given": "given", "held": "held", "unchecked": "held (not checked just now)",
                   "asked": "open the link it gives", "declined": "declined", "lapsed": "link lapsed",
@@ -327,9 +327,9 @@ _CONSENT_HEADS = {"given": "given", "held": "held", "unchecked": "held (not chec
 
 def _login(st: LoginStatus, call: Call) -> str:
     if st.consent is not None:
-        head = f"stewards consent: {_CONSENT_HEADS.get(st.consent, st.consent)}"
+        head = f"exchange consent: {_CONSENT_HEADS.get(st.consent, st.consent)}"
         if st.consent in ("declined", "lapsed", "failed") and st.consent_stands is not None:
-            head += " — earlier consent stands, stewards on" if st.consent_stands else " — stewards off"
+            head += " — the earlier one stands" if st.consent_stands else " — none held"
         return head
     return {"logged_in": "Globus login: signed in", "needs_login": "Globus login needed — open the link it gives",
             "failed": "Globus login failed"}.get(st.phase, f"Globus login: {st.phase}")

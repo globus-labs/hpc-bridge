@@ -41,6 +41,7 @@ from . import (
     chunk_evidence,
     exchange,
     governance,
+    login_gate,
     node_job,
     pool_terms,
     resources,
@@ -108,7 +109,6 @@ SLOTS_FILE = "chunk_slots.sh"
 STATUS_FILE = "/proc/self/status"
 TOPOLOGY_DIR = "/sys/devices/system/cpu"
 DEV_DIR = "/dev"
-SIGN_IN = "call authenticate(stewards=True) and give the user its link"
 UNREACHED = "its program most likely could not reach the Academy exchange from its node"
 NOT_BOUND = "no endpoint of its facility is bound here"
 NOT_SENT = "the last one could not be submitted"
@@ -306,7 +306,7 @@ class CounterpartPoolBackend(PoolBackend):
 
     def _signed_out_words(self) -> str:
         return (f"The exchange that carries the rows to their blocks refuses this server ({self.signed_out}). What "
-                f"runs goes on, and its results are read from the facility's disk. To send more: {SIGN_IN}")
+                f"runs goes on, and its results are read from the facility's disk. To send more: {login_gate.SIGN_IN}")
 
     def config_hash(self) -> str:
         assert self.rec is not None
@@ -932,7 +932,7 @@ class CounterpartPoolBackend(PoolBackend):
         if ready.state != "ready" or not ready.mailbox:
             self._rest(f"{NOT_SENT}: {ready.why}")
             if ready.state == "no_consent":
-                self.stuck = f"its blocks need the user's sign-in to the exchange ({ready.why}): {SIGN_IN}"
+                self.stuck = f"its blocks need the user's sign-in to the exchange ({ready.why}): {login_gate.SIGN_IN}"
             return
         job_id, spec = sched_channel._new_id("job"), _spec(app, rec, wall)
         refusal: str | None = None
@@ -984,8 +984,10 @@ class CounterpartPoolBackend(PoolBackend):
             return PoolRefusal("a campaign's blocks take their work over the Academy exchange, and the registry says "
                                "this facility's compute nodes cannot reach it, so hpc-bridge cannot run campaigns "
                                "here. submit_job runs work here as a batch job of its own", reason="unreachable")
-        if await stewards._no_token(app, WAIT_S) == stewards.NO_CONSENT:
-            return PoolRefusal(_consent_words(), reason="no_consent")
+        no = await stewards.consent(app)
+        if no is not None and no.state == "no_consent":   # asked for, and waited for, as before the session's block
+            why = await login_gate.ask_compute_consent(app, "a campaign's block")
+            return None if why is None else PoolRefusal(why, reason="no_consent")
         return None
 
     def why_no_abort(self, app: AppCtx) -> str | None:
@@ -1267,7 +1269,7 @@ def _stopped_words(failed: Sequence[str]) -> str:
 
 def _consent_words() -> str:
     return ("this pool's blocks take their work over the Academy exchange, and hpc-bridge holds no consent of the "
-            f"user's to it: {SIGN_IN}, then open the campaign again")
+            f"user's to it: {login_gate.SIGN_IN}, then open the campaign again")
 
 
 def _block(app: AppCtx, uec: Mapping[str, Any]) -> tuple[resources.Size, resources.PartitionShape | None]:

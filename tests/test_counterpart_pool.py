@@ -29,6 +29,7 @@ from hpc_bridge import (
     exchange,
     governance,
     login,
+    login_gate,
     node_job,
     pool_terms,
     resources,
@@ -112,7 +113,7 @@ async def test_where_the_nodes_cannot_reach_the_exchange_no_campaign_is_offered(
     out = await _open(w.app, POOL, confirm_spend=yes)
     assert (out.phase, out.reason, out.campaign, out.terms, out.envelope) == ("refused", "unreachable", None, None, None)
     assert "submit_job" in out.notice and "nothing was opened" in out.notice, out
-    assert "hpc-bridge login" not in out.notice, out
+    assert "authenticate(" not in out.notice, out
     assert not w.sched.jobs() and not work_queue._led(w.app).envelopes()
 
 
@@ -1810,7 +1811,7 @@ def test_consent_revoked_half_way_starts_nothing_and_says_how_to_sign_in(site):
     site.mp.setattr(login, "exchange_token", lambda app_factory=None: (None, None))
     site.until(lambda: site.pool.signed_out, "refused")
     said = asyncio.run(server._status(site.app, site.cid)).notice or ""
-    assert counterpart_pool.SIGN_IN in said, said
+    assert login_gate.SIGN_IN in said, said
     assert site.counts() == {"in_flight": 2} and site.states() == ["running"]
     _go(site)
     _wait(lambda: all((a / "rc").exists() for a in site.attempts(bid)))
