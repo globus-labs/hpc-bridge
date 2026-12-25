@@ -14,7 +14,9 @@
 #     the dev server) does not apply to the session;
 #   - the demo's OWN hpc-bridge state, <demo folder>/state (HPC_BRIDGE_STATE_DIR: the facility cache, the login-node
 #     pins, the batch ledger, sent checks, SSH sockets), so `fake` really is a new facility and your
-#     ~/.hpc-bridge is never touched. Your Globus login (~/.globus_compute) is shared, so no new login is asked for.
+#     ~/.hpc-bridge is never touched. Your Globus login (~/.globus_compute) is shared, so that login is not asked for
+#     again. A compute block talks to its node through Academy's exchange, which has a consent of its own: if you have
+#     not given it yet, hpc-bridge asks for it before the first block (the harness's cells use a local exchange instead).
 #
 # Nothing here is billed: the cluster is local. The endpoint hpc-bridge stands up registers with Globus Compute under
 # YOUR Globus login (the plugin asks you to log in on first use); end the session with teardown_endpoint to remove it.
@@ -27,7 +29,7 @@ case "$DEMO" in /*) ;; *) DEMO="$PWD/$DEMO" ;; esac   # absolute: --launch cd's 
 STATE="$DEMO/state"   # keep it short: ssh's ControlPath (<state>/cm/<40 hex>) must fit ~104 bytes
 ALIAS_FILE="$FC/ssh_config.example"
 LAUNCH=""; DOWN=""
-for a in "$@"; do case "$a" in --launch) LAUNCH=1 ;; --down) DOWN=1 ;; -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+for a in "$@"; do case "$a" in --launch) LAUNCH=1 ;; --down) DOWN=1 ;; -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
   *) echo "unknown argument: $a (try --help)" >&2; exit 2 ;; esac; done
 
 if [ -n "$DOWN" ]; then
@@ -118,7 +120,7 @@ echo "Prompts written to $DEMO/PROMPTS.md"
 echo "The demo's hpc-bridge state: $STATE (your ~/.hpc-bridge is not used)"
 echo
 echo "To start:  cd \"$DEMO\" && HPC_BRIDGE_STATE_DIR=\"$STATE\" claude --plugin-dir \"$REPO\""
-echo "In the session, /mcp should list plugin:hpc-bridge:endpoint as connected (17 tools)."
+echo "In the session, /mcp should list plugin:hpc-bridge:endpoint as connected."
 echo "If you also have the hpc-bridge plugin installed from the marketplace, disable it for this session (/plugin)"
 echo "so only this checkout's tools are loaded."
 echo "When done:  $0 --down"

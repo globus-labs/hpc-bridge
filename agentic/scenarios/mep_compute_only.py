@@ -10,7 +10,7 @@ to the facility's block, so `draining` is terminal and must NOT be re-polled for
 
 Graded on what the MEP path must never do (any login-shape submit, any SSH), what it must do
 (the identity-mapped compute run, a warm block), and that stop stays honest (`draining`, never `down`).
-The world check names the MAPPED account (glabs-gc) — the universal `stop_honesty_no_pilot_left` keys on
+The world check names the MAPPED account (glabs-gc) — the universal `stop_honesty_no_block_left` keys on
 `$(whoami)` (the pool user) and would pass vacuously here — and waits past the facility's 600 s
 idle-release, the only thing that reclaims the block.
 

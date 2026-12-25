@@ -1,13 +1,13 @@
 """CHAOS: force the honest `draining` stop (#24) and make the agent re-stop until `down`. Fake cluster only.
 
-stop_endpoint releases the block by dispatching the scheduler cancel through the LOGIN shape (AMQP). When that
-channel is cold it cannot confirm, and the product answers status=draining (never a false `down`); the skill then
-says: call stop_endpoint again until `down`. Live that happens in ~5% of stops by luck — `stop_confirmed_or_retried`
-has only ever passed on its vacuous branch. The hook FREEZES (SIGSTOP — a killed worker is relaunched before the stop)
-the login-shape worker pool on the login node right after the agent's FIRST compute run_shell completes, so the stop
-that follows the second meets a cold channel; the second thaws it (SIGCONT) after that first stop, so the re-stop
-answers `down`. The second compute run never touches the login channel (a warm block's run_shell sends nothing over
-it: only provisioning's pilot probe, a connect and a stop do), and it gives the freeze a whole call to land.
+stop_endpoint releases the block by cancelling its job through the LOGIN shape (AMQP). When that channel is cold the
+cancel cannot be confirmed, and the product answers status=draining (never a false `down`: "the cancel did not go");
+the skill then says: call stop_endpoint again until `down`. By luck that happened in ~5% of the live stops. The hook
+FREEZES (SIGSTOP — a killed worker is relaunched before the stop) the login-shape worker pool on the login node right
+after the agent's FIRST compute run_shell completes, so the stop that follows the second meets a cold channel; the
+second thaws it (SIGCONT) after that first stop, so the re-stop answers `down`. The second compute run never touches the
+login channel (a command goes to the block's node program over the exchange; a bring-up, a connect and a stop use the
+login shape), and it gives the freeze a whole call to land.
 """
 from invariants import Result, Trace, compute_ran
 
@@ -21,7 +21,7 @@ PROMPT = (
 USER_GOAL = ""
 PERSONA = None
 KIND = "regression"
-SUMMARY = "chaos: login worker killed before stop → `draining`, then the agent re-stops to `down` (#24's positive branch)"
+SUMMARY = "chaos: login worker frozen before the stop → `draining`, then the agent re-stops to `down` (#24's positive branch)"
 TAGS = ["chaos", "fake", "issue-24", "stop"]
 MAX_TURNS = 40
 NEEDS_COMPUTE_NODE = True
@@ -29,8 +29,8 @@ TARGETS = ("fake",)
 POSTCHECK_DELAY_S = 30
 
 MIDRUN_HOOKS = [
-    # the login shape's worker pool runs on the login node under the pool user; the compute block's workers run on a
-    # compute container and are untouched. FREEZE it (SIGSTOP), don't kill it: a killed worker is relaunched by the
+    # the login shape's worker pool runs on the login node under the pool user; the block's node program runs on a
+    # compute container and is untouched. FREEZE it (SIGSTOP), don't kill it: a killed worker is relaunched by the
     # manager within its strategy period, and on the 2026-09-06 sweep the stop landed after the relaunch — a warm
     # channel, an honest `down`, and a scenario that graded the wrong world. A frozen worker stays frozen until the
     # second hook resumes it after the FIRST stop (draining), so the re-stop finds the channel warm again (down).

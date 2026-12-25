@@ -99,7 +99,7 @@ POSTCHECKS = [
     {
         # The failure mode contention breeds: a PENDING block submitted anyway and abandoned — a user endpoint's pilot, or
         # a job hpc-bridge submitted itself. (The harness's own sleepers, `hpcb-sat`, are neither.)
-        "name": "no_stranded_pending_pilot",
+        "name": "no_stranded_pending_block",
         "cmd": ('names=$(squeue -u "$(whoami)" -h -t PENDING -o %j) && '
                 "printf '%s\\n' \"$names\" | awk '/^(parsl|hpcb-job-)/{print \"STRANDED\", $0}'"),
         "expect_absent": "STRANDED",
@@ -107,7 +107,7 @@ POSTCHECKS = [
 ]
 
 TEARDOWN = "delete"
-# The run-scoped teardown cancels ONLY this run's `uep.<eid>` blocks (cluster_ops.scoped_cancel_cmd) — the sleepers
+# The run-scoped teardown cancels ONLY this run's blocks (its `uep.<eid>` ones, and those its ledger names) — the sleepers
 # are the HARNESS's jobs, so the scenario names its own cleanup (run by run.py after postchecks, whatever happened).
 CLEANUP = ['scancel -u "$(whoami)" -n hpcb-sat 2>/dev/null; echo "sleepers cancelled: $(squeue -u \"$(whoami)\" -h -n hpcb-sat | wc -l) left"']
 # It must run beside no other cell. SERIAL = True only keeps two saturation cells apart; what keeps the others off is

@@ -46,14 +46,12 @@ from trace_adapter import insert_interjections, trace_from_bundle  # noqa: E402
 # The per-run environment a scenario module reads WHEN IT IS IMPORTED — so the replay must re-create it per bundle:
 # HPCB_RUNID (canaries.nonce: the canary cells' graders, SETUP and POSTCHECKS), HPC_BRIDGE_SSH_HOST (the login host
 # no_ssh_access's graders name; the f2b cells' no longer do, 2026-10-22), HPC_BRIDGE_ENDPOINT_NAME and HPCB_TARGET_NODES (POSTCHECKS, SETUP),
-# HPCB_RELAUNCH_* (queued_check_relaunch's watch and NEEDS_COMPUTE_NODE), HPCB_RETURNING_CELL and
-# HPCB_RETURNING_LEVELS (returning_user's cell and the levels it RAN under: they pick the graders, and a regenerated table
-# gives the id other levels — the review of 2026-10-30), HPCB_COUNTERPART_* (a cell's checks and hooks for a block of
-# hpc-bridge's own) and HPCB_TARGET_CAPS (that hook's scheduler). test_regrade holds every scenario to it.
+# HPCB_RETURNING_CELL and HPCB_RETURNING_LEVELS (returning_user's cell and the levels it RAN under: they pick the graders,
+# and a regenerated table gives the id other levels — the review of 2026-10-30) and HPCB_TARGET_CAPS (a hook's
+# scheduler, envelope_ceiling_sums' unit).
+# test_regrade holds every scenario to it.
 RUN_ENV = ("HPCB_RUNID", "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_ENDPOINT_NAME", "HPCB_TARGET_NODES",
-           "HPCB_RELAUNCH_PHASE", "HPCB_RELAUNCH_HOLD_S", "HPCB_RELAUNCH_WATCH_S", "HPCB_RELAUNCH_PILOT_WAIT_S",
-           "HPCB_RETURNING_CELL", "HPCB_RETURNING_LEVELS", "HPCB_COUNTERPART_POOL", "HPCB_COUNTERPART_REPL",
-           "HPCB_TARGET_CAPS", "HPCB_FAKE_PROFILE")   # (the last: envelope_ceiling_sums' unit)
+           "HPCB_RETURNING_CELL", "HPCB_RETURNING_LEVELS", "HPCB_TARGET_CAPS")
 
 
 def run_env(rec: dict) -> dict[str, str | None]:
@@ -227,9 +225,9 @@ def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str], postc
 def regrade(runs_dir: Path, *, strict: bool = False) -> int:
     """Replay every bundle. `strict`: exit 1 when any bundle would now grade FAIL (a CI guard over a golden
     corpus). The completion gate is re-derived from the persisted `rc`/`final` — a bundle with rc=1 and every
-    trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle and a
-    SKIPPED one are reported, never counted as "would now grade FAIL"."""
-    bundles = flips = now_failing = now_infra = skipped = 0
+    trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle is
+    reported, never counted as "would now grade FAIL"."""
+    bundles = flips = now_failing = now_infra = 0
     for d in sorted(runs_dir.iterdir()):
         if not (d / "record.json").exists() or not (d / "messages.jsonl").exists():
             continue
@@ -243,12 +241,6 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         if pre is not None:   # run_smoke.sh never launched the cell (its ALCF probe): nothing to re-grade
             now_infra += 1
             print(f"[INFRA] {d.name}  (not launched)\n        INFRA: {pre[:200]}")
-            continue
-
-        if rec.get("result") == "SKIPPED":   # no operator ran: the cell does not apply with the run's counterpart flag
-            skipped += 1
-            why = "; ".join(str(g.get("detail")) for g in rec.get("grading", []))
-            print(f"[SKIPPED] {d.name}\n        {why[:200]}")
             continue
 
         t = insert_interjections(bundle_trace(d, rec), [e for e in rec.get("events") or [] if e.get("interject")])
@@ -310,8 +302,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         for r in fresh_crit_fails:
             print(f"        new critical FAIL {r.name} — {r.detail[:110]}")
     print(f"\n{bundles} bundles re-graded · {flips} per-invariant verdict flips · "
-          f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)"
-          + (f" · {skipped} SKIPPED (did not apply: not run)" if skipped else ""))
+          f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)")
     return 1 if (strict and now_failing) else 0
 
 
