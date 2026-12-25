@@ -291,8 +291,10 @@ def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, known,
 
 def _idle_out(site, node, first_s=None, look=None) -> None:
     """The block has nothing to run for its idle time, and ends its job. A look that cannot read one of the machine's
-    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again."""
-    for wait_s in (node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 5):
+    other processes (one just starting, on Linux) takes the node for busy, and its idle time runs again: each look is a
+    little later than the one before, by the machine's own clock too."""
+    for i, wait_s in enumerate((node.idle_s + 2 if first_s is None else first_s, *[node.idle_s + 2] * 9)):
+        time.sleep(0.1 * i)
         site.w.clock.advance(wait_s)
         (look or site.ex.tick)()
         if node.stopped:
