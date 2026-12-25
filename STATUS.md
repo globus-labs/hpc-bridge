@@ -67,7 +67,7 @@ connect to Polaris
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-25 | ✓ connects | set up on a login node, ran commands there, left nothing running |
 | your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.01 node-hours) |
 
 **Try it.** Ask your agent:
@@ -106,8 +106,8 @@ connect to Delta
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
-| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0095 GPU-hours) |
+| your own endpoint over SSH | 2026-12-25 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-25 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.005 GPU-hours) |
 
 **Try it.** Ask your agent:
 
@@ -123,8 +123,8 @@ connect to DeltaAI
 
 | Way in | Checked | Result | What that proved |
 |---|---|---|---|
-| your own endpoint over SSH | 2026-12-12 | ✓ connects | set up on a login node, ran commands there, left nothing running |
-| your own endpoint over SSH | 2026-12-12 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0284 node-hours) |
+| your own endpoint over SSH | 2026-12-25 | ✓ connects | set up on a login node, ran commands there, left nothing running |
+| your own endpoint over SSH | 2026-12-25 | ✓ runs | started a small billed block, ran a command on a compute node, and the scheduler's own record of its cost stayed within what hpc-bridge said it could cost (0.0098 node-hours) |
 
 **Try it.** Ask your agent:
 

@@ -14,8 +14,8 @@
   "routes": {
     "personal": {
       "connects": {
-        "commit": "880b6e5",
-        "date": "2026-12-12",
+        "commit": "eec411bc",
+        "date": "2026-12-25",
         "evidence": {
           "endpoint": "4.18.0",
           "phase": "needs_account",
@@ -28,17 +28,17 @@
         "reason": "login node up; login commands answered; torn down",
         "result": "pass",
         "spend": 0,
-        "sweep": "2026-12-12T19:14:01Z",
-        "version": "0.1.35"
+        "sweep": "2026-12-25T19:13:28Z",
+        "version": "0.1.39"
       },
       "runs": {
-        "commit": "880b6e5",
-        "date": "2026-12-12",
+        "commit": "eec411bc",
+        "date": "2026-12-25",
         "evidence": {
           "block": "up",
           "cpus": 128,
-          "gap": -0.017,
-          "meter": 0.0114,
+          "gap": 0.0,
+          "meter": 0.0098,
           "reconciled": true,
           "release": "down",
           "step": "accounting",
@@ -47,9 +47,9 @@
         },
         "reason": "runs: ran a command; spend reconciled",
         "result": "pass",
-        "spend": 0.0284,
-        "sweep": "2026-12-12T19:14:01Z",
-        "version": "0.1.35"
+        "spend": 0.0098,
+        "sweep": "2026-12-25T19:13:28Z",
+        "version": "0.1.39"
       }
     }
   },
