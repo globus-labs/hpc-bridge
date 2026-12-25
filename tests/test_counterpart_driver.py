@@ -795,6 +795,19 @@ async def test_a_slice_of_several_nodes_is_spread_over_them_on_pbs(tmp_path, siz
     assert [ln.split("place=")[1] for ln in script.splitlines() if "place=" in ln] == asks
 
 
+@pytest.mark.parametrize("nodes", [1, 2])
+@pytest.mark.parametrize(("kind", "whole", "asks"), [("pbs", None, []), ("slurm", True, ["#SBATCH --exclusive"])])
+async def test_a_job_asks_for_whole_nodes_only_where_its_terms_say_so(kind, tmp_path, whole, asks, nodes):
+    """Nothing was asked and nobody knows the queue: on PBS the queue's own placement decides, and the terms say that
+    the size is not known; on Slurm the terms say exclusive, the default."""
+    w = _shares(kind, tmp_path, SHARED.model_copy(update={"name": "another"}))
+    st = await _yes(w, **({"nodes": nodes} if nodes > 1 else {}))
+    script = Path(_row(w)["script_path"]).read_text()
+    assert (st.block.nodes, st.block.whole_node) == (nodes, whole), st
+    assert [ln for ln in script.splitlines() if "place=" in ln or "--exclusive" in ln] == asks
+    assert ("--no-whole-node" in script) == (whole is None)
+
+
 @pytest.mark.parametrize(("size", "known", "asks"), [
     ({"cores": 2}, True, "1:ncpus=2:system=small:mem=8gb:ngpus=2"),
     ({"cores": 2, "nodes": 2}, True, "2:ncpus=2:system=small:mem=8gb:ngpus=2"),
