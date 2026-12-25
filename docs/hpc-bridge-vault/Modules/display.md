@@ -28,7 +28,7 @@ Ids and UUIDs (`endpoint_id`, `batch_id`, a cancel's `id`, a node's `swarm_id`, 
 | `EndpointStatus` (ensure_endpoint_up, stop_endpoint, teardown_endpoint) | `summary · status · reason · block_state` | `summary · status · block_state · session_spend` |
 | `ShellOutcome` (run_shell, poll_task, reset_session) | `summary · phase · reason · exit_code` | `summary · phase · exit_code · stdout` |
 | `ConnectFacilityResult` (connect_facility) | `summary · phase · reason · facility` | `summary · phase · facility · reused` |
-| `LoginStatus` (authenticate, complete_login) | the stewards consent's: `summary · phase · consent · login_url`; a login's own (no `consent`): `summary · phase · login_url · login_mode` | — |
+| `LoginStatus` (authenticate, complete_login) | the exchange consent's: `summary · phase · consent · login_url`; a login's own (no `consent`): `summary · phase · login_url · login_mode` | — |
 | `PreauthStatus` (complete_preauth) | `summary · phase · preauth_command · notice` | — |
 | `LoginShellResult` (login_shell) | `summary · exit_code · stdout · stderr_snippet` | — |
 | `BatchStatus` (status, run_batch) | `summary · phase · kind · tasks` | — |
