@@ -9,13 +9,14 @@ import os
 import pwd
 import subprocess
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job, sched_channel
+from hpc_bridge import bring_up, commands, counterpart_driver, login, meter, node_job, sched_channel
 from hpc_bridge.context import facility_meta
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.ledger_session import owner_of
@@ -211,6 +212,22 @@ async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any
             return out
         out = await commands._poll_task(w.app, out.task_id, wait=0.5)
     raise AssertionError(out)
+
+
+def accounting_hangs(monkeypatch, w: Any) -> list[Future[Any]]:
+    """The login node answers everything but the meter's read of the accounting: those reads, each never answered."""
+    real, reads = w.login.submit, []
+
+    def submit(command: str) -> Any:
+        done = real(command)
+        if meter.END_MARK not in done.result().stdout:
+            return done
+        reads.append(Future())
+        return reads[-1]
+
+    monkeypatch.setattr(w.login, "submit", submit)
+    monkeypatch.setattr(w.login, "timeout", 120.0, raising=False)   # its sync-wait: longer than what waits on it
+    return reads
 
 
 def login_down(monkeypatch) -> list[bool]:

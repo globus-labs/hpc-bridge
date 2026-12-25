@@ -516,6 +516,28 @@ async def test_a_figure_the_accounting_gives_late_is_read_by_a_status_of_the_bud
     assert (said.envelope.spent, _row(w)["charged"], _row(w)["meter_source"]) == (0.25, 0.25, "sacct"), said
 
 
+async def test_the_answer_after_a_submit_does_not_wait_out_a_silent_accounting(w, monkeypatch):
+    """The login node answers all but the accounting's read: the job is said as submitted, and a later reading has more."""
+    monkeypatch.setattr(governance, "READ_SOON_S", 0.2)
+    with monkeypatch.context() as m:
+        reads = node_block.accounting_hangs(m, w)
+        st = await asyncio.wait_for(bring_up._ensure_endpoint_up(w.app, confirm_spend=True), 20)
+        assert reads and (st.status, st.block_job_id) == ("provisioning", _row(w)["native_id"]), st
+    w.sched.set(st.block_job_id, reason="Priority")
+    assert "Priority" in (await bring_up._ensure_endpoint_up(w.app)).notice and len(_submits(w)) == 1
+
+
+async def test_a_status_whose_reading_gets_no_answer_says_what_the_ledger_holds(w, monkeypatch):
+    await node_block.yes(w)
+    env = _row(w)["envelope_id"]
+    before = await core._status(w.app, env)
+    reads = node_block.accounting_hangs(monkeypatch, w)
+    monkeypatch.setattr(governance, "READ_S", 0.2)
+    said = await asyncio.wait_for(core._status(w.app, env), 20)
+    assert reads and (said.phase, said.envelope.committed) == ("open", before.envelope.committed), said
+    assert "Not read just now" in said.notice, said
+
+
 # ---- before anything is asked for --------------------------------------------------------------------------------
 
 async def test_without_a_consent_to_the_exchange_no_block_is_offered(w, monkeypatch):

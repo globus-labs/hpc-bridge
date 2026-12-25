@@ -39,7 +39,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from . import earlier, ledger_session, meter, resources, sched_channel, shapes
+from . import config, earlier, ledger_session, meter, resources, sched_channel, shapes
 from . import envs as env_mod
 from .agents import yes_covers
 from .context import AppCtx, facility_caps, facility_key, facility_meta, scheduler_of, serves
@@ -225,6 +225,12 @@ def unit_refusal(e: dict[str, Any], unit: str, *, call: str | None) -> str | Non
         return why
     other = _other_unit(unledgered_rows(e), unit)
     return _other_unit_words(other, unit, call=call) if other else None
+
+
+# One reading (`tick`) waits this long for the accounting's answer. The login channel answers by itself after its
+# sync-wait, so this ends only the read that gets none: its channel held by a long bring-up, a service that is silent.
+READ_S = config.SYNC_WAIT_S + 5.0
+READ_SOON_S = 30.0                    # …and this long where the call has an answer without it
 STALE_RESERVATION_S = 600.0           # a reservation no admission finished, that the scheduler never listed
 SUBMITS_CLOSED_MAX = 20               # the submits with no answer one reading settles, the latest first
 
@@ -766,7 +772,7 @@ def _held_in_budget(jobs: list[dict[str, Any]], envs: list[dict[str, Any]], sess
 
 
 async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known: set[str] | None = None,
-               wait_s: float = 0.0) -> Tick:
+               wait_s: float = 0.0, within_s: float | None = None) -> Tick:
     """One meter reading of this facility's envelopes (or `envelope_ids`): ONE login-shape call, then every ledger job
     and every envelope's totals updated. Without a login channel nothing is read (the ledger's last view stands); with
     an accounting read that failed, every job is held at its full walltime and the jobs hpc-bridge did not start keep
@@ -775,6 +781,8 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     holds it (`_login_free`); a read the channel kept from running, or one still running past its own sync-wait, is
     `busy` — transient, never a verdict. A read the login channel certainly did not send goes over an SSH connection
     already open to the same facility, when there is one (`_over_users_ssh`; the tool's answer says so).
+    `within_s`: how long the accounting's answer is waited for, READ_S unless the caller has less; one that takes longer
+    is `busy` too, and a later reading settles what it would have.
 
     It is for the endpoint its tool call started on (`CALL_ENDPOINT`; outside a call, the one bound when it starts):
     every send of it — the read, the jobs' requests, an at_deadline abort's cancel — goes there or nowhere (`_login`),
@@ -783,11 +791,12 @@ async def tick(app: AppCtx, *, envelope_ids: list[str] | None = None, also_known
     refused SSH ride included): a scancel of one facility's numeric ids on another's could end an unrelated job there,
     and the other facility's session blocks and rates would be written into this one's envelopes."""
     with bound_call(app) as was:
-        return await _tick(app, was, envelope_ids=envelope_ids, also_known=also_known, wait_s=wait_s)
+        return await _tick(app, was, envelope_ids=envelope_ids, also_known=also_known, wait_s=wait_s,
+                           within_s=READ_S if within_s is None else within_s)
 
 
 async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | None, also_known: set[str] | None,
-                wait_s: float) -> Tick:
+                wait_s: float, within_s: float) -> Tick:
     facility, endpoint = was.facility, was.endpoint   # the ones this tick is for, to its end
 
     def changed(login: str | None = None) -> Tick:   # the session's endpoint changed: nothing more for this one
@@ -818,12 +827,15 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     # (at the latest when the read went out: an end recorded since is newer than what it says)
     sent = sched_channel._now()
     try:
-        out = await sched_channel._login(app, cmd)
+        async with asyncio.timeout(within_s) as bound:
+            out = await sched_channel._login(app, cmd)
     except EndpointChanged:   # refused before it went, or where it was dispatched: nothing was read
         return changed()
     except Exception as exc:  # noqa: BLE001 - a cold or failed channel reads nothing; the ledger's view stands
         if _rebound(app, facility, endpoint):
             return changed(_login_words(exc=exc))
+        if bound.expired():
+            return Tick(False, error=f"the scheduler's accounting gave no answer within {within_s:.0f} s", busy=True)
         return Tick(False, error=f"{type(exc).__name__}: {exc}", login=_login_words(exc=exc))
     raw = _text(out)
     signin: str | None = None

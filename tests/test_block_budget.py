@@ -28,7 +28,6 @@ from hpc_bridge import (
     earlier,
     governance,
     ledger_session,
-    meter,
     node_job,
     sched_channel,
     sched_jobs,
@@ -979,19 +978,8 @@ async def test_a_yes_that_started_nothing_does_not_keep_a_stop_from_down(world, 
 
 
 def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811
-    """The login node answers everything but the meter's read of the accounting: those reads, each never answered."""
-    runner, reads = world.login, []
-    real = runner.submit
-
-    def submit(command):
-        done = real(command)
-        if meter.END_MARK not in done.result().stdout:
-            return done
-        reads.append(Future())
-        return reads[-1]
-
-    monkeypatch.setattr(runner, "submit", submit)
-    monkeypatch.setattr(runner, "timeout", 120.0, raising=False)     # its sync-wait: longer than what waits on it
+    """No read of the accounting is answered (`node_block.accounting_hangs`), and a stop waits a moment for one."""
+    reads = node_block.accounting_hangs(monkeypatch, world)
     monkeypatch.setattr(counterpart_driver, "RELEASE_S", 3.0)
     monkeypatch.setattr(stopping, "STOP_AFTER_S", 0.1)
     monkeypatch.setattr(stopping, "TEARDOWN_READ_S", 0.1)

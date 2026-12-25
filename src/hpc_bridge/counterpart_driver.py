@@ -697,7 +697,7 @@ class NodeBlock:
         if self._unknown:
             self._note_unknown("the answer to its submit could not be written down")
         env = self._row().get("envelope_id")
-        got = await governance.tick(self._app, envelope_ids=[env] if env else None)
+        got = await governance.tick(self._app, envelope_ids=[env] if env else None, within_s=governance.READ_SOON_S)
         j = self._row()
         if j.get("native_id"):
             self.native, self._unknown = str(j["native_id"]), False
@@ -1428,11 +1428,13 @@ def ending(app: AppCtx, driver: BlockDriver | None) -> Iterator[None]:
 
 
 async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[BlockDriver | None] = (), *,
-                  within_s: float = RELEASE_S) -> Released:
+                  within_s: float | None = None) -> Released:
     """End the node jobs of `rows`: one cancel, by their ids (by name where the submit's answer was lost), and the
-    scheduler's listing until it has none of them. Their bills are read after it. A submit that had no answer is over
-    only where a reading found its job or settled that it made none (`governance.tick`): that a cancel by its name went,
-    and that no such job is listed, does not say that none can come. Never under app.lock."""
+    scheduler's listing until it has none of them. Their bills are read after it, in what is left of `within_s`
+    (RELEASE_S unless told): one not read by then settles at a later reading. A submit that had no answer is over only
+    where a reading found its job or settled that it made none (`governance.tick`): that a cancel by its name went, and
+    that no such job is listed, does not say that none can come. Never under app.lock."""
+    within_s = RELEASE_S if within_s is None else within_s
     led = ledger_of(app)
     ours = {j["id"] for j in rows}
     blocks = [d for d in drivers if isinstance(d, NodeBlock)]
@@ -1449,6 +1451,10 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     end = time.monotonic() + within_s
     why = ""
     envs = sorted({str(j["envelope_id"]) for j in rows})
+
+    async def read() -> None:
+        await governance.tick(app, envelope_ids=envs, within_s=max(1.0, end - time.monotonic()))
+
     for j in left():
         if j["state"] == "reserved" and j["id"] not in app.jobs_admitting:
             if j.get("script_path"):   # its server ended with the submit out: whether it went is not known
@@ -1457,7 +1463,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
             else:   # its script is on its row before a submit goes, and none goes once its cancel is asked for
                 led.drop_reservation(j["id"], reason="stopped before its job was submitted")
     if any(not j.get("native_id") and j["state"] == "submit_unknown" for j in left()):
-        await governance.tick(app, envelope_ids=envs)   # found by its name, if the scheduler has it
+        await read()   # found by its name, if the scheduler has it
     ids = [str(j["native_id"]) for j in left() if j.get("native_id")]
     names = [origin_of(j) for j in left() if not j.get("native_id")]
     said: sched_channel.Cancelled | None = None
@@ -1479,7 +1485,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
                 await asyncio.sleep(RELIST_EVERY_S)
                 listed = await sched_jobs.listing(app, ids)
             if names:   # what the scheduler says of a job of that name after the cancel
-                await governance.tick(app, envelope_ids=envs)
+                await read()
             if listed is None and ids:
                 why = "the cancel went, and the scheduler's listing could not be read"
     still = left()
@@ -1490,7 +1496,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
         elif not any(j.get("native_id") for j in still):
             why = ("the job's submit had no answer: it was cancelled by its name, and whether there is, or still can "
                    "be, such a job is not known yet")
-    await governance.tick(app, envelope_ids=envs)   # what they came to
+    await read()   # what they came to
     for i in ours:
         if (row := led.job(i)) is not None and (_never_a_job(row) or _perhaps_a_job(row)):
             await _end_unused(app, str(row["mailbox"]))
