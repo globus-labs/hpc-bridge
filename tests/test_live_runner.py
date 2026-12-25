@@ -3209,6 +3209,105 @@ def test_a_probe_that_fails_never_fails_a_personal_block(tmp_path):
     assert o.node["reached"] is True and o.node["path"] is None and "RuntimeError" in json.dumps(o.raw)
 
 
+def _real_block(tmp, monkeypatch, on_poll):
+    """hpc-bridge's own block behind the runner: a personal route on a fake Slurm, its block the product's node job over
+    a stand-in exchange. Only the connect and the teardown are answered here. `on_poll(world, job, n)`: what the facility
+    does between the runner's polls. Returns the world, and a call that runs the route."""
+    from hpc_bridge import bring_up
+    from tests import test_batch_phase2a as phase2a
+    from tests.fake_sched import FakeSched
+    from tests.support import node_block
+
+    r = _runs()
+    node_block.quick(monkeypatch, tmp)
+    node_block.own_home()
+    w = phase2a._app(tmp, FakeSched(tmp / "sched", user="u")).test_world
+    w.app.facility.config_template = lambda profile: ("", {
+        "partition": "main", "walltime": "01:00:00", "nodes_per_block": 1, "max_workers_per_node": 1})
+    curl = w.stubs / "curl"          # the node's probe of the exchange's address: any status is an answer
+    curl.write_text("#!/bin/sh\nexit 0\n")
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{w.stubs}{os.pathsep}{os.environ['PATH']}")
+    for name in ("https_proxy", "http_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+
+    class Api(r.Billed):
+        def new_app(self):
+            return w.app
+
+        async def connect(self, app, facility, **kw):
+            await bring_up._ensure_endpoint_up(app, shape="login")
+            return types.SimpleNamespace(phase="needs_account", notice="up")
+
+        async def teardown(self, app):
+            return types.SimpleNamespace(status="down", notice="")
+
+    polls: list[float] = []
+
+    async def sleep(s):
+        polls.append(s)
+        jobs = list(w.sched.load()["jobs"])
+        on_poll(w, jobs[0] if jobs else None, len(polls))
+        await asyncio.sleep(0.05)
+
+    def go():
+        ask = r.Ask(account="cis999111", cfg=_cfg("0.5 node-hours", partition="main", cores=None), partition="main",
+                    send_walltime=True, gpu_ok=False)
+        ctx = r.Ctx(ledger=_ledger(tmp), sweep="2026-12-11T09:30:00Z", now=lambda: NOW)
+        said: list[str] = []
+        o = _no_escape(lambda: asyncio.run(asyncio.wait_for(
+            r.run_runs(Api(), _target(), ask, ctx, sleep=sleep, out=said.append), 60)))
+        return o, said, polls
+
+    return w, go
+
+
+@pytest.mark.slow
+def test_the_runner_on_hpc_bridges_own_block_from_the_yes_to_the_schedulers_bill(tmp_path, monkeypatch):
+    """The whole route with nothing of the block faked: what the runner reads of it (`Billed.node_block`) is what the
+    product's driver says. One job, one command and the probe on its node, one cancel by its id."""
+    r, p = _runs(), _public()
+
+    def facility(w, job, n):
+        if job is not None and n >= 2 and w.sched.job(job)["state"] == "PENDING":
+            w.exchange.start(w, hosts=("a001",), native=job)
+
+    w, go = _real_block(tmp_path, monkeypatch, facility)
+    o, said, polls = go()
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS), (o.reason, o.detail, o.raw)
+    [job] = w.sched.load()["jobs"]
+    assert w.sched.job(job)["state"] == "CANCELLED"
+    assert (o.node["reached"], o.node["path"], o.node["stopped"], o.node["confirmed"]) == (True, "direct", True, True)
+    assert o.node["host"] and o.node["start_s"] is not None and o.node["start_s"] < 60
+    assert polls[0] == r.QUEUE_POLL_S                                   # it was queued, and polled as a queued job
+    assert any(f"{r.JOB_SAID} {job}" in line for line in said)          # said at once, with how to end it by hand
+    assert o.evidence["reconciled"] is True and job not in json.dumps([o.reason, o.evidence])
+
+
+@pytest.mark.slow
+def test_the_runner_stops_hpc_bridges_own_block_when_its_node_never_reaches_the_exchange(tmp_path, monkeypatch):
+    """The same with a node that has no way out: its job runs, and nothing of it reaches the exchange. The product's
+    driver says so once the job has run UNHEARD_S, and the runner stops the job on that word."""
+    from hpc_bridge import counterpart_driver
+
+    r, p = _runs(), _public()
+
+    def facility(w, job, n):
+        if job is not None and w.sched.job(job)["state"] == "PENDING":
+            w.sched.set(job, state="RUNNING", reason="", start_time=w.clock.t)
+        elif job is not None:
+            w.sched.set(job, elapsed=counterpart_driver.UNHEARD_S + 60, billing=1)
+
+    w, go = _real_block(tmp_path, monkeypatch, facility)
+    o, _said, polls = go()
+    assert (o.result, o.reason, o.step) == ("failed", p.NODE_UNREACHED, "block"), (o.reason, o.detail, o.raw)
+    [job] = w.sched.load()["jobs"]
+    assert w.sched.job(job)["state"] == "CANCELLED" and r.NODE_POLL_S in polls
+    assert (o.node["reached"], o.node["ran"], o.node["submitted"]) == (False, True, True)
+    assert (o.node["stopped"], o.node["confirmed"]) == (True, True)
+
+
 def test_a_route_refused_by_its_budget_never_starts_a_block(tmp_path):
     p = _public()
     for cfg, ledger, kind in ((_cfg("0.2 SU"), None, p.OVER_BUDGET),
