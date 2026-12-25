@@ -1023,6 +1023,17 @@ async def test_a_batch_the_ledger_was_too_busy_to_record_is_refused(monkeypatch)
     assert not app.ledger.batches() and not runner.commands and not app.batches
 
 
+async def test_a_batch_refused_on_a_facility_endpoint_names_the_block_its_yes_had_started():
+    """hpc-bridge cannot cancel a block there: the refusal says when it ends, and where the user's own cancel is."""
+    app, rt, runner = await _batch_app(workers=3, mep=True)
+    rt.spend_confirmed, rt.user_endpoint_config["walltime"] = False, "00:30:00"
+    out = await _tool(app).run_batch(**{**THREE, "task_walltime_s": 7200.0}, pilot=1, confirm_spend=True)
+    assert out.phase == "refused" and rt.spend_confirmed and not app.ledger.batches() and not runner.commands, out
+    for said in ("No row was recorded or started", "it is up and bills now", "It is job 101.", "idle-release",
+                 "stop_endpoint says how the user can end it"):
+        assert said in out.notice, (said, out.notice)
+
+
 @pytest.mark.parametrize("cut", ["ledger busy", "call cancelled"])
 @pytest.mark.parametrize("kind", ["batch", "campaign"])
 async def test_a_batch_whose_call_is_cut_off_still_has_its_loop(world, monkeypatch, kind, cut):  # noqa: F811

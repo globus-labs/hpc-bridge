@@ -87,6 +87,7 @@ from .models import (
     ShellOutcome,
     SwarmResult,
 )
+from .notices.block import _block_stays_notice
 from .notices.connect import _no_facility_notice
 from .notices.outcomes import _error_outcome
 from .profile import Profile
@@ -248,6 +249,12 @@ async def _batch_ensure_up(app: AppCtx, confirm_spend: bool, size: Any = None, *
                                      workers=size.workers, say_env=False, agent=agent)
 
 
+def _yes_at(app: AppCtx) -> float | None:
+    """When the user's yes to the compute block that stands was recorded; None: no block is confirmed."""
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    return rt.confirmed_at if rt is not None and rt.spend_confirmed else None
+
+
 def _say_env(app: AppCtx, out: _Said) -> _Said:
     """A tool's answer that is not ensure_endpoint_up's or run_shell's (run_batch, submit_job): what became of a
     pending env since the last answer, said in its notice, and a failed one in its `env_failed` (review round 1: the
@@ -285,11 +292,25 @@ async def _run_batch(
     async def ensure_up(app: AppCtx, confirm_spend: bool, size: Any = None) -> EndpointStatus:
         return await _batch_ensure_up(app, confirm_spend, size, agent=agent)   # the caller's own yes (swarm phase 2)
 
-    out = await work_queue.run_batch(app, ensure_up=ensure_up, command=command, rows=rows,
-                                     task_walltime_s=task_walltime_s, results_dir=results_dir, session_id=session_id,
-                                     shape=shape, idempotent=idempotent, confirm_spend=confirm_spend, batch_id=batch_id,
-                                     cores=cores, memory_gb=memory_gb, gpus=gpus, concurrency=concurrency, pin=pin,
-                                     pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.consent)
+    before = _yes_at(app)
+    try:
+        out = await work_queue.run_batch(
+            app, ensure_up=ensure_up, command=command, rows=rows, task_walltime_s=task_walltime_s,
+            results_dir=results_dir, session_id=session_id, shape=shape, idempotent=idempotent,
+            confirm_spend=confirm_spend, batch_id=batch_id, cores=cores, memory_gb=memory_gb, gpus=gpus,
+            concurrency=concurrency, pin=pin, pilot=pilot, env=env, campaign_id=campaign_id, agent_id=agent.consent)
+    except Exception as exc:
+        if _yes_at(app) in (None, before):
+            raise
+        reason, notice = _failure("run_batch", exc)
+        out = BatchStatus(phase="refused", reason=reason, notice=notice)
+    if out.phase not in ("admitting", "waiting") and _yes_at(app) not in (None, before):
+        # this call's yes started the block, and the batch does not run on it
+        rt = app.shapes[DEFAULT_SHAPE]
+        stays = _block_stays_notice(rt, up=calls._standing_block(app, DEFAULT_SHAPE) == "warm",
+                                    job=calls._standing_job(rt))
+        said = (out.notice or "").replace("Nothing was recorded or started", "No row was recorded or started", 1)
+        out.notice = f"{said.rstrip('. ')}. {stays}" if said else stays
     _say_env(app, out)
     envs.mark_said(app, out.notice)   # the install warning: said once, by the answer that carries it (R2-S10)
     return out

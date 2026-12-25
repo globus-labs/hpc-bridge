@@ -3234,11 +3234,18 @@ def rows_quick(monkeypatch):
 rowed = pytest.mark.usefixtures("rows_quick")
 
 
-async def _batch(w, command="echo {x}", n=2, *, wall=30, **said):
-    """A batch of `n` rows, or a call about one (`batch_id`)."""
+async def _batch(w, command="echo {x}", n=2, *, wall=30, tool=False, **said):
+    """A batch of `n` rows, or a call about one (`batch_id`). `tool`: as an agent calls it, a failure an answer too."""
     rows = {} if "batch_id" in said else {"command": command, "rows": [{"x": str(i)} for i in range(n)],
                                           "task_walltime_s": wall}
+    if tool:
+        return await core.ToolCall(w.app, core.Agent()).run_batch(**rows, **said)
     return await core._run_batch(w.app, **rows, **said)
+
+
+def _locked(*_a, **_kw):
+    """In place of a write of the ledger: another process holds it."""
+    raise LedgerBusy("database is locked")
 
 
 async def _until(w, bid, done=lambda got: got.phase == "done", *, n=600):
@@ -3407,6 +3414,46 @@ async def test_a_batch_s_yes_brings_its_block_and_its_rows_wait_for_the_node(kin
     w.exchange.start(w, hosts=HOSTS[:1], native=_row(w)["native_id"])
     got = await _until(w, got.batch_id)
     assert [r.tail.strip() for r in got.results] == ["0", "1"] and len(_submits(w)) == 1 and not w.compute, got
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("why", ["ledger busy", "rows too long"])
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_a_refused_batch_names_the_block_its_yes_had_started(kind, why, tmp_path, monkeypatch):
+    """The yes submits the block's job before the batch is recorded: a refusal after that says the job is there."""
+    w = _shares(kind, tmp_path)
+    if why == "ledger busy":
+        assert (await _batch(w, cores=1, concurrency=2)).phase == "needs_confirmation"
+        with monkeypatch.context() as m:
+            m.setattr(Ledger, "add_batch", _locked)
+            got = await _batch(w, cores=1, concurrency=2, confirm_spend=True, tool=True)
+    else:   # a pilot's block has the session's walltime, which its rows do not fit
+        got = await _batch(w, pilot=1, wall=2 * HOUR, confirm_spend=True)
+    job = _row(w)["native_id"]
+    assert (got.phase, len(_submits(w))) == ("refused", 1) and not ledger_of(w.app).batches(), got
+    assert "Nothing was recorded or started" not in got.notice and job in got.notice, got.notice
+    assert "bills once it runs" in got.notice and "stop_endpoint" in got.notice, got.notice
+
+    # the block was there before the call: its refusal is about the batch alone
+    got = await _batch(w, cores=1, wall=2 * HOUR, confirm_spend=True)
+    assert got.phase == "refused" and "Nothing was recorded or started" in got.notice, got
+    assert job not in got.notice and len(_submits(w)) == 1, got.notice
+
+
+@pytest.mark.slow
+@rowed
+async def test_a_resume_that_fails_names_the_block_its_yes_had_started(w, monkeypatch):
+    """The batch stays paused, and the block it was to go on with is there."""
+    await _yes(w)
+    first = _row(w)["native_id"]
+    bid = (await _batch(w, cores=1)).batch_id
+    await stopping._stop_endpoint(w.app)
+    with monkeypatch.context() as m:
+        m.setattr(Ledger, "unretire", _locked)
+        got = await _batch(w, batch_id=bid, confirm_spend=True, tool=True)
+    assert got.phase == "refused" and len(_submits(w)) == 2, got
+    [job] = [j["native_id"] for j in ledger_of(w.app).jobs() if j["native_id"] != first]
+    assert job in got.notice and "bills once it runs" in got.notice and "stop_endpoint" in got.notice, got.notice
 
 
 @pytest.mark.slow
