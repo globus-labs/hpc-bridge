@@ -1,12 +1,12 @@
-"""Train C (2026-12-17): what the stewards consent's answers say.
+"""Train C (2026-12-17): what the answers on the consent to the exchange say.
 
 The maintainer's real login check of #399: authenticate() said signed in; authenticate(stewards=True, force=True),
    then Deny on Globus's page, answered with the headline "Globus login failed" and the words "job stewards stay off
    in this server"; authenticate(stewards=True) then said the consent is held and works, stewards on, with no page.
    The declined re-ask had rightly left the earlier consent in place, but the words were wrong twice:
    - a consent outcome never says the Globus LOGIN failed: it has its own headline (`LoginStatus.consent`);
-   - after a declined, lapsed or failed ask, the answer says what stands: a working consent still stored ⇒ stewards
-     stay on (`consent_stands`); none ⇒ stewards stay off, the login unaffected.
+   - after a declined, lapsed or failed ask, the answer says what stands: a working consent still stored ⇒ it holds
+     (`consent_stands`); none ⇒ what cannot run without one, the login unaffected.
    The behaviour matches the words: a declined re-ask never turns stewards off while a working consent is stored.
    Any OAuth error redirect without a code reads as a decline, so the words do not claim it was one: Globus's own
    error code is kept in the structured answer (`oauth_error`), never the headline.
@@ -87,17 +87,17 @@ async def test_a_declined_forced_re_ask_keeps_the_earlier_consent_and_says_stewa
     out = await login_gate._authenticate(w.app, stewards=True, force=True)
     assert (out.consent, out.consent_stands, out.oauth_error) == ("declined", True, "access_denied"), out
     head = _head(out)
-    assert "Globus login failed" not in head and head.startswith("stewards consent: declined"), head
-    assert "stewards on" in head, head
+    assert "Globus login failed" not in head and head.startswith("exchange consent: declined"), head
+    assert "the earlier one stands" in head, head
     notice = out.notice or ""
-    assert "earlier consent still stands, so stewards stay on" in notice, notice
+    assert "earlier consent still stands" in notice and "stewards are on" in notice, notice
     assert "stay off" not in notice and "access_denied" not in head
     # the behaviour matches: no per-server "declined" suppresses placements while a working consent is stored
     job = await _submit(w.app, command="sleep 60", envelope=CAP)
     assert _box(w, job.job.job_id)["mailbox"] is not None and "--role steward" in _script(w, job.job.job_id)
     held = await login_gate._authenticate(w.app, stewards=True)
-    assert (held.consent, held.notice) == ("held", login_gate.CONSENT_HELD), held
-    assert _head(held) == "stewards consent: held"
+    assert held.consent == "held" and "held and works" in held.notice, held
+    assert _head(held) == "exchange consent: held"
 
 
 async def test_a_declined_first_ask_says_stewards_stay_off_and_the_login_is_unaffected(
@@ -108,9 +108,9 @@ async def test_a_declined_first_ask_says_stewards_stay_off_and_the_login_is_unaf
     out = await login_gate._authenticate(w.app, stewards=True)
     assert (out.phase, out.consent, out.consent_stands, out.oauth_error) == ("failed", "declined", False,
                                                                            "access_denied"), out
-    assert _head(out) == "stewards consent: declined — stewards off", _head(out)
+    assert _head(out) == "exchange consent: declined — none held", _head(out)
     notice = out.notice or ""
-    assert notice == login_gate.CONSENT_DECLINED
+    assert notice.startswith(login_gate.DECLINED_WHY)
     assert "job stewards stay off" in notice and "Globus login is unaffected" in notice, notice
     assert "authenticate(stewards=True) asks again" in notice
     job = await _submit(w.app, command="sleep 60", envelope=CAP)
@@ -139,7 +139,7 @@ async def test_a_lapsed_re_ask_with_a_working_consent_stored_says_it_stands(
     w = _world_with_login(tmp_path, monkeypatch, consent=LoginFlow(exchange=True))
     out = await login_gate._authenticate(w.app, stewards=True, force=True)
     assert (out.consent, out.consent_stands) == ("lapsed", True), out
-    assert _head(out) == "stewards consent: link lapsed — earlier consent stands, stewards on"
+    assert _head(out) == "exchange consent: link lapsed — the earlier one stands"
     assert "stay off" not in (out.notice or "") and "still stands" in (out.notice or "")
 
 
@@ -159,11 +159,11 @@ async def test_a_consent_given_reads_as_given_never_as_a_login(tmp_path, monkeyp
     w = _world_with_login(tmp_path, monkeypatch)
     asked = await login_gate._authenticate(w.app, stewards=True)
     assert asked.phase == "needs_login" and asked.consent == "asked", asked
-    assert _head(asked) == "stewards consent: open the link it gives"
+    assert _head(asked) == "exchange consent: open the link it gives"
     auth.approve(_url_in(asked.notice or ""), "made-up-paste-code-9", identity=IDENT)
     done = await login_gate._complete_login(w.app, "made-up-paste-code-9", stewards=True)
     assert (done.phase, done.consent, done.consent_stands) == ("logged_in", "given", True), done
-    assert _head(done) == "stewards consent: given"
+    assert _head(done) == "exchange consent: given"
 
 
 def test_the_login_s_own_headlines_are_unchanged_and_its_answers_carry_no_new_field():

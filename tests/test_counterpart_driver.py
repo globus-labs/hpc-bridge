@@ -40,6 +40,7 @@ from hpc_bridge import (
     earlier,
     governance,
     login,
+    login_gate,
     meter,
     node_install,
     node_job,
@@ -523,7 +524,7 @@ async def test_without_a_consent_to_the_exchange_no_block_is_offered(w, monkeypa
     for said in ({}, {"confirm_spend": True}):
         st = await bring_up._ensure_endpoint_up(w.app, **said)
         assert st.status not in ("up", "provisioning", "needs_confirmation"), st
-        assert "hpc-bridge login" in st.notice and "nothing bills" in st.notice, st
+        assert login_gate.SIGN_IN in st.notice and "nothing bills" in st.notice, st
     assert not _submits(w) and not ledger_of(w.app).envelopes()
 
 
@@ -533,7 +534,7 @@ async def test_where_the_nodes_cannot_reach_the_exchange_no_block_is_offered(w):
     for said in ({}, {"confirm_spend": True}):
         st = await bring_up._ensure_endpoint_up(w.app, **said)
         assert (st.status, "submit_job" in st.notice, "nothing bills" in st.notice) == ("down", True, True), st
-        assert "hpc-bridge login" not in st.notice, st   # no consent would help
+        assert "authenticate(" not in st.notice, st   # no consent would help
     assert not _submits(w) and not ledger_of(w.app).envelopes()
 
 

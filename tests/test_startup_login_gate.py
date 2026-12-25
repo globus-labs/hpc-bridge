@@ -332,14 +332,15 @@ async def test_a_spend_question_needs_no_login(sdk_login, monkeypatch, route, to
 
 async def test_a_personal_routes_first_block_asks_for_the_sign_in_before_its_price(sdk_login, monkeypatch):
     """With neither a login nor the consent to the exchange, a personal route's block could not be used once it ran: no
-    price is asked, nothing starts, and the answer names the one sign-in that gives both."""
+    price is asked, nothing starts, and the answer gives the login's link, which comes before the consent's."""
     _start(monkeypatch, "ssh")
     async with server.lifespan(server.mcp) as session:
         app = session.app
         for said in ({}, {"confirm_spend": True}):
             st = await server.ensure_endpoint_up(_ToolCtx(app), shape="compute", **said)
             assert (st.status, st.block_state, st.block) == ("down", "cold", None), st
-        assert "hpc-bridge login" in st.notice and "nothing bills" in st.notice, st.notice
+            assert LINK in st.notice and "Nothing was sent or started" in st.notice, st.notice
+        assert app.exchange_flow.status() == "idle"
         assert not any(rt.spend_confirmed for rt in app.shapes.values())
     assert sdk_login == []
 

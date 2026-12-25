@@ -167,15 +167,20 @@ TELEMETRY_SAMPLE_WORDS = (
     "cgroup cannot be read. Numbers only: no path, user name, process name or command.")
 
 
-# What the one ask for the stewards' exchange consent says (login_gate.ask_exchange_consent, and authenticate with
-# stewards=True; vault `Planned/Stewards.md` §8, B since 2026-12-17). The consent is optional: hpc-bridge's own login
-# never asks it (login.required_scopes), so declining it, or never answering, stores nothing and changes nothing else —
-# the work placed meanwhile has no steward (stewards.NO_CONSENT). The way to give it later is EXCHANGE_CONSENT_LATER.
+# Why the exchange's consent is asked (login_gate; vault `Planned/Stewards.md` §8, B since 2026-12-17). It is apart from
+# hpc-bridge's own login, which never asks it (login.required_scopes): declined, or never answered, it stores nothing.
+# On a facility endpoint only the job stewards use the exchange, so there it is optional (EXCHANGE_CONSENT_WHY).
+# Everywhere else hpc-bridge's compute blocks and campaigns take their commands through it (COMPUTE_CONSENT_WHY). How to
+# give it later: EXCHANGE_CONSENT_LATER.
 EXCHANGE_CONSENT_WHY = (
     "job stewards, on by default, report through the Academy exchange, which needs one more Globus consent — "
     "optional: docs/user/stewards.md says what they send. Declining or ignoring it changes nothing else: hpc-bridge "
     "works without stewards in this server, and work it places meanwhile has none")
-EXCHANGE_CONSENT_LATER = "To turn stewards on later, call authenticate(stewards=True)."
+COMPUTE_CONSENT_WHY = (
+    "compute blocks and campaigns on an endpoint hpc-bridge set up take their commands through the Academy exchange, "
+    "and job stewards report through it, which needs one more Globus consent: docs/user/login.md says what it covers. "
+    "Login commands and submit_job work without it")
+EXCHANGE_CONSENT_LATER = "To give it later, call authenticate(stewards=True)."
 
 def _test_number(name: str) -> float | None:
     """A TEST-ONLY knob's positive number, or None (unset, empty, or not a positive number)."""

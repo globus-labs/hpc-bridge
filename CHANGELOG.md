@@ -14,9 +14,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **Upgrade hpc-bridge on every computer that shares an endpoint.** An endpoint this version configures serves the login
   node only, with no compute template, so an older version's compute commands would run on the login node.
 - **Compute on a facility you reach over SSH now needs your consent to the Academy exchange**, and compute nodes that
-  can reach `exchange.academy-agents.org`. hpc-bridge asks in your browser the first time (or
-  `authenticate(stewards=True)`). With `HPC_BRIDGE_STEWARDS=0` nothing asks: give the consent once with stewards on.
-  Login-node commands, `submit_job` and facility-run endpoints do not need it.
+  can reach `exchange.academy-agents.org`. The first call that needs a block asks for it in your browser and waits for
+  you, with stewards on or off; nothing is submitted before you approve. Login-node commands, `submit_job` and
+  facility-run endpoints do not need it.
 - **If your state directory is on a network filesystem** (a shared home on a login node: NFS, Lustre, GPFS), set
   `HPC_BRIDGE_STATE_DIR` to a local directory. Without that, no block is started there now (before, one ran uncounted).
 

@@ -35,9 +35,8 @@ One more consent page, for the **Academy exchange**, is asked separately, the fi
   Declining it, or ignoring it, leaves your login as it was. On a facility-run endpoint, hpc-bridge then works as
   before, without stewards.
 
-Ask the agent to ask again with `authenticate(stewards=True)`. With `HPC_BRIDGE_STEWARDS=0` hpc-bridge never asks for
-it, so for compute on your own endpoint give it once with stewards on, and turn them off afterwards. hpc-bridge does
-not ask for file transfer, search, or any other Globus service.
+Ask the agent to ask again with `authenticate(stewards=True)`. With `HPC_BRIDGE_STEWARDS=0` it is asked only for
+compute on your own endpoint. hpc-bridge does not ask for file transfer, search, or any other Globus service.
 
 ## Paste mode
 
