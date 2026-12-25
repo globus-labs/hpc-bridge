@@ -1160,13 +1160,13 @@ async def test_an_envelopes_abort_aborts_its_facility_pool_through_its_stewards_
 async def test_a_facility_pools_placement_needs_a_landed_lay_down(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     uec = _compute(app)
-    got = await stewards.prepare_pool(app, uec, walltime_s=600, facility=True)
+    got = await stewards.prepare_pool(app, uec, walltime_s=600)
     assert got is not None and got.placement == stewards.Placement(None, "installing") and hub.box_kinds == {}
     stewards.local(app).landed[app.state.endpoint_id] = (time.time() + 96 * 3600, "ready")
-    got = await stewards.prepare_pool(app, uec, walltime_s=600, facility=True)
+    got = await stewards.prepare_pool(app, uec, walltime_s=600)
     assert got is not None and got.placement.mailbox and hub.box_kinds[got.placement.mailbox] == "campaign"
     stewards.local(app).landed[app.state.endpoint_id] = (time.time() + 600, "ready")   # it would not cover the pool
-    got = await stewards.prepare_pool(app, uec, walltime_s=600, facility=True)
+    got = await stewards.prepare_pool(app, uec, walltime_s=600)
     assert got is not None and got.placement.why_none == "installing"
 
 

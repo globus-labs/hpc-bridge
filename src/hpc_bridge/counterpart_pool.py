@@ -33,7 +33,7 @@ import concurrent.futures
 import math
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal, cast
 
@@ -81,7 +81,6 @@ from .pool_backend import (
     Room,
     RowRef,
     Sent,
-    Verdict,
     Wait,
 )
 
@@ -590,15 +589,12 @@ class CounterpartPoolBackend(PoolBackend):
         return Recovered({k: Answer(key=k, unstarted=[int(t["idx"]) for t in rows])
                           for k, rows in self._not_here(led, q.id).items()}, complete=True)
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
         if rec["facility"] == facility_key(app):
             led = ledger_of(app)
             self._adopt(led, str(rec["id"]))
             tasks = self._rounds(app, rec) + self._chores(app, led, rec)
             await self._join(tasks, WAIT_S)
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     def _chores(self, app: AppCtx, led: Ledger, rec: Record) -> list[asyncio.Task[None] | None]:
         """What the pool's blocks need done now, beside their chunks."""

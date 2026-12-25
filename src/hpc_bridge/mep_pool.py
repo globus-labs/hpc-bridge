@@ -22,7 +22,7 @@ import json
 import math
 import shlex
 import sys
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -49,7 +49,6 @@ from .pool_backend import (
     RowRef,
     Sent,
     SliceFacts,
-    Verdict,
     Wait,
 )
 from .pool_terms import (
@@ -652,11 +651,8 @@ class MepPool(PoolBackend):
 
     # ---- the slice between its rows ----
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
         await self._read_stewards(app, rec)
-        none: tuple[Verdict, ...] = ()   # what they say settles no row
-        for verdict in none:
-            yield verdict
 
     async def _read_stewards(self, app: AppCtx, rec: Record) -> None:
         """The campaign's stewards' mailbox, read by its own server at most every STEWARD_READ_EVERY_S, within

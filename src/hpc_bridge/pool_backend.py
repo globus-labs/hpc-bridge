@@ -14,9 +14,9 @@ one no answer came for, and how the slice ends. There are two sizes of backend:
 How it works:
 
 - **The backend answers, the queue acts.** `room` returns `Room`, `Wait` or `Pause`; `read` and `recover` return
-  `Answer`s; `look` returns `Verdict`s. A backend may write what it learns of its own slice (a block's workers, its
-  measure, its steward's words), never a row's state and never a batch's or a campaign's. So no backend imports the
-  queue, and `hpc_bridge.backends` alone chooses one.
+  `Answer`s. A backend may write what it learns of its own slice (a block's workers, its measure, its steward's
+  words), never a row's state and never a batch's or a campaign's. So no backend imports the queue, and
+  `hpc_bridge.backends` alone chooses one.
 - **`send` only enqueues.** It is called under `app.lock`, so no stop can come between a row's reservation and its send.
   A backend that must wait on a network hands the task to a sender of its own and returns a `Handle` at once.
 - **A task is found again by its `key`**, which its output or its result file names, after a restart that lost its
@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol
 
@@ -73,13 +73,15 @@ class Handle(Protocol):
 @dataclass
 class Sent:
     """One task out: its rows, its handle, and what its backend keeps of it (`note`: the block it went out on, …).
-    `noted`: the service's id for it is on the record."""
+    `noted`: the service's id for it is on the record. `own_job`: its block is a scheduler job of hpc-bridge's own, so
+    the scheduler's word on that job says what became of it, never the clock."""
 
     key: str
     rows: tuple[RowRef, ...]
     handle: Handle
     note: Any = None
     noted: bool = False
+    own_job: bool = False
 
 
 @dataclass
@@ -183,42 +185,27 @@ class Recovered:
     id for it; its rows are the ones its `key` or its reports name.
     `failed`: failures of such tasks, which name no row. `pending`: one of them has not answered, so absence proves
     nothing yet. `complete`: every task the service could know of was accounted for, so a row still without one was
-    never sent as far as the record can tell. `read_all`: the service answered everything it was asked; after a read
-    that failed, a task without an answer may have one there."""
+    never sent as far as the record can tell."""
 
     answers: dict[str, Answer] = field(default_factory=dict)
     strays: list[tuple[str, Answer]] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     pending: bool = False
     complete: bool = False
-    read_all: bool = False
-
-
-@dataclass(frozen=True)
-class Verdict:
-    """The slice's own evidence about rows out (the scheduler says their block ended): settled `lost`, or sent again
-    where the batch is idempotent. `unheld`: rows whose send was never confirmed, on a block that ended: whether they
-    ran stays unknown, so they keep their state, and hold a stop no longer. `pause`: what it means for admission."""
-
-    rows: tuple[RowRef, ...]
-    why: str
-    pause: Pause | None = None
-    unheld: bool = False
 
 
 @dataclass(frozen=True)
 class SliceFacts:
     """What this process knows of the slice now, for the answers. `job`: the block rows run on; `workers`: that block's;
     `left_s`: its walltime left; `seen_at`: the first evidence that a block started; `groups`: the task groups its
-    sends went out in; `watching`: a block that ended may still start another for a task that was out on it, or rows it
-    left wait for a read of their results, so the pass goes on; `unread`: those rows, which are on no live block."""
+    sends went out in; `unread`: rows whose block ended and whose results are still being read from the files it left:
+    they are on no live block, and the queue's passes go on for them."""
 
     job: str | None = None
     workers: int | None = None
     left_s: float | None = None
     seen_at: float | None = None
     groups: tuple[str, ...] = ()
-    watching: bool = False
     unread: frozenset[RowRef] = frozenset()
 
 
@@ -342,6 +329,13 @@ class RowBackend(Protocol):
 
     name: ClassVar[str]
 
+    @property
+    def own_jobs(self) -> bool:
+        """Whether the blocks it sends to are scheduler jobs of hpc-bridge's own, whose end the scheduler tells. False:
+        a Globus Compute endpoint starts them, so only the clock says that a row is lost, and one sent by a server that
+        is gone can still be delivered late and run."""
+        ...
+
     # -- admission (sync, under app.lock) --
     def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
         """What may go out now, of the batch or campaign `rec`: the slice is up, confirmed and not retired, has
@@ -389,13 +383,10 @@ class RowBackend(Protocol):
         reads. None: it had nothing to look with, and asked nothing."""
         ...
 
-    def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
-        """The slice's own evidence about what is out, and its housekeeping, at its own pace: what the scheduler says of
-        a block that ended, its stewards' mailbox. Each verdict comes as soon as it is known, and the queue settles it
-        before it asks for the next: what the slice did just before it (its work kept counted) and the settlement have
-        no await between them, so no call of the user's sees one without the other. Never called where the caller's
-        time is short."""
-        ...
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
+        """The slice's housekeeping, at its own pace: its stewards' mailbox, its blocks' chores, a block's end seen.
+        What became of a row is an answer's to say, never this. Never called where the caller's time is short."""
+        return
 
     async def next_block(self, app: AppCtx, q: Queue, rec: Record) -> NextBlock | None:
         """Ask for the block the user already said yes to (`Queue.next_block`), once the one in front can take no more
@@ -449,14 +440,12 @@ class RowBackend(Protocol):
 class PoolBackend(RowBackend, Protocol):
     """A slice of blocks of a campaign's own, from its terms to its end."""
 
-    # whether its blocks are scheduler jobs of hpc-bridge's own, each a row of the ledger. True: a login channel of the
-    # facility reads, meters and cancels them, so an empty, quiet listing proves the pool is gone; its campaign is of
-    # its facility, not of the endpoint it was opened on (a teardown asks whether to end it or let it finish), and what
-    # it spent is the sum of its blocks' (`governance.campaign_spend`, `close_by_blocks`). False (a facility endpoint
-    # starts them, and nothing here reads its scheduler): the campaign ends with that endpoint, is `draining` until its
-    # deadline, never `down`, and is charged its whole worst case when it closes. Recorded with the campaign as it
-    # opens (`Ledger.add_campaign`'s `untied`)
-    own_jobs: ClassVar[bool]
+    # What `own_jobs` means for a pool. True: each block is a row of the ledger, and a login channel of the facility
+    # reads, meters and cancels it, so an empty, quiet listing proves the pool is gone; its campaign is of its
+    # facility, not of the endpoint it was opened on (a teardown asks whether to end it or let it finish), and what it
+    # spent is the sum of its blocks' (`governance.campaign_spend`, `close_by_blocks`). False: the campaign ends with
+    # the facility's endpoint, is `draining` until its deadline, never `down`, and is charged its whole worst case when
+    # it closes. Recorded with the campaign as it opens (`Ledger.add_campaign`'s `untied`)
     starter: ClassVar[str]   # what starts its blocks, as the answers name it
     # how long after the last send a task may still be on its way to the slice, and start a block there again: an abort
     # is `down` only past it. 0: a task is there once `send` returned

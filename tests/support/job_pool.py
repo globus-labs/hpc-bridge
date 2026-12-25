@@ -8,7 +8,6 @@ from __future__ import annotations
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -27,7 +26,6 @@ from hpc_bridge.pool_backend import (
     Recovered,
     Room,
     Sent,
-    Verdict,
     Wait,
 )
 
@@ -177,11 +175,6 @@ class JobPool(PoolBackend):
             return Recovered({key: self.read(app, q, None, files[key]) for key in known.values() if key in files})
         strays = [key for key in self.site.given if key not in recorded()]
         return Recovered(strays=[(key, self.read(app, q, None, files[key])) for key in strays if key in files])
-
-    async def look(self, app, q, rec) -> AsyncIterator[Verdict]:
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     async def ready(self, app, q, rec):
         return None
