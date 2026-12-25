@@ -547,11 +547,12 @@ async def test_a_loop_whose_queue_has_another_ends(monkeypatch):
 
 # ---- one queue a record: a resume, and what else is under way --------------------------------------------------------
 
-def _held_at(monkeypatch, name: str) -> tuple[asyncio.Event, asyncio.Event]:
-    """The first call of the queue's step `name` waits: (it is there, let it go on)."""
+def _held_at(monkeypatch, name: str, owner=None) -> tuple[asyncio.Event, asyncio.Event]:
+    """The first call of the queue's step `name` (or of `owner`'s) waits: (it is there, let it go on)."""
     from hpc_bridge import work_queue
 
-    real, there, on = getattr(work_queue, name), asyncio.Event(), asyncio.Event()
+    owner = owner or work_queue
+    real, there, on = getattr(owner, name), asyncio.Event(), asyncio.Event()
 
     async def held(*args):
         if not there.is_set():
@@ -559,7 +560,7 @@ def _held_at(monkeypatch, name: str) -> tuple[asyncio.Event, asyncio.Event]:
             await on.wait()
         return await real(*args)
 
-    monkeypatch.setattr(work_queue, name, held)
+    monkeypatch.setattr(owner, name, held)
     return there, on
 
 
@@ -613,11 +614,11 @@ async def test_an_abort_beside_a_resume_is_not_undone_by_it(own, jobs, monkeypat
         await app.reconciler.close()
 
 
-@pytest.mark.parametrize("step", ["_pull", "_look"])
+@pytest.mark.parametrize("step", ["_pull", "look"])
 async def test_a_pass_under_way_does_not_pause_a_batch_resumed_on_another_block(monkeypatch, step):
     """A `status` is inside its pass, waiting on a service, when the user's yes resumes the batch on a new block. What
     that pass does next is of the batch as it runs now: it never takes the block before for the one that went."""
-    from hpc_bridge import server, warmth, work_queue
+    from hpc_bridge import server, session_block, warmth, work_queue
 
     app, rt, _runner = await _batch_app(workers=3)
     out = await _start(app, n=6)
@@ -625,7 +626,7 @@ async def test_a_pass_under_way_does_not_pause_a_batch_resumed_on_another_block(
     await work_queue.tick(app, out.batch_id)
     q = app.batches[out.batch_id]
     assert app.ledger.batch(out.batch_id)["state"] == "needs_confirmation"
-    there, on = _held_at(monkeypatch, step)
+    there, on = _held_at(monkeypatch, step, session_block.SessionBlock if step == "look" else None)
     status = asyncio.create_task(server._status(app, out.batch_id))
     await asyncio.wait_for(there.wait(), 5)
     app.shapes.pop("compute")                                             # (a switch: the yes is for another runtime)
@@ -636,34 +637,6 @@ async def test_a_pass_under_way_does_not_pause_a_batch_resumed_on_another_block(
     b = app.ledger.batch(out.batch_id)
     assert b["state"] == "admitting" and b["pause_reason"] is None, b["pause_reason"]
     assert app.batches[out.batch_id] is q and q.backend.rt is app.shapes["compute"] is not rt
-
-
-async def test_evidence_about_the_block_before_does_not_pause_a_resumed_batch(monkeypatch):
-    """The scheduler's word that the old block ended comes once the batch runs on the next: its rows are settled on it,
-    and the batch goes on."""
-    from hpc_bridge import server, warmth, work_queue
-    from hpc_bridge.pool_backend import Pause, RowRef, Verdict
-
-    app, rt, _runner = await _batch_app(workers=3)
-    out = await _start(app, n=6)
-    warmth._mark_reaped(app, rt, "its job was cancelled", None)
-    await work_queue.tick(app, out.batch_id)
-    there, on = asyncio.Event(), asyncio.Event()
-
-    async def look(app_, q_, rec):
-        there.set()
-        await on.wait()
-        yield Verdict((RowRef(out.batch_id, 0, 1),), "its job ended", pause=Pause("the block was reaped"))
-
-    monkeypatch.setattr(app.batches[out.batch_id].backend, "look", look)
-    status = asyncio.create_task(server._status(app, out.batch_id))
-    await asyncio.wait_for(there.wait(), 5)
-    app.shapes.pop("compute")
-    await server._run_batch(app, batch_id=out.batch_id, confirm_spend=True)
-    on.set()
-    await asyncio.wait_for(status, 10)
-    assert app.ledger.task(out.batch_id, 0)["state"] == "lost"
-    assert app.ledger.batch(out.batch_id)["state"] == "admitting"
 
 
 async def test_a_pass_of_a_queue_that_is_no_longer_the_one_here_sends_nothing(monkeypatch):
@@ -1510,19 +1483,6 @@ async def test_only_a_try_that_started_and_died_is_counted(world, said, tries, l
     work_queue._settle(world.app, q, key, Answer(**said), sent)
     row = world.app.ledger.task(b.batch_id, sent.rows[0].idx)
     assert (row["state"], row["lost_tries"], row["last_try"]) == ("backlog", tries, last), row
-
-
-@pytest.mark.parametrize(("unheld", "tries"), [(False, 1), (True, 0)])
-async def test_a_block_that_ended_with_a_row_counts_for_it_and_one_that_never_had_it_does_not(unheld, tries):
-    from hpc_bridge import work_queue
-    from hpc_bridge.pool_backend import RowRef, Verdict
-
-    app, _rt, _runner = await _batch_app(workers=4)
-    bid = (await _start(app, n=2, idempotent=True)).batch_id
-    work_queue._settle_verdict(app, app.batches[bid], Verdict(rows=(RowRef(bid, 0, 1),), why="its block ended",
-                                                              unheld=unheld))
-    row = app.ledger.task(bid, 0)
-    assert (row["state"], row["lost_tries"]) == ("in_flight" if unheld else "backlog", tries), row
 
 
 @pytest.mark.parametrize(("outlived", "starts"), [(False, 4), (True, 3)])

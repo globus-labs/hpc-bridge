@@ -1366,15 +1366,15 @@ class Ledger:
         - `in_flight`: while the server that SENT it runs (it settles or presumes it; a row recorded before its sender
           was: its batch's lease holder); a gone server's only until task_walltime_s + `margin_s` past its admission
           (`HOLD_MARGIN_S`: the wrapper's own end, and delivery) — also once another server took the batch over;
-        - `submit_unknown`: until EVIDENCE says its task can no longer run (`unheld`, `SessionBlock.look`), or
-          reconciliation settles it — whatever its batch's state or server (review round 2: a failed POST may have
-          queued it, and on a MEP the next submit with that config delivers it). Never silently: a batch it holds is
+        - `submit_unknown`: until its copy's result came back (`unheld`), or reconciliation settles it — whatever its
+          batch's state or server (review round 2: a failed POST may have queued it, and on a MEP the next submit with
+          that config delivers it). Never silently: a batch it holds is
           told which batch holds it (`Reserved.holders`);
         - `presumed_lost`: only while the server that sent it runs and it was sent to the block in front (`block_job`).
         `out`, its rows in flight or of unknown fate on the block: the fairness order, the same whoever reads it.
         One scan, on the partial index `task_holding_by_uec` (a row from before `sent_uec` was set at admission is
-        read by its batch's config). `by_sender` False (a facility endpoint): a row's slot follows its batch's lease
-        holder, as before sent_* was recorded — a gone server's row there can still be delivered late and run."""
+        read by its batch's config). `by_sender` False (a Globus Compute endpoint): a row's slot follows its batch's
+        lease holder, as before sent_* was recorded — a gone server's row there can still be delivered late and run."""
         holds, out, _use = self._on_block_use(c, endpoint_id, uec_hash, block_job, at, margin_s, owner, seen,
                                               by_sender=by_sender)
         return holds, out
@@ -1389,7 +1389,7 @@ class Ledger:
         # before that was recorded — its batch's lease holder. Never the holder that took the lease over: a dead
         # server's row past its walltime cannot still hold a worker, whoever collects the batch now (live 2026-11-06,
         # batch_restart_resume: the resume took the killed server's block over, Globus answered every REST pull with a
-        # 500, and its three ended rows held the block's whole window until it idled out). On a facility endpoint
+        # 500, and its three ended rows held the block's whole window until it idled out). On a Globus Compute endpoint
         # (`by_sender` False) the lease holder's, as before: a late delivery there can still run (review round 2)
         who = ("case when t.sent_pid is null then o.owner_host else t.sent_host end as owner_host, "
                "case when t.sent_pid is null then o.owner_pid else t.sent_pid end as owner_pid, "
@@ -1443,8 +1443,8 @@ class Ledger:
         (in flight or presumed lost) past task_walltime_s + `margin_s` since its admission: the wrapper's own end, so
         it holds no worker any more, whoever holds the lease now (the restart block review, item 6: the killed
         server's three rows, uncollectable through a Globus outage, held the resumed batch's whole window). A submit
-        of unknown fate always holds; a row recorded before its sender was, too; and on a facility endpoint
-        (`by_sender` False) every row out."""
+        of unknown fate always holds; a row recorded before its sender was, too; and on a Globus Compute
+        endpoint (`by_sender` False) every row out."""
         hold = ",".join("?" * len(HOLDING))
         tw = c.execute("select task_walltime_s from batch where id = ?", (bid,)).fetchone()
         bound = float((tw[0] if tw is not None else 0.0) or 0.0) + margin_s
@@ -1585,8 +1585,8 @@ class Ledger:
         a backlog and room of its own), a slot goes first to the batch with fewer rows in flight or of unknown fate on
         the block, then the one that admitted less recently, then the lower id: one order whoever reads it, so two
         waiters never defer to each other. The answer carries the other batches holding the block (`holders`).
-        `by_sender` False — a facility endpoint, where a dead server's row can still be delivered late and run: every
-        row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
+        `by_sender` False — a Globus Compute endpoint, where a dead server's row can still be delivered late and run:
+        every row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
         The holders' liveness is read before the transaction (`_liveness`: never `ps` inside the write lock)."""
         at = time.time() if now is None else now
         seen = self._liveness(batch_id, owner, uec_hash=uec_hash, at=at, block_job=block_job, margin_s=margin_s,

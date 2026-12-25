@@ -17,7 +17,7 @@ from hpc_bridge.ledger import LedgerBusy
 from hpc_bridge.pool_backend import Pause, Queue, Room, RowRef, Wait
 from hpc_bridge.session_block import SessionBlock
 from tests.support.runners import _Res
-from tests.test_batch_phase1 import _batch_app, _login_fake, _login_through, _ok_report, _start
+from tests.test_batch_phase1 import _batch_app, _ok_report, _start
 
 SRC = Path(session_block.__file__).parent
 
@@ -182,33 +182,6 @@ async def test_a_failure_of_the_channel_here_is_no_answer_and_a_lost_worker_is_e
     assert other is not None and not other.lost and block.runner is runner
     assert block.failure(RuntimeError("SDK thread quit unexpectedly.")) is None
     assert block.runner is None and block.old_runners == [runner]               # what is out on it may still answer
-
-
-async def test_no_call_sees_a_lost_row_whose_task_is_not_kept_as_evidence(monkeypatch):
-    """The scheduler says the block ended. A task on it still counts at the service, so a stop has to wait for it
-    (`AppCtx.sent_checks`): between keeping it and settling its row nothing is awaited, so whatever else runs in this
-    process sees both or neither."""
-    from hpc_bridge import work_queue
-
-    _login_through(monkeypatch, _login_fake([]))
-    app, _rt, _runner, q, _block = await _up()
-    led = ledger_session.ledger_of(app)
-    led._con.execute("update task set admitted_at = admitted_at - 600 where batch_id = ?", (q.id,))
-    seen: list[tuple[int, int]] = []
-
-    async def anyone_else():
-        while True:
-            seen.append((led.counts(q.id)["lost"], len(app.sent_checks.get("fake-eid", []))))
-            await asyncio.sleep(0)
-
-    other = asyncio.create_task(anyone_else())
-    try:
-        await work_queue.tick(app, q.id)
-        await asyncio.sleep(0)
-    finally:
-        other.cancel()
-    assert seen[-1] == (2, 2), seen[-1]
-    assert set(seen) <= {(0, 0), (2, 2)}, set(seen)
 
 
 # ---- its end ---------------------------------------------------------------------------------------------------------

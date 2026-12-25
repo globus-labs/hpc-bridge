@@ -122,7 +122,6 @@ from .pool_backend import (
     RowRef,
     Sent,
     SliceFacts,
-    Verdict,
     Wait,
     uec_hash,
 )
@@ -296,11 +295,6 @@ def _row_key(index: int, attempt: int) -> str:
 def _key_of(t: dict[str, Any]) -> str:
     """`Queue.sent`'s key for the task a row of the ledger went out in: its chunk, else its own."""
     return str(t["chunk"]) if t.get("chunk") else _row_key(int(t["idx"]), int(t["attempt"]))
-
-
-def _out(q: Queue) -> set[tuple[int, int]]:
-    """The rows' attempts this process holds a handle for."""
-    return {(r.idx, r.attempt) for sent in q.sent.values() for r in sent.rows}
 
 
 def _owner_row(camp: dict[str, Any]) -> Owner:
@@ -1861,7 +1855,7 @@ async def _resume_now(app: AppCtx, camp: dict[str, Any], terms: CampaignTerms | 
 TICK_S = 2.0
 IDLE_TICK_S = 10.0
 REST_EVERY_S = 10.0                    # after a restart: how often in-flight rows are pulled by REST
-PRESUMED_WATCH_S = 24 * 3600.0         # SSH: how long past its walltime a presumed-lost row alone keeps the loop going
+PRESUMED_WATCH_S = 24 * 3600.0         # how long past its walltime a row presumed lost on a job of ours keeps the loop
 CALL_BUDGET_S = 100.0                  # one status / cancel call's passes, past its wait_s (under every client timeout)
 LOCK_WAIT_S = 10.0   # the most a tool call waits for the loop's pass to finish before answering from the ledger
 
@@ -1944,21 +1938,20 @@ def _rest_s(app: AppCtx, qid: str) -> float | None:
 
 
 def _still_settling(app: AppCtx, q: Queue) -> bool:
-    """Something of the batch may still settle without this process's futures — a row in flight it did not send (a
-    restart), a submit of unknown fate, on SSH a row presumed lost, whose block's end the scheduler tells — or its slice
-    still watches a block that went: the loop keeps going. A row presumed lost keeps it going for PRESUMED_WATCH_S at
-    most: the scheduler may never say what became of its block."""
-    if q.backend.facts().watching:
+    """Something of the batch may still settle without this process's futures: a row in flight it did not send (a
+    restart), a submit of unknown fate, a row presumed lost on a job of hpc-bridge's own (the scheduler tells its end),
+    or one whose results are still being read: the loop keeps going. A row presumed lost keeps it going for
+    PRESUMED_WATCH_S at most: the scheduler may never say what became of its block."""
+    if q.backend.facts().unread:
         return True
     try:
         led = _led(app)
         c = led.counts(q.id)
-        holding = bool(facility_caps(app).personal_route and led.unknown_holding(q.id))
-        presumed = led.tasks(q.id, states=("presumed_lost",)) if facility_caps(app).can_meter_scheduler else []
+        presumed = led.tasks(q.id, states=("presumed_lost",)) if q.backend.own_jobs else []
         since = _now() - PRESUMED_WATCH_S - float(led.batch(q.id)["task_walltime_s"])
     except LedgerError:
         return False
-    return (bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
+    return (bool(c.get("in_flight", 0) + c.get("submit_unknown", 0))
             or any(float(t["admitted_at"] or 0) > since for t in presumed))
 
 
@@ -2028,9 +2021,7 @@ async def _pass(app: AppCtx, q: Queue, deadline: float | None) -> None:
     if not campaign:
         _presume(app, q)
     if _has_time(deadline, 40):
-        await _look(app, q)
-        if not campaign and _ours(app, q):
-            _collect(app, q)   # what came back while the scheduler was asked, whose rows its word left alone
+        await q.backend.look(app, q, _record(app, q))
     if deadline is None:
         await _make_ready(app, q)
     if _may_admit(app, q, _record(app, q)):
@@ -2169,10 +2160,10 @@ def _fill_batch(app: AppCtx, q: Queue, b: dict[str, Any], room: Room) -> int:
     bid = q.id
     facts = q.backend.facts()
     try:
-        # on a facility endpoint a gone server's row can still be delivered late and run: it holds its slot there
+        # on a Globus Compute endpoint a gone server's row can still be delivered late and run: it holds its slot there
         rows = led.reserve(bid, ledger_session.owner_of(app), room.window, uec_hash=q.backend.config_hash(),
                            now=_now(), block_job=facts.job, margin_s=HOLD_MARGIN_S,
-                           by_sender=facility_caps(app).personal_route)
+                           by_sender=q.backend.own_jobs)
     except RetiredConfig as exc:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
@@ -2997,25 +2988,24 @@ def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
 
 def _presume(app: AppCtx, q: Queue) -> None:
     """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried on
-    that, it only unblocks a stop or a cancel; a later result still wins, and the scheduler's word that its block
-    ended still settles it (`_look`). On a MEP every row out (no evidence channel exists there); on SSH only a row this
-    process holds no future for (a dead server sent it: its evidence may never come). Never a submit of unknown fate:
-    its task may be queued where no clock of ours can see it (`Verdict.unheld`). The block evidence is this process's,
-    else the ledger's (a block seen before the restart: any admission needed one).
+    that, it only unblocks a stop or a cancel; a later result still wins. Every row out on a block that a Globus Compute
+    endpoint started, where nothing else tells; on a block that is a job of hpc-bridge's own only a row this process
+    holds no handle for (a dead server sent it), since the scheduler tells of the others (`Sent.own_job`). Never a
+    submit of unknown fate: its task may be queued where no clock of ours can see it. The block evidence is this
+    process's, else the ledger's (a block seen before the restart: any admission needed one).
 
-    Its slot (Ledger.reserve): on SSH it follows the server that SENT it — held while that sender runs and the row was
-    sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its admission, holds
-    nothing (its wrapper has ended), whoever holds the lease now. On a facility endpoint it holds its slot for the
-    batch's own window whoever sent it, as before the sender was recorded: a late delivery there can still run."""
+    Its slot (Ledger.reserve): on a job of our own it follows the server that SENT it — held while that sender runs and
+    the row was sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its
+    admission, holds nothing (its wrapper has ended), whoever holds the lease now. On a Globus Compute endpoint it holds
+    its slot for the batch's own window whoever sent it: a late delivery there can still run."""
     led = _led(app)
     wall = float(led.batch(q.id)["task_walltime_s"])
     seen = q.backend.facts().seen_at
-    held = _out(q)
-    ssh = facility_caps(app).can_meter_scheduler
+    told = {(r.idx, r.attempt) for sent in q.sent.values() if sent.own_job for r in sent.rows}
     any_seen = bool(json.loads(led.batch(q.id).get("blocks_seen") or "[]"))
     for t in led.tasks(q.id, states=("in_flight",)):
         key = (int(t["idx"]), int(t["attempt"]))
-        if ssh and key in held:
+        if key in told:
             continue
         if not t.get("admitted_at"):
             continue
@@ -3026,34 +3016,6 @@ def _presume(app: AppCtx, q: Queue) -> None:
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
                                                           "was seen; it keeps its slot and is not retried on that")
             ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
-
-
-async def _look(app: AppCtx, q: Queue) -> None:
-    """What the slice's own evidence says of the rows out, each verdict settled as it comes. What it means for admission
-    is of the block that was asked: nothing to a batch that a resume has put on another meanwhile."""
-    asked = q.backend
-    async for v in asked.look(app, q, _record(app, q)):
-        _settle_verdict(app, q, v if q.backend is asked and _ours(app, q) else dataclasses.replace(v, pause=None))
-
-
-def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
-    """Rows with no result that never will have one: sent again where the batch is idempotent and not aborted, else
-    lost. Rows of unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
-    led = _led(app)
-    b = led.batch(q.id)
-    again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
-    for row in v.rows:
-        if v.unheld:
-            state = str((led.task(q.id, row.idx) or {}).get("state") or "submit_unknown")
-            led.settle(q.id, row.idx, row.attempt, state, unheld=v.why)
-            ledger_session.event(q.id, "batch.unheld", row.idx, row.attempt, state, reason=v.why)
-            continue
-        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if again else None,
-                   died=True, reason=v.why)
-        for sent in [x for x in q.sent.values() if row in x.rows]:
-            _drop(app, q, sent)
-    if v.pause is not None and led.batch(q.id)["state"] in PAUSABLE_STATES:
-        pause(app, q.id, v.pause.why)
 
 
 # ---- status ----------------------------------------------------------------------------------------------------------
@@ -3172,7 +3134,7 @@ def _only_reads_left(app: AppCtx, q: Queue | None, c: dict[str, int]) -> str | N
     if any((q.id, int(t["idx"]), int(t["attempt"])) not in unread for t in _holding(_led(app), q)):
         return None
     return ("no row is left to send, so it needs no new block now: the block its last rows ran on ended, and their "
-            f"results are being looked for at the service (status('{q.id}', wait_s=60) waits for them)")
+            f"results are being read from the files it left (status('{q.id}', wait_s=60) waits for them)")
 
 
 def _failed_words(bid: str, c: dict[str, int], detail: str) -> str:
@@ -3218,9 +3180,9 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
             parts.append(f"{c[k]} {k.replace('_', ' ')}")
     text = "; ".join(parts) + "."
     if (c.get("presumed_lost") and c.get("backlog") and state not in ("done", "cancelled")
-            and facility_caps(app).facility_endpoint):
-        # by design (Ledger.reserve's by_sender): a facility endpoint can still deliver it late, and then it runs
-        text += (" On a facility endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
+            and q is not None and not q.backend.own_jobs):
+        # by design (Ledger.reserve's by_sender): a Globus Compute endpoint can still deliver it late, and then it runs
+        text += (" On this endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
                  "the wait.")
     rec = env_mod.record_of(b)
