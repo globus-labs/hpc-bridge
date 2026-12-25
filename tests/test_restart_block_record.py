@@ -364,7 +364,7 @@ async def test_3_a_cold_stop_reaches_every_recorded_endpoint_and_is_down_only_wh
     _s, still = await _session_1(monkeypatch, fac)
     fac.eid = EID
     _s, waits = await _session_1(monkeypatch, fac, queued=True)
-    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 0.2)
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 3.0)     # (long enough for each cancel's own answer)
     fac.world.sched.knob(cancel_lag=99)                          # the scheduler still lists the running one
     st = await _stop_endpoint(_server(monkeypatch, fac, bound=False))
     assert st.status == "draining" and st.spend_stopped is not True, st
