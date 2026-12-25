@@ -85,6 +85,7 @@ from .ledger import (
     LedgerError,
     NotLeaseHolder,
     Owner,
+    Reserved,
     RetiredConfig,
 )
 from .models import (
@@ -1034,6 +1035,7 @@ async def _run_in_campaign(app: AppCtx, cid: str, *, command: Any, rows: Any, ta
     out.notice = (f"{bid}: {len(rows)} row(s) accepted into {cid}; {admitted} task(s) sent now, at most {out.capacity} "
                   f"out at once ({out.chunk} row(s) a task; the window grows as its blocks report their workers). "
                   f"Results land in {row_engine.batch_dir(rd, bid)}. Follow it with status('{bid}', wait_s=60).") + (
+                      f" {out.reason}" if out.phase == "waiting" and out.reason else "") + (
                       f" The batch's env: {env_said}" if env_said else "")
     return out
 
@@ -2178,27 +2180,47 @@ def _fill_batch(app: AppCtx, q: Queue, b: dict[str, Any], room: Room) -> int:
     except NotLeaseHolder:
         live_work.let_go(app, bid)
         return 0
+    q.unsent.update(RowRef(bid, t.index, t.attempt) for t in rows)
     # refused slots its own window had room for: name the batches holding the block's, and the remedy
-    q.held_by = _held_by_note(led, rows.holders, q.backend.frees_unknown(app))
+    q.held_by = _held_by_note(led, bid, rows, q.backend.frees_unknown(app))
     if q.held_by and not _held(led.counts(bid)):
         q.waiting = q.held_by
-    q.unsent.update(RowRef(bid, t.index, t.attempt) for t in rows)
     names = _names_of(led, q, bid)
     session = session_shell.Session(str(b["session_id"] or "default"), app.scratch_root)
     return sum(_send(app, q, b, t.index, t.attempt, t.row, names, session, facts, slot=room.slot) for t in rows)
 
 
-def _held_by_note(led: Ledger, holders: dict[str, int], frees: str) -> str | None:
-    """Which other batches hold the block's shared window while this batch is refused slots (`reserve`'s own count,
-    `Reserved.holders`), and what frees them — never silently. A row in flight frees its slot as it settles, and
-    cancel(abort) ends it; a row of unknown fate holds until evidence, which no cancel gives: `frees`, what the slice
-    says does."""
+GOES_BY_ITSELF = " Its next row lost its earlier tries. Its last one is by itself: it goes out once no other is out."
+
+
+def _last_try_note(row: tuple[str, int] | None, bid: str | None = None) -> str:
+    """Why nothing goes out beside `row` (batch id, index), which is on its last try, and how to stop waiting for it,
+    as batch `bid` is told it."""
+    if row is None:
+        return ""
+    batch, idx = row
+    if batch == bid:
+        return (f" The other rows wait for row {idx} of this batch: it lost its earlier tries and is on its last one, "
+                f"by itself. They go out when it has ended; cancel('{bid}', 'abort') ends it, and the batch.")
+    return (f" Rows here wait for row {idx} of {batch}: it lost its earlier tries and is on its last one, by itself. "
+            f"They go out when it has ended. To stop waiting for it: cancel('{batch}') sends nothing more of its "
+            f"batch, and the rows here go out beside it; cancel('{batch}', 'abort') ends it too.")
+
+
+def _held_by_note(led: Ledger, bid: str, rows: Reserved, frees: str) -> str | None:
+    """Why batch `bid` was refused slots (`reserve`'s answer): a last try that is out; or which other batches hold the
+    block's shared window (`reserve`'s own count, `Reserved.holders`), and what frees them — never silently. A row in
+    flight frees its slot as it settles, and cancel(abort) ends it; a row of unknown fate holds until evidence, which no
+    cancel gives: `frees`, what the slice says does."""
+    if rows.last_try is not None:
+        return _last_try_note(rows.last_try, bid)
+    alone, holders = GOES_BY_ITSELF if rows.by_itself else "", rows.holders
     if not holders:
-        return None
+        return alone or None
     unknown = {h: sum(1 for r in led.unknown_holding(h) if r.get("state") == "submit_unknown") for h in holders}
     named = ", ".join(f"{h} ({n} row(s) out" + (f", {unknown[h]} of them of unknown fate" if unknown[h] else "")
                       + f", {led.batch(h)['state']})" for h, n in list(holders.items())[:5])
-    text = f" The block's window is shared, and other batches hold its slots: {named}."
+    text = f"{alone} The block's window is shared, and other batches hold its slots: {named}."
     if any(n > unknown[h] for h, n in holders.items()):
         text += (" Rows in flight free their slots as they settle, and rows here are admitted then. status('<id>') "
                  "shows such a batch; cancel('<id>', 'abort') ends its rows in flight if the user no longer wants it.")
@@ -2487,8 +2509,8 @@ def _no_answer(app: AppCtx, bid: str, index: int, attempt: int, why: str, /, *, 
     """A row whose result will never come: sent again, on the evidence `retry`, where that is given (its batch is
     idempotent), else lost, saying `why`. `died`: a worker had it, and what ran it went away. That counts against the
     row, which may be what ends its worker or its block each time: after MAX_LOST_RETRIES more tries it is lost too
-    (MAX_LOST_RETRIES_OUTLIVED once its block `outlived` it). The last of them goes out by itself (`Ledger.due`), so a
-    row that only stood beside such a one is not lost with it."""
+    (MAX_LOST_RETRIES_OUTLIVED once its block `outlived` it). The last of them goes out by itself (`Ledger.reserve`,
+    `Ledger.due`), so a row that only stood beside such a one is not lost with it."""
     led, tries = _led(app), dict[str, int]()
     if died and retry is not None:
         row = led.task(bid, index) or {}
@@ -3285,6 +3307,10 @@ def _said_in_campaign(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail:
     if phase == "needs_confirmation":
         text += (f" Paused ({reason}): it resumes when its campaign does — open_campaign(campaign_id='{cid}', "
                  "confirm_spend=True), on the user's yes.")
+    elif phase in ("waiting", "admitting") and cid and c.get("backlog"):
+        waits = _last_try_note(led.last_try_out(cid), bid) or (GOES_BY_ITSELF if led.only_last_tries(bid) else "")
+        text += waits
+        reason = waits.strip() or None if phase == "waiting" else None
     text += _failed_words(bid, c, detail)
     if not camp:
         return {"phase": phase, "reason": reason, "notice": text, "capacity": int(b["capacity"] or 1)}
@@ -3498,6 +3524,8 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None) -> 
     if camp["state"] == "paused":
         text += (f" It admits nothing until the user says yes again: open_campaign(campaign_id='{cid}', "
                  "confirm_spend=True).")
+    if camp["state"] == "open" and c.get("backlog"):
+        text += _last_try_note(led.last_try_out(cid))
     text += _pool(app, camp).status_words(app, camp, lst.jobs if lst is not None else ()) + _short_words(app, camp)
     text += _spent_words(app, camp) + _up_words(app, camp, blocks_up(app, camp))
     return BatchStatus(kind="campaign", phase=_CAMPAIGN_PHASE[camp["state"]], tasks=sum(c.values()),  # type: ignore[arg-type]

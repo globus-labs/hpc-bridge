@@ -378,9 +378,11 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   down with it. It is now sent again 3 times at most, or 2 where its block ran on after it was killed. Then it is
   `lost`, and its evidence says how many times it was sent, that no try left an exit code, the last try's reason and
   what to do: run it by itself with more memory, and look at its files. Its last try goes out after every other row and
-  by itself, so the rows that only stood beside it still end `done`, and the rest of the batch or campaign goes on to
-  its end. The count is in the ledger (new columns `task.lost_tries` and `last_try`), so a restart keeps it; a new size
-  for the batch starts it again. A row given back before it started is not counted.
+  by itself, on the session's block (whichever batch the other rows are of) or in its campaign, so the rows that only
+  stood beside it still end `done`, and the rest goes on to its end. Rows that wait for one say so, in `run_batch`'s
+  answer and in `status`, with how to stop waiting: once its batch is cancelled, drained or paused, only another last
+  try waits for it. The count is in the ledger (new columns `task.lost_tries` and `last_try`), so a restart keeps it; a
+  new size for the batch starts it again. A row given back before it started is not counted.
 - **A batch's default share of a block's memory follows the block.** A batch nobody gave a memory takes its share of the
   block it starts on. After a server restart, or on the batch's next block, a reading a few MB lower paused it as
   `needs_sizing`. The share is now cut by the little that is missing, or taken anew where not one row fits. A memory the
