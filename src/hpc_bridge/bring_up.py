@@ -35,6 +35,7 @@ from .config import (
 from .context import (
     DEFAULT_SHAPE,
     AppCtx,
+    LeftBlock,
     ShapeRuntime,
     _no_facility_bound,
     facility_caps,
@@ -762,6 +763,7 @@ class _Applied:
     account: str | None
     receipt: str               # a switch confirmed in this same call: what it is for, and the old block's fate
     switched_from: tuple[Any, ...] | None  # the terms that receipt moved from, read before a confirmation clears them
+    left: LeftBlock | None     # …and the old terms' block, where nothing cancelled it (Switch.left), read then too
     was_confirmed: bool        # after a switch dropped it: this call's own confirmation is what is new
     ignored_partition: str | None  # a partition named for a login shape, which has none: said ignored
     ignored_size: list[str]    # a size named for a login shape, which has no block: said ignored
@@ -779,7 +781,7 @@ def _answer_notice(app: AppCtx, rt: ShapeRuntime, applied: _Applied, notice: str
     if applied.receipt and rt.rejection is not None and notice:
         # this call's own check met a rejection (warmth._void_rejected): no new block exists, so not the
         # receipt ("…this new one included") — only what became of the old terms' block, then the rejection
-        return _rejected_switch_note(app, rt, applied.switched_from) + notice[:1].upper() + notice[1:]
+        return _rejected_switch_note(app, rt, applied.switched_from, applied.left) + notice[:1].upper() + notice[1:]
     return notice
 
 
@@ -810,7 +812,7 @@ def _apply_terms(app: AppCtx, shape: str, rt: ShapeRuntime, asked: _Asked, *,
     applied = _Applied(
         named=named, partition=rt.user_endpoint_config.get("partition"), account=rt.user_endpoint_config.get("account"),
         receipt=_switch_receipt(app, rt) if confirm_spend and rt.block_epoch != epoch else "",
-        switched_from=rt.switch.terms, was_confirmed=rt.spend_confirmed,
+        switched_from=rt.switch.terms, left=rt.switch.left, was_confirmed=rt.spend_confirmed,
         # A login shape has no partition; surface that we ignored a supplied one rather than
         # silently dropping the user's selection.
         ignored_partition=asked.partition if not compute else None, ignored_size=[] if compute else asked.sizes_named,

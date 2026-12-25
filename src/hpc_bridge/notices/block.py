@@ -44,6 +44,18 @@ def _ask_terms(what: str | None = None, call: str = "ensure_endpoint_up") -> str
             + send)
 
 
+def _block_stays_notice(rt: ShapeRuntime, *, up: bool, job: str | None) -> str:
+    """For a batch that was refused after its call's own yes had asked for the compute block: the block stays, with no
+    row of the batch to run. `job`: its scheduler job, where it is known."""
+    driver = rt.block.driver
+    where = driver.cold().words + " " if driver is not None and not up else f"It is job {job}. " if job else ""
+    ends = ("stop_endpoint ends it" if driver is not None else
+            "it ends at the facility's idle-release, and stop_endpoint says how the user can end it sooner")
+    return (f"The compute block was already asked for on this call's yes, and it stays: it "
+            f"{'is up and bills now' if up else 'bills once it runs'}, with or without rows. {where}A batch that is "
+            f"accepted runs on it; {ends}.")
+
+
 def _never_starts_notice(app: AppCtx, job: str, reason: str, *, held: bool, campaign: str | None = None) -> str:
     """The block's job is in the queue and does not start by itself: it is held, or the scheduler can never start it as
     it was submitted. `reason`: the scheduler's word for it, on PBS the site's comment. A directive that the comment

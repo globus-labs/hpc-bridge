@@ -651,7 +651,7 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
     box = str(uuid.uuid4())
     with_sw = sched_jobs.job_script(w.app, **kw, steward=box)
     first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, spec.walltime_s,
-                                                  whole_node=bool(spec.whole_node))
+                                                  whole_node=bool(spec.whole_node), proxy=None)
     added = [first, *start, *wait]
     assert [ln for ln in with_sw.split("\n") if ln not in added] == off.split("\n")
     assert len(with_sw.split("\n")) == len(off.split("\n")) + len(added) == len(off.split("\n")) + 7
@@ -668,11 +668,12 @@ async def test_job_sh_with_a_steward_is_the_same_script_plus_exactly_its_lines(t
             and '--batch "$1" --host-ok' in keeper)
     # a whole-node job (this partition's): its attach says so in its environment, so its sampler counts the node's
     # GPUs as its own (#395); never a flag, which an older node program would refuse
-    assert spec.whole_node and f'{sched_jobs.WHOLE_NODE_VAR}=1 "$__hpcb_nh/node-python"' in keeper
+    assert spec.whole_node
+    assert f"""{sched_jobs.WHOLE_NODE_VAR}=1 HPCB_COUNTERPART_PROXY='' "$__hpcb_nh/node-python\"""" in keeper
     from hpc_bridge import counterpart
 
     assert sched_jobs.WHOLE_NODE_VAR == counterpart.WHOLE_NODE_VAR and "--whole-node" not in keeper
-    sliced = sched_jobs.steward_lines("job-0123456789ab", box, 300.0, whole_node=False)
+    sliced = sched_jobs.steward_lines("job-0123456789ab", box, 300.0, whole_node=False, proxy=None)
     assert sched_jobs.WHOLE_NODE_VAR not in "\n".join(sliced[1])
 
 

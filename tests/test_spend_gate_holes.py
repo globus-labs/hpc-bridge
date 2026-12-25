@@ -479,6 +479,25 @@ async def test_a_switch_on_a_facility_endpoint_asks_again_and_names_the_block_it
     assert stop.block_job_id == "100" and "by an earlier switch" in stop.notice
 
 
+@pytest.mark.parametrize("refused", [True, False])
+async def test_a_switch_confirmed_and_rejected_in_one_call_names_the_block_that_still_bills(refused):
+    """No new block, and nothing cancels the old one on a facility endpoint: this answer is the one that says so."""
+    app = _mep_app()
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
+    rejected = CanaryResult(ok=False, error="Failed to start block 1: Cannot launch job parsl.slurm.1: Could not read "
+                            "job ID from submit command standard output; recode=1, stderr='sbatch: error: Batch job "
+                            "submission failed: Invalid account'")
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
+        eid, _Res(0, "ok", ""), canary_result=rejected if refused else _ok("101"))
+    res = await _ensure_endpoint_up(app, partition="other", confirm_spend=True)
+    assert res.status == ("down" if refused else "up") and ("REJECTED" in res.notice) is refused, res
+    assert "from partition 'main'" in res.notice, res.notice
+    assert ("That block, scheduler job 100, was not cancelled — no cancel channel on a facility endpoint: it bills "
+            "until that facility's idle-release (`scancel 100` on that facility ends it); stop_endpoint names it. "
+            ) in res.notice, res.notice
+    assert (await _stop_endpoint(app)).block_job_id == ("100" if refused else "101")
+
+
 # --- a stop keeps the session's partition and account ---------------------------------------------------------------
 
 

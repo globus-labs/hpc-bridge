@@ -631,7 +631,7 @@ def _keeper(tmp_path: Path, monkeypatch, *, stub: str, hostname: str | None, run
     monkeypatch.setattr(sched_jobs, "STEWARD_KEEP_S", 1)
     if max_s is not None:
         monkeypatch.setattr(sched_jobs, "STEWARD_KEEP_MAX_S", max_s)
-    t0, start, wait = sched_jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True)
+    t0, start, wait = sched_jobs.steward_lines("job-0123456789ab", MAILBOX, 3600, host_ok=True, proxy=None)
     nh = tmp_path / "home" / ".hpc-bridge" / "counterpart"
     count = tmp_path / "attaches"
     now = f"{sys.executable} -c 'import time; print(time.time())'"

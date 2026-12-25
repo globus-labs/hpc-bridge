@@ -34,8 +34,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agentic" / "harnes
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_ATTEMPTS", "1")
 
 
 def _warm_app() -> AppCtx:

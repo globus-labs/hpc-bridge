@@ -49,9 +49,12 @@ What you see:
 - Each node of such a block samples itself once a minute for the node-health page (`hpc-bridge dashboard`): a session's
   block and a campaign are each one row there, with all their nodes. A block that released itself reads "ended" once the
   scheduler has been read.
-- Machines that share one home directory (ALCF's Polaris, Crux and Sophia) no longer take each other's proxy setting: a
-  block's or a swarm's job script tells the node program its own facility's way to the exchange. Before, the last
-  machine a block was started on decided it for all, and a block on another could come up, bill and never answer.
+- Machines that share one home directory (ALCF's Polaris, Crux and Sophia) no longer take each other's proxy setting:
+  each job's script tells the node program its own facility's way to the exchange. Before, the last machine a block was
+  started on decided it for all, and a block on another could come up, bill and never answer. The same goes for what
+  watches a job: the stewards and node samples of a `submit_job` job, and of a block on Polaris's or Crux's facility
+  endpoint, could go silent (the work itself was not affected). A block's configuration on those two endpoints changes
+  with this, so one that an earlier version started there is not picked up again.
 - A block or a campaign's block that hpc-bridge stopped reads "cancelled" on PBS Pro too (ALCF's Crux). Its exit code
   there is 143, and it had read "failed".
 - Where the registry says a facility's compute nodes cannot reach the exchange (`node_exchange: none`), no block or
@@ -399,6 +402,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **`run_batch` says what the session's own block is doing when rows cannot run on it.**
+  - Where the scheduler holds the block's job, or can never start it as submitted, the batch says so, with the reason
+    and what to do. It had only said that it was waiting. (Personal routes: hpc-bridge does not see a facility
+    endpoint's queue.)
+  - A batch refused after its own `confirm_spend` had already asked for the block now names that block: its job, that it
+    bills or will, and how to end it. It had said that nothing was started.
+- **A change of partition, account or size on a facility endpoint that is confirmed and then rejected in the same call**
+  says that the old block still bills, and names its job where it is known.
+- **The `driving-hpc` skill and `poll_task` say that the login node runs two commands at a time.** They said one.
 - **`run_batch` no longer answers `refused` once its rows are recorded.** Where another hpc-bridge process held the
   ledger for more than 10 s just after the batch was recorded, the answer said that nothing was recorded and gave no
   `batch_id`, though the rows were there to run: a caller that called again ran each row twice. The answer now always

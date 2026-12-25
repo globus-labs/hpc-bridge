@@ -121,7 +121,7 @@ class _Read(NamedTuple):
 def _login_reader(app: AppCtx, on: str | None = None, *, idle_only: bool = True) -> LoginRun:
     """The login-shape channel for a read that must never provision (queues' estimates): bound to endpoint `on`
     (default: the one bound NOW), its command goes out only while that same endpoint is still bound and its login
-    shape is up — and, with `idle_only`, while its one worker runs nothing else (a read would wait behind it) — else it
+    shape is up — and, with `idle_only`, while its workers run nothing else (a read could wait behind it) — else it
     comes back `failed`
     with nothing sent. Never a warm-up, a canary, a repair or a bootstrap: no SSH, and no other facility's login node
     after a re-bind (`_not_up_for_read`, under app.lock in the dispatch's own locked step). The other internal reads
@@ -149,7 +149,7 @@ def _not_up_for_read(app: AppCtx, shape: str, read: _Read) -> str | None:
 
 
 def _login_idle(app: AppCtx) -> bool:
-    """The bound endpoint's login shape is up and its one worker runs nothing (`_not_up_for_read`'s idle read): a look,
+    """The bound endpoint's login shape is up and its workers run nothing (`_not_up_for_read`'s idle read): a look,
     without app.lock — what a catch-up on connect waits for before its read (governance.catch_up); the dispatch checks
     the endpoint again under the lock."""
     return _not_up_for_read(app, "login", _Read(app.state.endpoint_id, True)) is None
