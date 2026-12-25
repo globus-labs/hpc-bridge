@@ -1045,6 +1045,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # …and what a later server needs to go on with the block: its mailbox on the exchange, the
                           # agent id of the lead that runs it and when that lead said it started
                           ("mailbox", "text"), ("lead_agent", "text"), ("lead_started_at", "real"),
+                          # …and our last read of that mailbox for its nodes' samples (hpc_bridge.telemetry): their
+                          # silence counts only after one
+                          ("box_read_at", "real"),
                           # …and what became of it (counterpart_pool, "Blocks that come to nothing"): when this side
                           # first heard its node program, first offered it a chunk, and first knew that it took one;
                           # and why it came to nothing ('': it did not, though it took none; null: not known yet)
@@ -3234,14 +3237,17 @@ class Ledger:
     def live_records(self) -> list[tuple[str, str]]:
         """Every record the ledger says bills now — a job `running` (not a campaign's reservation nor its blocks' rows:
         their campaign stands for them; nor a compute block's, metered `running` once its job is linked: its block
-        record stands for it), a block record up and not ended, a campaign not closed — whether a steward was placed
+        record stands for it), a block record up and not ended (nor its job, where that is a node job with a row: its
+        record stays open until a later yes or stop looks at it), a campaign not closed — whether a steward was placed
         for it or not: what the node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by
         its own rate. (kind, ref), as steward_box keys them."""
+        over = ",".join("?" * len(JOB_ENDED))
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
             "select 'job', id from job where state = 'running' "
             "and source not in ('campaign', 'campaign_block', 'pool_block') union all "
             "select 'block', endpoint_id || '/' || request from block where up_at is not null and ended_at is null "
-            "union all select 'campaign', id from campaign where state != 'closed'")]
+            f"and not exists (select 1 from job where job.id = block.row and job.state in ({over})) "
+            "union all select 'campaign', id from campaign where state != 'closed'", JOB_ENDED)]
 
     def samples_since(self, since: float) -> list[dict[str, Any]]:
         """Every sample read at or after `since` (our clock), its body parsed: oldest first, by record, then steward."""

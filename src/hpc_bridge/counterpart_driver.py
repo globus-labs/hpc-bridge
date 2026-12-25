@@ -155,29 +155,21 @@ class Drivers:
             if was is None or not is_node_job(was):
                 raise NotTakenOver(f"the ledger has no row {earlier} for it")
             moved = led.take_over_job(earlier, row, reason=f"its block went on in a later session: counted on {row}")
-            now = was if moved else row_of(led, origin_of(was)) or was
+            now = was if moved else row_of(led, node_job.origin_of(was)) or was
         except (LedgerError, sqlite3.Error) as exc:
             raise NotTakenOver(str(exc)) from exc
         if moved:
-            return NodeBlock(self._app, row, uec, origin=origin_of(was))
+            return NodeBlock(self._app, row, uec, origin=node_job.origin_of(was))
         if now["state"] not in JOB_LIVE:
             return None
         raise NotTakenOver("the ledger has no row for this confirmation to count it on" if now["id"] == earlier else
                            "another hpc-bridge session has just taken it over")
 
 
-def origin_of(j: Mapping[str, Any]) -> str:
-    """The row whose name the job of `j` carries: its own, or the one it was submitted for, where a later server took
-    the block over (its script is in that row's directory)."""
-    path = str(j.get("script_path") or "")
-    name = posixpath.basename(posixpath.dirname(path)) if path else ""
-    return name if sched_channel.JOB_ID.match(name) else str(j["id"])
-
-
 def rows_of(led: Ledger, origin: str) -> list[dict[str, Any]]:
     """Every row of the ledger that has counted the node job submitted for the row `origin`, oldest first. A server that
     takes a block over counts it on a row of its own, and ends the earlier one (`Drivers.adopt`)."""
-    return [j for j in led.jobs() if is_node_job(j) and origin_of(j) == origin]
+    return [j for j in led.jobs() if is_node_job(j) and node_job.origin_of(j) == origin]
 
 
 def row_of(led: Ledger, origin: str) -> dict[str, Any] | None:
@@ -1324,8 +1316,8 @@ def earlier_command(app: AppCtx, task_id: str) -> tuple[Mapping[str, Any], NodeB
                 "first, then poll_task again.")
     now = app.shapes.get(DEFAULT_SHAPE)
     driver = now.block.driver if now is not None else None
-    if not isinstance(driver, NodeBlock) or origin_of(driver._row()) != origin_of(j):
-        driver = NodeBlock(app, str(j["id"]), {}, origin=origin_of(j))
+    if not isinstance(driver, NodeBlock) or node_job.origin_of(driver._row()) != node_job.origin_of(j):
+        driver = NodeBlock(app, str(j["id"]), {}, origin=node_job.origin_of(j))
         driver.let_go()
     return t, driver, driver.find(session=str(t["session_id"]), key=t.get("result_key"), task_id=task_id,
                                   ticket=t.get("ticket"))
@@ -1443,7 +1435,7 @@ async def running_on(app: AppCtx, j: Mapping[str, Any]) -> list[str] | None:
         return []
     except node_job.NoAnswer:
         return None
-    if not isinstance(got, node_job.NodeStatus) or got.holder != origin_of(j):
+    if not isinstance(got, node_job.NodeStatus) or got.holder != node_job.origin_of(j):
         return None
     return [t for name, tickets in got.sessions.items() if name != CHECK_SESSION for t in tickets]
 
@@ -1455,7 +1447,7 @@ async def still_running(app: AppCtx, rows: Iterable[Mapping[str, Any]]) -> list[
     for j in rows:
         if tickets := await running_on(app, j):
             led = ledger_of(app)
-            block = [str(r["id"]) for r in rows_of(led, origin_of(j))]   # each server recorded them on its own row
+            block = [str(r["id"]) for r in rows_of(led, node_job.origin_of(j))]   # (each server recorded its own)
             found += [(str(t["task_id"]), str(j.get("native_id"))) for t in led.itasks_of(tickets, rows=block)]
     return found
 
@@ -1523,7 +1515,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     if any(not j.get("native_id") and j["state"] == "submit_unknown" for j in left()):
         await read()   # found by its name, if the scheduler has it
     ids = [str(j["native_id"]) for j in left() if j.get("native_id")]
-    names = [origin_of(j) for j in left() if not j.get("native_id")]
+    names = [node_job.origin_of(j) for j in left() if not j.get("native_id")]
     said: sched_channel.Cancelled | None = None
     if ids or names:
         late = "the login node had not answered by the end of this stop's time"
@@ -1568,7 +1560,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
 
 def called(j: Mapping[str, Any]) -> str:
     """The job as the scheduler knows it: its id, or its name where the submit's answer was lost."""
-    return str(j.get("native_id") or f"hpcb-{origin_of(j)}")
+    return str(j.get("native_id") or f"hpcb-{node_job.origin_of(j)}")
 
 
 async def end_switched(app: AppCtx) -> str:

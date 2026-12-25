@@ -9,6 +9,7 @@ this module knows neither, only the row's id and the name the program is given f
 - `script`, `submit`: its script, written and submitted once (sched_jobs.submit_reserved: `JobSubmit`, its fate).
 - `hear`: its nodes' `started` events, from the job's mailbox; `look`: the same from its directory, over the login
   shape, for when the exchange is silent — or why its lead never started.
+- `read_box`: that mailbox once its lead is known, for the samples its nodes send into it (hpc_bridge.telemetry).
 - `run`, `poll`, `status`, `end`: the program's actions, by the id `hear` or `look` gave, typed. `output`: a command's
   whole output. NoAnswer is silence (the block may be running all the same); MailboxGone is the exchange's own word
   that there is nobody at that id.
@@ -30,7 +31,17 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, assert_never, cast
 
-from . import exchange, node_install, resources, row_engine, sched_channel, sched_jobs, session_shell, stewards
+from . import (
+    exchange,
+    node_install,
+    resources,
+    row_engine,
+    sched_channel,
+    sched_jobs,
+    session_shell,
+    stewards,
+    telemetry,
+)
 from .context import AppCtx, facility_meta
 from .ledger_session import ledger_of
 from .sched_adapter import adapter_for
@@ -98,7 +109,10 @@ def body(app: AppCtx, *, sched: str, holder: str, job_id: str, mailbox: str, dea
             assert_never(ad.name)
     # -E: a PYTHONHOME or PYTHONPATH the setup exports is for the commands, not for the program's own interpreter
     flags = "-E " if setup else ""
-    cmd = (f"'$__hpcb_cp/{node_install.NODE_PYTHON}' {flags}'$__hpcb_cp/counterpart.py' "
+    # its facility's way to the exchange, or none, said here: machines that share a home share its counterpart.json too,
+    # and the last install's is there. As a variable, which a node program of an earlier build passes over
+    way = f"env HPCB_COUNTERPART_PROXY={shlex.quote(facility_meta(app).node_proxy or '')} "
+    cmd = (f"{way}'$__hpcb_cp/{node_install.NODE_PYTHON}' {flags}'$__hpcb_cp/counterpart.py' "
            f"--swarm {holder} --job {job_id} "
            f"--dir '$__hpcb_dir' --dead-man-s {dead_man_s} --deadline {int(deadline_at)} --mailbox {mailbox} "
            f"--native $__hpcb_job --scheduler {sched}")
@@ -284,22 +298,24 @@ def _unheard(exc: Exception) -> NoAnswer | MailboxGone:
 
 
 async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Started], None],
-               other: Callable[[dict[str, Any]], None] | None = None, budget_s: float = HEAR_S) -> None:
-    """The events waiting in the job's mailbox: each of its nodes' `started` goes to `keep`, and any other (a node's
-    `sample`) to `other`. A read takes an event off the exchange, so each is handed over the moment it is read, and
-    `keep` must have it in the ledger when it returns; without `other` the rest are dropped. What `keep` raises comes
-    out as it is, and that event is not on the exchange any more: `look` finds the same.
+               budget_s: float = HEAR_S) -> None:
+    """The events waiting in the job's mailbox: each of its nodes' `started` goes to `keep`. A read takes an event off
+    the exchange, so each is handed over the moment it is read, and `keep` must have it in the ledger when it returns.
+    What `keep` raises comes out as it is, and that event is not on the exchange any more: `look` finds the same. Its
+    nodes' samples are kept here, however the read ended (telemetry on, else none): as those of the job named `job_id`,
+    whichever row counts it.
 
     NoAnswer or MailboxGone where the read itself failed. An empty mailbox is no failure: nothing is kept."""
     broke: list[Exception] = []
+    samples: list[tuple[dict[str, Any], float]] = []
 
     def take(ev: dict[str, Any]) -> None:
         try:
-            if ev.get("kind") != "started":
-                if other is not None:
-                    other(ev)
-            elif ev.get("job") == job_id and (got := _started(ev)) is not None:
-                keep(got)
+            if ev.get("kind") == "started":
+                if ev.get("job") == job_id and (got := _started(ev)) is not None:
+                    keep(got)
+            elif ev.get("record") == job_id and (sample := telemetry.sample_of(app, ev)) is not None:
+                samples.append((sample, sched_channel._now()))
         except Exception as exc:
             broke.append(exc)
             raise
@@ -310,10 +326,48 @@ async def hear(app: AppCtx, mailbox: str, *, job_id: str, keep: Callable[[Starte
             await stewards._maybe(exchange.exchange_of(app).read_events(mailbox, take, budget_s=budget_s))
     except Exception as exc:  # noqa: BLE001 - whose failure it is, is said below
         failed = exc
+    finally:
+        if samples:
+            telemetry.keep_samples(ledger_of(app), "job", job_id, samples)
     if broke:
         raise broke[0]
     if failed is not None:
         raise _unheard(failed) from failed
+
+
+def origin_of(j: Mapping[str, Any]) -> str:
+    """The row whose name the job of `j` carries: its own, or the one it was submitted for, where a later server took
+    the block over (its script is in that row's directory)."""
+    path = str(j.get("script_path") or "")
+    name = posixpath.basename(posixpath.dirname(path)) if path else ""
+    return name if sched_channel.JOB_ID.match(name) else str(j["id"])
+
+
+async def read_box(app: AppCtx, row: Mapping[str, Any], *, budget_s: float) -> str:
+    """The mailbox of the job that the ledger's row `row` counts, read once for the telemetry pass
+    (`telemetry.read_once`), its samples kept as `hear` does. How it went, in the words of stewards.read_how: "read"
+    (`box_read_at` set), "failed", "gone", "no_token", or "cut" (out of the pass's time: proves nothing).
+
+    It is read once the job's lead is known: until then its first word is its owner's to read. Where that came from the
+    job's directory (`look`), the event still waits here, and that the exchange gave it goes on the row (`heard_at`)."""
+    if await stewards._no_token(app, budget_s / 2) is not None:
+        return "no_token"
+    led = ledger_of(app)
+
+    def heard(said: Started) -> None:
+        if said.lead and row.get("heard_at") is None:
+            led.update_job(str(row["id"]), heard_at=sched_channel._now())
+    try:
+        await asyncio.wait_for(hear(app, str(row["mailbox"]), job_id=origin_of(row), keep=heard,
+                                    budget_s=max(0.1, budget_s - 1.0)), budget_s)
+    except MailboxGone:
+        return "gone"
+    except TimeoutError:
+        return "cut" if budget_s < stewards.READ_FAIR_S else "failed"
+    except NoAnswer:
+        return "failed"
+    led.update_job(str(row["id"]), box_read_at=sched_channel._now())
+    return "read"
 
 
 def _directory(app: AppCtx, job_id: str) -> str | None:

@@ -385,7 +385,7 @@ function renderMain() {
 /* The fine print: one line, a link to the user's page, and how to turn telemetry off one click away. */
 function footer() {
   return el("footer", {class: "foot"},
-    el("p", null, "Samples from the stewards on your jobs' nodes, about once a minute; what each job holds and bills from "
+    el("p", null, "Samples from hpc-bridge's programs on your jobs' nodes, about once a minute; what each job holds and bills from "
       + "hpc-bridge's ledger. This page changes nothing. ",
       P.docs ? el("a", {href: P.docs, target: "_blank", rel: "noopener noreferrer", text: "What the page shows and what is sampled"}) : null),
     disclosure("optout", null, el("summary", {text: "How to turn node telemetry off"}),

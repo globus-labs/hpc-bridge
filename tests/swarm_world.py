@@ -151,6 +151,7 @@ if [ "$1" = venv ]; then
 #!/bin/sh
 # the venv's python, as the swarm's job starts a counterpart with it: record on which host, with what; a counterpart
 # other than the lead then stays up, as the real one does for the job's life
+printf '%s\n' "\${HPCB_COUNTERPART_PROXY-not said}" >> "\$HOME/counterparts.way"
 printf '%s\t%s\n' "\${HPCB_TEST_HOST:-}" "\$*" >> "\$HOME/counterparts.started"
 case " \$* " in *" --lead "*) exit 0;; esac
 sleep $LINGER_S

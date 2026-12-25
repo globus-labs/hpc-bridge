@@ -3119,9 +3119,13 @@ HOME = os.path.join(os.path.expanduser("~"), ".hpc-bridge", "counterpart")
 
 
 def read_config() -> dict[str, Any]:   # pragma: no cover
-    """counterpart.json, as the install wrote it (hpc_bridge.node_install): the exchange, and the facility's proxy."""
+    """counterpart.json, as the install wrote it (hpc_bridge.node_install): the exchange, and the facility's proxy —
+    its job's own word on that ("" for none) where the job's script gives one (hpc_bridge.node_job.body): the file is
+    the home's, and another machine with the same home may have written it since, with another way out."""
     with open(os.path.join(HOME, "counterpart.json")) as fh:
         cfg: dict[str, Any] = json.load(fh)
+    if (own := os.environ.get("HPCB_COUNTERPART_PROXY")) is not None:   # (_OWN_VARS: no command gets it)
+        cfg["proxy"] = own
     return cfg
 
 

@@ -46,6 +46,12 @@ What you see:
 - The first block on a facility installs the node program in `~/.hpc-bridge/counterpart/` in your home there. A block's
   script runs only the site's own part of `env_setup` (or a hand-written one), from the current registry entry, so an
   edit needs no teardown.
+- Each node of such a block samples itself once a minute for the node-health page (`hpc-bridge dashboard`): a session's
+  block and a campaign are each one row there, with all their nodes. A block that released itself reads "ended" once the
+  scheduler has been read.
+- Machines that share one home directory (ALCF's Polaris, Crux and Sophia) no longer take each other's proxy setting: a
+  block's or a swarm's job script tells the node program its own facility's way to the exchange. Before, the last
+  machine a block was started on decided it for all, and a block on another could come up, bill and never answer.
 - Where the registry says a facility's compute nodes cannot reach the exchange (`node_exchange: none`), no block or
   campaign is offered, and the answer names `submit_job`.
 - A registry entry's `max_blocks`, `init_blocks` and `available_accelerators` do nothing on this route, and

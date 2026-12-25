@@ -39,6 +39,7 @@ from hpc_bridge import (
     server,
     stewards,
     stopping,
+    telemetry,
     work_queue,
 )
 from hpc_bridge.counterpart_pool import CounterpartPoolBackend
@@ -1902,6 +1903,49 @@ def test_room_answers_at_once_while_everything_else_hangs(site):
     got = asyncio.run(at_once())
     assert isinstance(got, Room) and got.window == 2
     _go(site)
+
+
+# ---- the node health page --------------------------------------------------------------------------------------------
+
+@pytest.mark.slow
+def test_a_campaigns_blocks_are_on_the_page_under_the_campaign(site, scheduler):
+    site.app.stewards = site.app.telemetry = True
+    site.open()
+
+    def page() -> dict:
+        held, = telemetry.timeline(site.led, time.time())["holders"]   # its own row, and none for a block
+        assert (held["kind"], held["ref"], held["live"]) == ("campaign", site.cid, True), held
+        return held
+
+    assert (page()["nodes"], page()["notSampledWhy"]) == ([], telemetry.NO_BLOCK_RUNS)
+    site.rows(4, command=f"until [ -e {site.dir}/go ]; do sleep 0.05; done")
+    nodes = site.up(2)
+    site.meter()
+    assert page()["notSampledWhy"] == telemetry.NODE_UNHEARD
+    for node in nodes:
+        site.ex.post(node.mailbox, {**node.sample_event({"period_s": 60.0, "ncpu": 4, "node_cpu_pct": 7.0}),
+                                    "t": time.time()})
+    assert asyncio.run(telemetry.read_once(site.app)) == 2
+    held = page()
+    assert {n["agent"] for n in held["nodes"]} == {n.id for n in nodes} and held["heard"] == 2, held
+    assert {n["native"] for n in held["nodes"]} == {r["native_id"] for r in site.blocks()}
+    (site.dir / "go").touch()
+
+
+@pytest.mark.slow
+def test_the_pages_read_of_a_blocks_mailbox_loses_the_pool_nothing(site, scheduler):
+    """The pool found that the block started in its directory, so its first word still waits in the mailbox: whoever
+    takes it from there, the block was heard."""
+    site.app.stewards = site.app.telemetry = True
+    site.open()
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    node = site.start()
+    row, = site.blocks()
+    site.led.update_job(row["id"], state="running", lead_agent=node.id, lead_started_at=node.began)
+    assert asyncio.run(telemetry.read_once(site.app)) == 1 and not site.ex.boxes[node.mailbox]
+    row, = site.blocks()
+    assert row["heard_at"] is not None
 
 
 # ---- any order of what can happen ------------------------------------------------------------------------------------

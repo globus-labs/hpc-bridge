@@ -22,7 +22,8 @@
 | `not_sent` | nothing reached the scheduler (`cause`: the login channel busy or silent, the endpoint changed, a stop came first, the script refused) | `refused`: it holds nothing |
 
 - **Hearing that it started**, two ways:
-  - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange.
+  - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange. For the same reason it keeps the nodes' samples itself, however the read ended ([[telemetry]] on, else none), as those of the job the event names (`record`).
+  - `read_box`: the same mailbox once the lead is known, once a minute for the telemetry pass ([[telemetry]] `read_once`). It says how the read went, in [[stewards]] `read_how`'s words, and sets the row's `box_read_at`: silence counts only after a read that succeeded. A lead's `started` still waiting there (the caller had it from `look`) goes on the row as `heard_at`, which [[counterpart_pool]] judges the block by.
   - `look`: the job's directory, over the login shape, when the exchange is silent — `counterparts/node0.json` (the same words; with `ended` once the job gave its allocation back for want of work), or a node's `refused.<host>.0.json` ([[node_install]] `refusal`).
 - **The calls** (`run`, `poll`, `status`, `end`): the program's actions with typed answers.
 - **A signal to a command's processes** (`signal`): TERM, KILL, or CONT to count what is left of it.
@@ -36,6 +37,7 @@
 > - **`MailboxGone` is the exchange's own word** that the program closed its mailbox (its commands were stopped first). Whether the job ended is the scheduler's to say.
 > - **A submit is sent once.** An `unknown` one is looked for, never repeated.
 > - **`body` is a swarm's job too.** A new flag is said only where the job is not as every swarm's, so a swarm's script stays what it was.
+> - **The script says the facility's way to the exchange** (`HPCB_COUNTERPART_PROXY`: its `node_proxy`, or empty for none), and the program takes that over counterpart.json's ([[counterpart]] `read_config`). That file is the home's, and machines that share a home (ALCF's Polaris, Crux and Sophia) have different ways out: the last install's won, so a Crux block came up, billed and never answered (live, 2026-12-25). A variable and not a flag: an earlier build's program passes over it, and would stop at a flag. No command gets it.
 > - It never imports [[swarm_sched]].
 
 ## What it doesn't do

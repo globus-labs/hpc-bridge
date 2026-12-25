@@ -159,7 +159,8 @@ TELEMETRY_OFF_WORDS = (
 # What one sample holds, as the page and `hpc-bridge dashboard --help` say it (the exact keys: vault
 # `Planned/Node telemetry.md` §1a; counterpart.NodeSampler.sample, job_gpus).
 TELEMETRY_SAMPLE_WORDS = (
-    "Each steward, each other node of a multi-node job (its node sampler) and each node of a swarm samples once a "
+    "Each steward, each other node of a multi-node job (its node sampler), and each node of a swarm or of a compute "
+    "block or campaign on an endpoint hpc-bridge set up, samples once a "
     "minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); "
     "the node's CPU count and memory size; and the utilisation and memory of the job's own GPUs, never another job's "
     "(every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load "

@@ -50,7 +50,7 @@
 - **What a campaign holds:** the larger of its worst case and what its blocks hold, never the two added. The reservation row holds its worst case less `blocks_held`, what its blocks' rows hold together (`job_hold`), and never less than 0. `_count_blocks` writes that figure in the same transaction as every write that can change a block's hold: `reserve_block`, `update_job`, `move_job`, `drop_reservation`. So a block bills inside what the user approved, and one billed past its worst case is counted in full.
 - **Why the envelope's cap is not asked again:** the campaign's yes reserved the whole worst case, and a block takes its part of it. An `exhausted` envelope still admits its campaign's blocks.
 - **Only a `refused` row gives its part back unread:** no submit came of it. Any other end keeps its hold until a reading.
-- `campaign_blocks(campaign_id, states=)` lists a campaign's rows; `campaign_of_block(row)` is the way back. `mailbox`, `lead_agent` and `lead_started_at` are what a later server needs to go on with the block.
+- `campaign_blocks(campaign_id, states=)` lists a campaign's rows; `campaign_of_block(row)` is the way back. `mailbox`, `lead_agent` and `lead_started_at` are what a later server needs to go on with the block. `box_read_at` is the last read of that mailbox for its nodes' samples ([[telemetry]]).
 - What became of a block, for the pool's breaker ([[counterpart_pool]]): `heard_at`, `offered_at`, `took_at` and `came_to_nothing` (why; empty: it did not, though it took no chunk; null: not known yet). `campaign.blocks_before` is how many blocks the campaign had when it was last resumed.
 
 A pool whose blocks have no rows (a Globus Compute one) has the reservation alone, held at its worst case.

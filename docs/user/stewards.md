@@ -94,8 +94,8 @@ the job has ended.
 - **With node telemetry, about once a minute,** a `sample` of numbers only (about 0.5 KB, plus about 50 bytes a GPU).
   In the words the node-health page and `hpc-bridge dashboard --help` use:
 
-> Each steward, each other node of a multi-node job (its node sampler) and each node of a swarm samples once a
-> minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); the node's CPU count and memory size; and the utilisation and memory of the job's own
+> Each steward, each other node of a multi-node job (its node sampler), and each node of a swarm or of a compute
+> block or campaign on an endpoint hpc-bridge set up, samples once a minute: its job's CPU use, CPUs, memory use, memory limit and OOM kills (its cgroup); the node's CPU count and memory size; and the utilisation and memory of the job's own
 > GPUs, never another job's
 > (every GPU of a node the job holds whole; elsewhere none the scheduler does not name). The node's own CPU, load
 > and memory use go only where the job's cgroup cannot be read. Numbers only: no path, user name, process name or
@@ -118,6 +118,10 @@ the job has ended.
 shell for the agent that holds it): with node telemetry it sends the same `sample` of its node once a minute, into the
 swarm's own mailbox on the exchange, with two keys more — `swarm` (the swarm's id) and `node` (the node's index in the
 job) —; its id is that program's own, and its job label the swarm's job. It is turned off the same way (below).
+
+**A compute block's or a campaign's nodes, on an endpoint hpc-bridge set up,** run the same program, which takes your
+commands there. With node telemetry it sends the same `sample` into the block's own mailbox, with the same two keys
+(`swarm` is the id of the block or the campaign it runs for).
 
 **A multi-node job's node samplers** send the same `sample` of their node into the job's own mailbox, with one key
 more — `lead`, the id of the job's steward it stands beside —; its id is the sampler's own, and its host its node's.
@@ -149,6 +153,8 @@ state on your machine only: it reaches no facility, and changes nothing.
   are up (a job placed with no steward, or too small to carry one, has none). Not sampled is not idle: nothing is
   known of those nodes, and the summary line says so ("idle unknown: 4 nodes not sampled") rather than "nothing
   idle".
+- **A compute block, or a campaign, on an endpoint hpc-bridge set up:** every node samples itself, and a campaign's row
+  has the nodes of all its blocks. A block that released itself reads "ended" once hpc-bridge has read the scheduler.
 - **A swarm** is one row named by its swarm ("Aurora · capacity · swarm swm-…"), "queued: 4 nodes requested" while its
   job waits. Its page lists every node of its job: its host, the worker holding it, its state (held, free, busy), its
   CPU and memory now and its flag; each node sampled has its own row in the chart.

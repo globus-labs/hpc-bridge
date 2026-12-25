@@ -53,6 +53,7 @@ from hpc_bridge import (
     sizing,
     stewards,
     stopping,
+    telemetry,
     warmth,
     work_queue,
 )
@@ -5379,3 +5380,147 @@ class AnyOrderOfRows(AnyOrder):
 @pytest.mark.parametrize("seed", range(int(os.environ.get("SIM_FROM", "0")), int(os.environ.get("SIM_TO", "4"))))
 async def test_no_order_of_events_runs_a_row_twice_or_leaves_one_unsettled(tmp_path, monkeypatch, seed):
     await _runs(AnyOrderOfRows("slurm" if seed % 2 else "pbs", tmp_path, monkeypatch, seed), 30)
+
+
+# ---- the node health page --------------------------------------------------------------------------------------------
+
+BUSY = {"period_s": 60.0, "ncpu": 4, "mem_total_mb": 16384.0, "job_cpu_used": 3.0, "job_cpus": 4, "job_mem_mb": 4096.0,
+        "job_mem_limit_mb": 8192.0, "job_oom_kills": 0, "gpus": None, "unknown": []}
+
+
+@pytest.fixture
+def sampling(w):
+    """Node telemetry on, as a server has it unless its user turned it off."""
+    w.app.stewards = w.app.telemetry = True
+    return w
+
+
+def _samples(w, *nodes, minutes=6, **said) -> None:
+    """What each node says of itself once a minute, the last `minutes` of them, waiting in its job's mailbox."""
+    for node in nodes:
+        for ago in reversed(range(minutes)):
+            ev = node.sample_event({**BUSY, **said})
+            w.exchange.post(node.mailbox, {**ev, "t": time.time() - 60 * ago})
+
+
+def _page(w) -> list[dict]:
+    return telemetry.timeline(ledger_of(w.app), time.time())["holders"]
+
+
+@pytest.mark.slow
+async def test_a_blocks_node_is_on_the_page_as_the_blocks_own(sampling):
+    w = sampling
+    await _up(w)
+    node, = w.exchange.nodes.values()
+    _samples(w, node)
+    assert await telemetry.read_once(w.app) == 1
+    held, = _page(w)   # the block's row and no other: what it bills is counted once
+    assert (held["kind"], held["live"], held["heard"], held["notSampled"]) == ("block", True, 1, 0), held
+    series, = held["nodes"]
+    assert (series["host"], series["agent"], series["native"]) == (node.host, node.id, _row(w)["native_id"])
+    assert series["cpuSrc"] == "job" and series["last"]["job_cpu_used"] == 3.0
+    assert "steward" not in series["steward"], series["steward"]
+    shown, = telemetry.view(ledger_of(w.app), time.time())
+    assert not shown.flags, shown.flags   # read just now, and busy
+
+
+@pytest.mark.slow
+async def test_samples_that_wait_beside_the_first_word_are_kept_by_the_read_that_takes_it(sampling):
+    w = sampling
+    native = (await _yes(w)).block_job_id
+    node, = w.exchange.start(w, hosts=HOSTS[:1], native=native)
+    _samples(w, node)
+    await telemetry.read_once(w.app)
+    assert len(w.exchange.boxes[node.mailbox]) == 7   # not up yet: its first word is left to the block's own read
+    assert (await bring_up._ensure_endpoint_up(w.app)).status == "up"
+    assert len(ledger_of(w.app).samples_since(0)) == 6 and not w.exchange.boxes[node.mailbox]
+
+
+@pytest.mark.slow
+async def test_an_idle_blocks_node_is_flagged_and_a_silent_one_is_unknown(sampling, monkeypatch):
+    w = sampling
+    await _up(w)
+    held, = _page(w)
+    assert (held["live"], held["notSampled"], held["notSampledWhy"]) == (True, 1, telemetry.NODE_UNHEARD), held
+    node, = w.exchange.nodes.values()
+    _samples(w, node, job_cpu_used=0.01)
+    await telemetry.read_once(w.app)
+    led = ledger_of(w.app)
+    assert [f.key for f in telemetry.view(led, time.time())[0].flags] == ["cpu_idle_billed"]
+    real = time.time
+    monkeypatch.setattr(sched_channel, "_now", lambda: real() + 600)
+    await telemetry.read_once(w.app)   # read ten minutes later, and nothing had come
+    assert [f.key for f in telemetry.view(led, real() + 600)[0].flags] == ["silent"]
+
+
+@pytest.mark.slow
+async def test_every_node_of_a_block_is_on_the_page_and_one_that_says_nothing_is_said(sampling):
+    w = sampling
+    template = w.app.facility.config_template(None)[1]
+    w.app.facility.config_template = lambda profile: ("", {**template, "nodes_per_block": 3})
+    await _up(w, hosts=HOSTS[:3])
+    lead, second, _third = sorted(w.exchange.nodes.values(), key=lambda n: n.node)
+    _samples(w, lead, second)
+    await telemetry.read_once(w.app)
+    held, = _page(w)
+    assert {n["host"] for n in held["nodes"]} == {lead.host, second.host}
+    assert (held["heard"], held["notSampled"], held["notSampledWhy"]) == (2, 1, telemetry.NODE_UNHEARD), held
+
+
+@pytest.mark.slow
+async def test_a_block_a_later_server_goes_on_with_keeps_its_history_on_one_row(sampling):
+    w = sampling
+    await _up(w)
+    node, = w.exchange.nodes.values()
+    _samples(w, node)
+    await telemetry.read_once(w.app)
+    w2 = _later(w)
+    w2.app.stewards = w2.app.telemetry = True
+    await _taken_over(w2, _row(w)["native_id"])
+    _samples(w2, node, minutes=1)
+    await telemetry.read_once(w2.app)
+    held, = [h for h in _page(w2) if h["nodes"]]
+    assert (held["live"], held["heard"]) == (True, 1) and len(held["nodes"]) == 1, held
+    assert len(ledger_of(w2.app).samples_since(0)) == 7
+    assert sum(h["live"] for h in _page(w2)) == 1
+
+
+@pytest.mark.slow
+async def test_a_block_that_ended_is_not_said_to_run(sampling):
+    w = sampling
+    await _up(w)
+    node, = w.exchange.nodes.values()
+    _samples(w, node)
+    await telemetry.read_once(w.app)
+    await stopping._stop_endpoint(w.app)
+    held, = _page(w)
+    assert (held["live"], held["phase"], len(held["nodes"])) == (False, "ended", 1), held
+    assert await telemetry.read_once(w.app) == 0   # and its mailbox is read no more
+
+
+@pytest.mark.slow
+async def test_a_block_that_released_itself_bills_nothing_on_the_page(sampling):
+    """Its record is open until a later yes or stop looks at it; the scheduler's word on its job is on the ledger."""
+    w = sampling
+    await _up(w)
+    node, = w.exchange.nodes.values()
+    _samples(w, node)
+    await telemetry.read_once(w.app)
+    kill(node)
+    w.exchange.nodes.clear()
+    w.sched.set(_row(w)["native_id"], state="COMPLETED", end_time=w.clock.advance(300), elapsed=300)
+    await governance.tick(w.app)
+    led = ledger_of(w.app)
+    assert _row(w)["state"] == "done" and led.open_blocks(EID) and led.live_records() == []
+    held, = _page(w)
+    assert (held["live"], held["phase"], held["outcome"], len(held["nodes"])) == (False, "ended", "done", 1), held
+
+
+@pytest.mark.slow
+async def test_with_telemetry_off_no_sample_of_a_block_is_kept(w):
+    w.app.stewards, w.app.telemetry = True, False
+    await _up(w)
+    node, = w.exchange.nodes.values()
+    _samples(w, node)
+    assert await telemetry.read_once(w.app) == 0 and len(w.exchange.boxes[node.mailbox]) == 6
+    assert ledger_of(w.app).samples_since(0) == []

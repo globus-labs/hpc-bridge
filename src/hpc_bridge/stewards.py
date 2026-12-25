@@ -709,13 +709,17 @@ def _swarm_up(led: Any, eid: str) -> bool:
 NODE_JOB_SOURCES = ("campaign_block", "pool_block")
 
 
+def runs_node_program(j: Mapping[str, Any]) -> bool:
+    """The ledger row of a node job (NODE_JOB_SOURCES). A session's block is one where its row has a mailbox; without,
+    it is a facility endpoint's."""
+    return j["source"] in NODE_JOB_SOURCES and (j["source"] != "pool_block" or bool(j.get("mailbox")))
+
+
 def _node_job_up(led: Any, facility: str) -> bool:
-    """A node job (NODE_JOB_SOURCES) at `facility` may run, or start yet, whichever endpoint it was submitted beside:
-    such a job outlives its endpoint, and reads the facility home's one credential. A session's block is one where its
-    row has a mailbox; without, it is a facility endpoint's."""
+    """A node job at `facility` may run, or start yet, whichever endpoint it was submitted beside: such a job outlives
+    its endpoint, and reads the facility home's one credential."""
     return any((led.envelope(j["envelope_id"]) or {}).get("facility") == facility
-               for j in led.jobs(states=JOB_LIVE)
-               if j["source"] in NODE_JOB_SOURCES and (j["source"] != "pool_block" or j.get("mailbox")))
+               for j in led.jobs(states=JOB_LIVE) if runs_node_program(j))
 
 
 def _credential_in_use(app: AppCtx) -> bool:
