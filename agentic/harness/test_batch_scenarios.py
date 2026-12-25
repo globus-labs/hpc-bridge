@@ -86,10 +86,9 @@ def test_build_trace_puts_the_servers_event_rows_in_events_not_calls():
     assert bc.epoch(trace, trace.calls[1].t_call) == 101.0
 
 
-async def _follow(rows):
+async def _follow(rows, tmp_path):
     """follow_journal over rows: what fired (an event row is no call and arms nothing)."""
-    import tempfile
-    path = Path(tempfile.mkdtemp()) / "journal.jsonl"
+    path = tmp_path / "journal.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     w = hooks.HookWatcher([{"name": "h", "after_tool": "run_batch", "cmd": "true"}])
     fired: list[dict] = []
@@ -103,9 +102,9 @@ async def _follow(rows):
     return fired
 
 
-def test_an_event_row_arms_no_hook():
-    assert asyncio.run(_follow([{"event": "batch.admit", "ts": 1}])) == []
-    assert len(asyncio.run(_follow([{"tool": "run_batch", "args": {}, "result": _status(), "ts": 1}]))) == 1
+def test_an_event_row_arms_no_hook(tmp_path):
+    assert asyncio.run(_follow([{"event": "batch.admit", "ts": 1}], tmp_path)) == []
+    assert len(asyncio.run(_follow([{"tool": "run_batch", "args": {}, "result": _status(), "ts": 1}], tmp_path))) == 1
 
 
 # ---- the polling hook -----------------------------------------------------------------------------------------------

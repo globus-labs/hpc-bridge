@@ -317,6 +317,31 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
+  teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
+  ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is
+  answered so too: its check could start one more. Make the same call again once it has ended.
+- **A batch whose rows were presumed lost ends once their block has** (SSH route). After a server restart such rows
+  were left out of the look at the scheduler, so they were never settled and their batch never finished. They are now
+  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`. A paused or cancelled
+  batch looks for it in the background too, for up to a day past their walltime.
+- **A row whose result can only be read at the service is not lost to the end of its block before that read** (SSH
+  route): a row a gone server sent, one presumed lost, or one whose result channel failed. It was settled `lost`, or
+  run again, as soon as the scheduler said its block had ended, also where its task had finished and the last read of it
+  had failed or was older. It now waits for a read of its result made after that word, for at most two minutes. Where
+  the record does not name the row's task, that read counts once every task in the batch's task groups has answered.
+  The block is marked as gone at once, as before. A row whose result comes back here while the scheduler is asked is
+  `done`.
+  - A batch with rows left to send is paused at once, as before. One with none is not: it stays as it was, `status`
+    says that its last results are being looked for, and a yes starts no block. It then ends, or is paused if a row
+    goes back to its backlog.
+  - Such rows are on no block, so they no longer make `stop_endpoint` answer `up`, or refuse another partition or
+    walltime. The stop is `draining`, not `down`, until the service has answered for their tasks.
+- **A dead block, a dead worker or a refusal on another block no longer puts a row of an aborted `idempotent` batch
+  back in its backlog**, where nothing would run it. It ends `lost`, or `cancelled` where it ran nothing. This holds on
+  a facility endpoint too.
+- **A presumed-lost row whose task the record does not name is settled by its own late result**, found in the batch's
+  task groups, on a facility endpoint too.
 - **A yes no longer reopens a batch that ended while it was handled** (Stage 9). `run_batch(batch_id=…,
   confirm_spend=True)` checks the block first; a drained batch whose last rows came back in that time was put back to
   `admitting` with nothing left to run. It now answers that the batch is over. The same for a campaign's batch.

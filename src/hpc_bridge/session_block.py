@@ -79,6 +79,7 @@ from .pool_backend import (
 EVIDENCE_EVERY_S = 30.0                # how often the block's job is looked up while tasks are out (SSH)
 EVIDENCE_AFTER_S = 20.0                # …once the oldest task out is older than this
 UNKNOWN_SETTLE_S = 120.0              # an unknown submit's POST is long over this far past its failure
+READ_WAIT_S = 120.0                    # how long a row whose block ended waits for one good read of its result
 MARKER_WAIT_S = 30.0                   # how long a MEP cancel waits for its marker task to answer
 MARKER_MIN_REMAINING_S = 60.0          # a MEP block with less walltime left gets no marker task (it may be ending)
 
@@ -138,6 +139,17 @@ class OnBlock:
 
 
 @dataclass
+class Unread:
+    """A row with no future here whose block the scheduler said (`why`) has ended: its result may be at the service all
+    the same. It is settled once a read of it that began `since` then had nothing for it (`read`), or after
+    READ_WAIT_S without one."""
+
+    since: float
+    why: str
+    read: bool = False
+
+
+@dataclass
 class SessionBlock:
     """The session's compute block, for one batch (`RowBackend`)."""
 
@@ -176,6 +188,11 @@ class SessionBlock:
     # after the confirmed one went (the wrong-block guard's job)
     switched_left: list[tuple[str | None, float | None]] = field(default_factory=list)
     relaunched: list[str] = field(default_factory=list)
+    # rows out on a block that ended, until the service was asked for their results
+    unread: dict[RowRef, Unread] = field(default_factory=dict)
+    # the pause of a batch whose block ended with no row left to send: it asks for the user's yes once one goes back to
+    # the backlog, whatever block was confirmed meanwhile
+    owed: Pause | None = None
     marker_future: Any = None          # a MEP abort's marker task, while it is out: never a second one
     marker_written: bool = False       # …and once it wrote the marker, none again
 
@@ -195,7 +212,8 @@ class SessionBlock:
         groups = (getattr(r, "task_group_id", None) for r in (self.runner, *self.old_runners) if r is not None)
         return SliceFacts(job=self.block_job, workers=self._workers(), left_s=self.remaining(),
                           seen_at=self.block_seen_at, groups=tuple(str(g) for g in groups if g),
-                          watching=bool(self.old_uep) and _now() < self.old_uep_until)
+                          watching=bool(self.unread) or (bool(self.old_uep) and _now() < self.old_uep_until),
+                          unread=frozenset(self.unread))
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> sz.BlockMeasure | None:
         return block_terms.measure_of(app, rt or self.rt, self.block_measure, self.workers_seen)
@@ -294,12 +312,19 @@ class SessionBlock:
     def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
         if self.switching:
             return Wait(q.waiting)
+        backlog = ledger_session.ledger_of(app).counts(q.id).get("backlog", 0)
+        if self.owed is not None:
+            return self.owed if backlog else Wait(q.waiting)
         rt = app.shapes.get("compute")
         if rt is None or (self.rt is not None and rt is not self.rt):
             return Pause("the compute block this batch ran on was released (stop_endpoint, a switch or a teardown)")
         self.rt = rt
         if rt.reap.why:
-            return Pause(f"the block is gone (reaped): {rt.reap.why}")
+            gone = Pause(f"the block is gone (reaped): {rt.reap.why}")
+            if backlog or not facility_caps(app).can_meter_scheduler:
+                return gone
+            self.owed = gone   # no row to send: nothing to ask the user for unless one comes back (`_evidence`)
+            return Wait(q.waiting)
         if not rt.spend_confirmed:
             return Pause("the block's spend is no longer confirmed")
         if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
@@ -308,9 +333,9 @@ class SessionBlock:
         self._sync_block(app, q, rt)
         if self.block_end_at is None:
             self._note_block(app, rt)
-        led = ledger_session.ledger_of(app)
-        if not led.counts(q.id).get("backlog", 0):
+        if not backlog:
             return Wait(q.waiting)   # nothing left to admit: the gate has nothing to hold back, and asks for no block
+        led = ledger_session.ledger_of(app)
         record: Record = {}
         if (env := env_mod.record_of(rec)) is not None:   # block environments: rows go only once their env is there
             if env.get("unbuildable"):
@@ -552,15 +577,39 @@ class SessionBlock:
         client = globus_tasks.lookup_client(app, self.runner)
         if client is None:
             return None
-        return await globus_tasks.recover(client, f"batch {self.batch_id}", q, known, groups, recorded,
-                                          read=lambda result: self.read(app, q, None, result),
-                                          names_its_rows=lambda answer: bool(answer.reports))
+        ended = list(self.unread)   # the scheduler's word on them came before this read begins
+        found = await globus_tasks.recover(client, f"batch {self.batch_id}", q, known, groups, recorded,
+                                           read=lambda result: self.read(app, q, None, result),
+                                           names_its_rows=lambda answer: bool(answer.reports))
+        if ended and found.read_all:
+            self._note_read(app, ended, known, bool(groups), found)
+        return found
+
+    def _note_read(self, app: AppCtx, ended: list[RowRef], known: Mapping[str, str], listed: bool,
+                   found: Recovered) -> None:
+        """Which of the `ended` rows a read of the service had nothing for: those with an id on the record that is among
+        the `known` it asked for, the others where the task groups were `listed` and every task there has answered (one
+        still pending names no row: it may be any of theirs). A row it answered for is settled from that answer, at the
+        next read if the ledger is busy at this one."""
+        led = ledger_session.ledger_of(app)
+        named = {(rep.index, rep.attempt) for _tid, answer in found.strays for rep in answer.reports}
+        for row in ended:
+            tid = (led.task(self.batch_id, row.idx) or {}).get("task_id")
+            if tid:
+                nothing = tid in known and known[tid] not in found.answers
+            else:
+                nothing = listed and found.complete and (row.idx, row.attempt) not in named
+            if nothing and row in self.unread:
+                self.unread[row].read = True
 
     # ---- the scheduler's word on what is out ----
 
     async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
         async for v in self._evidence(app, q):
             yield v
+        if self.owed is not None and ledger_session.ledger_of(app).counts(self.batch_id).get("backlog", 0):
+            yield Verdict((), self.owed.why, pause=self.owed)
+            self.owed = None
         await self._release_old_uep(app)
         async for v in self._unknown_evidence(app):
             yield v
@@ -568,24 +617,32 @@ class SessionBlock:
     async def _evidence(self, app: AppCtx, q: Queue) -> AsyncIterator[Verdict]:
         """SSH only: while tasks are out, look up the job(s) they were sent to on the free login shape now and then; a
         job the scheduler says has ended settles the tasks out on it `lost`, on that evidence (a reaped block: sacct
-        says CANCELLED). The rows are the ledger's — a dead server's too — and each one's job is the one it was sent to
-        (this process's record, else the ledger's `sent_job`, else the last block the batch saw)."""
+        says CANCELLED) — one presumed lost too, or its batch would never finish. The rows are the ledger's — a dead
+        server's too — and each one's job is the one it was sent to (this process's record, else the ledger's
+        `sent_job`, else the last block the batch saw). A row with no future here may have finished before its block
+        ended: it waits for a read of its result first (`Unread`), at every pass."""
         if not facility_caps(app).can_meter_scheduler:
             return
         now = _now()
         led = ledger_session.ledger_of(app)
-        out_rows = led.tasks(self.batch_id, states=("in_flight",))
+        out_rows = {RowRef(self.batch_id, int(t["idx"]), int(t["attempt"])): t
+                    for t in led.tasks(self.batch_id, states=("in_flight", "presumed_lost"))}
+        for row, u in list(self.unread.items()):
+            if out_rows.pop(row, None) is not None:
+                if not u.read and now - u.since < READ_WAIT_S:
+                    continue
+                yield Verdict((row,), u.why if u.read else
+                              f"{u.why}; its result could not be read at the service in the {READ_WAIT_S:.0f} s since")
+            self.unread.pop(row, None)   # once settled: a busy ledger raises at the yield (the next pass tries again)
         if not out_rows:
             return
-        oldest = min((float(t["admitted_at"]) for t in out_rows if t.get("admitted_at")), default=None)
+        oldest = min((float(t["admitted_at"]) for t in out_rows.values() if t.get("admitted_at")), default=None)
         if oldest is None or now - oldest < EVIDENCE_AFTER_S or now - self.last_evidence < EVIDENCE_EVERY_S:
             return
-        self.last_evidence = now
         seen = json.loads(led.batch(self.batch_id).get("blocks_seen") or "[]")
         fallback = self.block_job or (str(seen[-1]) if seen else None)
         by_job: dict[str, list[RowRef]] = {}
-        for t in out_rows:
-            row = RowRef(self.batch_id, int(t["idx"]), int(t["attempt"]))
+        for row, t in out_rows.items():
             sent = _sent_with(q, row)
             job = sent.note.job if sent is not None else (t.get("sent_job") or None)
             job = job or fallback
@@ -594,6 +651,7 @@ class SessionBlock:
         for job, rows in by_job.items():
             async for v in self._evidence_for(app, q, job, tuple(rows), now):
                 yield v
+        self.last_evidence = now   # last: what a busy ledger cut short is asked again at the next pass
 
     async def _evidence_for(self, app: AppCtx, q: Queue, job: str, rows: tuple[RowRef, ...],
                             now: float) -> AsyncIterator[Verdict]:
@@ -618,6 +676,9 @@ class SessionBlock:
             return
         why = (f"sacct says the block's job {job} is {state}" if state != "F" else
                f"PBS says the block's job {job} finished")
+        # a result that came here while the scheduler was asked stands: the same pass collects it
+        here = {row for row in rows if (s := _sent_with(q, row)) is not None and s.handle.done()}
+        heard, unread = _now(), self._to_read(app, q, rows)
         rt = self.rt
         # the block confirmed now is the one that ended only if these rows went out on it, or the job is its own (a dead
         # server's rows, which this process never sent): rows of an earlier block (a check found it gone, and the user
@@ -626,27 +687,41 @@ class SessionBlock:
         on_bound = rt is not None and (
             any(warmth._same_block(rt, s.note.block) for s in (_sent_with(q, row) for row in rows) if s is not None)
             or (rt.block.job is not None and job == rt.block.job))
+        full = f"the block (job {job}) ended under the batch — {why}"
+        # (`block_job` may name the earlier block)
+        gone = rt if on_bound and rt is not None and job in (self.block_job, rt.block.job) else None
+        if gone is not None:   # first: a ledger too busy for it leaves all of this to the next pass
+            live_work.retire_all(app, gone, full)
         if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == self.block_job:
             self.old_uep, self.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
             self.old_uep_hash = self.runner_hash or (uec_hash(rt) if rt is not None else None)
         self._keep_counted(app, q, rows, now)
-        yield Verdict(rows, why)
-        if not on_bound:
-            return
-        full = f"the block (job {job}) ended under the batch — {why}"
-        if rt is not None and job in (self.block_job, rt.block.job):   # (`block_job` may still name the earlier block)
-            if app.shapes.get("compute") is rt and rt.reap.why is None:
-                warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
-            live_work.retire_all(app, rt, full)
-        yield Verdict((), why, pause=Pause(
-            f"the block was reaped — {full}; its tasks out were settled lost, the backlog is kept"))
+        if settled := tuple(row for row in rows if row not in unread and row not in here):
+            yield Verdict(settled, why)
+        if on_bound:   # what the word means for the block waits for no read; the pause does with nothing to send
+            left = ("; its tasks out are settled lost unless the service still gives their results" if unread else
+                    "; its tasks out were settled lost" if settled else "")
+            self.owed = Pause(f"the block was reaped — {full}{left}, the backlog is kept")
+            if gone is not None and app.shapes.get("compute") is gone and gone.reap.why is None:
+                # after the rows are settled: the block marked gone, a next look would not know it for theirs
+                warmth._mark_reaped(app, gone, full, warmth._release_bound(app, "compute", gone), kicked=False)
+        # last: a busy ledger above leaves these rows to the next pass, which asks the scheduler again
+        self.unread.update({row: Unread(heard, why) for row in unread})
+
+    def _to_read(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...]) -> list[RowRef]:
+        """The rows whose results only a read of the service can bring: no future here waits for them, and the record
+        names their task, or a task group it may be in."""
+        led = ledger_session.ledger_of(app)
+        listed = bool(led.task_groups(self.batch_id))
+        return [row for row in rows if _sent_with(q, row) is None
+                and (listed or (led.task(self.batch_id, row.idx) or {}).get("task_id"))]
 
     def _keep_counted(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...], now: float) -> None:
-        """The tasks of rows about to be settled on their block's end go on the endpoint's evidence
+        """The tasks of rows whose block ended go on the endpoint's evidence
         (`AppCtx.sent_checks`): parsl counts a task out on a dead block until it gives the block's manager up (~105 s:
         S8), and each 60 s poll until then can start a block for it — so a stop waits for the service's word on them,
-        never for the rows' alone (fake cluster 2026-12-22: `down`, and a block for them 10 s later). Nothing is awaited
-        between this and the settling, so no stop finds the rows settled and their tasks not kept."""
+        never for the rows' alone (fake cluster 2026-12-22: `down`, and a block for them 10 s later). It comes before
+        any of them is settled, with nothing awaited between, so no stop finds a row settled and its task not kept."""
         if app.state.endpoint_id is None or not facility_caps(app).can_cancel_blocks:
             return
         led, client = ledger_session.ledger_of(app), globus_tasks.lookup_client(app, self.runner)
@@ -794,7 +869,7 @@ class SessionBlock:
     async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
         """Nothing known of the block yet (it is still starting, or a new one was just asked for) and nothing of the
         batch out: check it, as a run_shell would, at most every 10 s, so the batch learns when it answers."""
-        if q.sent or self.remaining() is not None or _now() - self.last_warm < 10.0:
+        if q.sent or self.owed is not None or self.remaining() is not None or _now() - self.last_warm < 10.0:
             return None
         rt = app.shapes.get("compute")
         if rt is None or not rt.spend_confirmed or rec["state"] != "admitting":
@@ -942,14 +1017,14 @@ def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None, ensure_up: block_t
     if rt is None:
         return SessionBlock(bid, None)
     if isinstance(old, SessionBlock) and old.rt is rt:
-        old.ensure_up = ensure_up
+        old.ensure_up, old.owed = ensure_up, None   # (the yes that a pause still owed would ask for)
         block = old
     else:
         block = SessionBlock(bid, rt, ensure_up, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt))
         if isinstance(old, SessionBlock):
             block.old_runners = old.old_runners + ([old.runner] if old.runner is not None else [])
             block.old_uep, block.old_uep_until, block.old_uep_hash = old.old_uep, old.old_uep_until, old.old_uep_hash
-            block.switched_left, block.relaunched = old.switched_left, old.relaunched
+            block.switched_left, block.relaunched, block.unread = old.switched_left, old.relaunched, old.unread
     if block.block_end_at is None:   # never over what a result said since: a check can be older than that
         block._note_block(app, rt)
     return block

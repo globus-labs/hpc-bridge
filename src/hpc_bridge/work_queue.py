@@ -1050,6 +1050,11 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
                 f"block: run_batch(batch_id='{bid}', confirm_spend=True)" if unconfirmed else size_call)
         out.notice = (f"{bid} waits for its rows' size ({b['pause_reason']}): {both}. " + (out.notice or "")).strip()
         return out
+    if (q := app.batches.get(bid)) is not None and _only_reads_left(app, q, led.counts(bid)) is not None:
+        out = _status_of(app, bid)   # nothing for a block to run: a yes starts none
+        kept = " Its new size is recorded." if resize is not None else ""
+        out.notice = f"Nothing was started for {bid}.{kept} " + (out.notice or "")
+        return out
     # its block gone (no block confirmed in this session: a server restart, a stop), a batch whose rows the user sized
     # asks for the block derived from them again, as size first did — never the session's default (review G2)
     again = block_terms.rederive(app, b, pre)
@@ -1686,6 +1691,7 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
 TICK_S = 2.0
 IDLE_TICK_S = 10.0
 REST_EVERY_S = 10.0                    # after a restart: how often in-flight rows are pulled by REST
+PRESUMED_WATCH_S = 24 * 3600.0         # SSH: how long past its walltime a presumed-lost row alone keeps the loop going
 CALL_BUDGET_S = 100.0                  # one status / cancel call's passes, past its wait_s (under every client timeout)
 LOCK_WAIT_S = 10.0   # the most a tool call waits for the loop's pass to finish before answering from the ledger
 
@@ -1769,16 +1775,21 @@ def _rest_s(app: AppCtx, qid: str) -> float | None:
 
 def _still_settling(app: AppCtx, q: Queue) -> bool:
     """Something of the batch may still settle without this process's futures — a row in flight it did not send (a
-    restart), a submit of unknown fate — or its slice still watches a block that went: the loop keeps going."""
+    restart), a submit of unknown fate, on SSH a row presumed lost, whose block's end the scheduler tells — or its slice
+    still watches a block that went: the loop keeps going. A row presumed lost keeps it going for PRESUMED_WATCH_S at
+    most: the scheduler may never say what became of its block."""
     if q.backend.facts().watching:
         return True
     try:
         led = _led(app)
         c = led.counts(q.id)
         holding = bool(facility_caps(app).personal_route and led.unknown_holding(q.id))
+        presumed = led.tasks(q.id, states=("presumed_lost",)) if facility_caps(app).can_meter_scheduler else []
+        since = _now() - PRESUMED_WATCH_S - float(led.batch(q.id)["task_walltime_s"])
     except LedgerError:
         return False
-    return bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
+    return (bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
+            or any(float(t["admitted_at"] or 0) > since for t in presumed))
 
 
 async def tick(app: AppCtx, qid: str, *, deadline: float | None = None,
@@ -1848,6 +1859,8 @@ async def _pass(app: AppCtx, q: Queue, deadline: float | None) -> None:
         _presume(app, q)
     if _has_time(deadline, 40):
         await _look(app, q)
+        if not campaign and _ours(app, q):
+            _collect(app, q)   # what came back while the scheduler was asked, whose rows its word left alone
     if deadline is None:
         await _make_ready(app, q)
     if _may_admit(app, q, _record(app, q)):
@@ -2374,7 +2387,8 @@ def _settle_failure(app: AppCtx, q: Queue, index: int, attempt: int, text: str, 
     """The service said the row's task failed. `lost`: its word names a worker or a manager that died."""
     led = _led(app)
     if lost:
-        again = bool(led.batch(q.id)["idempotent"])
+        b = led.batch(q.id)
+        again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
         _no_answer(app, q.id, index, attempt, text[:200], evidence=text[:1000],
                    retry=f"retry on evidence: {text[:300]}" if again else None, event="retry" if again else "lost")
         return
@@ -2394,12 +2408,13 @@ def _settle_row(app: AppCtx, q: Queue, index: int, attempt: int, answer: Answer,
         _settle_failure(app, q, index, attempt, answer.error, lost=answer.lost)
         return
     if answer.refused is not None:   # it reached ANOTHER block than the one it went out on and ran nothing
-        led.settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=answer.refused)
+        state = _ended_state(led.batch(bid))
+        led.settle(bid, index, attempt, state, only_from=HOLDING, evidence=answer.refused)
         q.backend.learn(app, q, sent, answer)
         if answer.pause is not None:
             pause(app, bid, answer.pause.why)
         else:
-            ledger_session.event(bid, "batch.settle", index, attempt, "backlog",
+            ledger_session.event(bid, "batch.settle", index, attempt, state,
                                  reason="refused on a block it was not sent to")
         return
     rc, out, err = answer.shell or (None, "", "")
@@ -2721,7 +2736,7 @@ def _place(app: AppCtx, q: Queue, tid: str, answer: Answer) -> str | None:
     if row["state"] == "submit_unknown":
         led.settle(q.id, rep.index, rep.attempt, "submit_unknown", task_id=tid,
                    unheld="its copy's result came back (the batch's task group)")
-    elif row["state"] == "in_flight":
+    elif row["state"] in ("in_flight", "presumed_lost"):
         led.set_task_id(q.id, rep.index, rep.attempt, tid)
     else:
         return None
@@ -2783,11 +2798,12 @@ def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
 
 
 def _presume(app: AppCtx, q: Queue) -> None:
-    """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried, it
-    only unblocks a stop or a cancel; a later result still wins. On a MEP every row out (no evidence channel exists
-    there); on SSH only a row this process holds no future for (a dead server sent it: its evidence may never come).
-    Never a submit of unknown fate: its task may be queued where no clock of ours can see it (`Verdict.unheld`). The
-    block evidence is this process's, else the ledger's (a block seen before the restart: any admission needed one).
+    """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried on
+    that, it only unblocks a stop or a cancel; a later result still wins, and the scheduler's word that its block
+    ended still settles it (`_look`). On a MEP every row out (no evidence channel exists there); on SSH only a row this
+    process holds no future for (a dead server sent it: its evidence may never come). Never a submit of unknown fate:
+    its task may be queued where no clock of ours can see it (`Verdict.unheld`). The block evidence is this process's,
+    else the ledger's (a block seen before the restart: any admission needed one).
 
     Its slot (Ledger.reserve): on SSH it follows the server that SENT it — held while that sender runs and the row was
     sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its admission, holds
@@ -2810,7 +2826,7 @@ def _presume(app: AppCtx, q: Queue) -> None:
                          now=_now()):
             led.settle(q.id, int(t["idx"]), int(t["attempt"]), "presumed_lost", only_from=("in_flight",),
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
-                                                          "was seen; it keeps its slot and is never retried")
+                                                          "was seen; it keeps its slot and is not retried on that")
             ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
 
 
@@ -2823,17 +2839,18 @@ async def _look(app: AppCtx, q: Queue) -> None:
 
 
 def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
-    """Rows with no result that never will have one: sent again where the batch is idempotent, else lost. Rows of
-    unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
+    """Rows with no result that never will have one: sent again where the batch is idempotent and not aborted, else
+    lost. Rows of unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
     led = _led(app)
-    idempotent = bool(led.batch(q.id)["idempotent"])
+    b = led.batch(q.id)
+    again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
     for row in v.rows:
         if v.unheld:
             state = str((led.task(q.id, row.idx) or {}).get("state") or "submit_unknown")
             led.settle(q.id, row.idx, row.attempt, state, unheld=v.why)
             ledger_session.event(q.id, "batch.unheld", row.idx, row.attempt, state, reason=v.why)
             continue
-        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if idempotent else None,
+        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if again else None,
                    reason=v.why)
         for sent in [x for x in q.sent.values() if row in x.rows]:
             _drop(app, q, sent)
@@ -2949,6 +2966,17 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), **said)
 
 
+def _only_reads_left(app: AppCtx, q: Queue | None, c: dict[str, int]) -> str | None:
+    """Why a batch needs no new block now, and no yes for one: no row of it is left to send, and its last ones all wait
+    for a read of their results, their block ended (`SliceFacts.unread`). None for any other."""
+    if q is None or c.get("backlog", 0) or not _held(c) or not (unread := q.backend.facts().unread):
+        return None
+    if any((q.id, int(t["idx"]), int(t["attempt"])) not in unread for t in _holding(_led(app), q)):
+        return None
+    return ("no row is left to send, so it needs no new block now: the block its last rows ran on ended, and their "
+            f"results are being looked for at the service (status('{q.id}', wait_s=60) waits for them)")
+
+
 def _failed_words(bid: str, c: dict[str, int], detail: str) -> str:
     return (f" status('{bid}', detail='failed') lists the failed rows with their exit codes."
             if c.get("failed") and detail == "summary" else "")
@@ -2982,8 +3010,9 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
             gone = (f"the hpc-bridge server that ran this batch is gone ({owner}); this server takes it over once "
                     f"its heartbeat is {int(led.lease_stale_s)} s old, collects what finished, and sends nothing more "
                     "before the user's yes")
-    reason = gone or (b.get("pause_reason") if phase in ("needs_confirmation", "needs_sizing", "cancelled") else (
-        q.waiting if q is not None and phase == "waiting" else None))
+    reads = _only_reads_left(app, q, c) if phase in ("admitting", "needs_confirmation") else None
+    paused = b.get("pause_reason") if phase in ("needs_confirmation", "needs_sizing", "cancelled") else None
+    reason = gone or reads or paused or (q.waiting if q is not None and phase == "waiting" else None)
     parts = [f"{bid}: {c.get('done', 0)} done, {c.get('failed', 0)} failed, {_held(c)} out "
              f"({c.get('in_flight', 0)} in flight), {c.get('backlog', 0)} in the backlog of {total}"]
     for k in ("lost", "presumed_lost", "submit_unknown", "cancelled"):
@@ -2997,7 +3026,9 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
                  "the wait.")
     rec = env_mod.record_of(b)
-    if phase == "needs_confirmation" and rec is not None and rec.get("unbuildable") and not gone:
+    if reads:
+        text += f" Not paused for a block: {reads}."
+    elif phase == "needs_confirmation" and rec is not None and rec.get("unbuildable") and not gone:
         # block environments: a yes cannot mend it — never ask for one that cannot work (review S1)
         text += (f" Paused: {reason}. A yes cannot mend this: the user must change the env — cancel('{bid}', 'abort'), "
                  "then run the batch again with a working env.")

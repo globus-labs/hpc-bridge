@@ -225,8 +225,8 @@ def all_gone(app: AppCtx, endpoint_id: str, *, asked: int | None = None, queued:
     own there came to can now be said — less, while a check of ours may still be `queued` there (a teardown, before its
     endpoint is deleted), that no block will come of it. A check that ran after its block was let go of ran on a block
     that came up for it: on the job its answer names, else on one nothing here can name. `asked`: `AppCtx.blocks_asked`
-    before that release began, which says nothing of a block asked for since. None: every block there (a teardown, whose
-    own last step cancels what is left on the endpoint as it is deleted)."""
+    before that release began, a stop's or a teardown's, which says nothing of a block asked for since. None: every
+    block there."""
     if not queued:
         for n, on in list(app.blocks_open.items()):
             if (asked is None or n <= asked) and (on or app.state.endpoint_id) == endpoint_id:

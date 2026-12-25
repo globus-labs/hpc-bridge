@@ -177,13 +177,15 @@ class Recovered:
     record names nowhere, each with the service's id for it; its rows are the ones its `key` or its reports name.
     `failed`: failures of such tasks, which name no row. `pending`: one of them has not answered, so absence proves
     nothing yet. `complete`: every task the service could know of was accounted for, so a row still without one was
-    never sent as far as the record can tell."""
+    never sent as far as the record can tell. `read_all`: the service answered everything it was asked; after a read
+    that failed, a task without an answer may have one there."""
 
     answers: dict[str, Answer] = field(default_factory=dict)
     strays: list[tuple[str, Answer]] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     pending: bool = False
     complete: bool = False
+    read_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,8 +204,8 @@ class Verdict:
 class SliceFacts:
     """What this process knows of the slice now, for the answers. `job`: the block rows run on; `workers`: that block's;
     `left_s`: its walltime left; `seen_at`: the first evidence that a block started; `groups`: the task groups its
-    sends went out in; `watching`: a block that ended may still start another for a task that was out on it, so the pass
-    goes on."""
+    sends went out in; `watching`: a block that ended may still start another for a task that was out on it, or rows it
+    left wait for a read of their results, so the pass goes on; `unread`: those rows, which are on no live block."""
 
     job: str | None = None
     workers: int | None = None
@@ -211,6 +213,7 @@ class SliceFacts:
     seen_at: float | None = None
     groups: tuple[str, ...] = ()
     watching: bool = False
+    unread: frozenset[RowRef] = frozenset()
 
 
 @dataclass(frozen=True)

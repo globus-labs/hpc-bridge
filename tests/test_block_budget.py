@@ -1482,8 +1482,8 @@ async def test_a_spent_yes_leaves_the_env_another_calls_block_runs_in(world, mon
 
 
 async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # noqa: F811
-    """A teardown answered `tearing_down` runs on, and drops the block while a yes to another one waits: that yes
-    starts nothing on the endpoint being removed, and gives back what it held."""
+    """A yes to another block is admitted, and waits; a teardown then answers `tearing_down`, runs on and drops the
+    block: that yes starts nothing on the endpoint being removed, and gives back what it held."""
     from hpc_bridge import config, scheduler_ops, stopping
 
     app = world.app
@@ -1497,8 +1497,8 @@ async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # no
 
     monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", slow_release)
     monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.2)
-    assert (await server._teardown_endpoint(app, jobs="cancel")).status == "tearing_down" and releasing.is_set()
     yes, go = await _waits(monkeypatch, app, partition="shared")
+    assert (await server._teardown_endpoint(app, jobs="cancel")).status == "tearing_down" and releasing.is_set()
     gate = stopping._teardown_preauth_gate
 
     async def after_the_block(*a, **k):                              # the block is dropped, the endpoint not yet
@@ -1512,6 +1512,196 @@ async def test_a_yes_is_spent_by_a_teardown_under_way(world, monkeypatch):  # no
     assert out.status == "needs_confirmation" and app.block_confirming == set(), out
     await asyncio.wait_for(asyncio.shield(app.teardown_task), 20)
     assert [r["state"] for r in _rows(app)] == ["ended", "refused"], _rows(app)
+
+
+async def _torn_down_beside(world, monkeypatch, at: str):  # noqa: F811
+    """The session's block is up and a teardown has answered `tearing_down`: it runs on, held where its release has
+    cancelled that block (`release`) or where the endpoint is about to be removed (`login node`): (the block's job, what
+    lets it go on)."""
+    from hpc_bridge import config
+    from tests.test_spend_view import _pilot, _up_on
+
+    app, held, go = world.app, asyncio.Event(), asyncio.Event()
+    await _up_on(world, first := _pilot(world, ran_s=360))
+    where, name = {"release": (scheduler_ops, "_release_blocks_over_login"),
+                   "login node": (stopping, "_teardown_preauth_gate")}[at]
+    real = getattr(where, name)
+
+    async def slow(*a, **k):
+        out = await real(*a, **k)
+        held.set()
+        await go.wait()
+        return out
+
+    async def bootstrap(*_a, **_k):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    monkeypatch.setattr(where, name, slow)
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.2)
+    assert (await server._teardown_endpoint(app, jobs="cancel")).status == "tearing_down"
+    await asyncio.wait_for(held.wait(), 20)
+    monkeypatch.setattr(config, "teardown_wait_s", lambda: 20.0)
+    return first, go
+
+
+@pytest.mark.parametrize("second_call", ["waits beside", "asks after"])
+@pytest.mark.parametrize("at", ["release", "login node"])
+async def test_a_yes_beside_a_teardown_still_running_starts_nothing(at, second_call, world, monkeypatch):  # noqa: F811
+    """A yes given while a teardown runs on is told to wait: a block started then would be on an endpoint being
+    removed, and no call could release it once that is gone. So the teardown's `down` is true whichever call reads it,
+    and after it the same yes starts the block, which the next stop releases."""
+    from tests.test_spend_view import _answers_on, _pilot
+
+    app = world.app
+    first, go = await _torn_down_beside(world, monkeypatch, at)
+    second = None
+    if second_call == "waits beside":
+        second = asyncio.create_task(server._teardown_endpoint(app, jobs="cancel"))
+        await asyncio.sleep(0.05)                                    # (it awaits the same teardown now)
+    _answers_on(world, job := _pilot(world, ran_s=0))
+    out = await asyncio.wait_for(_block(app, partition="shared"), 20)
+    assert (out.status, out.reason, out.block_job_id) == ("busy", "call_in_flight", None), out
+    assert app.blocks_open.keys() <= {1} and not app.block_confirming, app.blocks_open
+    go.set()
+    if second is None:
+        await asyncio.wait_for(asyncio.shield(app.teardown_task), 20)
+        second = asyncio.create_task(server._teardown_endpoint(app, jobs="cancel"))
+    st = await asyncio.wait_for(second, 25)
+    assert (st.status, world.sched.job(first)["state"], app.blocks_open) == ("down", "CANCELLED", {}), st
+    assert [r for r in _rows(app) if r["partition"] == "shared"] == [], _rows(app)   # (told before it was reserved)
+    up = await asyncio.wait_for(_block(app, partition="shared"), 20)
+    assert (up.status, up.block_job_id) == ("up", job), up
+    st = await server._stop_endpoint(app, jobs="cancel")
+    assert (st.status, st.spend_stopped, world.sched.job(job)["state"]) == ("down", True, "CANCELLED"), st
+
+
+def _counted(monkeypatch, where, name: str) -> list:
+    """The calls of `where.name` from now on."""
+    calls, real = [], getattr(where, name)
+
+    async def counts(*a, **k):
+        calls.append(k)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(where, name, counts)
+    return calls
+
+
+async def test_a_yes_to_the_same_block_beside_a_teardown_starts_nothing(world, monkeypatch):  # noqa: F811
+    """The teardown's release has cancelled the block, which this session still holds as confirmed: a yes on its terms
+    is told to wait too. The check it would send starts one more block, which that release has not seen. It is told
+    before anything is reserved or a steward placed, and the same yes after the teardown starts the block."""
+    from hpc_bridge import bring_up
+    from tests.test_spend_view import _answers_on, _pilot
+
+    app = world.app
+    first, go = await _torn_down_beside(world, monkeypatch, "release")
+    rt = app.shapes["compute"]
+    assert rt.spend_confirmed and world.sched.job(first)["state"] == "CANCELLED"
+    admitted = _counted(monkeypatch, governance, "block_admission")
+    prepared = _counted(monkeypatch, bring_up, "_prepare_steward")
+    provisioned = _counted(monkeypatch, warmth, "_provision")
+    out = await asyncio.wait_for(_block(app), 20)
+    assert (out.status, out.reason, out.block_state) == ("busy", "call_in_flight", "warm"), out
+    assert admitted == prepared == provisioned == [] and app.blocks_asked == 1, (admitted, prepared, provisioned)
+    assert (await asyncio.wait_for(server._ensure_endpoint_up(app, "login"), 20)).status == "up"   # (it bills nothing)
+    go.set()
+    st = await asyncio.wait_for(server._teardown_endpoint(app, jobs="cancel"), 25)
+    assert (st.status, app.blocks_open, len(_rows(app))) == ("down", {}, 1), st
+    _answers_on(world, job := _pilot(world, ran_s=0))
+    up = await asyncio.wait_for(_block(app), 20)
+    assert (up.status, up.block_job_id, app.blocks_asked) == ("up", job, 2), up
+
+
+@pytest.mark.parametrize("partition", ["main", "shared"])
+async def test_a_yes_a_teardown_overtook_starts_nothing(partition, world, monkeypatch):  # noqa: F811
+    """The teardown begins once the yes was admitted (to the block that is up, or to another one) and before it holds
+    the session's lock: it starts nothing, and gives back what it reserved."""
+    from tests.test_spend_view import _pilot, _up_on
+
+    app = world.app
+    await _up_on(world, _pilot(world, ran_s=360))
+    yes, go_on = await _waits(monkeypatch, app, partition=partition)
+    held, go = asyncio.Event(), asyncio.Event()
+    real = scheduler_ops._release_blocks_over_login
+
+    async def slow(*a, **k):
+        out = await real(*a, **k)
+        held.set()
+        await go.wait()
+        return out
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", slow)
+    ends = asyncio.create_task(server._teardown_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(held.wait(), 20)
+    provisioned = _counted(monkeypatch, warmth, "_provision")
+    go_on.set()
+    out = await asyncio.wait_for(yes, 20)
+    assert (out.status, out.reason, provisioned) == ("busy", "call_in_flight", []), out
+    assert app.blocks_asked == 1 and not app.block_confirming and not app.block_reserved
+    assert [r["state"] for r in _rows(app) if r["partition"] == "shared"] == ["refused"] * (partition == "shared")
+    go.set()
+    st = await asyncio.wait_for(ends, 25)
+    assert (st.status, app.blocks_open) == ("down", {}), st
+
+
+async def test_a_teardown_that_failed_before_it_let_go_leaves_the_block_to_its_yes(world, monkeypatch):  # noqa: F811
+    """The teardown ends in an error while it releases: the block is up and confirmed as before. The yes given beside
+    it was told to wait, and the same yes now is answered from that block, on its one reservation."""
+    from tests.test_spend_view import _pilot, _up_on
+
+    app, held, go = world.app, asyncio.Event(), asyncio.Event()
+    await _up_on(world, job := _pilot(world, ran_s=360))
+
+    async def fails(*_a, **_k):
+        held.set()
+        await go.wait()
+        raise RuntimeError("the release could not be sent")
+
+    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", fails)
+    ends = asyncio.create_task(server._teardown_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(held.wait(), 20)
+    assert (await asyncio.wait_for(_block(app), 20)).status == "busy"
+    go.set()
+    st = await asyncio.wait_for(ends, 25)
+    assert st.status not in ("down", "tearing_down") and app.shapes["compute"].spend_confirmed, st
+    up = await asyncio.wait_for(_block(app), 20)
+    assert (up.status, up.block_job_id, len(_rows(app)), app.blocks_asked) == ("up", job, 1, 1), up
+
+
+async def test_a_teardown_that_failed_leaves_the_next_yes_its_block(world, monkeypatch):  # noqa: F811
+    """The login node answers the teardown with an error, so the endpoint stays: a yes given while it ran was told to
+    wait, and the same yes after it starts the block there."""
+    from tests.test_spend_view import _answers_on, _pilot
+
+    app = world.app
+
+    async def fails(*_a, **_k):
+        raise RuntimeError("the login node did not answer")
+
+    monkeypatch.setattr(app.facility, "teardown", fails, raising=False)
+    _first, go = await _torn_down_beside(world, monkeypatch, "login node")
+    _answers_on(world, job := _pilot(world, ran_s=0))
+    assert (await asyncio.wait_for(_block(app), 20)).status == "busy"
+    go.set()
+    st = await asyncio.wait_for(server._teardown_endpoint(app, jobs="cancel"), 25)
+    assert st.status not in ("down", "tearing_down") and app.state.endpoint_id == "fake-eid", st
+    up = await asyncio.wait_for(_block(app), 20)
+    assert (up.status, up.block_job_id) == ("up", job), up
+
+
+async def test_a_teardown_clears_no_block_asked_for_after_its_release_began(world, monkeypatch):  # noqa: F811
+    """What a teardown's confirmed release cancelled are the blocks asked for before it began. One recorded later is
+    not among them: it stays on the session's list of blocks that may still have a job."""
+    from hpc_bridge import cost
+
+    app = world.app
+    _first, go = await _torn_down_beside(world, monkeypatch, "release")
+    cost.start_clock(server._shape_runtime(app, "compute"), app, None)
+    go.set()
+    await asyncio.wait_for(asyncio.shield(app.teardown_task), 25)
+    assert list(app.blocks_open) == [2], app.blocks_open
 
 
 async def test_a_poll_that_waited_beside_an_unchanged_block_is_still_a_poll(world, monkeypatch):  # noqa: F811

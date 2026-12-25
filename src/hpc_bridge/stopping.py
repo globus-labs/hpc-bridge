@@ -2104,6 +2104,7 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
         await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
         # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
+        asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
         confirmed, _detail = await scheduler_ops._release_blocks_over_login(app, eid, commands._login_runner(app))
         app.teardown_release = bool(confirmed)
         # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
@@ -2113,7 +2114,7 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         await warmth._drop_compute_shape(app, released=bool(confirmed))
         # (until the endpoint is deleted, a check of ours still queued there may start one more block)
         queued = warmth._unresolved_count(app, eid, ([], None)) > 0
-        if confirmed and spend_view.settle_released(app, eid, queued=queued):
+        if confirmed and spend_view.settle_released(app, eid, asked=asked, queued=queued):
             # a block no worker answered on: what its job billed is read now, while the login node still answers
             with contextlib.suppress(Exception):   # (unread: its row says at most what it was confirmed for)
                 await asyncio.wait_for(governance.tick(app), TEARDOWN_READ_S)
@@ -2124,7 +2125,7 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         gate = await _teardown_preauth_gate(app, eid, fac=fac)
         if gate is not None:
             return gate
-        return await _finish_teardown(app, eid, fac=fac)
+        return await _finish_teardown(app, eid, asked=asked, fac=fac)
     except Exception as exc:  # noqa: BLE001 - a waiting call must get a structured answer, never an exception
         return _teardown_failed(app, eid, _raised("teardown", exc), fac=fac)
 
@@ -2182,10 +2183,11 @@ async def _await_teardown(app: AppCtx, task: asyncio.Task[EndpointStatus]) -> En
     )
 
 
-async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> EndpointStatus:
+async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, fac: Any = None) -> EndpointStatus:
     """The login-node half of teardown (the facility's `teardown()`), then clear ALL shape/state. Runs inside
     `app.teardown_task` so a slow login node cannot hold the MCP call — or be interrupted by its client. `fac` is
-    the facility snapshotted when the teardown was claimed, never whatever is bound by the time this runs."""
+    the facility snapshotted when the teardown was claimed, never whatever is bound by the time this runs. `asked`: the
+    blocks asked for before its release began (`cost.all_gone`); None: every one."""
     fac = fac if fac is not None else app.facility
     released = ("block released" if app.teardown_release is not False else
                 "block release dispatched but NOT confirmed — the facility's idle-release is the backstop")
@@ -2269,7 +2271,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, fac: Any = None) -> Endpoin
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
             warmth._end_left_behind(app, eid)
-            cost.all_gone(app, eid)
+            cost.all_gone(app, eid, asked=asked)
             governance.end_gone_blocks(app, eid)
         else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
             for b in app.left_behind:

@@ -411,6 +411,23 @@ def _check_yes(app: AppCtx, rt: ShapeRuntime, asked: _Asked, yes: _Yes) -> None:
         raise _YesUnreserved
 
 
+def _beside_a_teardown(app: AppCtx, shape: str) -> EndpointStatus | None:
+    """The answer to a yes to a compute block while a teardown runs on in the background (`AppCtx.teardown_task`):
+    `busy`, and nothing is set or started; None: no teardown runs. A block started now would be on an endpoint that is
+    being removed: that teardown's release may have looked for its blocks already, and once the endpoint is gone no call
+    could release this one. A yes to the block already confirmed is answered so too: the check it sends starts another
+    block where the release has cancelled that one.
+    The answer that counts is read under app.lock, under which a teardown is claimed too (`_ensure_up_steps`): from its
+    claim to its end no yes is recorded. `_checked_args` looks first without the lock, before anything is reserved."""
+    if app.teardown_task is None or app.teardown_task.done():
+        return None
+    return calls._set_nothing(EndpointStatus(
+        status="busy", reason=sched_channel.CALL_IN_FLIGHT, block_state=calls._standing_block(app, shape),
+        endpoint_id=app.state.endpoint_id,
+        notice=("Nothing was started: a teardown of this endpoint is still running, and would leave a block started "
+                "now with nothing to release it. Make the same call again once it has ended.")))
+
+
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
@@ -492,6 +509,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         rt = _shape_runtime(app, shape)
         if confirm_spend and shape == DEFAULT_SHAPE:
             _check_yes(app, rt, asked, yes)
+            if (wait := _beside_a_teardown(app, shape)) is not None:
+                return wait
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
@@ -603,6 +622,8 @@ async def _checked_args(
                            partition=partition, account=account, walltime=walltime, sizing=sizing)
         if yes.block is None:   # (a pass made again keeps the first one's: what the user said yes to)
             yes.block = would
+        if (wait := _beside_a_teardown(app, shape)) is not None:
+            return wait
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await governance.block_admission(app, shape, partition=partition, account=account,

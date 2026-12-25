@@ -51,7 +51,11 @@ if hasattr(os, "getuid"):
 _CM_TOUCHED: list[tuple[str, str]] = []
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
-os.environ.setdefault("HPC_BRIDGE_STATE_DIR", tempfile.mkdtemp(prefix="hpcb-harness-state-"))
+# The run's own state dir, unless the caller gave one. The process that makes it removes it as it ends: under
+# pytest-xdist the controller, whose workers have ended by then. One a caller gave is never removed. As tests/conftest.py.
+if "HPC_BRIDGE_STATE_DIR" not in os.environ:
+    os.environ["HPC_BRIDGE_STATE_DIR"] = tempfile.mkdtemp(prefix="hpcb-harness-state-")
+    atexit.register(shutil.rmtree, os.environ["HPC_BRIDGE_STATE_DIR"], True)
 # Under pytest-xdist each worker takes a subdirectory of its own (gw0, gw1, ...), before anything opens the state dir.
 # As tests/conftest.py.
 if _worker := os.environ.get("PYTEST_XDIST_WORKER"):

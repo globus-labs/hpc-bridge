@@ -199,7 +199,7 @@ def _reprove_module():
 
 @pytest.mark.parametrize("seed,eid", [("ncsa-delta.yaml", "delta"), ("anvil.yaml", "anvil"),
                                       ("globus-cluster.yaml", "globus-labs")])
-def test_recording_a_verification_edits_only_that_entry_and_keeps_comments(seed, eid):
+def test_recording_a_verification_edits_only_that_entry_and_keeps_comments(seed, eid, tmp_path):
     import datetime
 
     rp = _reprove_module()
@@ -209,7 +209,7 @@ def test_recording_a_verification_edits_only_that_entry_and_keeps_comments(seed,
     once = rp.record_verification(text, eid, block, on)
     twice = rp.record_verification(once, eid, dict(block, worker="py3.13.12 dill0.3.9 parsl2026.8.10 on a001"), on)
     for out in (once, twice):
-        entry = next(e for e in BundledCatalog(_write(out, seed)).entries() if e.id == eid)
+        entry = next(e for e in BundledCatalog(_write(tmp_path, out, seed)).entries() if e.id == eid)
         assert entry.last_validated == on and entry.verification.verified_on == on
         assert entry.verification.endpoint_version == "4.18.0" and entry.verification.template_sha256
         assert entry.compute.worker_env.verified_with == "4.18.0"
@@ -219,10 +219,7 @@ def test_recording_a_verification_edits_only_that_entry_and_keeps_comments(seed,
            [ln for ln in twice.splitlines() if ln.lstrip().startswith("#")]
 
 
-def _write(text, name):
-    import tempfile
-
-    d = Path(tempfile.mkdtemp())
+def _write(d, text, name):
     (d / name).write_text(text)
     return d / name
 
@@ -324,7 +321,7 @@ def test_the_notification_text_travels_as_an_argument(monkeypatch):
     assert not any("quoted" in a for a in argv if a.startswith(("display", "on run")))
 
 
-def test_record_verification_replaces_a_block_with_blank_lines_and_comments():
+def test_record_verification_replaces_a_block_with_blank_lines_and_comments(tmp_path):
     import datetime
 
     rp = _reprove_module()
@@ -332,7 +329,7 @@ def test_record_verification_replaces_a_block_with_blank_lines_and_comments():
     noisy = rp.record_verification(text, "anvil", {"endpoint_version": "4.16.0", "worker": "OLD"}, datetime.date(2026, 10, 1))
     noisy = noisy.replace('    worker: "OLD"\n', '\n  # a stray comment\n    worker: "OLD"\n')
     out = rp.record_verification(noisy, "anvil", {"endpoint_version": "4.16.0", "worker": "NEW"}, datetime.date(2026, 10, 9))
-    entry = next(e for e in BundledCatalog(_write(out, "anvil.yaml")).entries() if e.id == "anvil")
+    entry = next(e for e in BundledCatalog(_write(tmp_path, out, "anvil.yaml")).entries() if e.id == "anvil")
     assert entry.verification.worker == "NEW" and "OLD" not in out
     quoted = text.replace("- id: anvil", '- id: "anvil"', 1)
     assert "verified_on: 2026-10-09" in rp.record_verification(quoted, "anvil", {"worker": "x"}, datetime.date(2026, 10, 9))
