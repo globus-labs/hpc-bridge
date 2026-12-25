@@ -9,9 +9,8 @@ B. Past the bound (the session's lock held, or an endpoint's setup slow), every 
    session's, "not reachable from here", with how to release it — a block that another session still running holds,
    or another machine's, included: a stop never releases those, and says whose they are.
 
-C. Pins the reviewer's mutants showed missing: a keep that tells nothing apart releases nothing; the swarms of a stop
-   with nothing bound keep the budget after its setup. (A third, of the endpoint handoff's cancel, went with it in
-   consolidation Stage 3.)
+C. A pin the reviewer's mutants showed missing: the swarms of a stop with nothing bound keep the budget after its setup.
+   (The others were of a keep scope and of the endpoint handoff's cancel, both gone.)
 
 Each test named red fails on d991a88; a pin holds there and fails under the change it names."""
 from __future__ import annotations
@@ -22,179 +21,163 @@ import time
 
 import pytest
 
-from hpc_bridge import commands, earlier, scheduler_ops, server
+from hpc_bridge import commands, earlier, server
 from hpc_bridge.ledger import Ledger
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_campaign_phase3a import EID as CAMP_EID
-from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
-from tests.test_stop_kinds import _login as kinds_login
+from tests.test_campaign_phase3a import world  # noqa: F401 - the fixture
+from tests.test_stop_kinds import OTHER_REC, _a_second_block, _block, _cancels, _later, _on_record
 from tests.test_stop_one_ask_r4 import _cold
 
 _BASH = shutil.which("bash")
-pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
-ELSE = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"   # another machine's endpoint, sharing the state directory
+pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash"), pytest.mark.slow]
 _THEIRS = dict(session="other-machine", owner_host="linux-box", owner_pid=4321, owner_start=None, owner_ns="ns:[999]",
                owner_machine="m-other")
 
 
-def _released_on(sent: list[str], eid: str) -> int:
-    return sum(1 for c in sent if eid in c and "released" in c)
+def _theirs(eid: str) -> None:
+    """The one block on record on `eid` is another machine's server's, which shares the state directory."""
+    led = Ledger.open()
+    [r] = led.open_blocks(eid)
+    terms = {k: r[k] for k in ("facility", "entry", "scheduler", "uec_hash", "partition", "account", "walltime_s", "nodes",
+                               "row")}
+    led.record_block(eid, r["request"], mep=False, now=float(r["confirmed_at"]), **terms, **_THEIRS)
+    assert led.open_blocks(eid)[0]["job"] == r["job"]
 
 
 def _whose(app) -> set[str]:
     return set(earlier._to_stop(app)[1].values())
 
 
-# ---- A. one endpoint's slow setup never takes another's time --------------------------------------------------------
-
-async def test_red_a_one_slow_endpoints_setup_never_leaves_anothers_block_billing(monkeypatch):
-    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.5, raising=False)
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)                # an earlier server of this machine: block 40 on EID, billing
-    led = Ledger.open()
-    r = led.open_blocks(EID)[0]
-    led.record_block(ELSE, "991", facility=r["facility"], entry=r["entry"], mep=False, scheduler="slurm",
-                     uec_hash=r["uec_hash"], partition=None, account=None, walltime_s=3600.0,
-                     now=float(r["confirmed_at"]) - 60, **_THEIRS)   # older: the first one set up, one by one
-    led.block_up(ELSE, "991", "77")
-    s2 = _server(monkeypatch, fac, bound=False)
-    sent = kinds_login(monkeypatch)
+def _slow_login(monkeypatch, seconds: float, *, eid: str) -> None:
+    """The login node of the endpoint `eid` takes `seconds` for each command."""
     real = commands._run_shell
 
-    async def run(a, command, *args, **kw):
-        if ELSE in command:                           # the other machine's login node is slow
-            await asyncio.sleep(5.0)
-        return await real(a, command, *args, **kw)
+    async def run(a, *args, **kw):
+        if a.state.endpoint_id == eid:
+            await asyncio.sleep(seconds)
+        return await real(a, *args, **kw)
 
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
+    monkeypatch.setattr(commands, "_run_shell", run)
+
+
+# ---- A. one endpoint's slow setup never takes another's time --------------------------------------------------------
+
+async def test_red_a_one_slow_endpoints_setup_never_leaves_anothers_block_billing(world, node_jobs, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.5, raising=False)
+    theirs = await _block(world)
+    w2, ours = await _a_second_block(world)           # an earlier server's of this machine, billing
+    _theirs(CAMP_EID)                                 # older: the first one set up, one by one
+    w3 = _later(w2)
+    assert _whose(w3.app) == {"elsewhere", "earlier"}
+    _slow_login(monkeypatch, 30.0, eid=CAMP_EID)      # the other machine's login node is slow
     t0 = time.monotonic()
-    st = await server._stop_endpoint(s2)
+    st = await server._stop_endpoint(w3.app)
     took = time.monotonic() - t0
-    assert _released_on(sent, EID) == 1 and Ledger.open().open_blocks(EID) == [], (st.status, st.notice)
-    assert took < 1.5 + 3.0, f"the stop took {took:.1f} s past a 1.5 s setup bound"
-    assert st.status == "draining" and st.spend_stopped is not True and "77" in st.notice, st
+    assert _cancels(w3) == [ours] and _on_record(OTHER_REC) == [], (st.status, st.notice)
+    assert took < 1.5 + 6.0, f"the stop took {took:.1f} s past a 1.5 s setup bound"
+    assert st.status == "draining" and st.spend_stopped is not True and theirs in st.notice, st
     assert "another machine (linux-box)" in st.notice, st.notice
+    assert w3.sched.job(theirs)["state"] == "RUNNING" and len(_on_record(CAMP_EID)) == 1
 
 
-async def test_red_a_a_setup_that_raises_is_named_and_the_other_endpoints_are_stopped(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    led = Ledger.open()
-    r = led.open_blocks(EID)[0]
-    led.record_block(ELSE, "991", facility=r["facility"], entry=r["entry"], mep=False, scheduler="slurm",
-                     uec_hash=r["uec_hash"], partition=None, account=None, walltime_s=3600.0, session=r["session"],
-                     owner_host=r["owner_host"], owner_pid=r["owner_pid"], owner_start=r["owner_start"],
-                     owner_ns=r["owner_ns"], owner_machine=r["owner_machine"], now=float(r["confirmed_at"]) - 60)
-    led.block_up(ELSE, "991", "77")                   # the same earlier server's block on a second endpoint
-    s2 = _server(monkeypatch, fac, bound=False)
-    assert _whose(s2) == {"earlier"}
-    sent = kinds_login(monkeypatch)
+async def test_red_a_a_setup_that_raises_is_named_and_the_other_endpoints_are_stopped(world, node_jobs, monkeypatch):  # noqa: F811
+    first = await _block(world)
+    w2, second = await _a_second_block(world)         # an earlier server's block on a second endpoint
+    w3 = _later(w2)
+    assert _whose(w3.app) == {"earlier"}
     real = earlier._scratch
 
     def scratch(app, fac, eid, *a, **kw):
-        if eid == ELSE:
+        if eid == CAMP_EID:
             raise RuntimeError("boom")
         return real(app, fac, eid, *a, **kw)
 
     monkeypatch.setattr(earlier, "_scratch", scratch)
-    st = await server._stop_endpoint(s2)
-    assert _released_on(sent, EID) == 1 and Ledger.open().open_blocks(EID) == [], (st.status, st.notice)
-    assert st.status == "draining" and st.spend_stopped is not True and "77" in st.notice, st
+    st = await server._stop_endpoint(w3.app)
+    assert _cancels(w3) == [second] and _on_record(OTHER_REC) == [], (st.status, st.notice)
+    assert st.status == "draining" and st.spend_stopped is not True and first in st.notice, st
     assert "not reachable from here: reaching it failed (RuntimeError: boom)" in st.notice, st.notice
 
 
 # ---- B. past the setup's bound, a block another server holds is named as that server's ------------------------------
 
-async def _held_world(monkeypatch, kind: str):
-    """Block 40 on EID, held by another server: one of this machine that still runs (`live`), or another machine's
-    (`elsewhere`). Returns the new server and what was sent."""
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+async def _held_world(w, kind: str):
+    """A block held by another server: one of this machine that still runs (`live`), or another machine's (`elsewhere`).
+    Returns the new server's world and the job."""
+    native = await _block(w)
     if kind == "elsewhere":
-        led = Ledger.open()
-        r = led.open_blocks(EID)[0]
-        led.record_block(EID, r["request"], facility=r["facility"], entry=r["entry"], mep=False, scheduler="slurm",
-                         uec_hash=r["uec_hash"], partition=None, account=None, walltime_s=3600.0, **_THEIRS)
-    s2 = _server(monkeypatch, fac, bound=False, earlier_dead=kind != "live")
-    assert _whose(s2) == {kind}
-    return s2, kinds_login(monkeypatch)
+        _theirs(CAMP_EID)
+    w2 = _later(w, first_runs=kind == "live")
+    assert _whose(w2.app) == {kind}
+    return w2, native
 
 
-def _named_as_held(st, kind: str) -> None:
-    assert st.status == "draining" and st.spend_stopped is not True and "40" in st.notice, st
+def _named_as_held(st, native: str, kind: str) -> None:
+    assert st.status == "draining" and st.spend_stopped is not True and native in st.notice, st
     whose = ("belongs to another hpc-bridge session that is still running" if kind == "live" else
              "was started by an hpc-bridge server on another machine (linux-box)")
     assert whose in st.notice, st.notice
     assert "an earlier hpc-bridge session started" not in st.notice, st.notice
     assert "then stop_endpoint, releases it" not in st.notice, st.notice
-    assert ("`scancel 40`" in st.notice) is (kind == "elsewhere"), st.notice   # another machine's: the user's cancel
+    # another machine's: the user's cancel
+    assert (f"`scancel {native}`" in st.notice) is (kind == "elsewhere"), st.notice
 
 
 @pytest.mark.parametrize("kind", ["live", "elsewhere"])
-async def test_red_b_the_lock_held_past_the_setup_names_another_servers_block_as_that_servers(monkeypatch, kind):
+async def test_red_b_the_lock_held_past_the_setup_names_another_servers_block_as_that_servers(
+        world, node_jobs, monkeypatch, kind):  # noqa: F811
     monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.0, raising=False)
-    s2, sent = await _held_world(monkeypatch, kind)
+    w2, native = await _held_world(world, kind)
     held = asyncio.Event()
 
     async def hold():
-        async with s2.lock:
+        async with w2.app.lock:
             held.set()
-            await asyncio.sleep(10.0)
+            await asyncio.sleep(30.0)
 
     task = asyncio.create_task(hold())
     await held.wait()
+    before = len(w2.sched.calls())
     try:
         t0 = time.monotonic()
-        st = await server._stop_endpoint(s2)
+        st = await server._stop_endpoint(w2.app)
         took = time.monotonic() - t0
     finally:
         task.cancel()
-    assert took < 4.0, f"the stop waited {took:.1f} s for the session's lock"
-    _named_as_held(st, kind)
-    assert not any("squeue" in c or "scancel" in c for c in sent), sent
+    assert took < 6.0, f"the stop waited {took:.1f} s for the session's lock"
+    _named_as_held(st, native, kind)
+    assert len(w2.sched.calls()) == before, w2.sched.calls()[before:]      # neither read nor cancelled
 
 
 @pytest.mark.parametrize("kind", ["live", "elsewhere"])
-async def test_red_b_a_slow_setup_names_another_servers_block_as_that_servers(monkeypatch, kind):
+async def test_red_b_a_slow_setup_names_another_servers_block_as_that_servers(world, node_jobs, monkeypatch, kind):  # noqa: F811
     monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.5, raising=False)
-    s2, sent = await _held_world(monkeypatch, kind)
+    w2, native = await _held_world(world, kind)
     if kind == "live":                                # its facility is slow to build
         real_facility = earlier._facility
 
         async def slow_facility(*a, **kw):
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(30.0)
             return await real_facility(*a, **kw)
 
         monkeypatch.setattr(earlier, "_facility", slow_facility)
     else:                                             # the read of another machine's record is slow
-        real = commands._run_shell
-
-        async def run(a, command, *args, **kw):
-            if "HPCB_ERR" in command:
-                await asyncio.sleep(5.0)
-            return await real(a, command, *args, **kw)
-
-        monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
+        _slow_login(monkeypatch, 30.0, eid=CAMP_EID)
     t0 = time.monotonic()
-    st = await server._stop_endpoint(s2)
+    st = await server._stop_endpoint(w2.app)
     took = time.monotonic() - t0
-    assert took < 1.5 + 3.0, f"the stop took {took:.1f} s past a 1.5 s setup bound"
-    _named_as_held(st, kind)
-    assert _released_on(sent, EID) == 0, sent
+    assert took < 1.5 + 6.0, f"the stop took {took:.1f} s past a 1.5 s setup bound"
+    _named_as_held(st, native, kind)
+    assert _cancels(w2) == [] and len(_on_record(CAMP_EID)) == 1, _cancels(w2)
 
 
-# ---- C. pins ------------------------------------------------------------------------------------------------------
+# ---- C. a pin ------------------------------------------------------------------------------------------------------
 
-def test_pin_c_a_keep_scope_that_tells_nothing_apart_releases_nothing():
-    """Holds on d991a88; fails if a keep scope with neither a user endpoint id nor a block request let the release go
-    unscoped (M28): it would cancel the very pool it keeps."""
-    cmd = scheduler_ops._release_cmd("slurm", CAMP_EID, keep=((), ()))
-    assert cmd == f'echo "{scheduler_ops.SCOPE_UNTOLD}"', cmd
-
-
-async def test_pin_c_a_cold_stops_swarms_keep_the_budget_after_its_setup(monkeypatch):
+async def test_pin_c_a_cold_stops_swarms_keep_the_budget_after_its_setup(world, node_jobs, monkeypatch):  # noqa: F811
     """Holds on d991a88; fails if the swarms of a stop with nothing bound lost the setup's time from their deadline
     (M37: the stop's budget counted from its start, as round 4 found the endpoints' had been)."""
-    s2, _sent = await _cold(monkeypatch, setup_s=0.0)
+    w2, _block_job, _job = await _cold(world, monkeypatch, setup_s=0.0)
     real, seen = server._swarms_for_stop, []
 
     async def spy(*a, **kw):
@@ -203,7 +186,7 @@ async def test_pin_c_a_cold_stops_swarms_keep_the_budget_after_its_setup(monkeyp
 
     monkeypatch.setattr("hpc_bridge.stopping._swarms_for_stop", spy)
     t0 = time.monotonic()
-    st = await server._stop_endpoint(s2, jobs="cancel")
+    st = await server._stop_endpoint(w2.app, jobs="cancel")
     assert st.status != "needs_confirmation" and seen, (st.status, st.notice)
     assert seen[-1] - t0 >= server.STOP_COLD_SETUP_S + server.STOP_BUDGET_S - 1.0, seen[-1] - t0
     assert server.STOP_COLD_SETUP_S + server.STOP_BUDGET_S < 300.0

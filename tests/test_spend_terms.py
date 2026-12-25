@@ -30,7 +30,9 @@ from hpc_bridge.notices.spend import _terms_line
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_endpoint
+from tests.fake_sched import FakeSched
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support import node_block
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
 
@@ -110,6 +112,14 @@ async def _ssh_connect(monkeypatch, entry: CatalogEntry, *, balance: str = "") -
 
     res = await connect._connect_facility(app, entry.id, run_login=run_login)
     return app, res
+
+
+def _node_jobs(monkeypatch, tmp_path, app: AppCtx, scheduler: str = "slurm"):
+    """What a yes needs on an SSH route, whose block is a node job: a scheduler, and a sign-in to the exchange."""
+    node_block.quick(monkeypatch, tmp_path)
+    if "login" in app.shapes:
+        app.shapes["login"].runner = None   # (the connect's own stand-in answers no command)
+    return node_block.equip(app, tmp_path, FakeSched(tmp_path / "sched", scheduler=scheduler, user="u"))
 
 
 # --- BlockTerms on every spend answer, on both tools -----------------------------------------------------------------
@@ -259,7 +269,7 @@ async def test_no_account_needed_only_where_the_registry_says_so(monkeypatch):
     assert origin.account_needed is None and origin.partition == "byo_details"
 
 
-async def test_env_presets_are_named_as_presets(monkeypatch):
+async def test_env_presets_are_named_as_presets(monkeypatch, tmp_path):
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "expanse")
     monkeypatch.setenv("HPC_BRIDGE_PARTITION", "debug")
     monkeypatch.setenv("HPC_BRIDGE_ACCOUNT", "abc123")
@@ -274,8 +284,11 @@ async def test_env_presets_are_named_as_presets(monkeypatch):
     assert "State these terms to the user in one line and start: ensure_endpoint_up(confirm_spend=True)." in res.notice
     assert "ask the user" not in res.notice
     # ...and once this session names one, it is this call's
-    up = await _ensure_endpoint_up(app, shape="compute", account="chi999", confirm_spend=True)
-    assert up.status == "up" and (up.block.account, up.block.account_source) == ("chi999", "this_call")
+    w = _node_jobs(monkeypatch, tmp_path, app)
+    yes = await _ensure_endpoint_up(app, shape="compute", account="chi999", confirm_spend=True)
+    assert (yes.status, yes.block.account, yes.block.account_source) == ("provisioning", "chi999", "this_call"), yes
+    [job] = w.sched.jobs().values()
+    assert (job["account"], job["partition"]) == ("chi999", "debug"), job
 
 
 async def test_a_template_default_queue_is_named_as_the_facilitys():

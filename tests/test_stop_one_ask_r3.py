@@ -21,14 +21,24 @@ import time
 
 import pytest
 
-from hpc_bridge import sched_channel, sched_jobs, server, stopping, swarm_sched, work_queue
+from hpc_bridge import (
+    commands,
+    counterpart_driver,
+    earlier,
+    sched_channel,
+    sched_jobs,
+    server,
+    stopping,
+    swarm_sched,
+    work_queue,
+)
 from hpc_bridge.agents import Agent
 from hpc_bridge.context import SshLeft
 from hpc_bridge.ledger import Ledger
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
-from tests.test_restart_block_record import EID, _connect, _listing, _server, _session_1, _Slurm
-from tests.test_stop_kinds import JID, _a_swarm
+from tests.test_stop_kinds import JID, _a_swarm, _block, _cancels, _later
 from tests.test_stop_one_ask_r2 import JID2, OTHER, _answers, _cancelled, _claims, _running
 
 _BASH = shutil.which("bash")
@@ -181,20 +191,17 @@ async def test_red_d3_a_swarm_past_its_share_is_named_not_ended(world, monkeypat
 
 
 @pytest.mark.slow
-async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(world, monkeypatch):  # noqa: F811
+async def test_red_d6_the_release_takes_only_what_is_left_of_the_stops_budget(world, node_jobs, monkeypatch):  # noqa: F811
+    native = await _block(world)
+    world.sched.knob(cancel_lag=10**6)                        # cancelled, and listed on: a release waits as long as it may
     budget = _small_budget(monkeypatch)
-    real = stopping._release_until_settled
-
-    async def slow(app, eid, checks, wait_s, deadline, **kw):   # a release that takes all the time it is given
-        await asyncio.sleep(max(0.0, min(12.0, deadline - time.monotonic())))
-        return await real(app, eid, checks, wait_s, deadline, **kw)
-
-    monkeypatch.setattr("hpc_bridge.stopping._release_until_settled", slow)
+    assert budget + 2.0 < counterpart_driver.RELEASE_S        # its own bound is not the one that ends it here
     t0 = time.monotonic()
     st = await server._stop_endpoint(world.app)
     took = time.monotonic() - t0
     assert took < budget + 2.0, f"the stop took {took:.1f} s of its {budget:g} s"
-    assert st.status in ("down", "draining"), st
+    assert _cancels(world) == [native] and st.status == "draining" and st.spend_stopped is not True, st
+    assert native in st.notice, st.notice                     # still listed: never `down`, and named
 
 
 async def test_red_d7_a_cancel_that_did_not_finish_in_its_share_is_named_and_never_stopped(world, monkeypatch):  # noqa: F811
@@ -235,14 +242,15 @@ async def test_red_d5_a_stop_whose_release_refused_still_says_what_it_did_to_its
 
 # ---- E. a refusal names a block that bills on the endpoint, whoever's it is ---------------------------------------
 
-async def test_red_e_a_refusal_names_an_earlier_servers_block_on_the_endpoint(monkeypatch):
-    fac = _Slurm()
-    _s1, n = await _session_1(monkeypatch, fac)               # block job 40 on EID, its server gone
-    s2 = _server(monkeypatch, fac)
-    await _connect(s2, _listing(n=n))
-    assert sched_jobs.session_block(s2, EID) == {"block_state": "warm", "block_job_id": "40"}
-    st = sched_jobs.cancel_refused(s2, sched_jobs.StopCancel(rows=[], failed={"job-x": "x"}, error="x"), eid=EID)
-    assert (st.block_state, st.block_job_id) == ("warm", "40"), st
+@pytest.mark.slow
+async def test_red_e_a_refusal_names_an_earlier_servers_block_on_the_endpoint(world, node_jobs):  # noqa: F811
+    native = await _block(world)                              # its server is gone, and the job runs on
+    w2 = _later(world)
+    w2.app.state.endpoint_id = CAMP_EID                       # a later server, connected to the same endpoint
+    await earlier.refresh(w2.app, CAMP_EID, commands._login_runner(w2.app))
+    assert sched_jobs.session_block(w2.app, CAMP_EID) == {"block_state": "warm", "block_job_id": native}
+    st = sched_jobs.cancel_refused(w2.app, sched_jobs.StopCancel(rows=[], failed={"job-x": "x"}, error="x"), eid=CAMP_EID)
+    assert (st.block_state, st.block_job_id) == ("warm", native), st
 
 
 def test_red_e2_a_refusal_names_the_block_a_rebind_left_on_the_endpoint_it_asked_about(world):  # noqa: F811
