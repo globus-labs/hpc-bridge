@@ -872,10 +872,6 @@ def facility_ssh(app: AppCtx) -> SshGateway:
     """The bound facility's SSH side, empty where it has none (facility.base.SshGateway)."""
     return ssh_of(app.facility)
 
-def _facility_shapes(facility: object) -> tuple[str, ...]:
-    """The shapes `facility` can serve (bound or not): its `supported_shapes`, else every shape."""
-    return capabilities_of(facility).shapes
-
 def _supported_shapes(app: AppCtx) -> tuple[str, ...]:
     """The shapes the bound facility can serve. Default: every shape (a personal endpoint renders
     our own template, which has both). A facility-run multi-user endpoint declares

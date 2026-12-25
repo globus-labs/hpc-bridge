@@ -42,7 +42,7 @@ from typing import Any, Literal
 from . import earlier, ledger_session, meter, resources, sched_channel, shapes
 from . import envs as env_mod
 from .agents import yes_covers
-from .context import AppCtx, facility_caps, facility_key, facility_meta, scheduler_of
+from .context import AppCtx, facility_caps, facility_key, facility_meta, scheduler_of, serves
 from .ledger import (
     ENVELOPE_ADMITTING,
     JOB_LIVE,
@@ -2458,7 +2458,7 @@ def _block_over(app: AppCtx, b: BlockBudget, top: float, open_: float, clash: st
     return (f"{head}; {fig_up(open_ + b.held)} is held already, so {fig_down(left)} is left, and this block needs up "
             f"to {fig_up(b.price.worst)}. A shorter or smaller block may fit, or this one once what is held has ended."
             + (" An earlier session's block here holds some of it: stop_endpoint releases that block."
-               if facility_caps(app).can_cancel_blocks and _earlier_block_held(app) else ""))
+               if serves(app) and _earlier_block_held(app) else ""))
 
 
 def _earlier_block_held(app: AppCtx) -> bool:
