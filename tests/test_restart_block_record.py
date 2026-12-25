@@ -289,6 +289,7 @@ async def test_2_a_yes_on_the_same_terms_reuses_the_earlier_block(monkeypatch):
     assert len(rows) == 1 and rows[0]["session"] == s2.session_token        # this session's block now
 
 
+@pytest.mark.slow
 async def test_2_a_yes_on_other_terms_asks_first_and_starts_the_second_block_only_on_a_yes_given_knowing(monkeypatch):
     fac = _Slurm()
     _s1, job = await _session_1(monkeypatch, fac)
