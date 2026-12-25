@@ -140,10 +140,11 @@ def test_the_account_and_queue_ban_reads_the_written_line(base, opts, line):
     (_SLURM, "-N 2", "#SBATCH -N 2"), (_SLURM, "--nodes=2", "#SBATCH --nodes=2"), (_SLURM, "-vN 2", "#SBATCH -vN 2"),
 ])
 def test_the_walltime_and_the_node_count_are_never_set_there(base, opts, line):
-    # parsl writes both BEFORE scheduler_options, and a later directive overrides them: past what the user confirmed
+    # a block's job script writes both itself, after these lines (sched_jobs.job_header): the line would do nothing
     msg = _refusal(opts, base)
     assert "sets the walltime or the node count" in msg and repr(line) in msg
     assert "details' `walltime`" in msg and "one node per block" in msg
+    assert "hpc-bridge writes both itself, after the scheduler_options lines" in msg and "parsl" not in msg
 
 
 @pytest.mark.parametrize("opts", ["#SBATCH --time-min=10", "#SBATCH -q normal", "#SBATCH --constraint=a100"])

@@ -28,8 +28,8 @@ from hpc_bridge.sched_adapter import PBS, SLURM, adapter_for, of, scheduler_name
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 SEAM = SRC / "facility" / "base.py"
 
-# The `== "pbs"` / `== "slurm"` comparisons this stage left, by module: the Parsl stack Stage 11 deletes (its compute
-# templates in facility/remote.py, the pilot and release queries in scheduler_ops.py), discovery's parse of what a
+# The `== "pbs"` / `== "slurm"` comparisons still there, by module: a profile's own defaults, which only one scheduler
+# has (facility/remote.py: PBS's cpus_per_node and select_options, Slurm's exclusive), discovery's parse of what a
 # login node printed, the PBS directive grammar (uep_template._directive_problem), PBS's queue-placed sizing rule
 # (resources.effective), and the uploaded node program, which cannot import hpc_bridge (counterpart.py). A new branch
 # on the raw name goes through the adapter (sched_adapter) instead: lower a count here when one goes, never raise it.

@@ -1,9 +1,11 @@
 import asyncio
 import base64
+import json
 from pathlib import Path
 
 import jinja2
 import jinja2.sandbox
+import jsonschema
 import pytest
 import yaml as _yaml
 
@@ -80,7 +82,6 @@ def _sanitize_user_json(opts):
     YAML-injection guard), which QUOTES strings ("x" -> '"x"'). Tests MUST apply this or
     they miss the whole class of bug where a quoted string breaks an in-template compare or
     gets double-encoded by `| tojson` (both shipped to Anvil before being caught)."""
-    import json
 
     def inner(v):
         if isinstance(v, dict):
@@ -179,6 +180,74 @@ def test_an_endpoint_an_older_hpc_bridge_configured_still_serves_the_login_shape
     assert engine["max_workers_per_node"] == workers
 
 
+# An endpoint is shared by every computer of the user's: an hpc-bridge from before the blocks became jobs of our own
+# still asks this endpoint for them, and the template, which reads none of its keys, ran its commands on the login node.
+
+# what such an hpc-bridge sends for a compute block (the last three: from before its first release), and for its login
+OLDER_COMPUTE = {"released": {"compute": True, "hpcb_block": 1}, "compute": {"compute": True},
+                 "slurm": {"provider_type": "SlurmProvider"}, "pbs": {"provider_type": "PBSProProvider"},
+                 "is_slurm": {"is_slurm": True}}
+OLDER_LOGIN = {"released": {"provider_type": "LocalProvider", "max_workers_per_node": 1, "compute": False},
+               "is_slurm": {"provider_type": "LocalProvider", "is_slurm": False}, "empty": {}}
+
+
+@pytest.fixture
+async def written(monkeypatch):
+    """The files `write_config` leaves in the endpoint's directory, by name, with the facility's own template."""
+    files = {}
+
+    async def fake_ssh_exec(target, cmd, *, stdin=None, **kw):
+        files[cmd.rstrip('"').rpartition("/")[2]] = stdin
+        return (0, "", "")
+
+    monkeypatch.setattr(remote, "ssh_exec", fake_ssh_exec)
+    template, _ = SlurmFacility(_profile(), cli=None).config_template(Profile())
+    await RemoteEndpointCLI(SshTarget("h", "u", "k"), "true").write_config("hpc-bridge", "display_name: x\n", template)
+    return files
+
+
+async def test_write_config_writes_the_schema_beside_the_template(written):
+    assert set(written) == {"config.yaml", "user_config_template.yaml.j2", "user_config_schema.json"}
+    schema = json.loads(written["user_config_schema.json"])
+    jsonschema.validators.validator_for(schema).check_schema(schema)
+    assert schema["additionalProperties"] is True   # a config carries the facility's defaults too
+
+
+@pytest.mark.parametrize("profile", [_profile, _pbs_profile], ids=["slurm", "pbs"])
+@pytest.mark.parametrize("login", ["session", "build", "plain", *(f"older-{k}" for k in OLDER_LOGIN)])
+async def test_every_login_config_passes_the_schema_and_the_template(written, profile, login):
+    fac = SlurmFacility(profile(), cli=None)
+    defaults = fac.config_template(Profile())[1]
+    older = login.removeprefix("older-")
+    uec = {**defaults, **OLDER_LOGIN[older]} if older != login else _login_configs(defaults)[login][0]
+    for config in (fac.dispatch_uec(uec), OLDER_LOGIN.get(older, uec)):   # with the facility's defaults, and without
+        jsonschema.validate(config, json.loads(written["user_config_schema.json"]))
+        assert _render(written["user_config_template.yaml.j2"], config)["engine"]["provider"]["type"] == "LocalProvider"
+
+
+@pytest.mark.parametrize("older", OLDER_COMPUTE)
+async def test_an_older_hpc_bridges_compute_config_is_refused_with_what_to_do(written, older):
+    fac = SlurmFacility(_profile(), cli=None)
+    uec = {**fac.config_template(Profile())[1], **OLDER_COMPUTE[older]}
+    with pytest.raises(jsonschema.ValidationError) as refused:
+        jsonschema.validate(uec, json.loads(written["user_config_schema.json"]))
+    # as that hpc-bridge shows it to its user: the endpoint's notice, its lines joined, cut to 600 characters
+    said = " ".join(f"TaskExecutionFailed: Unable to start user endpoint process for {'u' * 32} [exit code: 73; "
+                    f"(ValidationError) {refused.value}]".split())[:600].replace("' '", "")
+    assert "This endpoint runs login-node commands only" in said and "upgrade hpc-bridge on the computer" in said
+    # the template alone refuses it too, where the schema file is gone or not read
+    with pytest.raises(jinja2.UndefinedError, match="compute_blocks_require_newer_hpc_bridge"):
+        _render(written["user_config_template.yaml.j2"], uec)
+
+
+async def test_the_guard_leaves_no_trace_in_the_rendered_login_config(written):
+    template = written["user_config_template.yaml.j2"]
+    assert len(template.splitlines()) <= 20
+    text = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(template).render()
+    assert text.startswith("# hpc-bridge env_setup: ") and text.splitlines()[1] == "engine:"
+    assert remote.configured_worker_init(template) == _profile().worker_init
+
+
 def test_the_real_endpoint_builds_the_login_shape_from_the_template(tmp_path):
     # globus-compute-endpoint itself (Linux CI): its renderer, then its loader, which builds the engine and provider
     from dataclasses import replace as _dc_replace
@@ -194,6 +263,7 @@ def test_the_real_endpoint_builds_the_login_shape_from_the_template(tmp_path):
         if "interface" not in uec:
             uec = {**uec, "interface": "lo"}
         text = utils.render_config_user_template(None, tmpl, tmp_path / "t.yaml.j2", who,
+                                                 user_config_schema=json.loads(remote._LOGIN_SCHEMA),
                                                  user_opts=fac.dispatch_uec(uec))
         config = utils.load_config_yaml(text)
         try:

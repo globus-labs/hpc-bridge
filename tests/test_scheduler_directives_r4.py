@@ -110,7 +110,7 @@ def test_a_slurm_facility_is_pointed_at_the_gpus_argument_not_select_options(opt
     # resource requests (review round 1) a Slurm block's GPUs are ensure_endpoint_up(gpus=…), never a directive
     msg = _refusal(opts, _SLURM)
     assert f"ensure_endpoint_up(gpus={gpus})" in msg and "select_options is PBS only" in msg
-    assert "write it as select_options" not in msg and "parsl writes the block's own select" not in msg
+    assert "write it as select_options" not in msg and "writes the block's own select" not in msg
     with pytest.raises(binding.TermsDirectiveError, match="the block's size"):
         binding._entry_from_details("mine", FacilityDetails(**_SLURM, scheduler_options="#SBATCH --gres=gpu:4"))
 
@@ -146,8 +146,11 @@ def test_the_ingest_refuses_select_options_where_nothing_renders_them(which):
 
 
 def test_advice_for_a_chunk_without_ncpus_names_cpus_per_node():
-    # review r4 #9: without it parsl's chunk is select=1:ncpus=1:ngpus=4 (one core, on a shared-node site)
+    # review r4 #9: without it the block's chunk is select=1:ncpus=1:ngpus=4 (one core, on a shared-node site)
     msg = _refusal("-l select=1:ngpus=4")
     assert "write it as select_options='ngpus=4', with cpus_per_node=<the cores per node> if it is not set" in msg
-    assert "ncpus=1" in msg
+    assert "(without it the block's chunk asks for ncpus=1)" in msg
+    # the block's job script writes its own select after the facility's lines (sched_jobs.job_header)
+    assert "hpc-bridge writes the block's own select=<nodes>:ncpus=… after the scheduler_options lines" in msg
+    assert "parsl" not in msg
     assert "cpus_per_node=<the cores" not in _refusal("#PBS -l select=1:ncpus=64:ngpus=4")
