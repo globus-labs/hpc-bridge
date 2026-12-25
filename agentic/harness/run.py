@@ -1350,6 +1350,16 @@ def _own_job_names(scen, trace: Trace | None, scheduler: str) -> tuple[list[str]
             if own_jobs.NAME.match(name) and not _kept(scheduler, native, name, keep)], why
 
 
+def _own_block_scripts(last: int = 20) -> list[str]:
+    """The batch scripts of the blocks this cell's servers submitted themselves, the newest `last`: what a block said is
+    in its script's directory. A swarm's jobs are left out: their output is the agents' own."""
+    if not own_jobs.ledger_path().exists():
+        return []
+    rows = sorted((r for r in own_jobs.tables()[0].get("job", []) if r["source"] in own_jobs.BLOCK_SOURCES),
+                  key=lambda r: r["created_at"])
+    return [str(r["script_path"]) for r in rows if r["script_path"]][-last:]
+
+
 def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
     """Tear down THIS RUN's endpoint and blocks — and nothing else the pool user owns — unless the
     scenario keeps state for a reuse chain (TEARDOWN != 'delete'). Runs AFTER postchecks so cleanup
@@ -1389,7 +1399,7 @@ def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tu
             eids.append(m.group(0))
     logs = ""
     if (name or eids) and (t := step("log capture", 90, 20)):  # capture BEFORE delete erases the evidence
-        _rc, logs = _ssh_run(capture_logs_cmd(name or "no-endpoint-name", eids), timeout=t)
+        _rc, logs = _ssh_run(capture_logs_cmd(name or "no-endpoint-name", eids, jobs=_own_block_scripts()), timeout=t)
     print(f"teardown: endpoint {name or '<unknown>'}; cancelling blocks of uuid(s) {eids or 'none'} …",
           file=sys.stderr, flush=True)
     store = token_store_cleanup_cmd() if _is_pool_user() else 'echo "token store left: not a harness pool user"'
@@ -2122,7 +2132,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         if rec is not None and getattr(scen, "VALUE_COLLECT", False):
             value_study.bundle_raw(rec)   # the host collector's raw samples and logs, beside the bundle's metrics
         if rec is not None and endpoint_logs:
-            # The evidence a post-mortem needs (manager + UEP logs, block stdout/stderr) — deleted on
+            # The evidence a post-mortem needs (manager + UEP logs, what the blocks wrote) — deleted on
             # the cluster by teardown, so this file is the only copy. See cluster_ops.capture_logs_cmd.
             (rec / "endpoint-logs.txt").write_text(endpoint_logs)
         if rec is not None:

@@ -1462,6 +1462,25 @@ def test_teardown_leaves_the_jobs_the_run_means_to_keep(runner, monkeypatch, cap
     assert "0000000000a1" not in cmd and "0000000000a2" not in cmd and "hpcb-job-0000000000a3" in cmd
 
 
+def test_the_log_capture_reads_the_job_directories_of_the_cell_s_blocks(runner, monkeypatch, tmp_path):
+    sys.modules.pop("run", None)
+    import run as run_mod
+
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    assert run_mod._own_block_scripts() == []                                     # no ledger
+    _ledger_with(tmp_path, {"id": "job-0000000000a1", "source": "campaign_block", "script_path": "/h/jobs/a1/job.sh"},
+                 {"id": "job-0000000000a2", "source": "submit_job", "script_path": "/h/jobs/a2/job.sh"},   # an agent's
+                 {"id": "job-0000000000a3", "source": "pool_block"},              # refused before it had a script
+                 {"id": "job-0000000000a4", "source": "pool_block", "script_path": "/h/jobs/a4/job.sh"})
+    assert sorted(run_mod._own_block_scripts()) == ["/h/jobs/a1/job.sh", "/h/jobs/a4/job.sh"]
+    _teardown_world(run_mod, monkeypatch)
+    world, sent = run_mod._ssh_run, []
+    monkeypatch.setattr(run_mod, "_ssh_run", lambda cmd, **kw: (sent.append(cmd), world(cmd, **kw))[1])
+    run_mod._teardown(_Torn)
+    capture = next(cmd for cmd in sent if "endpoint.log" in cmd and "tail -n" in cmd)
+    assert "/h/jobs/a1/*.out" in capture and "/h/jobs/a4/*.out" in capture and "/h/jobs/a2/" not in capture
+
+
 def test_teardown_goes_on_with_a_ledger_it_cannot_read(runner, monkeypatch, capsys, tmp_path):
     sys.modules.pop("run", None)
     import run as run_mod

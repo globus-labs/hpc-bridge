@@ -76,6 +76,23 @@ def test_uuid_and_log_capture_commands_are_bounded_and_scoped():
     assert "ep-x/endpoint.log" in flat
 
 
+def test_log_capture_takes_what_this_runs_blocks_left(tmp_path):
+    """A block that is a job of hpc-bridge's own writes no endpoint.log: what it said is in its job's directory."""
+    import subprocess
+    mine, other = "job-0123456789ab", "job-ba9876543210"
+    for job in (mine, other):
+        d = tmp_path / ".hpc-bridge/jobs" / job
+        (d / "counterparts").mkdir(parents=True)
+        for name in ("job.sh", "job.env", "slurm-7.out", "pbs.out", "submit.said", "counterparts/node0.json"):
+            (d / name).write_text(f"{job} {name}\n")
+    for path in (f"{base}/.hpc-bridge/jobs/{mine}/job.sh" for base in (tmp_path, "~", "$HOME")):
+        out = subprocess.run(["bash", "-c", capture_logs_cmd("ep-x", [], jobs=[path])], capture_output=True, text=True,
+                             env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, check=True).stdout
+        for name in ("job.sh", "slurm-7.out", "pbs.out", "submit.said", "counterparts/node0.json"):
+            assert f"{mine} {name}" in out, (path, name, out)
+        assert other not in out and "job.env" not in out
+
+
 def test_uep_dir_cleanup_is_scoped_to_this_runs_uuids():
     cmd = uep_dirs_cleanup_cmd([EID])
     flat = cmd.replace('"', "")

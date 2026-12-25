@@ -131,7 +131,7 @@ def _cancel_and_say(listing: str, cancel: str, label: str = "") -> str:
 
 def _own_jobs_listing(scheduler: str) -> str:
     """Print `<job id> <state> <name>` for each of this user's jobs named `hpcb-job-<…>`: those hpc-bridge submits itself
-    (submit_job's, and the blocks of a run with a counterpart flag on). The state is the scheduler's own letter(s)."""
+    (submit_job's, and the compute blocks of a personal route). The state is the scheduler's own letter(s)."""
     if scheduler == "pbs":   # `qstat -w` would cut the name to 15 columns; `qstat -f` may list other users' jobs
         return ("qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g' "
                 "| awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
@@ -223,15 +223,29 @@ def token_store_cleanup_cmd() -> str:
     return 'if [ -f "$HOME/.globus_compute/storage.db" ]; then rm -f "$HOME/.globus_compute/storage.db"; echo "token store removed"; else echo "no token store"; fi'
 
 
-def capture_logs_cmd(endpoint_name: str, eids: list[str], *, tail_lines: int = 2000) -> str:
+_JOB_LOGS = ("job.sh", "submit.said", "*.out", "counterparts/*")   # of a job's directory; never its job.env
+
+
+def _shell_path(path: str) -> str:
+    """`path` as a shell word, a leading `~/` or `$HOME/` left to the login node's own $HOME."""
+    for home in ("~/", "$HOME/"):
+        if path.startswith(home):
+            return '"$HOME/"' + shlex.quote(path[len(home):])
+    return shlex.quote(path)
+
+
+def capture_logs_cmd(endpoint_name: str, eids: list[str], *, jobs: list[str] | tuple[str, ...] = (),
+                     tail_lines: int = 2000) -> str:
     """Print (with `=== path` headers) the tail of the manager's endpoint.log, each UEP's
     endpoint.log, and the blocks' submit-script stdout/stderr — the evidence a post-mortem needs
-    and which `delete` erases. Bounded per file so a chatty log can't bloat the bundle."""
+    and which `delete` erases — and what the run's own blocks left in their job directories (`jobs`: each one's
+    script, by its ledger row). Bounded per file so a chatty log can't bloat the bundle."""
     ep = shlex.quote(endpoint_name)
     globs = [f'"$HOME/.globus_compute/"{ep}/endpoint.log']
     for e in eids:
         globs.append(f'"$HOME/.globus_compute/uep."{shlex.quote(e)}.*/endpoint.log')
         globs.append(f'"$HOME/.globus_compute/uep."{shlex.quote(e)}.*/submit_scripts/*.std*')
+    globs += [f"{_shell_path(path.rsplit('/', 1)[0])}/{name}" for path in jobs for name in _JOB_LOGS]
     files = " ".join(globs)
     n = int(tail_lines)
     return (
