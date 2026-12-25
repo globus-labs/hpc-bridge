@@ -3,7 +3,7 @@ traced poll race as tests, each red there.
 
 U1  While a block's open commands from before a sleep cannot be looked up, the answer says hpc-bridge holds off — no
     check is out and nothing is allocating — never "allocating nodes… the result stream failed".
-U2  A check whose verdict a look read leaves `sent_checks` (a stop's evidence, the record on disk, a bind elsewhere).
+U2  A check whose verdict a look read is no longer out (`pending_check`): nothing waits on it or says it is queued.
 Race  A poll whose look meets a handle another call settled meanwhile resolves from the handle's own future; a
     `poll_task(wait=…)` waits on the handle's CURRENT future.
 """
@@ -55,21 +55,21 @@ async def test_u2_a_check_answered_by_a_look_is_no_longer_possibly_queued():
     svc, made = _Service(), []
     r = _runner(svc, made)
     await r.canary(timeout=0.02)
-    assert [getattr(f, "task_id", None) for f, _c, _a in r.sent_checks()] == ["tid-1-1"]
+    assert getattr(r.pending_check(), "task_id", None) == "tid-1-1"
     svc.done("tid-1-1", _Res(_CANARY_OUT), ago=3.0)
     res = await r.canary(timeout=0.02)
     assert res.ok and res.via_rest
-    assert r.sent_checks() == []                         # nor handed on by a retire, nor on the record on disk
+    assert r.pending_check() is None and not r.canary_pending
     assert not made[0].sent[0].done()                    # (its SDK future still never written)
 
 
-async def test_u2_the_current_checks_of_the_shape_drop_it_too():
+async def test_u2_a_check_a_look_found_failed_is_no_longer_out_either():
     svc, made = _Service(), []
     r = _runner(svc, made)
     await r.canary(timeout=0.02)
     svc.failed("tid-1-1", "TooManyJobFailuresError")
     assert not (await r.canary(timeout=0.02)).ok
-    assert r.sent_checks() == []
+    assert r.pending_check() is None and not r.canary_pending
 
 
 # ---- the poll race ----------------------------------------------------------------------------------------------------

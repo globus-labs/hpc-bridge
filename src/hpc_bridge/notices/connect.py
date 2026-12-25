@@ -9,12 +9,11 @@ import re
 
 from .. import config
 from ..catalog.entry import CatalogEntry
-from ..context import AppCtx, SeenPilots, SshLeft, preauths
+from ..context import AppCtx, SshLeft, preauths
 from ..facility.base import _REMOTE_FS_REFUSED, END_CHARS, ConfigStepFailed, meta_of, said_lines, ssh_of
 from ..login import LoginStart, login_expired
 from ..models import ConnectFacilityResult
-from ..scheduler_ops import _END_NOW, _pilot_fates
-from .phrases import _ago, _hpc_bridge_error, _idle_window_text, _skipped_end
+from .phrases import _hpc_bridge_error, _idle_window_text
 
 # sshd's own denial, matched on one line — the method list in parentheses is the tell (a bare "Permission denied" is
 # usually the remote filesystem: `mkdir … : Permission denied` on an over-quota home, found in review). Each form ends
@@ -202,59 +201,26 @@ def _directive_note(rewrites: list[tuple[str, str]]) -> str:
             "indented directive a comment. ")
 
 
-def _pilot_rows_of(pilots: SeenPilots) -> list[list[str]]:
-    """Recorded pilots as the probe's rows (the state as the scheduler listed it, job, -, reason), for
-    scheduler_ops._pilot_fates' words — Slurm's PENDING named as Slurm's, never read as a PBS letter."""
-    return [[word, job, "-", reason] for job, _state, reason, word in pilots.jobs]
-
-
-def _pilots_left_words(pilots: SeenPilots) -> list[str]:
-    """What becomes of pilots a re-bind left in the scheduler, by their state at the last look (`_pilot_fates`: a held
-    pilot or one refused as submitted never starts; a waiting or running one runs the check queued with it, bills)."""
-    return [f"at the last look ({_ago(pilots.at)}) " + "; ".join(_pilot_fates(_pilot_rows_of(pilots)))]
-
-
-def _ssh_left_note(app: AppCtx, old_eid: str, *, same: bool, queued: int, left: SshLeft | None) -> str:
-    """A connect that re-bound an SSH endpoint cancels nothing there: what is still in its scheduler from before it —
-    the block this session had up (it idle-releases after its last task), the pilots the last probe saw live (a held one
-    never starts and never idle-releases), or else checks of ours not seen to finish (the endpoint can start a block for
-    one) — and how to end it. `same`: this connect bound that endpoint again. Empty when nothing is known left."""
-    parts = []
-    if left is not None and left.up:
+def _ssh_left_note(app: AppCtx, old_eid: str, left: SshLeft, *, same: bool) -> str:
+    """A connect cancels nothing of what it lets go of: the compute block this session had up on endpoint `old_eid`, or
+    asked for there, a job of hpc-bridge's own that is still in its scheduler (`left`), and how to end it. `same`: this
+    connect bound that endpoint again."""
+    if left.up:
         job = f" (job {left.job})" if left.job else ""
-        parsl = " (min_blocks=0)" if left.name is None else ""
-        parts.append(f"the compute block this session had up{job} idle-releases {_idle_window_text(app)} after its "
-                     f"last task{parsl}{_skipped_end(app)}")
-    elif left is not None and left.name is not None and left.job:
-        parts.append(f"the compute block this session asked for (job {left.job}) was not up yet at the last look: it "
-                     "bills from when the scheduler starts it")
-    elif left is not None and left.name is not None:
-        parts.append(f"no answer came to the submit of the compute block this session asked for: its job, {left.name}, "
-                     "may be queued, and may bill")
-    if left is not None and left.pilots is not None:
-        parts += _pilots_left_words(left.pilots)
-    if left is not None and left.held is not None:   # #212: the hold ends with this connect, the job it was for may not
-        parts.append(f"the block request this session's last check went to may have queued a job — {left.held}, and "
-                     "parsl read no job id, so a job of it may be queued and billing (its job id is unknown here)")
-    if not parts and not queued:
-        return ""
-    things = ("a check, command or batch row of hpc-bridge's" if queued == 1 else
-              f"{queued} checks, commands or batch rows of hpc-bridge's")
+        what = (f"the compute block this session had up{job} idle-releases {_idle_window_text(app)} after its last "
+                "command")
+    elif left.job:
+        what = (f"the compute block this session asked for (job {left.job}) was not up yet at the last look: it bills "
+                "from when the scheduler starts it")
+    else:
+        what = (f"no answer came to the submit of the compute block this session asked for: its job, {left.name}, may "
+                "be queued, and may bill")
     if not same:
-        if not parts:  # checks only: the words a bind elsewhere has always used
-            return (f"On the endpoint this connect left ({old_eid}), {things} not seen to finish may still be queued: "
-                    "while one is, that endpoint can start a billed block to run it. Connecting back to it and "
-                    "calling stop_endpoint cancels such a block and says when none is left; teardown_endpoint there "
-                    "ends them. ")
-        return (f"This connect cancels nothing on the endpoint it left ({old_eid}): " + "; ".join(parts) + ". "
-                "Connecting back to it and calling stop_endpoint cancels its blocks and says when none is left; "
-                "teardown_endpoint there ends them. ")
-    if not parts:
-        parts.append(f"{things} sent before it, not seen to finish, may still be queued here — while one is, the "
-                     "endpoint can start a billed block to run it")
-    return ("This connect cancels nothing on this endpoint, and this endpoint still has work in its scheduler: "
-            + "; ".join(parts) + ". stop_endpoint cancels every block of this endpoint, these included, and says when "
-            f"none is left (teardown_endpoint ends them too). {_END_NOW} ")
+        return (f"This connect cancels nothing on the endpoint it left ({old_eid}): {what}. Connecting back to it and "
+                "calling stop_endpoint cancels it and says when it is gone; teardown_endpoint there ends it too. ")
+    return (f"This connect cancels nothing on this endpoint, which still has work in its scheduler: {what}. "
+            "stop_endpoint cancels it and says when it is gone (teardown_endpoint ends it too): do that before another "
+            "block is confirmed. ")
 
 
 def _login_notice(start: LoginStart, flow_error: str | None, *, facility: str | None = None,

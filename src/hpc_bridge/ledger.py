@@ -1,10 +1,8 @@
 """The durable batch ledger (batch phase 1; vault `Planned/Batch and swarm execution.md` §4).
 
-SQLite at `<state_dir>/ledger.sqlite3`: mode 0600, WAL, a busy timeout. It sits beside `SentCheckStore` (state.py),
-whose rows the proven stop logic (#24, #204, #208) reads; this store holds what a batch needs to survive the server:
-its rows and command (a replay record must — unlike sent-checks, which never hold a command's text), each task's
-attempt, Globus task id and settlement, the lease that makes one process the batch's only admitter and collector, and
-the configs a stop or a reap retired.
+SQLite at `<state_dir>/ledger.sqlite3`: mode 0600, WAL, a busy timeout. This store holds what a batch needs to survive
+the server: its rows and command (a replay record must), each task's attempt, Globus task id and settlement, the lease
+that makes one process the batch's only admitter and collector, and the configs a stop or a reap retired.
 
 - **Local filesystems only.** WAL does not work on a network filesystem, and the state dir is on NFS / Lustre / GPFS
   on login nodes and beside an orchestrator: `open` refuses one by its type (`fs_type`), naming HPC_BRIDGE_STATE_DIR.
@@ -255,7 +253,7 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     """Inside the caller's transaction: what a compute block's yes added to an envelope of the session's jobs or
     campaigns (`cap_added`) was for that block alone, so once it has ended, what it neither billed nor still holds goes
     back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). All of it,
-    also where the envelope holds more than what is left (`link_block_jobs`): the cap is what was approved, and it
+    also where the envelope holds more than what is left: the cap is what was approved, and it
     admits nothing until the hold is below it again. A block budget (`opened_for`) keeps its cap: it admits blocks
     alone, each on its own yes, and counts what it holds against the ceiling."""
     r = c.execute("select job.*, envelope.cap as cap, envelope.opened_for as opened_for from job join envelope on "
@@ -1898,18 +1896,19 @@ class Ledger:
                      owner_ns: str | None = None, owner_machine: str | None = None, nodes: int | None = None,
                      row: str | None = None, now: float | None = None) -> None:
         """A billed block request, recorded when spend is confirmed for it — before its check is sent: the endpoint,
-        the block request (`hpcb_block`, else the config's hash), how to reach the endpoint again (the facility id and
-        the catalog entry it was bound from), its terms and the server that asked. The same request asked again (a
-        later server reusing the block, a facility endpoint's same config) takes the record over: its job and when it
+        the block request (a node job's own row, else the config's hash), how to reach the endpoint again (the facility
+        id and the catalog entry it was bound from), its terms and the server that asked. The same request asked again
+        (a later server reusing the block, a facility endpoint's same config) takes the record over: its job and when it
         came up stay while the record is OPEN (the block a later server takes over is that block); a record that had
         ended is a new block's — its job and age go (review round 1: a facility endpoint's `cfg:` record re-opened with
-        the ended block's job and its age, and was closed as past its walltime before the new block answered). The
-        owner and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a
-        new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
-        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held).
-        `nodes`: how many nodes the block asks for (its config's nodes_per_block): what it bills an hour while held, in
-        node-hours (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
-        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block of the endpoint's."""
+        the ended block's job and its age, and was closed as past its walltime before the new block answered). The owner
+        and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a new
+        confirmation's check is the user's yes for whatever that request starts now (review round 2: a config-keyed row
+        kept a stale mark, and a later server called the legitimate block that came up held). `nodes`: how many nodes
+        the block asks for (its config's nodes_per_block): what it bills an hour while held, in node-hours
+        (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
+        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block behind Globus
+        Compute."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(
@@ -2295,26 +2294,6 @@ class Ledger:
             _count_blocks(c, row)
             _refuse(c, was, reason)
             return True
-
-    # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
-    _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "
-                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, worst_case, deadline, whole_node, "
-                    "node_gpus, endpoint_id, own_unit, own_rate")
-
-    def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
-        """The scheduler jobs that came of compute block reservation `job_id`. `jobs`: row id -> scheduler job. The one
-        under `job_id` is its row's own, where no worker ever named it; each other one — started in a cancelled one's
-        place — gets a row beside it, so the accounting says what every one billed. Each may have run to its walltime,
-        so each row holds the block's worst case until it is read: one yes holds as many as jobs came of it."""
-        with self._tx(immediate=True) as c:
-            for rid, native in jobs.items():
-                if rid == job_id:
-                    c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
-                              (native, released_at, rid))
-                    continue
-                c.execute(f"insert into job (id, native_id, released_at, state, {self._BLOCK_TERMS}) "
-                          f"select ?, ?, ?, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
-                          (rid, native, released_at, job_id))
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms

@@ -43,7 +43,6 @@ from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<n
     make_facility,
 )
 from .bring_up import (  # noqa: F401 - re-exported for imports; PATCH bring_up.<name>, not server.<name>
-    _EVIDENCE_TIMEOUT_S,
     _Applied,
     _block_answer,
     _cold_verdict,
@@ -53,11 +52,7 @@ from .bring_up import (  # noqa: F401 - re-exported for imports; PATCH bring_up.
     _ensure_up_steps,
     _finish_answer,
     _Pending,
-    _probe_cold_block,
-    _queued_pilot,
-    _spend_look,
     _template_refusal,
-    _void_logged_refusal,
     _wait_for_block,
     _wait_limit,
     _wait_sleep,
@@ -69,12 +64,10 @@ from .calls import (  # noqa: F401 - re-exported for imports; PATCH calls.<name>
     _block_work,
     _busy_block_refusal,
     _fills_spend,
-    _stop_would_refuse,
     _swarm_door,
 )
 from .catalog.entry import CatalogSummary
 from .commands import (  # noqa: F401 - re-exported for imports; PATCH commands.<name>, not server.<name>
-    _COLD_PROBE_REUSE_S,
     _cold_answer,
     _detect_submission,
     _dispatch_counted,
@@ -125,7 +118,6 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
     AppCtx,
     Block,
     LeftBlock,
-    SentCheck,
     ShapeRuntime,
     TaskHandle,
     _idle_release_s,
@@ -187,14 +179,6 @@ from .models import (
     SwarmResult,
     ToolAnswer,
 )
-from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
-    _augment_provisioning_notice,
-    _pilot_status_cmd,
-    _pilot_status_over_login,
-    _release_blocks_over_login,
-    _release_cmd,
-    _summarize_pilot,
-)
 from .shapes import SHAPES
 from .spend_view import with_session_spend  # noqa: F401 - re-exported
 from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.<name>, not server.<name>
@@ -211,19 +195,13 @@ from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.
     _Act,
     _after_swarms,
     _cold_swarms,
-    _drained,
     _facility_drained,
     _finish_teardown,
     _left_blocks_status,
     _lock_busy_status,
     _login_gate,
-    _lost_command_refusal,
-    _orphaned_stop,
     _qdel_owed,
-    _release_until_settled,
     _replayable_teardown,
-    _settle_by_evidence,
-    _Settled,
     _stop_endpoint,
     _stop_endpoint_blocks,
     _stop_endpoint_jobs,
@@ -674,7 +652,7 @@ async def ensure_endpoint_up(
     wait_s: float = 0.0,
     facility: _OnFacility = None,
 ) -> EndpointStatus:
-    """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
+    """Ensure the personal HPC endpoint is up; report whether its compute block is warm.
 
     `wait_s` (at most 90; default 0 answers at once): where the answer would be `provisioning` with a check sent to the
     block still out (its notice then offers the wait), wait up to that many seconds for that check, and answer once —
@@ -873,15 +851,12 @@ async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.
     """Stop spending on the HPC compute block. On an endpoint hpc-bridge stood up over SSH it cancels the billed
     scheduler block over the login endpoint (no SSH) and **leaves the login-node endpoint online** so a later
     reconnect reuses it with zero SSH — "stop" means stop spending, not tear the endpoint down; `down` (with
-    `spend_stopped` true) means nothing of ours is left to bill there — the cancel was confirmed (or there was nothing
-    to cancel) and no check of hpc-bridge's can still start a block (none is queued; or the service still lists one,
-    but its user endpoint shut down for good, which the notice says) — and `draining` that this is not confirmed yet:
-    the cancel was not confirmed, or such a check is still queued and the endpoint can start a block to run it.
-    Call it again when its notice says; a check that stays queued ends with teardown_endpoint. On a facility multi-user
-    endpoint NO cancel is issued (hpc-bridge has no cancel channel there): it stops submitting and answers `draining`,
-    which is final, naming the block's scheduler job (`block_job_id`), the latest it can bill until, and the command
-    the user runs to end it now — relay those; do not check from here afterwards. Call when you're done with a
-    compute block. In a new session with nothing connected yet it still works: it releases the blocks an earlier
+    `spend_stopped` true) means nothing of ours is left to bill there: the scheduler no longer lists the block, or there
+    was none to cancel. `draining` means this is not confirmed yet: call it again when its notice says. On a facility
+    multi-user endpoint NO cancel is issued (hpc-bridge has no cancel channel there): it stops submitting and answers
+    `draining`, which is final, naming the block's scheduler job (`block_job_id`), the latest it can bill until, and
+    the command the user runs to end it now — relay those; do not check from here afterwards. Call when you're done
+    with a compute block. In a new session with nothing connected yet it still works: it releases the blocks an earlier
     session of hpc-bridge left running (from hpc-bridge's own record, checked against the scheduler), with the same
     `down` / `draining` meaning. It stops one facility's spend: what the session still has up on its others is in
     `elsewhere`, each with the call that stops it.

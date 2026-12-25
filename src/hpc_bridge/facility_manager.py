@@ -79,10 +79,10 @@ class FacilityContext:
     # endpoint over SSH beside it. The limit a facility endpoint states names it
     # (notices.phrases.personal_route_pointer). None: no such route, or another binding.
     personal_route: str | None = None
-    # What a re-bind, or a stop whose cancel was not confirmed, left of an SSH endpoint's compute shape
-    # (warmth._ssh_left), by endpoint id: a later re-bind of the same endpoint finds no compute shape to read and names
-    # this instead, as does a stop of another facility (elsewhere). Dropped by a confirmation there (the probe then
-    # lists the endpoint's pilots itself), a confirmed stop (it cancels them) and a teardown.
+    # The session's node job a re-bind left running, or one a stop could not see ended (warmth._ssh_left), by endpoint
+    # id: a later re-bind of the same endpoint finds no compute shape to read and names this instead, as does a stop of
+    # another facility (elsewhere). Dropped by a confirmation there (which looks at the endpoint's jobs itself), a
+    # confirmed stop (it ends them) and a teardown.
     ssh_left: dict[str, SshLeft] = field(default_factory=dict)
     # What the login shape's checks taught about an endpoint's login node, by endpoint id (`LoginLearning`): the wait
     # its runner learnt, when the worker it talked to last answered, and that runner's config (its user endpoint). Kept
@@ -127,11 +127,11 @@ class FacilityContext:
     # A footprint read started for the next answer (commands._footprint_soon: status never waits for one); one at a
     # time.
     footprint_task: asyncio.Task[Any] | None = None
-    # The endpoint `teardown_task` was started for, and how its block release went (None = still releasing,
-    # True = confirmed, False = dispatched but NOT confirmed) — a finished result is replayed only for the endpoint
-    # it belongs to, and the interim `tearing_down` notice says what is true of the release (review 2026-10-05).
+    # The endpoint `teardown_task` was started for, and whether the scheduler has said its blocks' jobs are gone — a
+    # finished result is replayed only for the endpoint it belongs to, and the interim `tearing_down` notice says what
+    # is true of the release (review 2026-10-05).
     teardown_eid: str | None = None
-    teardown_release: bool | None = None
+    teardown_release: bool = False
     # The finished teardown asked for a one-time code (its gate, or a denial that offered a second factor): never
     # replayed to a later call, since the code may have been entered since (stopping._replayable_teardown).
     teardown_asked_code: bool = False
@@ -200,12 +200,6 @@ class FacilityContext:
     # often a switch, a stop or a reconnect let go of it and it answered again (warmth._answering_block_since).
     # Bounded; kept for the endpoint a reconnect binds again, like `billed_to`, and dropped by a bind to another one.
     job_seen_since: dict[tuple[str | None, str], float] = field(default_factory=dict)
-    # Every pilot a cold-block probe named as a billed block's own while it provisioned (bring_up._probe_cold_block: the
-    # answer's `block_job_id`), keyed (endpoint id, job): this session's compute blocks before any worker answered on
-    # them, so the envelope's meter counts each as the session's block, never as a job hpc-bridge did not start that
-    # the user could exclude (sweep 2026-12-06, P1). Never dated (job_seen_since dates a block from its first proof) and
-    # never dropped: read for the bound endpoint only (governance.session_blocks), so another endpoint's never matches.
-    session_pilots: set[tuple[str | None, str]] = field(default_factory=set)
     # Per shape: the reservation governance.block_admission just made for the block this ensure_endpoint_up confirms,
     # until bring_up._ensure_up_once binds it to that block (`Block.reservation`) in the same call.
     block_reserved: dict[str, str] = field(default_factory=dict)

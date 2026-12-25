@@ -17,7 +17,7 @@ from concurrent.futures import Future
 
 import pytest
 
-from hpc_bridge import commands, scheduler_ops, server, warmth
+from hpc_bridge import commands, server, warmth
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
@@ -105,18 +105,6 @@ def _held_sync_wait(monkeypatch, runner) -> asyncio.Event:
     return out
 
 
-@pytest.fixture
-def released(monkeypatch):
-    calls = []
-
-    async def release(a, eid, *rest, **kw):
-        calls.append(eid)
-        return True, "released 1 block"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    return calls
-
-
 async def _cancel_mid_wait(app, rt, work):
     """Start a call the way the tool does (under the heartbeat), let it reach its sync-wait, then cancel it as the
     MCP layer does on notifications/cancelled."""
@@ -131,7 +119,7 @@ async def _cancel_mid_wait(app, rt, work):
 # --- a client cancel ---------------------------------------------------------------------------------------------------
 
 
-async def test_a_call_cancelled_mid_wait_leaves_a_tracked_task(released):
+async def test_a_call_cancelled_mid_wait_leaves_a_tracked_task():
     app, rt, runner = _app()
     app.charge_factor = 1.0
     try:
@@ -144,7 +132,7 @@ async def test_a_call_cancelled_mid_wait_leaves_a_tracked_task(released):
 
         # stop refuses as for any running task — and says where a task id the agent never saw came from
         st = await _stop_endpoint(app)
-        assert st.status == "up" and released == [] and "compute" in app.shapes
+        assert st.status == "up" and "compute" in app.shapes
         assert tid in st.notice and "client cancelled" in st.notice and "poll_task" in st.notice
 
         # the session it ran in is busy: a second command there is refused, not run over its cwd/env
@@ -167,7 +155,7 @@ async def test_a_call_cancelled_mid_wait_leaves_a_tracked_task(released):
         got = await _poll_task(app, tid)
         assert got.phase == "complete" and got.stdout == "trained\n"
         st = await _stop_endpoint(app)  # nothing holds the block now: the stop goes through
-        assert st.status == "down" and released == ["fake-eid"]
+        assert st.status == "draining"
     finally:
         runner.settle()
 
@@ -275,13 +263,10 @@ async def test_cancelling_a_poll_keeps_the_handle():
         runner.settle()
 
 
-async def test_a_cancelled_login_call_does_not_hold_the_compute_stop(monkeypatch):
-    # stop releases the COMPUTE block; the command of a cancelled agent call on the free login shape is not on it —
-    # and the stop's own scancel runs in the internal login session, so the agent's busy one does not refuse it.
-    # Drives the REAL release.
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+async def test_a_cancelled_login_call_does_not_hold_the_compute_stop():
+    # a stop is about the COMPUTE block; the command of a cancelled agent call on the free login shape is not on it
     app, rt, runner = _app()
-    rt.block.warm_confirmed_at = time.monotonic()  # a warm block: the plain release
+    rt.block.warm_confirmed_at = time.monotonic()
     try:
         login = _shape_runtime(app, "login")
         await _cancel_mid_wait(app, login, _run_shell(app, "make -j8", shape="login", agent_call=True))
@@ -291,13 +276,8 @@ async def test_a_cancelled_login_call_does_not_hold_the_compute_stop(monkeypatch
         await _until(lambda: any(f"sessions/{server._CONTROL_SESSION}" in c for c in runner.commands))
         runner.futures[-1].set_result(_Res(0, "HPCB_STOP DONE 2\n", ""))
         await _until(lambda: handle.stop == "stopped")
-        n = len(runner.commands)
-        stop = asyncio.ensure_future(_stop_endpoint(app))
-        await _until(lambda: len(runner.commands) == n + 1)  # the scancel IS sent
-        assert f"sessions/{server._INTERNAL_SESSION}" in runner.commands[-1]
-        runner.futures[-1].set_result(_Res(0, "released 4242\n", ""))
-        st = await stop
-        assert st.status == "down" and "4242" in st.notice and "compute" not in app.shapes
+        st = await _stop_endpoint(app)
+        assert st.status == "draining" and "compute" not in app.shapes
         assert tid in app.tasks  # the agent's cancelled login command is still tracked
     finally:
         runner.settle()
@@ -318,60 +298,29 @@ async def test_an_internal_op_past_its_sync_wait_does_not_occupy_the_agents_sess
         runner.settle()
 
 
-async def test_a_cancelled_stop_leaves_nothing_in_the_agents_session(monkeypatch):
-    # The stop's own scancel rides run_shell on the login shape, in the agent's default session. Esc on the stop must
-    # not leave that internal command registered there: the agent's next login command would be refused, blamed on a
-    # call it never made, and the retried stop's scancel refused as busy ("channel was cold"). Drives the REAL release.
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app, rt, runner = _app()
-    rt.block.warm_confirmed_at = time.monotonic()  # a warm block: the plain release
-    try:
-        login = _shape_runtime(app, "login")
-        stop = asyncio.ensure_future(server._heartbeat(_Ctx(), _stop_endpoint(app), "stop_endpoint"))
-        await _until(lambda: login.inflight == 1)  # the scancel is in its sync-wait on the login shape
-        stop.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await stop
-        await _until(lambda: login.inflight == 0)
-        assert app.tasks == {} and app.shapes.get("compute") is rt  # nothing tracked; nothing released yet
-
-        call = asyncio.ensure_future(_run_shell(app, "squeue -u $USER", shape="login", agent_call=True))
-        await _until(lambda: login.inflight == 1)
-        runner.futures[-1].set_result(_Res(0, "ok\n", ""))
-        assert (await call).phase == "complete"  # the agent's own login command runs
-
-        stop = asyncio.ensure_future(_stop_endpoint(app))  # and the retried stop releases the block
-        await _until(lambda: login.inflight == 1)  # its scancel, through the same login session
-        runner.futures[-1].set_result(_Res(0, "released 4242\n", ""))
-        st = await stop
-        assert st.status == "down" and "4242" in st.notice and "compute" not in app.shapes
-    finally:
-        runner.settle()
-
-
 # --- a stop racing a dispatch ------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mep", [False, True])
-async def test_stop_during_a_sync_wait_refuses(released, mep):
+async def test_stop_during_a_sync_wait_refuses(mep):
     app, rt, runner = _app(mep=mep)
     try:
         call = asyncio.ensure_future(_run_shell(app, "python train.py"))
         await _until(lambda: rt.inflight == 1)
         st = await _stop_endpoint(app)
         assert st.status == "up" and "sync-wait" in st.notice and "can't stop yet" in st.notice
-        assert app.shapes.get("compute") is rt and released == []  # nothing released, nothing dropped
+        assert app.shapes.get("compute") is rt  # nothing released, nothing dropped
         runner.futures[-1].set_result(_Res(0, "done\n", ""))
         out = await call
         assert out.phase == "complete" and out.stdout == "done\n" and app.shapes.get("compute") is rt
         st = await _stop_endpoint(app)
-        assert st.status == ("draining" if mep else "down")
+        assert st.status == "draining"
     finally:
         runner.settle()
 
 
 @pytest.mark.parametrize("mep", [False, True])
-async def test_a_stop_behind_a_provisioning_run_shell_sees_its_command(released, mep):
+async def test_a_stop_behind_a_provisioning_run_shell_sees_its_command(mep):
     # The run_shell was issued first and holds the lock through its canary; the stop arrives meanwhile. It must look
     # only after the run_shell has counted its dispatch — not release (or drain) the block under the command.
     app, rt, runner = _app(mep=mep)
@@ -384,48 +333,12 @@ async def test_a_stop_behind_a_provisioning_run_shell_sees_its_command(released,
         runner.canary_gate.set()  # the canary answers; run_shell counts + submits before the stop gets the lock
         st = await stop
         assert len(runner.commands) == 1 and not runner.futures[-1].done()  # the command WAS sent
-        assert st.status == "up" and "sync-wait" in st.notice and released == []
+        assert st.status == "up" and "sync-wait" in st.notice
         assert app.shapes.get("compute") is rt
         runner.futures[-1].set_result(_Res(0, "done\n", ""))
         out = await call
         assert out.phase == "complete" and "released" not in (out.notice or "")
-        assert (await _stop_endpoint(app)).status == ("draining" if mep else "down")
-    finally:
-        runner.settle()
-
-
-async def test_a_dispatch_that_reaches_the_block_during_the_release_is_not_reported_down(monkeypatch):
-    # The stop looked (nothing running) and is releasing over the login shape; a run_shell sends its command meanwhile.
-    # The stop must not say 'down' over it, nor drop the shape it is tracked on. The call's sync-wait runs out once the
-    # stop has answered (`_held_sync_wait`), never on a clock.
-    app, rt, runner = _app()
-    wait_over = _held_sync_wait(monkeypatch, runner)
-    gate = asyncio.Event()
-    releases = []
-
-    async def slow_release(a, eid, *rest, **kw):
-        releases.append(eid)
-        await gate.wait()
-        return True, "released 1 block"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", slow_release)
-    try:
-        stop = asyncio.ensure_future(_stop_endpoint(app))
-        await _until(lambda: releases == ["fake-eid"])  # the stop passed its checks and is releasing
-        call = asyncio.ensure_future(_run_shell(app, "python train.py"))
-        await _until(lambda: rt.inflight == 1)
-        gate.set()
-        st = await stop
-        assert st.status == "draining" and "NOT confirmed stopped" in st.notice and "sync-wait" in st.notice
-        assert "stop_endpoint again" in st.notice and app.shapes.get("compute") is rt
-        wait_over.set()
-        out = await call  # past its sync-wait: a poll handle on the kept shape
-        assert out.phase == "running" and out.task_id in app.tasks
-        st = await _stop_endpoint(app)
-        assert st.status == "up" and out.task_id in st.notice
-        runner.futures[-1].set_result(_Res(0, "done\n", ""))
-        assert (await _poll_task(app, out.task_id)).stdout == "done\n"
-        assert (await _stop_endpoint(app)).status == "down"
+        assert (await _stop_endpoint(app)).status == "draining"
     finally:
         runner.settle()
 
@@ -433,7 +346,7 @@ async def test_a_dispatch_that_reaches_the_block_during_the_release_is_not_repor
 # --- a block released under a sent task --------------------------------------------------------------------------------
 
 
-async def test_a_result_that_arrives_after_its_block_was_released_says_so(released):
+async def test_a_result_that_arrives_after_its_block_was_released_says_so():
     app, rt, runner = _app()
     try:
         call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
@@ -449,7 +362,7 @@ async def test_a_result_that_arrives_after_its_block_was_released_says_so(releas
 
 
 @pytest.mark.parametrize("how", ["timeout", "cancel"])
-async def test_a_sent_task_stays_tracked_when_its_block_is_released_under_it(released, how, monkeypatch):
+async def test_a_sent_task_stays_tracked_when_its_block_is_released_under_it(how, monkeypatch):
     # e.g. a teardown's release while the call waited: the endpoint is still bound and the SDK still resolves the
     # task, so it keeps a handle (stop refuses while it runs; poll_task returns it) — on no rebuilt runtime. Its
     # sync-wait runs out once the release has dropped the shape (`_held_sync_wait`), never on a clock.
@@ -474,19 +387,19 @@ async def test_a_sent_task_stays_tracked_when_its_block_is_released_under_it(rel
             tid = out.task_id
         assert "compute" not in app.shapes  # not revived
         st = await _stop_endpoint(app)
-        assert st.status == "up" and st.block_state == "cold" and tid in st.notice and released == []
+        assert st.status == "up" and st.block_state == "cold" and tid in st.notice
         polled = await _poll_task(app, tid)
         assert polled.phase == "running" and polled.block_state == "cold"  # agrees with the refusal
         runner.futures[-1].set_result(_Res(0, "done\n", ""))
         got = await _poll_task(app, tid)
         assert got.phase == "complete" and got.stdout == "done\n" and got.block_state == "cold"
         assert "compute" not in app.shapes  # the poll did not revive it either
-        assert (await _stop_endpoint(app)).status == "down"
+        assert (await _stop_endpoint(app)).status == "draining"
     finally:
         runner.settle()
 
 
-async def test_a_stop_sees_a_call_still_waiting_on_a_released_block(released, monkeypatch):
+async def test_a_stop_sees_a_call_still_waiting_on_a_released_block(monkeypatch):
     # a teardown's release dropped the shape (then, say, it waits for a one-time code); a call is still in its sync-wait
     # on the dropped runtime — its command is on the endpoint, so a stop must not answer 'down' over it. The sync-wait
     # runs out once the stop has answered (`_held_sync_wait`), never on a clock.
@@ -497,20 +410,20 @@ async def test_a_stop_sees_a_call_still_waiting_on_a_released_block(released, mo
         await _until(lambda: rt.inflight == 1)
         await warmth._drop_compute_shape(app)
         st = await _stop_endpoint(app)
-        assert st.status == "up" and "sync-wait" in st.notice and st.block_state == "cold" and released == []
+        assert st.status == "up" and "sync-wait" in st.notice and st.block_state == "cold"
         wait_over.set()
         out = await call
         assert out.phase == "running" and out.task_id in app.tasks  # tracked once it returns...
-        assert (await _stop_endpoint(app)).status == "up" and released == []  # ...and still holding the stop
+        assert (await _stop_endpoint(app)).status == "up"  # ...and still holding the stop
         runner.futures[-1].set_result(_Res(0, "done\n", ""))
         assert (await _poll_task(app, out.task_id)).stdout == "done\n"
-        assert (await _stop_endpoint(app)).status == "down" and app.released_inflight == []
+        assert (await _stop_endpoint(app)).status == "draining" and app.released_inflight == []
     finally:
         runner.settle()
 
 
 @pytest.mark.parametrize("same", [True, False])
-async def test_a_rebind_under_a_waiting_call(released, same, monkeypatch):
+async def test_a_rebind_under_a_waiting_call(same, monkeypatch):
     # a re-connect drops every shape while a call is in its sync-wait. To the SAME endpoint (a zero-SSH reconnect) the
     # command is still ours to track: a stop must not say 'down' over it, and the call says what happened. To another
     # endpoint, the old one's work is abandoned (as its tasks are): the stop goes ahead. The sync-wait runs out once
@@ -528,7 +441,7 @@ async def test_a_rebind_under_a_waiting_call(released, same, monkeypatch):
         wait_over.set()
         out = await call
         if same:
-            assert st.status == "up" and "sync-wait" in st.notice and released == []
+            assert st.status == "up" and "sync-wait" in st.notice
             assert out.phase == "running" and out.task_id in app.tasks and "re-connect" in out.notice
             assert app.shapes.get("compute") is new_rt and out.block_state == "cold"
             assert (await _poll_task(app, out.task_id)).block_state == "cold"  # its own block, as the call said
@@ -537,7 +450,7 @@ async def test_a_rebind_under_a_waiting_call(released, same, monkeypatch):
             assert got.phase == "complete" and got.block_state == "cold"
             assert new_rt.block.warm_confirmed_at is None  # the old block's result is not news about the new one
         else:
-            assert st.status == "down" and released == ["other-eid"]
+            assert st.status == "draining"
             assert out.phase == "failed" and out.task_id is None and app.tasks == {}
     finally:
         runner.settle()
@@ -552,48 +465,7 @@ async def test_the_internal_session_is_reserved(tool, sid):
     assert out.phase == "failed" and "reserved" in out.notice and runner.commands == [] and app.tasks == {}
 
 
-async def test_a_stop_behind_a_busy_internal_op_says_so(monkeypatch):
-    # an earlier scheduler command of ours outlived its sync-wait in the internal session: the stop's cancel cannot be
-    # sent. It must say that — not relay "run in a different session_id", nor blame a cold channel.
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app, rt, runner = _app(timeout=0.05)
-    rt.block.warm_confirmed_at = time.monotonic()
-    try:
-        out = await server._login_runner(app)("squeue -u $USER")
-        assert out.phase == "running"
-        again = await server._login_runner(app)("squeue -u $USER")  # the next internal op: busy, in its own words
-        assert again.phase == "failed" and "busy, not cold" in again.notice and out.task_id in again.notice
-        assert "different session_id" not in again.notice
-        n = len(runner.commands)
-        st = await _stop_endpoint(app)
-        assert len(runner.commands) == n  # nothing was sent
-        assert st.status == "draining" and "could not be sent" in st.notice and out.task_id in st.notice
-        assert "busy, not cold" in st.notice
-        assert "different session_id" not in st.notice and "channel was cold" not in st.notice
-    finally:
-        runner.settle()
-
-
-async def test_a_stops_own_cancel_still_queued_is_reported_as_sent(monkeypatch):
-    # the stop's own scancel went out but outlived its sync-wait (queued behind the agent's long login command on the
-    # single login worker, or a slow scheduler): it WAS sent — not "could not be sent"
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app, rt, runner = _app(timeout=0.05)
-    rt.block.warm_confirmed_at = time.monotonic()
-    try:
-        agent = await _run_shell(app, "make -j8", session_id="b", shape="login", agent_call=True)
-        assert agent.phase == "running"
-        n = len(runner.commands)
-        st = await _stop_endpoint(app)
-        assert len(runner.commands) == n + 1  # exactly one cancel went out...
-        (own,) = [t for t, h in app.tasks.items() if h.session_id == server._INTERNAL_SESSION]
-        assert st.status == "draining" and "NOT confirmed stopped" in st.notice
-        assert f"the cancel was sent (task_id={own!r})" in st.notice and "could not be sent" not in st.notice
-    finally:
-        runner.settle()
-
-
-async def test_a_released_task_past_its_ceiling_reads_cold(released, monkeypatch):
+async def test_a_released_task_past_its_ceiling_reads_cold(monkeypatch):
     app, rt, runner = _app()
     wait_over = _held_sync_wait(monkeypatch, runner)   # its sync-wait runs out once the shape is dropped
     try:
@@ -609,9 +481,9 @@ async def test_a_released_task_past_its_ceiling_reads_cold(released, monkeypatch
         runner.settle()
 
 
-async def test_a_login_task_past_its_ceiling_does_not_hold_the_stop(released):
+async def test_a_login_task_past_its_ceiling_does_not_hold_the_stop():
     # a login command queued behind another on the single login worker: the advice must fit the free login shape —
-    # not "teardown_endpoint" (an SSH teardown to drop a free command), and stop is not held by it
+    # not "teardown_endpoint" (a whole endpoint to drop a free command), and stop is not held by it
     app, rt, runner = _app(timeout=0.05)
     rt.block.warm_confirmed_at = time.monotonic()
     try:
@@ -621,7 +493,7 @@ async def test_a_login_task_past_its_ceiling_does_not_hold_the_stop(released):
         polled = await _poll_task(app, out.task_id)
         assert polled.phase == "running" and "holds its session ('b')" in polled.notice and "queue behind it" in polled.notice
         assert "teardown_endpoint" not in polled.notice and "another session_id" in polled.notice
-        assert (await _stop_endpoint(app)).status == "down" and released == ["fake-eid"]
+        assert (await _stop_endpoint(app)).status == "draining"
     finally:
         runner.settle()
 
@@ -716,17 +588,18 @@ async def test_a_lost_task_stops_holding_a_facility_block(op):
         runner.settle()
 
 
-async def test_a_task_past_its_ceiling_still_holds_an_ssh_block_and_its_session(released):
+async def test_a_task_past_its_ceiling_still_holds_its_block_and_its_session():
     # Its ceiling counts from when it STARTS: past it (from the submit) a task may only be queued behind a relaunching
-    # block. On an SSH endpoint a stop would release the block while the endpoint relaunches one for it, a re-run would
-    # clobber its session, a canary queued behind it is no reap — so it holds everything as any running task does.
+    # block. On an endpoint the user runs, a stop would let go of the block while the endpoint relaunches one for it, a
+    # re-run would clobber its session, a canary queued behind it is no reap — so it holds everything as any running
+    # task does.
     app, rt, runner = _app(timeout=0.05)
     try:
         out = await _run_shell(app, "python train.py")
         h = app.tasks[out.task_id]
         h.submitted_at -= h.ceiling_s + warmth._LOST_TASK_GRACE_S + 1
         st = await _stop_endpoint(app)
-        assert st.status == "up" and released == [] and "relaunching block, or lost" in st.notice
+        assert st.status == "up" and "relaunching block, or lost" in st.notice
         n = len(runner.commands)
         refused = await _run_shell(app, "python train.py")
         assert refused.phase == "failed" and out.task_id in refused.notice and len(runner.commands) == n
@@ -741,7 +614,7 @@ async def test_a_task_past_its_ceiling_still_holds_an_ssh_block_and_its_session(
         assert "another task or a relaunching block" in polled.notice
         runner.futures[0].set_result(_Res(0, "trained\n", ""))  # it was only queued after all
         assert (await _poll_task(app, out.task_id)).stdout == "trained\n"
-        assert (await _stop_endpoint(app)).status == "down" and released == ["fake-eid"]
+        assert (await _stop_endpoint(app)).status == "draining"
     finally:
         runner.settle()
 
@@ -749,17 +622,17 @@ async def test_a_task_past_its_ceiling_still_holds_an_ssh_block_and_its_session(
 # --- reset_session -----------------------------------------------------------------------------------------------------
 
 
-async def test_a_reset_past_its_sync_wait_is_tracked(released):
+async def test_a_reset_past_its_sync_wait_is_tracked():
     app, _rt, runner = _app(timeout=0.05)
     try:
         out = await _reset_session(app)
         assert out.phase == "running" and app.tasks[out.task_id].reset and "reset is still queued" in out.notice
         assert "batch job" not in out.notice
         st = await _stop_endpoint(app)
-        assert st.status == "up" and out.task_id in st.notice and released == []
+        assert st.status == "up" and out.task_id in st.notice
         runner.futures[-1].set_result(_Res(0, "", ""))
         assert (await _poll_task(app, out.task_id)).phase == "complete"
-        assert (await _stop_endpoint(app)).status == "down"
+        assert (await _stop_endpoint(app)).status == "draining"
     finally:
         runner.settle()
 

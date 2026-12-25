@@ -102,18 +102,6 @@ def requested(cores: Any = None, memory_gb: Any = None, gpus: Any = None, nodes:
     return out, None
 
 
-# Stage 11: goes at integration
-def needs_new_template(request: Mapping[str, Any]) -> list[str]:
-    """The size keys of a request (or the session's choice) that ask for more than one whole node of the default size:
-    cores, memory, GPUs, a slice (whole_node=False), more than one node."""
-    asked = [k for k in (CORES, MEM, GPUS) if request.get(k) is not None]
-    if request.get(WHOLE) is False:
-        asked.append(WHOLE)
-    if (_int(request.get(NODES)) or 1) > 1:
-        asked.append(NODES)
-    return asked
-
-
 # ---- what the block gets ---------------------------------------------------------------------------------------------
 #
 # The rule behind every reading here (review round 1, 2026-10-24): the terms must never UNDERSTATE what the block can
