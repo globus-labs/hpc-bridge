@@ -6,14 +6,13 @@ S2. A refusal never rests on a job the same call excluded (a busy tick keeps the
 S3. `at_deadline: abort` acts at hpc-bridge's first reading of the envelope after its deadline — the next tool call that
     reads it, from any session — never by itself; the words say so.
 N1. A PBS job hpc-bridge did not start is costed at the most of its whole nodes and its own ncpus.
-N2. `envelope_unit` is in the answers' reason lists; an envelope a yes opened that is then refused (or whose deadline
-    is never said) names how to close it.
+N2. `envelope_unit` is in the answers' reason lists; an envelope a yes opened that is then refused names how to close
+    it.
 """
 from __future__ import annotations
 
 import inspect
 import shutil
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -41,46 +40,12 @@ def mixed(tmp_path):
                            app=_app(tmp_path, sched, scheduler="pbs", partitions=[WEIGHTED, PLAINQ]))
 
 
-def _pbs_campaign_world(tmp: Path) -> SimpleNamespace:
-    """test_campaign_phase3a's world on PBS: a campaign on `plainq` counts node-hours; a job on `workq` billing units."""
-    from hpc_bridge.facility import remote
-    from hpc_bridge.profile import Profile
-    from hpc_bridge.server import AppCtx
-    from tests.test_campaign_phase3a import EID, _BlockRunner, _Login, _Meta
-
-    sched = FakeSched(tmp / "sched", scheduler="pbs", user="u")
-    home = tmp / "home"
-    (home / ".globus_compute").mkdir(parents=True, exist_ok=True)
-    prof = remote.MachineProfile(name="fakehpc", endpoint_name="hpc-bridge-fakehpc", env_setup="true",
-                                 interface="eth0", partition="plainq", account="", worker_init="true",
-                                 scheduler="pbs", partitions=(WEIGHTED, PLAINQ))
-    tmpl = remote.SlurmFacility(prof, cli=None).config_template(Profile())[0]
-    fac = remote.SlurmFacility(prof, cli=None, client_factory=lambda: _Meta(tmpl))
-    fac.takes_resources, fac.fresh_ueps, fac.logs_block_requests, fac.takes_pools = True, True, True, True
-    app = AppCtx(facility=fac, profile=Profile())
-    app.state.endpoint_id = EID
-    app.machine = "fakehpc"
-    app.scratch_root = str(tmp / "scratch")
-    app.batch_autoloop = False
-    w = SimpleNamespace(tmp=tmp, sched=sched, home=home, app=app, compute=[], fac=fac)
-    w.login = _Login(w)
-
-    def factory(eid, user_endpoint_config=None, **_kw):
-        uec = dict(user_endpoint_config or {})
-        if not uec.get("compute"):
-            return w.login
-        r = _BlockRunner()
-        r.endpoint_id, r.user_endpoint_config = eid, uec
-        w.compute.append(r)
-        return r
-
-    app.runner_factory = factory
-    return w
-
-
 @pytest.fixture
 def pbs_camp(tmp_path):
-    return _pbs_campaign_world(tmp_path)
+    """test_campaign_phase3a's world on PBS: a campaign on `plainq` counts node-hours; a job on `workq` billing units."""
+    from tests.test_campaign_phase3a import _world
+
+    return _world(tmp_path, scheduler="pbs", partitions=(PLAINQ, WEIGHTED))
 
 
 def _other_job(sched, name="mine", queue="workq"):
@@ -245,17 +210,3 @@ def test_envelope_unit_is_in_the_answers_reason_lists():
     for doc in (models.JobStatus.__doc__, models.CampaignResult.__doc__, server.submit_job.__doc__,
                 server.open_campaign.__doc__, server.ensure_endpoint_up.__doc__):
         assert "envelope_unit" in (doc or ""), (doc or "")[:120]
-
-
-async def test_a_deadline_never_said_names_how_to_close_the_envelope(monkeypatch, tmp_path):
-    from hpc_bridge import sched_channel
-    from tests.test_campaign_phase3a import _open as open_
-    from tests.test_campaign_phase3a import _world
-
-    w = _world(tmp_path)
-    monkeypatch.setattr(sched_channel, "local_time_sh", lambda t: "__dl=")
-    await open_(w.app)
-    yes = await open_(w.app, confirm_spend=True)
-    assert yes.phase == "busy" and yes.reason == "deadline_unread", yes
-    (e,) = w.app.ledger.envelopes()
-    assert f"cancel('{e['id']}', 'drain')" in (yes.notice or ""), yes.notice

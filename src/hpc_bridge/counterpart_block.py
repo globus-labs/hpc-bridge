@@ -39,7 +39,7 @@ from . import (
 )
 from .block_runner import CommandLost
 from .config import _task_ceiling_s
-from .context import AppCtx, Block, LetGoRow, ShapeRuntime
+from .context import AppCtx, Block, ShapeRuntime
 from .counterpart_driver import NodeBlock
 from .ledger import HOLDING, JOB_LIVE, LedgerError
 from .models import BlockLeft
@@ -229,14 +229,11 @@ class CounterpartSessionBlock(RowBackend):
         if rt.reap.why:
             self.owed = Pause(f"the block is gone (reaped): {rt.reap.why}")
             return self.owed if backlog else Wait(q.waiting)
-        if not rt.spend_confirmed:
+        driver = self._driver()
+        if not rt.spend_confirmed or driver is None:   # (every yes on this route brings a driver)
             return Pause("the block's spend is no longer confirmed")
         if hold := warmth.held_block(rt):
             return Pause(hold)
-        driver = self._driver()
-        if driver is None:   # a yes given since chose the other kind
-            return Pause("the session's block is now a Globus Compute one: resume the batch to run its rows there — "
-                         f"run_batch(batch_id={self.batch_id!r}, confirm_spend=True)")
         if driver.releasing:   # a row sent now would end with the block's job
             return Wait("the session's block is being released (stop_endpoint): its rows wait until that is settled")
         if driver.stopping is not None:   # its node refuses them; `ready` asks the scheduler for its end
@@ -458,18 +455,6 @@ class CounterpartSessionBlock(RowBackend):
         if on.rt.batch_inflight > 0:
             on.rt.batch_inflight -= 1
 
-    def let_go(self, app: AppCtx, q: Queue) -> None:
-        """Another server holds the batch's lease now, and asks the node for these rows itself. One still running stays
-        work on the block it went out on (`AppCtx.let_go_rows`), until it ends or the ledger's row for it is settled."""
-        kept = [r for r in app.let_go_rows if not warmth._let_go_ended(app, r)]
-        for sent in q.sent.values():
-            if not sent.handle.done():
-                row = sent.rows[0]
-                kept.append(LetGoRow(block=sent.note.block, future=sent.handle, endpoint_id=app.state.endpoint_id,
-                                     batch_id=row.batch_id, index=row.idx, attempt=row.attempt))
-            self.dropped(app, sent)
-        app.let_go_rows = kept
-
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         return result if isinstance(result, Answer) else Answer()
 
@@ -686,8 +671,9 @@ def parts(old: RowBackend | None) -> tuple[CounterpartSessionBlock | None, RowBa
 
 @dataclass
 class Handover(RowBackend):
-    """A batch resumed on a block of the other kind with rows still out. `now` sizes and sends; `before` only settles
-    what went out on its kind. One of the two is the node program's, and the other Globus Compute's."""
+    """A batch resumed on a block of the other kind with rows still out: it moved between the two routes of its
+    facility, or an earlier hpc-bridge sent them through a personal endpoint. `now` sizes and sends; `before` only
+    settles what went out on its kind. One of the two is the node program's, and the other Globus Compute's."""
 
     name: ClassVar[str] = "handover"
 
@@ -726,7 +712,7 @@ class Handover(RowBackend):
         self._of(sent).dropped(app, sent)
 
     def let_go(self, app: AppCtx, q: Queue) -> None:
-        self.node.let_go(app, q)   # reads only what a row of either kind has: its block, and whether it is counted
+        self.globus.let_go(app, q)   # it keeps its own, and gives back what is counted for either kind
 
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         if sent is None:
@@ -775,9 +761,7 @@ class Handover(RowBackend):
         return None if why is None else await self.globus.stop_rows(app, q, results_dir, deadline)
 
     def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
-        out = self.now.blocks_left(app, q, rec)
-        named = {b.job_id for b in out if b.job_id}
-        return out + [b for b in self.before.blocks_left(app, q, rec) if not b.job_id or b.job_id not in named]
+        return self.now.blocks_left(app, q, rec) + self.before.blocks_left(app, q, rec)
 
     def facts(self) -> SliceFacts:
         now, before = self.now.facts(), self.before.facts()

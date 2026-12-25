@@ -971,10 +971,10 @@ def set_key(uec: dict[str, Any], key: Mapping[str, str] | None) -> None:
 def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
     """The steward key a facility block's record was sent with (`steward_box`; its request is its config's hash,
     `cfg:<hash>`): None when it had none (no box, a box with no mailbox, or another kind of request). What a restarted
-    server compares with (earlier._matched) and takes the block back with (`facility_reattach`), WHATEVER its own flag:
-    the config must be the block's own, byte for byte, or its check goes to a NEW user endpoint and a new block (design
-    §7, the warning). The key's label is rebuilt from its mailbox (`facility_label`); one whose mailbox is closed raises
-    LookupError: its key can never be sent again, so no config is ever that record's."""
+    server compares with (`facility_reaches`) and takes the block back with (`facility_reattach`), whatever its own
+    flag: the config must be the block's own, byte for byte, or its check goes to a NEW user endpoint and a new block
+    (design §7, the warning). The key's label is rebuilt from its mailbox (`facility_label`); one whose mailbox is
+    closed raises LookupError: its key can never be sent again, so no config is ever that record's."""
     req = str(request)
     box = led.steward_box("block", f"{eid}/{req}") if req.startswith("cfg:") else None
     if box is None or not box.get("mailbox"):
@@ -1365,8 +1365,8 @@ def key_may_change(app: AppCtx, shape: str, rt: Any) -> bool:
 def facility_send_key(app: AppCtx, shape: str | None, rt: Any,
                       uec: Mapping[str, Any] | None = None) -> tuple[str, dict[str, str] | None]:
     """THE key a facility block request on `rt`'s config (or `uec`, a config of no runtime) will be sent with — one
-    answer, read by both `use_facility_block` (which sets it) and earlier._matched (must_ask, which compares with it),
-    so the two never disagree:
+    answer, read by both `use_facility_block` (which sets it) and `facility_reaches` (which compares with it), so the
+    two never disagree:
     - ("kept", the key the config carries, or None): `key_may_change` says no — a block of ours is up on it;
     - ("taken", the key, or None): a record of this session on the same terms is taken over (`facility_reattach`);
     - ("fresh", None): nothing to take over — a fresh placement's key, or none: it reaches no earlier record."""

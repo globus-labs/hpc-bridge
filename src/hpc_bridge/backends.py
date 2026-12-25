@@ -18,14 +18,16 @@ from .pool_terms import named, uec_of
 
 def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None = None, ensure_up: EnsureUp | None = None,
               old: RowBackend | None = None) -> RowBackend:
-    """What a batch outside a campaign runs on: the session's compute block `rt`, by its kind (`Block.driver`): the node
-    program's, or the one behind Globus Compute. None: a batch taken over from a server that is gone, whose block
-    nothing here knows; its record says the kind (`kind_of`). `old`: what ran it here before a resume. Rows still out on
-    a block of the other kind stay with the class that sent them (`Handover`)."""
+    """What a batch outside a campaign runs on: the session's compute block `rt`, a node job on a personal route
+    (`counterpart_driver.serves`), else one behind Globus Compute. `rt` None: a batch taken over from a server that is
+    gone, whose block nothing here knows; its record says the kind (`kind_of`). `old`: what ran it here before a resume.
+
+    Its rows still out on a block of the other kind stay with the class that sent them (`Handover`): an earlier
+    hpc-bridge sent them through a personal endpoint, or the batch comes from the facility's other route."""
     led = ledger_session.ledger_of(app)
     known = led.has_batch(bid)
     was = known and led.batch(bid).get("backend") == CounterpartSessionBlock.name
-    on_node = was if rt is None else rt.block.driver is not None
+    on_node = was if rt is None else counterpart_driver.serves(app)
     out = {counterpart_driver.is_row_id(t["task_id"]) if t.get("task_id") else was
            for t in (led.tasks(bid, states=HOLDING) if known else ())}
     old_node, old_globus = counterpart_block.parts(old)
@@ -76,7 +78,7 @@ class EarlierPool(MepPool):
 def why_not_driven(rec: Record) -> str | None:
     """Why this version does not run the campaign at all, or None: it was opened by an earlier one, on blocks a
     personal endpoint's Globus Compute started. Its config tells: only such a block's request had a number of its own
-    (`hpcb_block`)."""
+    (`hpcb_block`), and a released version wrote no `backend` in the record."""
     if rec.get("backend") == CounterpartPoolBackend.name or "hpcb_block" not in uec_of(rec):
         return None
     return (f"{rec['id']} was opened by an earlier hpc-bridge, on blocks this version cannot run, read or end: end it "

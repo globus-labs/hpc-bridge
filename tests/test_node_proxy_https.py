@@ -23,7 +23,6 @@ from hpc_bridge.catalog.entry import CatalogEntry, Compute
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import FacilityDetails, validate_node_proxy
 from tests import test_restart_block_record as rb
-from tests.support.sessions import _scripted_login
 from tests.test_failed_details import GOOD, HOST, World, _app
 
 PROXY = "https://proxy.example.invalid:3128"
@@ -87,16 +86,15 @@ async def test_a_cold_stop_reaches_a_block_an_earlier_plugin_recorded_with_an_ht
     """C1-r3: a cold stop builds its facility from the ledger's record of the block (`earlier._facility`). With the
     refusal in the read check, the record no longer parsed: "NOT confirmed stopped", no release sent."""
     fac = rb._Slurm()
-    await rb._session_1(monkeypatch, fac)
+    _s1, job = await rb._session_1(monkeypatch, fac)
     led = Ledger.open()
     rec = rb._open(rb.EID)[0]
     with led._tx() as c:   # the record as 0.1.37 wrote it for details= node_proxy="https://…" (it accepted that)
         c.execute("update block set entry = ? where endpoint_id = ?", (_with_proxy(rec["entry"]), rb.EID))
     s2 = rb._server(monkeypatch, fac, bound=False)
-    log = _scripted_login(monkeypatch, releases=["released 40\n"])
     st = await server._stop_endpoint(s2)
     assert st.status == "down" and st.spend_stopped is True, st.notice
-    assert [k for k, _ in log if k == "release"], log
+    assert rb._cancelled(fac) == [job]
 
 
 async def test_the_facility_is_built_from_such_a_record_and_it_counts_as_the_sessions(monkeypatch):

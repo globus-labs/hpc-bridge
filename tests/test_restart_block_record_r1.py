@@ -20,7 +20,6 @@ with the user's own cancel.
 """
 from __future__ import annotations
 
-import asyncio
 import importlib
 import importlib.machinery
 import importlib.util
@@ -34,22 +33,22 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from hpc_bridge import binding, earlier, server
+from hpc_bridge import binding, counterpart_driver, earlier
 from hpc_bridge.context import AppCtx
 from hpc_bridge.facility_manager import Pin
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus
 from hpc_bridge.profile import Profile
-from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import fake_entry
-from tests.support.sessions import _scripted_login
+from tests.support import node_block
 from tests.test_restart_block_record import (
     EID,
-    _answer,
+    _cancelled,
     _connect,
-    _listing,
+    _on_nodes,
     _open,
+    _runs,
     _server,
     _session_1,
     _Slurm,
@@ -135,31 +134,28 @@ def test_a_migration_under_concurrent_opens(tmp_path):
 
 async def test_2_a_pinned_sessions_first_yes_reuses_the_earlier_block_it_never_connected_to(monkeypatch):
     fac = _Slurm()
-    _s1, n = await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "mine")   # a startup pin of the facility session 1 connected
     s2 = _server(monkeypatch, fac)           # bound (a startup pin), never connected: no endpoint id yet
     assert s2.state.endpoint_id is None
-    log = _scripted_login(monkeypatch, probes=[_listing(n=n)])
     st = await _ensure_endpoint_up(s2, confirm_spend=True)
-    assert [k for k, _c in log] == ["probe"]                                   # the record read against the scheduler
-    assert s2.shapes["compute"].user_endpoint_config["hpcb_block"] == n        # its block request: no second block
-    assert st.status == "up" and st.block_job_id == "40" and "Reused block job 40" in st.notice
+    assert "squeue" in fac.world.login.commands[0]             # the record read against the scheduler, before all else
+    assert len(node_block.submitted(fac.world)) == 1 and _runs(fac, job)       # no second block
+    assert st.status == "up" and st.block_job_id == job and f"Reused block job {job}" in st.notice
 
 
 async def test_2_a_pinned_sessions_first_yes_on_other_terms_asks_first(monkeypatch):
     fac = _Slurm()
-    _s1, n = await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "mine")
     s2 = _server(monkeypatch, fac)
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
     st = await _ensure_endpoint_up(s2, partition="other", confirm_spend=True)
-    assert st.status == "needs_confirmation" and s2.compute.canaries == 0
-    assert "block job 40" in st.notice and "second block beside it" in st.notice
+    assert st.status == "needs_confirmation" and len(node_block.submitted(fac.world)) == 1
+    assert f"block job {job}" in st.notice and "second block beside it" in st.notice
     # and its spend question without a yes names it as well
     s3 = _server(monkeypatch, fac)
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
     ask = await _ensure_endpoint_up(s3)
-    assert ask.status == "needs_confirmation" and "block job 40" in ask.notice
+    assert ask.status == "needs_confirmation" and f"block job {job}" in ask.notice
 
 
 async def test_2_a_pinned_sessions_record_carries_its_entry_so_a_later_cold_stop_reaches_it(monkeypatch):
@@ -170,14 +166,14 @@ async def test_2_a_pinned_sessions_record_carries_its_entry_so_a_later_cold_stop
     s1.facility_manager.pin = Pin(machine="pinned", entry=entry)
     s1.pinned_machine = entry.id   # as lifespan records a pin: the record keys it by its catalog id
     s1.state.endpoint_id = EID
-    assert (await _ensure_endpoint_up(s1, confirm_spend=True)).status == "up"
+    job = (await node_block.up(_on_nodes(monkeypatch, fac, s1))).block_job_id
     (row,) = _open(EID)
     assert row["facility"] == "pinned" and json.loads(row["entry"])["id"] == "pinned"
     monkeypatch.delenv("HPC_BRIDGE_MACHINE")
     s2 = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, releases=["released 40\n"])
     stop = await _stop_endpoint(s2)
-    assert stop.status == "down" and stop.spend_stopped is True and "released 40" in stop.notice
+    assert stop.status == "down" and stop.spend_stopped is True and f"released {job}" in stop.notice
+    assert _cancelled(fac) == [job]
 
 
 # --- 3. a re-opened record is the new confirmation's, not the ended block's ---------------------------------------------
@@ -233,13 +229,14 @@ def test_4_a_never_up_record_is_closed_once_its_queue_allowance_and_walltime_hav
     assert rows == [] and led.open_blocks("m") == []
 
 
-async def test_4_on_ssh_a_scheduler_read_closes_a_never_up_record_that_has_no_pilot(monkeypatch):
+async def test_4_a_scheduler_read_closes_a_never_up_record_whose_job_is_over(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac, canary=CanaryResult(ok=False, error="timeout"))
-    led = Ledger.open()
-    led._con.execute("update block set confirmed_at = confirmed_at - ?", (earlier.YOUNG_S + 60,))
+    _s1, job = await _session_1(monkeypatch, fac, queued=True)
+    [row] = _open(EID)
+    assert row["up_at"] is None
+    fac.world.sched.set(job, state="CANCELLED", end_time=time.time())
     s2 = _server(monkeypatch, fac)
-    res, seen = await _connect(s2, f"HPCB_NOW {int(time.time())}\n")
+    res, seen = await _connect(s2)
     assert len(seen) == 1 and _open(EID) == [] and "Nothing is started or billed yet" in res.notice
 
 
@@ -284,53 +281,7 @@ def test_5_an_invalid_job_id_or_an_empty_listing_is_gone_and_a_listed_job_is_not
     assert rcs.gone_verdict("40", _run_check(rcs, ending)[1])[0] == "ending"
 
 
-# --- 6. a dead server's rows past their walltime hold no slot on the block the resume takes over -----------------------
-
-
-async def test_6_the_resume_on_the_dead_servers_own_block_admits_once_its_rows_cannot_still_run():
-    from hpc_bridge import work_queue
-    from hpc_bridge.ledger import Owner
-    from tests.support.runners import _FakeRunner, _Res
-    from tests.test_batch_phase1 import _batch_app, _ok_report, _owner, _start
-
-    app, _rt, runner = await _batch_app()                              # capacity 2
-    out = await _start(app, n=6)
-    for f in list(runner.futures):                                     # rows 0, 1 done; then 2, 3 admitted
-        f.finish(_ok_report(runner.futures.index(f)))
-    await work_queue.tick(app, out.batch_id)
-    assert len(runner.futures) == 4
-    app.ledger.close()
-    # the server is killed with rows 2 and 3 out; long ago enough that the wrapper has ended them (task_walltime_s 60)
-    led = Ledger.open()
-    led._con.execute("update task set admitted_at = admitted_at - 3600 where batch_id = ? and state = 'in_flight'",
-                     (out.batch_id,))
-    app2, rt2, runner2 = await _batch_app()
-    rt2.spend_confirmed = False
-    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
-    app2.ledger = Ledger.open()
-    app2.ledger.pid_alive = lambda pid: pid != os.getpid()            # the old server's pid is gone
-    app2.ledger.lease_stale_s = 0.0
-    rt2.runner = runner2
-    client = runner2.task_client
-
-    def broken():                                                      # every REST pull: Globus answers a 500
-        c = client()
-
-        def fail(_ids):
-            raise RuntimeError("500 UNKNOWN_ERROR: An unknown or unhandled error occurred: StorageException")
-
-        c._compute_web_client.v2.get_task_batch = fail
-        return c
-
-    runner2.task_client = broken
-    login = _FakeRunner("fake-eid", _Res(0, "RUNNING 101 - None\n", ""))   # the old block runs on: the yes takes it
-    app2.runner_factory = lambda eid, user_endpoint_config=None, **_kw: (
-        runner2 if (user_endpoint_config or {}).get("compute") else login)
-    await server._status(app2, out.batch_id)
-    res = await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)
-    assert res.phase in ("admitting", "waiting"), (res.phase, res.notice)
-    assert len(runner2.futures) == 2, (
-        "the dead server's rows 2 and 3 ended long ago, yet they held the reused block's window", res.notice)
+# --- 6. a dead server's rows past their walltime hold no slot (the resume: test_counterpart_driver) --------------------
 
 
 def test_6_a_row_sent_before_the_sender_was_recorded_still_follows_its_batchs_owner():
@@ -356,13 +307,14 @@ async def test_nit_a_record_of_another_machine_is_never_taken_for_gone(monkeypat
     # review round 2: "another" is another MACHINE (its stable identity, known and different) — never a hostname, which
     # a laptop's network changes
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     Ledger.open()._con.execute("update block set owner_host = 'another-host.example', owner_machine = 'other-id'")
     s2 = _server(monkeypatch, fac, bound=False)
-    log = _scripted_login(monkeypatch, probes=[_listing()])
     st = await _stop_endpoint(s2)
-    assert [k for k, _c in log] == ["probe"] and st.status == "draining" and st.spend_stopped is not True
-    assert "another-host.example" in st.notice and "job 40" in st.notice
+    assert _cancelled(fac) == [] and _runs(fac, job)
+    assert "squeue" in fac.world.login.commands[0]                    # read, and left alone
+    assert st.status == "draining" and st.spend_stopped is not True
+    assert "another-host.example" in st.notice and f"job {job}" in st.notice
 
 
 async def test_nit_the_cold_stop_holds_the_sessions_lock():
@@ -388,7 +340,7 @@ async def test_nit_the_cold_stop_holds_the_sessions_lock():
 
 async def test_nit_a_failure_inside_one_part_is_its_draining_with_the_reason(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     s2 = _server(monkeypatch, fac, bound=False)
 
     def boom():
@@ -397,18 +349,18 @@ async def test_nit_a_failure_inside_one_part_is_its_draining_with_the_reason(mon
     s2.login_flow = SimpleNamespace(login_required=boom)
     st = await _stop_endpoint(s2)
     assert st.status == "draining" and st.spend_stopped is not True
-    assert "the token store cannot be read" in st.notice and "job 40" in st.notice
+    assert "the token store cannot be read" in st.notice and f"job {job}" in st.notice
 
 
 async def test_nit_the_cold_lead_says_the_stop_could_not_reach_an_offline_endpoint(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+    _s1, job = await _session_1(monkeypatch, fac)
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 0.2)
     fac.manager_up = False
     s2 = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, releases=[None, None, None])
+    node_block.login_down(monkeypatch)
     st = await _stop_endpoint(s2)
-    assert st.status == "draining" and "reached that endpoint" not in st.notice
+    assert st.status == "draining" and "reached that endpoint" not in st.notice and _runs(fac, job)
     assert "tried to reach that endpoint" in st.notice
 
 
@@ -420,6 +372,3 @@ async def test_nit_an_unreachable_record_is_named_as_such_with_the_users_own_can
     assert st.status == "draining" and st.spend_stopped is not True
     assert "recorded, not reachable from here" in st.notice and "scancel 77" in st.notice
     assert _open() != []                          # kept: bounded by its walltime allowance, never dropped unseen
-
-
-_ = (asyncio, _answer)

@@ -138,6 +138,7 @@ async def test_a_walltime_the_facilitys_own_scheduler_options_set_refuses_wallti
 
 # ---- a term switch ----------------------------------------------------------------------------------------------------
 
+@pytest.mark.slow
 async def test_a_walltime_change_on_a_confirmed_block_is_a_new_block_asked_again(tmp_path):
     w = on_node(_app(), tmp_path)
     app = w.app

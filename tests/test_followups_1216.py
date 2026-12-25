@@ -1375,6 +1375,7 @@ async def test_r6_p4_a_reconnect_to_the_same_endpoint_mid_cancel_is_no_move(slur
     assert "moved" not in words and "connect_facility" not in words and f"cancelled: {a.job.native_id}" in words, words
 
 
+@pytest.mark.slow
 @_NEEDS_BASH
 async def test_r6_the_normal_path_answers_as_before(slurm, tmp_path):  # noqa: F811
     """No re-bind: the answers are ec918788's, but for round 4's "no submitted job of it to cancel; its campaign(s)

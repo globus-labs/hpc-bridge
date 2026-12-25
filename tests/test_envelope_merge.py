@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import shutil
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -31,8 +30,7 @@ PLAINQ = PartitionShape(name="plainq", kind="whole_node", cores=4)              
 @pytest.fixture
 def world(tmp_path):
     sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched,
-                           app=_app(tmp_path, sched, partitions=[WHOLE, SLICED, PREEMPT, PLAIN, THIRDS]))
+    return _app(tmp_path, sched, partitions=[WHOLE, SLICED, PREEMPT, PLAIN, THIRDS]).test_world
 
 
 @pytest.fixture
@@ -185,6 +183,7 @@ async def test_campaign_an_unread_yes_keeps_the_yes_and_is_never_a_new_spend_que
     assert "no new yes" in (yes.notice or ""), yes.notice
     (env,) = camp.app.ledger.envelopes()
     assert env["state"] == "open" and camp.app.ledger.campaigns() == [], env           # the yes stands, nothing held
+    assert f"cancel('{env['id']}', 'drain')" in (yes.notice or ""), yes.notice           # …and how to close it
     assert camp.app.ledger.jobs(envelope_id=env["id"]) == []
     again = await _camp(camp.app, confirm_spend=True)                                  # still unread: still busy
     assert again.phase == "busy", again
