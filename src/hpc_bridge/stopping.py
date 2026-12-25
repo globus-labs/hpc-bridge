@@ -1213,9 +1213,10 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
 
 
 def _deletes_endpoint(app: AppCtx) -> bool:
-    """Whether a teardown can delete the bound endpoint: hpc-bridge stood it up over SSH (the facility's `teardown()`).
-    One a facility runs, or the user does, is not ours to delete: a teardown lets go of it (`op="detach"`)."""
-    return facility_ssh(app).teardown is not None
+    """Whether a teardown can delete the bound endpoint: hpc-bridge stood it up over SSH (the facility's `teardown()`),
+    and the session's block is a job it can end. One a facility runs, or the user does, is not ours to delete: a
+    teardown lets go of it (`op="detach"`)."""
+    return counterpart_driver.serves(app) or facility_ssh(app).teardown is not None
 
 
 def _torn_down(app: AppCtx) -> None:

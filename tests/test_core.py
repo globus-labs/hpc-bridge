@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import core, warmth
+from hpc_bridge import core
 from hpc_bridge.agents import IMPLICIT, Agent
 from hpc_bridge.context import TaskHandle, connected
 from hpc_bridge.core import Core
@@ -289,9 +289,9 @@ def test_two_calls_have_their_own_notes_and_agent():
     assert two.app.call.login_landed != "signed in" and (one.agent.id, two.agent.id) == ("a1", "a2")
 
 
-async def test_close_ends_every_facility_s_work(monkeypatch):
+async def test_close_ends_every_facility_s_work():
     session, bound = _facilities("anvil", "delta")
-    closed, written = [], []
+    closed = []
 
     class Runner:
         def __init__(self, name: str) -> None:
@@ -300,7 +300,6 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
         def close(self) -> None:
             closed.append(self.name)
 
-    monkeypatch.setattr(warmth, "_persist_checks", lambda app, eid: written.append(eid))
     for name, context in bound.items():
         context.state.endpoint_id = f"ep-{name}"
         _shape_runtime(session.app.on(context), "compute").runner = Runner(name)
@@ -311,7 +310,6 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
     ran = session.app.reconciler.start("batch", asyncio.sleep(3600))
     await session.close()
     assert sorted(closed) == ["a swarm's", "anvil", "anvil's builds", "delta", "delta's builds"]
-    assert sorted(written) == ["ep-anvil", "ep-delta"]
     assert ran.cancelled() and not any(c.tasks for c in bound.values())
 
 

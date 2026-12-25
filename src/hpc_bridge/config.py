@@ -223,6 +223,7 @@ def plugin_data_dir() -> Path:
     return Path(env("CLAUDE_PLUGIN_DATA") or str(Path.home() / ".hpc-bridge"))
 
 
+# Stage 11: goes at integration, with the tests that still set them (nothing reads the two, nor stop_check_wait_s).
 def release_attempts() -> int:
     return max(1, _env_int("HPC_BRIDGE_RELEASE_ATTEMPTS", 3))
 

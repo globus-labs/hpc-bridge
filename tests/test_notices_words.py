@@ -5,20 +5,23 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 
-from hpc_bridge.context import AppCtx, EarlierBlock, LeftBlock, SentCheck, ShapeRuntime
+import pytest
+
+from hpc_bridge.context import AppCtx, EarlierBlock, LeftBlock, ShapeRuntime
+from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.models import Submission
 from hpc_bridge.notices import phrases
 from hpc_bridge.notices.earlier import _earlier_beside_note
 from hpc_bridge.notices.outcomes import _needs_confirmation_outcome, _scheduler_submit_notice
 from hpc_bridge.notices.spend import _needs_confirmation_notice
-from hpc_bridge.notices.stop import _check_pending_notice, _check_words, _no_cancel_notice
+from hpc_bridge.notices.stop import _no_cancel_notice
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeFacility
 
 
 def _earlier(*jobs: str) -> EarlierBlock:
     return EarlierBlock(endpoint_id="e", request="r", facility="f", partition="p", account=None, uec_hash=None,
-                        scheduler="slurm", confirmed_at=0.0, jobs=tuple((j, "R", "None", "RUNNING") for j in jobs))
+                        scheduler="slurm", confirmed_at=0.0, jobs=tuple((j, "R", "None", "RUNNING") for j in jobs), row="r1")
 
 
 def test_an_earlier_block_beside_this_one_and_beside_a_campaigns_pool():
@@ -39,6 +42,20 @@ def test_an_earlier_block_beside_this_one_and_beside_a_campaigns_pool():
         "An earlier hpc-bridge session's block jobs 40, 41 still bill on this endpoint, beside the blocks this "
         "campaign's pool starts: stop_endpoint cancels them, and the pool's blocks too unless it keeps the campaign "
         "(campaigns=\"keep\"); say it to the user with these terms. ")
+
+
+def test_an_earlier_block_the_endpoint_started_is_never_said_to_end_with_a_stop():
+    """No row: a facility endpoint's block, or one that an older hpc-bridge had the user's endpoint start."""
+    b = replace(_earlier(), job="40", verified=False, row=None)
+    assert _earlier_beside_note([b]) == (
+        "An earlier hpc-bridge session's block job 40 still bills on this endpoint, beside this one: the endpoint "
+        "started it, so stop_endpoint cannot end it — the user cancels it on the facility. ")
+    assert _earlier_beside_note([b, replace(b, job="42")], pool=True) == (
+        "An earlier hpc-bridge session's block jobs 40, 42 still bill on this endpoint, beside the blocks this "
+        "campaign's pool starts: the endpoint started them, so stop_endpoint cannot end them — the user cancels them "
+        "on the facility. ")
+    # Beside a node job of an earlier session's, which a stop does end: each said for itself.
+    assert _earlier_beside_note([b, _earlier("41")]) == _earlier_beside_note([_earlier("41")]) + _earlier_beside_note([b])
 
 
 def test_run_shells_spend_question_is_ensure_endpoint_ups_but_for_what_ran():
@@ -115,31 +132,19 @@ def test_clock_times_from_the_wall_clock_and_from_the_monotonic_one(monkeypatch)
     assert phrases._clock_time(now + 60, now, rel=False) == "12:01"
 
 
-def test_a_left_check_and_a_stops_check_name_their_terms(monkeypatch):
+@pytest.mark.parametrize("theirs", [True, False], ids=["a facility endpoint", "an endpoint the user runs"])
+def test_a_check_a_stop_leaves_queued_names_its_terms_and_who_starts_its_block(monkeypatch, theirs):
     monkeypatch.setattr(phrases, "time", _Wall(_noon()))
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
+    app = AppCtx(facility=MEPFacility(endpoint_id="e", name="m", user_opts={}) if theirs else FakeFacility(),
+                 profile=Profile())
     now = time.monotonic()
     own = LeftBlock(endpoint_id="e", job=None, until=None, left_at=now, how="stop", kind="check", partition="debug",
                     account="acct")
     older = LeftBlock(endpoint_id="e", job=None, until=None, left_at=now - 600, how="detach", kind="check",
                       partition=None, account=None)
     text = _no_cancel_notice(app, [own, older], now, current=own)
-    assert "A check of ours is still queued there (partition 'debug', account 'acct'): the facility" in text
+    assert ("A check of ours is still queued there (partition 'debug', account 'acct'): the "
+            f"{'facility' if theirs else 'endpoint'} will start (or keep) a block for it") in text
+    assert text.startswith("NO CANCEL WAS ISSUED: hpc-bridge has no cancel channel on "
+                           f"{'a facility endpoint' if theirs else 'an endpoint the user runs'}.")
     assert "A check of ours was still queued there (the default partition at 11:50) when an earlier stop" in text
-    checks = [SentCheck(future=None, terms=("debug", "acct"), task_id="t1"),
-              SentCheck(future=None, terms=(None, None), task_id="t2")]
-    assert _check_words(checks, "queue") == (
-        "hpc-bridge's checks for the block on queue 'debug', account 'acct' and the default queue (task t1, t2)", True)
-
-
-def test_a_stop_with_several_checks_queued_says_they_stay_queued():
-    """Red on main: "If them stay queued call after call, teardown_endpoint ends them" — the object pronoun as the
-    subject (the single-check case, "If it stays queued", was the only one a test reached)."""
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
-    one = [SentCheck(future=None, terms=("debug", None), task_id="t1")]
-    two = [*one, SentCheck(future=None, terms=("debug", None), task_id="t2")]
-    said = _check_pending_notice(app, two, released=None, unknown=False, waited_s=0.0)
-    assert "If they stay queued call after call, teardown_endpoint ends them (the user's call)." in said, said
-    assert "If them" not in said
-    said = _check_pending_notice(app, one, released=None, unknown=False, waited_s=0.0)
-    assert "If it stays queued call after call, teardown_endpoint ends it (the user's call)." in said, said
