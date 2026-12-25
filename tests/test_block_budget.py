@@ -1505,7 +1505,7 @@ async def test_a_gone_servers_block_budget_frees_the_ceiling(kind, world, monkey
     out = await _block(app2, **ask)
     assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out          # that block may still run
     if kind == "ssh":
-        world.sched.set(_running(world), state="TIMEOUT", elapsed=360)
+        world.sched.set(_running(world), state="TIMEOUT", elapsed=3600)
         asked = await _block(app2, yes=False)
         assert asked.status == "needs_confirmation" and "It may be refused" in asked.notice, asked.notice
     else:
@@ -1610,6 +1610,7 @@ async def test_a_yes_is_spent_by_a_stop_made_while_its_terms_are_checked(world, 
     monkeypatch.setattr(bring_up, "_template_refusal", check)
     out = await _block(app)
     assert (stopped[0].status, out.status) == ("down", "needs_confirmation"), out
+    assert "a stop or a new connection let go of the block it was for" in out.notice, out.notice
     assert not app.shapes["compute"].spend_confirmed and app.block_confirming == set()
 
 

@@ -668,6 +668,9 @@ async def _checked_args(
             yes.block = would
         if (wait := _beside_a_teardown(app, shape)) is not None:
             return wait
+        # a yes that a stop or a re-bind has spent already is asked again as that (`_check_yes` reads it once more under
+        # the lock), not refused for the walltime that went with the block
+        warmth.check_not_let_go(app, yes.stops)
         # batch phase 2a: while this session's envelope is open, a block it confirms is admitted against it (read off
         # the lock: the meter rides the login shape)
         refused = await governance.block_admission(app, shape, partition=partition, account=account,
