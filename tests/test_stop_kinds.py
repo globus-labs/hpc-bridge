@@ -2,11 +2,10 @@
 that list them (the modelling review, slice M4, 2026-12-06: its table of where the list is written, and its spikes B
 and C). Each test here was written failing first against 80057b6.
 
-B. A stop with nothing bound (the cold stop, hpc_bridge.earlier) dropped the swarms answer. Its call to each recorded
-   endpoint's stop passed jobs=, handoffs= and campaigns= but not swarms= (nor the caller, so the caller's own swarm was
-   named as another session's). Its read-only ask never asked about a swarm, and its merges kept each endpoint's jobs
-   and handoffs but not its swarms. A swarm on a recorded endpoint was asked about forever: swarms="cancel" never
-   reached it.
+B. A stop with nothing bound (the cold stop, hpc_bridge.earlier) dropped the swarms answer: its call to each recorded
+   endpoint's stop passed the other kinds' answers but not swarms= (nor the caller, so the caller's own swarm was named
+   as another session's), and its read-only ask never asked about one. A swarm on a recorded endpoint was asked about
+   forever: swarms="cancel" never reached it.
 B2. With nothing bound and nothing on record, the caller's own swarm on another endpoint was never looked at: `down`
    while its job billed (the slice's verify, VB2). The swarm question now also names its coordinator's cancel("swm-…").
 C. A teardown never looked at Jobs-mode jobs (submit_job's). It answered `down` while one billed on, never named it, and
@@ -14,13 +13,19 @@ C. A teardown never looked at Jobs-mode jobs (submit_job's). It answered `down` 
    the stop's own rule — and closes admission as a stop does. Since the one ask (test_stop_one_ask, the user's option
    (b) of 2026-12-06) it asks first and takes `jobs=` as the stop does; these tests answer jobs="keep", which is what
    a teardown did before the question.
-D. The guard: every place that lists the kinds covers them all, so the next kind cannot be dropped silently (a fourth,
-   the endpoint handoff, was deleted in consolidation Stage 3). Deliberately not pinned here (it needs a decision, not
-   a fix): EndpointStatus has no `campaigns` list (a campaign is named in the words).
+D. The guard: every place that lists the kinds covers them all, so the next kind cannot be dropped silently, and each
+   takes "cancel" or "keep". Deliberately not pinned here (it needs a decision, not a fix): EndpointStatus has no
+   `campaigns` list (a campaign is named in the words).
 E. An agent that does just what each question says (the verify, VP): each kind's question named only its own answer
    and answers are not kept between calls, so it was asked the others again, round and round. A question that comes
    back once some answers were given now names the whole call, those answers filled in.
-"""
+F. The branch's review, round 1.
+G, H. A campaign's blocks are jobs of their own beside the session's block: a stop asks about them, cancels its own job
+   alone and names what bills on; a teardown lets a kept campaign finish.
+I. The same calls in any order, held against what the scheduler runs.
+
+The session's block here is a node job (tests/support/node_block.py): a stop cancels it by its id, and says `down` once
+the scheduler lists it no more."""
 from __future__ import annotations
 
 import asyncio
@@ -37,7 +42,6 @@ from hpc_bridge import (
     governance,
     ledger_session,
     live_work,
-    meter,
     reach,
     sched_channel,
     sched_jobs,
@@ -47,25 +51,65 @@ from hpc_bridge import (
     work_queue,
 )
 from hpc_bridge.agents import Agent
-from hpc_bridge.ledger import JOB_LIVE, EnvelopeClosed, Ledger, LedgerError
-from hpc_bridge.models import EndpointStatus, ShellOutcome
+from hpc_bridge.context import serves
+from hpc_bridge.ledger import JOB_LIVE, EnvelopeClosed, Ledger, LedgerError, Owner
+from hpc_bridge.lifecycle import EndpointState
+from hpc_bridge.models import EndpointStatus
 from tests.fake_sched import FakeSched
+from tests.support import node_block
 from tests.support.job_pool import RATE, JobSite, job_site
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.support.node_pool import NodeSite, another_server, kill, quick
-from tests.support.sessions import _none, _scripted_login
+from tests.support.sessions import _scripted_login
 from tests.swarm_world import EID as NODE_EID
 from tests.swarm_world import slurm_world
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _new_app, _opened, _rows, _with_rows, world  # noqa: F401 - `world`: the fixture
-from tests.test_restart_block_record import EID, _open, _server, _session_1, _Slurm
 
 KINDS = ("swarms", "campaigns", "jobs")   # in the order the bound stop asks about them
 SID = "swm-0123456789ab"
 JID = "job-0123456789ab"
 OTHER_EID = "0f1e2d3c-4b5a-4968-8776-655443322110"      # an endpoint no stop here is bound to, nor has on record
+OTHER_REC = "22222222-0000-4000-8000-000000000002"      # a second endpoint on record, an earlier server's
 THERE = "otherhpc"                                      # another facility than the one a stop here is about
+CID = "camp-0123456789ab"
 BLOCK = "job-ba9876543210"                              # a campaign's block, by its row
 _BASH = shutil.which("bash")
+
+
+def _on_record(eid: str | None = None) -> list[dict]:
+    """The compute blocks the record still holds (on endpoint `eid`)."""
+    return Ledger.open().open_blocks(eid)
+
+
+def _cancels(w) -> list[str]:
+    """The jobs the scheduler was asked to cancel, in order."""
+    return [argv[-1] for argv in w.sched.calls("scancel")]
+
+
+async def _block(w) -> str:
+    """The session's compute block, approved, running and answering: its job. (Under a later server it is an earlier
+    session's block, on record.)"""
+    native = str((await node_block.up(w)).block_job_id)
+    assert w.sched.job(native)["state"] == "RUNNING" and len(_on_record(w.app.state.endpoint_id)) == 1
+    return native
+
+
+def _later(w, *, first_runs: bool = False):
+    """Another server of this user, with nothing bound yet: the first one's process is gone, or (`first_runs`) goes on."""
+    w2 = _new_app(w)
+    pid = ledger_session.owner_of(w.app).pid + 100_000        # each server has a process of its own
+    w2.app.batch_owner = Owner(host=Owner.here().host, pid=pid)
+    w2.app.ledger.pid_alive = (lambda _p: True) if first_runs else (lambda p: p == pid)
+    w2.app.state = EndpointState()
+    return w2
+
+
+def _queued(w, app, eid: str = CAMP_EID, *, state: str = "PENDING") -> str:
+    """A submit_job job of ours on endpoint `eid`, which the scheduler lists too: its scheduler id."""
+    native = w.sched.add_job(state=state, name=f"hpcb-{JID}")
+    _a_job(app, _an_envelope(app, eid), native)
+    return native
 
 
 # ---- one of each kind, as the ledger and the state dir hold it ------------------------------------------------------
@@ -73,7 +117,7 @@ _BASH = shutil.which("bash")
 def _a_swarm(app, eid: str, *, coordinator: str = "coord", sid: str = SID) -> str:
     """A swarm whose job can still bill on endpoint `eid`, as the ledger holds an open one."""
     led = ledger_session.ledger_of(app)
-    led.ask_swarm(sid, facility="mine", endpoint_id=eid, root_id=None, coordinator=coordinator,
+    led.ask_swarm(sid, facility=sched_channel.facility_key(app), endpoint_id=eid, root_id=None, coordinator=coordinator,
                   identity="user@example.org", terms={"coordinator": coordinator, "deadline_hours": 2},
                   digest="d", owner=ledger_session.owner_of(app))
     led.update_swarm(sid, state="open", job_id="job-5eed5eed5eed", opened_at=time.time())
@@ -115,71 +159,48 @@ def _a_job(app, envelope_id: str, native: str, *, jid: str = JID) -> str:
     return jid
 
 
-def _login(monkeypatch, releases=("released 40\n",)) -> list[str]:
-    """The login channel (server._run_shell) of the restart world: the meter's read comes back unread, so the ledger's
-    view of a job stands; a release answers the next of `releases` (then `released none`); a pilot probe, nothing
-    listed. Returns every command sent."""
-    queue, sent = list(releases), []
-
-    async def run(a, command, session_id="default", shape="compute"):
-        sent.append(command)
-        if meter.END_MARK in command or "HPCB_ERR" in command:   # the meter's read, a pilot probe: nothing read
-            return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
-        out = queue.pop(0) if queue else "released none\n"
-        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    return sent
-
-
-def _meter_reads(sent: list[str]) -> int:
-    return sum(1 for c in sent if meter.END_MARK in c)
-
-
 # ---- B. the cold stop and swarms -------------------------------------------------------------------------------------
 
-async def test_b_a_cold_stop_asks_about_a_swarm_once_and_its_cancel_ends_it_once(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)                       # an earlier server's block on EID (job 40)
-    s2 = _server(monkeypatch, fac, bound=False)              # nothing bound: the stop is its first call
-    log = _scripted_login(monkeypatch, releases=["released 40\n"])
-    sid = _a_swarm(s2, EID)
+@pytest.mark.slow
+async def test_b_a_cold_stop_asks_about_a_swarm_once_and_its_cancel_ends_it_once(world, node_jobs, monkeypatch):  # noqa: F811
+    native = await _block(world)                             # an earlier server's block
+    w2 = _later(world)                                       # nothing bound: the stop is its first call
+    sid = _a_swarm(w2.app, CAMP_EID)
     ended = _swarm_ends(monkeypatch)
     me = Agent(id="coord")                                   # the swarm's own coordinator stops
-    ask = await server._stop_endpoint(s2, agent=me)
+    ask = await server._stop_endpoint(w2.app, agent=me)
     assert ask.status == "needs_confirmation" and [s.swarm_id for s in ask.swarms] == [sid], ask
     assert sid in ask.notice and 'swarms="cancel"' in ask.notice, ask.notice
     assert "another hpc-bridge session's" not in ask.notice, ask.notice   # the caller's own, said as such
-    assert log == [] and ended == [] and len(_open(EID)) == 1             # a question changes nothing
-    st = await server._stop_endpoint(s2, swarms="cancel", agent=me)       # the answer the question asks for
+    assert _cancels(w2) == [] and ended == [] and len(_on_record(CAMP_EID)) == 1   # a question changes nothing
+    st = await server._stop_endpoint(w2.app, swarms="cancel", agent=me)   # the answer the question asks for
     assert ended == [sid], ended                             # it reached the recorded endpoint's stop, once
     assert st.status == "down" and st.spend_stopped is True, st
     assert [s.swarm_id for s in st.swarms] == [sid] and f"Swarm(s) {sid} ended" in st.notice, st
-    assert _open() == []                                     # the earlier block released with it
-    again = await server._stop_endpoint(_server(monkeypatch, fac, bound=False), agent=me)
+    assert _cancels(w2) == [native] and _on_record() == []   # the earlier block's job ended with it
+    again = await server._stop_endpoint(_later(w2).app, agent=me)
     assert again.status == "down" and not again.swarms and ended == [sid], again   # never asked again
 
 
-async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(monkeypatch):
+@pytest.mark.slow
+async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(world, node_jobs, monkeypatch):  # noqa: F811
     """The guard for the cold stop's calls: whatever answers a stop with nothing bound is given, each recorded
     endpoint's stop and ask get every answer of theirs (jobs=, campaigns=), and the cold stop's own swarm
     step gets swarms= and the caller (it settles the swarms once: `stopping._cold_swarms`)."""
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    s2 = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, releases=["released 40\n"])
+    await _block(world)
+    app2 = _later(world).app
     seen: list[tuple[str, dict]] = []
     for name in ("_stop_endpoint_rest", "_stop_question", "_swarms_for_stop"):
         real = getattr(stopping, name)
 
         async def spy(app, *a, _real=real, _name=name, **kw):
-            seen.append((_name, dict(inspect.signature(_real).bind(app, *a, **kw).arguments) | {"scratch": app is not s2}))
+            seen.append((_name, dict(inspect.signature(_real).bind(app, *a, **kw).arguments) | {"scratch": app is not app2}))
             return await _real(app, *a, **kw)
 
         monkeypatch.setattr(stopping, name, spy)
     answers = {k: "keep" for k in KINDS}
     me = Agent(id="coord")
-    st = await server._stop_endpoint(s2, **answers, agent=me)
+    st = await server._stop_endpoint(app2, **answers, agent=me)
     assert st.status == "down", st
     theirs = set(KINDS) - {"swarms"}
     for name in ("_stop_question", "_stop_endpoint_rest"):   # each recorded endpoint's ask, then its stop
@@ -196,158 +217,143 @@ async def test_b_the_cold_stop_hands_every_answer_to_where_it_is_settled(monkeyp
 
 # ---- B2. the caller's own swarm on another endpoint, with nothing bound ----------------------------------------------
 
-async def test_b2_nothing_bound_nor_recorded_the_callers_swarm_elsewhere_is_asked_about_never_down(monkeypatch):
+async def test_b2_nothing_bound_nor_recorded_the_callers_swarm_elsewhere_is_asked_about_never_down(world, monkeypatch):  # noqa: F811
     """The verify of the slice (VB2): with nothing bound and nothing on record, the caller's own swarm on another
     endpoint was never looked at — the answer was `down` ("no endpoint was up") while its job billed."""
-    s = _server(monkeypatch, _Slurm(), bound=False)          # a fresh server: nothing bound, no block on record
-    sent = _login(monkeypatch)
-    sid = _a_swarm(s, OTHER_EID)
+    app = world.app
+    app.state = EndpointState()                              # a fresh server: nothing bound, no block on record
+    sid = _a_swarm(app, OTHER_EID)
     ended = _swarm_ends(monkeypatch)
     me = Agent(id="coord")
-    ask = await server._stop_endpoint(s, agent=me)
+    ask = await server._stop_endpoint(app, agent=me)
     assert ask.status == "needs_confirmation" and [x.swarm_id for x in ask.swarms] == [sid], ask
     assert 'swarms="cancel"' in ask.notice and f'cancel("{sid}")' in ask.notice, ask.notice
-    assert sent == [] and ended == [], (sent, ended)         # a question changes nothing
-    kept = await server._stop_endpoint(s, swarms="keep", agent=me)
+    assert world.login.commands == [] and ended == [], (world.login.commands, ended)   # a question changes nothing
+    kept = await server._stop_endpoint(app, swarms="keep", agent=me)
     assert kept.status == "draining" and kept.spend_stopped is not True and [x.swarm_id for x in kept.swarms] == [sid]
     assert ended == [] and f"Kept running, as asked: swarm(s) {sid}" in kept.notice, kept.notice
-    done = await server._stop_endpoint(s, swarms="cancel", agent=me)
+    done = await server._stop_endpoint(app, swarms="cancel", agent=me)
     assert ended == [sid] and done.status == "down", (ended, done)    # its job gone: nothing of ours bills
     assert f"Swarm(s) {sid} ended" in done.notice, done.notice
 
 
-async def test_b2_with_a_block_on_record_the_callers_swarm_elsewhere_is_asked_before_any_release(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)                       # an earlier server's block on EID (job 40)
-    s2 = _server(monkeypatch, fac, bound=False)
-    log = _scripted_login(monkeypatch, releases=["released 40\n"])
-    sid = _a_swarm(s2, OTHER_EID)
+@pytest.mark.slow
+async def test_b2_with_a_block_on_record_the_callers_swarm_elsewhere_is_asked_before_any_release(
+        world, node_jobs, monkeypatch):  # noqa: F811
+    native = await _block(world)                             # an earlier server's block
+    w2 = _later(world)
+    sid = _a_swarm(w2.app, OTHER_EID)
     ended = _swarm_ends(monkeypatch)
     me = Agent(id="coord")
-    ask = await server._stop_endpoint(s2, agent=me)
+    ask = await server._stop_endpoint(w2.app, agent=me)
     assert ask.status == "needs_confirmation" and [x.swarm_id for x in ask.swarms] == [sid], ask
-    assert log == [] and ended == [] and len(_open(EID)) == 1             # asked before the release: nothing changed
-    st = await server._stop_endpoint(s2, swarms="cancel", agent=me)
-    assert ended == [sid] and st.status == "down" and st.spend_stopped is True and _open() == [], (ended, st)
+    assert _cancels(w2) == [] and ended == [] and len(_on_record(CAMP_EID)) == 1   # asked before the cancel
+    st = await server._stop_endpoint(w2.app, swarms="cancel", agent=me)
+    assert ended == [sid] and st.status == "down" and st.spend_stopped is True, (ended, st)
+    assert _cancels(w2) == [native] and _on_record() == [], _on_record()
 
 
-async def test_the_swarm_question_names_its_coordinators_own_cancel_and_only_its(monkeypatch):
+async def test_the_swarm_question_names_its_coordinators_own_cancel_and_only_its(world):  # noqa: F811
     """cancel("swm-…") ends a swarm too, but only its coordinator's (swarm_nodes.cancel_swarm): the question names it
     for the caller's own swarm, never for another session's."""
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    mine = _a_swarm(s1, EID)
-    theirs = _a_swarm(s1, EID, coordinator="someone-else", sid="swm-feedfacefeed")
-    ask = await server._stop_endpoint(s1, agent=Agent(id="coord"))
+    mine = _a_swarm(world.app, CAMP_EID)
+    theirs = _a_swarm(world.app, CAMP_EID, coordinator="someone-else", sid="swm-feedfacefeed")
+    ask = await server._stop_endpoint(world.app, agent=Agent(id="coord"))
     assert {x.swarm_id for x in ask.swarms} == {mine, theirs}, ask
     assert f'cancel("{mine}")' in ask.notice and f'cancel("{theirs}")' not in ask.notice, ask.notice
 
 
 # ---- C. a teardown and Jobs-mode jobs --------------------------------------------------------------------------------
 
-async def test_c_a_teardown_with_a_live_job_names_it_is_never_down_and_closes_its_envelope(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    env = _an_envelope(s1, EID)
-    jid = _a_job(s1, env, "4242")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
+@pytest.mark.slow
+async def test_c_a_teardown_with_a_live_job_names_it_is_never_down_and_closes_its_envelope(world, site, node_jobs):  # noqa: F811
+    s1 = world.app
+    block = await _block(world)
+    native = _queued(world, s1)
+    env = Ledger.open().job(JID)["envelope_id"]
     st = await server._teardown_endpoint(s1, jobs="keep")   # it asks first (test_stop_one_ask): the user keeps them
     assert s1.state.endpoint_id is None and "torn down" in st.notice, st   # the teardown itself went through
+    assert [eid for eid, _up in site.torn] == [CAMP_EID] and _cancels(world) == [block], _cancels(world)
     assert st.status == "draining" and st.spend_stopped is False, st      # a job still bills: never down
-    assert [j.job_id for j in st.jobs] == [jid] and jid in st.notice and "4242" in st.notice, st
-    assert f"cancel('{jid}', 'abort')" in st.notice and "connect_facility" in st.notice, st.notice
+    assert [j.job_id for j in st.jobs] == [JID] and JID in st.notice and native in st.notice, st
+    assert f"cancel('{JID}', 'abort')" in st.notice and "connect_facility" in st.notice, st.notice
     led = Ledger.open()
-    assert led.job(jid)["state"] == "queued"                 # a teardown that keeps them never ends a job
+    assert led.job(JID)["state"] == "queued"                 # a teardown that keeps them never ends a job
     assert led.envelope(env)["state"] == "draining"          # nothing more is admitted, as after a stop
     with pytest.raises(EnvelopeClosed):
         led.reserve_job(env, "job-feedfacefeed", session=s1.session_token, worst_case=1.0, partition="main")
     again = await server._teardown_endpoint(s1)              # nothing bound now: it still names the job
-    assert again.status == "draining" and [j.job_id for j in again.jobs] == [jid], again
+    assert again.status == "draining" and [j.job_id for j in again.jobs] == [JID], again
 
 
-async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_reads_the_meter(monkeypatch):
-    import asyncio
-
+async def test_c_a_teardown_under_way_names_the_job_on_every_call_and_never_reads_the_scheduler(world, site, monkeypatch):  # noqa: F811
+    s1 = world.app
     ops = asyncio.Event()
 
-    class _Slow(_Slurm):
-        async def teardown(self, eid, *, wipe_credentials=False):
-            await ops.wait()                                 # the login-node ops (gce stop + delete) take a while
-            return {"stopped": True, "deleted": True, "credentials_wiped": True}
+    async def slow(eid, *, wipe_credentials=False):
+        await ops.wait()                                     # the login-node ops (gce stop + delete) take a while
+        return {"stopped": True, "deleted": True, "credentials_wiped": True}
 
-    fac = _Slow()
-    s1, _n = await _session_1(monkeypatch, fac)
-    jid = _a_job(s1, _an_envelope(s1, EID), "4242")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
+    world.fac.teardown = slow
+    _queued(world, s1)
     monkeypatch.setenv("HPC_BRIDGE_TEARDOWN_WAIT_S", "0.05")
-    sent = _login(monkeypatch)
     first = await server._teardown_endpoint(s1, jobs="keep")
-    assert first.status == "tearing_down" and [j.job_id for j in first.jobs] == [jid], first
-    assert first.spend_stopped is False and _meter_reads(sent) == 0, (first, sent)   # read after the claim: the ledger
+    assert first.status == "tearing_down" and [j.job_id for j in first.jobs] == [JID], first
+    assert first.spend_stopped is False and world.sched.calls() == [], (first, world.sched.calls())
     second = await server._teardown_endpoint(s1)             # the ops still run: they own the login channel
-    assert second.status == "tearing_down" and [j.job_id for j in second.jobs] == [jid], second
-    assert _meter_reads(sent) == 0, sent                     # the ledger's view, never the meter
+    assert second.status == "tearing_down" and [j.job_id for j in second.jobs] == [JID], second
+    assert world.sched.calls() == [], world.sched.calls()    # the ledger's view, never the scheduler's
     ops.set()
     monkeypatch.delenv("HPC_BRIDGE_TEARDOWN_WAIT_S")
     done = await server._teardown_endpoint(s1)
     assert done.status == "draining" and done.spend_stopped is False and done.jobs, done
 
 
-async def test_c_a_teardown_whose_jobs_cannot_be_read_is_never_down(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
+async def test_c_a_teardown_whose_jobs_cannot_be_read_is_never_down(world, site, monkeypatch):  # noqa: F811
+    _queued(world, world.app)
 
     async def unreadable(app, **kw):
         raise LedgerError("database is locked")
 
     monkeypatch.setattr(sched_jobs, "billing_jobs", unreadable)
-    st = await server._teardown_endpoint(s1)
-    assert s1.state.endpoint_id is None, st
+    st = await server._teardown_endpoint(world.app)
+    assert world.app.state.endpoint_id is None, st
     assert st.status == "draining" and st.spend_stopped is None, st
     assert "database is locked" in st.notice and "NOT confirmed stopped" in st.notice, st.notice
 
 
-async def test_c_a_teardown_whose_ledger_is_there_but_will_not_open_is_never_down(monkeypatch):
+@pytest.mark.slow
+async def test_c_a_teardown_whose_ledger_is_there_but_will_not_open_is_never_down(
+        world, site, node_jobs, monkeypatch):  # noqa: F811
     """"The ledger could not be read" is not "there is no ledger" (the verify's caution): a server that has not opened
     the ledger yet, whose open fails, never takes that for no jobs — a job of its ledger may still bill. It cannot ask
     about that job, so it tears nothing down: the login node the job would be cancelled through stays."""
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_job(s1, _an_envelope(s1, EID), "4242")
+    s1 = world.app
+    await _block(world)
+    _queued(world, s1)
     s1.ledger = None                                          # not opened by this server yet
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
 
     def will_not_open(cls, state_dir=None):
         raise LedgerError("disk I/O error")
 
     monkeypatch.setattr(Ledger, "open", classmethod(will_not_open))
     st = await server._teardown_endpoint(s1)
-    assert s1.state.endpoint_id == EID, st                    # nothing was torn down: the block is still up
+    assert s1.state.endpoint_id == CAMP_EID and site.torn == [] and _cancels(world) == [], st   # nothing was torn down
     assert st.status == "draining" and st.block_state == "warm" and st.spend_stopped is False, st
     assert "disk I/O error" in st.notice and "NOT confirmed stopped" in st.notice, st.notice
 
 
-async def test_c_a_single_agents_teardown_with_no_ledger_never_makes_one(monkeypatch, tmp_path):
+async def test_c_a_single_agents_teardown_with_no_ledger_never_makes_one(world, site, monkeypatch):  # noqa: F811
     """Not a red-first test (80057b6 never read the ledger here): the pin that the new read keeps the no-ledger guard
     (#275 C3) — on a state dir no ledger can live on, a single agent's teardown answers as it always did."""
-    import os
-
     from hpc_bridge import ledger
 
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    s1.ledger = None
-    os.remove(os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], "ledger.sqlite3"))
+    there = os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], "ledger.sqlite3")
+    assert not os.path.exists(there)
     monkeypatch.setattr(ledger, "fs_type", lambda p: "nfs")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
-    st = await server._teardown_endpoint(s1)
-    assert st.status == "down" and not st.jobs, st
-    assert not os.path.exists(os.path.join(os.environ["HPC_BRIDGE_STATE_DIR"], "ledger.sqlite3"))
+    st = await server._teardown_endpoint(world.app)
+    assert st.status == "down" and not st.jobs and len(site.torn) == 1, st
+    assert not os.path.exists(there)
 
 
 # ---- D. the guard: every list of the kinds covers them all -----------------------------------------------------------
@@ -392,20 +398,27 @@ async def _chain(call, answer: str) -> tuple[list[str], list[EndpointStatus], En
 
 
 def test_d_the_stop_the_teardown_and_their_tools_take_one_answer_per_kind():
-    """The tripwire: a new kind's answer added to one of these and not to the others (or not to KINDS, or to `_TAKES`,
-    the one list the ask reads, in the tools' argument order) fails here. Each recorded endpoint's stop takes all but
-    swarms: the cold stop settles those once, itself (`_cold_swarms`); the ask takes them all as one value."""
+    """The tripwire: a new kind's answer added to one of these and not to the others (or not to KINDS, or to
+    `_KIND_WORDS`, the one list the ask reads, in the tools' argument order) fails here. Each recorded endpoint's stop
+    takes all but swarms: the cold stop settles those once, itself (`_cold_swarms`); the ask takes them all as one
+    value."""
     assert _answers(server._stop_endpoint) == _answers(server._stop_once) == _answers(server.stop_endpoint) == set(KINDS)
     assert _answers(server._stop_endpoint_rest) == _answers(server._teardown_endpoint_rest) == set(KINDS) - {"swarms"}
     assert _answers(server._teardown_endpoint) == _answers(server._teardown_once) == set(KINDS)
     assert _answers(server.teardown_endpoint) == set(KINDS)
     order = [p for p in inspect.signature(server.stop_endpoint).parameters if p not in ("ctx", "facility")]
-    assert list(server._TAKES["stop"]) == list(server._TAKES["teardown"]) == order, order
+    assert list(server._KIND_WORDS) == order, order          # the words each kind is named by in a merged question
     assert order == [p for p in inspect.signature(server.teardown_endpoint).parameters if p not in ("ctx", "facility")]
-    # the words each kind is named by in a merged question, and the answers either call refuses by name otherwise
-    # (`_bad_answer`): every kind, and every value `_TAKES` names (the branch's review round 1)
-    assert set(server._KIND_WORDS) == set(KINDS), server._KIND_WORDS
-    assert {v for t in server._TAKES.values() for vs in t.values() for v in vs} == set(server._ANSWERS)
+
+
+@pytest.mark.parametrize("call", [server._stop_endpoint, server._teardown_endpoint])
+@pytest.mark.parametrize("kind", KINDS)
+async def test_d_either_call_takes_cancel_or_keep_for_each_kind_and_names_what_it_refuses(world, site, call, kind):  # noqa: F811
+    native = _queued(world, world.app, state="RUNNING")
+    st = await call(world.app, **{kind: "leave"})
+    assert st.status == "needs_confirmation" and st.endpoint_id == CAMP_EID, st
+    assert f"{kind} must be \"cancel\" or \"keep\", not 'leave'" in st.notice and "Nothing was done" in st.notice, st.notice
+    assert world.sched.job(native)["state"] == "RUNNING" and site.torn == [] and world.login.commands == []
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -485,143 +498,131 @@ async def test_e_a_bound_stop_with_one_of_each_kind_ends_for_an_agent_that_does_
     assert last.status == "draining" and _named(last, ids) == set(KINDS), last
 
 
-async def test_e_a_cold_stop_with_a_swarm_and_a_job_ends_for_an_agent_that_does_as_worded(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)              # an earlier server's block on EID
-    _a_job(s1, _an_envelope(s1, EID), "4242")
-    s2 = _server(monkeypatch, fac, bound=False)              # nothing bound
-    _a_swarm(s2, EID)
-    _login(monkeypatch)
-    sent, last = await _worded(lambda **kw: server._stop_endpoint(s2, **kw, agent=Agent(id="coord")))
+@pytest.mark.slow
+async def test_e_a_cold_stop_with_a_swarm_and_a_job_ends_for_an_agent_that_does_as_worded(world, node_jobs):  # noqa: F811
+    block = await _block(world)                              # an earlier server's block
+    native = _queued(world, world.app)
+    w2 = _later(world)                                       # nothing bound
+    _a_swarm(w2.app, CAMP_EID)
+    sent, last = await _worded(lambda **kw: server._stop_endpoint(w2.app, **kw, agent=Agent(id="coord")))
     assert sent[-1] == {"swarms": "keep", "jobs": "keep"}, sent
     assert last.status == "draining" and last.spend_stopped is not True, last
     assert [x.swarm_id for x in last.swarms] == [SID] and [j.job_id for j in last.jobs] == [JID], last
+    assert _cancels(w2) == [block] and w2.sched.job(native)["state"] == "PENDING", _cancels(w2)
+
+
+async def _a_second_block(w):
+    """The block of another server, on a second endpoint, that came after `w`'s and is gone too: (its world, the job)."""
+    w2 = _later(w)
+    w2.app.state.endpoint_id = OTHER_REC
+    return w2, await _block(w2)
 
 
 # ---- F. the branch's review, round 1 (each written failing first against 60b349d) ------------------------------------
 
-OTHER_REC = "22222222-0000-0000-0000-000000000002"   # a second recorded endpoint, an earlier server's (job 7)
 
-
-def _a_second_record() -> None:
-    """A second endpoint on record, its block (job 7) started by an earlier server of this machine that is gone."""
-    entry = _open(EID)[0]["entry"]
-    led = Ledger.open()
-    led.record_block(OTHER_REC, "9", facility="mine", entry=entry, mep=False, scheduler="slurm", uec_hash="h",
-                     partition=None, account=None, walltime_s=None, session="gone", owner_host=earlier._me().host,
-                     owner_pid=1, owner_start=None, owner_ns=earlier._me_ns(), owner_machine=earlier._machine_id())
-    led.block_up(OTHER_REC, "9", "7")
-
-
-async def test_f1_a_teardown_with_nothing_bound_names_the_callers_swarm_elsewhere_never_down(monkeypatch):
-    s = _server(monkeypatch, _Slurm(), bound=False)
-    _login(monkeypatch)
-    sid = _a_swarm(s, OTHER_EID)
+async def test_f1_a_teardown_with_nothing_bound_names_the_callers_swarm_elsewhere_never_down(world, monkeypatch):  # noqa: F811
+    world.app.state = EndpointState()
+    sid = _a_swarm(world.app, OTHER_EID)
     ended = _swarm_ends(monkeypatch)
-    st = await server._teardown_endpoint(s, agent=Agent(id="coord"))
+    st = await server._teardown_endpoint(world.app, agent=Agent(id="coord"))
     assert st.status == "draining" and st.spend_stopped is False and [x.swarm_id for x in st.swarms] == [sid], st
     assert f'cancel("{sid}")' in st.notice and 'stop_endpoint(swarms="cancel")' in st.notice, st.notice
     assert ended == [], ended                                # named, never ended unasked
 
 
-async def test_f1_a_teardown_with_nothing_bound_names_a_block_on_record_never_down(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)                       # an earlier server's block on EID (job 40)
-    s2 = _server(monkeypatch, fac, bound=False)
-    sent = _login(monkeypatch)
-    st = await server._teardown_endpoint(s2, agent=Agent(id="coord"))
+@pytest.mark.slow
+async def test_f1_a_teardown_with_nothing_bound_names_a_block_on_record_never_down(world, node_jobs):  # noqa: F811
+    native = await _block(world)                             # an earlier server's block
+    w2 = _later(world)
+    before = len(w2.login.commands), len(w2.sched.calls())
+    st = await server._teardown_endpoint(w2.app, agent=Agent(id="coord"))
     assert st.status == "draining" and st.spend_stopped is None, st
-    assert "block job 40" in st.notice and EID in st.notice and "stop_endpoint()" in st.notice, st.notice
-    assert sent == [] and len(_open(EID)) == 1, sent         # nothing reached, nothing released
+    assert f"block job {native}" in st.notice and CAMP_EID in st.notice and "stop_endpoint()" in st.notice, st.notice
+    assert (len(w2.login.commands), len(w2.sched.calls())) == before     # nothing reached…
+    assert len(_on_record(CAMP_EID)) == 1 and w2.sched.job(native)["state"] == "RUNNING"   # …nothing released
 
 
-async def test_f1_a_teardown_with_nothing_bound_sends_nobody_to_stop_a_running_servers_block(monkeypatch):
+@pytest.mark.slow
+async def test_f1_a_teardown_with_nothing_bound_sends_nobody_to_stop_a_running_servers_block(world, node_jobs):  # noqa: F811
     """stop_endpoint leaves another server's block alone while that server runs: the teardown had said it releases it."""
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    s2 = _server(monkeypatch, fac, bound=False, earlier_dead=False)
-    _login(monkeypatch)
-    st = await server._teardown_endpoint(s2, agent=Agent(id="coord"))
-    assert st.status == "draining" and st.spend_stopped is None and st.block_job_id == "40", st
-    assert "block job 40" in st.notice and "another hpc-bridge session that is still running" in st.notice, st.notice
+    native = await _block(world)
+    w2 = _later(world, first_runs=True)
+    st = await server._teardown_endpoint(w2.app, agent=Agent(id="coord"))
+    assert st.status == "draining" and st.spend_stopped is None and st.block_job_id == native, st
+    assert f"block job {native}" in st.notice and "another hpc-bridge session that is still running" in st.notice, st.notice
     assert "this teardown leaves" in st.notice and "earlier" not in st.notice, st.notice
     assert "releases what of ours" not in st.notice, st.notice
 
 
-async def test_f2_a_cold_stop_that_reaches_no_endpoint_still_asks_about_the_callers_swarm(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    s2 = _server(monkeypatch, fac, bound=False, earlier_dead=False)   # the earlier server still runs: its block is held
-    _login(monkeypatch)
-    sid = _a_swarm(s2, OTHER_EID)
+@pytest.mark.slow
+async def test_f2_a_cold_stop_that_reaches_no_endpoint_still_asks_about_the_callers_swarm(world, node_jobs, monkeypatch):  # noqa: F811
+    native = await _block(world)
+    w2 = _later(world, first_runs=True)                      # the earlier server still runs: its block is held
+    sid = _a_swarm(w2.app, OTHER_EID)
     ended = _swarm_ends(monkeypatch)
     me = Agent(id="coord")
-    ask = await server._stop_endpoint(s2, agent=me)
+    ask = await server._stop_endpoint(w2.app, agent=me)
     assert ask.status == "needs_confirmation" and [x.swarm_id for x in ask.swarms] == [sid] and ended == [], ask
-    st = await server._stop_endpoint(s2, swarms="cancel", agent=me)
+    st = await server._stop_endpoint(w2.app, swarms="cancel", agent=me)
     assert ended == [sid] and f"Swarm(s) {sid} ended" in st.notice, (ended, st)
     assert st.status == "draining" and "another hpc-bridge session" in st.notice, st   # the held block, still named
+    assert _cancels(w2) == [] and w2.sched.job(native)["state"] == "RUNNING"           # …and left alone
 
 
 @pytest.mark.skipif(_BASH is None, reason="needs bash")
-async def test_f3_a_teardown_whole_call_names_only_what_a_teardown_takes(world, monkeypatch):  # noqa: F811
-    """An agent that picks "keep" wherever it is offered: a teardown takes no campaigns="keep" (it ends them), so the
-    whole call it names never offers it, and the agent's calls end."""
+async def test_f3_a_teardown_whole_call_names_only_what_a_teardown_takes(world, site, monkeypatch):  # noqa: F811
+    """An agent that picks "keep" wherever it is offered: the whole call the question names carries every answer a
+    teardown takes, so its next call is its last."""
     app = world.app
-    await _with_rows(world, 4)                               # a campaign of this endpoint that can still bill
+    c, _b = await _with_rows(world, 4)                       # a campaign of this facility that can still bill
+    site.start()
     _a_swarm(app, CAMP_EID)
-    _swarm_ends(monkeypatch)
-
-    async def torn(a):
-        return EndpointStatus(status="down", block_state="cold", endpoint_id=CAMP_EID, notice="endpoint torn down")
-
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_endpoint_blocks", torn)
+    ended = _swarm_ends(monkeypatch)
     sent, last = await _worded(lambda **kw: server._teardown_endpoint(app, **kw, agent=Agent(id="coord")), "teardown")
-    assert sent[-1] == {"campaigns": "cancel", "swarms": "keep"}, sent
-    assert last.status == "draining", last
+    assert sent == [{}, {"campaigns": "keep", "swarms": "keep"}], sent
+    assert last.status == "draining" and [x.swarm_id for x in last.swarms] == [SID] and ended == [], last
+    _bills(site, last, c.campaign_id)
 
 
-async def test_f5_a_cold_stop_over_two_endpoints_settles_the_callers_swarm_once(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    _a_second_record()
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch, releases=("released 40\n", "released 7\n"))
-    sid = _a_swarm(s2, OTHER_EID)
+@pytest.mark.slow
+async def test_f5_a_cold_stop_over_two_endpoints_settles_the_callers_swarm_once(world, node_jobs, monkeypatch):  # noqa: F811
+    first = await _block(world)
+    w2, second = await _a_second_block(world)
+    w3 = _later(w2)
+    sid = _a_swarm(w3.app, OTHER_EID)
     ended = _swarm_ends(monkeypatch)
     me = Agent(id="coord")
-    kept = await server._stop_endpoint(s2, swarms="keep", agent=me)
+    kept = await server._stop_endpoint(w3.app, swarms="keep", agent=me)
     assert kept.notice.count(f"Kept running, as asked: swarm(s) {sid}") == 1, kept.notice
-    st = await server._stop_endpoint(s2, swarms="cancel", agent=me)
+    assert sorted(_cancels(w3)) == sorted([first, second]) and _on_record() == [], (_cancels(w3), _on_record())
+    st = await server._stop_endpoint(w3.app, swarms="cancel", agent=me)
     assert ended == [sid] and st.notice.count(f"Swarm(s) {sid} ended") == 1, (ended, st.notice)
 
 
-async def test_f5_a_cold_stop_whose_release_was_confirmed_never_says_it_was_not(monkeypatch):
-    """A job kept makes the answer `draining`, but block job 40 WAS released (its record closed): the answer never adds
-    that the block on record is not confirmed stopped, nor the user's own scancel of it."""
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_job(s1, _an_envelope(s1, EID), "4242")
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch)
-    st = await server._stop_endpoint(s2, jobs="keep", agent=Agent(id="coord"))
-    assert "released 40" in st.notice and _open(EID) == [], st.notice
-    assert "NOT confirmed stopped for the block on record" not in st.notice and "scancel 40" not in st.notice, st.notice
+@pytest.mark.slow
+async def test_f5_a_cold_stop_whose_release_was_confirmed_never_says_it_was_not(world, node_jobs):  # noqa: F811
+    """A job kept makes the answer `draining`, but the block's job WAS cancelled (its record closed): the answer never
+    adds that the block on record is not confirmed stopped, nor the user's own scancel of it."""
+    block = await _block(world)
+    _queued(world, world.app)
+    w2 = _later(world)
+    st = await server._stop_endpoint(w2.app, jobs="keep", agent=Agent(id="coord"))
+    assert st.status == "draining" and f"released {block}" in st.notice and _on_record(CAMP_EID) == [], st.notice
+    assert "NOT confirmed stopped for the block on record" not in st.notice, st.notice
+    assert f"scancel {block}" not in st.notice, st.notice
     assert "this stop reached that endpoint" in st.notice, st.notice
 
 
-async def test_f6_a_teardown_says_which_envelopes_still_admit(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    here = _an_envelope(s1, EID)
-    _a_job(s1, here, "4242")
+async def test_f6_a_teardown_says_which_envelopes_still_admit(world, site):  # noqa: F811
+    s1 = world.app
+    _queued(world, s1)
+    here = Ledger.open().job(JID)["envelope_id"]
     led = Ledger.open()
     there = led.add_envelope("env-bbbbbbbbbbbb", facility="elsewhere-fac", account=None, unit="node-hours", cap=10.0,
                              deadline=time.time() + 86400, approved_by=s1.session_token, owner=ledger_session.owner_of(s1),
                              endpoint_id=OTHER_EID)
     _a_job(s1, there, "777", jid="job-feedfacefeed")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
     st = await server._teardown_endpoint(s1, jobs="keep", agent=Agent(id="coord"))
     assert {j.job_id for j in st.jobs} == {JID, "job-feedfacefeed"}, st
     assert Ledger.open().envelope(there)["state"] == "open"           # another facility's: not this teardown's to close
@@ -629,35 +630,30 @@ async def test_f6_a_teardown_says_which_envelopes_still_admit(monkeypatch):
     assert f"{here} admits nothing more" in st.notice and f"{there} still admits" in st.notice, st.notice
 
 
-async def test_f7_the_cold_swarm_question_names_the_block_it_will_release(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch)
-    _a_swarm(s2, EID)
-    ask = await server._stop_endpoint(s2, agent=Agent(id="coord"))
-    assert ask.status == "needs_confirmation" and ask.block_job_id == "40", ask
-    assert ask.notice.startswith("No endpoint was bound in this session; hpc-bridge's record names block job 40"), ask
+@pytest.mark.slow
+async def test_f7_the_cold_swarm_question_names_the_block_it_will_release(world, node_jobs):  # noqa: F811
+    native = await _block(world)
+    w2 = _later(world)
+    _a_swarm(w2.app, CAMP_EID)
+    ask = await server._stop_endpoint(w2.app, agent=Agent(id="coord"))
+    assert ask.status == "needs_confirmation" and ask.block_job_id == native, ask
+    assert ask.notice.startswith(
+        f"No endpoint was bound in this session; hpc-bridge's record names block job {native}"), ask
 
 
-async def test_f8_the_whole_call_is_in_the_tools_argument_order(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_swarm(s1, EID)
-    _a_job(s1, _an_envelope(s1, EID), "4242")
-    st = await server._stop_endpoint(s1, swarms="keep", agent=Agent(id="coord"))
+async def test_f8_the_whole_call_is_in_the_tools_argument_order(world):  # noqa: F811
+    _a_swarm(world.app, CAMP_EID)
+    _queued(world, world.app)
+    st = await server._stop_endpoint(world.app, swarms="keep", agent=Agent(id="coord"))
     assert 'stop_endpoint(jobs=…, swarms="keep")' in st.notice, st.notice
 
 
-async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(monkeypatch):
+async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(world, site, monkeypatch):  # noqa: F811
     """`_teardown_endpoint_blocks` decides what is torn down in one locked step with no await before it: a read before
     the claim is a window in which a parallel connect_facility could retarget the teardown. With every answer in (the
     one ask asks nothing, and its read is the ledger's view, which awaits nothing), the claim is still first."""
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_job(s1, _an_envelope(s1, EID), "4242")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
+    s1 = world.app
+    _queued(world, s1)
     order: list[str] = []
     claim, read = server._teardown_endpoint_blocks, sched_jobs.billing_jobs
 
@@ -676,75 +672,25 @@ async def test_f9_a_teardown_claims_its_endpoint_before_it_awaits_the_jobs_read(
     assert [j.job_id for j in st.jobs] == [JID] and st.status == "draining", st
 
 
-# ---- G. a campaign on the endpoint: the stop asks, and a keep never releases its pool (PR #425's review) -------------
+# ---- G. a campaign beside the session's block: the stop asks, and a keep never ends its blocks (PR #425's review) ------
 #
-# The endpoint handoff's cold-stop tests (deleted with it in consolidation Stage 3) were the only end-to-end pins that a
-# stop with nothing bound gives a recorded endpoint the bound stop's question and keep scope. These pin the same for a
-# campaign: asked first, nothing released; kept, the release is scoped around its pool — here the world's endpoint id
-# is not a UUID, so nothing can tell the pool's blocks from the session's (scheduler_ops.SCOPE_UNTOLD) and nothing is
-# released, never `down`.
+# A stop with nothing bound gives a recorded endpoint the bound stop's question: asked first and nothing cancelled;
+# kept, the session's own job alone is cancelled, the campaign is paused and its blocks run on, never `down`.
 
-CID = "camp-0123456789ab"
-
-
-def _a_campaign(app, eid: str, token: int = 4343) -> str:
-    """A campaign of endpoint `eid` that can still bill (open), as the ledger holds one another session opened."""
-    led = ledger_session.ledger_of(app)
-    led.add_campaign(CID, facility="mine", endpoint_id=eid, scheduler="slurm", session="gone",
-                     owner=ledger_session.owner_of(app), uec={"partition": "main", "hpcb_block": token}, uec_hash="h",
-                     pool={"max_blocks": 2}, terms={}, task_walltime_s=60.0, walltime_s=3600.0, max_blocks=2, nodes=1,
-                     workers_per_node=None, drain_period_s=60.0, max_idletime_s=120.0, deadline=time.time() + 3600,
-                     at_deadline="drain", envelope_id=None, job_id=None, block_request=token)
-    return CID
-
-
-def _scoped_login(monkeypatch) -> list[str]:
-    """The login channel: a scope that cannot be told apart answers its own refusal, a release `released 40`."""
-    sent: list[str] = []
-
-    async def run(a, command, session_id="default", shape="compute"):
-        sent.append(command)
-        if command.startswith('echo "release failed: nothing tells'):
-            out = command[len('echo "'):-1] + "\n"
-        elif "scancel" in command or "squeue" in command:
-            out = "released 40\n"
-        else:
-            out = ""
-        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    return sent
-
-
-async def test_g_a_cold_stop_asks_about_a_campaign_then_keeps_its_pool(monkeypatch):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)                       # an earlier server's block (job 40) on EID
-    s2 = _server(monkeypatch, fac, bound=False)              # nothing bound
-    _a_campaign(s2, EID)
-    sent = _scoped_login(monkeypatch)
-    ask = await server._stop_endpoint(s2, agent=Agent(id="coord"))
-    assert ask.status == "needs_confirmation" and CID in (ask.notice or ""), ask
-    assert "campaigns=" in (ask.notice or "") and "handoff" not in (ask.notice or "").lower(), ask.notice
-    assert not [c for c in sent if "scancel" in c], sent      # asked: nothing released
-    assert len(_open(EID)) == 1
-    kept = await server._stop_endpoint(s2, campaigns="keep", agent=Agent(id="coord"))
-    assert kept.status == "draining" and kept.spend_stopped is not True, kept
-    assert CID in kept.notice and "handoff" not in kept.notice.lower(), kept.notice
-    assert any(c.startswith('echo "release failed: nothing tells') for c in sent), sent   # never an unscoped release
-    assert not [c for c in sent if "scancel" in c], sent
-    assert "nothing was released" in kept.notice and 'stop_endpoint(campaigns="cancel")' in kept.notice, kept.notice
-
-
-async def test_g_a_bound_stop_whose_keep_tells_nothing_apart_releases_nothing_and_pauses_the_campaign(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_campaign(s1, EID)
-    sent = _scoped_login(monkeypatch)
-    st = await server._stop_endpoint(s1, campaigns="keep", agent=Agent(id="coord"))
-    assert st.status == "draining" and st.spend_stopped is not True, st
-    assert "nothing was released" in st.notice and 'stop_endpoint(campaigns="cancel")' in st.notice, st.notice
-    assert not [c for c in sent if "scancel" in c], sent
-    assert Ledger.open().campaign(CID)["state"] == "paused"
+@pytest.mark.slow
+async def test_g_a_cold_stop_asks_about_a_campaign_then_ends_the_block_and_keeps_the_campaigns(world, site, node_jobs):  # noqa: F811
+    block = await _block(world)                              # an earlier server's block, and its campaign's beside it
+    w2 = _later(world)                                       # nothing bound
+    native = _by_hand(w2.app, site, "fakehpc")
+    ask = await server._stop_endpoint(w2.app, agent=Agent(id="coord"))
+    assert ask.status == "needs_confirmation" and CID in ask.notice and "campaigns=" in ask.notice, ask
+    assert _cancels(w2) == [] and len(_on_record(CAMP_EID)) == 1 and "end" not in site.asked   # asked: nothing released
+    kept = await server._stop_endpoint(w2.app, campaigns="keep", agent=Agent(id="coord"))
+    assert _cancels(w2) == [block] and _on_record() == [], _cancels(w2)   # the block's own job, and no other
+    assert w2.sched.job(native)["state"] == "RUNNING" and "end" not in site.asked, site.asked
+    assert Ledger.open().campaign(CID)["state"] == "paused"               # …and nothing more is admitted
+    assert kept.status == "draining" and kept.spend_stopped is False and kept.elsewhere == [], kept
+    _named_once(kept, native, CID)
 
 
 # ---- H. a campaign tied to no endpoint: its blocks are jobs of their own ----------------------------------------------
@@ -889,19 +835,6 @@ async def test_h_a_cancel_that_went_and_is_not_confirmed_is_said_so(world, site)
     _bills(site, st, c.campaign_id)
 
 
-async def test_h_keep_does_not_answer_for_a_tied_campaign(world, monkeypatch):  # noqa: F811
-    """A teardown ends that one with the endpoint: asked again, as with it alone, and nothing is changed."""
-    tied, _b = await _with_rows(world, 4)
-    site = job_site(world, monkeypatch)
-    own, _b2 = await _with_rows(world, 4)
-    before = [world.app.ledger.campaign(x.campaign_id)["state"] for x in (tied, own)]
-    st = await server._teardown_endpoint(world.app, campaigns="keep")
-    assert st.status == "needs_confirmation" and world.app.state.endpoint_id == CAMP_EID, st
-    assert _as_worded(st.notice, "teardown") == {"campaigns": "cancel"}, st.notice
-    assert [world.app.ledger.campaign(x.campaign_id)["state"] for x in (tied, own)] == before == ["open", "open"]
-    assert site.up(own.campaign_id) and "end" not in site.asked
-
-
 async def test_h_the_whole_call_keeps_an_answer_the_teardown_can_take(world, site):  # noqa: F811
     """campaigns="keep" given, a swarm still to answer for: the call it names carries both."""
     await _with_rows(world, 4)
@@ -1024,23 +957,14 @@ async def test_h_a_detach_is_never_down_beside_one_nothing_there_can_end(world, 
     assert "end" not in site.asked
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("answer", ["keep", "cancel"])
-async def test_h_a_stop_releases_its_block_and_only_cancel_ends_an_untied_campaigns(world, site, answer):  # noqa: F811
-    from hpc_bridge import warmth
-    from tests.test_campaign_phase3a import _job, _uep
-
+async def test_h_a_stop_releases_its_block_and_only_cancel_ends_an_untied_campaigns(world, site, node_jobs, answer):  # noqa: F811
+    own = await _block(world)                                # the session's own block, confirmed and up
     c, _b = await _with_rows(world, 4)
     site.start()
     [block] = site.up()
-    rt = warmth._shape_runtime(world.app, "compute")      # the session's own block, confirmed and up
-    rt.spend_confirmed = True
-    rt.user_endpoint_config["hpcb_block"] = 777
-    uep, proc = _uep(world.home, 777)
-    own = _job(world.sched, world.home, uep)
-    try:
-        st = await server._stop_endpoint(world.app, campaigns=answer)
-    finally:
-        proc.kill()
+    st = await server._stop_endpoint(world.app, campaigns=answer)
     assert world.sched.job(own)["state"] == "CANCELLED", (st.status, st.notice)
     if answer == "keep":
         assert world.sched.job(block)["state"] == "RUNNING" and "end" not in site.asked
@@ -1048,7 +972,7 @@ async def test_h_a_stop_releases_its_block_and_only_cancel_ends_an_untied_campai
         _bills(site, st, c.campaign_id)
     else:
         assert site.up() == [] and world.app.ledger.campaign(c.campaign_id)["state"] == "closed", st
-        assert st.spend_stopped is not False, st
+        assert st.status == "down" and st.spend_stopped is not False, st
 
 
 async def test_h_a_cancel_of_our_jobs_never_ends_a_campaigns_blocks(world, site):  # noqa: F811
@@ -1065,21 +989,18 @@ async def test_h_a_cancel_of_our_jobs_never_ends_a_campaigns_blocks(world, site)
     _bills(site, st, c.campaign_id)
 
 
-async def test_h_a_cold_stop_over_two_endpoints_ends_their_facilitys_untied_campaign_once(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    _a_second_record()
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch, releases=("released 40\n", "released 7\n") * 2)
-    site = job_site(SimpleNamespace(sched=FakeSched(tmp_path / "sched", user="u")), monkeypatch)
-    _by_hand(s2, site, "mine")
-    ask = await server._stop_endpoint(s2, agent=THEIRS)
+@pytest.mark.slow
+async def test_h_a_cold_stop_over_two_endpoints_ends_their_facilitys_untied_campaign_once(world, site, node_jobs):  # noqa: F811
+    first = await _block(world)
+    w2, second = await _a_second_block(world)
+    w3 = _later(w2)
+    _by_hand(w3.app, site, "fakehpc")
+    ask = await server._stop_endpoint(w3.app, agent=THEIRS)
     assert ask.status == "needs_confirmation" and CID in ask.notice and site.asked == [], ask
-    st = await server._stop_endpoint(s2, campaigns="cancel", agent=THEIRS)
+    st = await server._stop_endpoint(w3.app, campaigns="cancel", agent=THEIRS)
     assert site.up() == [] and site.asked.count("end") == 1 and CID in st.notice, (site.asked, st)
-    assert Ledger.open().campaign(CID)["state"] == "closed"
+    assert Ledger.open().campaign(CID)["state"] == "closed" and st.status == "down", st
+    assert sorted(_cancels(w3)) == sorted([first, second]), _cancels(w3)
 
 
 async def test_h_an_answer_given_beside_a_ledger_that_cannot_be_read_is_never_down(world, site, monkeypatch):  # noqa: F811
@@ -1184,38 +1105,34 @@ async def test_h_with_nothing_bound_a_campaign_at_any_facility_holds_the_answer(
     _named_once(st, site.up(cid)[0], cid)
 
 
-async def test_h_a_cold_stop_over_a_recorded_endpoint_is_down_beside_another_facilitys(monkeypatch, tmp_path):
+@pytest.mark.slow
+async def test_h_a_cold_stop_over_a_recorded_endpoint_is_down_beside_another_facilitys(world, site, node_jobs):  # noqa: F811
     """Its records say which facility it is about: as with a Jobs-mode job elsewhere, which each one's stop names."""
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch)
-    site = _jobs_site(tmp_path, monkeypatch)
-    native = _by_hand(s2, site, THERE)
-    st = await server._stop_endpoint(s2)
-    assert st.status == "down" and st.spend_stopped is True, st
+    block = await _block(world)
+    w2 = _later(world)
+    native = _by_hand(w2.app, site, THERE)
+    st = await server._stop_endpoint(w2.app)
+    assert st.status == "down" and st.spend_stopped is True and _cancels(w2) == [block], st
     _named_once(st, native, CID)
-    assert [(e.facility, e.campaigns) for e in st.elsewhere] == [(THERE, [CID])] and "for mine alone" in st.notice, st
+    assert [(e.facility, e.campaigns) for e in st.elsewhere] == [(THERE, [CID])], st.elsewhere
+    assert "for fakehpc alone" in st.notice, st.notice
 
 
-async def test_h_a_cold_stop_is_held_by_a_campaign_of_the_facility_it_reached(monkeypatch, tmp_path):
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch)
-    site = _jobs_site(tmp_path, monkeypatch)
-    native = _by_hand(s2, site, "mine")
-    st = await server._stop_endpoint(s2, campaigns="keep")
-    assert st.status == "draining" and st.spend_stopped is False and st.elsewhere == [], st
-    _named_once(st, native, CID)
-
-
-@pytest.mark.parametrize("tool", ["stop_endpoint", "teardown_endpoint"])
-async def test_h_a_connected_facilitys_campaign_is_named_with_the_rest_it_has_up(monkeypatch, tmp_path, tool):
-    """The session is connected to both: named once, in `elsewhere`, as all that facility has up is."""
+def _two_routes():
+    """A session on two personal routes, "anvil" and "delta", each with an endpoint of its own."""
     from tests.support.sessions import _facilities
 
     session, bound = _facilities("anvil", "delta")
+    for context in bound.values():
+        context.facility.scheduler = "slurm"
+        assert serves(session.app.on(context))
+    return session, bound
+
+
+@pytest.mark.parametrize("tool", ["stop_endpoint", "teardown_endpoint"])
+async def test_h_a_connected_facilitys_campaign_is_named_with_the_rest_it_has_up(monkeypatch, tmp_path, node_jobs, tool):  # noqa: F811
+    """The session is connected to both: named once, in `elsewhere`, as all that facility has up is."""
+    session, bound = _two_routes()
     _scripted_login(monkeypatch)
     for context in bound.values():
         context.shapes.clear()
@@ -1232,11 +1149,9 @@ async def test_h_a_connected_facilitys_campaign_is_named_with_the_rest_it_has_up
     _named_once(st, native, CID)
 
 
-async def test_h_facilities_connected_and_not_are_all_named_beside_the_answer(monkeypatch, tmp_path):
+async def test_h_facilities_connected_and_not_are_all_named_beside_the_answer(monkeypatch, tmp_path, node_jobs):  # noqa: F811
     """One the session is connected to with a block up, and one only the ledger knows with a campaign's."""
-    from tests.support.sessions import _facilities
-
-    session, bound = _facilities("anvil", "delta")
+    session, bound = _two_routes()
     _scripted_login(monkeypatch)
     bound["anvil"].shapes.clear()
     native = _by_hand(session.app, _jobs_site(tmp_path, monkeypatch), THERE)
@@ -1290,8 +1205,8 @@ async def test_h_a_campaigns_block_is_named_under_its_campaign_and_never_as_a_jo
 # ---- I. the same calls in any order, against what the scheduler runs ---------------------------------------------------
 
 class _AnyOrder:
-    """Random calls on campaigns of both kinds: ones on jobs of their own, and ones tied to the endpoint. What can bill
-    is read off the fake scheduler, never off the ledger, and each answer is held against it."""
+    """Random calls on campaigns, whose blocks are jobs of their own. What can bill is read off the fake scheduler, never
+    off the ledger, and each answer is held against it."""
 
     eids = (CAMP_EID, OTHER_EID)
     facilities = ("fakehpc", "elsewhere")
@@ -1303,8 +1218,7 @@ class _AnyOrder:
         import random
 
         self.w, self.site, self.r = w, site, random.Random(seed)
-        self.own: list[str] = []       # campaigns on jobs of their own
-        self.tied: list[str] = []
+        self.own: list[str] = []       # the campaigns
         self.batches: list[str] = []
         self.log: list[str] = []
 
@@ -1313,22 +1227,18 @@ class _AnyOrder:
         return self.w.app
 
     def states(self) -> dict[str, str]:
-        return {c: self.app.ledger.campaign(c)["state"] for c in self.own + self.tied}
+        return {c: self.app.ledger.campaign(c)["state"] for c in self.own}
 
     def live(self, ids: list[str]) -> list[str]:
         return [c for c in ids if self.states()[c] != "closed"]
 
     # -- the calls --
 
-    async def open(self, tied: bool = False) -> None:
-        if self.app.state.endpoint_id is None or len(self.live(self.own + self.tied)) > 2:
+    async def open(self) -> None:
+        if self.app.state.endpoint_id is None or len(self.live(self.own)) > 2:
             return
-        self.site.tied = tied
-        try:
-            c = (await _opened(self.app, self.pool, envelope={"deadline_hours": 24, "cap": 100_000})).campaign
-        finally:
-            self.site.tied = False
-        (self.tied if tied else self.own).append(c.campaign_id)
+        c = (await _opened(self.app, self.pool, envelope={"deadline_hours": 24, "cap": 100_000})).campaign
+        self.own.append(c.campaign_id)
         await self.rows(c.campaign_id)
 
     async def rows(self, cid: str | None = None) -> None:
@@ -1425,7 +1335,6 @@ class _AnyOrder:
         facility = {c: app.ledger.campaign(c)["facility"] for c in self.own}
         own = [c for c in self.own if eid and facility[c] == here
                and (states[c] != "closed" or site.up(c))]
-        tied = [c for c in self.live(self.tied) if app.ledger.campaign(c)["endpoint_id"] == eid]
         idle = self.not_started(own) if call is server._teardown_endpoint and answer == "keep" else set()
         st = await call(app, campaigns=answer)
         self.log.append(f"  -> {st.status} {st.spend_stopped} {self.states()}")
@@ -1434,7 +1343,7 @@ class _AnyOrder:
         # what bills at another alone never keeps this one's answer from `down`
         if [c for c in self.own if site.up(c) and (eid is None or facility[c] == here)]:
             assert st.status != "down" and st.spend_stopped is not True, st
-        elif eid and not own and not tied and not self.faults():
+        elif eid and not own and not self.faults():
             assert st.status == "down" and st.spend_stopped is not False, st
         if st.status == "needs_confirmation":
             assert (self.states(), site.up(), took) == (states, up, False), "a question changed something"
@@ -1451,17 +1360,15 @@ class _AnyOrder:
         elif answer != "cancel":
             assert (site.up(), site.asked.count("end")) == (up, ends), "a campaign was ended unasked"
         if call is server._teardown_endpoint:
-            # a campaign it ends with the endpoint takes "cancel" alone; one that outlives it, either
-            assert answer == "cancel" or not tied, (answer, st)
             assert answer is not None or not own, (answer, st)
             if took:
                 left = [j for c in own for j in site.up(c)]
                 assert answer != "cancel" or site.slow or not left, "the endpoint went, and the cancel had not"
                 assert app.state.endpoint_id is None or site.fails is not None
         else:
-            assert answer is not None or not (own or tied), (answer, st)
+            assert answer is not None or not own, (answer, st)
         if answer == "keep":
-            assert all(self.states()[c] != "open" for c in own + tied), self.states()
+            assert all(self.states()[c] != "open" for c in own), self.states()
         return st
 
     def not_started(self, camps: list[str]) -> set[str]:
@@ -1471,7 +1378,7 @@ class _AnyOrder:
     # -- the run --
 
     async def run(self, n: int) -> None:
-        steps = ([(self.open, ())] * 3 + [(self.open, (True,))] + [(self.machine, ())] * 5 + [(self.look, ())] * 3
+        steps = ([(self.open, ())] * 4 + [(self.machine, ())] * 5 + [(self.look, ())] * 3
                  + [(f, ()) for f in (self.rows, self.cancel, self.resume, self.expire, self.reconnect)] * 2
                  + [(f, ()) for f in (self.relisted, self.tick, self.restart)]
                  + [(f, (a,)) for f in (self.stop, self.teardown) for a in (None, "keep", "cancel")])
@@ -1512,9 +1419,7 @@ class _AnyOrder:
             assert camp["state"] == "closed" and sp.held == pytest.approx(sp.spent), (camp["state"], sp)
             assert sp.spent == pytest.approx(cost), (c, sp, cost)
         st = await self.ended(server._teardown_endpoint, "cancel")
-        left = [c for c in self.tied if self.app.ledger.campaign(c)["endpoint_id"] == self.eids[0]
-                and self.states()[c] in ("open", "paused")]
-        assert st.status == "down" and not left, (left, st)
+        assert st.status == "down", st
 
 
 @pytest.mark.slow
@@ -1545,10 +1450,10 @@ class _AnyOrderOnNodes(_AnyOrder):
         w.app.facility.teardown, w.app.facility.takes_pools = self.w.app.facility.teardown, True
         return w
 
-    async def open(self, tied: bool = False) -> None:
+    async def open(self) -> None:
         if self.site.unread:           # none is opened while what is up already cannot be metered
             return
-        await super().open(tied)
+        await super().open()
         await self.work()              # its first block is submitted a pass after its first rows are given
 
     def not_started(self, camps: list[str]) -> set[str]:

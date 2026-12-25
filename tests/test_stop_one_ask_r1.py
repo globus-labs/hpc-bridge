@@ -25,12 +25,23 @@ from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import EnvelopeClosed, Ledger
 from hpc_bridge.models import EndpointStatus
 from hpc_bridge.sched_jobs import HandResult
-from tests.support.sessions import _none
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_campaign_phase3a import EID as CAMP_EID
 from tests.test_campaign_phase3a import _with_rows, world  # noqa: F401 - `world` is the fixture
 from tests.test_campaign_phase3b import _opened, _polaris
-from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
-from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope, _login, _swarm_ends
+from tests.test_stop_kinds import (  # noqa: F401 - `site` is a fixture
+    JID,
+    _a_job,
+    _a_swarm,
+    _an_envelope,
+    _block,
+    _cancels,
+    _later,
+    _on_record,
+    _queued,
+    _swarm_ends,
+    site,
+)
 
 _BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
@@ -84,28 +95,24 @@ def _claims(monkeypatch) -> list[str | None]:
 
 # ---- 1. a teardown and an approved hand submit still open -----------------------------------------------------------
 
-async def _open_hand(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    env = _an_envelope(s1, EID)
-    Ledger.open().add_hand("hand-0123", envelope_id=env, facility=sched_channel.facility_key(s1),
-                           session=s1.session_token, mark_path="/nonexistent/mark")
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _login(monkeypatch)
-    return s1
+def _open_hand(app) -> None:
+    Ledger.open().add_hand("hand-0123", envelope_id=_an_envelope(app, CAMP_EID), facility=sched_channel.facility_key(app),
+                           session=app.session_token, mark_path="/nonexistent/mark")
 
 
-async def test_red_1_a_teardown_with_an_open_hand_submit_asks_first_and_tears_nothing_down(monkeypatch):
-    s1 = await _open_hand(monkeypatch)
-    st = await server._teardown_endpoint(s1)
+async def test_red_1_a_teardown_with_an_open_hand_submit_asks_first_and_tears_nothing_down(world, site):  # noqa: F811
+    app = world.app
+    _open_hand(app)
+    st = await server._teardown_endpoint(app)
     assert st.status == "needs_confirmation" and "approved hand-submit" in st.notice, st
-    assert s1.state.endpoint_id == EID and s1.teardown_task is None, s1.state      # nothing torn down
+    assert app.state.endpoint_id == CAMP_EID and app.teardown_task is None and site.torn == [], app.state
 
 
-async def test_red_1b_a_teardown_that_keeps_an_open_hand_submit_is_never_down(monkeypatch):
-    s1 = await _open_hand(monkeypatch)
-    st = await server._teardown_endpoint(s1, jobs="keep")
-    assert s1.state.endpoint_id is None, st                                         # it tore down, as asked
+async def test_red_1b_a_teardown_that_keeps_an_open_hand_submit_is_never_down(world, site):  # noqa: F811
+    app = world.app
+    _open_hand(app)
+    st = await server._teardown_endpoint(app, jobs="keep")
+    assert app.state.endpoint_id is None and [eid for eid, _up in site.torn] == [CAMP_EID], st   # torn down, as asked
     assert st.status == "draining" and st.spend_stopped is None, st                 # what it submits is unseen
     assert "approved hand-submit" in st.notice and "squeue" in st.notice, st.notice
 
@@ -160,8 +167,8 @@ async def test_red_2d_a_teardown_that_ended_a_swarm_never_says_nothing_was_done(
     c, _b = await _with_rows(world, 4)
     sid = _a_swarm(app, CAMP_EID)
     ended = _swarm_ends(monkeypatch)
-    real = LiveWork.campaigns_on                             # it turns up once the swarm has ended
-    monkeypatch.setattr(LiveWork, "campaigns_on", lambda self, eid: real(self, eid) if ended else [])
+    real = LiveWork.untied_at                                # it turns up once the swarm has ended
+    monkeypatch.setattr(LiveWork, "untied_at", lambda self, facility: real(self, facility) if ended else [])
     claimed = _claims(monkeypatch)
     st = await server._teardown_endpoint(app, swarms="cancel", agent=Agent(id="coord"))
     assert claimed == [] and app.state.endpoint_id == CAMP_EID, claimed            # not torn down
@@ -239,16 +246,14 @@ async def test_red_3b2_a_facility_endpoint_teardown_told_to_cancel_sends_nothing
     assert st.spend_stopped is False, st.notice
 
 
-async def test_red_3c_an_unbound_teardown_never_says_a_cancel_went(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_job(s1, _an_envelope(s1, EID), "4242")
-    s2 = _server(monkeypatch, fac, bound=False)
-    sent = _login(monkeypatch)
-    st = await server._teardown_endpoint(s2, jobs="cancel")
-    assert not any("scancel" in c for c in sent), sent
+async def test_red_3c_an_unbound_teardown_never_says_a_cancel_went(world):  # noqa: F811
+    native = _queued(world, world.app)
+    w2 = _later(world)                                                   # nothing bound
+    st = await server._teardown_endpoint(w2.app, jobs="cancel")
+    assert _cancels(world) == [] and world.sched.job(native)["state"] == "PENDING", _cancels(world)
     assert "No cancel was sent" in st.notice, st.notice
     assert st.status == "draining" and st.spend_stopped is False, st
+    assert [j.job_id for j in st.jobs] == [JID] and native in st.notice, st
 
 
 async def _elsewhere(app) -> str:
@@ -341,19 +346,19 @@ async def test_red_6_a_failed_ask_read_leaves_what_the_stops_own_read_finds_kept
     assert not _cancelled(world, native) and "Nothing was" not in st.notice, st.notice
 
 
-async def test_red_6b_a_cold_ask_that_raised_lets_the_stops_own_reads_decide(monkeypatch):
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _an_envelope(s1, EID)
-    s2 = _server(monkeypatch, fac, bound=False)
-    _login(monkeypatch)
+@pytest.mark.slow
+async def test_red_6b_a_cold_ask_that_raised_lets_the_stops_own_reads_decide(world, node_jobs, monkeypatch):  # noqa: F811
+    block = await _block(world)                                          # an earlier server's, on record
+    _an_envelope(world.app, CAMP_EID)
+    w2 = _later(world)
 
     async def raised(*_a, **_k):
         raise RuntimeError("the record of campaigns could not be read")
 
     monkeypatch.setattr("hpc_bridge.stopping._stop_question", raised)
-    st = await server._stop_endpoint(s2, agent=Agent(id="coord"))
-    assert st.status == "down" and st.spend_stopped is True, st          # its own reads found nothing that bills
+    st = await server._stop_endpoint(w2.app, agent=Agent(id="coord"))
+    assert _cancels(w2) == [block] and _on_record() == [], st
+    assert st.status == "down" and st.spend_stopped is True, st          # its own reads found nothing else that bills
 
 
 # ---- 7. pins that kill the reviewer's mutations ------------------------------------------------------------------------
@@ -462,7 +467,7 @@ async def test_red_10_the_merged_question_lists_the_kinds_in_the_calls_order(wor
     await _campaign_and_job(world)
     st = await server._stop_endpoint(world.app)
     words = st.notice
-    assert words.index("Jobs-mode job(s) of ours") < words.index("campaign(s) of this endpoint"), words
+    assert words.index("Jobs-mode job(s) of ours") < words.index("campaign(s) can still bill"), words
     assert words.index("Jobs-mode jobs and campaigns") < words.index("stop_endpoint(jobs=…, campaigns=…)"), words
 
 
