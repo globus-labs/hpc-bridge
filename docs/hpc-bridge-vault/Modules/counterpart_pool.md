@@ -89,7 +89,7 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   own can be listed. With neither, the row is not judged.
 - Only a look that **began after** the scheduler's word, and `END_SETTLE_S` later, may say `lost`. A look that failed says
   nothing, and is made again every `FILES_EVERY_S`; `status_words` says why until one works. No clock settles such a
-  row: it keeps its state until its files are read, or, after an abort, until `ABORT_READ_S`.
+  row: it keeps its state until its files are read, or, after an abort, until `ABORT_READ_S` after it was asked for.
 
 ### A restart, a stop, an abort
 
@@ -109,8 +109,11 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 - **`end`** cancels every block by its job id. A block whose submit was never answered is looked for by its name; the
   next reading finds it, or proves that it never was and frees its place ([[sched_channel]] "A job's submit"). A
   cancel the scheduler refused, or could not be reached for, is never said to have gone (`went`), so a teardown does not go on over it.
+  What the reading after the cancel says of a block stands. Every `ABORT_READ_S` it also asks, by their names, for the
+  blocks the record calls refused or ended while one could still run: by name, since an old id may be another job's.
 - **`listing`** brings the rows up to date and is quiet only with nothing reserved or unanswered, and, in an abort, once
-  what the rows left is read.
+  what the rows left is read, or `ABORT_READ_S` after the abort by the campaign's record (`abort_at`), so for any server
+  that asks. What it read goes with it (`Listing.answers`), and the queue settles those rows by it in the same call.
 - **`room` waits on nothing**: it is called under `app.lock` and reads the ledger and this module's own records.
   Everything that needs the network runs beside the pass (`_beside`), one task per thing to do.
 

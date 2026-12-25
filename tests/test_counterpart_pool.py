@@ -814,6 +814,39 @@ def test_a_cancel_the_scheduler_did_not_take_is_never_said_to_have_gone(site, sc
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("history", [True, False])
+def test_a_block_the_reading_after_its_cancel_read_keeps_what_that_reading_said(site, scheduler, history):
+    """The cancel's own list only says that the job is gone; the accounting, where it answers, says how and for what."""
+    site.open()
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    if not history:
+        site.sched.knob(**({"hide_sacct": site.queued()} if scheduler == "slurm" else {"no_history": True}))
+    asyncio.run(work_queue._pool(site.app, site.camp()).end(site.app, site.camp()))
+    row, = site.blocks()
+    hold = governance.job_hold(row)
+    if history:
+        assert (row["state"], row["charged"], hold) == ("cancelled", 0, 0) and row["meter_source"] != "unlisted"
+    else:
+        assert (row["state"], row["meter_source"], hold) == ("ended", "unlisted", row["worst_case"])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("whose", ["the block's", "another job's"])
+def test_an_abort_looks_for_a_block_its_record_calls_over_by_its_name_never_by_its_id(site, scheduler, whose):
+    """The scheduler lists the id again: the block was there after all, or the id is somebody else's job now."""
+    site.open()
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    row, = site.blocks()
+    site.led.update_job(row["id"], state="ended", ended_at=site.w.clock.t)
+    if whose == "another job's":
+        site.sched.set(row["native_id"], name="somebody-elses")
+    asyncio.run(work_queue._pool(site.app, site.camp()).end(site.app, site.camp()))
+    assert site.queued() == ([] if whose == "the block's" else [str(row["native_id"]).split(".")[0]])
+
+
+@pytest.mark.slow
 def test_an_abort_keeps_what_was_finished_when_the_blocks_end(site):
     """Two rows run at once; one is done, and its result only in its files, when the abort's cancel ends the block."""
     bid, node = one_block(site, 2, "[ {x} = 0 ] && exit 0; sleep 60")
@@ -824,6 +857,51 @@ def test_an_abort_keeps_what_was_finished_when_the_blocks_end(site):
     kill(node)
     site.until(lambda: site.camp()["state"] == "closed", "the campaign closed")
     assert site.results(bid) == {0: "done", 1: "cancelled"}
+
+
+def _beside_the_owner(site) -> None:
+    """From here on the calls are another server's, and the campaign's own still runs."""
+    site.restart()
+    site.led.pid_alive = lambda pid: True
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("who", ["its own server", "the next server", "a server beside its own"])
+def test_an_abort_that_reads_all_its_rows_left_settles_them_and_is_down_in_that_call(site, who):
+    """One row is done and the other cut off, both told by their files alone."""
+    bid, node = one_block(site, 2, "[ {x} = 0 ] && exit 0; sleep 60")
+    site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    _wait(lambda: any((a / "rc").exists() for a in site.attempts(bid)))
+    site.ex.dead.add(node.id)
+    kill(node)
+    site.mp.setattr(counterpart_pool, "WAIT_S", 60.0)   # (a loaded machine reads slowly)
+    if who == "the next server":
+        site.restart()
+    elif who == "a server beside its own":
+        _beside_the_owner(site)
+    out = site.cancel("abort")
+    assert (out.status, site.camp()["state"]) == ("down", "closed")
+    assert site.results(bid) == {0: "done", 1: "cancelled"}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("who", ["its own server", "a server beside its own"])
+def test_an_abort_whose_files_cannot_be_read_ends_when_its_time_for_them_is_over(site, who):
+    """Counted from the abort, whichever server asks and however often."""
+    bid, node = one_block(site, 2, HELD)
+    site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    site.ex.dead.add(node.id)
+    kill(node)
+    _reads(site, {"is": True})
+    if who == "a server beside its own":
+        _beside_the_owner(site)
+    for _ in range(3):
+        assert site.cancel("abort").status == "draining" and site.counts() == {"in_flight": 2}
+        site.w.clock.advance(counterpart_pool.ABORT_READ_S / 3 - 1)
+    assert site.cancel("abort").status == "draining"
+    site.w.clock.advance(4)
+    assert site.cancel("abort").status == "down"
+    assert site.camp()["state"] == "closed" and site.results(bid) == {0: "cancelled", 1: "cancelled"}
 
 
 @pytest.mark.slow

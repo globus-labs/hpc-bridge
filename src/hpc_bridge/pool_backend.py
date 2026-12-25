@@ -324,7 +324,7 @@ class Listing:
     """What of the pool can still bill, as the slice reads it. `ok`: it was read. `jobs`: its blocks still listed.
     `quiet`: nothing is left that could start another block (never True where nothing here can tell); `unproven`: why
     not, where its jobs are gone. `busy`: what of it is still there beside its jobs (what starts them).
-    `said`: why it was not read."""
+    `said`: why it was not read. `answers`: what was read on the way of chunks still out, by their keys."""
 
     ok: bool
     jobs: list[str] = field(default_factory=list)
@@ -332,6 +332,7 @@ class Listing:
     unproven: str = ""
     busy: str = ""
     said: str = ""
+    answers: dict[str, Answer] = field(default_factory=dict)
 
 
 # ---- the protocols ---------------------------------------------------------------------------------------------------

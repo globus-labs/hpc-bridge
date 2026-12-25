@@ -3502,6 +3502,9 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
     if ended.record:
         led.update_campaign(camp["id"], **ended.record)
     lst = await pool.listing(app, camp)
+    q = _at_hand(app, camp)
+    for key, answer in lst.answers.items():   # first: what is still out below is settled with no word of its own
+        _settle(app, q, key, answer)
     camp = led.campaign(camp["id"]) or camp
     seen = json.loads(camp.get("blocks_seen") or "[]")
     if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: never taken for the
@@ -3521,7 +3524,6 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
         for t in led.campaign_holding(camp["id"]):
             led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "cancelled" if t["state"] == "in_flight"
                        else "lost", only_from=HOLDING, settled_by=f"evidence: {why}", evidence=why)
-        q = _at_hand(app, camp)
         _drop_sent(app, q)
         _finish(app, q)
         camp = led.campaign(camp["id"]) or camp
