@@ -147,8 +147,8 @@ session still has up on the others, so ask the agent to stop each one.
 
 - **SSH-bootstrap facility:** the agent cancels the block's job (`scancel` or `qdel`) and says it is stopped only once
   the scheduler no longer lists it. Until then it says `draining`, with what is left and, where it matters, the commands
-  you can run yourself. A block another session of yours is still using is named and left alone (a teardown ends it:
-  below). Your personal endpoint on the login node stays online, costing nothing (a `globus-compute-endpoint` process in
+  you can run yourself. A block another session of yours is still using is named and left alone, and a teardown is
+  refused while there is one (below). Your personal endpoint on the login node stays online, costing nothing (a `globus-compute-endpoint` process in
   your home directory there), so the next session reconnects with no SSH. It runs only your login-node commands. Ask for
   a teardown only if you want it removed entirely, for instance because your facility forbids persistent processes on
   login nodes.
@@ -203,10 +203,13 @@ against the scheduler before it starts anything:
   ends it.
 
 Only blocks started from this machine by a session that is gone are reused, or released by a stop; a block another
-session is still using, or another machine started, is named and left alone. A **teardown** of your own endpoint is the
-exception: it ends every session's block there, with whatever runs on it, because once the endpoint is gone hpc-bridge
-cannot reach those blocks any more. Its answer names each. A block that an **older version of hpc-bridge**
-started on your own endpoint is named too, but never cancelled or reused: cancel it yourself with the command shown. It
+session is still using, or another machine started, is named and left alone. A **teardown** of your own endpoint is
+refused while another running session has a block there, because once the endpoint is gone hpc-bridge cannot end that
+block any more. The answer names its job, and nothing is cancelled or changed: ask for a stop in that session first,
+then for the teardown again. If you can't get to that session, cancel the job yourself with the command shown.
+
+A block that an **older version of hpc-bridge** started on your own endpoint is named too, but never cancelled or
+reused: cancel it yourself with the command shown. It
 normally ends with its endpoint too, but hpc-bridge cannot confirm that after a teardown: check with the command. On a
 facility-run endpoint the earlier block is named but can't be checked or cancelled, like any block there.
 

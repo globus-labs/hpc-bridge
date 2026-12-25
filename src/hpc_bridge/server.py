@@ -885,8 +885,9 @@ async def teardown_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: c
     operation. **Normally do NOT call this.** The login endpoint is DESIGNED to stay online for
     zero-SSH reuse and costs nothing (a free login-node process, no allocation); `stop_endpoint`
     already halts ALL spend by releasing the billed block. Only call this when the user EXPLICITLY
-    insists on removing the endpoint entirely: it also ends the block another hpc-bridge session of theirs has on that
-    endpoint, and what runs there. Afterwards, do not call run_shell (it re-provisions).
+    insists on removing the endpoint entirely. It is refused, with nothing changed, while another running hpc-bridge
+    session of theirs has a block on that endpoint: stop_endpoint in that session comes first. Afterwards, do not call
+    run_shell (it re-provisions).
     The login-node ops can take a few minutes on a slow filesystem: a `tearing_down` status means they are
     still running — call teardown_endpoint again in about a minute to confirm `down`; call nothing else
     meanwhile. Where the login node's SSH asks for the user's own login (a one-time code, a password) and no shared

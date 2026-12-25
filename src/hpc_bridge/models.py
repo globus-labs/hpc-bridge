@@ -922,6 +922,8 @@ class EndpointStatus(_OmitsNullReason):
     #     be read (the user is told).
     #   - another call had the user's yes to a new block while this one ran (a teardown too): that block is left as it
     #     is, whatever became of the one this call was for (`spend_stopped` False). Call again for it.
+    #   - a teardown deleted the endpoint, but a block that an older hpc-bridge started through it could not be shown to
+    #     have ended, or the record of such blocks could not be read (`spend_stopped` None).
     # Never claim "down" while spend may continue — an agent that reads "down" walks away while the
     # block may still burn (issues #24, #178).
     # tearing_down: teardown_endpoint started the login-node ops (gce stop + delete over SSH) and they outlived
