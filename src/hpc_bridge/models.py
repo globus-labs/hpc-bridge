@@ -432,7 +432,7 @@ class BlockTerms(BaseModel):
     memory_share_mb: int | None = None
     memory_share_known: bool = False
     size_source: SizeSource | None = None
-    # Where a size nothing here asked for comes from: "parsl's default: exclusive", "the facility's scheduler_options",
+    # Where a size nothing here asked for comes from: "the default: exclusive", "the facility's scheduler_options",
     # "the facility template's own default (parsl's is the whole node)" … — the terms never claim a slice they cannot
     # show (review round 1).
     size_why: str | None = None

@@ -690,7 +690,7 @@ async def ensure_endpoint_up(
     change. `nodes` > 1 is one shell over the whole allocation, on the first node, like salloc: run work across the
     nodes with srun from it; nodes not used still bill. Like `partition`, the size persists for the session, and a
     change is a different block (spend is asked again). The terms never claim a slice they cannot show: where nothing
-    shows a partition shares nodes they say a whole node (parsl's default), and its cost. A size the partition cannot
+    shows a partition shares nodes they say a whole node (the default), and its cost. A size the partition cannot
     give (more than a node has, over a QOS per-job cap, a slice of a whole-node partition — on a facility's endpoint
     too) or that the facility's template does not take, and several nodes on a facility's endpoint, are refused before
     anything is submitted, saying why. Ignored for shape="login".

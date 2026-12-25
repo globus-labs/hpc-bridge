@@ -1515,12 +1515,12 @@ class CatalogEntry(BaseModel):
         `account` is intentionally absent — it is per-user, from allocation selection.
         `worker_init` is absent — in the code it is derived as `= env_setup`.
         `ssh_host` is also absent — consumed by the transport layer (SshTarget) / facility
-        selection, not MachineProfile. `init_blocks` is likewise absent — the SSH path derives
-        eager start from the run mode (`@@EAGER@@`), and the MEP UEC builder reads
-        `defaults.init_blocks` directly. `scheduler` IS passed through to the profile (the
-        template dispatches on it), and so is `account_required` (the server's account floor reads it
-        on an SSH facility as on a MEP). `auth_method` is absent too — the facility reads it
-        (`binding._slurm_facility`), not the profile.
+        selection, not MachineProfile. `init_blocks` is likewise absent — only a facility
+        endpoint has it, whose UEC builder reads `defaults.init_blocks` directly. `scheduler`
+        IS passed through to the profile (a block's job is written for it), and so is
+        `account_required` (the server's account floor reads it on an SSH facility as on a MEP).
+        `auth_method` is absent too — the facility reads it (`binding._slurm_facility`), not the
+        profile.
         """
         return {
             "name": self.id,
