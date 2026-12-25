@@ -78,6 +78,7 @@ from .runner import (
     _parse_canary_user,
     _under_ceiling,
 )
+from .sched_adapter import adapter_for
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
 SOURCE = "pool_block"        # the ledger's source of a session's compute block, a node job or behind Globus Compute
@@ -285,18 +286,26 @@ def command_text(payload: str, ceiling: float) -> str:
 # ---- the block -------------------------------------------------------------------------------------------------------
 
 def _spec(app: AppCtx, uec: Mapping[str, Any], j: Mapping[str, Any]) -> sched_jobs.Spec:
-    """The block's size, as the user approved it: the config's (`terms.block_size`), with the row's own terms."""
+    """The block's size, as the user approved it: the config's (`terms.block_size`), with the row's own terms. Where
+    those could not say whether the block has its nodes to itself (`whole_node` None: a PBS queue nobody described),
+    the job asks for no placement, and the queue's own default decides, as they say; a slice stays a slice. A Slurm
+    job asks for whole nodes unless told otherwise (`--exclusive`)."""
     size, shape = terms.block_size(app, dict(uec))
-    whole = size.whole_node if size.whole_node is not None else not size.wire_slice
+    whole = size.whole_node
+    if whole is None and size.wire_slice:
+        whole = False
+    elif whole is None and not adapter_for(scheduler_of(app)).has_select:
+        whole = True
     nodes = int(j.get("nodes") or size.nodes or 1)
     return sched_jobs.Spec(
         command="", session_id="", account=j.get("account") or uec.get("account"),
         partition=j.get("partition") or uec.get("partition"), nodes=nodes,
         whole_node=whole, cores=size.cores or resources._int(uec.get("cpus_per_node")),
-        memory_gb=None if whole else size.send_mem, gpus=size.gpus,
+        memory_gb=size.send_mem if whole is False else None, gpus=size.gpus,
         walltime_s=int(j["walltime_s"]), tasks=1, throttle=None, array=None, depends=[],
         rate=float(j.get("rate") or 0.0), per_task=float(j["worst_case"]), worst_case=float(j["worst_case"]), basis="",
-        min_charge_h=j.get("min_charge_h"), shape=shape, place=None if whole else resources.slice_place(nodes, shape),
+        min_charge_h=j.get("min_charge_h"), shape=shape,
+        place=resources.slice_place(nodes, shape) if whole is False else None,
         select=uec.get("select_options"))
 
 
