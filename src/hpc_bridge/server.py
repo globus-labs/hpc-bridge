@@ -200,7 +200,6 @@ from .spend_view import with_session_spend  # noqa: F401 - re-exported
 from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.<name>, not server.<name>
     _ANSWERS,
     _KIND_WORDS,
-    _TAKES,
     _UNCONFIRMED,
     STOP_AFTER_S,
     STOP_AFTER_SHARE_S,

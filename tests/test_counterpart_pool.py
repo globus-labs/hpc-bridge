@@ -24,7 +24,6 @@ import pytest
 from hpc_bridge import (
     backends,
     chunk_evidence,
-    config,
     counterpart,
     counterpart_pool,
     exchange,
@@ -46,9 +45,8 @@ from hpc_bridge.ledger import JOB_ENDED, JOB_LIVE
 from hpc_bridge.mep_pool import MepPool
 from hpc_bridge.models import PartitionShape, ShellOutcome
 from hpc_bridge.notices import outcomes
-from hpc_bridge.parsl_pool import ParslPool
 from hpc_bridge.pool_backend import PoolRefusal, Room, RowRef
-from tests.support.node_pool import FLAG, HOUR, READS, another_server, kill, quick
+from tests.support.node_pool import HOUR, READS, another_server, kill, quick
 from tests.swarm_world import BASH, pbs_world, slurm_world
 from tests.test_campaign_phase3a import _opened, _rows
 
@@ -61,50 +59,36 @@ POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 60, "partiti
 
 # ---- which pool a campaign takes -------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize(("said", "want"), [(None, False), ("", False), ("0", False), ("off", False), ("1", True),
-                                            ("true", True), ("ON", True), ("maybe", False)])
-def test_the_flag(monkeypatch, capsys, said, want):
-    monkeypatch.delenv(FLAG, raising=False)
-    if said is not None:
-        monkeypatch.setenv(FLAG, said)
-    assert config.counterpart_pool() is want
-    assert (FLAG in capsys.readouterr().err) is (said == "maybe")
-
-
-def test_a_campaign_opened_now_takes_the_kind_the_flag_and_the_route_say(monkeypatch, tmp_path):
+def test_a_campaign_opened_now_takes_the_kind_the_route_says(tmp_path):
     app = pbs_world(tmp_path).app
-    monkeypatch.delenv(FLAG, raising=False)
-    assert type(backends.for_opening(app)) is ParslPool
-    monkeypatch.setenv(FLAG, "1")
     assert type(backends.for_opening(app)) is CounterpartPoolBackend
     app.facility.supported_shapes = ("compute",)   # a facility's own endpoint: no login channel
     assert type(backends.for_opening(app)) is MepPool
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_a_campaign_keeps_the_kind_it_was_opened_with_whatever_the_flag_says_now(monkeypatch, flag):
-    monkeypatch.setenv(FLAG, flag)
-    ssh, facility = json.dumps({"hpcb_block": 7}), json.dumps({"walltime": "01:00:00"})
-    for backend, uec, kind in [("counterpart", facility, CounterpartPoolBackend), ("parsl", ssh, ParslPool),
-                               (None, ssh, ParslPool), (None, facility, MepPool), ("mep", facility, MepPool)]:
-        rec = {"id": "camp-1", "uec": uec, **({} if backend is None else {"backend": backend})}
-        assert type(backends.for_campaign(None, rec)) is kind
-
-
+@pytest.mark.parametrize(("change", "idle_s", "min_h", "worst"), [
+    ({}, 120.0, None, {"pbs": 124.2, "slurm": 122.1}),
+    ({"partition": "minq"}, 7200.0, 2.0, {"pbs": 111.32, "slurm": 107.32}),   # each block is charged 2 h at least
+    ({"account": "MyProject", "max_idletime": 300}, 300.0, None, {"pbs": 81.0, "slurm": 78.9}),
+])
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_the_terms_are_the_ssh_pools_and_what_is_shown_is_the_job_each_block_is(monkeypatch, tmp_path, scheduler):
+def test_the_terms_bound_what_the_blocks_can_cost_and_what_is_shown_is_the_job_each_block_is(
+        monkeypatch, tmp_path, scheduler, change, idle_s, min_h, worst):
+    """The worst case by hand, for {}: 2 blocks at 1 unit/h, each idle one charged 120 s + 3 min = 2.5 x its time over
+    24 h, and one more whole block of 1 h + 3 min each: 2 x (60 + 1.05) = 122.1; PBS has no --deadline, so one more."""
     monkeypatch.setattr(pool_terms, "_now", lambda: 1_800_000_000.0)
-    app = WORLDS[scheduler](tmp_path).app
-    for ask in (POOL, {**POOL, "partition": "minq"}, {**POOL, "account": "MyProject", "max_idletime": 300}):
-        spec = work_queue.parse_pool(ask)
-        mine, ssh = (b.plan(app, spec, 1_800_000_000.0 + 24 * HOUR, "none")
-                     for b in (CounterpartPoolBackend(), ParslPool()))
-        assert mine.terms == ssh.terms
-        assert (mine.rate, mine.min_h, mine.idle_s, mine.workers) == (ssh.rate, ssh.min_h, ssh.idle_s, ssh.workers)
-        assert mine.shown == {"partition": ask["partition"], "account": ask.get("account"), "nodes": 1, "cores": 4,
-                              "memory_gb": 16.0, "gpus": None, "whole_node": True, "walltime": "01:00:00",
-                              "workers_per_node": 2, "max_idletime": mine.idle_s, "max_blocks": 2}
-        assert "hpcb_block" not in mine.own and mine.own != ssh.own
+    ask = {**POOL, **change}
+    mine = CounterpartPoolBackend().plan(WORLDS[scheduler](tmp_path).app, work_queue.parse_pool(ask),
+                                         1_800_000_000.0 + 24 * HOUR, "none")
+    t = mine.terms
+    assert (mine.rate, mine.min_h, mine.idle_s, mine.workers) == (1.0, min_h, idle_s, 2)
+    assert (t.rate, t.min_charge_h, t.max_idletime_s, t.workers_per_node) == (1.0, min_h, idle_s, 2)
+    assert t.worst_case == t.max_charge == pytest.approx(worst[scheduler])
+    assert (t.init_blocks, t.min_blocks, t.max_blocks, t.drain_period_s) == (0, 0, 2, 3345)
+    assert mine.shown == {"partition": ask["partition"], "account": ask.get("account"), "nodes": 1, "cores": 4,
+                          "memory_gb": 16.0, "gpus": None, "whole_node": True, "walltime": "01:00:00",
+                          "workers_per_node": 2, "max_idletime": idle_s, "max_blocks": 2}
+    assert "user endpoint" not in mine.own + mine.life and "hpcb_block" not in mine.own
 
 
 # ---- the world -------------------------------------------------------------------------------------------------------

@@ -2,17 +2,18 @@
 the queue and the stop know none."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from . import counterpart_block, counterpart_driver, ledger_session, session_block
 from .block_terms import EnsureUp
 from .context import AppCtx, ShapeRuntime, facility_caps
 from .counterpart_block import CounterpartSessionBlock, Handover
 from .counterpart_pool import CounterpartPoolBackend
-from .facility.remote import block_number
 from .ledger import HOLDING
 from .mep_pool import MepPool
-from .parsl_pool import ParslPool
+from .models import EndpointStatus
 from .pool_backend import PoolBackend, Record, RowBackend
-from .pool_terms import uec_of
+from .pool_terms import named, uec_of
 
 
 def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None = None, ensure_up: EnsureUp | None = None,
@@ -47,10 +48,44 @@ def for_opening(app: AppCtx) -> PoolBackend:
     return MepPool() if facility_caps(app).facility_endpoint else CounterpartPoolBackend()
 
 
+class EarlierPool(MepPool):
+    """The pool of a campaign that an earlier hpc-bridge opened, on blocks Globus Compute started from an endpoint
+    hpc-bridge stood up. No block is started like that any more, and nothing here runs, reads or ends one: the rows that
+    came back are collected, the record is read, and it is closed by the clock."""
+
+    def why_no_end(self, app: AppCtx, rec: Record) -> str | None:
+        return why_not_driven(rec)
+
+    def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
+        return rec["state"] in ("paused", "aborting")
+
+    def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
+        return "" if rec["state"] == "closed" else f" {why_not_driven(rec)}."
+
+    def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
+                    choice: str | None) -> EndpointStatus:
+        """Drained with no question, and named with what ends their blocks: true of a stop and of a teardown."""
+        if st.status == "down":
+            st.status, st.spend_stopped = "draining", None
+        st.notice = (f"Nothing more is admitted: {named(recs)}. An earlier hpc-bridge opened them, on blocks nothing "
+                     "here can read: each ends with its endpoint (teardown_endpoint), or by itself when idle, at the "
+                     f"latest at its walltime. {st.notice or ''}").strip()
+        return st
+
+
+def why_not_driven(rec: Record) -> str | None:
+    """Why this version does not run the campaign at all, or None: it was opened by an earlier one, on blocks a
+    personal endpoint's Globus Compute started. Its config tells: only such a block's request had a number of its own
+    (`hpcb_block`)."""
+    if rec.get("backend") == CounterpartPoolBackend.name or "hpcb_block" not in uec_of(rec):
+        return None
+    return (f"{rec['id']} was opened by an earlier hpc-bridge, on blocks this version cannot run, read or end: end it "
+            "with the version that opened it, or with teardown_endpoint, which ends its endpoint and those blocks with "
+            "it; otherwise each block ends by itself when idle, at the latest at its walltime")
+
+
 def for_campaign(app: AppCtx, rec: Record) -> PoolBackend:
-    """The pool a campaign runs on, by what was recorded when it opened (never by what is bound now, or by the flag):
-    the kind it names, or, where it is one of Globus Compute's, its config — a facility endpoint's carries no block
-    request of hpc-bridge's own SSH template."""
+    """The pool a campaign runs on, by what was recorded when it opened (never by what is bound now)."""
     if rec.get("backend") == CounterpartPoolBackend.name:
         return CounterpartPoolBackend(rec)
-    return MepPool(rec) if block_number(uec_of(rec).get("hpcb_block")) is None else ParslPool(rec)
+    return MepPool(rec) if why_not_driven(rec) is None else EarlierPool(rec)

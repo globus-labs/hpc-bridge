@@ -983,9 +983,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # batch phase 3a, review round 1: when its abort began and its last chunk was actually sent (the
                   # abort's grace counts from the later), and the most blocks a campaign's reservation holds
                   "campaign": [("abort_at", "real"), ("last_send_at", "real"),
-                               # the kind of pool it was opened on (`RowBackend.name`; null: read by its block request),
-                               # and 1 where that pool's blocks do not end with its endpoint
-                               # (`PoolBackend.tied_to_endpoint`): what reads the record without the pool goes by it
+                               # the kind of pool it was opened on (`RowBackend.name`; `backends.for_campaign` reads
+                               # it), and 1 where that pool's blocks are jobs of hpc-bridge's own, which do not end
+                               # with its endpoint (`PoolBackend.own_jobs`): what reads the record without the pool
+                               # goes by it
                                ("backend", "text"), ("untied", "integer"),
                                # how many blocks it had when it was last resumed: those say nothing of the ones after
                                ("blocks_before", "integer")],

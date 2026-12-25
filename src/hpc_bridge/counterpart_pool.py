@@ -172,10 +172,8 @@ class CounterpartPoolBackend(PoolBackend):
 
     name: ClassVar[str] = "counterpart"
     starter: ClassVar[str] = "blocks"
-    proves_end: ClassVar[bool] = True
+    own_jobs: ClassVar[bool] = True
     SEND_GRACE_S: ClassVar[float] = 0.0
-    tied_to_endpoint: ClassVar[bool] = False
-    meters_blocks: ClassVar[bool] = True
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
@@ -1128,9 +1126,6 @@ class CounterpartPoolBackend(PoolBackend):
 
     def _answered(self) -> dict[str, Answer]:
         return {key: c.handle.result() for key, c in self.out.items() if c.handle.done()}
-
-    def spared(self, rec: Record) -> tuple[str | None, int | None]:
-        return None, None
 
     def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
         return False
