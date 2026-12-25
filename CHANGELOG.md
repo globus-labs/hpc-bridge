@@ -402,6 +402,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **`run_batch` says what the session's own block is doing when rows cannot run on it.**
+  - Where the scheduler holds the block's job, or can never start it as submitted, the batch says so, with the reason
+    and what to do. It had only said that it was waiting. (Personal routes: hpc-bridge does not see a facility
+    endpoint's queue.)
+  - A batch refused after its own `confirm_spend` had already asked for the block now names that block: its job, that it
+    bills or will, and how to end it. It had said that nothing was started.
+- **A change of partition, account or size on a facility endpoint that is confirmed and then rejected in the same call**
+  says that the old block still bills, and names its job where it is known.
+- **The `driving-hpc` skill and `poll_task` say that the login node runs two commands at a time.** They said one.
 - **`run_batch` no longer answers `refused` once its rows are recorded.** Where another hpc-bridge process held the
   ledger for more than 10 s just after the batch was recorded, the answer said that nothing was recorded and gave no
   `batch_id`, though the rows were there to run: a caller that called again ran each row twice. The answer now always

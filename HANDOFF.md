@@ -148,6 +148,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - **Shared `$HOME` and the proxy:** a facility endpoint whose entry names no proxy does not say so to its block's
   steward, which would keep its blocks' config as it is. That matters only if such a home is shared with a machine that
   has a proxy; none is today.
+- A batch that the yes's block cannot hold (its rows are longer than the block's walltime) is refused after the block was
+  asked for. The answer names the block; checking the rows before the yes would be better.
 - On PBS without job history an ended job is never listed, so its worst case stays held.
 - With PBS, `nodes=2` on nodes of unknown size may put both on one host.
 - A stop that first waits for a submit can take up to 90 s.
