@@ -1158,7 +1158,7 @@ def ensure_catch_up(app: AppCtx) -> CatchUp | None:
 
 def _quiet(app: AppCtx) -> bool:
     """No tool call in flight (a stop or a cancel above all: a catch-up never sends while one runs, nor while a connect
-    is still answering) and the login shape up with its one worker idle — so the read goes out at once."""
+    is still answering) and the login shape up with its workers idle — so the read goes out at once."""
     now = time.monotonic()
     if any(_still_blocks(c, now) for c in app.calls_in_flight.values()):
         return False
