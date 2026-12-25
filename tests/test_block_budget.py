@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -30,6 +31,7 @@ from hpc_bridge import (
     meter,
     node_job,
     sched_channel,
+    sched_jobs,
     server,
     spend_view,
     stopping,
@@ -376,10 +378,12 @@ def _running(world, *, ran_s: int = 900) -> str:  # noqa: F811
 
 
 async def _idled_out(world, *, ran_s: int = 900) -> str:  # noqa: F811
-    """The session's block, its job read running, then ended for idleness after `ran_s`, with nobody looking."""
+    """The session's block, its job read running, then ended for idleness after `ran_s`, with nobody looking: its node's
+    last answer is as old as that idle time."""
     job = _running(world, ran_s=ran_s)
     await governance.tick(world.app)
     node_block.job_ended(world, job)
+    world.app.shapes["compute"].block.driver.woke()
     return job
 
 
@@ -618,7 +622,8 @@ async def test_no_block_is_up_after_a_stop_that_answered_down(world, monkeypatch
     app.state.endpoint_id = None
 
     async def reached(step):
-        if step == at and app.lock.locked() and not held.is_set():
+        # (the job is submitted off the session's lock)
+        if step == at and (step == "submit" or app.lock.locked()) and not held.is_set():
             held.set()
             await go.wait()
 
@@ -987,6 +992,7 @@ def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811
 
     monkeypatch.setattr(runner, "submit", submit)
     monkeypatch.setattr(runner, "timeout", 120.0, raising=False)     # its sync-wait: longer than what waits on it
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 3.0)
     monkeypatch.setattr(stopping, "STOP_AFTER_S", 0.1)
     monkeypatch.setattr(stopping, "TEARDOWN_READ_S", 0.1)
     return reads
@@ -998,13 +1004,13 @@ async def test_a_confirmed_stop_of_a_block_alone_is_down_though_the_accounting_d
     """A loaded login node: the release is confirmed, and the one read after it never comes back. Whether anything else
     of ours can bill is in the ledger, so the answer is `down`. What the block billed is then its clock's, or its worst
     case; `status` of its budget has the scheduler's figure once the login node answers."""
-    from tests.test_spend_view import _said
-
     app = world.app
     if tool == "teardown":
         _removable(app, monkeypatch)
     job = (await _block(app, up=answered)).block_job_id
     node_block.ran(world, job, 360, billing=4)                       # 0.1 h, at 4 billing units an hour
+    if answered:
+        app.shapes["compute"].warm_since -= 360                      # its own clock has it too
     with monkeypatch.context() as m:
         reads = _accounting_hangs(world, m)
         out = await getattr(server, f"_{tool}_endpoint")(app, jobs="cancel")
@@ -1017,9 +1023,8 @@ async def test_a_confirmed_stop_of_a_block_alone_is_down_though_the_accounting_d
         return
     (row,), (env,) = _rows(app), _envelopes(app)
     assert row["native_id"] == job and env["id"] in out.notice and not REACH_ONLY.search(out.notice), out
-    await server._status(app, env["id"])
-    said = _said(app)
-    assert (said["session_spend"], said["session_spend_basis"]) == (pytest.approx(0.4, abs=0.01), "scheduler"), said
+    said = await server._status(app, env["id"])
+    assert (said.session_spend, said.session_spend_basis) == (pytest.approx(0.4, abs=0.01), "scheduler"), said
     assert (_rows(app)[0]["state"], _envelopes(app)[0]["state"]) == ("cancelled", "closed"), (_rows(app), _envelopes(app))
 
 
@@ -1029,7 +1034,7 @@ async def test_what_the_ledger_holds_beside_the_block_decides_a_stop_whose_last_
     """Recorded while the stop released the block: work of ours here that can still bill keeps it from `down`, another
     facility's is named beside it, and a newer yes's block is said as after any other stop."""
     app, led = world.app, ledger_session.ledger_of(world.app)
-    await _block(app)
+    first = (await _block(app)).block_job_id
     reads, real = _accounting_hangs(world, monkeypatch), counterpart_driver.release
 
     async def released(*a, **k):
@@ -1049,20 +1054,26 @@ async def test_what_the_ledger_holds_beside_the_block_decides_a_stop_whose_last_
                             native_id="901", state="queued", walltime_s=3600.0, rate=4.0)
         return done
 
+    yeses, after = [], sched_jobs.after_stop
+
+    async def last_look(*a, **k):   # (the block is let go of by now: a yes asks for another)
+        if beside == "a yes":
+            yeses.append(asyncio.create_task(_block(app, up=False)))
+            while len(world.sched.jobs()) < 2 and not yeses[0].done():
+                await asyncio.sleep(0.01)
+        return await after(*a, **k)
+
     monkeypatch.setattr(counterpart_driver, "release", released)
-    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
-    if beside == "a yes":
-        while not reads and not stop.done():
-            await asyncio.sleep(0.01)
-        up = await asyncio.wait_for(_block(app), 20)
-        assert up.status == "up", up
-    out = await asyncio.wait_for(stop, 20)
+    monkeypatch.setattr(sched_jobs, "after_stop", last_look)
+    out = await asyncio.wait_for(server._stop_endpoint(app, jobs="cancel"), 40)
     assert reads, out
     assert (out.status, out.spend_stopped) == {"another facility": ("down", True), "a yes": ("draining", False)}.get(
         beside, ("draining", None)), out
     assert len(out.jobs_elsewhere or []) == (beside == "another facility"), out
     if beside == "a yes":
-        assert out.block_job_id == up.block_job_id and [e["state"] for e in _envelopes(app)][-1] == "open", _envelopes(app)
+        yeses[0].cancel()   # its answer reads the accounting too: the block is asked for, and that is what counts
+        assert out.block_state != "cold" and [r["native_id"] for r in _rows(app)] == [first, "1002"], (out, _rows(app))
+        assert [e["state"] for e in _envelopes(app)][-1] == "open", _envelopes(app)
 
 
 async def test_an_earlier_servers_block_never_makes_a_yes_wait(world, monkeypatch):  # noqa: F811
@@ -1205,6 +1216,7 @@ async def test_a_block_budget_nothing_fits_beside_is_closed_by_the_step_its_answ
     app = world.app
     await _block(app)
     await _idled_out(world, ran_s=600)
+    assert (await _block(app, yes=False)).status == "needs_confirmation"            # (the block's end is read here)
     led, [row] = ledger_session.ledger_of(app), _rows(app)
     led.update_job(row["id"], meter_source="sacct", charged=float("inf"), state="ended")
     asked, yes, job = await _block(app, yes=False), await _block(app), await _submit(app, envelope={"cap": 9})
@@ -1374,21 +1386,37 @@ async def test_a_gone_servers_block_in_a_jobs_budget_is_not_held_for_good_on_a_f
     assert led.envelope("env-0000000090ne")["state"] == "closed", led.jobs(envelope_id="env-0000000090ne")
 
 
-async def test_a_gone_servers_block_budget_frees_the_ceiling(world, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("kind", ["ssh", "mep"])
+async def test_a_gone_servers_block_budget_frees_the_ceiling(kind, world, monkeypatch):  # noqa: F811
     """A server that ended with its budget open leaves nobody to close it: the next one drains it, and once its block
-    has certainly ended, what it held no longer counts against the ceiling."""
+    has certainly ended — a node job once the stop its refusal names read the scheduler's accounting, a facility
+    endpoint's by its walltime —, what it held no longer counts against the ceiling."""
     from hpc_bridge import sched_channel
     from tests.test_batch_phase2a import _new_session
+    from tests.test_restart_block_record import _mep_server
 
-    monkeypatch.setenv(CEILING, "5")
-    await _block(world.app)
-    app2 = _new_session(world)
-    out = await _block(app2)
+    monkeypatch.setenv(CEILING, "5" if kind == "ssh" else "3 node-hours")
+    if kind == "ssh":
+        ask, app = {}, world.app
+        await _block(app)
+        app2 = _new_session(world)
+    else:
+        ask, app, app2 = {"partition": None, "wall": None}, _mep_server(monkeypatch), _mep_server(monkeypatch)
+        await server._connect_facility(app, "globus1")
+        assert (await _block(app, **ask)).status == "up"
+        app2.batch_owner = Owner(host=Owner.here().host, pid=os.getpid() + 100_000)
+        app2.ledger.pid_alive = lambda pid: pid != os.getpid()
+        await server._connect_facility(app2, "globus1")
+    out = await _block(app2, **ask)
     assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out          # that block may still run
-    world.sched.set(_running(world), state="TIMEOUT", elapsed=3600)
-    real = sched_channel._now()
-    monkeypatch.setattr(sched_channel, "_now", lambda: real + 3600 + governance.RAN_OUT_GRACE_S + 60)
-    out = await _block(app2)
+    if kind == "ssh":
+        world.sched.set(_running(world), state="TIMEOUT", elapsed=3600)
+        ended = await server._stop_endpoint(app2)                    # what the refusal names: it reads the accounting
+        assert ended.status == "down" and world.sched.job(_rows(app2)[0]["native_id"])["state"] == "TIMEOUT", ended
+    else:
+        ran_out = sched_channel._now() + 2 * 3600 + governance.RAN_OUT_GRACE_S + 60
+        monkeypatch.setattr(sched_channel, "_now", lambda: ran_out)
+    out = await _block(app2, **ask)
     assert out.status == "up", out
     assert [e["state"] for e in _envelopes(app2)] == ["closed", "open"], _envelopes(app2)
 
@@ -1421,6 +1449,7 @@ async def test_a_yes_that_names_its_block_is_admitted_again_after_a_siblings_swi
     if ceiling is not None:
         monkeypatch.setenv(CEILING, ceiling)
     await _block(app)
+    _running(world, ran_s=900)                      # 1.0 billed: with 4.2 for `shared`, no room under 9 for 4.2 again
     yes, go = await _waits(monkeypatch, app)
     assert (await _block(app, partition="shared")).status == "up"
     go.set()

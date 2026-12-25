@@ -115,7 +115,10 @@ async def up(w: Any, *, hosts: tuple[str, ...] = HOSTS[:1], **said: Any) -> Any:
 
 
 def ran(w: Any, native: str, seconds: float, *, billing: float = 1) -> None:
-    """The scheduler's figure for `native`: `seconds` of the job, at `billing` units an hour."""
+    """The scheduler's figure for `native`: `seconds` of the job, at `billing` units an hour. One queued until now has
+    run since then, its node silent so far."""
+    if not w.sched.job(native).get("start_time"):
+        w.sched.set(native, state="RUNNING", start_time=w.clock.t - seconds)
     began = w.sched.job(native)["start_time"]
     end = {"end_time": began + seconds} if w.sched.job(native).get("end_time") else {}
     w.sched.set(native, elapsed=seconds, billing=billing, **end)
