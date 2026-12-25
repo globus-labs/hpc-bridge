@@ -6,13 +6,14 @@ the samplers (`srun --overlap`). Free: no Globus, no facility, no hpc-bridge ser
 
 What it drives, as the product does but without a server: the node program's install exactly as hpc-bridge does it, as
 a pool user on the login node (the files staged by `counterpart.lay_down`, sent as its source; then
-`node_install.install_cmd`: the shipped counterpart.py, its venv, counterpart.json with `telemetry_s`, and a proxy
-nothing answers at, as another machine that shares the home leaves its own there: the job's script says this facility has
-none, so its steward and samplers are heard only where they go by the script); Academy's own
+`node_install.install_cmd`: the shipped counterpart.py, its venv, counterpart.json with `telemetry_s`, and
+another machine's proxy, as one that shares the home leaves there); Academy's own
 exchange server (no auth), run on the login node from that venv; the record's mailbox; and a 2-node whole-node job whose
 script is `sched_jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted with sbatch / qsub as that
 user. Each case reads every node's processes (`ps`, never `pgrep -f`, which matches itself) until each node has its
-sampler, checks the job's other node samples into the mailbox naming the job's steward, ends the job its way, and then
+sampler, checks the job's other node samples into the mailbox naming the job's steward and that every one of them was
+told the job's own facility's proxy (read from the running processes: the exchange here is http://, which no proxy is
+used for, so being heard says nothing about it), ends the job its way, and then
 reads every node again: no `--role sampler` process may be left.
 
 Not part of the unit tier (it needs Docker and a stack up). From the repo root:
@@ -47,7 +48,8 @@ from hpc_bridge import counterpart, node_install, sched_jobs
 from hpc_bridge.runner import function_source
 
 USER = "hpcbridge-test-07"
-ANOTHERS_PROXY = "http://127.0.0.1:9"   # what another machine's install left in a home it shares: nothing answers there
+PROXY = "http://this-facility.invalid:3128"            # the job's own facility's: its script says it
+ANOTHERS_PROXY = "http://another-machine.invalid:3128"   # what another machine's install left in the home they share
 HOME = f"/home/{USER}"
 CELL = f"{HOME}/hpcb-cell"
 NH = f"{HOME}/{node_install.COUNTERPART_DIR}"
@@ -163,6 +165,14 @@ class Cell:
         return [ln for ln in self.procs(node) if SAMPLER in ln and len(ln.split()) > 2
                 and ln.split()[2].endswith("/python")]
 
+    def told(self, node: str) -> list[str]:
+        """The way to the exchange each sampler and steward on `node` was started with, from the running process itself
+        (as its own user: another's environment is not readable). "unset": it goes by the home's counterpart.json."""
+        pids = [ln.split()[0] for ln in self.samplers(node) + self.stewards(node) if ln.split()[2].endswith("/python")]
+        return self.sh(f"for p in {' '.join(pids)}; do tr '\\0' '\\n' </proc/$p/environ | "
+                       "grep ^HPCB_COUNTERPART_PROXY= | cut -d= -f2- | grep . || echo unset; done",
+                       container=self.nodes[node], check=False).split()
+
     def launchers(self, node: str) -> list[str]:
         """What launched them, still on `node` (srun, mpiexec, pbsdsh: a process whose arguments name a sampler)."""
         return [ln for ln in self.procs(node) if SAMPLER in ln and ln not in self.samplers(node)]
@@ -201,7 +211,8 @@ class Cell:
     # ---- a job: job.sh as the product writes it, submitted as the user -------------------------------------------
     def script(self, job_id: str, command: str, walltime_s: int) -> str:
         app = SimpleNamespace(facility=SimpleNamespace(profile=SimpleNamespace(scheduler=self.sched,
-                                                                               scheduler_options=None)),
+                                                                               scheduler_options=None,
+                                                                               node_proxy=PROXY)),
                               scratch_root=CELL)
         spec = sched_jobs.Spec(command=command, session_id="default", account=None,
                                partition="workq" if self.sched == "pbs" else "main", nodes=2, whole_node=True, cores=4,
@@ -306,6 +317,9 @@ class Cell:
                                          lambda: (lambda a, h: (a, h) if a and h else None)(*self.lead(job_id)), 240)
             other = next(n for n in self.nodes if n != lead_host)
             r["lead"], r["lead_host"], r["sampled_host"] = agent, lead_host, other
+            r["told"] = {n: self.told(n) for n in self.nodes}   # a sampler on each node, the steward on the lead's
+            r["checks"]["every monitor was told its own facility's proxy"] = r["told"] == {
+                n: [PROXY] * (2 if n == lead_host else 1) for n in self.nodes}
             if not control:
                 got: list[dict] = []
 
@@ -374,7 +388,7 @@ class Cell:
             self.sh(f"{'qdel -W force' if self.sched == 'pbs' else 'scancel'} {native} || true", check=False)
         r["ok"] = bool(r["checks"]) and all(r["checks"].values()) and "error" not in r
         log(f"  {'OK' if r['ok'] else 'FAILED'}: " + json.dumps({k: r.get(k) for k in (
-            "checks", "scheduler_end", "seconds_to_none_left", "samplers_left", "user_step", "error")}))
+            "checks", "scheduler_end", "seconds_to_none_left", "samplers_left", "told", "user_step", "error")}))
         self.results.append(r)
         return r
 
