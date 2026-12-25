@@ -566,8 +566,9 @@ class MepPool(PoolBackend):
     # ---- admission ----
 
     def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
-        if self._held_until(app, rec) is not None:
-            return Wait()
+        if (held := self._held_until(app, rec)) is not None:
+            return Wait("every block of the pool is too near its end for a row: nothing is sent before "
+                        f"{iso_utc(held)}, when one has ended or idle-released")
         return Room(pool_terms.window_of(rec), check_left=_checks_left(rec))
 
     def config_hash(self) -> str:
