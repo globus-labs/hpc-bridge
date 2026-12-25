@@ -5,46 +5,64 @@ installed plugin only when that version changes); git tags mark releases.
 
 ## Unreleased
 
+### Before you upgrade
+
+- **Stop your compute blocks and campaigns first** (`stop_endpoint`, `cancel("camp-…")`), on every facility reached over
+  SSH. A block an earlier version started there is named afterwards, but this version never cancels or reuses it, and it
+  bills until it ends. An open campaign of an earlier version is not run: end it with the version that opened it, or with
+  `teardown_endpoint`.
+- **Upgrade hpc-bridge on every computer that shares an endpoint.** An endpoint this version configures serves the login
+  node only, with no compute template, so an older version's compute commands would run on the login node.
+- **Compute on a facility you reach over SSH now needs your consent to the Academy exchange**, and compute nodes that
+  can reach `exchange.academy-agents.org`. hpc-bridge asks in your browser the first time (or
+  `authenticate(stewards=True)`). With `HPC_BRIDGE_STEWARDS=0` nothing asks: give the consent once with stewards on.
+  Login-node commands, `submit_job` and facility-run endpoints do not need it.
+- **If your state directory is on a network filesystem** (a shared home on a login node: NFS, Lustre, GPFS), set
+  `HPC_BRIDGE_STATE_DIR` to a local directory. Without that, no block is started there now (before, one ran uncounted).
+
+### Your compute blocks on a personal route are batch jobs of hpc-bridge's own
+
+On a facility reached over SSH whose scheduler is Slurm or PBS, a compute block, the session's and a campaign's, is one
+ordinary batch job hpc-bridge submits itself (`hpcb-job-…` in `squeue` / `qstat`), whose node takes your commands over
+the Academy exchange. It replaces Globus Compute's blocks (Parsl pilots) there (consolidation Stage 11; vault
+`Modules/counterpart_driver.md`, `Modules/counterpart_pool.md`). Facility-run endpoints are as they were. So is an
+endpoint you run yourself (`HPC_BRIDGE_ENDPOINT_ID`), except as said below. The tools' names and fields are unchanged.
+
+What you see:
+
+- The job's id, state and the scheduler's reason from the submit on. Its charge is the scheduler's own figure.
+- A stop is a `scancel` or `qdel`, and says `down` only once the scheduler lists the job no more. A change of
+  partition, account, size or walltime ends the old job once its node says nothing runs there.
+- A command you cancel is ended on the node, and the block stays. Commands of two agent sessions run side by side. A
+  restarted server finds the block and its commands again. A row of a batch is never run twice for a lost answer or a
+  restart, and is called lost only once the scheduler says the job is over with no exit code.
+- A campaign's pool goes from no block to `max_blocks` and back, one node a block. Three blocks in a row that come to
+  nothing pause it. Its walltime needs room for a task and about three minutes for the node program to start.
+  `teardown_endpoint(campaigns="keep")` lets what is out finish and cancels blocks still queued.
+- The first block on a facility installs the node program in `~/.hpc-bridge/counterpart/` in your home there. A block's
+  script runs only the site's own part of `env_setup` (or a hand-written one), from the current registry entry, so an
+  edit needs no teardown.
+- Where the registry says a facility's compute nodes cannot reach the exchange (`node_exchange: none`), no block or
+  campaign is offered, and the answer names `submit_job`.
+- A registry entry's `max_blocks`, `init_blocks` and `available_accelerators` do nothing on this route, and
+  `max_workers_per_node` is only a fallback. The personal endpoint has one template, for the login node.
+
+Also changed:
+
+- A cancelled job that the scheduler's accounting does not list yet holds its worst case until it is listed, and a
+  reading made while it was queued is not taken as its bill.
+- An endpoint you run yourself: a stop answers `draining` where it said `down`, and a teardown disconnects without
+  saying that spend stopped. hpc-bridge cannot cancel a block there.
+- The ledger's `batch` table has a new column, `backend` (the kind of block the batch runs on).
+
+Removed settings, which now do nothing: `HPC_BRIDGE_COUNTERPART_POOL` and `HPC_BRIDGE_COUNTERPART_REPL` (the trial
+flags of this change), `HPC_BRIDGE_RELEASE_ATTEMPTS`, `HPC_BRIDGE_RELEASE_BACKOFF_S`, `HPC_BRIDGE_STOP_CHECK_WAIT_S`
+and `HPC_BRIDGE_UEP_IDLE_HEARTBEATS`.
+
+### A tool is gone
+
 Breaking change to the tool list: `export_handoff` is gone (20 tools with `HPC_BRIDGE_REACH=1`, was 21; 15 without
 it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs=` answer and `EndpointStatus.handoffs`.
-
-### Added
-
-- **A campaign's blocks as scheduler jobs of hpc-bridge's own, behind `HPC_BRIDGE_COUNTERPART_POOL=1`** (consolidation
-  Stage 10d; vault `Modules/counterpart_pool.md`; off by default). `hpc_bridge.counterpart_pool` submits each block of a
-  campaign on an endpoint of the user's own itself, as one job that runs the node program, and sends it chunks of rows
-  over the Academy exchange. The pool goes from no block to `max_blocks` and back. After three blocks in a row that came
-  to nothing (refused, never heard from, or ended without taking a row though rows waited) no more are submitted: those up or
-  queued have their turn, and with none left the campaign pauses with the reasons. A refusal beside another block does not
-  count (the queue may take no more at once), nor does a submit that never reached the scheduler. A chunk is sent only to a
-  block with the walltime left for it, so a pool's walltime must have room for a task and three minutes for the block's
-  program to come up; each slot of a block has its own share of the node's CPUs and GPUs; a block runs the endpoint's
-  hand-written `env_setup` first; each block's charge is the scheduler's own figure; an abort is a `scancel` or `qdel`
-  of the campaign's jobs. The campaign does not depend on the endpoint: `teardown_endpoint(campaigns="keep")` lets what
-  it has out finish, and cancels its blocks still in the queue. A campaign's record says which kind it is, so the flag
-  can change while it runs. Blocks of more than one node are refused for now. Facility
-  endpoints and the default (`parsl_pool`) are unchanged.
-- **The session's compute block as a scheduler job of hpc-bridge's own, behind `HPC_BRIDGE_COUNTERPART_REPL=1`**
-  (consolidation Stage 10e; vault `Modules/counterpart_driver.md`; off by default). On an endpoint of the user's own,
-  with Slurm or PBS, a yes submits one job that runs the node program, and `run_shell` reaches it over the Academy
-  exchange. The job's id, its state and the scheduler's reason are said from the submit on; its charge is the
-  scheduler's own figure; a stop is a `scancel` or `qdel` and says `down` only when the scheduler lists the job no
-  more; a switch of terms ends the old job once its node says that nothing runs there, and until then the job is named
-  and counted; a cancelled command is ended on the node, and the block stays; commands
-  of two agent sessions run side by side; a restarted server finds the block and its commands again. A block whose node
-  program cannot reach the exchange is said so. The flag is read once per yes. It needs the consent for the Academy
-  exchange, which is said before the spend question. Facility endpoints and the default are unchanged.
-- **`run_batch` on such a block** (vault `Modules/counterpart_block.md`). Each row is a command of its own on the
-  block's node, beside `run_shell`'s, sent under a name the ledger has first, so a lost answer or a restart never runs
-  a row twice. A row is said lost only once the scheduler said that the block's job is over and its files hold no exit
-  code; one that a cancel of its block cut is lost too, and not failed with the signal's exit code. Sizing, pinning,
-  the walltime gate, an abort and the next block after a walltime pause work as they do on a Globus Compute block: as
-  many rows run at once as on one of the same size. A row goes out only where it ends before the block's walltime and
-  its deadline, and none to a block that a stop is releasing. The block in front of the next one is ended as after a
-  switch of terms, never under a row or a command that another session has there. A batch resumed after the flag
-  changed runs on the new kind, and the rows still out are settled by the kind that sent them. The ledger's `batch`
-  table has a new column, `backend`: the kind of block the batch runs on (a batch from before has none: Globus
-  Compute's).
 
 ### Removed
 
@@ -78,9 +96,9 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **One work queue for batches and campaigns** (consolidation Stage 9, PR 2.1; vault `Modules/work_queue.md`).
   `hpc_bridge.batch` and `hpc_bridge.pool` are gone. `work_queue` owns the record (rows, lease, campaign states,
   settling, pausing) for `run_batch`, `open_campaign`, `status` and `cancel`; what holds the slice is a backend
-  (`session_block`, `parsl_pool`, `mep_pool`, chosen by `backends`, over `pool_backend`'s protocols, sharing
-  `pool_tasks` and `pool_terms`); `block_terms` says what a block is, `globus_tasks` holds the service reads and
-  `task_polls` `poll_task`'s. The tools and their answers keep their shape; the three differences follow.
+  (`session_block`, `mep_pool` and `counterpart_pool`; no `parsl_pool` since the change above), chosen by `backends`,
+  over `pool_backend`'s protocols, sharing `pool_terms`; `block_terms` says what a block is, `globus_tasks` holds
+  the service reads and `task_polls` `poll_task`'s. The tools and their answers keep their shape; the three differences follow.
 - **A campaign's task whose result channel failed on this machine keeps its slot,** and its result is read from the
   service. Before, its rows were settled lost or sent again.
 - **A campaign's row says why it ended** (`settled_by`: timeout, memory, full directory, error, cancel), as a batch's
@@ -184,8 +202,7 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   not replaced by the rotation: sign in again, or restart hpc-bridge, to replace it.
 - A swarm none of whose nodes could start (all `refused`) no longer makes hpc-bridge rebuild its exchange client.
 - **The node program can do what a personal block does** (consolidation Stage 10c, PR 2.2c, Gate C; vault
-  `Modules/counterpart.md`, "What a caller may ask for"). Groundwork for running personal compute on it: no tool uses
-  it yet, and a swarm's job script and answers are as before. A server may ask for each of these; an older node program
+  `Modules/counterpart.md`, "What a caller may ask for"). Groundwork for the change above; a swarm's job script and answers were as before. A server may ask for each of these; an older node program
   ignores a new argument of a call, and does not start with a new flag.
   - A command may run in run_shell's own session, composed by the server (`run(wrapped=true)`,
     `node_install.shell_command`): the same directory, environment and session env on either transport.
@@ -202,8 +219,7 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   - A job on a share of a node reports only its own GPUs (`--no-whole-node`).
   - A job of several nodes that one agent holds may have one shell, the lead's (`--lead-only`).
 - **`hpc_bridge.node_job`: one scheduler job that runs the node program** (consolidation Stage 10d; vault
-  `Modules/node_job.md`). Its script, its submit, hearing that it started, and typed calls on it; no tool starts one
-  yet. A Jobs-mode job, a swarm's and a node job share the writer of their directives (`sched_jobs.job_header`); a
+  `Modules/node_job.md`). Its script, its submit, hearing that it started, and typed calls on it. A Jobs-mode job, a swarm's and a node job share the writer of their directives (`sched_jobs.job_header`); a
   swarm's job and a node job share the lines below them (`node_job.body`); a Jobs-mode job and a node job share the
   submit (`sched_jobs.submit_reserved`). Jobs-mode and swarm scripts are byte for byte what they were.
   `stewards.make_ready` lays down the program, its credential and a mailbox with `app.stewards` off too, and the
@@ -389,8 +405,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   user gave is held to as before.
 - **A job whose submit got no answer is settled.** When the login node did not answer an `sbatch` or `qsub`, the job
   stayed `submit_unknown` for ever if there was none: its worst case stayed in the envelope, `cancel`, `stop_endpoint`
-  and `teardown_endpoint` answered `draining` without end, and a campaign of one block
-  (`HPC_BRIDGE_COUNTERPART_POOL=1`) stopped. Now the next reading of the scheduler finds the job, or proves that there
+  and `teardown_endpoint` answered `draining` without end, and a campaign of one block whose blocks are
+  jobs stopped. Now the next reading of the scheduler finds the job, or proves that there
   is none and that the submit can no longer run; the job is then `refused` and holds nothing. Where the scheduler
   forgets ended jobs (PBS) and the submit did run, it may never be known whether there was one: the job is then `ENDED`
   and its worst case stays counted. A submit runs at most once, however late it arrives (vault
