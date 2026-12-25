@@ -266,10 +266,8 @@ def quick_partition(app: AppCtx, queue: str | None) -> str | None:
 def _size_why(size: resources.Size, app: AppCtx) -> str | None:
     """Where a block's size comes from when nothing here asked for it (BlockTerms.size_why): never a claim of a slice
     the wire does not make (review round 1)."""
-    if size.why_whole == "parsl":
-        return "parsl's default: exclusive"
-    if size.why_whole == "old_template":
-        return "parsl's default: exclusive — this endpoint's template predates block sizes"
+    if size.why_whole == "default":
+        return "the default: exclusive"
     if size.why_whole == "options":
         return "the facility's own scheduler_options ask for it"
     if size.why_whole == "unshared":   # a slice asked where the partition is not known to hand one out (round 2)
@@ -291,12 +289,12 @@ def _size_why(size: resources.Size, app: AppCtx) -> str | None:
 def block_size(app: AppCtx, uec: Mapping[str, Any],
                 sent: Collection[str] | None = None) -> tuple[resources.Size, PartitionShape | None]:
     """What a block of the compute config `uec` gets on the bound facility (resources.effective) and its partition's
-    shape: hpc-bridge's own template sizes it by what discovery saw (`SlurmFacility.block_size`); a facility endpoint by
+    shape: a job of hpc-bridge's own is sized by what discovery saw (`SlurmFacility.block_size`); a facility endpoint by
     the keys it actually receives (`sent`, `wire_keys`); anything else only by its node count."""
     meta = facility_meta(app)
     shape = resources.shape_of(meta.partitions, uec.get("partition"))
     size_of = facility_uep(app).block_size
-    if size_of is not None:   # SlurmFacility, MEPFacility: what their wire sends, read back in hpc-bridge's names
+    if size_of is not None:   # SlurmFacility, MEPFacility: what is asked of the scheduler, in hpc-bridge's names
         return size_of(dict(uec)), shape
     if not facility_caps(app).owns_template:
         keys = wire_keys(app, dict(uec)) if sent is None else set(sent)
@@ -321,8 +319,6 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
     """Why a resource request (resources.requested's `updates`, or a partition switch, on the compute config `uec` as it
     would be after the call) is refused — nothing is set or started then — or None:
     - a facility endpoint's template that does not take a size key: "this facility's endpoint sets the block size";
-    - an endpoint of ours whose template predates resource requests (`takes_resources` False): only a fresh configure
-      renders them;
     - a facility with no scheduler block (local dev): there is nothing to size;
     - what discovery or the registry saw of the partition refuses it (resources.refusal: a slice of a whole-node
       partition, more than a node has, over a QOS per-job cap)."""
@@ -355,16 +351,6 @@ def size_refusal(app: AppCtx, uec: Mapping[str, Any], updates: Mapping[str, Any]
                         f"default used{entry_said}. Nothing in this call was set or started: leave {arg}= out and send "
                         "the rest of it again, telling the user the facility's template decides that part of the "
                         "block.")
-    elif resources.needs_new_template(updates) and channel == "ssh":
-        takes_resources = uep.takes_resources
-        if takes_resources is False or (takes_resources is None and app.state.endpoint_id is not None):
-            why = ("was configured before hpc-bridge wrote a block's size into its template"
-                   if takes_resources is False else "has a template hpc-bridge could not read")
-            return (f"this endpoint {why}, so its blocks keep their old size (parsl's default whole node, or the "
-                    "registry's "
-                    f"default) whatever this call asks. Nothing in this call was set or started. To size blocks: "
-                    "teardown_endpoint, then connect_facility, to configure it again (or leave the size out to run on "
-                    "the old one).")
     elif channel == "other" and any(k in asked for k in resources.SLICE_KEYS):
         return ("this facility runs no scheduler block (a local endpoint): there is no slice of a node to ask for. "
                 "Nothing in this call was set or started.")

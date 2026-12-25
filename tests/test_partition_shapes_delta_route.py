@@ -376,30 +376,24 @@ async def test_r1_a_refusal_names_the_routes_gpu_default_as_the_routes_not_the_s
     assert "gpus=2 (chosen earlier this session)" in (again.notice or ""), again.notice
 
 
-def test_r2_delta_personal_route_binds_workers_to_the_vlan_its_compute_nodes_route_through():
-    """Red on the first cut (and on main, 9c33c7e) (`hsn0`, the probe's proposal). Compute nodes route via hsn0.561, read live 2026-12-09; a worker
-    dialling back to `hsn0` would never register while its block bills. A VLAN's name, with its dot, reaches parsl's
-    `address_by_interface` as written — a string, not a number — on the compute block and the login shape alike, from
-    the session's config and from the template's own default."""
-    import jinja2
-    import yaml
-
+def test_r2_delta_personal_route_binds_its_login_worker_to_the_vlan_its_nodes_route_through():
+    """Red on the first cut (and on main, 9c33c7e) (`hsn0`, the probe's proposal). Nodes route via hsn0.561, read live
+    2026-12-09; a worker dialling back to `hsn0` would never register. A VLAN's name, with its dot, reaches parsl's
+    `address_by_interface` as written — a string, not a number — from the session's config and from the template's own
+    default. (A block's node job dials nothing back: it has no use for the interface.)"""
     from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
     from hpc_bridge.profile import Profile
     from hpc_bridge.shapes import shape_config
-    from tests.test_resource_templates import _sanitize
+    from tests.test_remote_facility import _render
 
     entry = next(e for e in BundledCatalog(SEEDS).entries() if e.id == "delta").route("personal")
     assert entry.compute.interface == "hsn0.561"
     fac = SlurmFacility(profile_from_catalog_entry(entry, user="u", account=DELTA_ACCOUNT), cli=None)
-    fac.takes_resources = True
     tmpl, defaults = fac.config_template(Profile(mode="batch"))
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    for shape in ("compute", "login"):
-        wire = fac.dispatch_uec({**defaults, **shape_config(shape)})
-        for sent in (wire, {k: v for k, v in wire.items() if k != "interface"}):   # the template's default too
-            engine = yaml.safe_load(env.from_string(tmpl).render(**_sanitize(sent)))["engine"]
-            assert engine["address"] == {"type": "address_by_interface", "ifname": "hsn0.561"}, (shape, engine)
+    wire = fac.dispatch_uec({**defaults, **shape_config("login")})
+    for sent in (wire, {k: v for k, v in wire.items() if k != "interface"}):   # the template's default too
+        engine = _render(tmpl, sent)["engine"]
+        assert engine["address"] == {"type": "address_by_interface", "ifname": "hsn0.561"}, engine
 
 
 def test_r3_a_quote_rounds_up_to_the_cent_never_under_the_bill():
@@ -485,19 +479,22 @@ def test_q1_a_campaign_on_the_personal_route_gets_the_routes_gpu_where_its_parti
     """Red on round 1's fix (and on main, 9c33c7e): `_pool_uec` popped every size key, the route's GPU included — a pool block on `gpuA40x4` went
     out with no GPU (sbatch refuses it) and was quoted 250 an hour, half what it bills with one. Now 1 GPU, sent and
     quoted (500); on `cpu`, none (8000: its 8 cores); a pool's own gpus= stands."""
+    import json
     import time
 
-    from hpc_bridge import parsl_pool
+    from hpc_bridge import counterpart_pool, sched_jobs
 
-    app = _delta_personal()
-    plan = parsl_pool.ParslPool().plan(app, _pool_spec(), time.time() + 3600, None)
+    app, pool = _delta_personal(), counterpart_pool.CounterpartPoolBackend()
+    plan = pool.plan(app, _pool_spec(), time.time() + 3600, "none")
     assert plan.config.get("gpus_per_node") == 1 and plan.terms.gpus_per_node == 1, plan.config
     assert plan.rate == 500.0, plan.terms.basis
-    assert "#SBATCH --gpus-per-node=1" in (app.facility.dispatch_uec(plan.config).get("scheduler_options") or "")
-    cpu = parsl_pool.ParslPool().plan(app, _pool_spec(partition="cpu"), time.time() + 3600, None)
+    rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
+    block = sched_jobs.job_header(app, job_id="job-1", spec=counterpart_pool._spec(app, rec, 900.0))
+    assert "#SBATCH --gres=gpu:1" in block, block
+    cpu = pool.plan(app, _pool_spec(partition="cpu"), time.time() + 3600, "none")
     assert "gpus_per_node" not in cpu.config and not cpu.terms.gpus_per_node, cpu.config
     assert cpu.rate == 8000.0, cpu.terms.basis
-    own = parsl_pool.ParslPool().plan(app, _pool_spec(gpus=2), time.time() + 3600, None)
+    own = pool.plan(app, _pool_spec(gpus=2), time.time() + 3600, "none")
     assert own.config.get("gpus_per_node") == 2 and own.rate == 1000.0, own.terms.basis
 
 

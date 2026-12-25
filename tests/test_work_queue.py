@@ -941,12 +941,14 @@ def _spend(w, cid) -> governance.Spend:
 
 async def test_a_campaigns_record_names_the_kind_of_pool_it_was_opened_on(world, tmp_path, monkeypatch):  # noqa: F811
     """And whether that pool's blocks end with its endpoint: what reads the record without the pool goes by it."""
+    c = (await _opened(world.app)).campaign
+    rec = world.app.ledger.campaign(c.campaign_id)
+    assert (rec["backend"], rec["untied"]) == ("mep", 0)
     own = _world(tmp_path / "personal")
     job_site(own, monkeypatch)
-    for w, opened, want in ((world, _opened, ("mep", 0)), (own, own_opened, ("jobs", 1))):
-        c = (await opened(w.app)).campaign
-        rec = w.app.ledger.campaign(c.campaign_id)
-        assert (rec["backend"], rec["untied"]) == want
+    c = (await own_opened(own.app)).campaign
+    rec = own.app.ledger.campaign(c.campaign_id)
+    assert (rec["backend"], rec["untied"]) == ("jobs", 1)
 
 
 async def test_a_campaign_whose_blocks_are_metered_is_charged_what_they_billed(own, jobs):
