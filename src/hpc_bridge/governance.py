@@ -2358,8 +2358,8 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
     """What a spend question to `agent_id`'s conversation says of the session's budget: the envelope as it stands, its
     deadline the one the yes gives it — or, `proposed`, the one the yes would open — and one clause. No envelope where
     the block can have none (`block_budget`) or the ledger cannot be read: the question's terms then stand on their
-    own, or, where the operator set a ceiling, the clause says the yes would be refused under it and why, in the
-    refusal's own words (`block_admission`)."""
+    own, or, where the operator set a ceiling or the block is a job of hpc-bridge's own, the clause says the yes would
+    start nothing and why, in the refusal's own words (`block_admission`)."""
     try:
         if (why := ceiling_unreadable()) is not None:
             return None, f" A yes would be refused: {why}."
@@ -2367,7 +2367,9 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         b = block_budget(app, uec, agent_id)
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
-        return None, f" A yes would be refused: {_ceiling_unheld(exc)}" if ceiling() is not None else ""
+        if ceiling() is not None:
+            return None, f" A yes would be refused: {_ceiling_unheld(exc)}"
+        return None, f" A yes would start nothing: {_cannot_count(exc)}." if serves(app) else ""
     if b is None:   # (in a general envelope the yes is turned away for the envelope, whatever the ceiling)
         return None, f" A yes would be refused: {_BLOCK_UNBOUNDED}" if ceiling() is not None and general is None else ""
     worst = b.said(b.price.worst)
@@ -2476,6 +2478,27 @@ def _block_refused(app: AppCtx, reason: str, notice: str) -> EndpointStatus:
                           notice=f"Refused: {notice} Nothing was started.")
 
 
+def _uncounted(app: AppCtx, shape: str, exc: LedgerError) -> EndpointStatus | None:
+    """A yes to a block that the ledger cannot count now. Where hpc-bridge submits the block's job itself (`serves`),
+    nothing is submitted, and a block that is up stays. Behind Globus Compute the block starts all the same (None): its
+    hours are the in-memory clock's."""
+    if not serves(app):
+        return None
+    why = f"The block's job was not submitted: {_cannot_count(exc)}. Nothing was started."
+    rt = app.shapes.get(shape)
+    if rt is not None and rt.spend_confirmed:   # (a `down` would read as that block's end)
+        why += " The block confirmed before goes on as it is."
+        return EndpointStatus(status="refused", reason="ledger_unreadable", block_state="cold",
+                              endpoint_id=app.state.endpoint_id, notice=why)
+    return EndpointStatus(status="down", reason="ledger_unreadable", block_state="cold",
+                          endpoint_id=app.state.endpoint_id, notice=why)
+
+
+def _cannot_count(exc: LedgerError) -> str:
+    return (f"hpc-bridge counts each of its jobs in its ledger before it submits it, and the ledger cannot be used now "
+            f"({str(exc).rstrip('.')})")
+
+
 def _changed_block(app: AppCtx, exc: EndpointChanged) -> EndpointStatus:
     """A block's admission whose reading met a changed endpoint: nothing reserved or started. On the same facility (a
     rebuild or repair) the same call again is the same request; on another — the yes this call carried was for the
@@ -2532,8 +2555,9 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
     the size THIS call confirms (its nodes, cores, partition, account: review B1), for its walltime (the one this call
     names, else the block's), never below the queue's minimum charge. None: reserved (`AppCtx.block_reserved`, which the
     bring-up hands to the block: warmth._provision), or nothing to reserve — a block already confirmed on these very
-    terms, a free shape, or a block that has no row: its walltime is not known, or no ledger can be opened here (its
-    hours are then the in-memory clock's: spend_view). Otherwise the answer: why nothing was started."""
+    terms, a free shape, or a block that has no row: its walltime is not known, or no ledger can be opened here and
+    Globus Compute starts it (`_uncounted`: its hours are then the in-memory clock's: spend_view). Otherwise the answer:
+    why nothing was started."""
     from . import warmth
 
     if shape != "compute":
@@ -2554,7 +2578,7 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         b = block_budget(app, uec, agent_id)
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
-        return _block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped else None
+        return _block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped else _uncounted(app, shape, exc)
     if b is None and general is not None:
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {general['id']} is open, and this block's cost cannot be bounded (its "
@@ -2653,9 +2677,9 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
         return EndpointStatus(status="needs_confirmation", reason="envelope_limit", block_state="cold",
                               endpoint_id=app.state.endpoint_id,
                               notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
-    except LedgerError:   # it cannot be written now: the block's hours are the in-memory clock's
+    except LedgerError as exc:   # it cannot be written now
         return (_block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it "
-                               "cannot be written now.") if ceiling() is not None else None)
+                               "cannot be written now.") if ceiling() is not None else _uncounted(app, shape, exc))
     app.block_reserved[shape] = rid   # handed to the block this confirmation stands for (bring_up._ensure_up_once)
     app.block_confirming.add(rid)
     return None
