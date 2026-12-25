@@ -384,6 +384,9 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   not wait for rows whose fate is unknown (their submit failed, or they are presumed lost), as nothing may ever settle
   them. The count is in the ledger (new columns `task.lost_tries` and `last_try`), so a restart keeps it; a new size for
   the batch starts it again. A row given back before it started is not counted.
+  - Rows whose task keeps failing as a whole (its submit, its script or its result, with no worker that died) are given
+    up too: 3 more tries at most, after 30, 60 and 120 s, so that a short outage does not use them up. `status` says how
+    long they wait and the error; once they are `lost`, their evidence names the error and does not advise more memory.
 - **`status` of a campaign's batch says why its rows wait.** With none of its rows out, its `reason` was empty. It now
   gives the reason: what keeps the campaign's blocks from taking rows, or which other batches hold its window.
 - **A batch's default share of a block's memory follows the block.** A batch nobody gave a memory takes its share of the
