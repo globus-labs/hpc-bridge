@@ -327,8 +327,10 @@ async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeyp
     reads = _reads(runner)
     app.footprint = None
     monkeypatch.setattr("hpc_bridge.stopping.STOP_BUDGET_S", 3.0)
+    later: list = []   # the background read it starts for the next answer, which may go out before this one returns
+    monkeypatch.setattr("hpc_bridge.commands._footprint_soon", later.append)
     st = await server.stop_endpoint(_Ctx(app))
-    assert _reads(runner) == reads and st.login_footprint is None
+    assert _reads(runner) == reads and len(later) == 1 and st.login_footprint is None
     assert "What the stop leaves on the login node: not read" in st.notice
 
 

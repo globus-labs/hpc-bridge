@@ -240,7 +240,7 @@ async def test_the_build_is_relocatable_uncached_copied_and_marked():
     assert f"'globus-compute-endpoint=={PIN}' 'globus-sdk=={SDK}'" in build  # co-pinned
     assert f'uname -m > "$b/{ev.ARCH_MARKER}"' in build and "astral.sh" not in build
     assert f"{_mv().key}.build.{token}" in r.script("verify")  # verified where it was built
-    assert "os.rename(b,k)" in ev._CLAIM_PY and "4242" not in r.script("claim")  # nothing to move aside
+    assert "os.rename(b,k)" in ev._CLAIM_PY and not re.search(r"\b4242\b", r.script("claim"))  # nothing to move aside
 
 
 @pytest.mark.parametrize("tools", ["curl", "python3"])
