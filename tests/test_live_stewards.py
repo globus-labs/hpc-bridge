@@ -32,9 +32,10 @@ from live import connects, manifest, run, runs, steward_checks, workers  # noqa:
 
 def _globus(*, login: str = "works", consent: str = "works") -> Any:
     """A stand-in for `run.globus_state` (never the real token store): each part's verdict, the consent only with
-    stewards on, as the runner reads it (tests/test_train_c_live_consents.py drives the real one over fake flows)."""
-    def state() -> dict[str, tuple[str, str | None]]:
-        return {"login": (login, None), **({"consent": (consent, None)} if run.stewards_on() else {})}
+    stewards on or a personal route's runs block in the plan, as the runner reads it
+    (tests/test_train_c_live_consents.py drives the real one over fake flows)."""
+    def state(*, node_blocks: bool = False) -> dict[str, tuple[str, str | None]]:
+        return {"login": (login, None), **({"consent": (consent, None)} if node_blocks or run.stewards_on() else {})}
     return state
 
 
@@ -46,6 +47,17 @@ PARTITION_ANVIL = ("PartitionName=shared AllowGroups=ALL Default=YES MaxTime=4-0
                    "MaxMemPerCPU=1896 TRESBillingWeights=CPU=1.0\nHPCB_SCONTROL_RC=0\n")
 REACHED = ("HPCB_EGRESS_ENV=unset\nHPCB_EGRESS_DIRECT_HTTP=404\nHPCB_EGRESS_DIRECT_RC=0\n")
 NOT_REACHED = ("HPCB_EGRESS_ENV=unset\nHPCB_EGRESS_DIRECT_HTTP=000\nHPCB_EGRESS_DIRECT_RC=7\n")
+
+
+def _node(**over: Any) -> runs.NodeSeen:
+    """A personal route's block that answers over the exchange: its first answer 14 s after its job began."""
+    base: dict[str, Any] = {"up": True, "running": True, "stuck": False, "submitted": True, "host": "a123",
+                            "job_began": 1765445400.0, "answered": 1765445414.0}
+    return runs.NodeSeen(**{**base, **over})
+
+
+UNREACHED = _node(up=False, stuck=True, answered=None, words="Its job runs, and its node program never reached the "
+                                                             "Academy exchange.")
 
 
 def _cfg(cap: str = "0.5 SU", **over: Any) -> manifest.RunsConfig:
@@ -90,10 +102,13 @@ class _FakeSteward:
 
     def __init__(self, *, kind: str = "personal", placed: str | None = "mailbox", heard: bool = True,
                  heartbeat: bool = True, end_accepted: bool = True, egress: str = REACHED, job_heard: bool = True,
-                 job_terms: Any = None, job_hang: bool = False, end_delta: float = 1.0, block_ref_error: bool = False):
+                 job_terms: Any = None, job_hang: bool = False, end_delta: float = 1.0, block_ref_error: bool = False,
+                 node: Any = None, stop_status: str = "down", sacct: str = SACCT):
         self.kind, self.placed, self.heard, self.heartbeat = kind, placed, heard, heartbeat
         self.end_accepted, self.egress, self.job_heard, self.job_hang = end_accepted, egress, job_heard, job_hang
         self.end_delta, self.block_ref_error = end_delta, block_ref_error
+        self.node = node or _node()   # a personal route's block, as its driver sees it (runs.NodeSeen)
+        self.stop_status, self.sacct = stop_status, sacct
         self.job_terms_answer = job_terms or _job_terms()
         self.calls: list[tuple] = []
         self.unapproved: list[str] = []
@@ -133,7 +148,13 @@ class _FakeSteward:
         if runs.approved(app) is None:
             self.unapproved.append("start_block")
         self.calls.append(("start_block", kw))
-        return types.SimpleNamespace(status="up", block_job_id=JOB, notice="up")
+        up = self.kind == "facility" or self.node.up
+        return types.SimpleNamespace(status="up" if up else "provisioning", block_job_id=JOB, notice="up" if up else
+                                     self.node.words)
+
+    def node_block(self, app: Any) -> Any:
+        """A personal route's block is a job of hpc-bridge's own; a facility endpoint's is Globus Compute's."""
+        return None if self.kind == "facility" else self.node
 
     async def run_compute(self, app: Any, command: str) -> Any:
         if runs.approved(app) is None:
@@ -162,12 +183,9 @@ class _FakeSteward:
         elif "scontrol show partition" in command:
             self.calls.append(("partition", command))
             out = PARTITION_ANVIL
-        elif "steward.log" in command:
-            self.calls.append(("log_tail", command))
-            out = "connect: timed out\n"
         elif "sacct" in command:
             self.calls.append(("accounting", command))
-            out = SACCT.format(job=TINY if TINY in command else JOB)
+            out = SACCT.format(job=TINY) if TINY in command else self.sacct.format(job=JOB)
         else:
             raise AssertionError(command)
         return types.SimpleNamespace(phase="complete", exit_code=0, stdout=out, stderr_snippet="", notice=None)
@@ -178,8 +196,9 @@ class _FakeSteward:
         if self.log is not None and self.heard and self.end_accepted:
             self.log.append({"agent": AGENT, "answer": {"cancelling": JOB}, "at": time.time()})
             self.ended = list(self.log)
-        return types.SimpleNamespace(status="draining" if self.kind == "facility" else "down", block_job_id=JOB,
-                                     notice="released", spend_stopped=self.kind != "facility")
+        return types.SimpleNamespace(status="draining" if self.kind == "facility" else self.stop_status,
+                                     block_job_id=JOB, notice="released",
+                                     spend_stopped=self.kind != "facility" and self.stop_status == "down")
 
     def session_spend(self, app: Any, st: Any) -> tuple[float, str]:
         return 0.01, "node-hours"
@@ -222,10 +241,10 @@ class _FakeSteward:
         self.calls.append(("install",))
         return
 
-    def block_ref(self, app: Any, facility: bool) -> tuple[str, bool]:
+    def block_ref(self, app: Any) -> tuple[str, bool]:
         if self.block_ref_error:
             raise RuntimeError("the ledger is locked")
-        return ("eid/cfg:abc" if facility else "eid/1"), self.placed == "mailbox"
+        return "eid/cfg:abc", self.placed == "mailbox"
 
     def box(self, app: Any, kind: str, ref: str) -> dict:
         if kind == "job":
@@ -309,6 +328,7 @@ def _ask(kind: str = "personal", cfg: manifest.RunsConfig | None = None) -> runs
 
 
 def _expect(**over: Any) -> steward_checks.Expect:
+    """What a facility route's block is held against, unless `over` says otherwise."""
     base = {"block_footprint": True, "block_memory_mb": 5688.0, "job_carries": True, "job_memory_mb": 1896.0,
             "node_exchange": "direct", "node_proxy": False}
     base.update(over)
@@ -346,25 +366,27 @@ def _go(api: _FakeSteward, kind: str = "personal", *, tmp: Path, cfg: manifest.R
 # --------------------------------------------------------------------------------------------- one route, watched
 
 
-def test_a_personal_route_reads_the_block_steward_its_end_and_the_jobs_steward(tmp_path):
+def test_a_personal_route_reads_its_own_node_its_end_and_the_jobs_steward(tmp_path):
+    """Its block is a job of hpc-bridge's own: the node program that runs its commands is its steward, so no steward's
+    mailbox is read, asked or ended beside it. The runs level's own evidence (`Outcome.node`) is what judges it."""
     api = _FakeSteward()
     o, ctx, _w, said = _go(api, tmp=tmp_path)
     names = [c[0] for c in api.calls]
-    # the install before the block; reads only until the steward is heard, then its heartbeat and status(), then
-    # the egress probe; the stop recorded; the block's bill and End; then the job, its steward, its End and its bill
+    # the install before the block; the egress probe on it, once; its bill (which has its end); then the job, its
+    # steward, its End and its bill
     assert names[:4] == ["connect", "install", "terms", "start_block"]
-    assert names.index("command") < names.index("read") < names.index("ask") < names.index("egress") < \
-        names.index("stop") < names.index("accounting") < names.index("end_read") < names.index("job_terms") < \
-        names.index("submit_job_yes") < names.index("job_status") < names.index("teardown")
-    assert api.recorded_stop and not api.unapproved
+    assert names.index("command") < names.index("egress") < names.index("stop") < names.index("accounting") < \
+        names.index("job_terms") < names.index("submit_job_yes") < names.index("job_status") < \
+        names.index("end_read") < names.index("teardown")
+    assert names.count("egress") == 1 and "read" not in names and "ask" not in names
+    assert [c[1] for c in api.calls if c[0] == "end_read" and JOB in c[1]] == []   # the accounting has its end
+    assert not api.recorded_stop and not api.unapproved
     assert (o.result, o.evidence["reconciled"]) == ("pass", True)   # the runs level's own result, as ever
     s = o.stewards
     assert s is not None
-    b = s["block"]
-    assert (b["mailbox"], b["heard"], b["host"], b["status_host"], b["end_accepted"]) == (True, True, "a123", "a123",
-                                                                                         True)
-    assert b["heartbeats"] >= 1 and b["closed"] is True
-    assert b["scheduler"]["state"] == "CANCELLED" and abs(b["scheduler"]["delta_s"]) <= 2
+    assert s["block"] == {} and s["node"] == o.node
+    n = s["node"]
+    assert (n["reached"], n["path"], n["start_s"], n["stopped"], n["confirmed"]) == (True, "direct", 14.0, True, True)
     j = s["job"]
     assert (j["job_id"], j["native"], j["heard"], j["state_after"], j["rc"]) == ("job-1a2b", TINY, True, "exited", 0)
     assert j["scheduler"]["state"] == "COMPLETED" and j["bill"]["scheduler"] == pytest.approx(0.03)
@@ -383,10 +405,46 @@ def test_a_personal_route_reads_the_block_steward_its_end_and_the_jobs_steward(t
     assert kw["cores"] == 1 and kw["envelope"]["max_jobs"] == 1
 
 
+def test_a_personal_block_is_judged_by_its_own_nodes_word(tmp_path):
+    def verdict(**kw: Any) -> tuple[connects.Outcome, dict[str, Any]]:
+        o, _ctx, _w, _said = _go(_FakeSteward(**kw), tmp=tmp_path)
+        return o, o.stewards["verdict"]
+
+    # its node never reached the exchange: the runs level fails, and so does its block here; no job runs after it
+    o, v = verdict(node=UNREACHED)
+    assert o.result == "failed" and (o.stewards["node"]["reached"], v["block"]) == (False, "fail")
+    assert o.stewards["job"] is None
+    # its stop not confirmed: a block of hpc-bridge's own must end by its stop
+    o, v = verdict(stop_status="draining")
+    assert (o.stewards["node"]["stopped"], v["block"]) == (False, "fail")
+    # its job left the queue by hpc-bridge's word, and the scheduler's accounting was not read: no verdict on its end
+    o, v = verdict(sacct="HPCB_SACCT_RC=0\n")
+    assert (o.stewards["node"]["stopped"], o.stewards["node"]["confirmed"], v["block"]) == (True, False, "info")
+    # its node's egress is the job's yardstick too: a job's steward never heard on a node with no way out claims none
+    o, v = verdict(job_heard=False, egress=NOT_REACHED)
+    assert (v["job"], v["egress"]) == ("pass", "no direct egress")
+    o, v = verdict(job_heard=False)
+    assert (v["job"], v["egress"]) == ("fail", "direct egress")
+
+
+def _later(api: _FakeSteward, o: connects.Outcome, ctx: runs.Ctx) -> connects.Outcome:
+    """A facility route's bill and End, read by job id over the personal route's login node (runs.reconcile_later)."""
+    settled, _warn, _int = asyncio.run(runs.reconcile_later(api, _target("personal"), [o], ctx,
+                                                            sleep=lambda s: asyncio.sleep(0)))
+    return settled[0]
+
+
 def test_a_facility_route_has_no_install_and_no_job_and_reads_its_end_over_the_personal_route(tmp_path):
     api = _FakeSteward(kind="facility")
     o, ctx, w, _said = _go(api, "facility", tmp=tmp_path)
     names = [c[0] for c in api.calls]
+    # reads only until its steward is heard, then its heartbeat and status(), then the egress probe; the stop recorded
+    assert names.index("command") < names.index("read") < names.index("ask") < names.index("egress") < \
+        names.index("stop")
+    assert api.recorded_stop and not api.unapproved and o.node is None
+    b = o.stewards["block"]
+    assert (b["mailbox"], b["heard"], b["host"], b["status_host"]) == (True, True, "a123", "a123")
+    assert b["heartbeats"] >= 1 and b["closed"] is True
     assert "install" not in names and "job_terms" not in names and "end_read" not in names
     assert o.later is not None and o.later.witness is w
     # the stop's note says the steward ended it, not that hpc-bridge could not (the live sweep, 2026-12-16)
@@ -394,52 +452,49 @@ def test_a_facility_route_has_no_install_and_no_job_and_reads_its_end_over_the_p
     assert not any("cannot cancel it" in n for n in o.notes)
     assert o.stewards["block"]["end_accepted"] is True and "scheduler" not in o.stewards["block"]
     # reconcile_later reads its bill and its End by job id over the personal route's login node
-    personal = _target("personal")
-    settled, _warn, _int = asyncio.run(runs.reconcile_later(api, personal, [o], ctx, sleep=lambda s: asyncio.sleep(0)))
-    assert settled[0].stewards["block"]["scheduler"]["state"] == "CANCELLED"
-    assert settled[0].stewards["verdict"]["block"] == "pass"
-    assert settled[0].stewards["job"] is None
+    settled = _later(api, o, ctx)
+    sched = settled.stewards["block"]["scheduler"]
+    assert sched["state"] == "CANCELLED" and abs(sched["delta_s"]) <= 2
+    assert settled.stewards["verdict"]["block"] == "pass"
+    assert settled.stewards["job"] is None
 
 
 def test_no_steward_placed_is_a_pass_when_honest_and_the_node_is_still_probed(tmp_path):
-    api = _FakeSteward(placed="small")
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=False, block_memory_mb=1000.0))
+    api = _FakeSteward(kind="facility", placed="small")
+    o, _ctx, _w, _said = _go(api, "facility", tmp=tmp_path,
+                             expect=_expect(block_footprint=False, block_memory_mb=1000.0))
     names = [c[0] for c in api.calls]
     assert "egress" in names   # the node probed all the same
     assert [c for c in api.calls if c[0] == "read" and c[1] == "block"] == []
     v = o.stewards["verdict"]
     assert v["block"] == "pass" and "small" in v["block_why"]
     # `small` where the block holds its floor (stewards.BLOCK_MIN_MEM_MB) or more is no honest answer
-    api = _FakeSteward(placed="small")
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path, expect=_expect(block_footprint=True))
+    api = _FakeSteward(kind="facility", placed="small")
+    o, _ctx, _w, _said = _go(api, "facility", tmp=tmp_path, expect=_expect(block_footprint=True))
     assert o.stewards["verdict"]["block"] == "fail"
 
 
 def test_a_steward_never_heard_is_judged_by_whether_the_node_reaches_the_exchange(tmp_path):
     for egress, verdict in ((NOT_REACHED, "pass"), (REACHED, "fail")):
-        api = _FakeSteward(heard=False, egress=egress)
-        o, _ctx, _w, said = _go(api, tmp=tmp_path)
-        names = [c[0] for c in api.calls]
-        assert "log_tail" in names, "its log's tail read over the login node (free)"
-        assert "end_read" in names
+        api = _FakeSteward(kind="facility", heard=False, egress=egress)
+        o, _ctx, _w, said = _go(api, "facility", tmp=tmp_path)
+        # a facility route has no login node: its log's tail is read from the block itself
+        assert "on_block_log" in [c[0] for c in api.calls]
         assert o.stewards["block"]["heard"] is False and o.stewards["verdict"]["block"] == verdict, egress
+        assert o.stewards["egress"]["direct_ok"] is (egress == REACHED)
         assert any("NOT heard" in line for line in said)
-    # on a facility route (no login node) its log is read from the block itself
-    api = _FakeSteward(kind="facility", heard=False, egress=NOT_REACHED)
-    o, _ctx, _w, _said = _go(api, "facility", tmp=tmp_path)
-    assert "on_block_log" in [c[0] for c in api.calls]
-    assert o.stewards["egress"]["direct_ok"] is False
 
 
 def test_a_steward_heard_whose_end_did_not_go_through_it_fails(tmp_path):
-    api = _FakeSteward(end_accepted=False)
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    api = _FakeSteward(kind="facility", end_accepted=False)
+    o, _ctx, _w, _said = _go(api, "facility", tmp=tmp_path)
     assert o.stewards["verdict"]["block"] == "fail" and "did not go through it" in o.stewards["verdict"]["block_why"]
-    api = _FakeSteward(heartbeat=False)
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    api = _FakeSteward(kind="facility", heartbeat=False)
+    o, _ctx, _w, _said = _go(api, "facility", tmp=tmp_path)
     assert o.stewards["verdict"]["block"] == "fail" and "heartbeat" in o.stewards["verdict"]["block_why"]
-    api = _FakeSteward(end_delta=120.0)
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    api = _FakeSteward(kind="facility", end_delta=120.0)
+    o, ctx, _w, _said = _go(api, "facility", tmp=tmp_path)
+    o = _later(api, o, ctx)
     assert o.stewards["verdict"]["block"] == "fail" and o.stewards["block"]["scheduler"]["delta_s"] > 30
 
 
@@ -467,8 +522,9 @@ def test_ctrl_c_during_the_job_cancels_it_by_its_own_id_and_the_route_is_interru
 
 
 def test_what_a_steward_did_never_changes_the_runs_result(tmp_path):
-    api = _FakeSteward(block_ref_error=True)
-    o, _ctx, _w, _said = _go(api, tmp=tmp_path)
+    api = _FakeSteward(kind="facility", block_ref_error=True)
+    o, ctx, _w, _said = _go(api, "facility", tmp=tmp_path)
+    o = _later(api, o, ctx)
     assert (o.result, o.evidence["reconciled"]) == ("pass", True)
     assert any("RuntimeError" in e for e in o.stewards["errors"])
     assert "teardown" in [c[0] for c in api.calls]
@@ -598,18 +654,44 @@ def test_the_verdicts_say_no_steward_is_a_pass_only_when_honest():
               "expect": {}})["job"] == "fail"
 
 
+def test_a_personal_blocks_verdict_comes_from_its_node_alone():
+    node = {"reached": True, "path": "direct", "start_s": 14.0, "start_from": "the scheduler's start", "ran": True,
+            "submitted": True, "stopped": True, "confirmed": True, "why": ""}
+
+    def block(n: dict | None, **block: Any) -> str:
+        return steward_checks.verdicts({"kind": "personal", "node": n, "block": block, "egress": {}})["block"]
+
+    assert block(node) == "pass"
+    assert block({**node, "start_s": None, "start_from": None}) == "pass"   # its start not timed: still a pass
+    assert block({**node, "reached": False}) == "fail"
+    assert block({**node, "reached": None}) == "info"                      # its job never ran, or was never heard
+    assert block({**node, "stopped": False}) == "fail"
+    assert block({**node, "confirmed": False, "why": "no accounting"}) == "info"
+    assert block(None) == "info"                                            # no block, or no word of it read
+    # a facility route's is judged by the steward beside it, whatever a node said
+    assert steward_checks.verdicts({"kind": "facility", "node": node, "block": {"mailbox": False,
+                                    "why_none": "install_failed"}, "egress": {}})["block"] == "fail"
+
+
 def test_the_dry_runs_expectations_come_from_the_registry():
     entries = manifest.seed_entries()
-    anvil = entries["anvil"].route("personal")
+    anvil, anvil_mep = entries["anvil"].route("personal"), entries["anvil"].route("facility")
     e = steward_checks.expect(anvil, _cfg(), "shared", ssh=True)
-    assert e.block_footprint is True and e.job_carries is True and e.node_exchange == "direct"
+    assert e.node_program is True and e.job_carries is True and e.node_exchange == "direct"
     one_core = manifest.RunsConfig(cap=manifest.Cap(0.5, "SU"), cores=1)
     one = steward_checks.expect(anvil, one_core, "shared", ssh=True)
-    assert one.block_footprint is True and one.block_memory_mb == 1896   # one core: 1896 MB, over a block's 1456
+    assert one.block_footprint is True and one.block_memory_mb == 1896
+    fac = steward_checks.expect(anvil_mep, one_core, "shared", ssh=False)
+    assert fac.node_program is False and fac.block_footprint is True   # one core: 1896 MB, over a block's 1456
     expanse = entries["expanse"].route("personal")
-    small = steward_checks.expect(expanse, one_core, "debug", ssh=True)   # 1000 MB, and no block memory there
-    assert small.block_footprint is False and small.block_memory_mb == 1000
-    assert "small" in steward_checks.expect_words(small, ssh=True)
+    # 1000 MB, and no block memory there: too small for a steward beside a worker pool, and a personal route has
+    # neither (its node program is both)
+    small = steward_checks.expect(expanse, one_core, "debug", ssh=True)
+    assert small.block_footprint is True and small.block_memory_mb == 1000
+    assert "small" not in steward_checks.expect_words(small, ssh=True)
+    beside = steward_checks.expect(expanse, one_core, "debug", ssh=False)
+    assert beside.block_footprint is False and beside.block_memory_mb == 1000
+    assert "small" in steward_checks.expect_words(beside, ssh=False)
     delta = entries["delta"].route("personal")
     # a one-core block asks its partition's block memory, as the product does with stewards on (#383): 2000 MB, only
     # where the product's rate rule bills it the same — the one thing a steward changes in a block's request
@@ -806,7 +888,8 @@ def test_a_stewards_dry_run_says_each_block_its_job_the_spend_and_the_consent(cl
     assert "hpc-bridge's stewards ON (--stewards: each route watched through them)" in out
     assert "+ one job: shared, 1 core, 00:03:00, cap 0.1 SU: `sleep 60; hostname`" in out
     assert "a steward never changes a job's request" in out
-    assert "expected: block steward: one expected; the exchange: direct" in out
+    assert "expected: block steward: one expected; the exchange: direct" in out                # the facility route's
+    assert "expected: block steward: its own node program" in out                             # the personal route's
     assert "bill: no memory added by the stewards (the block holds 5688 MB): the bill as without them" in out
     assert "total SU: at most 1.1 (the caps), about 0.9 (the estimates)" in out   # each estimate + 3 min
     assert "--globus-login" in out and "Consent once, in your own terminal" in out
@@ -824,6 +907,7 @@ def test_a_plain_dry_run_has_the_products_stewards_on_and_says_what_they_do_to_e
     out = capsys.readouterr().out
     assert "hpc-bridge's stewards ON (the product's default)" in out
     assert "expected: block steward: one expected; the exchange: direct" in out
+    assert "expected: block steward: its own node program" in out
     assert "bill: no memory added by the stewards" in out and "+ one job" not in out
     assert "Stewards sweep, the spend" not in out
     assert "--globus-login" in out and "Consent once, in your own terminal" in out
@@ -836,7 +920,8 @@ def test_no_stewards_turns_them_off_and_cannot_be_asked_with_stewards(cli, capsy
     assert run.main([*cli["args"], "--no-stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_OK
     out = capsys.readouterr().out
     assert "hpc-bridge's stewards OFF (--no-stewards)" in out
-    assert "bill:" not in out and "expected:" not in out and "Consent once" not in out
+    assert "bill:" not in out and "expected:" not in out
+    assert "Consent once" in out   # its personal route's runs block needs the exchange's consent, stewards or not
     assert os.environ["HPC_BRIDGE_STEWARDS"] == "0" and run.stewards_on() is False
     assert run.main([*cli["args"], "--no-stewards", "--stewards", "--dry-run"], ask=lambda p: "") == run.EXIT_REFUSED
     assert "one or the other" in capsys.readouterr().out
@@ -875,21 +960,28 @@ def test_a_stewards_sweep_end_to_end_keeps_everything_local(cli, capsys):
     assert data["stewards"] is True and {r["route"] for r in data["routes"]} == {"facility", "personal"}
     personal = next(r for r in data["routes"] if r["route"] == "personal")
     assert personal["verdict"]["block"] == "pass" and personal["verdict"]["job"] == "pass"
+    assert personal["node"]["reached"] is True and personal["node"]["confirmed"] is True
+    assert "its first answer came 14 s after its job began" in out
     facility = next(r for r in data["routes"] if r["route"] == "facility")
     assert facility["verdict"]["block"] == "pass" and facility["job"] is None
     assert "raw" not in personal                              # what hpc-bridge said stays in the log
     assert "cis999111" not in saved[0].read_text()            # scrubbed
     assert "Stewards, per route:" in out and "anvil (personal): job PASS" in out
+    logs = {p.name: json.loads(p.read_text()) for p in (root / "logs").rglob("anvil-*-runs.json")}
+    assert logs["anvil-personal-runs.json"]["node"]["reached"] is True   # and in the sweep's own log
+    assert logs["anvil-facility-runs.json"]["node"] is None
 
 
-def test_a_workers_outcome_carries_its_steward_evidence_back_as_json(tmp_path):
+def test_a_workers_outcome_carries_its_steward_and_node_evidence_back_as_json(tmp_path):
     p = run.Planned(manifest.Facility("anvil", "Purdue Anvil", "anvil", (manifest.Route("personal", "key"),),
                                       ("connects", "runs"), 0), manifest.Route("personal", "key"), "runs",
                     _target())
     job = workers.Job("anvil", [p], set(), "s", tmp_path, run.scrub.Scrubber(), True, True)
-    o = connects.Outcome("pass", "x", stewards={"verdict": {"block": "pass"}, "block": {"heard": True}})
+    o = connects.Outcome("pass", "x", stewards={"verdict": {"block": "pass"}, "block": {"heard": True}},
+                         node={"reached": True, "path": "direct", "start_s": 14})
     back = workers.result_from(job, workers.result_text(job, workers.Result([(p, o)])))
     assert back.done[0][1].stewards == {"verdict": {"block": "pass"}, "block": {"heard": True}}
+    assert back.done[0][1].node == {"reached": True, "path": "direct", "start_s": 14}
 
 
 def test_globus_login_is_hpc_bridges_own_and_only_ever_the_maintainers_to_run():
