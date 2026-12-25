@@ -6,7 +6,9 @@ the samplers (`srun --overlap`). Free: no Globus, no facility, no hpc-bridge ser
 
 What it drives, as the product does but without a server: the node program's install exactly as hpc-bridge does it, as
 a pool user on the login node (the files staged by `counterpart.lay_down`, sent as its source; then
-`node_install.install_cmd`: the shipped counterpart.py, its venv, counterpart.json with `telemetry_s`); Academy's own
+`node_install.install_cmd`: the shipped counterpart.py, its venv, counterpart.json with `telemetry_s`, and a proxy
+nothing answers at, as another machine that shares the home leaves its own there: the job's script says this facility has
+none, so its steward and samplers are heard only where they go by the script); Academy's own
 exchange server (no auth), run on the login node from that venv; the record's mailbox; and a 2-node whole-node job whose
 script is `sched_jobs.job_script`'s, its steward placed (`steward=<the mailbox>`), submitted with sbatch / qsub as that
 user. Each case reads every node's processes (`ps`, never `pgrep -f`, which matches itself) until each node has its
@@ -45,6 +47,7 @@ from hpc_bridge import counterpart, node_install, sched_jobs
 from hpc_bridge.runner import function_source
 
 USER = "hpcbridge-test-07"
+ANOTHERS_PROXY = "http://127.0.0.1:9"   # what another machine's install left in a home it shares: nothing answers there
 HOME = f"/home/{USER}"
 CELL = f"{HOME}/hpcb-cell"
 NH = f"{HOME}/{node_install.COUNTERPART_DIR}"
@@ -171,7 +174,7 @@ class Cell:
     def setup(self) -> None:
         log(f"{self.sched}: installing the node program as {USER} (node_install.install_cmd, telemetry_s 30)")
         self.sh("python3 -", stdin=upload_program())
-        out = self.sh(node_install.install_cmd({"exchange": EXCHANGE, "telemetry_s": 30}))
+        out = self.sh(node_install.install_cmd({"exchange": EXCHANGE, "proxy": ANOTHERS_PROXY, "telemetry_s": 30}))
         if "HPCB_CP_READY" not in out:
             raise RuntimeError(f"install: {out[-2000:]}")
         self.put(f"{CELL}/exchange.toml", 'host = "0.0.0.0"\nport = 8700\n\n[backend]\nkind = "python"\n')
@@ -268,7 +271,7 @@ class Cell:
 
     def telemetry(self, on: bool) -> None:
         """counterpart.json with or without the sampling period, as an install with telemetry on or off writes it."""
-        cfg = {"exchange": EXCHANGE, **({"telemetry_s": 30} if on else {})}
+        cfg = {"exchange": EXCHANGE, "proxy": ANOTHERS_PROXY, **({"telemetry_s": 30} if on else {})}
         self.put(f"{NH}/counterpart.json", json.dumps(cfg, sort_keys=True), "600")
 
     # ---- one case ------------------------------------------------------------------------------------------------
