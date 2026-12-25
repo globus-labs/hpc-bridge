@@ -320,8 +320,6 @@ class UepContract(Protocol):
     @property
     def template_notes(self) -> tuple[str, ...]: ...
     @property
-    def fresh_ueps(self) -> bool: ...
-    @property
     def asks_block_memory(self) -> bool: ...
     @property
     def unread_for_login(self) -> bool: ...
@@ -396,11 +394,6 @@ class _UepView:
     @property
     def template_notes(self) -> tuple[str, ...]:
         return tuple(self._get("template_notes") or ())
-
-    @property
-    def fresh_ueps(self) -> bool:
-        """Its template gives each block request its own compute user endpoint, which exits when idle."""
-        return self._get("fresh_ueps", False) is True
 
     @property
     def asks_block_memory(self) -> bool:

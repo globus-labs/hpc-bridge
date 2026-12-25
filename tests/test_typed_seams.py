@@ -143,13 +143,12 @@ def test_the_uep_and_ssh_views_default_what_a_facility_leaves_out():
         assert isinstance(uep, UepContract) and isinstance(ssh, SshGateway)
         cfg = {"compute": True}
         assert uep.dispatch_uec(cfg) is cfg and uep.sanitize_uec(cfg) is cfg and not uep.dispatches
-        assert (uep.fresh_ueps, uep.block_size, uep.takes_size_key, uep.load_template, uep.adopt_endpoint,
+        assert (uep.asks_block_memory, uep.block_size, uep.takes_size_key, uep.load_template, uep.adopt_endpoint,
                 dict(uep.key_map), dict(uep.user_opts)) == (False, None, None, None, None, {}, {})
         assert (ssh.target, ssh.login_exec, ssh.teardown, ssh.bootstrap, ssh.worker_init_note) == (
             None, None, None, None, "")
     local = uep_of(LocalFacility(cli=None))
     assert local.keeps_block_warm is not None and local.keeps_block_warm(Profile(mode="interactive")) is True
-    assert uep_of(SimpleNamespace(fresh_ueps="yes")).fresh_ueps is False   # only True is True
 
 
 def test_the_scheduler_adapter_keeps_every_readers_default():
