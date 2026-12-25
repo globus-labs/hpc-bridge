@@ -1792,11 +1792,20 @@ class Ledger:
         r = self._con.execute("select * from itask where task_id = ?", (task_id,)).fetchone()
         return None if r is None else dict(r)
 
-    def itasks_of(self, tickets: Iterable[str]) -> list[dict[str, Any]]:
-        """The commands a node took as `tickets`."""
-        t = list(tickets)
-        return [dict(r) for r in self._con.execute(
-            f"select * from itask where ticket in ({','.join('?' * len(t))}) order by sent_at", t)]
+    def itasks_of(self, tickets: Iterable[str], *, rows: Iterable[str]) -> list[dict[str, Any]]:
+        """The commands one node took as `tickets`. Every node numbers its own from 1, so `rows` says which node: the
+        ids of all the job rows that have counted its block."""
+        t, r = list(tickets), list(rows)
+        if not t or not r:
+            return []
+        return [dict(i) for i in self._con.execute(
+            f"select * from itask where ticket in ({','.join('?' * len(t))}) "
+            f"and block_row in ({','.join('?' * len(r))}) order by sent_at", [*t, *r])]
+
+    def drop_itask(self, task_id: str) -> None:
+        """Off the record: its own call answered for the command, so nobody has its id."""
+        with self._tx() as c:
+            c.execute("delete from itask where task_id = ?", (task_id,))
 
     # -- billed blocks a server asked for (a later server names, reuses or releases them: hpc_bridge.earlier) -------
     def record_block(self, endpoint_id: str, request: str, *, facility: str | None, entry: str | None, mep: bool,

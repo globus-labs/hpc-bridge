@@ -1516,6 +1516,66 @@ async def test_a_later_server_s_stop_releases_the_block_it_never_took(w):
     assert w.sched.job(native)["state"] not in ("PENDING", "RUNNING")
 
 
+async def _long(w, tmp_path, **said):
+    """A command that makes the file `began`, and runs until the test makes the file `go`."""
+    return await commands._run_shell(
+        w.app, f"touch {tmp_path}/began; until [ -e {tmp_path}/go ]; do sleep 0.05; done; echo late", agent_call=True,
+        **said)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("taken_over", [False, True])
+async def test_a_later_server_s_stop_names_only_the_commands_of_its_own_block(w, tmp_path, taken_over):
+    """Each node numbers its commands from 1, so another block's record, long over, has the same number. A block that
+    a later server took over has a row of its own there, and its commands are on the first one's."""
+    await _up(w)
+    native = _row(w)["native_id"]
+    out = await _long(w, tmp_path, sync_wait=0.2)
+    led = ledger_of(w.app)
+    ticket = led.itask(out.globus_task_id)["ticket"]
+    for other, eid in (("of-an-older-block", EID), ("of-another-facility", "ep-elsewhere")):
+        led.record_itask(other, endpoint_id=eid, shape="compute", session_id="default", result_key="k",
+                         state_dir="/scratch", handle=None, block_row=f"job-{other}", ticket=ticket)
+    w2 = _later(w)
+    if taken_over:
+        await _taken_over(w2, native)
+        w2 = _later(w2)
+    st = await stopping._stop_endpoint(w2.app)
+    assert (st.status, st.block_job_id, st.spend_stopped, _cancels(w2)) == ("up", native, False, []), st
+    assert out.globus_task_id in st.notice and "of-a" not in st.notice, st
+    (tmp_path / "go").touch()
+    for _ in range(100):
+        if (await commands._poll_task(w2.app, out.globus_task_id, wait=0.3)).phase != "running":
+            break
+    st = await stopping._stop_endpoint(w2.app)
+    assert (st.status, st.spend_stopped, len(_cancels(w2))) == ("down", True, 1), st
+
+
+@pytest.mark.slow
+async def test_a_command_whose_server_ended_inside_its_call_is_named_by_a_later_stop(w, tmp_path):
+    """No answer had given it a `poll_task` id yet. It is on the record from the send on, until its call answers."""
+    await _up(w)
+    native = _row(w)["native_id"]
+    call = asyncio.create_task(_long(w, tmp_path, sync_wait=60))
+    while not (tmp_path / "began").exists():
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(1.0)   # its node's answer, with its number there, is in
+    w2 = _later(w)
+    st = await stopping._stop_endpoint(w2.app)
+    assert (st.status, st.block_job_id, st.spend_stopped, _cancels(w2)) == ("up", native, False, []), st
+    [task] = re.findall(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", st.notice)
+    assert (await commands._poll_task(w2.app, task, wait=0.1)).phase == "running"
+    (tmp_path / "go").touch()
+    for _ in range(100):
+        got = await commands._poll_task(w2.app, task, wait=0.3)
+        if got.phase != "running":
+            break
+    assert (got.phase, got.exit_code, got.stdout.strip()) == ("complete", 0, "late"), got
+    await call
+    st = await stopping._stop_endpoint(w2.app)
+    assert (st.status, st.spend_stopped, len(_cancels(w2))) == ("down", True, 1), st
+
+
 @pytest.mark.slow
 async def test_a_record_whose_job_is_gone_is_closed_and_a_yes_starts_a_new_job(w):
     await _up(w)

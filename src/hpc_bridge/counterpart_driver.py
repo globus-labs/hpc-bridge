@@ -184,10 +184,15 @@ def origin_of(j: Mapping[str, Any]) -> str:
     return name if sched_channel.JOB_ID.match(name) else str(j["id"])
 
 
+def rows_of(led: Ledger, origin: str) -> list[dict[str, Any]]:
+    """Every row of the ledger that has counted the node job submitted for the row `origin`, oldest first. A server that
+    takes a block over counts it on a row of its own, and ends the earlier one (`Drivers.adopt`)."""
+    return [j for j in led.jobs() if is_node_job(j) and origin_of(j) == origin]
+
+
 def row_of(led: Ledger, origin: str) -> dict[str, Any] | None:
-    """The ledger's row that counts the node job submitted for the row `origin`. A server that takes a block over counts
-    it on a row of its own, and ends the earlier one (`Drivers.adopt`)."""
-    rows = [j for j in led.jobs() if is_node_job(j) and origin_of(j) == origin]
+    """The one of `rows_of` that counts the job now."""
+    rows = rows_of(led, origin)
     return next((j for j in rows if j["state"] in JOB_LIVE), rows[-1] if rows else None)
 
 
@@ -1398,8 +1403,10 @@ async def still_running(app: AppCtx, rows: Iterable[Mapping[str, Any]]) -> list[
     does not answer names none."""
     found: list[tuple[str, str]] = []
     for j in rows:
-        tickets = await running_on(app, j) or []
-        found += [(str(t["task_id"]), str(j.get("native_id"))) for t in ledger_of(app).itasks_of(tickets)]
+        if tickets := await running_on(app, j):
+            led = ledger_of(app)
+            block = [str(r["id"]) for r in rows_of(led, origin_of(j))]   # each server recorded them on its own row
+            found += [(str(t["task_id"]), str(j.get("native_id"))) for t in led.itasks_of(tickets, rows=block)]
     return found
 
 
