@@ -588,8 +588,9 @@ class SessionBlock:
     def _note_read(self, app: AppCtx, ended: list[RowRef], known: Mapping[str, str], listed: bool,
                    found: Recovered) -> None:
         """Which of the `ended` rows a read of the service had nothing for: those with an id on the record that is among
-        the `known` it asked for, the others where the task groups were `listed`. A row it answered for is settled from
-        that answer, at the next read if the ledger is busy at this one."""
+        the `known` it asked for, the others where the task groups were `listed` and every task there has answered (one
+        still pending names no row: it may be any of theirs). A row it answered for is settled from that answer, at the
+        next read if the ledger is busy at this one."""
         led = ledger_session.ledger_of(app)
         named = {(rep.index, rep.attempt) for _tid, answer in found.strays for rep in answer.reports}
         for row in ended:
@@ -597,7 +598,7 @@ class SessionBlock:
             if tid:
                 nothing = tid in known and known[tid] not in found.answers
             else:
-                nothing = listed and (row.idx, row.attempt) not in named
+                nothing = listed and found.complete and (row.idx, row.attempt) not in named
             if nothing and row in self.unread:
                 self.unread[row].read = True
 

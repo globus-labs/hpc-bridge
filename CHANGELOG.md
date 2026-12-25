@@ -327,8 +327,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A row whose result can only be read at the service is not lost to the end of its block before that read** (SSH
   route): a row a gone server sent, one presumed lost, or one whose result channel failed. It was settled `lost`, or
   run again, as soon as the scheduler said its block had ended, also where its task had finished and the last read of it
-  had failed or was older. It now waits for a read of its result made after that word, for at most two minutes. The
-  block is marked as gone at once, as before. A row whose result comes back here while the scheduler is asked is `done`.
+  had failed or was older. It now waits for a read of its result made after that word, for at most two minutes. Where
+  the record does not name the row's task, that read counts once every task in the batch's task groups has answered.
+  The block is marked as gone at once, as before. A row whose result comes back here while the scheduler is asked is
+  `done`.
   - A batch with rows left to send is paused at once, as before. One with none is not: it stays as it was, `status`
     says that its last results are being looked for, and a yes starts no block. It then ends, or is paused if a row
     goes back to its backlog.

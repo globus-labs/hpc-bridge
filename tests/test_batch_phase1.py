@@ -1915,6 +1915,10 @@ async def test_a_result_that_came_after_the_last_read_is_not_lost_to_the_schedul
     await later(5)
     assert app.ledger.counts(bid)["presumed_lost"] == 2
     await later(10)
+    if not ids:                                                           # the task still out may be either row's
+        assert [r["state"] for r in app.ledger.tasks(bid)] == ["done", "presumed_lost"]
+        runner.rest[tids[1]] = ("failed", "the task ended with no output")
+        await later(10)
     assert [r["state"] for r in app.ledger.tasks(bid)] == ["done", "lost"]
 
 
@@ -2186,6 +2190,40 @@ async def test_a_stop_is_not_down_while_a_task_the_record_does_not_name_waits_fo
     st = await server._stop_endpoint(app2)
     assert st.status == "draining" and st.spend_stopped is not True and sent, st
     assert bid in st.notice, st
+
+
+@pytest.mark.parametrize("end", ["its task answered", "two minutes"])
+async def test_rows_known_by_their_group_alone_wait_for_every_task_there_to_answer(monkeypatch, end):
+    """The record names no task of two rows whose block ended. The service lists two in their group and has an answer
+    for one: the other may be either row's and still run. The rows wait and a stop names them, until it has answered
+    too, or for READ_WAIT_S."""
+    from hpc_bridge import live_work, server, work_queue
+
+    _login_through(monkeypatch, _login_fake([], sacct="CANCELLED"))
+    clock = [time.time()]
+    batch_clock(monkeypatch, lambda: clock[0])
+    app, _rt, first = await _batch_app(workers=3)
+    bid = (await _start(app, n=2)).batch_id
+    await work_queue.tick(app, bid)                                     # their group is on the record now
+    app.ledger._con.execute("update task set task_id = null where batch_id = ?", (bid,))
+    app2, _rt2, runner2 = await _restart(app)
+    tids = [f.task_id for f in first.futures]
+    runner2.rest[tids[0]] = ("failed", "the task ended with no output")
+    clock[0] += 60
+    await server._status(app2, bid)
+    for _ in range(2):
+        clock[0] += 15
+        await work_queue.tick(app2, bid)
+        assert [r["state"] for r in app2.ledger.tasks(bid)] == ["in_flight"] * 2
+        assert bid in (live_work.unknown_note(app2) or "")
+    if end == "its task answered":
+        runner2.rest[tids[1]] = ("failed", "the task ended with no output")
+        clock[0] += 15
+    else:
+        clock[0] += session_block.READ_WAIT_S - 30
+    await work_queue.tick(app2, bid)
+    assert [r["state"] for r in app2.ledger.tasks(bid)] == ["lost"] * 2
+    assert app2.ledger.batch(bid)["state"] == "done" and live_work.unknown_note(app2) is None
 
 
 @pytest.mark.parametrize("n", [2, 4])
