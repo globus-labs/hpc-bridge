@@ -617,6 +617,51 @@ async def test_nothing_is_submitted_after_an_end_that_came_while_it_was_made_rea
     assert not pbs.exchange.boxes, "the mailbox no job was given is left open"
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("ends", ["stop", "teardown"])
+@pytest.mark.parametrize("held", ["the install", "the submit"])
+async def test_an_end_covers_the_block_that_a_cut_call_had_let_go_of(pbs, monkeypatch, ends, held):
+    """The call that changed the terms was cut before it ended the block it left, which was still on its way to its
+    job. The end waits for a submit that is out, as it does for the session's own block, and says `down` once its job
+    is gone; no job comes after it."""
+    _deletes(pbs)
+    there, gate = asyncio.Event(), asyncio.Event()
+    where, name = {"the install": (stewards, "make_ready"), "the submit": (sched_jobs, "_submit_script")}[held]
+    real = getattr(where, name)
+
+    async def waits(*a, **kw):
+        if not there.is_set():
+            there.set()
+            await gate.wait()
+        return await real(*a, **kw)
+
+    async def cut(app):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(where, name, waits)
+    yes = asyncio.create_task(_yes(pbs))
+    await there.wait()
+    yes.cancel()
+    await asyncio.wait({yes})
+    with monkeypatch.context() as m:
+        m.setattr(counterpart_driver, "end_switched", cut)
+        with pytest.raises(asyncio.CancelledError):
+            await bring_up._ensure_endpoint_up(pbs.app, walltime="00:30:00")
+    assert _row(pbs)["state"] == "reserved" and not _submits(pbs)
+    end = asyncio.create_task({"stop": stopping._stop_endpoint, "teardown": stopping._teardown_endpoint}[ends](pbs.app))
+    await asyncio.sleep(0.5)
+    gate.set()
+    st = await end
+    sent = int(held == "the submit")
+    row = _row(pbs)
+    # (two cancels: the submit's own, which found the end asked for on its row, and the end's)
+    assert (st.status, row["state"] in JOB_LIVE, len(_submits(pbs)), len(_cancels(pbs))) == (
+        "down", False, sent, 2 * sent), (st, row)
+    assert not [j for j in pbs.sched.jobs().values() if j["state"] in ("PENDING", "RUNNING")], row
+    await asyncio.sleep(0.5)
+    assert len(_submits(pbs)) == sent and (sent or not pbs.exchange.boxes), row
+
+
 # ---- while it is cold --------------------------------------------------------------------------------------------
 
 @pytest.mark.slow

@@ -1368,13 +1368,13 @@ class Standing(NamedTuple):
     others: list[dict[str, Any]]   # another live session's: its own stop ends it
 
 
-def standing(app: AppCtx, eid: str, driver: BlockDriver | None = None) -> Standing:
-    """`driver`: this session's block, whose row counts from the yes on, before its job has a mailbox."""
+def standing(app: AppCtx, eid: str, drivers: Iterable[BlockDriver | None] = ()) -> Standing:
+    """`drivers`: this session's blocks, whose rows count from the yes on, before their jobs have a mailbox."""
     led = ledger_if_any(app)
     got = Standing([], [])
-    own = driver.row if isinstance(driver, NodeBlock) else None
+    own = {d.row for d in drivers if isinstance(d, NodeBlock)}
     for j in led.jobs(states=JOB_LIVE) if led is not None else ():
-        e = led.envelope(j["envelope_id"]) if led is not None and (is_node_job(j) or j["id"] == own) else None
+        e = led.envelope(j["envelope_id"]) if led is not None and (is_node_job(j) or j["id"] in own) else None
         if e is None or (j.get("endpoint_id") or e.get("endpoint_id")) != eid:
             continue
         theirs = e.get("approved_by") != app.session_token and governance._owner_alive(app, e)
@@ -1430,13 +1430,13 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     and that no such job is listed, does not say that none can come. Never under app.lock."""
     led = ledger_of(app)
     ours = {j["id"] for j in rows}
+    blocks = [d for d in drivers if isinstance(d, NodeBlock)]
     for j in rows:
         led.update_job(j["id"], cancel_requested=1)
-    for d in drivers:
-        if isinstance(d, NodeBlock):
-            d.let_go()
-            if d.row in ours and d._task is not None and not d._task.done():
-                await asyncio.wait({d._task}, timeout=within_s)
+    for d in blocks:
+        d.let_go()
+    if out := {d._task for d in blocks if d.row in ours and d._task is not None and not d._task.done()}:
+        await asyncio.wait(out, timeout=within_s)
 
     def left() -> list[dict[str, Any]]:
         return [j for j in (led.job(i) for i in sorted(ours)) if j is not None and j["state"] in JOB_LIVE]
@@ -1458,8 +1458,8 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     said: sched_channel.Cancelled | None = None
     if ids or names:
         said = await sched_channel._scancel(app, ids, names=names, listing=True)
-        for d in drivers:
-            if isinstance(d, NodeBlock) and d.row in ours and (said.maybe_sent or (
+        for d in blocks:
+            if d.row in ours and (said.maybe_sent or (
                     said.error is None and d._row().get("native_id") not in said.failed)):
                 d.cancel_sent = True
         if said.unrun is not None or said.error is not None:

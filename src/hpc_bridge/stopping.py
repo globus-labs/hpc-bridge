@@ -1051,7 +1051,8 @@ async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> Endpoin
     of these jobs alone: `down` once the scheduler lists none of them. None: there is none on this endpoint."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     driver = rt.block.driver if rt is not None else None
-    rows = counterpart_driver.standing(app, eid, driver).ours
+    drivers = [driver, *app.leaving]   # (one let go of may still be on its way to its job)
+    rows = counterpart_driver.standing(app, eid, drivers).ours
     if driver is None and not rows:
         return None
     if out := await counterpart_driver.still_running(app, rows):   # (this server's own refused the stop before this)
@@ -1067,8 +1068,8 @@ async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> Endpoin
     asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
     with counterpart_driver.ending(app, driver):   # (nothing is waited for between that look and the driver's let_go)
         freed = await counterpart_driver.release(
-            app, rows, [driver], within_s=min(counterpart_driver.RELEASE_S,
-                                              max(1.0, call_deadline - time.monotonic() - _NODE_JOB_RESERVE_S)))
+            app, rows, drivers, within_s=min(counterpart_driver.RELEASE_S,
+                                             max(1.0, call_deadline - time.monotonic() - _NODE_JOB_RESERVE_S)))
         natives = _native_ids(app, freed)
         late = counterpart_driver.reached_late(app, driver) if natives or freed.left else ""
         detail = f"released {' '.join(natives) or 'none'}"
@@ -1132,12 +1133,13 @@ async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str) -> EndpointStatus
     with sched_channel.bound_call(app, facility=fac, endpoint=eid, given=True):
         rt = app.shapes.get(DEFAULT_SHAPE)
         driver = rt.block.driver if rt is not None else None
-        rows = [*(at := counterpart_driver.standing(app, eid, driver)).ours, *at.others]
+        drivers = [driver, *app.leaving]
+        rows = [*(at := counterpart_driver.standing(app, eid, drivers)).ours, *at.others]
         if driver is None and not rows:
             return None
         asked = app.blocks_asked
         with counterpart_driver.ending(app, driver):
-            freed = await counterpart_driver.release(app, rows, [driver])
+            freed = await counterpart_driver.release(app, rows, drivers)
             earlier.end_rows(app, eid, freed.ended, "teardown")
     if freed.left:   # the block stays as it was: the next call asks for its end again
         check, cancel = sched_jobs.by_hand(freed.left[0], scheduler_of(app))
