@@ -560,12 +560,16 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
             warmth.DRIVERS.reset(driving)
             if not rt.spend_confirmed:   # what the yes confirmed is not what the block would be: asked again
                 unstart_clock(rt, app, reserved or rt.block.reservation)
-        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend, agent=agent)
+        answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
         uec, read_login = dict(rt.user_endpoint_config), app.login_channel.reader(app)
     ended = await counterpart_driver.end_switched(app) if warmth.WATCH.get() is None else ""
     if isinstance(answer, EndpointStatus):
+        if answer.status == "needs_confirmation" and answer.block is not None:
+            # what the yes adds to this conversation's budget, read once the previous block's bill was (`ended`)
+            answer.envelope, budget = governance.budget_words(app, uec, agent.consent)
+            answer.notice = f"{answer.notice or ''}{budget}"
         # the spend question, off the lock: when Slurm estimates a block on these terms would start (free, capped,
         # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH) —
         # never from a wait's look, which reads nothing on the scheduler (warmth.WATCH)
@@ -837,10 +841,11 @@ class _Pending(NamedTuple):
 
 
 def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionResult, applied: _Applied, *,
-                  confirm_spend: bool, agent: Agent) -> EndpointStatus | _Pending:
+                  confirm_spend: bool) -> EndpointStatus | _Pending:
     """The answer to the block's state after `warmth._provision` (`state`): the spend or account floor's question
-    (nothing started by this call), a still-cold block's verdict that ends the polling (`_cold_verdict`), or — up, or
-    still provisioning — the answer as it stands (`_Pending`). Callers hold app.lock."""
+    (nothing started by this call; the caller adds what a yes does to the budget, off the lock), a still-cold block's
+    verdict that ends the polling (`_cold_verdict`), or — up, or still provisioning — the answer as it stands
+    (`_Pending`). Callers hold app.lock."""
     if state == "needs_confirmation" and rt.earlier_unread:   # read off the lock, then decided again (the caller)
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               partition=applied.partition, account=applied.account,
@@ -850,9 +855,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
         rt.question_size = size_key(app, rt.user_endpoint_config)  # the size this question names
         # what an earlier server left billing here, first: this question names it, and a yes after it is informed
         lead = earlier.spend_lead(app, rt, yes=confirm_spend)
-        # …and what the yes adds to this conversation's budget, once the row of a block just found gone says so
-        spend_view.write_clocks(app)
-        envelope, budget = governance.budget_words(app, rt.user_endpoint_config, agent.consent)
+        spend_view.write_clocks(app)   # (the row of a block just found gone says so, before the budget is read)
         return EndpointStatus(
             status="needs_confirmation",
             block_state="provisioning" if rt.reap.kicked else "cold",
@@ -860,8 +863,7 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
             partition=applied.partition,
             account=applied.account,
             block=terms,
-            envelope=envelope,
-            notice=lead + _needs_confirmation_notice(app, rt, terms, budget=budget),
+            notice=lead + _needs_confirmation_notice(app, rt, terms, budget=""),
         )
     if state == "needs_account":  # the account floor (account_required facility, no account) — nothing was started
         terms = block_terms(app, rt, named=applied.named)

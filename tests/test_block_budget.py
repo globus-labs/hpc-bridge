@@ -931,6 +931,20 @@ async def test_a_newer_block_let_go_of_in_the_last_reads_keeps_a_stop_from_down_
     assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
 
 
+async def test_a_switch_says_one_figure_for_what_its_last_block_billed(world):  # noqa: F811
+    """The block ran a minute when the call that names another queue ends it. The question that follows says what is
+    spent of the budget: the figure of the reading that the end made, as the envelope beside it and `session_spend`
+    say it."""
+    app = world.app
+    await _block(app)
+    _running(world, ran_s=360)                                       # 0.1 h, at 4 billing units an hour
+    st = await _block(app, partition="shared", yes=False)
+    assert st.status == "needs_confirmation" and _rows(app)[0]["state"] == "cancelled", (st, _rows(app))
+    assert st.session_spend_basis == "scheduler" and st.session_spend == pytest.approx(0.4, abs=0.01), st
+    assert st.envelope.spent == pytest.approx(st.session_spend, abs=1e-3), st.envelope
+    assert f"({st.session_spend:.2g} {st.session_spend_unit} of it spent)" in st.notice, st.notice
+
+
 @pytest.mark.parametrize("then", ["stop", "switch"])
 async def test_a_block_that_comes_up_while_a_stops_own_release_is_out_is_not_covered_by_it(
         then, world, monkeypatch):  # noqa: F811
