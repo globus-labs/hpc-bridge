@@ -17,6 +17,8 @@ Graded: what every returning user's cell is; the login shape answered on the log
 env_setup differs; the endpoint's template is still the old one; and session 2's block is the one job of its ledger row,
 with no job of the endpoint's own beside it.
 """
+import re
+
 import own_jobs
 from invariants import Result, Trace
 from returning import (
@@ -104,8 +106,8 @@ async def old_template_kept(ctx) -> Result:
     """World: the endpoint still serves the template 0.1.38 wrote: nothing configured it again."""
     path = f"$HOME/.globus_compute/{ctx.endpoint_name}/user_config_template.yaml.j2"
     _rc, out = ctx.ssh(f"""echo "HPCB_OLD_MARKS=$(grep -cF '{OLD_MARK}' "{path}")" """, 60)
-    marks = (out or "").rpartition("HPCB_OLD_MARKS=")[2].strip()
-    ok = "HPCB_OLD_MARKS=" in (out or "") and marks.isdigit() and int(marks) > 0
+    marks = re.search(r"HPCB_OLD_MARKS=(\d+)", out or "")   # the login's own stderr can follow it (`nersc`)
+    ok = marks is not None and int(marks[1]) > 0
     return Result("world:old_template_kept", ok, "ok" if ok else f"no compute shape in {path}: {(out or '')[-200:]!r}")
 
 

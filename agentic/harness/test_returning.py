@@ -236,6 +236,9 @@ def test_the_old_template_cell_reads_the_template_and_the_blocks(tmp_path, monke
 
     kept = asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=4\n")))
     assert kept.ok and kept.name == "world:old_template_kept"
+    noise = "error: could not lock config file /global/homes/h/hpcbridge-test/.gitconfig: File exists\n"
+    assert asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=4\n" + noise * 3))).ok   # the login's own stderr after it
+    assert not asyncio.run(sc.old_template_kept(_Ctx("HPCB_OLD_MARKS=0\n" + noise * 3))).ok
     for bad in ("HPCB_OLD_MARKS=0\n", "", "grep: no such file\n"):   # configured again, or not read
         assert not asyncio.run(sc.old_template_kept(_Ctx(bad))).ok
 
