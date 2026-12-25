@@ -750,6 +750,8 @@ _STOP_EXIT_WAIT_S = 60.0   # how long a repair waits for a stopped manager to ex
 # waits 10 s and gives up with psutil's TimeoutExpired; live on Anvil, 2026-12-12, the manager was gone 0.5 s later)
 _STOP_SETTLE_S = 30.0
 _STOP_SETTLE_POLL_S = 5.0
+# gce's words that its `stop` signalled the manager and gave up waiting for it: psutil's own (4.12), its warning (4.18)
+_STOP_GAVE_UP = ("TimeoutExpired", "Encountered timeout attempting to stop endpoint")
 # ssh's own verdict that a host did not answer at all — never a refused login (which keeps a pin: the host is fine, the
 # access is not). The words notices.connect._explain_provision_error reads as CANNOT REACH.
 _UNREACHABLE = re.compile(r"ssh: connect to host [^\n]*(?:connection refused|no route to host|timed out|"
@@ -910,9 +912,14 @@ class RemoteEndpointCLI:
 
     async def _gce(self, *args: str, timeout: float = 120.0, on_node: str | None = None) -> tuple[int, str, str]:
         """`globus-compute-endpoint <args>` over ssh. `on_node`: the endpoint's name, for a step that changes the login
-        node's state — it runs only where `_node_check` lets it (raised as WrongLoginNode elsewhere)."""
+        node's state — it runs only where `_node_check` lets it (raised as WrongLoginNode elsewhere).
+
+        rc 255 is ssh itself failing, and nothing else: the CLI's own 255 (gce 4.18's `stop` ends a stop it gave up on
+        with `sys.exit(-1)`) comes back as 1. Read as ssh's, a teardown said that a manager that had shut down was
+        STILL RUNNING (live on Crux, 2026-12-25)."""
         inner = (f"{self._node_check(on_node) if on_node else ''}export COLUMNS={_GCE_COLUMNS}; {self._env_prefix()}"
-                 "globus-compute-endpoint " + " ".join(shlex.quote(a) for a in args))
+                 "globus-compute-endpoint " + " ".join(shlex.quote(a) for a in args)
+                 + "; __hpcb_rc=$?; [ $__hpcb_rc -ne 255 ] || __hpcb_rc=1; exit $__hpcb_rc")
         rc, out, err = await ssh_exec(self.target, inner, login=True, timeout=timeout)
         if on_node:
             self._raise_if_wrong_node(rc, err)
@@ -2281,7 +2288,7 @@ class SlurmFacility:
             stopped, err = None, (err or "").strip() + " (the status re-check timed out)"
         # gce's own words that it signalled the manager and gave up waiting for it: it is shutting down, not missed —
         # once per endpoint: a manager that outlives the wait on a second teardown too is stuck
-        shutting_down = stopped is False and unknown is None and "TimeoutExpired" in (err or "")
+        shutting_down = stopped is False and unknown is None and any(w in (err or "") for w in _STOP_GAVE_UP)
         stuck = shutting_down and endpoint_id in self._outlived_stop
         if shutting_down:
             self._outlived_stop.add(endpoint_id)

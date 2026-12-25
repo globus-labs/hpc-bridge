@@ -411,6 +411,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A change of partition, account or size on a facility endpoint that is confirmed and then rejected in the same call**
   says that the old block still bills, and names its job where it is known.
 - **The `driving-hpc` skill and `poll_task` say that the login node runs two commands at a time.** They said one.
+- **A teardown no longer says that a stopped endpoint is still running.** Globus Compute's `stop` can exit with 255, as
+  ssh does when it cannot connect, and hpc-bridge read it as that: it answered TEARDOWN FAILED, "the login-node manager
+  is STILL RUNNING", and removed nothing (live on Crux). It now reads the endpoint's state again after such a stop, and
+  finishes, or says that it is still shutting down.
 - **`run_batch` no longer answers `refused` once its rows are recorded.** Where another hpc-bridge process held the
   ledger for more than 10 s just after the batch was recorded, the answer said that nothing was recorded and gave no
   `batch_id`, though the rows were there to run: a caller that called again ran each row twice. The answer now always

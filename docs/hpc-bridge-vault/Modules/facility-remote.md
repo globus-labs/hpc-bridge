@@ -220,7 +220,10 @@ so the seeded-credentials flag survives connect rebuilding the facility object. 
 key from the remote op's own result (`stop` → `(rc, stderr)`, `wipe_storage_db` → bool); `ssh_kept` is the command
 that closes the shared connection, which the teardown leaves open (above). An rc 255
 from the first op (ssh itself failed: no connection, or a one-time-code facility whose master expired) aborts the
-rest with `ssh_failed`; the `LoginNodeStore` record survives unless the delete happened. The tool (`stopping._finish_teardown`)
+rest with `ssh_failed`; the `LoginNodeStore` record survives unless the delete happened. 255 is only ever ssh's:
+`_gce` returns the CLI's own 255 as 1, since gce 4.18's `stop` ends with `sys.exit(-1)` when the manager exits as it is
+signalled, or later than its 10 s (live on Crux, 2026-12-25: a stopped manager was said to be STILL RUNNING). Such a
+stop goes to the re-check of `list` (`_stop_settled`), as any other that did not exit 0. The tool (`stopping._finish_teardown`)
 answers `up` + "TEARDOWN FAILED …" for `ssh_failed`/not-stopped/raised, keeps the endpoint bound so a retry can
 finish, and arms the one-time-code handoff when the denial offers a second factor. The teardown gate no longer
 depends on the curated `auth_method`: with no master open it probes once (`_probe_login_node`, BatchMode `true`) —
