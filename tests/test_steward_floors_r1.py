@@ -18,8 +18,9 @@
   allocation: a steward there only where the facility home's venv is known ready — this process's lay-down said so, or
   the ledger does (`steward_home`, for this build) — else `small_install`, and that block sends a check-only lay-down,
   so a session of small blocks alone reaches ready once the home is built.
-- Round 5: a server restarted with the stewards flag flipped is honest, not seamless — it names the earlier open block,
-  asks before a new one and does not take it over (the block memory differs); rounds 3–4's block memory pin is gone.
+- Round 5: on a facility endpoint, a server restarted with the stewards flag flipped is honest, not seamless — it names
+  the earlier open block, asks before a new one and does not take it over (the block memory differs); rounds 3–4's block
+  memory pin is gone. (A personal block is a job of its own: the restarted server takes it over.)
 """
 from __future__ import annotations
 
@@ -488,7 +489,7 @@ async def test_a_small_facility_blocks_placement_says_small_install(monkeypatch)
     uec = {**warmth._seed_uec(app, "compute"), "account": "abc"}          # the entry's default: one core on `shared`
     assert uec.get("cores_per_node") == 1 and uec.get("partition") == "shared", uec
     assert stewards.block_footprint(app, uec) is True                     # 1896 MB: a block's floor met
-    got = await stewards._prepare_facility_block(app, uec, 900.0)
+    got = await stewards.prepare_block(app, "compute", uec, confirm_spend=True, changes=True)
     assert got is not None and got.placement == stewards.Placement(None, "small_install"), got
 
 
@@ -570,96 +571,48 @@ async def test_a_facility_restart_with_the_flag_flipped_names_the_earlier_block_
         assert box is None                                                # stewards off: nothing placed
 
 
-async def _delta_personal(monkeypatch, real, *, job: str, earlier_dead: bool):
-    """A server on Delta's personal route (SSH): the restart world of tests.test_restart_block_record (its endpoint
-    reused over the web, its login channel and scheduler scripted), with Delta's real Slurm facility `real` deciding
-    the block's size, its block memory (bound by the flag the server started with) and the wire — so its user
-    endpoint's identity (`earlier.wire_hash`) is the real one. Every `real` is built before the first server: the
-    world's `_server` points the binding at its own facility."""
-    from tests.test_restart_block_record import _server, _Slurm
-
-    class _DeltaWorld(_Slurm):
-        def __init__(self) -> None:
-            super().__init__()
-            self.profile = real.profile
-            self.takes_resources = True
-
-        @property
-        def block_memory(self):
-            return real.block_memory
-
-        @block_memory.setter
-        def block_memory(self, on):
-            real.block_memory = on
-
-        @property
-        def partitions(self):
-            return real.partitions
-
-        def block_size(self, uec):
-            return real.block_size(uec)
-
-        def dispatch_uec(self, uec):
-            return real.dispatch_uec(uec)
-
-    app = _server(monkeypatch, _DeltaWorld(), job=job, earlier_dead=earlier_dead)
-    app.stewards = bool(real.block_memory)
-    return app
-
-
 @STARTS
 @FLIPS
-async def test_an_ssh_restart_with_the_flag_flipped_names_the_earlier_block_and_asks(monkeypatch, first, second, start):
-    """Delta's personal route: (a), (b) and (c) as on the facility route. The earlier block runs on as job 40; the
-    restarted server never reuses it (its config is another: `--mem=2000M` added or gone), names it, and asks; the yes
-    then starts job 41 with this server's memory on the wire, in the terms and in the steward's placement."""
-    from hpc_bridge import earlier, terms
-    from hpc_bridge.ledger import Ledger
+async def test_an_ssh_restart_with_the_flag_flipped_takes_the_earlier_block_over(monkeypatch, tmp_path, first, second,
+                                                                                start):
+    """Delta's personal route: a block is a job of its own, which no config identifies, and the 2000 MB cost nothing. So
+    the restarted server names the earlier job as on the terms asked for, and the yes takes it over: no second block.
+    Its own next block's script holds this server's memory."""
+    from hpc_bridge import warmth
+    from hpc_bridge.context import AppCtx
+    from hpc_bridge.facility.remote import SlurmFacility
+    from hpc_bridge.profile import Profile
     from hpc_bridge.server import _ensure_endpoint_up
-    from tests.support.sessions import _scripted_login
-    from tests.test_restart_block_record import EID, _answer, _connect, _listing
+    from tests.support.facility_world import _Meta
+    from tests.support.node_block import asks, came_up, ended, later, on_node, quick, submitted, up
 
-    kw = dict(partition="gpuA40x4", cores=1, gpus=1)
-    real1, real2 = (await _ssh_facility(monkeypatch, "delta", on=first)), (await _ssh_facility(monkeypatch, "delta", on=second))
-    s1 = await _delta_personal(monkeypatch, real1, job="40", earlier_dead=False)
-    await _connect(s1)
-    assert (await _ensure_endpoint_up(s1, confirm_spend=True, **kw)).status == "up"
-    uec1 = s1.shapes["compute"].user_endpoint_config
-    n = int(uec1["hpcb_block"])
-    wire1 = s1.facility.dispatch_uec(dict(uec1)).get("scheduler_options") or ""
-    assert ("--mem=2000M" in wire1) is first, wire1
-    [record] = Ledger.open().open_blocks(EID)
+    async def server(on):
+        real = await _ssh_facility(monkeypatch, "delta", on=on)
+        meta = _Meta("")
+        app = AppCtx(facility=stewards.bind_facility(SlurmFacility(real.profile, cli=None, client_factory=lambda: meta),
+                                                     on), profile=Profile())
+        app.state.endpoint_id, app.machine, app.stewards = "0b5c3b8e-0000-4000-8000-000000000001", "delta", on
+        return app
 
-    s2 = await _delta_personal(monkeypatch, real2, job="41", earlier_dead=True)
-    await _connect(s2, _listing(n=n))
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
-    asked = await _ensure_endpoint_up(s2, confirm_spend=start == "yes", **kw)
-    assert asked.status == "needs_confirmation", asked
-    assert "block job 40" in asked.notice and "Its terms differ" in asked.notice, asked.notice   # (a) named
-    assert "idle-releases" in asked.notice, asked.notice                  # it ends on its own
-    if start == "yes":                                                    # (b) asked first, nothing sent
-        assert "ask the user again" in asked.notice, asked.notice
-    assert s2.compute.canaries == 0 and [r["request"] for r in Ledger.open().open_blocks(EID)] == [record["request"]]
-    rt = s2.shapes["compute"]
-    assert earlier.reuse_for(s2, rt) is None                              # never taken over: another config
-    own = terms.block_size(s2, rt.user_endpoint_config)[0]
-    assert (resources.mem_mb(own.send_mem) if own.send_mem is not None else None) == (2000 if second else None), own
-    assert asked.block is not None and asked.block.memory_gb == own.memory_gb, (asked.block, own)   # (c) as quoted
+    quick(monkeypatch, tmp_path)
+    said = dict(partition="gpuA40x4", cores=1, gpus=1, account="abc-delta-gpu")
+    w = on_node(await server(first), tmp_path)
+    job = (await up(w, **said)).block_job_id
+    assert ("--mem=2000M" in asks(w)) is first, asks(w)
 
-    s2.compute._canary = _answer("41")
-    yes = await _ensure_endpoint_up(s2, confirm_spend=True, **kw)
-    assert yes.status == "up" and yes.block_job_id == "41", yes
-    uec2 = rt.user_endpoint_config
-    assert int(uec2["hpcb_block"]) != n and len(Ledger.open().open_blocks(EID)) == 2   # its own block, asked for
-    wire2 = s2.facility.dispatch_uec(dict(uec2)).get("scheduler_options") or ""
-    assert ("--mem=2000M" in wire2) is second, wire2                      # the wire: as quoted
-    assert [u for u in s2.built if u.get("compute")][-1] == s2.facility.dispatch_uec(dict(uec2))
-    box = Ledger.open().steward_box("block", f"{EID}/{uec2['hpcb_block']}")
-    if second:                                                            # placed by the config it sends: 2000 MB
-        assert stewards.block_footprint(s2, uec2) is True
-        assert box is not None and box["why_none"] != "small", box
-    else:
-        assert box is None                                                # stewards off: nothing placed
+    w2 = later(w, await server(second))
+    if start == "question":
+        asked = await _ensure_endpoint_up(w2.app, shape="compute", **said)
+        assert asked.status == "needs_confirmation" and job in asked.notice, asked
+        assert "a yes to them reuses it" in asked.notice, asked.notice
+    taken = await _ensure_endpoint_up(w2.app, shape="compute", confirm_spend=True, **said)
+    assert (taken.status, taken.block_job_id, len(submitted(w2))) == ("up", job, 1), taken
+    assert warmth._shape_runtime(w2.app, "compute").spend_confirmed
+
+    await ended(w2)
+    own = await came_up(w2, await _ensure_endpoint_up(w2.app, shape="compute", confirm_spend=True, **said))
+    assert own.status == "up" and own.block_job_id != job and len(submitted(w2)) == 2, own
+    assert ("--mem=2000M" in asks(w2)) is second, asks(w2)
 
 
 # ---- round 3, C2: Expanse `shared`'s whole node is priced ------------------------------------------------------------

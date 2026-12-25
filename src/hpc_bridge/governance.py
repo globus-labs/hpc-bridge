@@ -1421,7 +1421,7 @@ def spent_words(info: EnvelopeInfo, e: dict[str, Any], rows: list[dict[str, Any]
                 "scheduler reported")
     if info.spent_worst_case > 0:
         out += (f"; {fig(info.spent_worst_case)} {info.unit} of it is reservations charged their worst case at their "
-                "close (never read)")
+                "close (not read since their jobs may have started)")
     return out + ". "
 
 
@@ -2490,10 +2490,11 @@ def _block_refused(app: AppCtx, reason: str, notice: str) -> EndpointStatus:
                           notice=f"Refused: {notice} Nothing was started.")
 
 
-def _uncounted(app: AppCtx, shape: str, exc: LedgerError) -> EndpointStatus | None:
-    """A yes to a block that the ledger cannot count now. Where hpc-bridge submits the block's job itself (`serves`),
-    nothing is submitted, and a block that is up stays. Behind Globus Compute the block starts all the same (None): its
-    hours are the in-memory clock's."""
+def _uncounted(app: AppCtx, shape: str, uec: dict[str, Any], exc: LedgerError) -> EndpointStatus | None:
+    """A yes to a block on `uec` that the ledger cannot count now. Where hpc-bridge submits the block's job itself
+    (`serves`), nothing is submitted, and a block that is up stays: this session's, and one an earlier server left here,
+    which the user is asked about again. Behind Globus Compute the block starts all the same (None): its hours are the
+    in-memory clock's."""
     if not serves(app):
         return None
     why = f"The block's job was not submitted: {_cannot_count(exc)}. Nothing was started."
@@ -2502,6 +2503,9 @@ def _uncounted(app: AppCtx, shape: str, exc: LedgerError) -> EndpointStatus | No
         why += " The block confirmed before goes on as it is."
         return EndpointStatus(status="refused", reason="ledger_unreadable", block_state="cold",
                               endpoint_id=app.state.endpoint_id, notice=why)
+    if here := earlier.name_blocks(app, uec):
+        return EndpointStatus(status="needs_confirmation", reason="ledger_unreadable", block_state="cold",
+                              endpoint_id=app.state.endpoint_id, notice=f"{why} {here.rstrip()}")
     return EndpointStatus(status="down", reason="ledger_unreadable", block_state="cold",
                           endpoint_id=app.state.endpoint_id, notice=why)
 
@@ -2590,7 +2594,8 @@ async def block_admission(app: AppCtx, shape: str, *, partition: str | None, acc
         b = block_budget(app, uec, agent_id)
         general = _general_envelope(app, uec, agent_id)
     except LedgerError as exc:
-        return _block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped else _uncounted(app, shape, exc)
+        return (_block_refused(app, "envelope_ceiling", _ceiling_unheld(exc)) if capped
+                else _uncounted(app, shape, uec, exc))
     if b is None and general is not None:
         return EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
                               notice=(f"Envelope {general['id']} is open, and this block's cost cannot be bounded (its "
@@ -2695,7 +2700,7 @@ async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBud
                               notice=f"Envelope {e['id']} does not admit this block: {exc}. Nothing was started.{how}")
     except LedgerError as exc:   # it cannot be written now
         return (_block_refused(app, "envelope_ceiling", "HPC_BRIDGE_ENVELOPE_MAX is set, and the ledger that holds it "
-                               "cannot be written now.") if ceiling() is not None else _uncounted(app, shape, exc))
+                               "cannot be written now.") if ceiling() is not None else _uncounted(app, shape, uec, exc))
     app.block_reserved[shape] = rid   # handed to the block this confirmation stands for (bring_up._ensure_up_once)
     app.block_confirming.add(rid)
     return None

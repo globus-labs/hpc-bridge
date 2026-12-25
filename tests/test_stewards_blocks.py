@@ -1,21 +1,16 @@
-"""Stewards in SSH compute blocks (vault `Planned/Stewards.md`, step 4; `Modules/stewards.md`): the session's block —
-which `run_batch` rows ride — and SSH campaign pools, plus a facility pool's end through them (`mep_pool.MepPool`).
+"""Stewards in a facility endpoint's blocks (vault `Planned/Stewards.md`; `Modules/stewards.md`), below the server's
+own path (which tests/test_stewards_mep.py holds): the worker_init snippet and the batch shell it runs in, whom an
+`end()` goes to, and a facility pool's blocks, reads and end (`mep_pool.MepPool`).
 
 What is pinned (the design's §1, §7, §9 and the step's must-holds):
-- the worker_init snippet: its text, the facility templates' rules (A9's `snippet_problems`, ported here),
-  `snippet; <own>`, ids and a path only, a direct child;
+- the worker_init snippet: the facility templates' rules (A9's `snippet_problems`, ported here), `snippet; <own>`, no
+  value from outside ever in it;
 - the batch shell under bash, shaped as parsl's submit script: a SIGTERM to every process of the step (Slurm's cancel
   with proctrack/cgroup) lets the steward's `ending` out before the step's leftovers are killed, bounded by
   BLOCK_WAIT_S, with no wait on a normal end or for a steward that never registered (live on Anvil, 2026-12-14);
-- THE WARNING BOX: a block's config is byte for byte the same for the record's life — the wire hash is stable across a
-  restart with the flag on in the first server and off in the second, and the other way round;
-- flag off: the user endpoint's config and its wire hash are as without stewards, and no row is written;
-- the placement is prepared before the lock and the exchange is never called under it; an unused one's mailbox goes;
-- stop and teardown answers are identical to flag-off for the same scheduler listing; `end()` goes before the release,
-  and only after a drain;
-- a facility pool (`MepPool`) never makes a campaign `down` on silence or on `ending` alone; its `end()` waits for the drain;
-- A3 as a unit property: the steward is no worker and no task (the wire differs in worker_init only; no task more);
-- "no steward" stays first-class: a placement that answered none leaves the config as with the flag off.
+- `end()` goes to a record's current steward only, within its budget, and a silent one costs a stop nothing;
+- a facility pool never makes a campaign `down` on silence or on `ending` alone; its `end()` waits for the drain;
+- A3 as a unit property: the steward is no worker and no task (the wire differs in worker_init only).
 
 Nothing reaches a network, Globus or a real scheduler: the exchange is tests/swarm_world.py's FakeExchange.
 """
@@ -24,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -36,29 +30,24 @@ import pytest
 
 from hpc_bridge import (
     backends,
-    earlier,
     ledger_session,
-    live_work,
     login,
     mep_pool,
     node_install,
-    server,
     stewards,
-    warmth,
     work_queue,
 )
-from hpc_bridge.config import _parse_hhmmss
-from hpc_bridge.context import SentCheck
-from hpc_bridge.ledger import Ledger
+from hpc_bridge.context import AppCtx
+from hpc_bridge.ledger import EnvelopeError, Ledger
 from hpc_bridge.profile import Profile
-from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
+from tests.fakes import FakeFacility
 from tests.support import node_home
-from tests.support.sessions import _none, _scripted_login
+from tests.support.facility_pool import _open, _opened, facility_world
 from tests.swarm_world import FakeClock, FakeExchange, FakeSteward
-from tests.test_restart_block_record import EID, _connect, _listing, _server, _Slurm
 
 BASH = shutil.which("bash")
 MAILBOX = "0b5c3b8e-6a3e-4c55-9d0e-2f6d9a1c7e11"
+EID = "0b5c3b8e-0000-4000-8000-000000000001"   # the endpoint of a block's record
 TOKEN = "xchg-access-token-for-the-tests-0123456789abcdef"   # never in a config, a script or an answer
 
 
@@ -94,22 +83,6 @@ def test_the_ported_checker_still_catches_what_a9_caught():
 
 # ---- the snippet --------------------------------------------------------------------------------------------------
 
-def test_the_snippet_passes_the_templates_rules_and_names_ids_and_a_path_only():
-    s = stewards.snippet(MAILBOX, "blk-7", 3600)
-    assert snippet_problems(s) == []
-    assert s.endswith("& :") and "\n" not in s
-    for part in (f"--mailbox {MAILBOX}", "--record blk-7", "--walltime-s 3600", "--dir $__hpcb_sd", "--role steward",
-                 "$HOME/.hpc-bridge/counterpart", "jobs/$SLURM_JOB_ID$PBS_JOBID"):
-        assert part in s
-    assert "--payload" not in s and "--t0" not in s                 # a block has no payload of its own
-    for never in ("token", "credential", "proxy", "Bearer", "export "):
-        assert never not in s                                         # a path and ids, never a value; no proxy here
-    # the steward: ONE simple command before the last `&` (a direct child of the batch shell, so PDEATHSIG holds)
-    last = s.rsplit("; ", 1)[1]
-    assert last.endswith(" & :") and last.startswith("$__hpcb_nh/node-python $__hpcb_nh/counterpart.py ")
-    assert not any(t in last[:-4] for t in ("&&", "|", "(", ";"))
-
-
 def test_the_snippet_survives_its_concatenation_and_parses_under_bash():
     if BASH is None:
         pytest.skip("needs bash")
@@ -131,9 +104,11 @@ def test_a_bad_value_never_becomes_text(bad):
 
 @pytest.mark.parametrize("odd", [{"mailbox": "nope", "record": "blk-7"}, {"mailbox": MAILBOX, "record": "a b"}, "text",
                                  ["x"], None])
-def test_a_value_that_is_no_steward_key_adds_nothing_to_a_config(odd):
-    wire = {"compute": True, "walltime": "00:30:00", "worker_init": "module load y"}
-    assert stewards.into_wire(wire, odd, own_default=None) == wire            # dropped: no text from outside
+def test_a_value_that_is_no_steward_key_adds_nothing_to_a_config(tmp_path, odd):
+    wire = {"walltime": "00:30:00", "worker_init": "module load y"}
+    fac = facility_world(tmp_path).app.facility
+    assert stewards.into_facility_wire(fac, dict(wire), stewards.key_of(MAILBOX, "blk-7"), walltime=None) != wire
+    assert stewards.into_facility_wire(fac, dict(wire), odd, walltime=None) == wire   # dropped: no text from outside
 
 
 # ---- the parsl batch shell under bash ------------------------------------------------------------------------------
@@ -216,6 +191,7 @@ class _Block:
         nh = home / ".hpc-bridge" / "counterpart"
         node_home.program(nh / node_install.NODE_PYTHON, _STUB_STEWARD.replace("{send}", str(send_s)))
         (nh / "counterpart.py").write_text("# the node program\n")
+        (nh / stewards.LAID).touch()                                  # the home's lay-down landed: no wait for it
         worker = tmp / "worker.sh"
         worker.write_text(_STUB_WORKER)
         worker.chmod(0o755)
@@ -367,19 +343,7 @@ def test_a_normal_end_and_an_unregistered_steward_wait_for_nothing(block, monkey
     silent.reap()
 
 
-# ---- the server's world: the session's block --------------------------------------------------------------------------
-
-class _SlurmWire(_Slurm):
-    """The world's facility, with the steward key turned into worker_init text at the wire as SlurmFacility's own
-    dispatch_uec does (so the wire hash covers the snippet)."""
-
-    def dispatch_uec(self, uec: dict) -> dict:
-        steward = uec.get(stewards.KEY)
-        uec = {k: v for k, v in uec.items() if k != stewards.KEY}
-        if not uec.get("compute") or steward is None:
-            return uec
-        return stewards.into_wire({**uec, "walltime": uec.get("walltime", "00:30:00")}, steward, own_default="true")
-
+# ---- the stewards, and a server with them on -------------------------------------------------------------------------
 
 class _Steward(FakeSteward):
     """A block's steward as the exchange sees it: it answers `status` and `end()` (its own job's cancel)."""
@@ -397,35 +361,12 @@ class _Steward(FakeSteward):
         return super().act(action, args)
 
 
-def _on(monkeypatch, app, hub: FakeExchange, *, token: bool = True, locked: list | None = None) -> None:
-    """Stewards on for this server: the exchange is the world's, the node program installed, the credential written —
-    each recording whether app.lock was held when it was reached (`locked`)."""
+def _on(app, hub: FakeExchange) -> AppCtx:
+    """Stewards on for this server: the exchange is the world's, its credential good for the longest block."""
     app.stewards = True
     app.exchange = hub.view()
-    if token:
-        # (the fake facility's config names no walltime: a block's is then taken as 48 h, which a 48 h token
-        # does not cover with its hour to spare — `token_short`)
-        stewards.hand_token(app, TOKEN, time.time() + 96 * 3600)
-
-    async def installed(a, deadline):
-        if locked is not None:
-            locked.append(("install", a.lock.locked()))
-
-    async def written(a, tok, *, wait_s):
-        if locked is not None:
-            locked.append(("credential", a.lock.locked()))
-
-    monkeypatch.setattr(stewards, "_install", installed)
-    monkeypatch.setattr(stewards, "_credential", written)
-    monkeypatch.setattr(stewards, "block_footprint", lambda a, uec: True)
-    if locked is not None:
-        made = hub.new_mailbox
-
-        def new_mailbox(kind="swarm"):
-            locked.append(("mailbox", app.lock.locked()))
-            return made(kind)
-
-        hub.new_mailbox = new_mailbox
+    stewards.hand_token(app, TOKEN, time.time() + 96 * 3600)
+    return app
 
 
 @pytest.fixture
@@ -438,438 +379,124 @@ def no_login(monkeypatch):
     monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: None)
 
 
-async def _confirmed(monkeypatch, fac, *, on: bool, hub: FakeExchange, earlier_dead=False, listing="", **kw):
-    app = _server(monkeypatch, fac, earlier_dead=earlier_dead)
-    if on:
-        _on(monkeypatch, app, hub, **kw)
-    else:
-        app.stewards = False   # off, explicitly: the default is on (2026-12-16)
-    await _connect(app, listing)
-    st = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert st.status == "up", st
-    return app
+# ---- whom an `end()` goes to -------------------------------------------------------------------------------------------
+
+def _server(hub: FakeExchange) -> AppCtx:
+    return _on(AppCtx(facility=FakeFacility(), profile=Profile()), hub)
 
 
-def _uec(app) -> dict:
-    return app.shapes["compute"].user_endpoint_config
+def _boxed(app, hub: FakeExchange, ref: str, *, kind: str = "block", job: str = "900", **kw) -> _Steward:
+    """The steward of record (`kind`, `ref`), its mailbox in the ledger; not started yet."""
+    m = hub.new_mailbox(kind)
+    ledger_session.ledger_of(app).add_steward_box(kind, ref, mailbox=m, why_none=None, exchange=hub.url)
+    return _Steward(hub, m, job=job, **kw)
 
 
-def _built(app) -> list[dict]:
-    return [u for u in app.built if u.get("compute")]
-
-
-def _record(eid=EID) -> dict:
-    rows = Ledger.open().open_blocks(eid)
-    assert len(rows) == 1, rows
-    return rows[0]
-
-
-async def test_a_new_blocks_steward_is_placed_before_the_lock_and_rides_its_config(monkeypatch, hub, no_login):
-    locked: list = []
-    app = await _confirmed(monkeypatch, _SlurmWire(), on=True, hub=hub, locked=locked)
-    uec = _uec(app)
-    n = uec["hpcb_block"]
-    box = Ledger.open().steward_box("block", f"{EID}/{n}")
-    assert box is not None and box["mailbox"] and box["why_none"] is None
-    assert uec[stewards.KEY] == {"mailbox": box["mailbox"], "record": f"blk-{n}"}
-    assert hub.box_kinds[box["mailbox"]] == "block"
-    assert locked and all(held is False for _what, held in locked)    # never the exchange or the login shape under it
-    wire = _built(app)[-1]
-    assert stewards.KEY not in wire and f"--mailbox {box['mailbox']} --record blk-{n}" in wire["worker_init"]
-    assert _record()["uec_hash"] == earlier.wire_hash(app, uec)       # the record's hash covers the snippet
-    assert hub.ended == []                                            # used: not discarded
-
-
-async def test_flag_off_leaves_the_config_byte_identical_and_writes_nothing(monkeypatch, hub):
-    app = await _confirmed(monkeypatch, _SlurmWire(), on=False, hub=hub)
-    uec = _uec(app)
-    assert stewards.KEY not in uec and "worker_init" not in _built(app)[-1]
-    led = Ledger.open()
-    assert led._con.execute("select count(*) from steward_box").fetchone()[0] == 0
-    assert _record()["uec_hash"] == earlier.wire_hash(app, uec)
-    assert hub.calls == [] and hub.boxes == {}
-
-
-async def test_no_steward_is_first_class_the_config_is_the_flag_off_one(monkeypatch, hub, no_login):
-    off = await _confirmed(monkeypatch, _SlurmWire(), on=False, hub=hub)
-    off_uec, off_built = dict(_uec(off)), _built(off)
-    Ledger.open()._con.execute("delete from block")
-    on = await _confirmed(monkeypatch, _SlurmWire(), on=True, hub=hub, token=False)   # no exchange token
-    on_uec = _uec(on)
-    n = on_uec["hpcb_block"]
-    assert Ledger.open().steward_box("block", f"{EID}/{n}")["why_none"] == "no_exchange_consent"
-    assert stewards.KEY not in on_uec
-    same = {k: v for k, v in on_uec.items() if k != "hpcb_block"}
-    assert same == {k: v for k, v in off_uec.items() if k != "hpcb_block"}
-    assert [{k: v for k, v in u.items() if k != "hpcb_block"} for u in _built(on)] == \
-        [{k: v for k, v in u.items() if k != "hpcb_block"} for u in off_built]
-    assert on.compute.canaries == off.compute.canaries                # A3: no task more for a steward
-
-
-async def test_a_yes_the_account_floor_stops_places_nothing(monkeypatch, hub, no_login):
-    fac = _SlurmWire()
-    app = _server(monkeypatch, fac, earlier_dead=False)
-    _on(monkeypatch, app, hub)
-    await _connect(app)
-    fac.account_required = True                                       # the yes stops at the account floor
-    st = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert st.status == "needs_account"
-    assert hub.box_kinds == {} and hub.ended == []                    # read off the lock first: nothing placed
-    assert Ledger.open()._con.execute("select count(*) from steward_box").fetchone()[0] == 0
-    assert stewards.KEY not in _uec(app)
-
-
-async def test_an_unused_placement_has_its_mailbox_terminated(monkeypatch, hub, no_login):
-    """A yes on other terms while an earlier server's block bills: it prepares (the terms the lock applies decide
-    whether it asks), asks first, starts nothing — and its mailbox goes."""
-    fac = _SlurmWire()
-    s1 = await _confirmed(monkeypatch, fac, on=False, hub=hub)
-    n = _uec(s1)["hpcb_block"]
-    s2 = _server(monkeypatch, fac)
-    _on(monkeypatch, s2, hub)
-    await _connect(s2, _listing(n=n))
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
-    st = await _ensure_endpoint_up(s2, partition="other", confirm_spend=True)
-    assert st.status == "needs_confirmation" and "block job 40" in st.notice
-    made = [b for b, kind in hub.box_kinds.items() if kind == "block"]
-    assert len(made) == 1 and hub.ended == made                       # prepared, unused: terminated
-    assert stewards.KEY not in _uec(s2)
-
-
-async def test_a_yes_on_a_confirmed_block_prepares_nothing(monkeypatch, hub, no_login):
-    app = await _confirmed(monkeypatch, _SlurmWire(), on=True, hub=hub)
-    before = len(hub.box_kinds)
-    st = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert st.status == "up" and len(hub.box_kinds) == before and hub.ended == []
-
-
-# ---- THE WARNING BOX: a block's config is the same for the record's life ----------------------------------------------
-
-async def test_the_wire_hash_is_stable_across_a_restart_flag_on_then_off(monkeypatch, hub, no_login):
-    fac = _SlurmWire()
-    s1 = await _confirmed(monkeypatch, fac, on=True, hub=hub)
-    uec1, n = dict(_uec(s1)), _uec(s1)["hpcb_block"]
-    recorded = _record()["uec_hash"]
-    s2 = await _confirmed(monkeypatch, fac, on=False, hub=hub, earlier_dead=True, listing=_listing(n=n))
-    uec2 = _uec(s2)
-    assert uec2["hpcb_block"] == n and uec2[stewards.KEY] == uec1[stewards.KEY]   # restored, flag off or not
-    assert earlier.wire_hash(s2, uec2) == earlier.wire_hash(s1, uec1) == recorded
-    assert _built(s2)[-1] == _built(s1)[-1]                           # the same user endpoint: no second block
-    assert len(Ledger.open().open_blocks(EID)) == 1
-
-
-async def test_the_wire_hash_is_stable_across_a_restart_flag_off_then_on(monkeypatch, hub, no_login):
-    fac = _SlurmWire()
-    s1 = await _confirmed(monkeypatch, fac, on=False, hub=hub)
-    uec1, n = dict(_uec(s1)), _uec(s1)["hpcb_block"]
-    recorded = _record()["uec_hash"]
-    s2 = await _confirmed(monkeypatch, fac, on=True, hub=hub, earlier_dead=True, listing=_listing(n=n))
-    uec2 = _uec(s2)
-    assert uec2["hpcb_block"] == n and stewards.KEY not in uec2      # none recorded: none added
-    assert earlier.wire_hash(s2, uec2) == earlier.wire_hash(s1, uec1) == recorded
-    assert _built(s2)[-1] == _built(s1)[-1]
-    prepared = [b for b, kind in hub.box_kinds.items() if kind == "block"]
-    assert prepared and hub.ended == prepared                         # its own placement, unused: terminated
-
-
-async def test_adopt_never_reads_the_key_again_a_failed_read_there_cannot_drop_it(monkeypatch, hub, no_login):
-    """`reuse_for` matched the earlier block WITH its recorded key; adopt sets that very key. A read of the record that
-    would fail inside adopt (injected: every read from adopt on raises) changes nothing: the same config, the same
-    user endpoint, no second block (review round 1, P3)."""
-    fac = _SlurmWire()
-    s1 = await _confirmed(monkeypatch, fac, on=True, hub=hub)
-    uec1, n = dict(_uec(s1)), _uec(s1)["hpcb_block"]
-    recorded = _record()["uec_hash"]
-    real, real_adopt, in_adopt = stewards.recorded_key, earlier.adopt, []
-
-    def flaky(led, eid, request):
-        if in_adopt:
-            raise RuntimeError("database is locked")
-        return real(led, eid, request)
-
-    def adopt(app, rt, reuse):
-        in_adopt.append(1)
-        try:
-            return real_adopt(app, rt, reuse)
-        finally:
-            in_adopt.clear()
-
-    monkeypatch.setattr(stewards, "recorded_key", flaky)
-    monkeypatch.setattr(earlier, "adopt", adopt)
-    s2 = await _confirmed(monkeypatch, fac, on=True, hub=hub, earlier_dead=True, listing=_listing(n=n))
-    uec2 = _uec(s2)
-    assert uec2["hpcb_block"] == n and uec2[stewards.KEY] == uec1[stewards.KEY]
-    assert earlier.wire_hash(s2, uec2) == recorded and _built(s2)[-1] == _built(s1)[-1]
-
-
-async def test_a_record_whose_key_cannot_be_read_is_asked_about_never_reused(monkeypatch, hub, no_login):
-    fac = _SlurmWire()
-    s1 = await _confirmed(monkeypatch, fac, on=True, hub=hub)
-    n = _uec(s1)["hpcb_block"]
-
-    def unreadable(led, eid, request):
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(stewards, "recorded_key", unreadable)
-    s2 = _server(monkeypatch, fac)
-    await _connect(s2, _listing(n=n))
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
-    st = await _ensure_endpoint_up(s2, confirm_spend=True)
-    assert st.status == "needs_confirmation" and "second block beside it" in st.notice   # asked, nothing started
-    assert s2.compute.canaries == 0
-
-
-async def test_same_config_compares_with_the_recorded_key(monkeypatch, hub, no_login):
-    fac = _SlurmWire()
-    s1 = await _confirmed(monkeypatch, fac, on=True, hub=hub)
-    uec1, n = dict(_uec(s1)), _uec(s1)["hpcb_block"]
-    from hpc_bridge.context import EarlierBlock
-
-    row = _record()
-    eb = EarlierBlock(endpoint_id=EID, request=str(n), facility=None, partition=None, account=None,
-                      uec_hash=row["uec_hash"], scheduler="slurm", confirmed_at=time.time())
-    bare = {k: v for k, v in uec1.items() if k != stewards.KEY}
-    assert earlier.wire_hash(s1, bare) != row["uec_hash"]            # the key is part of the block's identity
-    assert earlier._same_config(s1, eb, bare)                         # …and restored from its record to compare
-    Ledger.open()._con.execute("delete from steward_box")
-    assert not earlier._same_config(s1, eb, bare)                     # no record of it: other terms, asked about
-    assert stewards.recorded_key(Ledger.open(), EID, "cfg:abc") is None
-
-
-# ---- stop and teardown: end() before the release, answers as with no steward -------------------------------------------
-
-async def _stop_world(monkeypatch, hub, *, on: bool, log: list) -> tuple:
-    fac = _SlurmWire()
-    app = await _confirmed(monkeypatch, fac, on=on, hub=hub)
-    steward = None
-    if on:
-        box = Ledger.open().steward_box("block", f"{EID}/{_uec(app)['hpcb_block']}")["mailbox"]
-        steward = _Steward(hub, box, job="40", record=f"blk-{_uec(app)['hpcb_block']}", log=log)
-        steward.started()
-        steward.heartbeat()
-    return app, steward
-
-
-def _answer(st) -> dict:
-    return st.model_dump()
-
-
-async def test_a_stop_sends_end_first_and_answers_as_with_no_steward(monkeypatch, hub, no_login):
-    answers, logs = {}, {}
-    for on in (False, True):
-        Ledger.open()._con.execute("delete from block")
-        log = _scripted_login(monkeypatch, releases=["released 40\n"])
-        app, steward = await _stop_world(monkeypatch, hub, on=on, log=log)
-        answers[on] = _answer(await _stop_endpoint(app))
-        logs[on] = list(log)
-        if on:
-            assert steward.asked == [("end", {})]
-            kinds = [entry[0] for entry in log]
-            assert kinds.index("end") < kinds.index("release")        # end() first, then the release as ever
-            ref = f"{EID}/{steward.identity['record'].removeprefix('blk-')}"
-            assert Ledger.open().steward_box("block", ref)["closed_at"] is not None   # down: its box closed with it
-    assert answers[True] == answers[False]                            # the same listing: the same answer
-    assert answers[True]["status"] == "down" and answers[True]["spend_stopped"] is True
-
-
-async def test_a_teardown_sends_end_first_and_answers_as_with_no_steward(monkeypatch, hub, no_login):
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    answers = {}
-    for on in (False, True):
-        Ledger.open()._con.execute("delete from block")
-        log = _scripted_login(monkeypatch, releases=["released 40\n"])
-        app, steward = await _stop_world(monkeypatch, hub, on=on, log=log)
-        answers[on] = _answer(await _teardown_endpoint(app))
-        if on:
-            kinds = [entry[0] for entry in log]
-            assert steward.asked == [("end", {})] and kinds.index("end") < kinds.index("release")
-    assert answers[True] == answers[False] and answers[True]["status"] == "down"
-
-
-async def test_a_stop_sends_no_end_while_a_task_of_ours_may_be_queued(monkeypatch, hub, no_login):
-    log = _scripted_login(monkeypatch, releases=["released 40\n"])
-    app, steward = await _stop_world(monkeypatch, hub, on=True, log=log)
-    queued = asyncio.get_running_loop().create_future()   # a check no worker has answered: the service may hold it
-    pending = SentCheck(future=queued, task_id=str(uuid.uuid4()), sent_at=time.time())
-    real = warmth._our_checks
-    monkeypatch.setattr(warmth, "_our_checks", lambda a, e, rt, disk: (real(a, e, rt, disk)[0] + [pending], None))
-    released: list = []
-
-    async def settle(a, eid, checks, wait_s, deadline, *, fresh=False):
-        released.append(len(steward.asked))
-        return server._Settled(True, "released 40", ["pending" for _c in checks], False, time.monotonic())
-
-    monkeypatch.setattr("hpc_bridge.stopping._release_until_settled", settle)
-    st = await _stop_endpoint(app)
-    assert released == [0] and steward.asked == []                    # no end(): a queued task makes a new block (A4)
-    assert st.status != "down"
-    queued.cancel()
-
-
-def test_drained_reads_every_check_and_the_batch_record(monkeypatch):
-    loop = asyncio.new_event_loop()
-    try:
-        from hpc_bridge.context import AppCtx
-        from tests.fakes import FakeFacility
-
-        app = AppCtx(facility=FakeFacility(), profile=Profile())
-        monkeypatch.setattr(live_work, "unknown_note", lambda a: None)
-        done = loop.create_future()
-        done.set_result({"ok": True})
-        open_ = loop.create_future()
-        ok, waiting = SentCheck(future=done, task_id="t1"), SentCheck(future=open_, task_id="t2")
-        assert server._drained(app, [], None) and server._drained(app, [ok], None)
-        assert not server._drained(app, [ok, waiting], None)
-        app.resolved_checks["t2"] = "ok"                              # a lookup of this session found it ended
-        assert server._drained(app, [ok, waiting], None)
-        assert not server._drained(app, [ok], "the record cannot be read")
-        monkeypatch.setattr(live_work, "unknown_note", lambda a: "a batch submit of unknown fate")
-        assert not server._drained(app, [ok], None)
-    finally:
-        loop.close()
-
-
-async def test_end_blocks_reaches_only_this_endpoints_session_blocks_within_its_budget(monkeypatch, hub, no_login):
-    from hpc_bridge.context import AppCtx
-    from tests.fakes import FakeFacility
-
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.state.endpoint_id = EID
-    _on(monkeypatch, app, hub)
-    led = ledger_session.ledger_of(app)
-
-    def box(kind, ref, *, answers=True, job="1"):
-        m = hub.new_mailbox(kind)
-        led.add_steward_box(kind, ref, mailbox=m, why_none=None, exchange=hub.url)
-        s = _Steward(hub, m, job=job, answers=answers)
+async def test_an_end_reaches_only_the_records_named_within_its_budget(hub):
+    app = _server(hub)
+    mine, other = _boxed(app, hub, f"{EID}/cfg:11", job="11"), _boxed(app, hub, f"{EID}/cfg:22")
+    camp, over = _boxed(app, hub, "camp-0123456789ab", kind="campaign"), _boxed(app, hub, f"{EID}/cfg:44")
+    for s in (mine, other, camp, over):
         s.started()
-        return s
-
-    mine, kept, other, camp = box("block", f"{EID}/11"), box("block", f"{EID}/22"), box("block", "eid-2/33"), \
-        box("campaign", "camp-0123456789ab")
-    ended = box("block", f"{EID}/44")
-    ended.ending("signal")
-    got = await stewards.end_blocks(app, EID, keep=(22,))
-    assert got == [mine.agent]
-    assert mine.asked == [("end", {})] and kept.asked == other.asked == camp.asked == ended.asked == []
+    over.ending("signal")
+    got = await stewards.end_facility(app, [f"{EID}/cfg:11", f"{EID}/cfg:44"])
+    assert {job: agent for job, (agent, _at) in got.items()} == {"11": mine.agent}
+    assert mine.asked == [("end", {})] and other.asked == camp.asked == over.asked == []
+    # asked again: the job is being cancelled, and its steward is never called twice
+    assert await stewards.end_facility(app, [f"{EID}/cfg:11"]) == {} and mine.asked == [("end", {})]
     # a gone steward answers nothing: the call is bounded by the budget, and nothing is concluded
-    gone = box("block", f"{EID}/55", answers=False)
+    gone, live = _boxed(app, hub, f"{EID}/cfg:55", answers=False), _boxed(app, hub, f"{EID}/cfg:56", job="56")
+    for s in (gone, live):
+        s.started()
     hub.dead.add(gone.agent)
     t0 = time.monotonic()
-    assert await stewards.end_blocks(app, EID, keep=(22,), budget_s=1.5) == [mine.agent]
+    assert set(await stewards.end_facility(app, [f"{EID}/cfg:55", f"{EID}/cfg:56"], budget_s=1.5)) == {"56"}
     assert time.monotonic() - t0 < 3.0
-    app.stewards = False
-    monkeypatch.setattr(ledger_session, "ledger_if_any", lambda a: (_ for _ in ()).throw(AssertionError("read")))
-    assert await stewards.end_blocks(app, EID) == []                  # stewards off: not even the ledger is read
+    # a record whose mailbox is closed, or that has none: nobody to call
+    ledger_session.ledger_of(app).close_box("block", f"{EID}/cfg:22")
+    assert await stewards.end_facility(app, [f"{EID}/cfg:22", f"{EID}/cfg:none"]) == {} and other.asked == []
 
 
-async def test_end_goes_only_to_current_stewards_a_silent_one_costs_the_stop_nothing(monkeypatch, hub, no_login):
+async def test_end_goes_only_to_current_stewards_a_silent_one_costs_the_stop_nothing(hub):
     """On Slurm a plain scancel kills a block's steward with no `ending`, so every ended block leaves one `up`. A stop
     calls only the stewards its read shows current — heard within SILENT_S before that read — so the dead ones cost it
     nothing (review round 1, P2): one read long ago, and one whose backlog of old heartbeats is read only now."""
-    from hpc_bridge.context import AppCtx
-    from tests.fakes import FakeFacility
-
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.state.endpoint_id = EID
-    _on(monkeypatch, app, hub)
+    app = _server(hub)
     led = ledger_session.ledger_of(app)
-
-    def box(ref: str) -> _Steward:
-        m = hub.new_mailbox("block")
-        led.add_steward_box("block", ref, mailbox=m, why_none=None, exchange=hub.url)
-        return _Steward(hub, m, job="900")
-
-    long_ago = box(f"{EID}/77")
+    long_ago = _boxed(app, hub, f"{EID}/cfg:77")
     long_ago.started()
-    await stewards.read(app, "block", f"{EID}/77")
+    await stewards.read(app, "block", f"{EID}/cfg:77")
     led._con.execute("update steward set last_heard = last_heard - 3600, started_at = started_at - 3600")
-    backlog = box(f"{EID}/78")
+    backlog = _boxed(app, hub, f"{EID}/cfg:78")
     old = time.time() - 3600
     backlog.started(t=old)
     backlog.heartbeat(t=old + 30)                                     # its last words, an hour ago, unread till now
     for s in (long_ago, backlog):
         hub.dead.add(s.agent)
+    refs = [f"{EID}/cfg:77", f"{EID}/cfg:78"]
     t0 = time.monotonic()
-    assert await stewards.end_blocks(app, EID, budget_s=4.0) == []
+    assert await stewards.end_facility(app, refs, budget_s=4.0) == {}
     assert time.monotonic() - t0 < 1.0                                # not the budget: nobody was called
     assert [c for c in hub.calls if c[1] == "end"] == []
-    assert stewards.current(led, "block", f"{EID}/78") == []          # read now, but its own clock says an hour ago
-    live = box(f"{EID}/79")
+    assert stewards.current(led, "block", f"{EID}/cfg:78") == []      # read now, but its own clock says an hour ago
+    live = _boxed(app, hub, f"{EID}/cfg:79", job="79")
     live.started()
-    assert await stewards.end_blocks(app, EID, budget_s=4.0) == [live.agent]
+    assert set(await stewards.end_facility(app, [*refs, f"{EID}/cfg:79"], budget_s=4.0)) == {"79"}
     hub.read_fails = "the exchange is unreachable"                    # a read that failed: nobody is current
-    assert stewards.current(led, "block", f"{EID}/79") == [live.agent]
-    await stewards.read(app, "block", f"{EID}/79")
-    assert stewards.current(led, "block", f"{EID}/79") == []
+    assert stewards.current(led, "block", f"{EID}/cfg:79") == [live.agent]
+    await stewards.read(app, "block", f"{EID}/cfg:79")
+    assert stewards.current(led, "block", f"{EID}/cfg:79") == []
 
 
-async def test_a_live_steward_on_a_node_whose_clock_runs_behind_is_still_current(monkeypatch, hub, no_login):
+async def test_a_live_steward_on_a_node_whose_clock_runs_behind_is_still_current(hub):
     """Review round 2: `current` skips a dead steward's backlog by its own clock; at 120 s allowed, a live steward on
     a node ~3 min behind ours lost its `end()`. 15 min (HEARD_SKEW_S) of skew still counts it; an hour-old backlog
     does not."""
-    from hpc_bridge.context import AppCtx
-    from tests.fakes import FakeFacility
-
-    app = AppCtx(facility=FakeFacility(), profile=Profile())
-    app.state.endpoint_id = EID
-    _on(monkeypatch, app, hub)
-    led = ledger_session.ledger_of(app)
+    app = _server(hub)
     for n, behind in ((90, 300), (91, 600)):                          # the node's clock 5 and 10 min behind ours
-        m = hub.new_mailbox("block")
-        led.add_steward_box("block", f"{EID}/{n}", mailbox=m, why_none=None, exchange=hub.url)
-        sw = _Steward(hub, m, job="901")
+        sw = _boxed(app, hub, f"{EID}/cfg:{n}", job="901")
         sw.started(t=time.time() - behind)
         sw.heartbeat(t=time.time() - behind + 1)
-        await stewards.read(app, "block", f"{EID}/{n}")
-        assert stewards.current(led, "block", f"{EID}/{n}") == [sw.agent], behind
+        await stewards.read(app, "block", f"{EID}/cfg:{n}")
+        assert stewards.current(ledger_session.ledger_of(app), "block", f"{EID}/cfg:{n}") == [sw.agent], behind
 
 
-# ---- campaigns: the key at open, the reads, a facility pool's stop -------------------------------------------------------------
+# ---- a facility pool: its steward at open, its reads, its end ----------------------------------------------------------
 
-def _campaign_world(tmp_path):
-    from tests.test_campaign_phase3a import _world
-
-    return _world(tmp_path)
+def _pool_world(monkeypatch, tmp_path, hub: FakeExchange):
+    """A server on a facility's own endpoint, stewards on, its session's block's lay-down landed (a pool's stewards use
+    what that one put on the facility home)."""
+    w = facility_world(tmp_path)
+    _on(w.app, hub)
+    stewards.local(w.app).landed[w.app.state.endpoint_id] = (time.time() + 96 * 3600, "ready")
+    monkeypatch.setattr(stewards, "block_footprint", lambda a, uec: True)
+    return w
 
 
 async def test_a_campaigns_pool_blocks_carry_its_steward_and_flag_off_its_config_as_before(tmp_path, monkeypatch,
                                                                                            hub, no_login):
-    from tests.test_campaign_phase3a import _opened
-
     wires = {}
     for on in (False, True):
-        w = _campaign_world(tmp_path / f"w{on}")
-        if on:
-            _on(monkeypatch, w.app, hub)
-        else:
-            w.app.stewards = False   # off, explicitly: the default is on (2026-12-16)
-        out = await _opened(w.app)
-        cid = out.campaign.campaign_id
-        camp = ledger_session.ledger_of(w.app).campaign(cid)
-        wires[on] = json.loads(camp["uec"])
-        box = ledger_session.ledger_of(w.app).steward_box("campaign", cid)
+        w = _pool_world(monkeypatch, tmp_path / f"w{on}", hub)
+        w.app.stewards = on   # off, explicitly: the default is on (2026-12-16)
+        cid = (await _opened(w.app)).campaign.campaign_id
+        led = ledger_session.ledger_of(w.app)
+        wires[on], box = json.loads(led.campaign(cid)["uec"]), led.steward_box("campaign", cid)
         if not on:
-            assert box is None and stewards.KEY not in wires[on]
+            assert box is None and "--role steward" not in json.dumps(wires[on]) and hub.box_kinds == {}
             continue
-        assert box is not None and box["mailbox"] and hub.box_kinds[box["mailbox"]] == "campaign"
-        text = stewards.snippet(box["mailbox"], cid, _parse_hhmmss(wires[on]["walltime"]))
-        assert wires[on]["worker_init"].startswith(text + "; ")
-        assert hub.ended == []
-    def strip(d: dict) -> dict:   # (each open's own block request, and its envelope's deadline in --deadline)
-        out = {k: v for k, v in d.items() if k not in ("worker_init", "hpcb_block")}
-        out["scheduler_options"] = re.sub(r"--deadline=\S+", "--deadline=<its own>", out.get("scheduler_options", ""))
-        return out
+        assert box is not None and box["mailbox"] and hub.box_kinds == {box["mailbox"]: "campaign"}
+        assert wires[on]["worker_init"].startswith(stewards.snippet(box["mailbox"], cid, 3600))
+        assert hub.ended == []                                        # its placement was used
+
+    def strip(d: dict) -> dict:   # (each open's own pool, too)
+        return {k: v for k, v in d.items() if k not in ("worker_init", "hpcb_pool")}
 
     assert strip(wires[True]) == strip(wires[False])                  # A3: only worker_init differs
 
 
 async def test_a_campaign_not_recorded_discards_its_stewards_mailbox(tmp_path, monkeypatch, hub, no_login):
-    from hpc_bridge.ledger import EnvelopeError
-    from tests.test_campaign_phase3a import _open
-
-    w = _campaign_world(tmp_path)
-    _on(monkeypatch, w.app, hub)
+    w = _pool_world(monkeypatch, tmp_path, hub)
     ask = await _open(w.app, envelope={"deadline_hours": 24, "cap": 1000})
     assert ask.phase == "needs_confirmation"
 
@@ -886,7 +513,7 @@ async def test_a_campaign_not_recorded_discards_its_stewards_mailbox(tmp_path, m
 def _campaign_row(app, *, state="aborting", abort_at=0.0, blocks_seen=()) -> dict:
     led = ledger_session.ledger_of(app)
     cid = "camp-" + uuid.uuid4().hex[:12]
-    led.add_campaign(cid, facility="fakehpc", endpoint_id=EID, scheduler="slurm", session=app.session_token,
+    led.add_campaign(cid, facility="fakehpc", endpoint_id=app.state.endpoint_id, scheduler="slurm", session=app.session_token,
                      owner=ledger_session.owner_of(app), uec={"compute": True}, uec_hash="h", pool={}, terms={},
                      task_walltime_s=60.0, walltime_s=600.0, max_blocks=2, nodes=1, workers_per_node=1,
                      drain_period_s=300.0, max_idletime_s=120.0, deadline=time.time() + 3600, at_deadline="drain",
@@ -895,9 +522,8 @@ def _campaign_row(app, *, state="aborting", abort_at=0.0, blocks_seen=()) -> dic
     return led.campaign(cid)
 
 
-async def test_steward_channel_ends_only_once_drained(monkeypatch, hub, tmp_path, no_login):
-    w = _campaign_world(tmp_path)
-    _on(monkeypatch, w.app, hub)
+async def test_a_facility_pool_is_ended_only_once_drained(monkeypatch, hub, tmp_path, no_login):
+    w = _pool_world(monkeypatch, tmp_path, hub)
     camp = _campaign_row(w.app, abort_at=time.time())                 # the abort just now: not drained
     m = hub.new_mailbox("campaign")
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
@@ -917,10 +543,9 @@ async def test_steward_channel_ends_only_once_drained(monkeypatch, hub, tmp_path
 
 
 @pytest.mark.parametrize("heard", ["nothing", "ending", "silent"])
-async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alone(monkeypatch, hub, tmp_path, heard,
+async def test_a_facility_pool_never_closes_a_campaign_on_silence_or_ending_alone(monkeypatch, hub, tmp_path, heard,
                                                                                 no_login):
-    w = _campaign_world(tmp_path)
-    _on(monkeypatch, w.app, hub)
+    w = _pool_world(monkeypatch, tmp_path, hub)
     camp = _campaign_row(w.app, abort_at=time.time() - 2 * mep_pool.MepPool.SEND_GRACE_S)
     m = hub.new_mailbox("campaign")
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
@@ -931,7 +556,7 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
             s.ending("end")                                           # ended first-hand, by its own end()
     monkeypatch.setattr(backends, "for_campaign", lambda app, c: mep_pool.MepPool(c))
     lst = await mep_pool.MepPool().listing(w.app, camp)
-    assert not lst.quiet and lst.busy == ""
+    assert not lst.quiet
     if heard == "ending":
         assert lst.ok and lst.jobs == []
     after, _lst, _ended = await work_queue._abort_step(w.app, camp)
@@ -940,8 +565,7 @@ async def test_steward_channel_never_closes_a_campaign_on_silence_or_ending_alon
 
 async def test_a_campaigns_stewards_are_read_by_its_own_server_at_most_every_ten_seconds(monkeypatch, hub, tmp_path,
                                                                                         no_login):
-    w = _campaign_world(tmp_path)
-    _on(monkeypatch, w.app, hub)
+    w = _pool_world(monkeypatch, tmp_path, hub)
     camp = _campaign_row(w.app, state="open")
     m = hub.new_mailbox("campaign")
     ledger_session.ledger_of(w.app).add_steward_box("campaign", camp["id"], mailbox=m, why_none=None, exchange=hub.url)
@@ -980,8 +604,7 @@ class _RealTimingRead:
 
 async def test_a_campaigns_periodic_read_succeeds_on_an_empty_mailbox_within_its_bound(monkeypatch, hub, tmp_path,
                                                                                      no_login):
-    w = _campaign_world(tmp_path)
-    _on(monkeypatch, w.app, hub)
+    w = _pool_world(monkeypatch, tmp_path, hub)
     w.app.exchange = _RealTimingRead(w.app.exchange)
     camp = _campaign_row(w.app, state="open")
     m = hub.new_mailbox("campaign")
