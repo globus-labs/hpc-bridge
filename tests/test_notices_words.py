@@ -26,14 +26,12 @@ def _earlier(*jobs: str) -> EarlierBlock:
 
 def test_an_earlier_block_beside_this_one_and_beside_a_campaigns_pool():
     assert _earlier_beside_note([_earlier("40")]) == (
-        "An earlier hpc-bridge session's block job 40 still bills beside this one: stop_endpoint cancels every block "
-        "of this endpoint, both included. ")
+        "An earlier hpc-bridge session's block job 40 still bills beside this one: stop_endpoint cancels both. ")
     assert _earlier_beside_note([_earlier("40", "41"), _earlier("42")]) == (
-        "An earlier hpc-bridge session's block jobs 40, 41, 42 still bill beside this one: stop_endpoint cancels every "
-        "block of this endpoint, both included. ")
+        "An earlier hpc-bridge session's block jobs 40, 41, 42 still bill beside this one: stop_endpoint cancels them "
+        "all. ")
     assert _earlier_beside_note([replace(_earlier("40"), ours=True)]) == (
-        "This hpc-bridge session's block job 40 still bills beside this one: stop_endpoint cancels every block of this "
-        "endpoint, both included. ")
+        "This hpc-bridge session's block job 40 still bills beside this one: stop_endpoint cancels both. ")
     assert _earlier_beside_note([_earlier("40")], pool=True) == (
         "An earlier hpc-bridge session's block job 40 still bills on this endpoint, beside the blocks this campaign's "
         "pool starts: stop_endpoint cancels it, and the pool's blocks too unless it keeps the campaign "

@@ -405,11 +405,13 @@ def record_reading(led: Ledger, j: dict[str, Any], r: meter.Reading, now: float,
     #398: a tick's rows, taken before its read went out, wrote a job a cancel had ended meanwhile back `running` —
     and where the scheduler keeps no history, no later reading lists it to correct that). `sent`: when the reading's
     read went out — a job whose end was recorded since (`ended_at` from then on: another call's cancel, another
-    server's) is newer than anything the reading says of it, so it is left as it is. A job that ended before the read
-    went out and that the read lists live is running again, as the scheduler's later word (#393)."""
+    server's) is newer than anything the reading says of it, so it is left as it is — unless the walltime bound alone
+    ended it (RAN_OUT), which no scheduler said. A job that ended before the read went out and that the read lists live
+    is running again, as the scheduler's later word (#393)."""
     if (cur := led.job(j["id"])) is not None:
         j.update(cur)
-    if sent is not None and j.get("state") not in JOB_LIVE and float(j.get("ended_at") or 0.0) >= sent:
+    if (sent is not None and j.get("state") not in JOB_LIVE and j.get("meter_source") != RAN_OUT
+            and float(j.get("ended_at") or 0.0) >= sent):
         return False
     # one the walltime bound ended (`end_ran_out`) that squeue lists live again: its scheduler's word wins — running
     # only while squeue says it runs (review round 1, P3: a requeued job listed PENDING had read phase running)
@@ -2724,11 +2726,12 @@ def _being_confirmed(app: AppCtx) -> bool:
 
 
 def awaits_reading(j: dict[str, Any]) -> bool:
-    """Is ledger row `j` a compute block that was let go of, or that the scheduler lists no more, whose bill the
-    accounting has yet to give? It holds its worst case until a reading does."""
+    """Is ledger row `j` a compute block that was let go of, or that the scheduler lists no more, or whose walltime ran
+    out since a reading, and whose bill the accounting has yet to give? It holds its worst case until a reading does."""
     if j.get("source") != "pool_block" or not j.get("native_id"):
         return False
-    return j.get("released_at") is not None if j.get("state") in JOB_LIVE else j.get("meter_source") == "unlisted"
+    return (j.get("released_at") is not None if j.get("state") in JOB_LIVE else
+            j.get("meter_source") in ("unlisted", RAN_OUT))
 
 
 def _to_read_first(app: AppCtx, b: BlockBudget, account: str | None) -> list[str]:

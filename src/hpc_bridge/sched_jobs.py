@@ -2575,7 +2575,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
     walltime only where the scheduler enforces the deadline. `fresh=False`: no meter read, this facility's jobs judged
     as every other's (a teardown: it reads once it has claimed its endpoint, whose login-node ops own the channel).
     Compute blocks are not here: the stop releases those — and their budget alone is no reason to read the scheduler,
-    unless `blocks` (a stop's last read: what it released is settled by what the accounting says it ran)."""
+    unless `blocks` (a stop's last read: what it released, and a block of this session's whose walltime had run out, is
+    settled by what the accounting says it ran)."""
     led = _ledger(app)
     fac = facility_key(app)
     here = fresh and app.state.endpoint_id is not None and _can_reach(app)
@@ -2584,7 +2585,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
             await reconcile_pending(app, budget_s=30.0)
         ids = [e["id"] for e in led.envelopes(facility=fac)
                if any(j.get("source") != "pool_block" or (blocks and j.get("native_id"))
-                      for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))]
+                      for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))
+               or (blocks and _ran_out_unread(app, e))]
         if ids:
             await tick(app, envelope_ids=ids)
     now = sched_channel._now()
@@ -2608,6 +2610,13 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
                 or now < float(dl) + float(j.get("walltime_s") or 0.0)):
             out.append(j)
     return out
+
+
+def _ran_out_unread(app: AppCtx, e: dict[str, Any]) -> bool:
+    """Does budget `e` hold a block of this session's that its walltime bound alone ended, its bill yet to be read?"""
+    return e.get("approved_by") == app.session_token and any(
+        awaits_reading(j) and j.get("meter_source") == RAN_OUT
+        for j in _ledger(app).jobs(envelope_id=e["id"], states=("ended",)))
 
 
 def _room_left(info: EnvelopeInfo) -> str:
@@ -2946,6 +2955,7 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     ended_now = (st._released or "").split()   # the blocks' jobs this stop ended: one may have no figure yet
     unread |= {str(j["envelope_id"]) for j in led.jobs(states=("ended",))
                if awaits_reading(j) and str(j["native_id"]) in ended_now}
+    unread |= {str(e["id"]) for e in led.envelopes(facility=facility_key(app)) if _ran_out_unread(app, e)}
     if unread:
         st.notice = (f"{st.notice or ''} The scheduler's figure for what the block billed was not read yet: "
                      f"{' or '.join(f'status({e!r})' for e in sorted(unread))} reads it.").strip()

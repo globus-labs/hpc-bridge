@@ -891,7 +891,8 @@ def test_one_billed_figure_per_row_says_where_it_comes_from():
     # its only reading found it waiting: what came after is not known, so up to what it holds, or no figure at all
     ({"PENDING": 1}, 0.0, 4.2, "ended", (4.2, "worst_case")),
     ({"PENDING": 10}, 0.0, 42.0, "ended", (42.0, "worst_case")),
-    # read running with nothing billed yet (its first second), or one task of it: it had started, the reading stands
+    # read running with nothing billed yet (its first second), or one task of it: it had started, and the reading stands
+    # for one that was over within the minute
     ({"RUNNING": 1}, 0.0, 4.2, "ended", (0.0, "scheduler")),
     ({"RUNNING": 1, "PENDING": 9}, 0.1, 41.9, "ended", (0.1, "scheduler")),
     # an earlier run of it was billed, and it waited to run again: it had started, the reading stands
@@ -912,12 +913,27 @@ def test_a_reading_made_while_the_job_waited_says_nothing_of_what_came_after(sou
     t0 = 1_800_000_000.0
     row = {"id": "job-1", "source": source, "state": ended_as, "native_id": "1001", "rate": 4.0, "tasks": 1,
            "walltime_s": 3600, "worst_case": 4.2, "charged": charged, "committed": committed, "metered_at": t0,
-           "array_counts": json.dumps(counts), "meter_source": "unlisted" if ended_as == "ended" else "sacct"}
+           "array_counts": json.dumps(counts), "meter_source": "unlisted" if ended_as == "ended" else "sacct",
+           "ended_at": None if ended_as == "queued" else t0 + 30}
     amount, basis = billed
     if source == "submit_job" and basis == "worst_case":
         amount = None
     b = meter.billed(row, t0 + 3600)
     assert (b.amount, b.basis, b.final) == (amount, basis, ended_as == "cancelled"), b
+
+
+@pytest.mark.parametrize("ended_after_h,billed", [(0.5, 2.1), (13.0, 4.1)])
+def test_a_block_over_long_after_it_was_read_running_has_its_clock_to_its_end(ended_after_h, billed):
+    """Not that reading's figure as the scheduler's word: at its rate from there to its end, at most its walltime."""
+    from hpc_bridge import meter
+
+    t0 = 1_800_000_000.0
+    row = {"id": "job-1", "source": "pool_block", "state": "ended", "native_id": "1001", "rate": 4.0, "tasks": 1,
+           "walltime_s": 3600, "worst_case": 4.2, "charged": 0.1, "committed": 4.1, "metered_at": t0,
+           "run_started_at": t0, "run_counted_s": 0.0, "array_counts": '{"RUNNING": 1}', "meter_source": "walltime",
+           "ended_at": t0 + ended_after_h * 3600}
+    b = meter.billed(row, t0 + 20 * 3600)
+    assert (b.amount, b.basis, b.final) == (pytest.approx(billed), "clock", False), b
 
 
 @pytest.mark.parametrize("read,counts,billed", [

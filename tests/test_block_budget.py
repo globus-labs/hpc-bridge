@@ -797,10 +797,16 @@ async def test_two_calls_confirming_one_block_at_once_hold_it_once(kind, world, 
 
 async def test_a_yes_that_waited_for_a_refused_block_reserves_its_own(world, monkeypatch):  # noqa: F811
     """The second yes found the block confirmed already, so it reserved nothing, and waited. The scheduler refused that
-    block meanwhile: the one the second yes then started was counted by no budget and no ceiling."""
+    block meanwhile: a block the second yes then started was counted by no budget and no ceiling."""
     monkeypatch.setenv(CEILING, "5")
     app = world.app
-    asked, go, real = asyncio.Event(), asyncio.Event(), node_job.submit
+    asked, waits, go, real = asyncio.Event(), asyncio.Event(), asyncio.Event(), node_job.submit
+    advance = counterpart_driver.NodeBlock.advance
+
+    async def advanced(self, **k):
+        if asked.is_set():
+            waits.set()
+        await advance(self, **k)
 
     async def refused_first(*a, **k):
         if not asked.is_set():
@@ -810,13 +816,17 @@ async def test_a_yes_that_waited_for_a_refused_block_reserves_its_own(world, mon
         return await real(*a, **k)
 
     monkeypatch.setattr(node_job, "submit", refused_first)
+    monkeypatch.setattr(counterpart_driver.NodeBlock, "advance", advanced)
     first = asyncio.create_task(_block(app))
     await asyncio.wait_for(asked.wait(), 10)
     second = asyncio.create_task(_block(app))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(waits.wait(), 10)
     go.set()
-    assert (await first).status == "down"
-    up = await second
+    got, up = await first, await second
+    assert "nvalid account" in got.notice, got
+    if up.status == "down":   # the second read the refusal first, and said it: nothing goes on without a new yes
+        assert "is over" in got.notice and [r["state"] for r in _rows(app)] == ["refused"], (got, _rows(app))
+        up = await _block(app)
     assert up.status == "up" and [r["state"] for r in _rows(app)] == ["refused", "queued"], (up, _rows(app))
 
 

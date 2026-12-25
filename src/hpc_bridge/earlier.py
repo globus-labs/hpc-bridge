@@ -975,15 +975,35 @@ def left_here(app: AppCtx) -> list[str]:
             if not r.get("mep") and _whose(app, r) in ("earlier", "elsewhere")]
 
 
+def _held(recs: list[dict], whose: dict) -> list[dict]:
+    """Those of an endpoint's records that a server which still runs, or another machine's, holds."""
+    return [r for r in recs if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere")]
+
+
+def _left_alone(recs: list[dict], held: list[dict], whose: dict) -> bool:
+    """Does a stop with nothing bound leave the endpoint of `recs` alone, for the records another server holds there
+    (`held`)? A facility endpoint for any of them, and any endpoint for another machine's. A personal one only where a
+    session that runs here holds them all: each session's block there is a job of its own, so the stop ends the rest and
+    names those (`stopping._beside_others`), as a bound stop does."""
+    return bool(held) and (len(held) == len(recs) or any(r.get("mep") for r in recs)
+                           or any(whose[(r["endpoint_id"], r["request"])] == "elsewhere" for r in held))
+
+
+def _by_endpoint(rows: list[dict]) -> dict[str, list[dict]]:
+    by_eid: dict[str, list[dict]] = {}
+    for r in rows:
+        by_eid.setdefault(str(r["endpoint_id"]), []).append(r)
+    return by_eid
+
+
 def stop_endpoints(app: AppCtx) -> set[str]:
-    """The recorded endpoints a stop with nothing bound stops (`stop_cold`): none of whose records is held by a server
-    that still runs or by another machine. Empty when the record cannot be read. (Records past their walltime close,
-    as every read of them does.)"""
+    """The recorded endpoints a stop with nothing bound stops (`stop_cold`): all but those it leaves alone
+    (`_left_alone`). Empty when the record cannot be read. (Records past their walltime close, as every read of them
+    does.)"""
     rows, whose, problem = _to_stop(app)
     if problem is not None:
         return set()
-    held = {r["endpoint_id"] for r in rows if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere")}
-    return {r["endpoint_id"] for r in rows} - held
+    return {eid for eid, recs in _by_endpoint(rows).items() if not _left_alone(recs, _held(recs, whose), whose)}
 
 
 def stop_facilities(app: AppCtx) -> frozenset[str] | None:
@@ -996,17 +1016,17 @@ def stop_facilities(app: AppCtx) -> frozenset[str] | None:
 
 def on_record(app: AppCtx) -> tuple[list[EarlierBlock], list[EndpointStatus], str | None]:
     """Every block the record names that may still bill, any endpoint's and any session's, unverified — for a teardown
-    with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here goes to; what is
-    said of each endpoint it leaves alone, where another server that runs holds one; why the record could not be
-    read.)"""
+    with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here ends; what is said
+    of those another server that runs holds; why the record could not be read.)"""
     rows, whose, problem = _to_stop(app)
-    held: dict[str, list[dict]] = {}
-    for r in rows:
-        if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere"):
-            held.setdefault(r["endpoint_id"], []).append(r)
-    kept = [_held_part(eid, [r for r in rows if r["endpoint_id"] == eid], its, whose, op="teardown")
-            for eid, its in held.items()]
-    return [_block(r, verified=False) for r in rows if r["endpoint_id"] not in held], kept, problem
+    ends: list[EarlierBlock] = []
+    kept: list[EndpointStatus] = []
+    for eid, recs in _by_endpoint(rows).items():
+        if held := _held(recs, whose):
+            kept.append(_held_part(eid, recs, held, whose, op="teardown"))
+        if not _left_alone(recs, held, whose):
+            ends += [_block(r, verified=False) for r in recs if r not in held]
+    return ends, kept, problem
 
 
 async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
@@ -1044,7 +1064,7 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
         return EndpointStatus(status="draining", block_state="cold", notice=_earlier_unread_stop(problem))
     if not rows:
         return None
-    by_eid = {e: [r for r in rows if r["endpoint_id"] == e] for e in dict.fromkeys(r["endpoint_id"] for r in rows)}
+    by_eid = _by_endpoint(rows)
     try:   # (a free lock is taken at once, whatever is left: no wait to bound)
         await (asyncio.wait_for(app.lock.acquire(), _setup_left(until)) if app.lock.locked() else app.lock.acquire())
     except TimeoutError:
@@ -1113,9 +1133,12 @@ def _not_reached(eid: str, recs: list[dict], whose: dict, why: str) -> EndpointS
     setup slow), named as `_target` names it: what another server holds — one of this machine that still runs, or
     another machine's — as that server's, left alone (`_held_part`); else not reachable from here, and why (the
     branch's review round 5: every record had been named an earlier session's, with how to release it)."""
-    if held := [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]:
-        return _held_part(eid, recs, held, whose)
-    return _unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid, _host(recs), why)
+    held = _held(recs, whose)
+    parts = [_held_part(eid, recs, held, whose)] if held else []
+    if not _left_alone(recs, held, whose):
+        parts.append(_unreachable([_block(r, verified=False) for r in recs if r not in held],
+                                  recs[-1].get("facility"), eid, _host(recs), why))
+    return _combined(parts)
 
 
 def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict, problem: str | None = None, *,
@@ -1136,9 +1159,10 @@ def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict, proble
 
 async def _target(app: AppCtx, t: _Target, whose: dict,
                   login_of: Callable[[AppCtx], LoginRunner] | None) -> _Target:
-    """A recorded endpoint (`t`, its records): reachable — a scratch context bound to it; held by a server that still
-    runs, or of another machine (read first against the scheduler where it can be, and closed when gone) — named, left
-    alone; else why it cannot be reached from here (`part`)."""
+    """A recorded endpoint (`t`, its records): reachable — a scratch context bound to it, `t.recs` those the stop there
+    ends; left alone for what a server that still runs, or another machine, holds there (`_left_alone`; another
+    machine's is read first against the scheduler where it can be, and closed when gone) — named; else why it cannot be
+    reached from here (`part`)."""
     eid, recs = t.eid, t.recs
     facility, host = recs[-1].get("facility"), _host(recs)
     entry: CatalogEntry | None = None
@@ -1151,7 +1175,7 @@ async def _target(app: AppCtx, t: _Target, whose: dict,
     if fac is not None:
         mep_left = [_left(_block(r, verified=False)) for r in recs if r.get("mep")]
         t.scratch = _scratch(app, fac, eid, facility, bound_entry=entry, left_blocks=mep_left)
-    held = [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]
+    held = _held(recs, whose)
     problem: str | None = None
     if (held and t.scratch is not None and login_of is not None and serves(t.scratch)
             and not any(whose[(eid, r["request"])] == "live" for r in held)):
@@ -1166,9 +1190,13 @@ async def _target(app: AppCtx, t: _Target, whose: dict,
             still = {r["request"] for r in left}
             held = [r for r in held if r["request"] in still]
             t.recs = [r for r in recs if r["request"] in still]
-    if held:
+    if held and (problem is not None or _left_alone(t.recs, held, whose)):
         t.part = _held_part(eid, recs, held, whose, problem)
         return t
+    if held and t.scratch is None:
+        t.part = _not_reached(eid, t.recs, whose, why or "the record does not say how to reach it")
+        return t
+    t.recs = [r for r in t.recs if r not in held]
     if not t.recs:   # every record there was closed by the read: nothing of it is left to stop
         t.part = None
         if t.scratch is not None:
@@ -1230,7 +1258,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
         return st
     out = st.model_copy()
     left, problem = _records(t.scratch, t.eid) if t.scratch is not None else ([], "not reached")
-    released = problem is None and not left
+    released = problem is None and not {r["request"] for r in left} & {r["request"] for r in t.recs}
     reached = (st.status == "down" and st.spend_stopped is True) or st.status in ("up", "needs_confirmation") \
         or released
     ok = out.status == "down" and out.spend_stopped is True

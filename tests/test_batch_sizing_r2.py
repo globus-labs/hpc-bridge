@@ -276,13 +276,13 @@ async def test_r2a2_a_pilot_row_killed_at_a_default_memory_restores_the_users_si
 # ==== 4. the derived block's own size restated is that block; a switch clears its workers; never under batch rows ====
 
 async def _rows_out(tmp_path):
-    """A batch of eight on the block derived from its rows, the four it admits running until the file returned exists."""
+    """A batch of eight on the block derived from its rows, those it admits (four, or as many as this machine has CPUs
+    for) running until the file returned exists."""
     w = on_node(_sized_app(), tmp_path)
     command, go = _gate(tmp_path)
     out = await _yes(w.app, n=8, command=command, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes
     assert (await came_up(w, await yes(w))).status == "up"
-    await _until(w, out.batch_id, lambda _got: len(_began(tmp_path)) >= 4)
-    assert w.app.ledger.counts(out.batch_id)["in_flight"] == 4
+    await _until(w, out.batch_id, lambda got: got.counts.in_flight == len(_began(tmp_path)) > 0)
     return w, out.batch_id, go
 
 

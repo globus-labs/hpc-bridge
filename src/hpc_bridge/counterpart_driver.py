@@ -346,6 +346,7 @@ class NodeBlock:
         self._off = False                # its job has run for UNHEARD_S, and its node program is not on the exchange
         self._ended: Gone | None = None
         self._state = self._reason = ""
+        self._unread = False             # the scheduler's last reading failed: its state is an older one's
         self._submitted: float | None = None
         self._heard = False              # the last reading of its mailbox worked
         self._tried_at = self._read_at = self._heard_at = self._reconnected_at = -math.inf
@@ -708,7 +709,7 @@ class NodeBlock:
             self._note_unknown("the answer to its submit could not be written down")
         env = self._row().get("envelope_id")
         got = await governance.tick(self._app, envelope_ids=[env] if env else None, within_s=governance.READ_SOON_S)
-        j = self._row()
+        j, self._unread = self._row(), not got.ok
         if j.get("native_id"):
             self.native, self._unknown = str(j["native_id"]), False
         self._state, self._reason = str(j.get("state") or ""), str(j.get("reason") or "")
@@ -851,6 +852,10 @@ class NodeBlock:
 
     def cold(self) -> Cold:
         job = self.native
+        if self._refused is not None or self._ended is not None:   # another call read that, and may have gone on
+            why = self._ended.why if self._ended is not None else f"the scheduler refused its job ({self._refused})"
+            return Cold(f"The block this call was about is over: {why}. ensure_endpoint_up says where the session's "
+                        "block stands now.")
         if self._stuck is not None:
             return Cold(f"The block's job has not been submitted: {self._stuck}. Nothing bills yet, and your approval "
                         "stands: call ensure_endpoint_up again to try again, or stop_endpoint to give it up.",
@@ -873,8 +878,10 @@ class NodeBlock:
                 return Cold(_never_starts_notice(self._app, job, self._reason, held=kind == "H"), job=job,
                             state=self._state, reason=self._reason, stuck=True)
             why = f" ({self._reason})" if self._reason else ""
-            return Cold(f"The block's job {job} is {self._state or 'queued'}{why}.", job=job, state=self._state,
-                        reason=self._reason, queued=True)
+            said = (f"was {self._state or 'queued'}{why} when the scheduler was last read. It could not be read just "
+                    "now: the job may have started since, and bill" if self._unread else
+                    f"is {self._state or 'queued'}{why}")
+            return Cold(f"The block's job {job} {said}.", job=job, state=self._state, reason=self._reason, queued=True)
         if self._off:
             j = self._row()
             return Cold(f"The block's job {job} has run for {self._ran_s(j) / 60:.0f} min and bills, and its node "

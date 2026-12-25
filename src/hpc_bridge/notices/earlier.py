@@ -86,16 +86,15 @@ def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, 
             why = f" ({unread})" if unread else ""
             out.append(f"{_who(b)}'s {what} is on record for this endpoint, on {where}; whether it "
                        f"still runs could not be read from the scheduler{why}, so it may still bill. stop_endpoint "
-                       "cancels every block of this endpoint and says when none is left.")
+                       "cancels it, and says when the scheduler lists it no more.")
         elif not b.jobs:
             out.append(f"{_who(b)} submitted a block's job on this endpoint at "
                        f"{_wall_clock(b.confirmed_at)}, on {where}, and the scheduler does not list it yet, so it may "
-                       "still start and bill. stop_endpoint cancels every block of this endpoint and says when none is "
-                       "left.")
+                       "still start and bill. stop_endpoint cancels it, and says when the scheduler lists it no more.")
         else:
             out.append(f"{_who(b)} left {_earlier_job_words(b.jobs)} on this endpoint, on {where} "
-                       f"— {_earlier_fate(app, b)}. stop_endpoint cancels it (every block of this endpoint) and says "
-                       "when none is left.")
+                       f"— {_earlier_fate(app, b)}. stop_endpoint cancels {'it' if len(b.jobs) == 1 else 'them'}, and "
+                       "says when the scheduler lists none any more.")
         if why_not is None:
             out.append("It is on the next block's terms: a yes to them reuses it instead of starting a second block.")
         elif why_not == "terms":
@@ -173,8 +172,7 @@ def _earlier_beside_note(blocks: list[EarlierBlock], *, pool: bool = False) -> s
         return (f"{whose}'s {which} on this endpoint, beside the blocks this campaign's pool "
                 f"starts: stop_endpoint cancels {it}, and the pool's blocks too unless "
                 "it keeps the campaign (campaigns=\"keep\"); say it to the user with these terms. ")
-    return (f"{whose}'s {which} beside this one: stop_endpoint cancels every block of this "
-            "endpoint, both included. ")
+    return f"{whose}'s {which} beside this one: stop_endpoint cancels {'both' if len(jobs) == 1 else 'them all'}. "
 
 
 def _earlier_released_note(jobs: list[str]) -> str:

@@ -211,6 +211,14 @@ async def test_a_refused_submit_gives_the_reservation_back_in_the_scheduler_s_wo
     assert [j["state"] in JOB_LIVE for j in _rows(w)] == [False, True]
 
 
+async def test_a_call_whose_block_another_call_saw_refused_says_so(w, monkeypatch):
+    """The other call has read the refusal, so this one has no verdict of its own to give: never "being submitted"."""
+    w.sched.knob(refuse=True)
+    monkeypatch.setattr(bring_up, "_still_watchable", lambda *a: False)
+    st = await _yes(w)
+    assert "is over: the scheduler refused its job" in st.notice and "being submitted" not in st.notice, st.notice
+
+
 async def test_a_yes_that_no_ledger_can_count_submits_nothing_and_runs_nothing_on_the_login_node(w, monkeypatch):
     """The state dir can hold no ledger: the question says a yes would start nothing, and a yes given all the same
     starts nothing, not even a check of the endpoint, whose only workers are on its login node."""
@@ -518,6 +526,57 @@ async def test_a_figure_the_accounting_gives_late_is_read_by_a_status_of_the_bud
     assert (said.envelope.spent, _row(w)["charged"], _row(w)["meter_source"]) == (0.25, 0.25, "sacct"), said
 
 
+async def _walltime_ran_out(w, monkeypatch) -> str:
+    """The block's job was read running a minute after its start, its node still starting, and then nobody asked until
+    long after its walltime. Its job: it billed 0.5."""
+    monkeypatch.setattr(governance, "READ_S", 0.5)
+    native = (await _yes(w, walltime="00:30:00")).block_job_id
+    w.clock.advance(60)
+    _ran(w, native, 60)
+    st = await bring_up._ensure_endpoint_up(w.app)
+    assert (st.status, st.session_spend_basis) == ("provisioning", "scheduler") and st.session_spend < 0.02, st
+    w.clock.advance(13 * HOUR)
+    w.sched.set(native, state="TIMEOUT", elapsed=1800, end_time=w.sched.job(native)["start_time"] + 1800)
+    return native
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("first", ["stop", "ask"])
+@pytest.mark.parametrize("says", ["its figure", "nothing"])
+async def test_a_block_that_ran_out_unwatched_is_billed_for_its_walltime(w, monkeypatch, says, first):
+    """Not for the minute it had run when it was last read, whether the accounting still knows it or not."""
+    _both_clocks(monkeypatch)
+    native = await _walltime_ran_out(w, monkeypatch)
+    if says == "nothing":
+        w.sched.knob(**({"no_history": True} if w.kind == "pbs" else {"sacct_down": True}))
+    if first == "ask":
+        await bring_up._ensure_endpoint_up(w.app)
+    st = await stopping._stop_endpoint(w.app)
+    assert (st.status, st.spend_stopped) == ("down", True) and (first == "ask" or native in st.notice), st
+    said = (pytest.approx(0.5, abs=0.02), "scheduler" if says == "its figure" else "clock")
+    assert (st.session_spend, st.session_spend_basis) == said, st
+    assert ("was not read yet" in st.notice) == (says == "nothing"), st.notice
+    got = await core._status(w.app)
+    assert (got.session_spend, got.session_spend_basis) == said, got
+
+
+@pytest.mark.slow
+async def test_the_spend_of_a_block_that_a_stop_ended_does_not_go_on(w, monkeypatch):
+    """The accounting has not said what it billed: its clock ends with it."""
+    _both_clocks(monkeypatch)
+    real, began = time.monotonic, w.clock.t
+    monkeypatch.setattr(time, "monotonic", lambda: real() + w.clock.t - began)
+    monkeypatch.setattr(governance, "READ_S", 0.5)
+    await _up(w)
+    w.clock.advance(600)
+    w.sched.knob(**({"no_history": True} if w.kind == "pbs" else {"sacct_down": True}))
+    st = await stopping._stop_endpoint(w.app)
+    assert st.status == "down" and st.session_spend == pytest.approx(600 / HOUR, abs=0.02), st
+    for _ in range(2):
+        w.clock.advance(900)
+        assert (await core._status(w.app)).session_spend == pytest.approx(st.session_spend, abs=0.005)
+
+
 async def test_the_answer_after_a_submit_does_not_wait_out_a_silent_accounting(w, monkeypatch):
     """The login node answers all but the accounting's read: the job is said as submitted, and a later reading has more."""
     monkeypatch.setattr(governance, "READ_SOON_S", 0.2)
@@ -740,6 +799,17 @@ async def test_a_queued_block_says_its_job_its_state_and_why_from_the_first_answ
         assert (st.status, st.block_state, st.block_job_id) == ("provisioning", "provisioning", native), st
         assert native in st.notice and "queued" in st.notice and reason in st.notice, st.notice
         assert st._waits and "ensure_endpoint_up(wait_s=60) waits for it in one call." in st.notice, st.notice
+
+
+async def test_a_queued_block_whose_scheduler_cannot_be_read_may_have_started(w, monkeypatch):
+    native = (await _yes(w)).block_job_id
+    monkeypatch.setattr(counterpart_driver, "READ_EVERY_S", 0.0)
+    assert f"{native} is queued" in (await bring_up._ensure_endpoint_up(w.app)).notice
+    down = node_block.login_down(monkeypatch)
+    notice = (await bring_up._ensure_endpoint_up(w.app)).notice
+    assert f"{native} was queued" in notice and "may have started since" in notice, notice
+    down[0] = False
+    assert f"{native} is queued" in (await bring_up._ensure_endpoint_up(w.app)).notice
 
 
 @pytest.mark.slow
@@ -1205,6 +1275,17 @@ async def test_a_teardown_ends_the_job_before_it_deletes_the_endpoint(w):
     assert (st.status, gone, len(_cancels(w))) == ("down", [EID], 1), st
     assert w.sched.job(native)["state"] not in ("PENDING", "RUNNING")
     assert _row(w)["state"] not in JOB_LIVE
+
+
+@pytest.mark.slow
+async def test_a_teardown_says_that_it_ended_another_session_s_block(w):
+    """It must end it, for nothing could once the endpoint is gone. A stop leaves it alone."""
+    theirs = (await _yes(w)).block_job_id
+    w2 = _later(w, first_gone=False)
+    gone = _deletes(w2)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone) == ("down", [EID]) and w.sched.job(theirs)["state"] == "CANCELLED", st
+    assert "Another hpc-bridge session's block" in st.notice and theirs in st.notice, st.notice
 
 
 @pytest.mark.slow
@@ -1942,6 +2023,39 @@ async def test_a_stop_with_nothing_connected_reaches_the_block_on_record(w, monk
     else:
         assert st.status == "draining" and st.spend_stopped is not True and listed and open_, st
     assert native in st.notice
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("call", ["a stop", "a stop that reaches nothing", "a teardown"])
+async def test_with_nothing_connected_a_live_session_s_block_does_not_hide_a_gone_one_s(w, monkeypatch, call):
+    """Two blocks on one endpoint: the server of the first is gone, that of the second runs on."""
+    def is_server(it, pid, alive):
+        it.app.batch_owner = me = Owner(host=Owner.here().host, pid=pid)
+        monkeypatch.setattr(earlier, "_me", lambda: me)
+        ledger_of(it.app).pid_alive = lambda p: p in alive
+
+    is_server(w, 1111, {1111})
+    first = (await _yes(w)).block_job_id
+    w2 = _later(w, first_gone=False)
+    is_server(w2, 2222, {2222})
+    await bring_up._ensure_endpoint_up(w2.app)
+    second = (await _yes(w2, walltime="00:30:00")).block_job_id
+    assert second not in (None, first)
+    w3 = _later(w2, first_gone=False)
+    is_server(w3, 3333, {2222, 3333})
+    w3.app.state = EndpointState()
+    if call == "a stop that reaches nothing":
+        async def unknown(app, recs):
+            return None, None, "the record does not say how to reach it"
+        monkeypatch.setattr(earlier, "_facility", unknown)
+    st = await (stopping._teardown_endpoint if call == "a teardown" else stopping._stop_endpoint)(w3.app)
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert first in st.notice and second in st.notice, st.notice
+    ended = "CANCELLED" if call == "a stop" else "PENDING"
+    assert [w.sched.job(j)["state"] for j in (first, second)] == [ended, "PENDING"]
+    if call == "a stop":
+        assert "NOT confirmed" not in st.notice and f"released {first}" in st.notice, st.notice
+        assert [b["job"] for b in earlier._records(w3.app, EID)[0]] == [second]
 
 
 @pytest.mark.slow
@@ -4063,6 +4177,7 @@ async def test_a_batch_s_window_and_size_are_its_block_s(tmp_path, monkeypatch, 
     worker stays free for a command. What the node's job inherited from the worker that submitted it, the login
     shape's, says nothing of its block."""
     monkeypatch.setenv("PARSL_WORKER_COUNT", "2")
+    _memory(monkeypatch, (None, None))   # (not said, whatever machine this runs on: the memory's share is below)
     w = _shares("slurm", tmp_path / "node", queue)
     capacity, sizing, measure = await _window(w, tmp_path / "rows", block, **said)
     workers = min(asked, w.app.shapes["compute"].block.driver.measure.cpus)
@@ -4135,6 +4250,7 @@ async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first
     """A restart, and the block of the new yes is of the other kind (the batch moved to the facility's other route, or an
     older hpc-bridge sent the rows), with two rows out: they stay with the kind that sent them, and the third goes to
     the block that the new yes brought. Each runs once."""
+    _memory(monkeypatch, (None, None))   # (it bounds no window here, whatever machine this runs on)
     w = _world(kind, tmp_path)
     if first == "globus":
         _names_none(w)
