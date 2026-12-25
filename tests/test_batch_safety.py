@@ -487,10 +487,10 @@ async def test_c4_a_campaign_chunk_absent_from_every_recorded_group(tmp_path, id
     though its task may be in a group no record names (a pool runner rebuilt after a failed send mints a new one). A
     non-idempotent chunk is never sent again on absence alone; an idempotent one still is."""
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _new_app, _opened, _pool_runners, _rows, _sent, _world
+    from tests.support.facility_pool import _new_app, _opened, _pool_runners, _rows, _sent, facility_world
     from tests.test_campaign_phase3a_r1 import _late
 
-    world = _late(_world(tmp_path))
+    world = _late(facility_world(tmp_path))
     c = (await _opened(world.app)).campaign
     b = await _rows(world.app, c.campaign_id, 2, idempotent=idempotent)   # one row a chunk, two chunks
     first = _pool_runners(world, c.token)[0]

@@ -47,7 +47,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 The world: tests/support/facility_world.py's — a facility endpoint bound through the real connect path, its metadata
 the REAL Polaris template and schema (`tests/mep_fixtures/polaris-2026-11-30.json`, S3b's free read) or the fake
 `pbs_mep` profile's own files (strict schema); a campaign's chunk runs on a "block" that is this machine's bash with a PBS job's
-environment. And test_campaign_phase3a's SSH world for the SSH texts.
+environment.
 """
 from __future__ import annotations
 
@@ -58,9 +58,8 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
-from tests.fakes import MEP_UUID, FakeFacility
+from tests.fakes import MEP_UUID
 from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
@@ -169,12 +168,6 @@ def _says_uep_exit(text: str, minutes: int) -> None:
     """The S6 clause, where the template fixes the user endpoint's idle exit."""
     for word in ("if that is skipped", "external cancel", "user endpoint exits",
                  f"about {minutes} min after the last result", "at the latest at", "walltime"):
-        assert word in text, (word, text)
-
-
-def _says_walltime_only(text: str) -> None:
-    """The S6 clause, where nothing fixes the user endpoint's idle exit: the block's walltime is its sure end."""
-    for word in ("if that is skipped", "external cancel", "at the latest at", "walltime"):
         assert word in text, (word, text)
 
 
@@ -619,15 +612,15 @@ async def test_the_ask_shows_the_template_keys_it_would_send(tmp_path, monkeypat
     assert {k: v for k, v in sent.items() if k != "hpcb_pool"} == shown, (sent, shown)
 
 
-async def test_the_ask_shows_the_keys_on_hpc_bridges_own_ssh_endpoint_too(tmp_path):
+async def test_the_ask_shows_the_job_each_block_is_on_a_personal_route(tmp_path):
     from tests.test_campaign_phase3a import _open as open3a
     from tests.test_campaign_phase3a import _world
 
-    w = _world(tmp_path)
-    ask = await open3a(w.app)
+    ask = await open3a(_world(tmp_path).app)
     shown = ask.user_endpoint_config or {}
-    assert ask.phase == "needs_confirmation" and shown.get("max_blocks") == 2 and shown.get("init_blocks") == 0, ask
-    assert "drain_period" in shown and "hpcb_block" not in shown, shown
+    assert ask.phase == "needs_confirmation" and shown.get("max_blocks") == 2, ask
+    assert (shown.get("partition"), shown.get("walltime"), shown.get("nodes")) == ("main", "01:00:00", 1), shown
+    assert "partition=main" in (ask.notice or "") and not [k for k in shown if k.startswith("hpcb_")], ask
 
 
 # ---- 4. a strict schema: the fake pbs_mep facility (Anvil's contract) ----------------------------------------------------
@@ -690,110 +683,6 @@ async def test_the_strict_schemas_bounds_are_refused_by_name(tmp_path, monkeypat
 
 
 # ---- 5. the texts: a block's idle release is not its sure end (S6) ------------------------------------------------------
-
-def _ssh_fake(*, fresh: bool = True) -> AppCtx:
-    f = FakeFacility()
-    f.workers = 1
-    f.fresh_ueps = fresh
-    return AppCtx(facility=f, profile=Profile())
-
-
-def test_the_ssh_switch_fate_names_the_user_endpoints_exit():
-    """Red on main: "it idle-releases ~600s after its last task (min_blocks=0)" — hpc-bridge's own template lets an idle
-    compute user endpoint exit after 20 heartbeats of 30 s (about 11 min after the last result, counting the two
-    heartbeats D6's texts count)."""
-    from hpc_bridge.notices.spend import _ssh_block_fate
-
-    fate, _held = _ssh_block_fate(_ssh_fake(), True, None)
-    assert "idle-releases ~600s after its last task (min_blocks=0)" in fate, fate   # the words a test already pins
-    _says_uep_exit(fate, 11)
-
-
-def test_an_ssh_block_with_no_user_endpoint_exit_names_its_walltime():
-    """Red on main: an endpoint of an earlier plugin keeps one compute user endpoint that never exits on its own."""
-    from hpc_bridge.notices.spend import _ssh_block_fate
-
-    fate, _held = _ssh_block_fate(_ssh_fake(fresh=False), True, None)
-    _says_walltime_only(fate)
-
-
-def test_an_earlier_servers_running_block_names_the_user_endpoints_exit():
-    """Red on main: "still billing: it idle-releases ~600s after its last task, or ends at its walltime"."""
-    from hpc_bridge.context import EarlierBlock
-    from hpc_bridge.notices.earlier import _earlier_fate
-
-    b = EarlierBlock(endpoint_id="eid-1", request="7", facility="fakehpc", partition="main", account=None,
-                     uec_hash=None, scheduler="slurm", confirmed_at=time.time() - 300, job="40",
-                     walltime_s=3600.0, jobs=(("40", "R", "None", "RUNNING"),))
-    _says_uep_exit(_earlier_fate(_ssh_fake(), b), 11)
-
-
-def test_the_billed_bounds_note_names_the_user_endpoints_exit():
-    """Red on main: "The block idle-releases after ~600s once nothing runs or is queued"."""
-    from hpc_bridge.context import ShapeRuntime
-    from hpc_bridge.notices.block import _billed_bounds_note
-
-    note = _billed_bounds_note(_ssh_fake(), ShapeRuntime(user_endpoint_config={"compute": True,
-                                                                                "walltime": "00:30:00"}))
-    assert "idle-releases after ~600s" in note, note
-    _says_uep_exit(note, 11)
-
-
-def test_an_old_endpoints_relaunched_block_may_bill_to_its_walltime():
-    """Red on main: on an endpoint of an earlier plugin (one compute user endpoint, never exiting) "the block it starts
-    runs it and then idles out (~10 min after its last task)" — the stop's own cancel is S6's external cancel, after
-    which a relaunched block was held past max_idletime; with no user endpoint exit, to its walltime."""
-    from hpc_bridge.context import SentCheck
-    from hpc_bridge.notices.stop import _check_pending_notice
-
-    app = _ssh_fake(fresh=False)
-    check = SentCheck(future=None, task_id="check-1", sent_at=time.time() - 60)
-    text = _check_pending_notice(app, [check], released=None, unknown=False, waited_s=0.0, fresh=False)
-    assert "idles out (~10 min after its last task" in text, text
-    _says_walltime_only(text)
-
-
-async def test_the_ssh_stop_backstop_names_the_user_endpoints_exit(monkeypatch):
-    """Red on main: "No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block ~10 min after
-    its last task." (the cold release channel's backstop)."""
-    from hpc_bridge.context import Block, ShapeRuntime
-    from hpc_bridge.lifecycle import EndpointState
-    from hpc_bridge.server import _stop_endpoint
-    from tests.support.runners import _FakeRunner, _Res
-    from tests.support.sessions import _scripted_login
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_fake()
-    app.state = EndpointState(endpoint_id="eid-1")
-    now = time.monotonic()
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True},
-                                         runner=_FakeRunner("eid-1", _Res(0, "", "")), spend_confirmed=True,
-                                         block=Block(warm_confirmed_at=now, since=now, job="112"))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"},
-                                       block=Block(warm_confirmed_at=1.0))
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining", res
-    assert "No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block" in res.notice
-    _says_uep_exit(res.notice, 11)
-
-
-async def test_an_ssh_campaigns_terms_and_drain_name_the_user_endpoints_exit(tmp_path):
-    """Red on main: 3a's open and drain notices say a pool's blocks are "released after 120 s idle" / "idle-release
-    after 120 s" — a pool's user endpoint is hpc-bridge's own template's (20 heartbeats: about 11 min)."""
-    from hpc_bridge import server
-    from tests.test_campaign_phase3a import _open as open3a
-    from tests.test_campaign_phase3a import _opened as opened3a
-    from tests.test_campaign_phase3a import _world
-
-    w = _world(tmp_path)
-    ask = await open3a(w.app, envelope={"deadline_hours": 24, "cap": 1000})
-    assert ask.phase == "needs_confirmation", ask
-    _says_uep_exit(ask.notice or "", 11)
-    out = await opened3a(w.app)
-    r = await server._cancel(w.app, out.campaign.campaign_id, "drain")
-    _says_uep_exit(r.notice or "", 11)
-
 
 def test_the_open_campaign_tool_doc_says_a_facility_campaign_drains():
     """Red on main: the tool's doc said a facility endpoint's campaign was not built yet."""

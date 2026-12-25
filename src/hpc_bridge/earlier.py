@@ -10,23 +10,22 @@ endpoint by the `uep.<eid>` marker.
 
 So every billed block request is RECORDED in the ledger (`Ledger.record_block`, the `block` table) when its spend is
 confirmed, before its check is sent (`record_request`), with its scheduler job once a check reports it (`record_up`).
+A block is a node job (hpc_bridge.counterpart_driver) on an endpoint hpc-bridge stood up, recorded by the ledger row of
+its job; behind Globus Compute (a facility's multi-user endpoint, one the user runs) it is recorded by its config.
 A later process:
-- reads the records of the endpoint it binds and checks them against the scheduler (`verify`: the endpoint's own
-  pilots by its marker, through the free login endpoint — at connect, and before a spend question or a billed start):
-  a record whose job is gone is closed quietly; what is still there is named, never "Nothing is started or billed yet".
-- finds a block that is a node job (hpc_bridge.counterpart_driver) by the ledger row of its job, on the record: the
-  scheduler's word on that job is read with it, and a yes on its terms goes on with that job.
+- reads the records of the endpoint it binds and checks each node job against the scheduler (`verify`: by its ledger
+  row, through the free login endpoint — at connect, and before a spend question or a billed start): a record whose job
+  is gone is closed quietly; what is still there is named, never "Nothing is started or billed yet".
 - reuses one on the same terms (`reuse_for` / `adopt`): a yes whose block config would be the recorded one (the hash of
-  the config it would send) takes that block request, so its check lands on that block — no second block.
+  the config it would send) goes on with that job — no second block.
 - asks before a second one (`must_ask`): a yes while such a block bills, on other terms or one it cannot reuse (held,
   unverified), and that no spend question of this process named, answers `needs_confirmation` naming it.
 - with no endpoint bound, a stop reaches each recorded endpoint again (`stop_cold`: the facility from the recorded
-  catalog entry, a scratch context, the stop every bound SSH endpoint gets) and is `down` only once that stop is. A
-  facility multi-user endpoint is named from its record (no scheduler channel there), never claimed stopped.
+  catalog entry, a scratch context, the stop every bound endpoint gets) and is `down` only once that stop is. A block
+  behind Globus Compute is named from its record (no scheduler channel there), never claimed stopped.
 Ownership: only this hpc-bridge's records (the ledger is this machine's local disk), and only a server that is gone —
-or this one: a block of another server still running is that session's, never reused or released from a cold process
-(its own stop releases it; a stop of a session bound to the same endpoint releases every block there, as it always
-has). The release itself is every stop's: by the endpoint's own marker, never a job hpc-bridge did not start.
+or this one: a block of another server still running is that session's, never reused or released from here (its own stop
+releases it).
 """
 from __future__ import annotations
 
@@ -40,12 +39,12 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
-from . import binding, config, meter, resources, scheduler_ops
+from . import binding, config, meter, resources
 from .catalog.entry import CatalogEntry
 from .context import (
     AppCtx,
@@ -58,8 +57,8 @@ from .context import (
     facility_key,
     facility_meta,
     facility_uep,
+    serves,
 )
-from .facility.remote import block_number
 from .ledger import JOB_LIVE, Ledger, NoLedgerHere, Owner
 from .lifecycle import EndpointState
 from .models import EndpointStatus, ShellOutcome
@@ -86,15 +85,15 @@ from .sched_adapter import adapter_for
 
 # A read of the scheduler this recent stands for the spend question and the billed start that follow it.
 VIEW_TTL_S = 60.0
-# A request with no job seen and no pilot listed, this young, may still have its check queued: named, kept. Older: gone.
+# A node job submitted this recently may not be in the scheduler's listing yet: named, kept. Older: gone.
 YOUNG_S = 600.0
 # The scheduler read's own bound: the login worker may be cold, and a connect or a spend question must not hang on it.
 VERIFY_WAIT_S = 30.0
 # With no scheduler read to say otherwise (a facility endpoint's record, or an endpoint this process cannot reach), a
 # record is closed only once its block cannot still run: past when it came up plus its walltime, or — never seen up —
 # past when it was asked for plus this queue allowance plus its walltime (a block can wait days in a busy queue; three
-# days is the most hpc-bridge presumes). A walltime not on the record is taken as UNKNOWN_WALLTIME_S. On an SSH endpoint
-# it can read, a scheduler read closes a record whose block is gone long before (`verify`).
+# days is the most hpc-bridge presumes). A walltime not on the record is taken as UNKNOWN_WALLTIME_S. A node job's
+# record closes long before, once the scheduler lists the job no more (`verify`).
 QUEUE_ALLOWANCE_S = 3 * 86400.0
 UNKNOWN_WALLTIME_S = 2 * 86400.0
 # A block past its walltime's end by this much cannot still run (the scheduler's kill grace, a requeue aside).
@@ -187,11 +186,12 @@ def wire_hash(app: AppCtx, uec: dict) -> str:
     return hashlib.sha256(json.dumps(sent, sort_keys=True, default=str).encode()).hexdigest()[:24]
 
 
-def _request(app: AppCtx, uec: dict) -> str:
-    """A block request's key: its `hpcb_block` (an endpoint this plugin stood up: one user endpoint per request), else
-    the hash of its config (a facility endpoint, an endpoint of an earlier plugin: the config is the user endpoint)."""
-    n = block_number(uec.get("hpcb_block"))
-    return str(n) if n is not None else "cfg:" + wire_hash(app, uec)
+def _request(app: AppCtx, rt: ShapeRuntime) -> str:
+    """What the record of the shape's block is kept by: the ledger row of its job for a node job, else the hash of its
+    config (behind Globus Compute the config is the user endpoint)."""
+    if rt.block.driver is not None and rt.block.reservation is not None:
+        return rt.block.reservation
+    return "cfg:" + wire_hash(app, rt.user_endpoint_config)
 
 
 def _wall(mono: float) -> float:
@@ -215,9 +215,9 @@ def _nodes(app: AppCtx, uec: dict[str, Any]) -> int | None:
 
 
 def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
-    """Spend was confirmed for a NEW block request on the bound endpoint (warmth._provision, once its block request is
-    drawn and before its check is sent): recorded, with how to reach the endpoint again — the facility id and the
-    catalog entry it was bound from — its terms and this server. A record that cannot be written (the state dir on a
+    """Spend was confirmed for a NEW block request on the bound endpoint (warmth._provision, before its check is sent):
+    recorded, with how to reach the endpoint again — the facility id and the catalog entry it was bound from — its
+    terms and this server; the record of a node job it took over (`adopt`) closes. One not written (the state dir on a
     network filesystem, a write that failed) never fails the call: why is kept on the runtime (`rt.unrecorded`), and
     the answer that confirmed the block says it (`receipt`) — a later session will not know this block bills."""
     eid = app.state.endpoint_id
@@ -230,19 +230,22 @@ def record_request(app: AppCtx, rt: ShapeRuntime) -> None:
     bound = app.bound_entry if app.bound_entry is not None else (
         _pinned_entry(app) if app.machine is None else None)
     entry = bound.model_dump_json() if bound is not None else None
-    me, request = _me(), _request(app, uec)
+    me, request, reused = _me(), _request(app, rt), rt.earlier_reused
     # the facility by its catalog id, as the envelopes, hand submits and jobs key it — never the spelling typed (review
     # round 6, N3: a cold stop keyed by a pin's subject missed this session's hand submits and jobs)
     named = app.bound_entry is not None or bool(app.machine) or bool(pin)
     try:
-        _ledger(app).record_block(
+        led = _ledger(app)
+        led.record_block(
             eid, request, facility=facility_key(app) if named else None, entry=entry,
-            mep=facility_caps(app).facility_endpoint, scheduler=_scheduler(app), uec_hash=wire_hash(app, uec),
+            mep=not serves(app), scheduler=_scheduler(app), uec_hash=wire_hash(app, uec),
             partition=uec.get("partition"), account=uec.get("account"),
             walltime_s=config._parse_hhmmss(uec.get("walltime")) or None, session=app.session_token,
             owner_host=me.host, owner_pid=me.pid, owner_start=me.started, owner_ns=_me_ns(),
             owner_machine=_machine_id(), nodes=_nodes(app, uec),
             row=rt.block.reservation if rt.block.driver is not None else None)
+        if reused is not None and reused.request != request:
+            led.end_blocks(eid, [reused.request], how="taken over")
         rt.unrecorded = None
     except NoLedgerHere as exc:
         rt.unrecorded = str(exc)   # the ledger cannot live there: nothing can be recorded
@@ -261,7 +264,7 @@ def record_up(app: AppCtx, rt: ShapeRuntime, job: str | None, since: float) -> N
         return
     try:
         led = _ledger(app)
-        req = _request(app, rt.user_endpoint_config)
+        req = _request(app, rt)
         if not any(r["request"] == req for r in led.open_blocks(eid)):
             record_request(app, rt)
         led.block_up(eid, req, job, at=_wall(since))
@@ -271,16 +274,16 @@ def record_up(app: AppCtx, rt: ShapeRuntime, job: str | None, since: float) -> N
         _warn("updated", exc)
 
 
-def end_endpoint(app: AppCtx, eid: str, how: str) -> None:
-    """Every block of the endpoint is gone (a stop's confirmed `down`: its release cancelled every block of the
-    endpoint, by its marker; a teardown): its records close. A node job has no marker: one whose ledger row still
-    stands (another session's that a stop left alone) keeps its record."""
+def end_endpoint(app: AppCtx, eid: str, how: str, *, older: bool = True) -> None:
+    """The endpoint's blocks are gone: its records close, but those of the node jobs whose ledger row still stands
+    (another session's, which it left alone). `older`: those of blocks that name no row too, which an older version had
+    the endpoint start (after a teardown nothing can be learnt of them: `left_by_older`; a stop leaves them)."""
     view = app.earlier.pop(eid, None)
     try:
         led = _ledger(app)
         opened = led.open_blocks(eid)
         kept = {str(r["request"]) for r in opened
-                if r.get("row") and (led.job(str(r["row"])) or {}).get("state") in JOB_LIVE}
+                if ((led.job(str(r["row"])) or {}).get("state") in JOB_LIVE if r.get("row") else not older)}
         led.end_blocks(eid, None if not kept else [r["request"] for r in opened if r["request"] not in kept], how=how)
     except NoLedgerHere:
         return
@@ -311,13 +314,12 @@ def end_rows(app: AppCtx, eid: str, rows: Iterable[str], how: str) -> None:
 def hold_request(app: AppCtx, rt: ShapeRuntime, why: str) -> None:
     """This block request's check failed on a submit that may have queued its job (`why`: runner.queued_cause; #212,
     warmth._provision): its record stays open and is marked held, so a later server names it as a job that may be
-    queued and never reuses it (`_reusable`) — a check to it would start its user endpoint again and submit another
-    job."""
+    queued — a check to it would start its user endpoint again and submit another job."""
     eid = app.state.endpoint_id
     if eid is None:
         return
     try:
-        _ledger(app).hold_block(eid, _request(app, rt.user_endpoint_config), why)
+        _ledger(app).hold_block(eid, _request(app, rt), why)
     except NoLedgerHere:
         return
     except Exception as exc:  # noqa: BLE001
@@ -330,7 +332,7 @@ def end_request(app: AppCtx, rt: ShapeRuntime, how: str) -> None:
     if eid is None:
         return
     try:
-        _ledger(app).end_blocks(eid, [_request(app, rt.user_endpoint_config)], how=how)
+        _ledger(app).end_blocks(eid, [_request(app, rt)], how=how)
     except NoLedgerHere:
         return
     except Exception as exc:  # noqa: BLE001
@@ -372,6 +374,14 @@ def _records(app: AppCtx, eid: str | None = None) -> tuple[list[dict], str | Non
         except Exception as exc:  # noqa: BLE001
             _warn("closed", exc)
     return keep, None
+
+
+def left_by_older(app: AppCtx, eid: str) -> tuple[list[dict], str | None]:
+    """The open records on a personal route's endpoint of blocks that are no job of hpc-bridge's own: an older version
+    had the endpoint start them, and this one does not end them (they normally end with their endpoint).
+    (rows, problem), as `_records`."""
+    rows, problem = _records(app, eid)
+    return [r for r in rows if not r.get("row") and not r.get("mep")], problem
 
 
 def _whose(app: AppCtx, r: dict) -> str:
@@ -422,15 +432,12 @@ def _block(r: dict, *, jobs: tuple = (), verified: bool = True) -> EarlierBlock:
 
 async def verify(app: AppCtx, eid: str, run_login: LoginRunner) -> EarlierView:
     """Read what earlier servers left on endpoint `eid`, check it against the scheduler and keep it
-    (`app.earlier[eid]`). On an SSH endpoint ONE login-shape command lists the endpoint's pilots by its marker
-    (scheduler_ops._pilot_status_cmd: live and finished, each with its user endpoint and the block request that user
-    endpoint was started for); a record matches its job, or a pilot of its block request (a pilot the endpoint started
-    again for it); the record of a node job is matched by its job's own row (`_read_node_jobs`). A record whose block is
-    gone — its job no longer listed, a pilot of it finished, or no pilot of it long after it was asked for — is closed
-    quietly. A facility endpoint is named from its records alone (no scheduler channel there). A listing that cannot be
-    read names the records unverified. A record that cannot be read keeps what the last good read saw, unverified, and
-    marks the view `record_unread` (review round 4: an empty view had wiped a verified block, and connect and the next
-    yes went on as if nothing billed); a good read clears it."""
+    (`app.earlier[eid]`). On an endpoint whose blocks are node jobs, each is read by its job's row (`_read_node_jobs`),
+    and a record whose job is gone is closed quietly. A block behind Globus Compute, or one an older version had this
+    endpoint start, is named from its record alone, unverified. A listing that cannot be read names the records
+    unverified. A record that cannot be read keeps what the last good read saw, unverified, and marks the view
+    `record_unread` (review round 4: an empty view had wiped a verified block, and connect and the next yes went on as
+    if nothing billed); a good read clears it."""
     rows, problem = _records(app, eid)
     now = time.monotonic()
     if problem is not None:
@@ -447,16 +454,14 @@ async def verify(app: AppCtx, eid: str, run_login: LoginRunner) -> EarlierView:
     ours = {str(r["request"]) for r in rows if _let_go_here(app, r)}
     if not rows:
         view = EarlierView(at=now)
-    elif not facility_caps(app).can_meter_scheduler:
+    elif not serves(app):
         view = EarlierView(at=now, blocks=tuple(_block(r, verified=False) for r in rows
                                                 if str(r["request"]) in named))
     else:
-        pilots, jobs = [r for r in rows if not r.get("row")], [r for r in rows if r.get("row")]
-        read = [await _read_scheduler(app, eid, pilots, now, run_login)] if pilots else []
-        read += [await _read_node_jobs(app, eid, jobs, now, run_login)] if jobs else []
-        view = EarlierView(at=now, blocks=tuple(replace(b, ours=b.request in ours) for v in read for b in v.blocks
-                                                if b.request in named),
-                           unread=next((v.unread for v in read if v.unread is not None), None))
+        jobs = [r for r in rows if r.get("row")]
+        view = await _read_node_jobs(app, eid, jobs, now, run_login) if jobs else EarlierView(at=now)
+        read = [*view.blocks, *(_block(r, verified=False) for r in rows if not r.get("row"))]
+        view = replace(view, blocks=tuple(replace(b, ours=b.request in ours) for b in read if b.request in named))
     app.earlier[eid] = view
     return view
 
@@ -478,9 +483,38 @@ def _scheduler_of(app: AppCtx, rows: list[dict]) -> str:
     return _scheduler(app) or next((r["scheduler"] for r in rows if r.get("scheduler")), None) or "slurm"
 
 
+# Why a node job waits, in the scheduler's words (`meter.job_reading`'s reason), where it never starts as it is:
+# - a HOLD (JobHeldUser / JobHeldAdmin, JobHoldMaxRequeue, "launch failed requeued held", "job requeued in held state";
+#   the meter's "held", and the comment, for a PBS job in state H): not until someone releases it;
+_HOLD_REASON = re.compile(r"JobHe?ld|JobHold|requeued.held|held state|^held\b", re.I)
+# - a request that can never be met AS SUBMITTED (Slurm leaves such a job PENDING forever unless EnforcePartLimits
+#   rejects it at submit): a per-job limit of the partition, QOS or association, an invalid account or QOS, a QOS the
+#   association may not use, a constraint no node has, a dependency that can never be satisfied — and PBS Pro's own
+#   "Can Never Run" comment.
+_NOT_AS_SUBMITTED = re.compile(
+    r"PartitionTimeLimit|PartitionNodeLimit|PartitionConfig|BadConstraints|InvalidAccount|InvalidQOS|QOSNotAllowed|"
+    r"AccountNotAllowed|DependencyNeverSatisfied|(?:QOS|Assoc)\w*PerJob\w*|QOSMin\w*|Can Never Run", re.I)
+# Slurm's states of a job that is itself held (REQUEUE_HOLD, RESV_DEL_HOLD, SPECIAL_EXIT).
+_HELD_STATE = re.compile(r"\w*_HOLD|SPECIAL_EXIT")
+
+
+def _state(word: str, reason: str) -> str:
+    """What a node job's state in the scheduler (`word`, as the meter reads it) and the reason it waits mean for it:
+    H, held (it never starts until released); N, never started as submitted; R, running; else the word's first letter,
+    waiting — on a limit or an outage that clears too, since that job may start later and bill."""
+    word = word.upper()
+    if word in ("RUNNING", "RESIZING"):
+        return "R"
+    if _HELD_STATE.fullmatch(word) or _HOLD_REASON.search(reason):
+        return "H"
+    if _NOT_AS_SUBMITTED.search(reason):
+        return "N"
+    return "P" if word[:1] in ("H", "R") else word[:1]
+
+
 async def _read_node_jobs(app: AppCtx, eid: str, rows: list[dict], now: float, run_login: LoginRunner) -> EarlierView:
-    """The records whose block is a node job, each by its job's row in the ledger and what the scheduler's accounting
-    and listing say of that job: found by its id, or by its name (`hpcb-<row>`) where its server ended before the
+    """The records of node jobs, each by its job's row in the ledger and what the scheduler's accounting and listing say
+    of that job: found by its id, or by its name (`hpcb-<row>`) where its server ended before the
     submit's answer came. One the scheduler lists live is kept with its state; one that is over, or was never submitted,
     is closed; one just submitted that is not listed yet is kept with no job."""
     try:
@@ -518,9 +552,9 @@ async def _read_node_jobs(app: AppCtx, eid: str, rows: list[dict], now: float, r
                 if got.live and j.get("native_id"):
                     # the listing's own word: a reading counts a PBS job that is exiting (E) as running
                     ending = view.live.get(meter.base_id(j["native_id"])) in meter._LEAVING
-                    row = [ENDING if ending else got.state, str(j["native_id"]), "", got.reason or ""]
-                    blocks.append(replace(_block(r, jobs=scheduler_ops._live_pilots([row])),
-                                          deadline=j.get("deadline")))
+                    word, reason = ENDING if ending else got.state, (got.reason or "").strip()
+                    job = (str(j["native_id"]), _state(word, reason), reason[:120], word[:20])
+                    blocks.append(replace(_block(r, jobs=(job,)), deadline=j.get("deadline")))
                 elif got.source == "missing" and time.time() - float(r["confirmed_at"]) <= YOUNG_S:
                     blocks.append(_block(r))
                 else:
@@ -530,46 +564,6 @@ async def _read_node_jobs(app: AppCtx, eid: str, rows: list[dict], now: float, r
         _warn("checked", exc)
         return EarlierView(at=now, blocks=tuple(_block(r, verified=False) for r in rows),
                            unread=f"{type(exc).__name__}: {str(exc)[:160]}")
-    return EarlierView(at=now, blocks=tuple(blocks))
-
-
-async def _read_scheduler(app: AppCtx, eid: str, rows: list[dict], now: float, run_login: LoginRunner) -> EarlierView:
-    sched = _scheduler_of(app, rows)
-    n = next((int(r["request"]) for r in rows if str(r["request"]).isdigit()), None)
-    cmd = scheduler_ops._pilot_status_cmd(sched, eid, request=n)
-    stdout, why = await _read_login(run_login, cmd)
-    meta = [ln.split() for ln in stdout.split("\n") if ln.startswith(("HPCB_FAIL ", "HPCB_DIR ", "HPCB_BREQ "))]
-    if why is None and {w[1] for w in meta if w[0] == "HPCB_FAIL" and len(w) > 1} & {"squeue", "qstat"}:
-        why = "the scheduler's listing failed"
-    if why is not None:
-        return EarlierView(at=now, blocks=tuple(_block(r, verified=False) for r in rows), unread=why)
-    listed = scheduler_ops._pilot_rows(stdout)
-    done = scheduler_ops._DONE_STATES
-    live = scheduler_ops._live_pilots([r for r in listed if r and r[0][:1].upper() not in done])
-    finished = [r[1] for r in listed if len(r) > 1 and r[0][:1].upper() in done]
-    uep = {w[1]: w[2] for w in meta if w[0] == "HPCB_DIR" and len(w) > 2}
-    asked = {w[1]: w[2] for w in meta if w[0] == "HPCB_BREQ" and len(w) > 2}
-
-    def request_of(job: str) -> str | None:
-        u = uep.get(job)
-        return asked.get(u) if u is not None else None
-
-    blocks, gone = [], []
-    for r in rows:
-        req = str(r["request"])
-        jobs = tuple(p for p in live if (r["job"] and p[0] == r["job"]) or request_of(p[0]) == req)
-        if jobs:
-            blocks.append(_block(r, jobs=jobs))
-        elif (r["job"] or any(request_of(j) == req for j in finished)
-              or time.time() - float(r["confirmed_at"]) > YOUNG_S):
-            gone.append(req)    # its block is gone: closed quietly
-        else:
-            blocks.append(_block(r))   # asked for recently, no pilot listed yet: its check may still be queued
-    if gone:
-        try:
-            _ledger(app).end_blocks(eid, gone, how="gone")
-        except Exception as exc:  # noqa: BLE001
-            _warn("closed", exc)
     return EarlierView(at=now, blocks=tuple(blocks))
 
 
@@ -590,7 +584,7 @@ async def refresh(app: AppCtx, eid: str | None, run_login: LoginRunner | None, *
     if problem is None and not any(_whose(app, r) in ("earlier", "elsewhere") for r in rows):
         app.earlier[eid] = EarlierView(at=time.monotonic())
         return app.earlier[eid]
-    if run_login is None and facility_caps(app).can_meter_scheduler:
+    if run_login is None and serves(app):
         return view
     return await verify(app, eid, run_login or _no_runner)
 
@@ -654,7 +648,7 @@ def _unbound_key(app: AppCtx) -> str:
     return f"unbound:{bound.subject if bound is not None else config.machine() or ''}"
 
 
-async def _no_runner(cmd: str) -> ShellOutcome:   # a facility endpoint's verify reads no scheduler
+async def _no_runner(cmd: str) -> ShellOutcome:   # a block behind Globus Compute is read from its record alone
     raise RuntimeError("no login endpoint")
 
 
@@ -684,23 +678,11 @@ def _forget(app: AppCtx, eid: str, request: str) -> None:
 # --- reused on the same terms, else asked about ---------------------------------------------------------------------
 
 
-class Reuse(NamedTuple):
-    """An earlier block a new block request takes over (`reuse_for`), with the steward key its config matched with:
-    `adopt` sets that very key, never one read again (a read that failed there would adopt the request under another
-    config — a new user endpoint, a second block)."""
+def _same_config(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
+    """`uec` would ask for b's block: the config it would send is the one on b's record.
 
-    block: EarlierBlock
-    steward: dict[str, str] | None
-
-
-def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, str] | None]:
-    """(whether `uec` would ask for b's user endpoint, the steward key that comparison put in): the config it would
-    send, with b's block request — and b's steward key as its record says, or none, WHATEVER this process's flag (a
-    block's config is byte for byte the same for its life: hpc_bridge.stewards) — is b's. A record whose steward key
-    cannot be read is never the same config: asked about, never reused under another one.
-
-    A facility endpoint's record (`b.mep`): its key is one per session and terms, so the same terms are not the same
-    user endpoint. The config it would send carries the key the block request will actually be sent with
+    A facility endpoint's record (`b.mep`): its steward key is one per session and terms, so the same terms are not the
+    same user endpoint. The config it would send carries the key the block request will actually be sent with
     (`stewards.facility_send_key`, the one answer warmth._fresh_block also sets it by: the key a block still up keeps,
     else the record of this session taken over — its own first —, else a fresh one), and only the record that key
     makes it is b's (`stewards.facility_reaches`); any other block on the same terms is a second block, which must_ask
@@ -708,27 +690,13 @@ def _matched(app: AppCtx, b: EarlierBlock, uec: dict) -> tuple[bool, dict[str, s
     from . import stewards
 
     if not b.uec_hash:
-        return False, None
-    if b.mep:
-        try:
-            return stewards.facility_reaches(app, uec, b.uec_hash)
-        except Exception:  # noqa: BLE001 - the key it would be sent with unread: never the same config
-            return False, None
+        return False
+    if not b.mep:
+        return wire_hash(app, uec) == b.uec_hash
     try:
-        key = stewards.recorded_key(_ledger(app), b.endpoint_id, b.request)
-    except Exception:  # noqa: BLE001 - its key unread: never matched, so never adopted without it
-        return False, None
-    cand = dict(uec)
-    n = block_number(int(b.request)) if b.request.isdigit() else None
-    if n is not None:
-        cand["hpcb_block"] = n
-    stewards.set_key(cand, key)
-    return wire_hash(app, cand) == b.uec_hash, key
-
-
-def _same_config(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
-    """`uec` would ask for b's user endpoint (`_matched`)."""
-    return _matched(app, b, uec)[0]
+        return stewards.facility_reaches(app, uec, b.uec_hash)[0]
+    except Exception:  # noqa: BLE001 - the key it would be sent with unread: never the same config
+        return False
 
 
 def _too_late(b: EarlierBlock) -> bool:
@@ -738,24 +706,16 @@ def _too_late(b: EarlierBlock) -> bool:
             and b.deadline - time.time() < (b.walltime_s or 0.0))
 
 
-def _reuse(app: AppCtx, b: EarlierBlock, uec: dict) -> Reuse | None:
-    """A yes on `uec` can take b's block: read from the scheduler on an SSH endpoint, not a held request (`b.held`:
-    its check failed on a submit that may have queued a job — a check to it would submit another, #212), no pilot of it
-    held or refused as submitted (never starts), a node job only while the scheduler lists it, it is not ending and it
-    can still run for the walltime the yes names (`_too_late`), and the same config (with b's block request in it: an
-    endpoint of this plugin; an endpoint of an earlier plugin keys its user endpoints on the config alone, so the same
-    config IS b's) — with the steward key that match was made with."""
-    if b.mep or not b.verified or b.held or (b.row and not b.jobs):
-        return None
-    if _too_late(b) or any(state in ("H", "N") or word == ENDING for _job, state, _r, word in b.jobs):
-        return None
-    same, key = _matched(app, b, uec)
-    return Reuse(b, key) if same else None
+def _never_runs(b: EarlierBlock) -> bool:
+    """A node job that takes no command as it is: held, or refused as submitted (it never starts), or ending."""
+    return any(state in ("H", "N") or word == ENDING for _job, state, _r, word in b.jobs)
 
 
 def _reusable(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
-    """A yes on `uec` can take b's block (`_reuse`)."""
-    return _reuse(app, b, uec) is not None
+    """A yes on `uec` can take b's block: a node job, only while the scheduler lists it, on the same config, that is
+    not held, refused as submitted or ending, and can still run for the walltime the yes names (`_too_late`)."""
+    return (b.row is not None and b.verified and bool(b.jobs) and not _never_runs(b) and not _too_late(b)
+            and _same_config(app, b, uec))
 
 
 def _keys(b: EarlierBlock) -> set[str]:
@@ -771,41 +731,29 @@ def _billing(app: AppCtx) -> list[EarlierBlock]:
     return list(view.blocks) if view is not None else []
 
 
-def reuse_for(app: AppCtx, rt: ShapeRuntime) -> Reuse | None:
-    """The earlier block a NEW block request on these terms takes over, if any, with the steward key its config matched
-    with (warmth._provision, in place of a fresh block request)."""
-    return next((r for b in _billing(app) if (r := _reuse(app, b, rt.user_endpoint_config)) is not None), None)
+def reuse_for(app: AppCtx, rt: ShapeRuntime) -> EarlierBlock | None:
+    """The earlier block a NEW block request on these terms takes over, if any (warmth._provision, in place of a fresh
+    one)."""
+    return next((b for b in _billing(app) if _reusable(app, b, rt.user_endpoint_config)), None)
 
 
-def adopt(app: AppCtx, rt: ShapeRuntime, reuse: Reuse) -> None:
-    """Take block `reuse.block` over: its block request (so the check lands on its user endpoint, and its block) and
-    the steward key its config matched with (`reuse.steward`, or none) — WHATEVER this process's flag, and never read
-    again: the config `_matched` compared is the one sent, byte for byte; one sent without the block's key, or with
-    another mailbox, would go to a NEW user endpoint and a new block (hpc_bridge.stewards) —, its age (a block dated by
-    its scheduler job keeps its walltime: `AppCtx.job_seen_since`), and the record (this server's now: the caller
-    records the request). Callers hold app.lock."""
-    from . import stewards
-
-    b = reuse.block
+def adopt(app: AppCtx, rt: ShapeRuntime, b: EarlierBlock) -> None:
+    """Take block `b` over: its age (a block dated by its scheduler job keeps its walltime: `AppCtx.job_seen_since`)
+    and the record, this server's now (the caller records the request, `record_request`). Callers hold app.lock."""
     eid = app.state.endpoint_id
     assert eid is not None
-    if b.request.isdigit():   # (a config-keyed request is the same config already: nothing to set)
-        rt.user_endpoint_config["hpcb_block"] = int(b.request)
-        rt.runner_stale = True
-    if reuse.steward != rt.user_endpoint_config.get(stewards.KEY):
-        stewards.set_key(rt.user_endpoint_config, reuse.steward)
-        rt.runner_stale = True
     job = b.jobs[0][0] if b.jobs else b.job
     if job and job == b.job and b.up_at is not None:
         app.job_seen_since.setdefault((eid, job), _mono(float(b.up_at)))
     rt.earlier_reused = b
+    rt.runner_stale = True   # (the runner of this shape's last block is no way to this one)
     _forget(app, eid, b.request)
 
 
-def not_taken_over(app: AppCtx, rt: ShapeRuntime, reuse: Reuse, why: str) -> None:
-    """The confirmation could not take block `reuse.block` over (`why`), which goes on as it was: the next question
-    says so, and is asked on a new read of the scheduler and the ledger."""
-    rt.unstarted = (f"the block that is here already, {_earlier_job_words(reuse.block.jobs)}, could not be taken over: "
+def not_taken_over(app: AppCtx, rt: ShapeRuntime, b: EarlierBlock, why: str) -> None:
+    """The confirmation could not take block `b` over (`why`), which goes on as it was: the next question says so, and
+    is asked on a new read of the scheduler and the ledger."""
+    rt.unstarted = (f"the block that is here already, {_earlier_job_words(b.jobs)}, could not be taken over: "
                     f"{why.rstrip('.')}")
     eid, view = bound_eid(app), _view(app)
     if eid is not None and view is not None:
@@ -813,8 +761,8 @@ def not_taken_over(app: AppCtx, rt: ShapeRuntime, reuse: Reuse, why: str) -> Non
 
 
 def _second(app: AppCtx, b: EarlierBlock, uec: dict) -> bool:
-    """A yes on `uec` would start a block beside b: not one it reuses, nor — on a facility endpoint — one on the same
-    config (the facility sends the check to that block itself), unless b is held (#212: its check would start that
+    """A yes on `uec` would start a block beside b: not one it reuses, nor — behind Globus Compute — one on the same
+    config (the check goes to that block's user endpoint), unless b is held (#212: its check would start that
     config's user endpoint again, which submits another job beside the one that may be queued)."""
     return not (_reusable(app, b, uec) or (b.mep and not b.held and _same_config(app, b, uec)))
 
@@ -830,26 +778,29 @@ def must_ask(app: AppCtx, rt: ShapeRuntime) -> bool:
 def spend_lead(app: AppCtx, rt: ShapeRuntime, *, yes: bool = False) -> str:
     """What a spend question (needs_confirmation) says first about earlier blocks still billing here, marking them
     named. `yes`: the call carried confirm_spend=True, and a block it did not know of made it ask."""
-    blocks = _billing(app)
-    if not blocks:
+    if not _billing(app):
         return unread_note(app)
-    view = _view(app)
-    asked = yes and must_ask(app, rt)
-    note = _note(app, blocks, rt.user_endpoint_config, unread=view.unread if view is not None else None, ask=asked)
+    return name_blocks(app, rt.user_endpoint_config, ask=yes and must_ask(app, rt))
+
+
+def name_blocks(app: AppCtx, uec: dict, *, ask: bool = False) -> str:
+    """The earlier blocks still billing here and what a yes on `uec` does about each, for a question that names them
+    ("" where there are none); they count as named from now on."""
+    blocks, view = _billing(app), _view(app)
+    note = _note(app, blocks, uec, unread=view.unread if view is not None else None, ask=ask)
     for b in blocks:
         app.earlier_told.update((b.endpoint_id, k) for k in _keys(b))
     return note
 
 
 def _why_not(app: AppCtx, b: EarlierBlock, uec: dict) -> str | None:
-    """Why a yes on `uec` would not reuse b (None: it would): "unverified" (the scheduler could not be read), "held"
-    (a held request, #212, a pilot of it that never starts as it is, or a job that is ending), "late" (`_too_late`, on
-    the same config), "terms" (another config). A node job the scheduler does not list yet is "unverified" too."""
+    """Why a yes on `uec` would not reuse b (None: it would): "unverified" (the scheduler could not be read, or does not
+    list the job yet), "held" (`_never_runs`), "late" (`_too_late`, on the same config), "terms" (another config)."""
     if _reusable(app, b, uec):
         return None
-    if not b.verified or (b.row and not b.jobs):
+    if not b.verified or not b.jobs:
         return "unverified"
-    if b.held or any(state in ("H", "N") or word == ENDING for _job, state, _r, word in b.jobs):
+    if _never_runs(b):
         return "held"
     return "late" if _too_late(b) and _same_config(app, b, uec) else "terms"
 
@@ -929,13 +880,12 @@ def campaign_note(app: AppCtx) -> str:
     return _earlier_beside_note(blocks, pool=True) if blocks else ""
 
 
-def released_note(app: AppCtx, eid: str, detail: str) -> str:
-    """A stop's release cancelled jobs an earlier server left: which ones, for its answer."""
+def released_note(app: AppCtx, eid: str, jobs: Collection[str]) -> str:
+    """A stop ended `jobs`: which of them an earlier server left, for its answer."""
     view = app.earlier.get(eid)
     if view is None:
         return ""
-    ids = set(scheduler_ops._released_jobs(detail))
-    theirs = [j for b in view.blocks if not b.ours for j in b.job_ids if j in ids]
+    theirs = [j for b in view.blocks if not b.ours for j in b.job_ids if j in jobs]
     return _earlier_released_note(theirs) if theirs else ""
 
 
@@ -1016,24 +966,44 @@ def _to_stop(app: AppCtx) -> tuple[list[dict], dict, str | None]:
 
 
 def left_here(app: AppCtx) -> list[str]:
-    """The blocks other servers left on the SSH endpoint `app` is on that may still bill, by the record: each by its
-    scheduler job, or its block request where no job is known. Not a running server's of this machine (its own stop
-    releases it), nor a facility endpoint's (a connect puts those with its `left_blocks`: `mep_left`)."""
+    """The blocks other servers left on the endpoint `app` is on that may still bill, by the record: each by its
+    scheduler job, or its record's key where no job is known. Not a running server's of this machine (its own stop
+    releases it), nor one behind Globus Compute (a connect puts those with its `left_blocks`: `mep_left`)."""
     if (eid := app.state.endpoint_id) is None:
         return []
     return [str(r["job"] or r["request"]) for r in _records(app, eid)[0]
             if not r.get("mep") and _whose(app, r) in ("earlier", "elsewhere")]
 
 
+def _held(recs: list[dict], whose: dict) -> list[dict]:
+    """Those of an endpoint's records that a server which still runs, or another machine's, holds."""
+    return [r for r in recs if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere")]
+
+
+def _left_alone(recs: list[dict], held: list[dict], whose: dict) -> bool:
+    """Does a stop with nothing bound leave the endpoint of `recs` alone, for the records another server holds there
+    (`held`)? A facility endpoint for any of them, and any endpoint for another machine's. A personal one only where a
+    session that runs here holds them all: each session's block there is a job of its own, so the stop ends the rest and
+    names those (`stopping._beside_others`), as a bound stop does."""
+    return bool(held) and (len(held) == len(recs) or any(r.get("mep") for r in recs)
+                           or any(whose[(r["endpoint_id"], r["request"])] == "elsewhere" for r in held))
+
+
+def _by_endpoint(rows: list[dict]) -> dict[str, list[dict]]:
+    by_eid: dict[str, list[dict]] = {}
+    for r in rows:
+        by_eid.setdefault(str(r["endpoint_id"]), []).append(r)
+    return by_eid
+
+
 def stop_endpoints(app: AppCtx) -> set[str]:
-    """The recorded endpoints a stop with nothing bound stops (`stop_cold`): none of whose records is held by a server
-    that still runs or by another machine. Empty when the record cannot be read. (Records past their walltime close,
-    as every read of them does.)"""
+    """The recorded endpoints a stop with nothing bound stops (`stop_cold`): all but those it leaves alone
+    (`_left_alone`). Empty when the record cannot be read. (Records past their walltime close, as every read of them
+    does.)"""
     rows, whose, problem = _to_stop(app)
     if problem is not None:
         return set()
-    held = {r["endpoint_id"] for r in rows if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere")}
-    return {r["endpoint_id"] for r in rows} - held
+    return {eid for eid, recs in _by_endpoint(rows).items() if not _left_alone(recs, _held(recs, whose), whose)}
 
 
 def stop_facilities(app: AppCtx) -> frozenset[str] | None:
@@ -1046,17 +1016,17 @@ def stop_facilities(app: AppCtx) -> frozenset[str] | None:
 
 def on_record(app: AppCtx) -> tuple[list[EarlierBlock], list[EndpointStatus], str | None]:
     """Every block the record names that may still bill, any endpoint's and any session's, unverified — for a teardown
-    with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here goes to; what is
-    said of each endpoint it leaves alone, where another server that runs holds one; why the record could not be
-    read.)"""
+    with nothing bound, which reaches none of them and names them. (The blocks a stop_endpoint here ends; what is said
+    of those another server that runs holds; why the record could not be read.)"""
     rows, whose, problem = _to_stop(app)
-    held: dict[str, list[dict]] = {}
-    for r in rows:
-        if whose[(r["endpoint_id"], r["request"])] in ("live", "elsewhere"):
-            held.setdefault(r["endpoint_id"], []).append(r)
-    kept = [_held_part(eid, [r for r in rows if r["endpoint_id"] == eid], its, whose, op="teardown")
-            for eid, its in held.items()]
-    return [_block(r, verified=False) for r in rows if r["endpoint_id"] not in held], kept, problem
+    ends: list[EarlierBlock] = []
+    kept: list[EndpointStatus] = []
+    for eid, recs in _by_endpoint(rows).items():
+        if held := _held(recs, whose):
+            kept.append(_held_part(eid, recs, held, whose, op="teardown"))
+        if not _left_alone(recs, held, whose):
+            ends += [_block(r, verified=False) for r in recs if r not in held]
+    return ends, kept, problem
 
 
 async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
@@ -1094,7 +1064,7 @@ async def stop_cold(app: AppCtx, stop: Stopper, ask: Asker | None = None,
         return EndpointStatus(status="draining", block_state="cold", notice=_earlier_unread_stop(problem))
     if not rows:
         return None
-    by_eid = {e: [r for r in rows if r["endpoint_id"] == e] for e in dict.fromkeys(r["endpoint_id"] for r in rows)}
+    by_eid = _by_endpoint(rows)
     try:   # (a free lock is taken at once, whatever is left: no wait to bound)
         await (asyncio.wait_for(app.lock.acquire(), _setup_left(until)) if app.lock.locked() else app.lock.acquire())
     except TimeoutError:
@@ -1163,9 +1133,12 @@ def _not_reached(eid: str, recs: list[dict], whose: dict, why: str) -> EndpointS
     setup slow), named as `_target` names it: what another server holds — one of this machine that still runs, or
     another machine's — as that server's, left alone (`_held_part`); else not reachable from here, and why (the
     branch's review round 5: every record had been named an earlier session's, with how to release it)."""
-    if held := [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]:
-        return _held_part(eid, recs, held, whose)
-    return _unreachable([_block(r, verified=False) for r in recs], recs[-1].get("facility"), eid, _host(recs), why)
+    held = _held(recs, whose)
+    parts = [_held_part(eid, recs, held, whose)] if held else []
+    if not _left_alone(recs, held, whose):
+        parts.append(_unreachable([_block(r, verified=False) for r in recs if r not in held],
+                                  recs[-1].get("facility"), eid, _host(recs), why))
+    return _combined(parts)
 
 
 def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict, problem: str | None = None, *,
@@ -1186,9 +1159,10 @@ def _held_part(eid: str, recs: list[dict], held: list[dict], whose: dict, proble
 
 async def _target(app: AppCtx, t: _Target, whose: dict,
                   login_of: Callable[[AppCtx], LoginRunner] | None) -> _Target:
-    """A recorded endpoint (`t`, its records): reachable — a scratch context bound to it; held by a server that still
-    runs, or of another machine (read first against the scheduler where it can be, and closed when gone) — named, left
-    alone; else why it cannot be reached from here (`part`)."""
+    """A recorded endpoint (`t`, its records): reachable — a scratch context bound to it, `t.recs` those the stop there
+    ends; left alone for what a server that still runs, or another machine, holds there (`_left_alone`; another
+    machine's is read first against the scheduler where it can be, and closed when gone) — named; else why it cannot be
+    reached from here (`part`)."""
     eid, recs = t.eid, t.recs
     facility, host = recs[-1].get("facility"), _host(recs)
     entry: CatalogEntry | None = None
@@ -1201,9 +1175,9 @@ async def _target(app: AppCtx, t: _Target, whose: dict,
     if fac is not None:
         mep_left = [_left(_block(r, verified=False)) for r in recs if r.get("mep")]
         t.scratch = _scratch(app, fac, eid, facility, bound_entry=entry, left_blocks=mep_left)
-    held = [r for r in recs if whose[(eid, r["request"])] in ("live", "elsewhere")]
+    held = _held(recs, whose)
     problem: str | None = None
-    if (held and t.scratch is not None and login_of is not None and facility_caps(t.scratch).can_meter_scheduler
+    if (held and t.scratch is not None and login_of is not None and serves(t.scratch)
             and not any(whose[(eid, r["request"])] == "live" for r in held)):
         # another machine's records: read against the scheduler, so one whose block is gone is closed, not left to
         # keep every cold stop draining (review round 2)
@@ -1216,9 +1190,13 @@ async def _target(app: AppCtx, t: _Target, whose: dict,
             still = {r["request"] for r in left}
             held = [r for r in held if r["request"] in still]
             t.recs = [r for r in recs if r["request"] in still]
-    if held:
+    if held and (problem is not None or _left_alone(t.recs, held, whose)):
         t.part = _held_part(eid, recs, held, whose, problem)
         return t
+    if held and t.scratch is None:
+        t.part = _not_reached(eid, t.recs, whose, why or "the record does not say how to reach it")
+        return t
+    t.recs = [r for r in t.recs if r not in held]
     if not t.recs:   # every record there was closed by the read: nothing of it is left to stop
         t.part = None
         if t.scratch is not None:
@@ -1266,12 +1244,11 @@ def _led(reach: list[_Target], q: EndpointStatus) -> EndpointStatus:
 
 def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     """A reached endpoint's stop, led by what the record named there; `down` with spend_stopped true only on that stop's
-    own — an offline endpoint's orphaned `down` is no confirmation, nor is an unconfirmed release: `draining`, with the
-    user's own cancel of the job on record. A release that closed every record there was confirmed (`end_endpoint`):
-    an answer `draining` for the work it kept (a job, a campaign) never says otherwise of the block (review
-    round 1: it had added "NOT confirmed stopped for the block on record" right after "released 40"). Its
-    `spend_stopped` is then unknown (None), unless the stop said false: a task of ours still pending there (an offline
-    endpoint's `draining`, stopping._orphaned_stop) keeps it false."""
+    own — an unconfirmed release is no confirmation: `draining`, with the user's own cancel of the job on record. A
+    release that closed every record there was confirmed (`end_endpoint`): an answer `draining` for the work it kept (a
+    job, a campaign) never says otherwise of the block (review round 1: it had added "NOT confirmed stopped for the
+    block on record" right after "released 40"). Its `spend_stopped` is then unknown (None), unless the stop said
+    false."""
     if st is None or t.failed:
         return t.part
     blocks = [_block(r, verified=False) for r in t.recs]
@@ -1281,7 +1258,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
         return st
     out = st.model_copy()
     left, problem = _records(t.scratch, t.eid) if t.scratch is not None else ([], "not reached")
-    released = problem is None and not left
+    released = problem is None and not {r["request"] for r in left} & {r["request"] for r in t.recs}
     reached = (st.status == "down" and st.spend_stopped is True) or st.status in ("up", "needs_confirmation") \
         or released
     ok = out.status == "down" and out.spend_stopped is True
@@ -1290,7 +1267,7 @@ def _cold_part(t: _Target, st: EndpointStatus | None) -> EndpointStatus | None:
     if not ok and st.status not in ("up", "needs_confirmation"):
         out.status = "draining"   # not reached, not confirmed, or work kept: never `down`
         if not released:
-            if out.spend_stopped is not False:   # unknown — but a task of ours pending there keeps it false
+            if out.spend_stopped is not False:
                 out.spend_stopped = None
             if "NOT confirmed" not in out.notice:
                 out.notice += " Spend is NOT confirmed stopped for the block on record."
@@ -1377,9 +1354,6 @@ def _scratch(app: AppCtx, fac: Any, eid: str | None, facility: str | None, **kw:
 
 
 async def _close(scratch: AppCtx) -> None:
-    from . import warmth  # warmth imports this module
-
-    await warmth._flush_all(scratch, timeout=5.0)
     for rt in scratch.shapes.values():
         if rt.runner is not None:
             rt.runner.close()

@@ -1,6 +1,6 @@
 """The SCRIPTED operator — `HPCB_OPERATOR=script`: no model. The scenario's own SCRIPT drives hpc-bridge, one tool call
-after another, so a cell can provoke ONE exact sequence at the moment it matters — queued_check_relaunch stops the
-endpoint the instant its pilot is in the queue, before the canary can run — which no model's choices would time.
+after another, so a cell can provoke ONE exact sequence at the moment it matters — batch_restart_resume kills the
+server while rows run, campaign_abort_with_backlog aborts with rows still queued — which no model's choices would time.
 
 It runs where an agent CLI would (the jail, under run.py) and starts the hpc-bridge MCP server exactly as the CLI
 operators do: this checkout through `uv run`, behind the stderr wrapper (cli_runner._server_cmd → server-stderr.log), with
@@ -86,8 +86,7 @@ SCRIPT_TIMEOUT_S = float(os.environ.get("HPCB_SCRIPT_TIMEOUT_S", "1800"))
 
 def _read_timeout(session: Any) -> float | timedelta:
     """CALL_TIMEOUT_S in the form this `mcp` takes. The jail's newer client types `read_timeout_seconds` as a float and
-    adds it to one (a timedelta raised `TypeError: float + timedelta` before the first call left — live 2026-10-15, the
-    first queued_check_relaunch run); the host's older client wants a timedelta. The annotation decides, read as text so
+    adds it to one (a timedelta raised `TypeError: float + timedelta` before the first call left — live 2026-10-15); the host's older client wants a timedelta. The annotation decides, read as text so
     both a real type (`datetime.timedelta | None`) and a postponed one (`"timedelta | None"`) match; a parameter that is
     renamed or gone, or a signature that cannot be read, falls back to the float (never a KeyError on every call)."""
     import inspect
@@ -111,7 +110,7 @@ def _sends_meta(session: Any) -> bool:
 
 
 class ScriptAbort(Exception):
-    """The script cannot go on — a premise of the cell is unmet (the login shape never came up, no pilot appeared). The
+    """The script cannot go on — a premise of the cell is unmet (the login shape never came up, no block started). The
     run ends errored with this reason as its final message, so `run_completed` fails rather than graders passing on a
     sequence that never happened."""
 

@@ -22,27 +22,19 @@ This module, for Jobs-mode jobs on SSH routes:
 - `close_ended`: once the scheduler says a record ended, one last read, then its mailboxes terminated on the exchange.
   Idempotent; a restarted server closes what a gone one left.
 
-…and for SSH compute blocks (the session's block, which `run_batch` rows ride, and SSH campaign pools: step 4):
-- `prepare_block` / `use_block` / `discard`: a block's placement is prepared BEFORE the locked step that may draw its
-  block request (server `_ensure_up_pass`, off app.lock), handed to that step (`PREPARED`), and taken by
-  warmth._fresh_block when it draws one: the config's steward key (`KEY`) set, its row written. One left unused has its
-  mailbox terminated.
-- `KEY` / `snippet` / `into_wire`: the steward key rides the runtime config and becomes worker_init text only at the
-  wire (facility/remote.py `dispatch_uec`): `snippet; <the config's own worker_init>`. The block's config must stay
-  byte for byte the same for the record's life — the web service keys user endpoints on it — so a restarted server
-  compares with the key its record holds and adopts the block with that very key (`recorded_key`,
-  earlier._matched / earlier.Reuse), whatever its own flag.
-- `end_blocks` / `end_stewards`: a stop's or teardown's `end()` to the stewards of the session's block records, only
-  after a drain (the caller's), before the release — which still runs, and alone decides `down`.
-
-…and for a facility endpoint's blocks and pools (a facility's multi-user endpoint, no login shape: step 5):
+…and for a facility endpoint's blocks and pools (a facility's multi-user endpoint, no login shape: steps 4 and 5):
+- `prepare_block` / `discard`: a block's placement is prepared BEFORE the locked step that may draw its block request
+  (bring_up._ensure_up_pass, off app.lock), handed to that step (`PREPARED`), and taken by warmth._fresh_block when it
+  draws one: the config's steward key (`KEY`) set, its row written. One left unused has its mailbox terminated.
 - `use_facility_block` / `facility_reattach`: the session block's steward key is one per SESSION AND TERMS (the config
   is the user endpoint there): a session's successive blocks on the same terms keep it (this process's own record is
   taken first), concurrent sessions get their own, and a restarted server takes a gone server's key back from its
-  record, whatever its own flag. `facility_send_key` is the ONE answer to the key a request will be sent with, which
-  the block request and earlier.must_ask both read.
-- `into_facility_wire` / `facility_renders`: the snippet's facility form, which waits for the install and the
-  credential; placed only where the template renders it as an added line (else `not_rendered`).
+  record (`recorded_key`), whatever its own flag. `facility_send_key` is the ONE answer to the key a request will be
+  sent with, which the block request and earlier.must_ask both read.
+- `KEY` / `snippet` / `into_facility_wire` / `facility_renders`: the steward key rides the runtime config and becomes
+  worker_init text only at the wire (facility/mep.py `dispatch_uec`): the snippet, which waits for the install and the
+  credential, then the config's own worker_init; placed only where the template renders it as an added line (else
+  `not_rendered`).
 - `lay_down_soon`: the credential and the install by ONE function task the user's yes covers, on the block itself,
   once its first worker answered, sent only at an idle moment decided under app.lock at the send; it returns at once.
 - `end_facility`: a facility stop's `end()` (stopping._stop_mep, once drained) to each record's newest steward only; a
@@ -409,8 +401,8 @@ async def prepare(app: AppCtx, kind: str, *, walltime_s: float, footprint_ok: bo
                   token: tuple[str, float | None] | None = None, facility: bool = False, rendered: bool = True,
                   needs_landed: bool = False, builds: bool = True) -> Placement:
     """`place`'s answer, with no row written: for a record whose ref is not known yet — a block's request, drawn
-    under app.lock (`use_block` writes its row), a campaign's id (work_queue._record_open writes it). Stewards off:
-    `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock.
+    under app.lock (`use_facility_block` writes its row), a campaign's id (work_queue._record_open writes it). Stewards
+    off: `Placement()`, nothing reached. Bounded at PLACE_BUDGET_S; never call it under app.lock.
 
     `facility`: a facility endpoint's block or pool (no login shape there). `rendered` False: its template cannot carry
     the steward's worker_init (`not_rendered`, the mode's rule, `facility_renders`). There is no install or credential
@@ -717,13 +709,17 @@ def _swarm_up(led: Any, eid: str) -> bool:
 NODE_JOB_SOURCES = ("campaign_block", "pool_block")
 
 
+def runs_node_program(j: Mapping[str, Any]) -> bool:
+    """The ledger row of a node job (NODE_JOB_SOURCES). A session's block is one where its row has a mailbox; without,
+    it is a facility endpoint's."""
+    return j["source"] in NODE_JOB_SOURCES and (j["source"] != "pool_block" or bool(j.get("mailbox")))
+
+
 def _node_job_up(led: Any, facility: str) -> bool:
-    """A node job (NODE_JOB_SOURCES) at `facility` may run, or start yet, whichever endpoint it was submitted beside:
-    such a job outlives its endpoint, and reads the facility home's one credential. A session's block is one where its
-    row has a mailbox; without, it is a pilot of its endpoint's."""
+    """A node job at `facility` may run, or start yet, whichever endpoint it was submitted beside: such a job outlives
+    its endpoint, and reads the facility home's one credential."""
     return any((led.envelope(j["envelope_id"]) or {}).get("facility") == facility
-               for j in led.jobs(states=JOB_LIVE)
-               if j["source"] in NODE_JOB_SOURCES and (j["source"] != "pool_block" or j.get("mailbox")))
+               for j in led.jobs(states=JOB_LIVE) if runs_node_program(j))
 
 
 def _credential_in_use(app: AppCtx) -> bool:
@@ -884,9 +880,10 @@ def shipped_sha() -> str:
     return hashlib.sha256(node_install.shipped()).hexdigest()
 
 
-def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False) -> str:
-    """The worker_init text that starts a block's steward (design §7): one line, ids and a path only — never a value,
-    never the token (that is in the facility home's 0600 file). It runs in parsl's batch shell, before the launcher:
+def snippet(mailbox: str, record: str, walltime_s: float) -> str:
+    """The worker_init text that starts the steward of a facility endpoint's block (design §7): one line, ids and a path
+    only — never a value, never the token (that is in the facility home's 0600 file). It runs in parsl's batch shell,
+    before the launcher:
 
     - its directory, counterpart/jobs/<the job's id> (the install prunes it after 7 days), an earlier run's
       `steward.up` removed (a requeued job keeps its id);
@@ -904,10 +901,10 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
       normal end (no SIGTERM) waits for nothing. The scheduler's own SIGKILL after its grace still ends all of it:
       nothing here keeps a block past KillWait or kill_delay. On PBS a block so ends a few seconds after a qdel (its
       workers' end and the steward's report), and at kill_delay after its walltime at the latest;
-    - the steward, ONE simple command before `&`, so it is a direct child of the batch shell (PDEATHSIG:
-      `node-python` execs its node's venv's Python); the text ends with `& :`, so the `; ` and the config's own
-      worker_init after it parse (A4). On a node none of the facility home's venvs runs on it starts nothing:
-      steward.log says why, and `refused.<host>.json` beside it (node_install).
+    - the steward, in the background: a direct child of the batch shell (PDEATHSIG: `node-python` execs its node's
+      venv's Python); the text ends with `& :`, so the `; ` and the config's own worker_init after it parse (A4). On a
+      node none of the facility home's venvs runs on it starts nothing: steward.log says why, and
+      `refused.<host>.json` beside it (node_install).
 
     A plain Slurm scancel gives no TERM first: it kills the step's processes at once (live on Anvil, 2026-12-14; it is
     how parsl idle-releases a block, how a stop's release cancels it, and what a steward's own `end()` runs). Then the
@@ -920,27 +917,26 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
     (a brace group is not allowed). Raises ValueError for a mailbox that is not a UUID, a record that is not a plain
     label, or a walltime under a second.
 
-    `wait` (a facility endpoint's block: `into_facility_wire`): there the node program's install and the credential
-    arrive by a task on the block itself, after its first worker answered (`lay_down_soon`), so the first block on a
-    facility home starts before they land. The steward is then started by a function whose body is an `if`
-    (`__hpcb_s`), run in the background: it waits, `sleep 5` at a time, for a lay-down marker (`LAID`) that
+    It waits: the node program's install and the credential arrive by a task on the block itself, after its first worker
+    answered (`lay_down_soon`), so the first block on a facility home starts before they land. The steward is started by
+    a function whose body is an `if` (`__hpcb_s`): it waits, `sleep 5` at a time, for a lay-down marker (`LAID`) that
     counterpart.lay_down writes only once its install answered READY with the shipped counterpart.py in place by its
     sha256, after it wrote the fresh credential and its expiry. A session block (its record `facility_label(mailbox)`)
     waits for ITS OWN block's marker, `$__hpcb_sd/laid` in its job directory (a requeued run — the same job, whose
     lay-down is never sent again — starts on its earlier run's, which vouched for the same install; `--cred-wait-s`
-    checks the credential's age again: review round 3) — never
-    for whatever install or credential a facility home already holds (an older version's counterpart.py, an earlier
-    session's credential or exchange). A pool block (its record the campaign's id) sends no task of its own, so it
-    waits for the home's, `$__hpcb_nh/laid`, which every lay-down writes the same way (and a pool is placed only once
-    this process's lay-down on that home landed: `_landed_covers`), and for `node-python`, which this line starts the
-    node program with: a home whose mark an older version left has none until this version's install there has built
-    its venv. The text names no version, so the config sent — and the user endpoint it reaches — is the same across
-    builds as long as this text is unchanged. A change to this text is a new config: a block started under the earlier
-    text is not picked up again, so say so in the CHANGELOG. Then it `exec`s the steward — the same process, so the
-    steward is still a direct child of the batch shell (PDEATHSIG) — with `--cred-wait-s <the walltime>`: the steward
-    waits for a credential of known, unexpired age before it registers. A sleeping shell is all it costs while it
-    waits; it dies with the job, as everything of the job does. A lay-down that never lands (or a worker that cannot
-    name the job's directory) leaves no steward, and the payload unharmed."""
+    checks the credential's age again: review round 3) — never for whatever install or credential a facility home
+    already holds (an older version's counterpart.py, an earlier session's credential or exchange). A pool block (its
+    record the campaign's id) sends no task of its own, so it waits for the home's, `$__hpcb_nh/laid`, which every
+    lay-down writes the same way (and a pool is placed only once this process's lay-down on that home landed:
+    `_landed_covers`), and for `node-python`, which this line starts the node program with: a home whose mark an older
+    version left has none until this version's install there has built its venv. The text names no version, so the
+    config sent — and the user endpoint it reaches — is the same across builds as long as this text is unchanged. A
+    change to this text is a new config: a block started under the earlier text is not picked up again, so say so in the
+    CHANGELOG. Then it `exec`s the steward — the same process, so the steward is still a direct child of the batch shell
+    (PDEATHSIG) — with `--cred-wait-s <the walltime>`: the steward waits for a credential of known, unexpired age before
+    it registers. A sleeping shell is all it costs while it waits; it dies with the job, as everything of the job does.
+    A lay-down that never lands (or a worker that cannot name the job's directory) leaves no steward, and the payload
+    unharmed."""
     box = str(uuid.UUID(str(mailbox)))
     if not isinstance(record, str) or not _RECORD.match(record):
         raise ValueError(f"a steward's record is a plain label, not {record!r}")
@@ -955,45 +951,17 @@ def snippet(mailbox: str, record: str, walltime_s: float, *, wait: bool = False)
             f"rm -f $__hpcb_sd/steward.up; __hpcb_t=; {then}; trap __hpcb_w EXIT; trap __hpcb_t=1 TERM; ")
     run = (f"$__hpcb_nh/{node_install.NODE_PYTHON} $__hpcb_nh/counterpart.py --role steward --mailbox {box} "
            f"--record {record} --walltime-s {secs}")
-    out = "</dev/null >>$__hpcb_sd/steward.log 2>&1 & :"
-    if not wait:
-        return f"{head}{run} --dir $__hpcb_sd {out}"
     own = record == facility_label(box)   # a session block: its own lay-down's marker; a pool block: the home's
     unlaid = (f"[ ! -e $__hpcb_sd/{LAID} ]" if own else
               f"[ ! -e $__hpcb_nh/{LAID} ] || [ ! -x $__hpcb_nh/{node_install.NODE_PYTHON} ]")
     return (f"{head}__hpcb_s() if true; then while {unlaid}; do sleep 5; "
-            f"done; exec {run} --cred-wait-s {secs} --dir $__hpcb_sd; fi; __hpcb_s {out}")
-
-
-def into_wire(wire: dict[str, Any], steward: Any, *, own_default: str | None, walltime: Any = None,
-              key: str = "worker_init", wait: bool = False) -> dict[str, Any]:
-    """A compute config as sent (`dispatch_uec`'s, after its own worker_init is chosen), with its block's steward
-    (`steward`: the popped KEY's value) started by worker_init: `<snippet>; <the config's own worker_init>` — or the
-    snippet alone where it has none (`own_default` stands for the template's default when the config carries no
-    worker_init). The walltime is the config's (`walltime`, else the wire's; UNKNOWN_WALLTIME_S where it cannot be
-    read). `key`: the facility's name for worker_init; `wait`: the facility form of the snippet. A value that does not
-    read as a steward key of ours adds nothing."""
-    if not isinstance(steward, Mapping) or not isinstance(steward.get("mailbox"), str):
-        return wire
-    try:
-        text = snippet(steward["mailbox"], steward.get("record", ""),
-                       _parse_hhmmss(walltime if walltime is not None else wire.get("walltime"))
-                       or UNKNOWN_WALLTIME_S, wait=wait)
-    except (TypeError, ValueError):
-        return wire
-    own = wire.get(key, own_default)
-    own = "" if own is None else str(own)
-    return {**wire, key: f"{text}; {own}" if own else text}
+            f"done; exec {run} --cred-wait-s {secs} --dir $__hpcb_sd; fi; "
+            "__hpcb_s </dev/null >>$__hpcb_sd/steward.log 2>&1 & :")
 
 
 def key_of(mailbox: str, record: str) -> dict[str, str]:
     """The steward key's value (KEY): the record's mailbox, and the label the steward logs and sends (`--record`)."""
     return {"mailbox": str(uuid.UUID(str(mailbox))), "record": record}
-
-
-def block_label(request: str | int) -> str:
-    """A session block's `--record`: `blk-<its block request>`."""
-    return f"blk-{request}"
 
 
 def set_key(uec: dict[str, Any], key: Mapping[str, str] | None) -> None:
@@ -1005,24 +973,19 @@ def set_key(uec: dict[str, Any], key: Mapping[str, str] | None) -> None:
 
 
 def recorded_key(led: Ledger, eid: str, request: str) -> dict[str, str] | None:
-    """The steward key block request `request` of endpoint `eid` was sent with, as its record says (`steward_box`):
-    None when it had none (no box, a box with no mailbox, or a request keyed by its config: no steward ever). What a
-    restarted server compares with (earlier._matched) and adopts the block with, WHATEVER its own flag: the
-    config must be the block's own, byte for byte, or its check goes to a NEW user endpoint and a new block (design §7,
-    the warning). A facility endpoint's request is its config's hash (`cfg:<hash>`): its key's label is rebuilt from
-    its mailbox (`facility_label`); one whose mailbox is closed raises LookupError — its key can never be sent again,
-    so no config is ever that record's (`facility_reattach` passes it over the same way)."""
+    """The steward key a facility block's record was sent with (`steward_box`; its request is its config's hash,
+    `cfg:<hash>`): None when it had none (no box, a box with no mailbox, or another kind of request). What a restarted
+    server compares with (`facility_reaches`) and takes the block back with (`facility_reattach`), whatever its own
+    flag: the config must be the block's own, byte for byte, or its check goes to a NEW user endpoint and a new block
+    (design §7, the warning). The key's label is rebuilt from its mailbox (`facility_label`); one whose mailbox is
+    closed raises LookupError: its key can never be sent again, so no config is ever that record's."""
     req = str(request)
-    if not (req.isdigit() or req.startswith("cfg:")):
-        return None
-    box = led.steward_box("block", f"{eid}/{req}")
+    box = led.steward_box("block", f"{eid}/{req}") if req.startswith("cfg:") else None
     if box is None or not box.get("mailbox"):
         return None
-    mailbox = str(box["mailbox"])
-    if req.isdigit():
-        return key_of(mailbox, block_label(req))
     if box.get("closed_at") is not None:
         raise LookupError(f"the mailbox of {eid}/{req} is closed: its key is never sent again")
+    mailbox = str(box["mailbox"])
     return key_of(mailbox, facility_label(mailbox))
 
 
@@ -1115,66 +1078,53 @@ class Prepared:
     used: bool = False
 
 
-# The prepared placement of the call that holds app.lock now (server `_ensure_up_pass` sets it for its own locked step,
-# as scheduler_ops.RELEASE_KEEP rides a stop's own call): a context variable, so a concurrent call never sees another's.
+# The prepared placement of the call that holds app.lock now (bring_up._ensure_up_steps sets it for its own locked
+# step): a context variable, so a concurrent call never sees another's.
 PREPARED: contextvars.ContextVar[Prepared | None] = contextvars.ContextVar("hpcb_steward_prepared", default=None)
 
 
 async def prepare_block(app: AppCtx, shape: str, uec: Mapping[str, Any], *, confirm_spend: bool,
                         changes: bool) -> Prepared | None:
     """The placement for the block a confirmation may ask for, made BEFORE its locked step (never under app.lock): only
-    with stewards on, a yes (`confirm_spend`) on a compute shape, an endpoint hpc-bridge stood up over SSH that gives
-    each block request its own user endpoint (`fresh_ueps`, where `_fresh_block` draws one), and a block request that
-    may be drawn — the shape's spend not confirmed yet, or the call `changes` its terms (a switch asks for a new one).
-    `uec`: the config the block would have, as the call's terms read before the lock (the footprint and the walltime
-    are read from it; `use_block` checks the footprint again on the config the lock leaves). None: nothing prepared."""
-    if not (app.stewards and confirm_spend and shape != "login"):
+    with stewards on, a yes (`confirm_spend`) on a compute shape of a facility endpoint (a node job is its own steward,
+    and an endpoint the user runs gets none), and a block request that may be drawn — the shape's spend not confirmed
+    yet, or the call `changes` its terms (a switch asks for a new one). `uec`: the config the block would have, as the
+    call's terms read before the lock (the footprint and the walltime are read from it; `use_facility_block` checks the
+    footprint again on the config the lock leaves). None: nothing prepared.
+
+    The template is read first (once, best effort, bounded), then the placement is made with the facility's rule
+    (`facility_renders`, off the loop): the record's mailbox, or why none. No install or credential here: both come by
+    the block's own lay-down task once its first worker answered (`lay_down_soon`)."""
+    if not (app.stewards and confirm_spend and shape != "login") or facility_caps(app).owns_template:
         return None
     rt = app.shapes.get(shape)
     if rt is not None and rt.spend_confirmed and not changes:
         return None
-    walltime_s = float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S)
-    if not facility_caps(app).owns_template:   # a facility endpoint: its block's steward is keyed per session and terms
-        return await _prepare_facility_block(app, uec, walltime_s)
-    if not (facility_uep(app).fresh_ueps and app.state.endpoint_id):
-        return None
-    got = await prepare(app, "block", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec))
+    load = facility_uep(app).load_template
+    if load is not None:
+        try:
+            await asyncio.wait_for(_maybe(load()), FACILITY_TEMPLATE_S)
+        except Exception:  # noqa: BLE001 - not read: `not_rendered`
+            pass
+    rendered = await asyncio.to_thread(facility_renders, app, dict(uec))
+    got = await prepare(app, "block", walltime_s=float(_parse_hhmmss(uec.get("walltime")) or UNKNOWN_WALLTIME_S),
+                        footprint_ok=block_footprint(app, uec), facility=True, rendered=rendered,
+                        builds=facility_builds_ok(app, uec))
     return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
 
 
-def use_block(app: AppCtx, uec: dict[str, Any], request: int) -> None:
-    """New block request `request` drawn under app.lock (warmth._fresh_block): its steward key set from the call's
-    prepared placement (`PREPARED`) and its steward_box row written — a mailbox, or why none (`small` when the config
-    the lock left is under the footprint rule; `installing` when nothing was prepared: the endpoint was not up, or not
-    yet read, before the lock). With stewards off: the key removed and nothing written, so the config is byte for byte
-    what it was. A local ledger write only: never the exchange or the login shape."""
-    set_key(uec, None)
-    if not app.stewards:
-        return
-    prep = PREPARED.get()
-    got = prep.placement if prep is not None else Placement(None, "installing")
-    if got.mailbox and not block_footprint(app, uec):
-        got = Placement(None, "small")
-    row = Prepared(got, prep.exchange if prep is not None else None)
-    keep_box(app, "block", f"{app.state.endpoint_id}/{request}", row)   # (a row not written: no steward)
-    if row.used and prep is not None and got.mailbox:
-        prep.used = True
-        set_key(uec, key_of(got.mailbox, block_label(request)))
-
-
-async def prepare_pool(app: AppCtx, uec: Mapping[str, Any], *, walltime_s: float,
-                       facility: bool = False) -> Prepared | None:
-    """The placement for a campaign's pool blocks (its backend's `prepare`, off app.lock): one mailbox for the
-    campaign, every pool block's steward sending there. `uec`: the pool's runtime config (the footprint is read from
-    it). None with stewards off. `facility`: a facility endpoint's pool, which sends no lay-down task of its own (an
-    extra task beside its rows could make its user endpoint start one more block): its stewards use the install and the
-    credential the session's block laid down on the facility home, so it gets one only once this process's last
-    lay-down there covers its walltime and an hour (`installing` otherwise). Whether its template carries the steward
-    is the caller's check (mep_pool._place_steward)."""
+async def prepare_pool(app: AppCtx, uec: Mapping[str, Any], *, walltime_s: float) -> Prepared | None:
+    """The placement for the blocks of a campaign's pool on a facility endpoint (its backend's `prepare`, off
+    app.lock): one mailbox for the campaign, every pool block's steward sending there. `uec`: the pool's runtime config
+    (the footprint is read from it). None with stewards off. The pool sends no lay-down task of its own (an extra task
+    beside its rows could make its user endpoint start one more block): its stewards use the install and the credential
+    the session's block laid down on the facility home, so it gets one only once this process's last lay-down there
+    covers its walltime and an hour (`installing` otherwise). Whether its template carries the steward is the caller's
+    check (mep_pool._place_steward)."""
     if not app.stewards:
         return None
-    got = await prepare(app, "campaign", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec),
-                        facility=facility, needs_landed=facility)
+    got = await prepare(app, "campaign", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec), facility=True,
+                        needs_landed=True)
     return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
 
 
@@ -1191,7 +1141,7 @@ def keep_box(app: AppCtx, kind: str, ref: str, prep: Prepared) -> None:
         return
     if got.mailbox:
         prep.used = True
-        ensure_rotation(app)   # (a task scheduled, never awaited: safe under app.lock, where use_block calls this)
+        ensure_rotation(app)   # (a task scheduled, never awaited: safe under app.lock, where use_facility_block runs)
 
 
 async def discard(app: AppCtx, prep: Prepared | None) -> None:
@@ -1241,14 +1191,23 @@ def facility_ref(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> str:
 
 def into_facility_wire(fac: Any, wire: dict[str, Any], steward: Any, *, walltime: Any) -> dict[str, Any]:
     """A facility endpoint's config as sent (MEPFacility.dispatch_uec, its keys already the facility's), with its
-    block's steward started by worker_init: the snippet's facility form (`snippet`, wait=True), then the config's own
-    worker_init — or the snippet alone, where the config carries none (a template that appends its own init after it,
-    Polaris's and Crux's; a placement makes sure of that: `facility_renders`). Nothing is added where the facility's
-    schema is strict and takes no worker_init (the endpoint would refuse the config)."""
+    block's steward (`steward`: the popped KEY's value) started by worker_init: `<snippet>; <the config's own
+    worker_init>` — or the snippet alone, where the config carries none (a template that appends its own init after it,
+    Polaris's and Crux's; a placement makes sure of that: `facility_renders`). `walltime`: the block's
+    (UNKNOWN_WALLTIME_S where it cannot be read). Nothing is added where the facility's schema is strict and takes no
+    worker_init (the endpoint would refuse the config), nor for a value that does not read as a steward key of ours."""
     key, strict, props = _worker_init_key(uep_of(fac))
     if strict and key not in props:
         return wire
-    return into_wire(wire, steward, own_default=None, walltime=walltime, key=key, wait=True)
+    if not isinstance(steward, Mapping) or not isinstance(steward.get("mailbox"), str):
+        return wire
+    try:
+        text = snippet(steward["mailbox"], steward.get("record", ""),
+                       _parse_hhmmss(walltime if walltime is not None else wire.get("walltime")) or UNKNOWN_WALLTIME_S)
+    except (TypeError, ValueError):
+        return wire
+    own = str(wire.get(key) or "")
+    return {**wire, key: f"{text}; {own}" if own else text}
 
 
 def _worker_init_key(uep: UepContract) -> tuple[str, bool, dict[str, Any]]:
@@ -1323,23 +1282,7 @@ def facility_renders(app: AppCtx, uec: Mapping[str, Any]) -> bool:
         return False
     if isinstance(props.get(key), dict) and uep_template._schema_problem(key, w1[key], props[key]) is not None:
         return False
-    return adds_only_the_steward(app, w0, w1, snippet(_PROBE, facility_label(_PROBE), walltime_s, wait=True))
-
-
-async def _prepare_facility_block(app: AppCtx, uec: Mapping[str, Any], walltime_s: float) -> Prepared | None:
-    """`prepare_block` on a facility endpoint: its template read first (once, best effort, bounded), then the placement
-    with the facility's rule (`facility_renders`, off the loop): the record's mailbox, or why none. No install or
-    credential here: both come by the block's own lay-down task once its first worker answered (`lay_down_soon`)."""
-    load = facility_uep(app).load_template
-    if load is not None:
-        try:
-            await asyncio.wait_for(_maybe(load()), FACILITY_TEMPLATE_S)
-        except Exception:  # noqa: BLE001 - not read: `not_rendered`
-            pass
-    rendered = await asyncio.to_thread(facility_renders, app, dict(uec))
-    got = await prepare(app, "block", walltime_s=walltime_s, footprint_ok=block_footprint(app, uec), facility=True,
-                        rendered=rendered, builds=facility_builds_ok(app, uec))
-    return Prepared(got, exchange.exchange_of(app).url if got.mailbox else None)
+    return adds_only_the_steward(app, w0, w1, snippet(_PROBE, facility_label(_PROBE), walltime_s))
 
 
 def facility_reattach(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> tuple[bool, dict[str, str] | None]:
@@ -1426,8 +1369,8 @@ def key_may_change(app: AppCtx, shape: str, rt: Any) -> bool:
 def facility_send_key(app: AppCtx, shape: str | None, rt: Any,
                       uec: Mapping[str, Any] | None = None) -> tuple[str, dict[str, str] | None]:
     """THE key a facility block request on `rt`'s config (or `uec`, a config of no runtime) will be sent with — one
-    answer, read by both `use_facility_block` (which sets it) and earlier._matched (must_ask, which compares with it),
-    so the two never disagree:
+    answer, read by both `use_facility_block` (which sets it) and `facility_reaches` (which compares with it), so the
+    two never disagree:
     - ("kept", the key the config carries, or None): `key_may_change` says no — a block of ours is up on it;
     - ("taken", the key, or None): a record of this session on the same terms is taken over (`facility_reattach`);
     - ("fresh", None): nothing to take over — a fresh placement's key, or none: it reaches no earlier record."""
@@ -1747,18 +1690,6 @@ def current(led: Ledger, kind: str, ref: str) -> list[str]:
             and (s.get("t_last") is None or read_at - float(s["t_last"]) <= SILENT_S + HEARD_SKEW_S)]
 
 
-async def end_stewards(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: float) -> list[str]:
-    """`end()` to the stewards of records (`kind`, each of `refs`) — the caller has drained them first (a queued
-    task makes a replacement block: A4). Each record's mailbox is read (STOP_READ_S in all, at most), then every
-    steward that read shows current (`current`: the design's "running" — heard within SILENT_S before that read, which
-    succeeded) is called `end()`, concurrently (CALLS_AT_ONCE at a time), every call bounded by what is left of
-    `budget_s`. A silent one is not called: on Slurm a plain scancel (an idle release, a stop's release, an `end()`)
-    kills a block's steward with no `ending`, so every ended block leaves one `up` that would only answer nothing in
-    time. Returns the agents whose `end()` was accepted (their answer names the job they cancel). Changes no record:
-    the scheduler's listing stays the evidence of an end. Never call it under app.lock."""
-    return [agent for agent, _said, _at in await _end_calls(app, kind, refs, budget_s=budget_s)]
-
-
 def current_newest(led: Ledger, kind: str, ref: str) -> list[str]:
     """The record's CURRENT steward alone: the newest one heard to start (`_newest`), if `current` counts it. A facility
     session block's mailbox serves that session's successive blocks on the same terms, so an earlier block's steward —
@@ -1769,7 +1700,14 @@ def current_newest(led: Ledger, kind: str, ref: str) -> list[str]:
 
 async def _end_calls(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: float, newest_only: bool = False,
                      once: bool = False) -> list[tuple[str, dict[str, Any], float]]:
-    """`end_stewards`' reads and calls: (agent, its accepted answer, our clock when it came) for each `end()` accepted.
+    """`end()` to the stewards of records (`kind`, each of `refs`): (agent, its accepted answer, our clock when it came)
+    for each one accepted. The caller has drained the records first (a queued task makes a replacement block: A4). Each
+    record's mailbox is read (STOP_READ_S in all, at most), then every steward that read shows current (`current`) is
+    called, concurrently (CALLS_AT_ONCE at a time), every call bounded by what is left of `budget_s`. A silent one is
+    not called: on Slurm a plain scancel (an idle release, an `end()`) kills a block's steward with no `ending`, so
+    every ended block leaves one `up` that would only answer nothing in time. Changes no record: the block's end is
+    shown by other evidence. Never call it under app.lock.
+
     `newest_only`: each record's current steward alone (`current_newest`). `once` (a caller that may ask again — a
     facility pool's abort, by its loop every few seconds — or a facility stop): a steward whose `end()` this process saw
     accepted is never called again (`Local.ended`: its job is being cancelled, which kills it with no `ending` on Slurm,
@@ -1811,28 +1749,6 @@ async def _end_calls(app: AppCtx, kind: str, refs: Iterable[str], *, budget_s: f
     if once:
         loc.ended.update(a for a, _said, _at in out)
     return out
-
-
-async def end_blocks(app: AppCtx, eid: str, *, keep: Iterable[int] = (),
-                     budget_s: float = STOP_READ_S + STOP_END_S) -> list[str]:
-    """A stop's or teardown's `end()` to the stewards of the session's block records on endpoint `eid` (design §9),
-    after the drain the caller checked and before its release: never a campaign's (its own record kind) nor a block
-    request the release keeps (`keep`: a kept campaign's, scheduler_ops.RELEASE_KEEP). Stewards off: nothing (not
-    even the ledger is read). The release that follows still runs, and its listing alone says `down`; an `end()`
-    refused, timed out or answered changes nothing in the answer. Returns the agents whose `end()` was accepted. Never
-    raises."""
-    if not app.stewards:
-        return []
-    kept = {str(n) for n in keep}
-    try:
-        led = ledger_session.ledger_if_any(app)
-        if led is None:
-            return []
-        refs = [b["ref"] for b in led.open_steward_boxes("block")
-                if b["ref"].startswith(f"{eid}/") and b["ref"].split("/", 1)[1] not in kept]
-        return await end_stewards(app, "block", refs, budget_s=budget_s)
-    except Exception:  # noqa: BLE001 - a ledger or an exchange that failed here: no end(), the release as ever
-        return []
 
 
 # ---- reading ------------------------------------------------------------------------------------------------------

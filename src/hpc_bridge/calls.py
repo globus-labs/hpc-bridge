@@ -32,6 +32,7 @@ from .cost import _billable
 from .models import (
     BatchStatus,
     BlockTerms,
+    CampaignResult,
     EndpointStatus,
     JobStatus,
     ShellOutcome,
@@ -56,7 +57,8 @@ STEWARD_CLOSE_S = 5.0   # what a connect, a stop or a teardown spends closing en
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
-_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus)   # an answer with a notice
+# an answer with a notice
+_Noticed = TypeVar("_Noticed", EndpointStatus, ShellOutcome, BatchStatus, JobStatus, CampaignResult)
 
 
 def _app_of(args: tuple[Any, ...], kwargs: dict[str, Any]) -> AppCtx | None:
@@ -106,7 +108,7 @@ def _behind_notes(app: AppCtx) -> list[str]:
     another one's says which it is, since the calls it suggests are for that one."""
     out = []
     for on in app.views():
-        note = warmth._behind_note(on, stop_refused=functools.partial(_stop_would_refuse, on))
+        note = warmth._behind_note(on)
         if note is not None:
             key = facility_key(on)
             out.append(note if on.here is app.here else
@@ -114,26 +116,12 @@ def _behind_notes(app: AppCtx) -> list[str]:
     return out
 
 
-def _stop_would_refuse(app: AppCtx) -> bool:
-    """Could stop_endpoint refuse now: for work of ours on the compute block (`_busy_block_refusal`), or for a command
-    of ours whose result this process cannot fetch (`warmth._lost_commands_on`, the stop's own list: it refuses while
-    the service says one still runs, which only the stop asks — review round 6, N1)? Read from what this process holds
-    in memory, never the record on disk: the stop also adopts the rows another process or an earlier server left
-    there (`warmth._our_checks`), but reading them is file I/O, bounded and off the loop, which a note on every answer
-    cannot do (review round 7, N2). So where such a row holds a lost command, the stop can refuse though this says it
-    would not. A ledger that cannot be read here says it may: the note then names no stop it cannot promise."""
-    eid = app.state.endpoint_id or ""
-    try:
-        return _busy_block_refusal(app, eid, op="stop") is not None or bool(warmth._lost_commands_on(app, eid))
-    except Exception:  # noqa: BLE001 - only the wording of a note rides on it
-        return True
-
-
 def _said_landed(app: AppCtx, out: _Noticed) -> _Noticed:
-    """The answer of a call that waited for a Globus login (login_gate._login_for) opens with who it landed as, once
-    (security review B-02: a foreign identity completing the link is seen at once). run_batch's and submit_job's own
-    ensure-ups leave it for their answers (`_say_env`). And it ends with the one ask for the stewards' optional
-    exchange consent, when its placement asked it (login_gate.take_consent_note), once."""
+    """The answer of a call that waited for a Globus login, or for the consent to the exchange, opens with who it landed
+    as, once (security review B-02: a foreign identity completing the link is seen at once; login_gate._login_for,
+    ask_compute_consent). run_batch's and submit_job's own ensure-ups leave it for their answers (`_say_env`). And it
+    ends with the stewards' one ask for that consent, when its placement asked it (login_gate.take_consent_note),
+    once."""
     if landed := login_gate.take_landed(app):
         out.notice = landed + (out.notice or "")
     if asked := login_gate.take_consent_note(app):
@@ -146,13 +134,6 @@ def _set_nothing(st: EndpointStatus) -> EndpointStatus:
     review R2-S1 — the env asked with them is not applied either)."""
     st._nothing_set = True
     return st
-
-
-def _login_busy(app: AppCtx) -> bool:
-    """The login shape's one worker has work in flight (a command counted in `inflight`, a live task): a probe or a look
-    sent now would wait behind it. Callers hold app.lock."""
-    login = app.shapes.get("login")
-    return login is not None and (login.inflight > 0 or bool(_live_task_handles(app, "login")))
 
 
 def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
@@ -230,37 +211,30 @@ def _lost_note(app: AppCtx, *, op: str) -> str:
             "only queued counts as a task of ours still queued there. ")
 
 
-def _ending_now(app: AppCtx, rt: ShapeRuntime | None) -> str:
+def _ending_now(rt: ShapeRuntime | None) -> str:
     """What ending the compute block now would do to the work on it, for the refusal to end it."""
     if rt is not None and rt.block.driver is not None:
         return "Ending the block's job now would end that work part of the way"
-    return ("Releasing the block now would not end that work"
-            + ("" if facility_caps(app).facility_endpoint else " — the endpoint would relaunch a block to run it"))
+    return "Letting the block go now would not end that work"
 
 
 def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] = "stop") -> EndpointStatus | None:
     """`stop_endpoint` (either kind) and a facility-MEP detach REFUSE while our work holds the compute block
-    (`_block_work`). On an SSH endpoint releasing the block does not end that work — the endpoint relaunches a block for
-    it (fake-cluster chaos `stop_while_running`, 2026-09-05); on a MEP nothing here can end it. Either way, dropping the
-    shape would lose the result and leave the block billing behind a 'down'/'draining'. A block that is one job of
-    hpc-bridge's own ends with everything on it, so there the work is what would be lost. Callers hold app.lock, so a
-    dispatch holding it (provisioning, its canary) has been counted before the look. None = nothing holds the block."""
+    (`_block_work`). Behind Globus Compute nothing here can end that work: dropping the shape would lose its result and
+    leave the block billing behind a 'draining'. A block that is one job of hpc-bridge's own ends with everything on it,
+    so there the work is what would be lost. Callers hold app.lock, so a dispatch holding it (provisioning, its canary)
+    has been counted before the look. None = nothing holds the block."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     state, job = block_now(rt)
     if (held := live_work.in_flight_note(app)) is not None:
         return EndpointStatus(
             status="up", block_state=state, endpoint_id=eid, block_job_id=job, spend_stopped=False,
-            notice=f"can't {op} yet: {held}. {_ending_now(app, rt)}.")
+            notice=f"can't {op} yet: {held}. {_ending_now(rt)}.")
     work = _block_work(app, then="stop_endpoint" if op == "stop" else "teardown_endpoint")
     if work is None:
         return None
     what, action = work
-    if facility_caps(app).facility_endpoint:
-        why = ""
-    elif rt is not None and rt.block.driver is not None:
-        why = f". {_ending_now(app, rt)}"
-    else:
-        why = f". {_ending_now(app, rt)} and spend would continue after a false 'down'"
+    why = f". {_ending_now(rt)}" if rt is not None and rt.block.driver is not None else ""
     return EndpointStatus(  # "cold" when the shape holding the work was already released under it
         status="up", block_state=state, endpoint_id=eid, block_job_id=job,
         spend_stopped=False,  # refused: the block runs on with our work on it
@@ -268,8 +242,8 @@ def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] 
     )
 
 
-# The login-shape session the scheduler ops (block release, pilot probe, allocation listing) run in — never one of the
-# agent's: an agent command still running in its own session must not make the stop's scancel "busy", and an internal
+# The login-shape session the scheduler ops (a job's submit, cancel and listing) run in — never one of the agent's:
+# an agent command still running in its own session must not make the stop's scancel "busy", and an internal
 # op that outlives its sync-wait must not occupy the agent's session. The prefix is reserved: an agent call may not
 # use it (`_reserved_session_outcome`), or its command could make the scheduler ops wait.
 _RESERVED_SESSION_PREFIX = "_hpc-bridge"

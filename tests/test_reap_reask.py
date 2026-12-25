@@ -10,18 +10,14 @@ from concurrent.futures import Future
 import pytest
 from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import scheduler_ops
-from hpc_bridge.context import ShapeRuntime, TaskHandle
+from hpc_bridge.context import TaskHandle
 from hpc_bridge.cost import _block_nodes, _total_session_spend
 from hpc_bridge.facility.local import LocalFacility
-from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _reset_session, _run_shell, _shape_runtime, _stop_endpoint
-from hpc_bridge.shapes import shape_config
 from hpc_bridge.warmth import (
-    _IDLE_GRACE_S,
     _RELEASE_BOUND_S,
     _apply_account,
     _apply_partition,
@@ -33,13 +29,9 @@ from hpc_bridge.warmth import (
 )
 from tests.fakes import FakeFacility
 from tests.support.runners import _DoneFuture, _FakeRunner, _Res
-from tests.test_remote_facility import _pbs_profile, _render
-from tests.test_remote_facility import _profile as _slurm_profile
 
 _OK = CanaryResult(ok=True, worker_host="b002", worker_python="3.11.7", worker_dill="0.3.9")
 _TIMEOUT = CanaryResult(ok=False, error="timeout")
-# a scaling pass's own work (a squeue/sacct poll, the scancel) delays the next pass; the grace must leave room for it
-_PASS_WORK_S = 5.0
 
 
 def _job(job):
@@ -113,7 +105,7 @@ async def test_a_check_that_finds_a_warm_block_gone_reasks_and_says_a_block_may_
 
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and out.block_state == "provisioning"
-    assert "did not answer a check" in out.notice and "stop_endpoint" in out.notice
+    assert "did not answer a check" in out.notice and "nothing can cancel it on this endpoint" in out.notice
     assert len(runner.commands) == commands and rt.spend_confirmed is False
 
     runner._canary = _OK
@@ -263,26 +255,18 @@ async def test_a_partition_switch_does_not_hide_a_reap_or_inherit_the_old_block_
     assert rt.block.since is None and rt.reap.why is None and rt.spend_confirmed is False and rt.switch.terms
 
 
-async def test_stop_after_a_reap_check_waits_for_the_pilot_that_check_may_have_requested(monkeypatch):
+async def test_stop_after_a_reap_check_says_the_check_may_still_bring_a_block():
     # the check that found the reap timed out: it is still queued on the endpoint, which can start a block to run it —
-    # so the stop that follows is not `down` on "released none" (#24's evidence: the check, not a clock)
+    # so the stop that follows says so, and never that the spend is over (#24's evidence: the check, not a clock)
     app, rt, runner = await _warm_app()
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, runner=runner)
     rt.block.warm_confirmed_at -= 100
     runner._canary = _TIMEOUT
     assert (await _run_shell(app, "true")).phase == "needs_confirmation"
-
-    async def release(a, eid, run_login, **_kw):
-        return True, "released none"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
     res = await _stop_endpoint(app)
-    assert res.status == "draining" and res.spend_stopped is not True
-    assert "(task check-1) is still queued on the endpoint" in res.notice
-    # the endpoint gives it up (its pilot cancelled): the next stop is `down`
-    runner.checks[0].fail(TaskExecutionFailed("BadStateException", "0"))
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and res.spend_stopped is True
+    assert res.status == "draining" and res.spend_stopped is False
+    [left] = app.left_blocks
+    assert left.check_queued is True and left.job is None
+    assert "A check of ours is still queued there" in res.notice
 
 
 async def test_on_a_facility_endpoint_the_reap_notice_does_not_promise_a_cancel():
@@ -333,18 +317,6 @@ async def test_once_a_5s_pass_has_released_the_block_the_reap_is_presumed_withou
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and out.block_state == "cold" and "idle-released" in out.notice
     assert runner.canaries == canaries and len(runner.commands) == commands and rt.reap.kicked is False
-
-
-@pytest.mark.parametrize("profile", [_slurm_profile, _pbs_profile], ids=["slurm", "pbs"])
-def test_the_idle_grace_is_two_scaling_passes_of_the_templates_we_write(profile):
-    # The grace is exactly two of our templates' scaling passes plus a pass's own work: parsl cancels an idle block
-    # within that of the window. A longer period without a longer grace presumes blocks gone while they are still up
-    # (an extra spend question); a shorter period, or a longer grace, widens the span in which a call sends a canary to
-    # an already-released block (a new billed block before the user is asked). Either way: fail.
-    tmpl, defaults = SlurmFacility(profile(), cli=None).config_template(Profile())
-    for shape in ("login", "compute"):
-        period = _render(tmpl, {**defaults, **shape_config(shape)})["engine"]["job_status_kwargs"]["strategy_period"]
-        assert 2 * period + _PASS_WORK_S == _IDLE_GRACE_S
 
 
 async def test_the_release_bound_counts_an_unpolled_tasks_end_and_bills_up_to_the_slowest_release():
@@ -488,7 +460,8 @@ async def test_a_new_job_answering_a_check_before_the_presumption_is_a_kicked_re
     commands = len(runner.commands)
     out = await _run_shell(app, "true")
     assert out.phase == "needs_confirmation" and out.block_state == "provisioning"
-    assert "a check was answered by a new block (job 202)" in out.notice and "stop_endpoint releases it" in out.notice
+    assert "a check was answered by a new block (job 202)" in out.notice
+    assert "nothing can cancel it on this endpoint" in out.notice and "stop_endpoint releases it" not in out.notice
     assert len(runner.commands) == commands                  # nothing ran on the new block before the re-ask
     assert rt.reap.kicked is True and rt.spend_confirmed is False
     # left exactly like a timeout-found reap: the new block is not adopted until the user confirms it
@@ -676,7 +649,6 @@ async def test_reap_replaced_block_a_failed_check_then_a_new_job_answering_is_as
 @pytest.mark.parametrize("voided_by", ["failed-dispatch", "runner-rebuild", "failed-check"])
 async def test_a_new_job_answering_after_the_warm_confirmation_was_voided_is_a_kicked_reap(voided_by, monkeypatch):
     # whatever voided the warm confirmation, a different job answering means the confirmed block was replaced
-    from globus_compute_sdk.errors import TaskExecutionFailed
 
     app, rt, runner = await _warm_app(job="112")
     if voided_by == "failed-dispatch":  # the task fails with its worker: _note_dispatch voids the confirmation
@@ -739,7 +711,6 @@ async def test_after_the_confirmation_is_voided_the_idle_presumption_still_count
     # clock must not lose the block's last proof of life with it (_void_warm keeps it as last_proof_at). Past the idle
     # window the next call presumes the block released and asks first, sending nothing: a canary to a released endpoint
     # would have it start a new billed block before the user is asked.
-    from globus_compute_sdk.errors import TaskExecutionFailed
 
     app, rt, runner = await _warm_app(job="112")
     proof = rt.block.warm_confirmed_at

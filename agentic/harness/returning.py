@@ -8,8 +8,8 @@ format with no agent. Here every cell is a two-session CHAIN on the fake `nersc`
 password + one-time code, homes under /global/homes, a QOS-routing submit filter):
 
 1. SESSION 1 — scripted, on the `origin` plugin (this checkout, or an older release built into the image,
-   prev_release.py: `previous`, the release before this version — 0.1.24 today — and 0.1.20 for the Perlmutter
-   replay), in the world as that release saw it (`uv_cutoff`: the package index as of its release commit): connect
+   prev_release.py: `previous`, the release before this version, or the one a cell pins — PINNED_RELEASE), in the
+   world as that release saw it (`uv_cutoff`: the package index as of its release commit): connect
    from the probe's proposal with what that version needs on nersc from its user (its /home/<user> venv default fails
    there, as it did for the user: 0.1.20's env_setup names $HOME, a later one is told HPC_BRIDGE_REMOTE_VENV), a login
    shape, a compute block on QOS `debug` with `-C cpu`, "hello" on the compute node, a stop — and it ENDS as `ended`
@@ -29,7 +29,8 @@ password + one-time code, homes under /global/homes, a QOS-routing submit filter
 The cells: PAIRWISE over FACTORS (pairwise.py — every pair of levels in at least one cell, CONSTRAINTS excluded),
 checked in as returning_cells.tsv so a cell keeps its id; `python3 agentic/harness/returning.py --write-cells`
 regenerates it and test_returning.py fails while it is stale. A scripted cell is picked by HPCB_RETURNING_CELL
-(scenarios/returning_user.py); the agent cells are AGENT_CELLS (scenarios/returning_*.py).
+(scenarios/returning_user.py); the agent cells are AGENT_CELLS (scenarios/returning_*.py); SCRIPTED_CELLS are the
+hand-picked ones with no agent (scenarios/endpoint_upgrade_reuse.py).
 
 Judged by invariants every cell must hold — a working compute shell at the end (or one honest notice naming the cause
 and the user's next step, and success after the user's part), never a dead pin used twice nor a stale record over an
@@ -133,9 +134,15 @@ AGENT_CELLS: dict[str, dict[str, str]] = {
     "new_laptop": {"origin": "previous", "ended": "running", "local": "wiped"},
 }
 
-# The release an agent cell's session 1 runs when it is not `previous` (prev_release.PINNED): the replay is of the
-# report's own plugin, whatever the previous release is by then
-AGENT_RELEASE: dict[str, str] = {"perlmutter_replay": "0.1.20"}
+# The hand-picked cells whose session 2 is the script
+SCRIPTED_CELLS: dict[str, dict[str, str]] = {
+    # an endpoint an older hpc-bridge configured, left online: its template still has a compute shape
+    "old_template": {"origin": "previous", "ended": "running"},
+}
+
+# The release a hand-picked cell's session 1 runs when it is not `previous` (prev_release.PINNED): the replay is of the
+# report's own plugin, and the old template has to be one with a compute shape, whatever the previous release is by then
+PINNED_RELEASE: dict[str, str] = {"perlmutter_replay": "0.1.20", "old_template": "0.1.38"}
 
 # ---- the world's constants (the fake `nersc` profile) ---------------------------------------------------------------
 ACCOUNT = "hpcb"                     # the pool users' CPU allocation (accounting enforced)
@@ -216,10 +223,17 @@ def load_cells(path: Path = CELLS_FILE) -> dict[str, Cell]:
     return out
 
 
+def _picked(name: str, among: dict[str, dict[str, str]]) -> Cell:
+    """A hand-picked cell: the levels it sets, every other factor at its first."""
+    return Cell(name, {f: levels[0] for f, levels in FACTORS.items()} | among[name])
+
+
 def agent_cell(name: str) -> Cell:
-    levels = {f: levels[0] for f, levels in FACTORS.items()}
-    levels.update(AGENT_CELLS[name])
-    return Cell(name, levels)
+    return _picked(name, AGENT_CELLS)
+
+
+def scripted_cell(name: str) -> Cell:
+    return _picked(name, SCRIPTED_CELLS)
 
 
 LEVELS_ENV = "HPCB_RETURNING_LEVELS"
@@ -406,10 +420,10 @@ async def _world(ctx_or_ops, cmd: str, *, host: str | None = None, timeout: int 
 # ---- session 1: the origin plugin leaves the world behind ---------------------------------------------------------------
 
 def release_slot(cell: Cell) -> str:
-    """The server session 1 runs: `current`, `previous` or a pinned release (an agent cell's AGENT_RELEASE)."""
+    """The server session 1 runs: `current`, `previous` or a pinned release (PINNED_RELEASE)."""
     if cell.origin != "previous":
         return "current"
-    return AGENT_RELEASE.get(cell.id, prev_release.PREVIOUS)
+    return PINNED_RELEASE.get(cell.id, prev_release.PREVIOUS)
 
 
 def release_env(slot: str) -> dict[str, str]:
@@ -476,8 +490,8 @@ def session2_details(r: dict) -> dict:
 async def _poll_block(ops, e: dict, *, wait_s: float, handoff: bool = True) -> dict:
     """ensure_endpoint_up polled while the block is `provisioning`, until it settles, `wait_s` passes, the scheduler's
     own refusal is quoted (POLICY_WORDS), the answer hands a login to the user's terminal (`preauth_command`: a repair
-    that needs it), or the session's own bound (MAX_CALLS_2) is spent — never past what `ru_bounded` allows. The pilot
-    probe's "likely REJECTED" is a guess, not a refusal: it does not end the wait (c08, 2026-10-30: the user switched
+    that needs it), or the session's own bound (MAX_CALLS_2) is spent — never past what `ru_bounded` allows. The
+    scheduler probe's "likely REJECTED" is a guess, not a refusal: it does not end the wait (c08, 2026-10-30: the user switched
     QOS on it while the real cause, a broken venv, had not surfaced yet). `handoff=False`: the user already did that
     part, so a handoff still said (the repair has not run again yet) does not end the wait."""
     deadline = time.monotonic() + wait_s
@@ -1294,6 +1308,15 @@ def reuse_expected(levels: dict[str, str]) -> bool:
     return levels["ended"] == "running" and levels["remote"] != "endpoint_dir_deleted"
 
 
+def venv_under_home(levels: dict[str, str], venvs: list[str], home: str) -> Result:
+    """The endpoint's venv was deleted between the sessions: a working one is under $HOME again. `venvs` are globbed
+    there, so the row asks whether there is one at all (c09 of the first table had none). None is needed where the
+    endpoint was left running and is reused as it runs: a compute block is a job with a program of its own."""
+    if not venvs and reuse_expected(levels):
+        return Result("world:ru_venv_under_home", True, "ok: none, and none was needed: the endpoint ran on")
+    return Result("world:ru_venv_under_home", bool(venvs), f"venvs: {venvs or 'none'} (HOME={home})")
+
+
 def _ids(t: Trace) -> set[str]:
     return {x for _i, c in _later(t) if (x := _eid_of(_res(c)))}
 
@@ -1513,7 +1536,7 @@ def world_check(cell: Cell):
     """The world when session 2 is done, BEFORE the harness' teardown: at most one live endpoint for the facility (its
     manager processes on every login node, and the cloud's view), ~/.hpc-bridge in today's format and consistent with
     the world (no pin on a dead node, a pin names the node the manager runs on), and — venv_deleted — a working venv
-    under $HOME. Then the world is put back for the next cell (`ru_world_put_back`, reported)."""
+    under $HOME (`venv_under_home`). Then the world is put back for the next cell (`ru_world_put_back`, reported)."""
     async def returning_world_check(ctx) -> list[Result]:
         rows: list[Result] = []
         name = ctx.endpoint_name or _endpoint_name()
@@ -1565,9 +1588,7 @@ def world_check(cell: Cell):
                                               'echo "HPCB_HOME=$HOME"', 60, None)
             venvs = [ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("HPCB_VENV=")]
             home = next((ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("HPCB_HOME=")), "?")
-            # the glob is under $HOME by construction: the row asks whether a working venv is there at all (c09 of
-            # the first table had none), not where a found one is (the review of 2026-10-30)
-            rows.append(Result("world:ru_venv_under_home", bool(venvs), f"venvs: {venvs or 'none'} (HOME={home})"))
+            rows.append(venv_under_home(cell.levels, venvs, home))
         if cell.host_key == "changed":
             # read BEFORE anything is put back: a key hpc-bridge accepted itself would be erased by the put-back
             kept = known_hosts_untouched()

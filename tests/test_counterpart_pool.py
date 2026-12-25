@@ -24,12 +24,12 @@ import pytest
 from hpc_bridge import (
     backends,
     chunk_evidence,
-    config,
     counterpart,
     counterpart_pool,
     exchange,
     governance,
     login,
+    login_gate,
     node_job,
     pool_terms,
     resources,
@@ -39,6 +39,7 @@ from hpc_bridge import (
     server,
     stewards,
     stopping,
+    telemetry,
     work_queue,
 )
 from hpc_bridge.counterpart_pool import CounterpartPoolBackend
@@ -46,65 +47,88 @@ from hpc_bridge.ledger import JOB_ENDED, JOB_LIVE
 from hpc_bridge.mep_pool import MepPool
 from hpc_bridge.models import PartitionShape, ShellOutcome
 from hpc_bridge.notices import outcomes
-from hpc_bridge.parsl_pool import ParslPool
 from hpc_bridge.pool_backend import PoolRefusal, Room, RowRef
-from tests.support.node_pool import FLAG, HOUR, READS, another_server, kill, quick
-from tests.swarm_world import BASH, pbs_world, slurm_world
-from tests.test_campaign_phase3a import _opened, _rows
+from tests.support.node_pool import HOUR, READS, another_server, kill, quick
+from tests.swarm_world import BASH, blind_to_strangers, pbs_world, slurm_world
+from tests.test_campaign_phase3a import _open, _opened, _rows
 
 pytestmark = [pytest.mark.skipif(BASH is None, reason="needs bash")]
 
-WORLDS = {"pbs": pbs_world, "slurm": slurm_world}
+
+def _sized(world, kind):
+    """`world`, a block's size read there as on a facility hpc-bridge reaches over SSH (`SlurmFacility.block_size`)."""
+    def made(tmp, **kw):
+        w = world(tmp, **kw)
+        w.app.facility.block_size = lambda uec: resources.effective(
+            uec, resources.shape_of(w.app.facility.partitions, uec.get("partition")), channel="ssh", scheduler=kind)
+        return w
+    return made
+
+
+WORLDS = {"pbs": _sized(pbs_world, "pbs"), "slurm": _sized(slurm_world, "slurm")}
 POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 60, "partition": "capacity", "whole_node": True,
         "workers_per_node": 2}
 
 
 # ---- which pool a campaign takes -------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize(("said", "want"), [(None, False), ("", False), ("0", False), ("off", False), ("1", True),
-                                            ("true", True), ("ON", True), ("maybe", False)])
-def test_the_flag(monkeypatch, capsys, said, want):
-    monkeypatch.delenv(FLAG, raising=False)
-    if said is not None:
-        monkeypatch.setenv(FLAG, said)
-    assert config.counterpart_pool() is want
-    assert (FLAG in capsys.readouterr().err) is (said == "maybe")
-
-
-def test_a_campaign_opened_now_takes_the_kind_the_flag_and_the_route_say(monkeypatch, tmp_path):
+def test_a_campaign_opened_now_takes_the_kind_the_route_says(tmp_path):
     app = pbs_world(tmp_path).app
-    monkeypatch.delenv(FLAG, raising=False)
-    assert type(backends.for_opening(app)) is ParslPool
-    monkeypatch.setenv(FLAG, "1")
     assert type(backends.for_opening(app)) is CounterpartPoolBackend
     app.facility.supported_shapes = ("compute",)   # a facility's own endpoint: no login channel
     assert type(backends.for_opening(app)) is MepPool
 
 
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_a_campaign_keeps_the_kind_it_was_opened_with_whatever_the_flag_says_now(monkeypatch, flag):
-    monkeypatch.setenv(FLAG, flag)
-    ssh, facility = json.dumps({"hpcb_block": 7}), json.dumps({"walltime": "01:00:00"})
-    for backend, uec, kind in [("counterpart", facility, CounterpartPoolBackend), ("parsl", ssh, ParslPool),
-                               (None, ssh, ParslPool), (None, facility, MepPool), ("mep", facility, MepPool)]:
-        rec = {"id": "camp-1", "uec": uec, **({} if backend is None else {"backend": backend})}
-        assert type(backends.for_campaign(None, rec)) is kind
+@pytest.mark.parametrize(("change", "idle_s", "min_h", "worst"), [
+    ({}, 120.0, None, {"pbs": 124.2, "slurm": 122.1}),
+    ({"partition": "minq"}, 7200.0, 2.0, {"pbs": 111.32, "slurm": 107.32}),   # each block is charged 2 h at least
+    ({"account": "MyProject", "max_idletime": 300}, 300.0, None, {"pbs": 81.0, "slurm": 78.9}),
+])
+@pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
+def test_the_terms_bound_what_the_blocks_can_cost_and_what_is_shown_is_the_job_each_block_is(
+        monkeypatch, tmp_path, scheduler, change, idle_s, min_h, worst):
+    """The worst case by hand, for {}: 2 blocks at 1 unit/h, each idle one charged 120 s + 3 min = 2.5 x its time over
+    24 h, and one more whole block of 1 h + 3 min each: 2 x (60 + 1.05) = 122.1; PBS has no --deadline, so one more."""
+    monkeypatch.setattr(pool_terms, "_now", lambda: 1_800_000_000.0)
+    ask = {**POOL, **change}
+    mine = CounterpartPoolBackend().plan(WORLDS[scheduler](tmp_path).app, work_queue.parse_pool(ask),
+                                         1_800_000_000.0 + 24 * HOUR, "none")
+    t = mine.terms
+    assert (mine.rate, mine.min_h, mine.idle_s, mine.workers) == (1.0, min_h, idle_s, 2)
+    assert (t.rate, t.min_charge_h, t.max_idletime_s, t.workers_per_node) == (1.0, min_h, idle_s, 2)
+    assert t.worst_case == t.max_charge == pytest.approx(worst[scheduler])
+    assert (t.init_blocks, t.min_blocks, t.max_blocks, t.drain_period_s) == (0, 0, 2, 3345)
+    assert mine.shown == {"partition": ask["partition"], "account": ask.get("account"), "nodes": 1, "cores": 4,
+                          "memory_gb": 16.0, "gpus": None, "whole_node": True, "walltime": "01:00:00",
+                          "workers_per_node": 2, "max_idletime": idle_s, "max_blocks": 2}
+    assert "user endpoint" not in mine.own + mine.life and "hpcb_block" not in mine.own
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
-def test_the_terms_are_the_ssh_pools_and_what_is_shown_is_the_job_each_block_is(monkeypatch, tmp_path, scheduler):
-    monkeypatch.setattr(pool_terms, "_now", lambda: 1_800_000_000.0)
-    app = WORLDS[scheduler](tmp_path).app
-    for ask in (POOL, {**POOL, "partition": "minq"}, {**POOL, "account": "MyProject", "max_idletime": 300}):
-        spec = work_queue.parse_pool(ask)
-        mine, ssh = (b.plan(app, spec, 1_800_000_000.0 + 24 * HOUR, "none")
-                     for b in (CounterpartPoolBackend(), ParslPool()))
-        assert mine.terms == ssh.terms
-        assert (mine.rate, mine.min_h, mine.idle_s, mine.workers) == (ssh.rate, ssh.min_h, ssh.idle_s, ssh.workers)
-        assert mine.shown == {"partition": ask["partition"], "account": ask.get("account"), "nodes": 1, "cores": 4,
-                              "memory_gb": 16.0, "gpus": None, "whole_node": True, "walltime": "01:00:00",
-                              "workers_per_node": 2, "max_idletime": mine.idle_s, "max_blocks": 2}
-        assert "hpcb_block" not in mine.own and mine.own != ssh.own
+@pytest.mark.parametrize("yes", [False, True])
+async def test_where_the_nodes_cannot_reach_the_exchange_no_campaign_is_offered(tmp_path, scheduler, yes):
+    """The registry says so (`node_exchange: none`). A block there would never take a chunk: said before any question
+    about spending or a consent, neither of which would help, with what works there."""
+    w = WORLDS[scheduler](tmp_path)
+    w.app.facility.profile.node_exchange = "none"
+    out = await _open(w.app, POOL, confirm_spend=yes)
+    assert (out.phase, out.reason, out.campaign, out.terms, out.envelope) == ("refused", "unreachable", None, None, None)
+    assert "submit_job" in out.notice and "nothing was opened" in out.notice, out
+    assert "authenticate(" not in out.notice, out
+    assert not w.sched.jobs() and not work_queue._led(w.app).envelopes()
+
+
+@pytest.mark.parametrize("yes", [False, True])
+async def test_on_an_endpoint_the_user_runs_no_campaign_is_offered(tmp_path, yes):
+    """HPC_BRIDGE_ENDPOINT_ID: its facility names no scheduler, so no job of hpc-bridge's own can be a block there. Said
+    before any question about spending or a consent."""
+    w = WORLDS["slurm"](tmp_path)
+    w.app.facility.profile.scheduler = None
+    out = await _open(w.app, POOL, confirm_spend=yes)
+    assert (out.phase, out.campaign, out.terms, out.envelope) == ("refused", None, None, None), out
+    assert "HPC_BRIDGE_ENDPOINT_ID" in out.notice and "run_batch" in out.notice, out
+    assert "nothing was opened" in out.notice and "authenticate(" not in out.notice, out
+    assert not w.sched.jobs() and not work_queue._led(w.app).envelopes() and not w.exchange.calls
 
 
 # ---- the world -------------------------------------------------------------------------------------------------------
@@ -287,6 +311,24 @@ def test_a_block_asks_for_the_facilitys_own_chunk_options(tmp_path, gpus, known,
     rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
     head = sched_jobs.job_header(app, job_id="job-1", spec=counterpart_pool._spec(app, rec, 3600.0))
     assert [ln.split("select=")[1] for ln in head if "select=" in ln] == [select]
+
+
+@pytest.mark.parametrize(("kind", "known", "whole", "asks"), [
+    ("pbs", True, None, []), ("pbs", False, None, []), ("slurm", True, True, ["#SBATCH --exclusive"])])
+def test_a_block_asks_for_a_whole_node_only_where_its_terms_say_so(tmp_path, kind, known, whole, asks):
+    """Nothing was asked, and nobody knows what the queue gives a job (`known`: its cores, or not even those). On PBS
+    the queue's own placement decides, and the terms say that the size is not known; on Slurm they say exclusive, the
+    default. As for the session's block."""
+    q = PartitionShape(name="big", kind=None, cores=4, memory_gb=16.0, billing={"cpu": 0.25})
+    app = WORLDS[kind](tmp_path, partitions=(q,) if known else ()).app
+    app.facility.config_template = lambda profile: ("", {"partition": "big"} | ({} if known else {"cpus_per_node": 8}))
+    ask = {k: v for k, v in POOL.items() if k != "whole_node"} | {"partition": "big"}
+    plan = CounterpartPoolBackend().plan(app, work_queue.parse_pool(ask), time.time() + 24 * HOUR, "none")
+    rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
+    spec = counterpart_pool._spec(app, rec, 3600.0)
+    head = sched_jobs.job_header(app, job_id="job-1", spec=spec)
+    assert (plan.shown["whole_node"], spec.whole_node, spec.cores) == (whole, whole, 4 if known else 8)
+    assert [ln for ln in head if "place=" in ln or "--exclusive" in ln] == asks
 
 
 def _idle_out(site, node, first_s=None, look=None) -> None:
@@ -474,7 +516,8 @@ def _mute(site) -> None:
     and ends the job once it has had nothing to run for the block's idle time."""
     native = site.queued()[0]
     assert not site.ex.start(site.w, hosts=("node-1",), native=native, skip=(0,))
-    node = counterpart.Node(**counterpart.parse_args(site.ex.started[-1][1:]), host="node-1", clock=site.w.clock)
+    node = blind_to_strangers(
+        counterpart.Node(**counterpart.parse_args(site.ex.started[-1][1:]), host="node-1", clock=site.w.clock))
     site.tick(2)
     _idle_out(site, node, look=node.tick)
     counterpart.keep_time(node)   # says why it ended
@@ -821,6 +864,31 @@ def test_a_cancel_the_scheduler_did_not_take_is_never_said_to_have_gone(site, sc
     assert asyncio.run(pool.end(site.app, site.camp())).went == "sent"
 
 
+@pytest.mark.parametrize("cancel", ["the scheduler does not take it", "no answer comes back"])
+def test_an_abort_says_its_blocks_are_cancelled_only_where_the_scheduler_took_the_cancel(site, scheduler, cancel):
+    site.open()
+    site.rows(2, "sleep 60")
+    site.up(1)
+    real, silent = sched_channel._login, [cancel == "no answer comes back"]
+
+    async def login(app, cmd):
+        if sched_channel.CANCEL_BEGIN in cmd and silent[0]:
+            return ShellOutcome(phase="running", block_state="warm", task_id="t-1", notice="no answer yet")
+        return await real(app, cmd)
+
+    site.mp.setattr(sched_channel, "_login", login)
+    if not silent[0]:
+        site.sched.knob(down=["scancel" if scheduler == "slurm" else "qdel"])
+    out = site.cancel("abort")
+    assert (out.status, out._went) == ("draining", "maybe" if silent[0] else "none"), out
+    assert ("may not all be cancelled" if silent[0] else "jobs not cancelled") in out.notice, out.notice
+    assert "jobs cancelled" not in out.notice and "call cancel(" in out.notice, out.notice
+    silent[0] = False
+    site.sched.knob(down=[])
+    out = site.cancel("abort")
+    assert out._went == "sent" and "jobs cancelled" in out.notice, out
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("history", [True, False])
 def test_a_block_the_reading_after_its_cancel_read_keeps_what_that_reading_said(site, scheduler, history):
@@ -980,9 +1048,16 @@ def test_what_a_campaign_cost_is_the_schedulers_figure_and_0_when_no_block_ran(s
 
 @pytest.mark.slow
 def test_a_campaign_runs_on_after_a_teardown_that_keeps_it(site):
-    """The endpoint and its login node's things go; the blocks are jobs of their own, and what they do is still read."""
+    """It asks first, and ends nothing meanwhile. Kept, the endpoint and its login node's things go; the blocks are jobs
+    of their own, and what they do is still read."""
     bid, node = one_block(site, 2, HELD)
     site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    eid = site.app.state.endpoint_id
+    st = asyncio.run(server._teardown_endpoint(site.app))
+    assert (st.status, st.endpoint_id) == ("needs_confirmation", eid) and 'campaigns="keep"' in st.notice, st
+    assert site.camp()["state"] == "open" and site.states() == ["running"] and site.app.state.endpoint_id == eid
+    assert site.sched.job(node.native)["state"] == "RUNNING"
+    assert not [c for c in site.sched.calls() if c[0] in ("scancel", "qdel")]
     st = asyncio.run(server._teardown_endpoint(site.app, campaigns="keep"))
     assert st.status == "draining" and "qdel 1001" in (st.notice or "")
     assert site.camp()["state"] == "paused" and site.states() == ["running"]
@@ -1764,6 +1839,29 @@ def test_a_block_still_queued_at_the_campaigns_deadline_is_cancelled(site, sched
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("held", [True, False], ids=["held", "never as submitted"])
+def test_blocks_that_do_not_start_by_themselves_are_said_with_the_schedulers_reason(site, scheduler, held):
+    """The campaign's status and its batch's say so, and what the user can do: no wait would bring the blocks up."""
+    why = {("pbs", True): "HELD by the site: every job must request the filesystems it uses",
+           ("pbs", False): "Can Never Run: walltime over the queue's limit",
+           ("slurm", True): "JobHeldAdmin", ("slurm", False): "PartitionTimeLimit"}[scheduler, held]
+    site.open()
+    bid = site.rows(3)
+    site.until(lambda: len(site.queued()) == 2, "two blocks")
+    before = asyncio.run(server._status(site.app, bid)).notice
+    assert "will not start" not in before, before
+    first, second = site.queued()
+    for native in (first, second):
+        site.sched.set(native, held=held, reason=why)
+    site.meter()
+    for ident in (site.cid, bid):
+        said = asyncio.run(server._status(site.app, ident)).notice
+        assert "will not start" in said and why in said and first in said and second in said, said
+        assert (" is held" in said) is held and "Tell the user" in said, said
+        assert f"cancel('{site.cid}', 'abort')" in said and "stop_endpoint" not in said, said
+
+
+@pytest.mark.slow
 def test_consent_revoked_half_way_starts_nothing_and_says_how_to_sign_in(site):
     """What runs, runs to its end, and is read by its files once the block is over."""
     bid, node = one_block(site, 2, HELD)
@@ -1776,7 +1874,7 @@ def test_consent_revoked_half_way_starts_nothing_and_says_how_to_sign_in(site):
     site.mp.setattr(login, "exchange_token", lambda app_factory=None: (None, None))
     site.until(lambda: site.pool.signed_out, "refused")
     said = asyncio.run(server._status(site.app, site.cid)).notice or ""
-    assert counterpart_pool.SIGN_IN in said, said
+    assert login_gate.SIGN_IN in said, said
     assert site.counts() == {"in_flight": 2} and site.states() == ["running"]
     _go(site)
     _wait(lambda: all((a / "rc").exists() for a in site.attempts(bid)))
@@ -1805,6 +1903,49 @@ def test_room_answers_at_once_while_everything_else_hangs(site):
     got = asyncio.run(at_once())
     assert isinstance(got, Room) and got.window == 2
     _go(site)
+
+
+# ---- the node health page --------------------------------------------------------------------------------------------
+
+@pytest.mark.slow
+def test_a_campaigns_blocks_are_on_the_page_under_the_campaign(site, scheduler):
+    site.app.stewards = site.app.telemetry = True
+    site.open()
+
+    def page() -> dict:
+        held, = telemetry.timeline(site.led, time.time())["holders"]   # its own row, and none for a block
+        assert (held["kind"], held["ref"], held["live"]) == ("campaign", site.cid, True), held
+        return held
+
+    assert (page()["nodes"], page()["notSampledWhy"]) == ([], telemetry.NO_BLOCK_RUNS)
+    site.rows(4, command=f"until [ -e {site.dir}/go ]; do sleep 0.05; done")
+    nodes = site.up(2)
+    site.meter()
+    assert page()["notSampledWhy"] == telemetry.NODE_UNHEARD
+    for node in nodes:
+        site.ex.post(node.mailbox, {**node.sample_event({"period_s": 60.0, "ncpu": 4, "node_cpu_pct": 7.0}),
+                                    "t": time.time()})
+    assert asyncio.run(telemetry.read_once(site.app)) == 2
+    held = page()
+    assert {n["agent"] for n in held["nodes"]} == {n.id for n in nodes} and held["heard"] == 2, held
+    assert {n["native"] for n in held["nodes"]} == {r["native_id"] for r in site.blocks()}
+    (site.dir / "go").touch()
+
+
+@pytest.mark.slow
+def test_the_pages_read_of_a_blocks_mailbox_loses_the_pool_nothing(site, scheduler):
+    """The pool found that the block started in its directory, so its first word still waits in the mailbox: whoever
+    takes it from there, the block was heard."""
+    site.app.stewards = site.app.telemetry = True
+    site.open()
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    node = site.start()
+    row, = site.blocks()
+    site.led.update_job(row["id"], state="running", lead_agent=node.id, lead_started_at=node.began)
+    assert asyncio.run(telemetry.read_once(site.app)) == 1 and not site.ex.boxes[node.mailbox]
+    row, = site.blocks()
+    assert row["heard_at"] is not None
 
 
 # ---- any order of what can happen ------------------------------------------------------------------------------------

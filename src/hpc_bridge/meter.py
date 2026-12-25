@@ -564,7 +564,9 @@ def parse_pbs(out: str) -> SchedView:
         ncpus = rl.get("ncpus")
         task = re.search(r"\[(\d+)\]", k)
         v.names.setdefault(base, str(j.get("Job_Name") or ""))
-        why = "held" if st == "H" else str(j.get("comment") or "")
+        why = str(j.get("comment") or "")
+        if st == "H":   # the comment is the only place where the site says what a held job lacks
+            why = f"held: {why}" if why else "held"
         if state == "PENDING" and why:
             v.reasons.setdefault(base, why)
         v.rows.setdefault(base, []).append(Row(
@@ -572,7 +574,7 @@ def parse_pbs(out: str) -> SchedView:
             elapsed_s=elapsed, limit_s=_pbs_secs(rl.get("walltime")), billing=None,
             partition=j.get("queue"), account=j.get("Account_Name"),
             exit_code=j.get("Exit_status") if isinstance(j.get("Exit_status"), int) else None,
-            reason=("held" if st == "H" else (str(j.get("comment") or "") or None)),
+            reason=why or None,
             cpus=float(ncpus) if isinstance(ncpus, int | float) else None,
             nodes=float(rl["nodect"]) if isinstance(rl.get("nodect"), int | float) else None,
             started=bool(j.get("stime")) or elapsed > 0, ended_at=ended_at,
@@ -724,7 +726,8 @@ def job_reading(job: dict[str, Any], view: SchedView) -> Reading:
 # ---- one billed figure per row (vault `Planned/One spend system.md` §6, step 1; the user's D4 of 2026-12-21) --------
 # Where a row's billed figure comes from (`Billed.basis`): the scheduler's accounting as the meter last read it; the
 # row's own clock while it runs (the accounting lags: PBS's count by minutes); or nothing read — a reservation charged
-# its worst case at its close, or a row no reading has read yet (its worst case is held, its figure not known).
+# its worst case at its close, or a row no reading has read since its job may have started (its worst case is held, its
+# figure not known).
 SCHEDULER = "scheduler"
 CLOCK = "clock"
 WORST_CASE = "worst_case"
@@ -740,10 +743,11 @@ BY_BLOCKS = "blocks"
 class Billed:
     """What one ledger row has billed, in its own unit, and where the figure comes from (`billed`): THE figure an
     envelope's `spent`, a swarm's status and the node telemetry page read. `amount`: None when it is not known yet (it
-    may have run and no reading has read it: its worst case is held). `basis`: SCHEDULER (the accounting, read at
+    may have run and no reading has read it since: its worst case is held). `basis`: SCHEDULER (the accounting, read at
     `read_at`), CLOCK (it runs, and its clock says more than the accounting's last reading) or WORST_CASE (nothing was
-    read). `reading` and `clock`: the two figures a running row's comes from, each None where it does not exist.
-    `final`: the scheduler's last word — it ended, was read, and nothing more is committed."""
+    read, or only while it waited in the queue). `reading` and `clock`: the two figures a running row's comes from, each
+    None where it does not exist. `final`: the scheduler's last word — it ended, was read, and nothing more is
+    committed."""
 
     amount: float | None
     basis: str
@@ -760,7 +764,9 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
     (`start_read`: a swarm's own look reads its job's start, so None there means it has not started — nothing billed
     yet); otherwise its clock runs on from the accounting's last reading (`_clock`). A compute block has its session's
     own clock beside those (`block_clock`): the larger of them while it runs, and all there is on a facility endpoint,
-    whose scheduler nothing here reads — its row is ended on it (`meter_source` CLOCK)."""
+    whose scheduler nothing here reads — its row is ended on it (`meter_source` CLOCK). A row that is over, or let go of
+    (`released_at`), and was last read before that while its job still waited in the queue (`_read_waiting`), is as one
+    never read (`_unread`); one last read while it ran has its clock from there to its end (`_ran_on`)."""
     charged = float(j.get("charged") or 0.0)
     if j.get("state") == "refused":   # it never reached the scheduler, and holds nothing
         return Billed(0.0, WORST_CASE, final=True)
@@ -775,9 +781,12 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
     reading = charged if read_at is not None else None   # the accounting's figure as last read (a later unread
     if j.get("state") not in JOB_LIVE:                   # reading keeps it: governance.record_reading)
         final = float(j.get("committed") or 0.0) <= 1e-9
+        ran = None if final else _ran_on(j, now, read_at, reading)
+        held = ran if held is None else held if ran is None else max(held, ran)
         if held is not None and not (reading is not None and (final or reading >= held)):   # no last word of its own
             return Billed(held, CLOCK, read_at, reading, held)
-        if reading is None:   # ended with no reading (its cancel's listing, the walltime bound): not known
+        # ended with no reading (its cancel's listing, the walltime bound), or none since it waited: not known
+        if reading is None or (not final and _read_waiting(j)):
             return _unread(j)
         return Billed(reading, SCHEDULER, read_at, reading, final=final)
     if start_read and start is None and reading is None:   # its own look says it has not started
@@ -787,15 +796,46 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
         clock = held if clock is None else max(clock, held)
     if clock is not None and (reading is None or clock > reading + 1e-9):
         return Billed(clock, CLOCK, read_at, reading, clock)
+    let_go = j.get("released_at")
+    if let_go is not None and (read_at is None or (read_at < float(let_go) and _read_waiting(j))):
+        return _unread(j)
     if reading is None:
-        return _unread(j) if j.get("released_at") is not None else Billed(None, WORST_CASE)
+        return Billed(None, WORST_CASE)
     return Billed(reading, SCHEDULER, read_at, reading, clock)
 
 
+def _read_as(j: Mapping[str, Any]) -> set[str]:
+    """The states of row `j`'s tasks as the accounting last read them (`array_counts`, which only a reading that lists
+    the job writes)."""
+    try:
+        counts = json.loads(j.get("array_counts") or "{}")
+    except (TypeError, ValueError):
+        return set()
+    return set(counts) if isinstance(counts, dict) else set()
+
+
+def _read_waiting(j: Mapping[str, Any]) -> bool:
+    """The accounting last read row `j`'s job before it had ever started: every task it counted was PENDING and no
+    earlier run of it was billed (a requeued job's is). Its 0 is then no figure of what the job billed: it may have
+    started a moment later, and until a reading lists it again nothing says that it did not. Never told by the 0 alone:
+    a job read RUNNING can have billed nothing yet, and what it was read at stands."""
+    return _read_as(j) == {"PENDING"} and float(j.get("charged") or 0.0) <= 1e-9
+
+
+def _ran_on(j: Mapping[str, Any], now: float, read_at: float | None, reading: float | None) -> float | None:
+    """What the job of row `j`, which is over, billed by its clock from the accounting's last reading to its end, where
+    that reading read it running and none has said since what it came to: that reading alone would say what a job of
+    hours billed in its first minutes. None for any other row."""
+    if not _read_as(j) & {"RUNNING", "COMPLETING"}:
+        return None
+    return _clock({**j, "state": "running"}, _let_go(j, now), start=None, start_read=False, read_at=read_at,
+                  reading=reading)
+
+
 def _unread(j: Mapping[str, Any]) -> Billed:
-    """A row that is over and that no accounting read: not known — but a compute block, or a campaign's, whose scheduler
-    job is known did come, so the session's spend never reads nothing for it: at most what the row holds (nothing, where
-    its release listed it as not started: spend_view._free_unstarted). So does a block that is a job of hpc-bridge's
+    """A row that is over, or let go of, and that no accounting read since its job may have started: not known — but a
+    compute block, or a campaign's, whose scheduler job is known did come, so the session's spend never reads nothing
+    for it: at most what the row holds, until a reading lists its job. So does a block that is a job of hpc-bridge's
     own, a campaign's or a session's (it has a mailbox: governance.is_own_job), once it is over and may have been a job
     (governance.MAYBE_MADE): no reading will say."""
     source = j.get("source")
@@ -806,9 +846,10 @@ def _unread(j: Mapping[str, Any]) -> Billed:
 
 def _let_go(j: Mapping[str, Any], now: float) -> float:
     """The instant row `j`'s clock runs to: `now` — or when a stop or a switch let go of its block (`released_at`), past
-    which only a reading, or the tail its own clock already counted (`clock_h`), says what it billed."""
-    at = j.get("released_at")
-    return now if at is None else min(now, float(at))
+    which only a reading, or the tail its own clock already counted (`clock_h`), says what it billed; and never past the
+    end of one that is over."""
+    ends = [j.get("released_at"), None if j.get("state") in JOB_LIVE else j.get("ended_at")]
+    return min([now, *(float(at) for at in ends if at is not None)])
 
 
 def clock_hours(j: Mapping[str, Any], now: float) -> float:

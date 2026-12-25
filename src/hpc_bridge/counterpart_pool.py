@@ -33,14 +33,16 @@ import concurrent.futures
 import math
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, cast
 
 from . import (
     chunk_evidence,
+    earlier,
     exchange,
     governance,
+    login_gate,
     node_job,
     pool_terms,
     resources,
@@ -50,7 +52,7 @@ from . import (
     stewards,
     terms,
 )
-from .context import AppCtx, facility_key, facility_ssh, sched_of
+from .context import AppCtx, facility_key, facility_meta, facility_ssh, sched_of, serves
 from .ledger import (
     JOB_ENDED,
     JOB_LIVE,
@@ -64,6 +66,7 @@ from .ledger import (
 )
 from .ledger_session import ledger_of
 from .models import BlockLeft, CancelResult, EndpointStatus
+from .notices.block import _never_starts_notice
 from .pool_backend import (
     Answer,
     Ended,
@@ -81,7 +84,6 @@ from .pool_backend import (
     Room,
     RowRef,
     Sent,
-    Verdict,
     Wait,
 )
 
@@ -109,7 +111,6 @@ SLOTS_FILE = "chunk_slots.sh"
 STATUS_FILE = "/proc/self/status"
 TOPOLOGY_DIR = "/sys/devices/system/cpu"
 DEV_DIR = "/dev"
-SIGN_IN = "call authenticate(stewards=True) and give the user its link"
 UNREACHED = "its program most likely could not reach the Academy exchange from its node"
 NOT_BOUND = "no endpoint of its facility is bound here"
 NOT_SENT = "the last one could not be submitted"
@@ -172,10 +173,8 @@ class CounterpartPoolBackend(PoolBackend):
 
     name: ClassVar[str] = "counterpart"
     starter: ClassVar[str] = "blocks"
-    proves_end: ClassVar[bool] = True
+    own_jobs: ClassVar[bool] = True
     SEND_GRACE_S: ClassVar[float] = 0.0
-    tied_to_endpoint: ClassVar[bool] = False
-    meters_blocks: ClassVar[bool] = True
 
     def __init__(self, rec: Record | None = None) -> None:
         self.rec = rec
@@ -309,7 +308,7 @@ class CounterpartPoolBackend(PoolBackend):
 
     def _signed_out_words(self) -> str:
         return (f"The exchange that carries the rows to their blocks refuses this server ({self.signed_out}). What "
-                f"runs goes on, and its results are read from the facility's disk. To send more: {SIGN_IN}")
+                f"runs goes on, and its results are read from the facility's disk. To send more: {login_gate.SIGN_IN}")
 
     def config_hash(self) -> str:
         assert self.rec is not None
@@ -337,10 +336,6 @@ class CounterpartPoolBackend(PoolBackend):
 
     def dropped(self, app: AppCtx, sent: Sent) -> None:
         self.out.pop(sent.key, None)
-
-    def let_go(self, app: AppCtx, q: Queue) -> None:
-        self._stop_tasks()
-        self.out.clear()   # the ledger says what is out, should the queue come back here
 
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         return cast(Answer, result)
@@ -592,15 +587,12 @@ class CounterpartPoolBackend(PoolBackend):
         return Recovered({k: Answer(key=k, unstarted=[int(t["idx"]) for t in rows])
                           for k, rows in self._not_here(led, q.id).items()}, complete=True)
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
         if rec["facility"] == facility_key(app):
             led = ledger_of(app)
             self._adopt(led, str(rec["id"]))
             tasks = self._rounds(app, rec) + self._chores(app, led, rec)
             await self._join(tasks, WAIT_S)
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     def _chores(self, app: AppCtx, led: Ledger, rec: Record) -> list[asyncio.Task[None] | None]:
         """What the pool's blocks need done now, beside their chunks."""
@@ -942,7 +934,7 @@ class CounterpartPoolBackend(PoolBackend):
         if ready.state != "ready" or not ready.mailbox:
             self._rest(f"{NOT_SENT}: {ready.why}")
             if ready.state == "no_consent":
-                self.stuck = f"its blocks need the user's sign-in to the exchange ({ready.why}): {SIGN_IN}"
+                self.stuck = f"its blocks need the user's sign-in to the exchange ({ready.why}): {login_gate.SIGN_IN}"
             return
         job_id, spec = sched_channel._new_id("job"), _spec(app, rec, wall)
         refusal: str | None = None
@@ -990,8 +982,19 @@ class CounterpartPoolBackend(PoolBackend):
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         if not sched_jobs.reachable(app):
             return PoolRefusal(pool_terms.NO_CHANNEL)
-        if await stewards._no_token(app, WAIT_S) == stewards.NO_CONSENT:
-            return PoolRefusal(_consent_words(), reason="no_consent")
+        if not serves(app):
+            return PoolRefusal("a campaign's blocks are batch jobs hpc-bridge submits on a facility that names Slurm "
+                               "or PBS, and this endpoint is one the user runs (HPC_BRIDGE_ENDPOINT_ID), which names "
+                               "neither. run_batch with no campaign_id runs the rows on the session's block here; for "
+                               "a campaign, connect the facility itself (connect_facility)")
+        if facility_meta(app).node_exchange == "none":
+            return PoolRefusal("a campaign's blocks take their work over the Academy exchange, and the registry says "
+                               "this facility's compute nodes cannot reach it, so hpc-bridge cannot run campaigns "
+                               "here. submit_job runs work here as a batch job of its own", reason="unreachable")
+        no = await stewards.consent(app)
+        if no is not None and no.state == "no_consent":   # asked for, and waited for, as before the session's block
+            why = await login_gate.ask_compute_consent(app, "a campaign's block")
+            return None if why is None else PoolRefusal(why, reason="no_consent")
         return None
 
     def why_no_abort(self, app: AppCtx) -> str | None:
@@ -1086,13 +1089,16 @@ class CounterpartPoolBackend(PoolBackend):
         # What the scheduler answered with a refusal is still up; one asked for by its name alone has no answer of its
         # own, so it is only taken for sent once the scheduler lists it no more
         left = led.campaign_blocks(cid, states=JOB_LIVE)
+        if went != "sent":   # (no answer came back: `failed` names them all then, and none of them was refused)
+            self.at.pop("orphans", None)
+            return Ended(f"no answer came back: {said.error or 'the scheduler said nothing'}", went="maybe")
         if refused := [why for r in left if (why := said.failed.get(str(r.get("native_id")))) is not None]:
             self.at.pop("orphans", None)
             return Ended(f"the scheduler did not take the cancel: {refused[0]}",
                          went="none" if len(refused) == len(rows) else "maybe")
-        if went == "sent" and any(str(r["id"]) in names for r in left):
-            went = "maybe"
-        return Ended(said.text or said.error or "", went=cast(Literal["sent", "maybe", "none"], went))
+        if asked := [f"hpcb-{r['id']}" for r in left if str(r["id"]) in names]:
+            return Ended(f"the end of {', '.join(asked)}, asked for by name, was not seen yet", went="maybe")
+        return Ended("", went="sent")
 
     async def listing(self, app: AppCtx, rec: Record) -> Listing:
         """Its blocks that can still bill, after a reading of the scheduler. An abort's is quiet only once what its
@@ -1129,9 +1135,6 @@ class CounterpartPoolBackend(PoolBackend):
     def _answered(self) -> dict[str, Answer]:
         return {key: c.handle.result() for key, c in self.out.items() if c.handle.done()}
 
-    def spared(self, rec: Record) -> tuple[str | None, int | None]:
-        return None, None
-
     def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
         return False
 
@@ -1162,12 +1165,30 @@ class CounterpartPoolBackend(PoolBackend):
         elif rec["state"] == "open" and led.campaign_counts(str(rec["id"])).get("backlog") \
                 and not self._open_blocks(led, rec):
             out += f" Its rows wait: {self._why_none_up(app, led, rec)}."
+        out += self.never_starts(app, rec)
         if rec["state"] == "open" and live and self.full is not None:
             out += (f" One more block was refused while another was up or queued ({self.full}): it is asked for again "
                     "later.")
         if (unread := self._unread()) is not None:
             out += (f" What some of its rows left on the facility's disk could not be read yet ({unread}): they keep "
                     f"their state until it is.")
+        return out
+
+    def never_starts(self, app: AppCtx, rec: Record) -> str:
+        if rec["state"] not in ("open", "paused"):   # its blocks are being cancelled
+            return ""
+        stuck: list[tuple[str, str, str]] = []
+        for r in ledger_of(app).campaign_blocks(str(rec["id"]), states=("queued", "held")):
+            reason = str(r.get("reason") or "")
+            kind = earlier._state(str(r.get("sched_state") or ""), reason)
+            if r.get("native_id") and kind in ("H", "N"):
+                stuck.append((str(r["native_id"]), reason, kind))
+        if not stuck:
+            return ""
+        job, reason, kind = stuck[0]
+        out = f" {_never_starts_notice(app, job, reason, held=kind == 'H', campaign=str(rec['id']))}"
+        if len(stuck) > 1:
+            out += f" The same goes for {', '.join(j for j, _reason, _kind in stuck[1:])}."
         return out
 
     def _unread(self) -> str | None:
@@ -1179,7 +1200,12 @@ class CounterpartPoolBackend(PoolBackend):
         return None
 
     def ended_words(self, ended: Ended) -> str:
-        return ("its blocks' jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)")
+        why = f" ({ended.said})" if ended.said else ""
+        if ended.went == "none":
+            return f"its blocks' jobs not cancelled{why}"
+        if ended.went == "maybe":
+            return f"its blocks' jobs may not all be cancelled{why}"
+        return "its blocks' jobs cancelled (the session's block, other campaigns and Jobs-mode jobs untouched)"
 
     def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
                     choice: str | None) -> EndpointStatus:
@@ -1276,19 +1302,22 @@ def _stopped_words(failed: Sequence[str]) -> str:
 
 def _consent_words() -> str:
     return ("this pool's blocks take their work over the Academy exchange, and hpc-bridge holds no consent of the "
-            f"user's to it: {SIGN_IN}, then open the campaign again — or unset HPC_BRIDGE_COUNTERPART_POOL for a pool "
-            "that needs none")
+            f"user's to it: {login_gate.SIGN_IN}, then open the campaign again")
 
 
 def _block(app: AppCtx, uec: Mapping[str, Any]) -> tuple[resources.Size, resources.PartitionShape | None]:
-    """What one block asks of the scheduler. Where the config leaves it open whether a block has its node to itself, the
-    terms count a whole node, and the job asks for one; a slice that was asked for stays a slice. Where nobody knows the
-    queue's nodes, the config's own CPUs are asked for."""
+    """What one block asks of the scheduler, as the session's block does (`counterpart_driver._spec`). Where the config
+    leaves it open whether a block has its node to itself, a slice that was asked for stays a slice, and a Slurm job
+    asks for a whole node; on PBS (`whole_node` None: a queue nobody described) no placement is asked for, and the
+    queue's own default decides, as the terms say. Without CPUs of its own, a block asks for the config's, or for those
+    of the queue's nodes: the terms count a node."""
     size, shape = terms.block_size(app, uec)
-    if size.whole_node is None:
-        size = replace(size, whole_node=False) if size.wire_slice else resources._whole(1, shape, size.gpus)
+    if size.whole_node is None and size.wire_slice:
+        size = replace(size, whole_node=False)
+    elif size.whole_node is None and not sched_of(app).has_select:
+        size = resources._whole(1, shape, size.gpus)
     if size.cores is None:
-        size = replace(size, cores=resources._int(uec.get("cpus_per_node")))
+        size = replace(size, cores=resources._int(uec.get("cpus_per_node")) or (shape.cores if shape else None))
     return size, shape
 
 
@@ -1304,4 +1333,4 @@ def _spec(app: AppCtx, rec: Record, wall: float) -> sched_jobs.Spec:
         cores=size.cores, memory_gb=None if size.memory_default else size.memory_gb, gpus=size.gpus, walltime_s=wall,
         tasks=1, throttle=None, array=None, depends=[], rate=float(said.rate), per_task=cost, worst_case=cost,
         basis="a block of the campaign's pool", min_charge_h=said.min_charge_h, shape=shape, unit=said.unit,
-        place=None if size.whole_node else resources.slice_place(1, shape), select=uec.get("select_options"))
+        place=resources.slice_place(1, shape) if size.whole_node is False else None, select=uec.get("select_options"))

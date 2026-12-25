@@ -2,7 +2,7 @@
 
 1. The operator's ceiling counts what an envelope holds NOW (its jobs, read in the transaction) — never the spent /
    committed columns only a tick writes, which a hand submit's adoption leaves stale.
-2. A campaign's yes while the login channel is busy, or the deadline's local-time read fails, answers `busy` with the
+2. A campaign's yes while the login channel is busy answers `busy` with the
    yes kept — never `refused` / `invalid` naming the wrong cause; a job's script write waits for the channel too.
 3. Units never mix: (a) a job hpc-bridge did not start whose queue counts another unit than the envelope is never added
    to it, nor converted — the proposal or admission is refused by name; (b) an adopted job is costed by the one rate
@@ -96,8 +96,7 @@ async def test_the_ceiling_counts_a_hand_submits_jobs_before_any_later_tick(worl
 # ---- 2. a transient channel or read failure answers `busy`, never a refusal ------------------------------------------
 
 async def test_a_campaign_yes_while_the_login_channel_is_busy_answers_busy_and_keeps_the_yes(camp, monkeypatch):
-    """BEFORE: the deadline's local-time read ran before the first reading and did not wait for the channel, so the
-    yes answered refused / invalid ("could not say the deadline in its own local time"). AFTER: busy, naming the
+    """BEFORE the merge: refused / invalid, for a read that did not wait for the channel. AFTER: busy, naming the
     channel, the envelope open with the yes on it; the same call admits once the channel frees."""
     from hpc_bridge import sched_channel
     from tests.test_campaign_phase3a import _open
@@ -111,23 +110,6 @@ async def test_a_campaign_yes_while_the_login_channel_is_busy_answers_busy_and_k
     assert "no new yes is needed" in (yes.notice or ""), yes.notice
     assert [e["state"] for e in camp.app.ledger.envelopes()] == ["open"]
     fut.finish(_Res(0, "", ""))
-    again = await _open(camp.app, confirm_spend=True)
-    assert again.phase == "open", again
-
-
-async def test_a_campaign_whose_deadline_the_login_node_did_not_say_answers_busy(camp, monkeypatch):
-    """The local-time read failing with the channel free (the login node did not answer it just now) is transient
-    too: busy, `deadline_unread`, the yes kept — the same call opens once it is said."""
-    from hpc_bridge import sched_channel
-    from tests.test_campaign_phase3a import _open
-
-    real = sched_channel.local_time_sh
-    monkeypatch.setattr(sched_channel, "local_time_sh", lambda t: "__dl=")
-    await _open(camp.app)
-    yes = await _open(camp.app, confirm_spend=True)
-    assert yes.phase == "busy" and yes.reason == "deadline_unread", yes
-    assert "local time" in (yes.notice or "") and "no new yes is needed" in (yes.notice or ""), yes.notice
-    monkeypatch.setattr(sched_channel, "local_time_sh", real)
     again = await _open(camp.app, confirm_spend=True)
     assert again.phase == "open", again
 

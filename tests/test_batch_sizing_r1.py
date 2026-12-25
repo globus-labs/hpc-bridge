@@ -21,6 +21,15 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import row_engine
+from tests.support.node_block import (  # noqa: F401 - the fixture
+    asks,
+    came_up,
+    confirm,
+    node_jobs,
+    on_node,
+    submitted,
+    yes,
+)
 from tests.support.runners import _Res
 from tests.test_batch_phase1 import _owner
 from tests.test_batch_sizing import (
@@ -41,6 +50,7 @@ from tests.test_batch_sizing import (
     _wrapper_env,
     _yes,
 )
+from tests.test_counterpart_driver import _until, rows_quick  # noqa: F401 - the fixture
 
 _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")
@@ -381,50 +391,59 @@ def test_w11_a_row_that_execs_its_program_still_reports_its_cpu_seconds(tmp_path
 
 # ==== the server side =================================================================================================
 
-async def test_f1_a_block_asked_by_cores_after_a_derived_one_runs_one_worker_per_core():
+@pytest.mark.slow
+@pytest.mark.usefixtures("node_jobs", "rows_quick")
+async def test_f1_a_block_asked_by_cores_after_a_derived_one_runs_one_worker_per_core(tmp_path):
     """A derived block's hpcb_workers outlived it: the refusal's own advice for a bigger block,
-    ensure_endpoint_up(cores=32), still dispatched 5 workers. They belong to the derived block only: cleared by a block
+    ensure_endpoint_up(cores=32), still ran 5 rows at once. They belong to the derived block only: cleared by a block
     asked without derivation, never kept in the session's choice. (Its row settles first: a switch under batch rows in
     flight is refused, review R2-H.)"""
-    from hpc_bridge import server, work_queue
-    from hpc_bridge.resources import CORES, WORKERS
+    from hpc_bridge.resources import WORKERS
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     out = await _yes(app, n=1, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
-    assert out.batch_id and app.built[-1]["max_workers_per_node"] == 5
+    assert out.batch_id and app.shapes["compute"].user_endpoint_config[WORKERS] == 5
     assert WORKERS not in app.compute_choice
-    await work_queue.tick(app, out.batch_id)
-    assert not app.ledger.counts(out.batch_id)["in_flight"]
-    st = await server._ensure_endpoint_up(app, "compute", cores=32, memory_gb=40, confirm_spend=True)
-    assert st.status == "up" and app.built[-1][CORES] == 32
-    assert app.built[-1]["max_workers_per_node"] == 32, app.built[-1]
+    first = await came_up(w, await yes(w))
+    assert (first.status, first.measured.workers) == ("up", min(5, first.measured.cpus)), first   # (a small machine's)
+    await _until(w, out.batch_id)
+    st = await confirm(w, cores=32, memory_gb=40)
+    assert st.status == "up" and len(submitted(w)) == 2 and "--cpus-per-task=32" in asks(w), (st, asks(w))
+    assert st.measured.workers == st.measured.cpus and WORKERS not in app.shapes["compute"].user_endpoint_config, st.measured
 
 
-async def test_f1_the_derived_blocks_own_size_restated_is_that_block():
+@pytest.mark.usefixtures("node_jobs")
+async def test_f1_the_derived_blocks_own_size_restated_is_that_block(tmp_path):
     """Review round 2 (R2-H) reverses round 1's reading: the derived block's own size asked again by size alone is the
-    SAME block — its workers kept, no question, nothing started (round 1 had dropped them: another user endpoint, a
-    second billed block)."""
+    SAME block — its workers kept, no question, nothing started (round 1 had dropped them: a second billed block)."""
     from hpc_bridge import server
     from hpc_bridge.resources import WORKERS
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     await _yes(app, n=1, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
-    built = len(app.built)
+    assert (await came_up(w, await yes(w))).status == "up"
     st = await server._ensure_endpoint_up(app, "compute", cores=9, memory_gb=7)
-    assert st.status == "up" and len(app.built) == built, st
+    assert st.status == "up" and len(submitted(w)) == 1, st
     assert app.shapes["compute"].user_endpoint_config.get(WORKERS) == 5
 
 
-async def test_f2_size_first_yes_on_a_whole_node_partition_starts_the_whole_node():
+@pytest.mark.usefixtures("node_jobs")
+async def test_f2_size_first_yes_on_a_whole_node_partition_starts_the_whole_node(tmp_path):
     """On a whole-node partition the derived slice was refused before the yes was read: the same question forever.
     The block derived there IS the whole node, with the workers that fit; the yes starts it."""
-    app = _sized_app(_canary(_measure(cpus=128, cpu_ids=tuple(range(128)), workers=33, mem_limit_mb=250000)))
+    from hpc_bridge.resources import WORKERS
+
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     app.compute_choice["partition"] = "wholenode"
     ask = await _run(app, n=4, cores=4, memory_gb=2.0, concurrency=2)
     assert ask.phase == "needs_confirmation" and ask.block.whole_node is True and ask.block.derived_from, ask
-    yes = await _run(app, n=4, cores=4, memory_gb=2.0, concurrency=2, confirm_spend=True)
-    assert yes.phase in ("admitting", "waiting"), (yes.phase, yes.notice)
-    assert app.built and app.built[-1].get("max_workers_per_node") == 32       # ⌊127 ÷ 4⌋ = 31 rows + 1
+    said = await _run(app, n=4, cores=4, memory_gb=2.0, concurrency=2, confirm_spend=True)
+    assert said.phase in ("admitting", "waiting"), (said.phase, said.notice)
+    assert len(submitted(w)) == 1 and {"--nodes=1", "--partition=wholenode", "--exclusive"} <= set(asks(w)), asks(w)
+    assert app.shapes["compute"].user_endpoint_config[WORKERS] == 32       # ⌊127 ÷ 4⌋ = 31 rows + 1
 
 
 async def test_f2_a_derived_size_the_facility_cannot_take_is_refused_by_name(monkeypatch):
@@ -457,7 +476,7 @@ async def test_f3_stop_endpoint_is_refused_while_a_needs_sizing_batch_has_rows_i
     assert app.ledger.counts(out.batch_id)["in_flight"] == 3
     app.batches.pop(out.batch_id)                          # a later server: the batch is the ledger's
     assert live_work.in_flight_note(app) is not None, "stop_endpoint would release the block under 3 rows in flight"
-    assert "needs_sizing" in live_work.ACTIVE_STATES and "needs_sizing" in work_queue.PAUSABLE_STATES
+    assert "needs_sizing" in live_work.ACTIVE_STATES
 
 
 async def test_f4_a_resize_after_the_pilot_keeps_the_rows_gpus_and_names_them():

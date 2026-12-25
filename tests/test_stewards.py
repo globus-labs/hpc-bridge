@@ -255,15 +255,15 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
 
 
 _ONE_OFF_CHECKS = ("agentic/byo_live_check.py", "agentic/mep_live_check.py", "agentic/mep_no_account_check.py",
-                   "agentic/registry_reprove.py", "agentic/fakecluster/stretch/driver.py")
+                   "agentic/registry_reprove.py")
 
 
 @pytest.mark.parametrize("script", _ONE_OFF_CHECKS)
 def test_each_one_off_live_check_runs_with_stewards_off_even_when_the_environment_says_1(monkeypatch, script):
-    """The review of #390, 1: these checks were proven with stewards off (billed MEP checks, the registry's re-prove,
-    the fake cluster's stretch driver), and the maintainer's own environment says HPC_BRIDGE_STEWARDS=1. Each pins it
-    to 0 — an assignment, never a setdefault — in its main, before it imports the server or builds its app, so its app
-    (stewards=config.stewards()) and its login (no exchange scope) are off."""
+    """The review of #390, 1: these checks were proven with stewards off (billed MEP checks, the registry's re-prove),
+    and the maintainer's own environment says HPC_BRIDGE_STEWARDS=1. Each pins it to 0 — an assignment, never a
+    setdefault — in its main, before it imports the server or builds its app, so its app (stewards=config.stewards())
+    and its login (no exchange scope) are off."""
     import ast
 
     tree = ast.parse((Path(server.__file__).resolve().parents[2] / script).read_text())
@@ -551,6 +551,7 @@ async def test_an_install_still_running_is_installing_and_the_next_placement_wai
     got = await stewards.place(on.app, "job", "job-0123456789ac", walltime_s=HOUR, footprint_ok=True)
     assert got == stewards.Placement(None, "installing")
     gate.set()
+    monkeypatch.setattr(stewards, "PLACE_BUDGET_S", 30.0)   # (this one goes on to write the credential, by a real shell)
     got = await stewards.place(on.app, "job", "job-0123456789ad", walltime_s=HOUR, footprint_ok=True)
     assert got.mailbox is not None
     assert calls == [stewards.STEWARD_SESSION]   # one install, never a second copy beside it

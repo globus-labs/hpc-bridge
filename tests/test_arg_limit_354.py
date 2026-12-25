@@ -294,25 +294,37 @@ async def test_one_admission_pass_sends_at_most_its_bytes_and_the_rest_waits(tmp
     """Sent whole now, a campaign's chunks can be megabytes (64 rows of an 8 KB command: 1.3–3.4 MB), and the SDK
     sends the tasks of one admission pass as ONE submission, which Globus Compute refuses past 10 MB. So a pass sends
     at most PASS_MAX_BYTES of scripts: a chunk over what is left gives its last rows back to the backlog, and the next
-    pass sends them. Before: the window's two chunks of 16 rows went in one pass, whatever their size."""
+    pass sends them. Before: the window's two chunks of 16 rows went in one pass, whatever their size. (On a facility's
+    endpoint, whose tasks the SDK sends. A pass on hpc-bridge's own jobs keeps the same bound.)"""
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _pool_runners, _world
+    from tests.support.facility_pool import _BlockRunner, _opened
+    from tests.support.facility_world import _mep_app
 
     budget = 300_000
     monkeypatch.setattr(work_queue, "PASS_MAX_BYTES", budget, raising=False)
     monkeypatch.setattr(work_queue, "next_chunk", lambda *a, **kw: 16)   # rows measured fast: 16 rows a chunk
-    w = _world(tmp_path)
-    c = (await _opened(w.app)).campaign
+    app = await _mep_app(tmp_path, monkeypatch)
+    app.batch_autoloop = False
+    built = []
+
+    def queued(_eid, user_endpoint_config=None, **_kw):   # every chunk stays out: only what a pass sends is looked at
+        built.append(_BlockRunner())
+        built[-1].user_endpoint_config = dict(user_endpoint_config or {})
+        return built[-1]
+
+    app.runner_factory = queued
+    pool = {"account": "hpcb", "partition": "debug", "max_blocks": 2, "walltime": "00:30:00", "task_walltime_s": 300}
+    c = (await _opened(app, pool)).campaign
     rows = [{"x": _noise(6000, seed=i)} for i in range(48)]           # ~25 KB a row, unlike its neighbours
-    b = await server._run_batch(w.app, command="echo {x}", rows=rows, task_walltime_s=60.0, campaign_id=c.campaign_id)
+    b = await server._run_batch(app, command="echo {x}", rows=rows, task_walltime_s=60.0, campaign_id=c.campaign_id)
     assert b.batch_id and b.capacity == 2, b
-    [r] = _pool_runners(w, c.token)
+    [r] = [r for r in built if r.commands]
     assert len(r.commands) == 1 and len(r.commands[0]) <= budget, [len(x) for x in r.commands]
-    counts = w.app.ledger.counts(b.batch_id)
+    counts = app.ledger.counts(b.batch_id)
     sent_rows = 48 - counts.get("backlog", 0)
     assert 1 < sent_rows < 16 and counts.get("in_flight", 0) == sent_rows, counts   # the rest went back, unclaimed
-    async with w.app.lock:
-        assert work_queue._admit(w.app, w.app.campaigns[c.campaign_id]) == 1   # the next pass sends the next chunk
+    async with app.lock:
+        assert work_queue._admit(app, app.campaigns[c.campaign_id]) == 1   # the next pass sends the next chunk
     assert len(r.commands) == 2 and len(r.commands[1]) <= budget
 
 

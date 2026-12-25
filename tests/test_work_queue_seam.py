@@ -6,7 +6,6 @@ nodes is a new backend."""
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -25,16 +24,11 @@ from hpc_bridge.pool_backend import (
     Recovered,
     Room,
     Sent,
-    Verdict,
 )
 from hpc_bridge.sched_channel import iso_utc
-from tests.test_campaign_phase3a import (  # noqa: F401 - `world` is a fixture
-    _BlockRunner,
-    _new_app,
-    _opened,
-    _rows,
-    world,
-)
+from tests.support.facility_pool import _BlockRunner, _new_app, _rows
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture, by name
+from tests.test_campaign_phase3a import _opened, world  # noqa: F401 - `world` is a fixture
 
 
 class _Site:
@@ -77,7 +71,7 @@ class _File:
 
 class _Nodes(PoolBackend):
     name: ClassVar[str] = "nodes"
-    proves_end: ClassVar[bool] = True
+    own_jobs: ClassVar[bool] = True
     starter: ClassVar[str] = "server"
 
     def __init__(self, site: _Site, rec=None) -> None:
@@ -118,9 +112,6 @@ class _Nodes(PoolBackend):
     def dropped(self, app, sent):
         return
 
-    def let_go(self, app, q):
-        return
-
     def read(self, app, q, sent, result):
         got = row_engine.parse_chunk(result)
         return Answer(key=got.chunk, reports=got.reports, unstarted=got.unstarted)
@@ -139,11 +130,6 @@ class _Nodes(PoolBackend):
         strays = [key for key in self.site.given if key not in recorded()]   # all it was ever given
         return Recovered(strays=[(key, self.read(app, q, None, files[key])) for key in strays if key in files],
                          complete=all(key in files for key in strays))
-
-    async def look(self, app, q, rec) -> AsyncIterator[Verdict]:
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     async def ready(self, app, q, rec):
         self.site.boots += 1
@@ -168,9 +154,6 @@ class _Nodes(PoolBackend):
     async def listing(self, app, rec):
         self.jobs_seen = sorted(self.site.jobs)
         return Listing(ok=True, jobs=sorted(self.site.jobs), quiet=not self.site.jobs)
-
-    def spared(self, rec):
-        return None, None
 
     def over_by_clock(self, app, rec):
         return False

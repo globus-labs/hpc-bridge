@@ -29,6 +29,7 @@ from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import partitions_raw_problems
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.server import _ensure_endpoint_up
+from tests.support.node_block import asks, node_jobs, on_node, submitted, yes  # noqa: F401 - the fixture
 from tests.test_facility_cores import (
     ACCOUNT,
     DELTA_SCHEMA,
@@ -306,8 +307,8 @@ async def test_cpu_work_on_an_unsized_node_is_offered_sized_partitions_without_g
 
 
 # ==== review round 1 (on the first cut) =================================================================================
-# R1. Delta's personal route asks its block's GPU by default (`Defaults.gpus_per_node`, sent as hpc-bridge's own
-#     `--gpus-per-node`): sbatch refuses a GPU-partition job that asks none, and the terms never said one was needed;
+# R1. Delta's personal route asks its block's GPU by default (`Defaults.gpus_per_node`, the job's own `--gres=gpu:N`):
+#     sbatch refuses a GPU-partition job that asks none, and the terms never said one was needed;
 #     gpus=0 clears it, and a refusal names it as the route's default, never as the session's choice;
 # R2. Delta's personal route binds its workers to `hsn0.561`, the VLAN its compute nodes are routed through (read live
 #     2026-12-09), not the probe's `hsn0`; a VLAN's name renders as written. (Delta's per-core memory cap: known, none —
@@ -318,7 +319,7 @@ async def test_cpu_work_on_an_unsized_node_is_offered_sized_partitions_without_g
 
 def _delta_personal(**profile):
     """Delta's personal route as the server sees it: hpc-bridge's own endpoint over SSH (a warm fake), with a REAL
-    SlurmFacility's config, its wire and the registry's partitions (tests/test_resource_review_r2's `_expanse`);
+    SlurmFacility's config, its sizes and the registry's partitions (tests/test_resource_review_r2's `_expanse`);
     `profile`: MachineProfile fields replaced."""
     import dataclasses
 
@@ -330,33 +331,34 @@ def _delta_personal(**profile):
 
     entry = next(e for e in BundledCatalog(SEEDS).entries() if e.id == "delta").route("personal")
     prof = dataclasses.replace(profile_from_catalog_entry(entry, user="u", account=DELTA_ACCOUNT), **profile)
-    real = SlurmFacility(prof, cli=None)
-    real.takes_resources = True
-    app = AppCtx(facility=_Sized(real), profile=Profile())
+    app = AppCtx(facility=_Sized(SlurmFacility(prof, cli=None)), profile=Profile())
     _runners(app)
     return app
 
 
-async def test_r1_delta_personal_route_asks_its_gpu_by_default_and_gpus_0_clears_it():
+@pytest.mark.usefixtures("node_jobs")
+async def test_r1_delta_personal_route_asks_its_gpu_by_default_and_gpus_0_clears_it(tmp_path):
     """Red on the first cut (and on main, 9c33c7e): the personal route's default block on `gpuA40x4` went out as `partition=gpuA40x4,
     cores_per_node=8` with no GPU request — sbatch refuses it — and its terms read 125 with no GPU. Now 1 GPU by
-    default, sent as `#SBATCH --gpus-per-node=1`, costed at what MAX_TRES bills (the GPU: 500 an hour, 275 for its 30
+    default, asked as the job's `--gres=gpu:1`, costed at what MAX_TRES bills (the GPU: 500 an hour, 275 for its 30
     minutes and the 3 a facility may bill past them: 0.28 GPU-hours); gpus=0 clears it."""
-    app = _delta_personal()
+    w = on_node(_delta_personal(), tmp_path)
+    app = w.app
     r = await _ensure_endpoint_up(app, shape="compute", account=DELTA_ACCOUNT)
     assert r.status == "needs_confirmation", r
     b = r.block
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node) == ("gpuA40x4", False, 8, 1), b
     assert (b.max_charge, b.charge_unit) == (0.28, "GPU-hours"), b
     assert (b.charge_basis or "").startswith("max(8 cores × 31.25, 7.8 GB × 8, 1 GPU × 500) × 0.55 h"), b.charge_basis
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert "#SBATCH --gpus-per-node=1" in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
+    await yes(w)
+    assert len(submitted(w)) == 1 and {"--partition=gpuA40x4", "--cpus-per-task=8", "--gres=gpu:1"} <= set(asks(w)), asks(w)
     cleared = await _ensure_endpoint_up(app, shape="compute", gpus=0)
     assert not cleared.block.gpus_per_node and cleared.block.max_charge == 0.14, cleared.block   # 137.5 billing units
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert "--gpus-per-node" not in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
+    await yes(w)
+    assert len(submitted(w)) == 2 and not any("gpu:" in a or "gpus" in a for a in asks(w)), asks(w)
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_r1_a_refusal_names_the_routes_gpu_default_as_the_routes_not_the_sessions():
     """Red on the first cut (and on main, 9c33c7e) (no GPU default). A route default the partition cannot give (a synthetic 8 GPUs a node, on
     4-GPU nodes) is refused naming it as the route's default and how to clear it — never "(chosen earlier this
@@ -376,30 +378,24 @@ async def test_r1_a_refusal_names_the_routes_gpu_default_as_the_routes_not_the_s
     assert "gpus=2 (chosen earlier this session)" in (again.notice or ""), again.notice
 
 
-def test_r2_delta_personal_route_binds_workers_to_the_vlan_its_compute_nodes_route_through():
-    """Red on the first cut (and on main, 9c33c7e) (`hsn0`, the probe's proposal). Compute nodes route via hsn0.561, read live 2026-12-09; a worker
-    dialling back to `hsn0` would never register while its block bills. A VLAN's name, with its dot, reaches parsl's
-    `address_by_interface` as written — a string, not a number — on the compute block and the login shape alike, from
-    the session's config and from the template's own default."""
-    import jinja2
-    import yaml
-
+def test_r2_delta_personal_route_binds_its_login_worker_to_the_vlan_its_nodes_route_through():
+    """Red on the first cut (and on main, 9c33c7e) (`hsn0`, the probe's proposal). Nodes route via hsn0.561, read live
+    2026-12-09; a worker dialling back to `hsn0` would never register. A VLAN's name, with its dot, reaches parsl's
+    `address_by_interface` as written — a string, not a number — from the session's config and from the template's own
+    default. (A block's node job dials nothing back: it has no use for the interface.)"""
     from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
     from hpc_bridge.profile import Profile
     from hpc_bridge.shapes import shape_config
-    from tests.test_resource_templates import _sanitize
+    from tests.test_remote_facility import _render
 
     entry = next(e for e in BundledCatalog(SEEDS).entries() if e.id == "delta").route("personal")
     assert entry.compute.interface == "hsn0.561"
     fac = SlurmFacility(profile_from_catalog_entry(entry, user="u", account=DELTA_ACCOUNT), cli=None)
-    fac.takes_resources = True
     tmpl, defaults = fac.config_template(Profile(mode="batch"))
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    for shape in ("compute", "login"):
-        wire = fac.dispatch_uec({**defaults, **shape_config(shape)})
-        for sent in (wire, {k: v for k, v in wire.items() if k != "interface"}):   # the template's default too
-            engine = yaml.safe_load(env.from_string(tmpl).render(**_sanitize(sent)))["engine"]
-            assert engine["address"] == {"type": "address_by_interface", "ifname": "hsn0.561"}, (shape, engine)
+    wire = fac.dispatch_uec({**defaults, **shape_config("login")})
+    for sent in (wire, {k: v for k, v in wire.items() if k != "interface"}):   # the template's default too
+        engine = _render(tmpl, sent)["engine"]
+        assert engine["address"] == {"type": "address_by_interface", "ifname": "hsn0.561"}, engine
 
 
 def test_r3_a_quote_rounds_up_to_the_cent_never_under_the_bill():
@@ -485,19 +481,22 @@ def test_q1_a_campaign_on_the_personal_route_gets_the_routes_gpu_where_its_parti
     """Red on round 1's fix (and on main, 9c33c7e): `_pool_uec` popped every size key, the route's GPU included — a pool block on `gpuA40x4` went
     out with no GPU (sbatch refuses it) and was quoted 250 an hour, half what it bills with one. Now 1 GPU, sent and
     quoted (500); on `cpu`, none (8000: its 8 cores); a pool's own gpus= stands."""
+    import json
     import time
 
-    from hpc_bridge import parsl_pool
+    from hpc_bridge import counterpart_pool, sched_jobs
 
-    app = _delta_personal()
-    plan = parsl_pool.ParslPool().plan(app, _pool_spec(), time.time() + 3600, None)
+    app, pool = _delta_personal(), counterpart_pool.CounterpartPoolBackend()
+    plan = pool.plan(app, _pool_spec(), time.time() + 3600, "none")
     assert plan.config.get("gpus_per_node") == 1 and plan.terms.gpus_per_node == 1, plan.config
     assert plan.rate == 500.0, plan.terms.basis
-    assert "#SBATCH --gpus-per-node=1" in (app.facility.dispatch_uec(plan.config).get("scheduler_options") or "")
-    cpu = parsl_pool.ParslPool().plan(app, _pool_spec(partition="cpu"), time.time() + 3600, None)
+    rec = {"id": "camp-1", "uec": json.dumps(plan.config), "terms": plan.terms.model_dump_json()}
+    block = sched_jobs.job_header(app, job_id="job-1", spec=counterpart_pool._spec(app, rec, 900.0))
+    assert "#SBATCH --gres=gpu:1" in block, block
+    cpu = pool.plan(app, _pool_spec(partition="cpu"), time.time() + 3600, "none")
     assert "gpus_per_node" not in cpu.config and not cpu.terms.gpus_per_node, cpu.config
     assert cpu.rate == 8000.0, cpu.terms.basis
-    own = parsl_pool.ParslPool().plan(app, _pool_spec(gpus=2), time.time() + 3600, None)
+    own = pool.plan(app, _pool_spec(gpus=2), time.time() + 3600, "none")
     assert own.config.get("gpus_per_node") == 2 and own.rate == 1000.0, own.terms.basis
 
 
@@ -528,6 +527,7 @@ def test_q1_a_swarm_on_the_personal_route_asks_the_routes_gpu_where_its_partitio
     assert "--gpus-per-node" not in cpu.request, cpu.request
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_q1_the_session_switches_to_cpu_with_no_gpus_0_and_back_to_its_gpu():
     """Red on round 1's fix (and on main, 9c33c7e): a switch to `cpu` was refused for the route's GPU until gpus=0 was sent; switched back, the GPU
     stayed cleared. Now the default follows the partition; a GPU the user cleared stays cleared; the login shape never
@@ -613,6 +613,7 @@ async def test_q4_a_campaign_on_deltas_facility_route_refuses_a_partition_with_n
     assert ok.phase == "needs_confirmation", ok
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_q5_a_whole_nodes_terms_say_the_gpus_it_holds():
     """Red on round 1's fix (and on main, 9c33c7e): whole_node=True on `gpuA40x4` read "1 whole node (64 cores), 1 GPU" (the route's default) while
     its cost counted all 4. Now the terms say the 4 it holds."""

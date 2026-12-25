@@ -54,7 +54,7 @@ def test_the_live_anvil_probe_classifies_its_partitions():
         assert p[name].billing == {"cpu": 1.0}
     assert p["shared"].max_cores_per_job == 2048            # part-shared's MaxTRESPU cpu=2048 bounds one job too
     # `standard` says OverSubscribe=NO with no per-core memory default, and shares `wholenode`'s QoS and billing: weak
-    # evidence, so NOT per-core — the terms say parsl's whole node there (review round 1)
+    # evidence, so NOT per-core — the terms say a whole node there (review round 1)
     assert p["standard"].kind is None and "nothing shows it shares nodes" in p["standard"].why
     # `wholenode` says OverSubscribe=NO too (a submit rule makes it whole): only its name tells, and the why says so
     assert p["wholenode"].kind == "whole_node" and "name" in p["wholenode"].why
@@ -64,7 +64,7 @@ def test_the_live_anvil_probe_classifies_its_partitions():
     assert draft.partition == "debug"                        # the proposal's default partition is unchanged
     note = next(n for n in notes if n.startswith("partitions:"))
     assert "per-core (a block is a slice): shared" in note and "whole-node: wholenode" in note
-    assert "not known (a block is parsl's default whole node): standard, wide" in note
+    assert "not known (a block is a whole node by default): standard, wide" in note
 
 
 def test_expanse_shared_carries_its_127_cpu_qos_cap_and_compute_is_whole_node():
@@ -199,7 +199,7 @@ def _uec(**kw):
 
 
 def test_d3_a_per_core_partition_with_nothing_asked_gets_a_proposed_slice():
-    size = resources.effective(_uec(), SHARED, channel="ssh", takes=True)
+    size = resources.effective(_uec(), SHARED, channel="ssh")
     assert size == Size(nodes=1, whole_node=False, cores=8, memory_gb=14.8, memory_default=True, proposed=True)
     # never more than half a node, nor than a per-job cap allows for the nodes asked
     small = PartitionShape(name="s", kind="per_core", cores=4, memory_gb=4.0)
@@ -212,29 +212,22 @@ def test_d3_a_per_core_partition_with_nothing_asked_gets_a_proposed_slice():
     assert (s.memory_gb, s.memory_default, s.send_mem) == (15.0, False, 15)
 
 
-def test_no_proposal_where_the_template_cannot_take_it_or_nothing_is_known():
-    # an endpoint configured before this change, or one whose template was not read: no slice is sent, so parsl's
-    # default --exclusive holds the whole node — said as such (review round 1: it read "1 node")
-    old = resources.effective(_uec(), SHARED, channel="ssh", takes=False)
-    assert (old.whole_node, old.cores, old.proposed, old.why_whole) == (True, 128, False, "old_template")
-    unread = resources.effective(_uec(), SHARED, channel="ssh", takes=None)
-    assert (unread.whole_node, unread.why_whole) == (True, "parsl")
-    assert resources.slurm_wire(_uec(), old) == _uec()            # the wire as before: parsl's own default
-    # nothing known of the partition: parsl's whole node on Slurm; the queue's placement on PBS (not known)
-    assert resources.effective(_uec(), None, channel="ssh").whole_node is True
+def test_no_slice_is_proposed_or_claimed_where_nothing_is_known_of_the_partition():
+    # a whole node on Slurm (hpc-bridge's default: `--exclusive`), said as such; the queue's placement on PBS (not known)
+    plain = resources.effective(_uec(), None, channel="ssh")
+    assert (plain.whole_node, plain.proposed, plain.why_whole) == (True, False, "default")
     assert resources.effective(_uec(), None, channel="ssh", scheduler="pbs", profile_cpus=32).whole_node is None
-    # the registry's exclusive: false on a partition nothing describes: sent, but no slice claimed — the partition's
-    # own sharing decides (review round 2: Expanse's `gpu` read "a slice of the scheduler's default size")
+    # the registry's exclusive: false on a partition nothing describes: asked for, but no slice claimed — the
+    # partition's own sharing decides (review round 2: Expanse's `gpu` read "a slice of the scheduler's default size")
     expanse_like = resources.effective(_uec(**{WHOLE: False}), None, channel="ssh")
     assert (expanse_like.whole_node, expanse_like.cores, expanse_like.proposed) == (None, None, False)
     assert (expanse_like.wire_slice, expanse_like.why_whole) == (True, "unshared")
-    assert resources.slurm_wire(_uec(**{WHOLE: False}), expanse_like)[WHOLE] is False
 
 
 def test_whole_nodes_when_asked_or_when_the_partition_gives_only_those():
     asked = resources.effective(_uec(**{WHOLE: True}), SHARED, channel="ssh")
     assert (asked.whole_node, asked.cores, asked.by_partition) == (True, 128, False)
-    by_part = resources.effective(_uec(partition="wholenode"), WHOLE_P, channel="ssh", takes=False)
+    by_part = resources.effective(_uec(partition="wholenode"), WHOLE_P, channel="ssh")
     assert (by_part.whole_node, by_part.cores, by_part.by_partition) == (True, 128, True)
 
 
@@ -314,49 +307,6 @@ def test_a_request_over_a_qos_per_job_cap_is_refused_naming_the_cap():
     assert "at most 4 GPUs per job" in resources.refusal(_uec(**{NODES: 2, GPUS: 4}), capped, named={GPUS})
 
 
-# ---- the wire -------------------------------------------------------------------------------------------------------
-
-def test_slurm_wire_a_slice_whole_nodes_and_gpus():
-    proposed = resources.effective(_uec(), SHARED, channel="ssh")
-    assert resources.slurm_wire(_uec(), proposed) == {**_uec(), WHOLE: False, CORES: 8}   # no --mem: DefMemPerCPU
-    asked = _uec(**{CORES: 2, MEM: 2, GPUS: 1, "scheduler_options": "#SBATCH --constraint=a100"})
-    out = resources.slurm_wire(asked, resources.effective(asked, SHARED, channel="ssh"))
-    assert (out[WHOLE], out[CORES], out[MEM]) == (False, 2, 2) and GPUS not in out
-    assert out["scheduler_options"] == "#SBATCH --constraint=a100\n#SBATCH --gpus-per-node=1"
-    whole = _uec(**{WHOLE: True})
-    assert resources.slurm_wire(whole, resources.effective(whole, SHARED, channel="ssh")) == whole
-    # nothing known: what the config had (the registry's exclusive, or none: parsl's whole node)
-    assert resources.slurm_wire(_uec(), resources.effective(_uec(), None, channel="ssh")) == _uec()
-
-
-def test_pbs_wire_select_ncpus_and_place():
-    q = PartitionShape(name="workq", kind="per_core", cores=64, memory_gb=256.0, gpus=4, place="free:shared")
-    base = {"compute": True, "partition": "workq", NODES: 1, "cpus_per_node": 64, "select_options": "ngpus=4",
-            "scheduler_options": "#PBS -l filesystems=home:eagle"}
-    asked = {**base, CORES: 4, MEM: 16, GPUS: 1}
-    out = resources.pbs_wire(asked, resources.effective(asked, q, channel="ssh", profile_cpus=64), q)
-    assert out["cpus_per_node"] == 4 and out["select_options"] == "mem=16gb:ngpus=1"   # the profile's ngpus replaced
-    assert out["scheduler_options"].endswith("\n#PBS -l place=free:shared") and not set(out) & {CORES, MEM, GPUS}
-    two = {**base, NODES: 2, CORES: 4}
-    out = resources.pbs_wire(two, resources.effective(two, q, channel="ssh", profile_cpus=64), q)
-    assert out["scheduler_options"].endswith("place=scatter:shared")            # N chunks on N distinct nodes
-    whole = {**base, WHOLE: True}
-    out = resources.pbs_wire(whole, resources.effective(whole, q, channel="ssh", profile_cpus=64), q)
-    # a whole node is scattered and exclusive whatever its ncpus: the catalog's cores never fill a node PBS counts more
-    # CPUs on (Polaris's 64 for 32 cores; the user's report of 2026-12-14) — it had relied on "the node's ncpus fills it"
-    assert out["cpus_per_node"] == 64 and out["scheduler_options"].endswith("\n#PBS -l place=scatter:excl")
-    unknown = {**base, WHOLE: True}
-    out = resources.pbs_wire(unknown, resources.effective(unknown, None, channel="ssh", profile_cpus=64), None)
-    assert out["scheduler_options"].endswith("#PBS -l place=scatter:excl")      # a whole node of unknown size too
-    assert resources.pbs_wire({**two, CORES: None, WHOLE: True}, resources.effective(
-        {**two, CORES: None, WHOLE: True}, q, channel="ssh", profile_cpus=64), q)["scheduler_options"].endswith(
-        "\n#PBS -l place=scatter:excl")                                         # N whole nodes: N hosts
-    # nothing asked and nothing known: the config as it was (read as PBS reads it, as SlurmFacility.block_size does: a
-    # Slurm read is parsl's default whole node, which hpc-bridge's PBS template never gets)
-    plain = resources.effective(base, None, channel="ssh", profile_cpus=64, scheduler="pbs")
-    assert resources.pbs_wire(base, plain, None) == base
-
-
 # ---- the terms and the cost -----------------------------------------------------------------------------------------
 
 def test_the_cost_estimate_of_a_slice_a_whole_node_and_several_nodes():
@@ -392,7 +342,7 @@ def test_the_size_words():
     assert w(nodes=None, whole_node=None, cores=None, memory_gb=None, memory_default=False, gpus=None) == (
         "the facility's default size")
     assert w(nodes=1, whole_node=True, cores=128, memory_gb=None, memory_default=False, gpus=None,
-             why="parsl's default: exclusive") == "1 whole node (parsl's default: exclusive; 128 cores)"
+             why="the default: exclusive") == "1 whole node (the default: exclusive; 128 cores)"
     assert w(nodes=1, whole_node=None, cores=1, memory_gb=None, memory_default=False, gpus=1,
              why="the facility template's own default") == "1 node, 1 core asked, 1 GPU (the facility template's own default)"
     note = resources.multinode_note(2, False)
@@ -409,4 +359,4 @@ def test_a_registry_exclusive_false_is_no_slice_request_on_a_whole_node_partitio
     assert resources.refusal(uec, WHOLE_P, named={"partition"}) is None
     assert "whole_node=False (chosen earlier" in resources.refusal(uec, WHOLE_P, named={"partition"}, chosen={WHOLE})
     size = resources.effective(uec, WHOLE_P, channel="ssh")
-    assert size.whole_node is True and size.by_partition and resources.slurm_wire(uec, size)[WHOLE] is True
+    assert size.whole_node is True and size.by_partition

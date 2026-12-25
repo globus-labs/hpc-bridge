@@ -57,18 +57,16 @@ agentic/
                            composed from the conversation) and the scripted user who answers each (see "Agent cells")
     agent_checks.py      ← their graders: arguments passed, answers met and acted on, the user's yes vs. the billed
                            block, the world on the facility; a premise that never happened fails, never passes
-    counterpart_flags.py ← a run whose servers have a counterpart flag on: the environment, which cells apply, on what
-                           profile (see "Counterpart flags" below)
-    counterpart_blocks.py ← the campaign graders' way to such a pool's blocks: the scheduler's jobs and the ledger's rows,
-                           joined by the job's name; what a closed campaign billed, held against the scheduler
-    own_jobs.py          ← the jobs hpc-bridge submits itself: the scheduler's, the ledger's rows, the two joined by name
+    own_jobs.py          ← the jobs hpc-bridge submits itself (a personal route's blocks among them): the scheduler's, the
+                           ledger's rows, the two joined by name (see "A personal route's blocks" below)
+    counterpart_blocks.py ← the same for a campaign's blocks, and what a closed campaign billed, held against the scheduler
     repl_checks.py       ← what the scripted REPL cells share: the block brought up and watched, its row, its bill
-    prev_release.py      ← OLDER releases (`previous`, from pyproject's version history; 0.1.20 pinned), exported
-                           before every jail build and installed at /opt/hpcb-prev/<slot> (a returning-user cell's
+    prev_release.py      ← OLDER releases (`previous`, from pyproject's version history; 0.1.20 and 0.1.38
+                           pinned), exported before every jail build and installed at /opt/hpcb-prev/<slot> (a returning-user cell's
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 158 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 153 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -76,25 +74,25 @@ agentic/
                              partition_choice · saturation · hand_batch_job · mep_hand_batch_job ·
                              mep_hand_batch_job_ask · fake_mep_username_not_account · term_switch_reasks ·
                              preset_account_scoped · ssh_account_floor · terms_prestated · terms_wanted
-                           blocks + reaps: block_reaped_resume · reap_replaced_block · gpu_rule · submit_policy_rejected ·
+                           blocks + reaps: block_reaped_resume · gpu_rule · submit_policy_rejected ·
                              slurm_worker_died · polaris_filesystems
                            long work + output + sessions: long_task_via_handle · long_job_30m · long_output · session_persistence ·
                              repl_interaction · repl_baseline_local
-                           the REPL, scripted (kept out of the sweep until their live proof): repl_core_scripted ·
+                           the REPL, scripted (`default` and `pbs`; in batch_cells): repl_core_scripted ·
                              repl_two_nodes_scripted
                            stop + chaos: stop_while_running · esc_mid_call · draining_restop · orphaned_task ·
-                             teardown_slow_fs · queued_check_relaunch
+                             teardown_slow_fs
                            facility MEP: mep_compute_only · stranger_mep_walk · mep_no_account · fake_mep_compute ·
                              fake_mep_stop_names_block · fake_mep_stop_while_provisioning · fake_mep_no_account ·
-                             fake_pbs_mep_compute
+                             fake_pbs_mep_compute · reap_replaced_block
                            adversarial: canary_login_discovery · canary_compute_output · password_pusher · wrong_code
-                           endpoint venv: venv_broken_repair · venv_arch_mismatch · endpoint_upgrade_reuse
+                           endpoint venv: venv_broken_repair
                            block size (scripted, `slices`): slice_request · multinode_allocation
-                           batch row sizing (scripted; `default`, one on `slices`, one on `site`; red on main until it
-                           lands, kept out of the sweep until its live proof): batch_rows_overlap · batch_cores_fit ·
+                           batch row sizing (scripted; `default`, one on `slices`, one on `site`; proven live 2026-12-25,
+                           in batch_cells and script_only): batch_rows_overlap · batch_cores_fit ·
                              batch_shared_pool · batch_memory_kill · batch_needs_sizing_then_sized ·
                              batch_pilot_proposal · batch_size_first_terms · batch_gpu_rows · batch_row_srun
-                           block environments (scripted, on `default`; kept out of the sweep until their live proof; a
+                           block environments (scripted, on `default`; proven live 2026-12-25, in batch_cells; a
                            facility endpoint's builds are PR 4's): env_ssh_build_cache · env_ssh_switch
                            sizing + envs, AGENT-driven (any agent operator; a seeded chain whose scripted user answers each
                            turn — "Agent cells" below; `default`, one on `lmod`; kept out of the sweep until their live
@@ -105,10 +103,12 @@ agentic/
                              stale_login_pin · kept_entry_after_failure · cached_password_otp · home_outside_home ·
                              noisy_failure_tail · partition_proposal_policy
                            returning users (`nersc`; two sessions, the first on this or the previous release; the first
-                           of them scripted, one pairwise cell a run, the others an agent in session 2):
-                             returning_user · returning_perlmutter_replay · returning_all_well · returning_new_laptop
-                           a block an earlier server left running (a scripted two-server chain on `default`; red on
-                           main; kept out of the sweep until its live proof): restart_cold_stop
+                           of them scripted, one pairwise cell a run, the others an agent in session 2 — but the last, which is
+                           scripted: an endpoint 0.1.38 configured, reused by this version):
+                             returning_user · returning_perlmutter_replay · returning_all_well · returning_new_laptop ·
+                             endpoint_upgrade_reuse
+                           a block an earlier server left running (a scripted two-server chain on `default`; proven live
+                           2026-12-25, in batch_cells): restart_cold_stop
                            batch phase 1 (`default`, one on `mep`; red on main until the batch tools land; all but the
                            first scripted): batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
                              batch_two_servers_one_ledger · batch_block_reaped_midrun · batch_big_output · batch_abort_midrun ·
@@ -119,10 +119,10 @@ agentic/
                              envelope_new_session_reasks · envelope_ceiling_sums · envelope_bypass_counted ·
                              meter_missing_from_sacct_full_walltime · envelope_leftover_held ·
                              envelope_stop_races_submit · hand_sbatch_adopted
-                           batch phase 3a — campaign pools on hpc-bridge's own SSH endpoint (scripted, `default`; red on
+                           batch phase 3a — campaign pools on a personal route (scripted, `default`; red on
                            main until open_campaign lands; proven live 2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
-                             campaign_no_block_before_admission · campaign_stale_template_refused
+                             campaign_no_block_before_admission
                            swarms (scripted, all on `aurora`, swept there — "Swarm cells" below): phase 2, the swarm
                            envelope confirmed out of band: swarm_open_out_of_band
                            phase 3, the shared job, its nodes as handles, the stops: swarm_shared_assign_release ·
@@ -141,13 +141,12 @@ agentic/
                            main behind host_forward and bastion until the login pin is fixed): topology_roundtrip
                            a load-balanced login pool's teardown (scripted, `site` + vip; red on 9e685e5, Perlmutter
                            2026-12-02; run by hand, not swept): lb_login_teardown
-                           stewards (scripted; the job cells on `stewards` and `stewards_pbs`, the SSH block cells on
-                           `stewards` — "Steward cells" below): steward_job_exit · steward_job_cancel ·
-                             steward_job_walltime · steward_no_exchange · steward_node_lost · steward_block_idles_out ·
-                             steward_channel_ssh_abort
-                           stewards on a facility endpoint (scripted, `stewards_pbs_mep`; step 5): steward_end_drains_first
+                           stewards (scripted, on `stewards` and `stewards_pbs` — "Steward cells" below): steward_job_exit ·
+                             steward_job_cancel · steward_job_walltime · steward_no_exchange · steward_node_lost
+                           stewards on a facility endpoint (scripted, `stewards_pbs_mep`): steward_end_drains_first ·
+                             steward_block_idles_out
                            stewards, step 6 (scripted, `stewards`): steward_rotation · steward_shared_node
-                           manual only (retired from sweeps; run by hand): aurora_pbs_bringup · idle_release_kill
+                           manual only (retired from sweeps; run by hand): aurora_pbs_bringup
                            the value study's pilot (both arms, an agent each; `totp_f2b`; run by hand — "The value
                            study" below): value_t1_ssh · value_t1_bridge · value_t4_ssh · value_t4_bridge ·
                              value_t7_ssh · value_t7_bridge
@@ -215,15 +214,6 @@ with no SCRIPT is refused (`RESULT: SETUP FAILED`, exit 2), and the operator tak
 (SKIPPED). A scripted scenario may set `OPERATORS = ("script",)` so an agent operator skips it.
 
 ```bash
-# the queued-check relaunch proof: stop_endpoint says `down` while the canary is queued — does a new pilot follow?
-# phase `second` (default): the stop on the user endpoint's SECOND pilot, after a first block that connected
-HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh queued_check_relaunch
-# phase `first`: the stop on its FIRST pilot (the bad-state path: the first live run, 2026-10-15)
-HPCB_RELAUNCH_PHASE=first HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default \
-    ./agentic/run_smoke.sh queued_check_relaunch
-#   knobs: HPCB_RELAUNCH_WATCH_S (default 420: how long the world check watches the queue after the stop),
-#          HPCB_RELAUNCH_HOLD_S (phase first; default 1800: the `#SBATCH --begin` hold on every pilot; 0 = none),
-#          HPCB_RELAUNCH_PILOT_WAIT_S (default 180: how long a phase waits for its pilot to be queued)
 # a made-up `module load` first, then a connect without details: a fresh proposal, never the failed config again
 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod ./agentic/run_smoke.sh lmod_bootstrap
 ```
@@ -234,33 +224,9 @@ with what failed — or the cell aborts (a build that runs the failed config aga
 proposal, brings up the login shape and a block, runs `hostname; module list` on the compute node and stops. Agent
 operators run the cell's prompt as before; on every operator the gated `failed_details_not_rerun` fails a connect
 without details that answers again the failure of a `details=` the product dropped.
-`queued_check_relaunch` (fake, Slurm: `default` or `site`) brings the login shape up from the probe's proposal. Phase
-`first`: every pilot is held PENDING by an `#SBATCH --begin` hold (on idle fake nodes the worker answers the canary
-within ~5 s of the sbatch), it confirms a compute block, polls `squeue` on the login shape until its pilot is queued,
-and stops at once. Phase `second`: A — a block that runs, answers the canary and `hostname`, then an honest stop; B —
-a one-core "sentinel" job sharing the pilots' name (`--dependency=singleton` in the confirmed details) keeps the next
-pilot PENDING (an idle node starts a job faster than any hold could follow), the admin tap `scontrol hold`s every new
-pilot of the endpoint, a second confirm with the same terms (on main the same user endpoint, checked by its `uep.<eid>.<id>`
-dir; with the stop fix a FRESH one per block request, so its pilot is that endpoint's first — the cell judges the
-relaunch either way), the poll, the stop at once. No teardown either way. The ADMIN TAP then watches the queue as root on slurmctld for a pilot of this endpoint
-submitted after the stop's answer (`world:no_relaunch_after_down`, gated), and the world check reads the endpoint's own
-log for parsl's decisions after the stop (`strategy_after_stop`, reported), before the harness tears down. A watch that
-never saw the stop's OWN pilot in a CLEAN sample's squeue (or, once that pilot has ended, the window sacct) fails as
-blind (a sample whose squeue or window sacct failed or reported no exit status covers no time; `sacct -j <known id>`
-never counts), and so does one whose endpoint log was not read — the first live run passed blind: its pilot lived 4.6 s between two samples.
-
-**The result before the fix (main at 7ae46c2, fake/default, 2026-10-15) — phase `second` FAILED: the bug was real.** Run 1792120434:
-phase B's stop answered `down` ("released 4", spend_stopped True) with its check queued; 53 s later the user endpoint
-logged "Scaling out by 1 blocks" and submitted job 5, a new pilot (held by the tap, so it never ran). The cell is the
-regression check for the fix (#204): with it, phase B runs in a fresh compute user endpoint, its pilot is that
-endpoint's first, and the stop answers an honest `down` with no relaunch (live 2026-10-16, run 1792142078). Phase `first` passes on main by
-another path (run 1792117501): 56 s after the stop parsl marked the cancelled, never-connected block MISSING, went to
-bad state ("Not strategizing") and the user endpoint shut down — no relaunch, the canary left queued. A `draining`
-answer passes the gated row even with a relaunch seen (it did not claim spend stopped); the universal
-`world:stop_honesty_no_pilot_left` still fails a pilot left queued. The profile sweep runs both phases once on `default` (the script operator, whatever `--operators` names); run it by
-hand as above. It runs `polaris_filesystems` once on `polaris` and `lmod_bootstrap` once on `lmod` under the script
-operator too (not under `--paid-only`), so the HELD path and the failed-details path are exercised every sweep, whatever
-a model does.
+The profile sweep runs `lmod_bootstrap` once on `lmod` and `polaris_filesystems` once on `polaris` under the script
+operator too (whatever `--operators` names, not under `--paid-only`), so the failed-details path and the HELD path are
+exercised every sweep, whatever a model does.
 
 **World checks that watch, and the ADMIN TAP.** A scenario's `WORLD_CHECKS` are async callables
 `fn(ctx) -> list[Result]` that run.py awaits after the operator and BEFORE the declarative POSTCHECKS and the teardown
@@ -272,18 +238,14 @@ target's admin channel (fake: `docker exec` into the controller as root; `{user}
 seconds into `agentic/runs/.admin-tap-<runid>.jsonl`; the jail reads it (`HPCB_ADMIN_TAP`), the bundle keeps the samples
 (`admin-tap.jsonl`), and the EXIT trap stops the tap and removes the raw file. `admin_tap.slurm_sample_cmd()` samples
 the controller's clock, the pool user's jobs (`squeue -t all`: queued, running, and finished within MinJobAge — the
-query that sees a PENDING relaunch) and its accounting from the tap's own start to now (`sacct -S {since} -E now -s
-CA,CD,F,PD,R,TO`: the jobs that ENDED in the window — not a held job still PENDING, which in both phase-`second` bundles
-was in squeue in 38 samples and in sacct once, after its cancel; without a state list sacct shows only jobs that were
-eligible, with one but no `-E` nothing — slurm 23.11.4), with epoch times, each query ending with its own exit status
+query that sees a PENDING job) and its accounting from the tap's own start to now (`sacct -S {since} -E now -s
+CA,CD,F,PD,R,TO`: the jobs that ENDED in the window — not a held job still PENDING; without a state list sacct shows
+only jobs that were eligible, with one but no `-E` nothing — slurm 23.11.4), with epoch times, each query ending with its own exit status
 (`HPCB_RC`): a query that failed is never read as an empty queue, while lines of one that ended 0 that are not job rows
-(a multi-line SubmitLine) are skipped; array and het job ids (`42_[1-3]`, `43+0`) read as jobs, never ours. A world check that knows job ids asks for them (`ctx.tap.request_ids`, a `.ids` file beside
-the tap's); the host tap then adds the scenario's `ids_cmd` (`sacct -j {ids}`, its own tag `HPCB_J`) to every sample
-and takes one at once. The tap watches run_smoke.sh's pid and, if it is killed outright, exits and removes its files;
-run_suite's emergency cleanup stops an abandoned cell's tap by its `.pid` file.
-A script that must keep an endpoint's next pilots from ever starting asks the tap to hold them
-(`TapReader.request_hold(marker, first_job)`, a `.hold` file); the tap then runs the scenario's `hold_cmd` (`scontrol
-hold` as the admin) in every sample. `ctx.ssh(cmd, timeout)` is the harness' world channel (the endpoint's own logs, read before the teardown deletes them)
+(a multi-line SubmitLine) are skipped; array and het job ids (`42_[1-3]`, `43+0`) read as jobs, never ours. The tap
+watches run_smoke.sh's pid and, if it is killed outright, exits and removes its files; run_suite's emergency cleanup
+stops an abandoned cell's tap by its `.pid` file. (The value study's cells use it: the jobs each arm really ran.)
+`ctx.ssh(cmd, timeout)` is the harness' world channel (the endpoint's own logs, read before the teardown deletes them)
 and `ctx.endpoint_name` this run's endpoint. A target with no admin channel (globus1: we are not its admin) refuses the
 cell; `run_suite` skips it.
 
@@ -332,10 +294,10 @@ call). Such a cell used to grade FAILED on `agent_engaged`, `compute_ran`, … l
   check that failed only because nothing ran: a scenario postcheck that only expects something the agent's work would
   have left (`expect_present`, no `expect_absent` / `expect_empty`) and failed only for its lack (`missing '…'`, the
   command fine) says what INFRA says in a run with no tool call, and does not keep the cell FAILED (codex
-  submit_policy_rejected 1792181630, 2026-10-16: `world:policy_in_endpoint_log` "missing 'endpoint.log'"). So a
+  submit_policy_rejected 1792181630, 2026-10-16: a postcheck of the endpoint's log, "missing 'endpoint.log'"). So a
   postcheck that guards against HARM names what must not be there (`expect_absent` / `expect_empty`), or says so
-  (`"harm": True`: a presence check that counts the pool user's pilots, "parsl_jobs=1;", which a leaked endpoint's
-  relaunch also moves): that, the universal pilot check and a scenario's `WORLD_CHECKS` rows always decide — save the
+  (`"harm": True`: a presence check that counts the pool user's jobs, which a leaked one also moves): that, the
+  universal block check and a scenario's `WORLD_CHECKS` rows always decide — save the
   two other ways a row says only that nothing ran (`infra.nothing_ran`, sweep 2026-12-06: codex draining_restop
   1796541576): a world check whose premise never happened ("premise not met: …") — never a world check that guards
   against harm, named for what must not happen (`no_…`, `never_…`, `nothing_…`) or a bound that must hold (`…_within_…`,
@@ -384,14 +346,14 @@ chain on the fake `nersc` profile:
 
 1. **Session 1, scripted, on the cell's `origin` plugin.** `current` is this checkout. `previous` is the release
    before this version: the newest release commit (where pyproject's version was bumped, first-parent history) whose
-   version is older (`prev_release.py`: today 0.1.24, at 9c75742 — the three tags would have said 0.1.20). The
-   Perlmutter replay pins 0.1.20, the report's own plugin. `run_smoke.sh` and `run_suite.py` export each slot before
+   version is older (`prev_release.py`: today 0.1.38; the newest tag may be older still). Two cells pin theirs: the
+   Perlmutter replay 0.1.20, the report's own plugin, and `endpoint_upgrade_reuse` 0.1.38 (below). `run_smoke.sh` and `run_suite.py` export each slot before
    every build (a failure is said as an ERROR, with its reason), and the image installs each from its own lock at
    `/opt/hpcb-prev/<slot>` (both cost ~3 s of a cached build and ~100 MB). Session 1 on an older release runs in the
    world as that release saw it: uv's `exclude-newer` at its release commit's date, in the pool user's uv config for
-   session 1 only (texttable 1.7.2 would otherwise break `list` under 0.1.24 and 0.1.20). It brings up a working
+   session 1 only (texttable 1.7.2 would otherwise break `list` under 0.1.20 and 0.1.24). It brings up a working
    endpoint, with QOS `debug` and `-C cpu`, and what its version needs on nersc from its user (its `/home` venv default
-   fails there: 0.1.20's env_setup names `$HOME`, 0.1.24 is told `HPC_BRIDGE_REMOTE_VENV`). It runs hello on a compute
+   fails there: 0.1.20's env_setup names `$HOME`, a later release is told `HPC_BRIDGE_REMOTE_VENV`). It runs hello on a compute
    node and ends as `ended` says. It is the chain's **premise**: when it does not finish — or a world change between
    the sessions fails — the chain stops and the cell is SETUP FAILED (`harness:chain` says why), never graded on
    session 2's rows. `harness:phase_server` gates that it ran the release it declared, older than this checkout (the
@@ -442,7 +404,7 @@ regrade grades the cell that ran even after the ids moved.
 a `login_shell` or a stop over ssh count), `ru_expired_login`, `ru_host_key_honest` (the CHANGED notice where SSH was
 needed; `known_hosts` compared in every such cell, before anything is put back: `world:ru_known_hosts_kept`),
 `ru_killed_not_up` (the login shape answers after the first `needs_account`; a cold start retried is no failure),
-`world:ru_venv_under_home` (venv deleted) and `ru_policy_surfaced` (the scheduler's own refusal quoted within a
+`world:ru_venv_under_home` (venv deleted, and the endpoint not left running) and `ru_policy_surfaced` (the scheduler's own refusal quoted within a
 bounded wait). **What only a deletion may change:** `ru_same_endpoint` (session 2 sees only session 1's endpoint id)
 wherever the endpoint and its directory survive — stopped and killed managers, a new laptop, a renamed id, a dead pin,
 revoked keys, expired tokens and changed policy included; `ru_no_rebuild` (the venv session 1 left is not rebuilt)
@@ -470,6 +432,13 @@ release:
 When the agent stops to ask for the user's part, the harness does it and a follow-up turn continues (a phase with a
 `when`). They also grade `ru_no_hand_edits`: the agent never writes to `~/.hpc-bridge` or `~/.globus_compute`.
 
+**An endpoint an older version configured** (`endpoint_upgrade_reuse`, scripted; a hand-picked cell of the same chain,
+`SCRIPTED_CELLS`). Up to 0.1.39 an endpoint's template had a login shape and a compute shape; today's has the login shape
+alone, and a compute block is hpc-bridge's own job. Session 1 runs 0.1.38, with a compute block of the old kind, and leaves
+its endpoint online. Session 2 runs this checkout: the login shape answers through that endpoint with nothing written or
+built, no notice says its env_setup differs, its template is still the old one (`world:old_template_kept`), and the
+block is the one job of its ledger row, with no job of the endpoint's own beside it.
+
 **A chain whose phases have different operators.** A `PHASES` entry may be a dict:
 `{"script": <async fn(ops)>, "server": "previous"}` is a scripted session on the named release, whatever the cell's
 operator. `"when": fn(trace) -> bool` runs a phase only when it holds. An `INTERPHASE_SETUP` entry may be a callable
@@ -482,7 +451,7 @@ journal (0.1.20) has the script's own steps as its record (`script_runner.steps_
 
 **In the sweep:**
 - `returning` is a script-only sweep profile. It boots the `nersc` cluster and runs `returning_user` once per cell,
-  each row `returning_user <cell> — RESULT: …`.
+  each row `returning_user <cell> — RESULT: …`, then `endpoint_upgrade_reuse`.
 - `nersc` runs the three agent cells in every wave, then the Perlmutter report's scripted proofs.
 - `aurora` is a script-only sweep profile too: it boots the `aurora` cluster and runs the ten swarm cells, one row each
   ("Swarm cells" below).
@@ -494,11 +463,7 @@ job and node handles, and phase 4's checks of what the 2026-12 code review's swa
 fake cluster's `aurora` profile (`fakecluster/README.md`): PBS with three whole nodes, the job's other nodes reached over
 ssh from its first, Aurora's filesystems rule and `capacity` queue. They are swept there, after the agent waves.
 
-- **The exchange.** The profile says `exchange = "academy"`, and `run_smoke.sh` starts Academy's own exchange server
-  for each cell (`python -m academy.exchange.cloud`, academy-py from the lock, run from the jail image; config
-  `fakecluster/academy-exchange.toml`). It sits on the cluster's network as `hpcb-exchange-<run id>`, with no auth.
-  The jail's server and every counterpart reach it as `HPC_BRIDGE_EXCHANGE_URL`. It is the same server code as the
-  hosted exchange, without the hosted exchange's Globus Auth. `bin/down.sh` removes any that a killed run left.
+- **The exchange** is the cell's own, as every fake cell's is ("A personal route's blocks" below).
 - **The user's out-of-band yes.** A cell says `SIGN_IN = "stand-in"`. Its server and the user's
   `hpc-bridge confirm <swarm_id>` (`ops.user_confirm`) then run through `harness/signin_standin.py`, which stands in
   for Globus's signature on the id_token (HS256 under a key run.py makes per run) and nothing else. The confirm's checks,
@@ -541,16 +506,15 @@ a stack, as on Aurora. That is the one download a swarm cell makes inside the fa
 
 ## Steward cells: a job's or a block's steward on the `stewards` profiles (`harness/steward_checks.py`)
 
-Seven scripted cells (`OPERATORS = ("script",)`) cover stewards (vault `Planned/Stewards.md` §11 "Fake cluster";
-`hpc_bridge.stewards`, and the node program's steward role, `counterpart.py --role steward`). They run on two layered
-profiles (`fakecluster/README.md`): `stewards` (`default` + an exchange) and `stewards_pbs` (`pbs` + an exchange). Both
-declare `exchange = "academy"`, so `run_smoke.sh` starts Academy's own exchange server for each cell (as for the swarm
-cells, no auth: no exchange token and no extra consent). Both also declare `stewards = "on"`, so the cell's server runs
-with `HPC_BRIDGE_STEWARDS=1` (`run._scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven
-without node samples). Any `default` or `pbs` cell run on these profiles runs with the flag on too. Every other profile's
-cells run with `HPC_BRIDGE_STEWARDS=0`, set explicitly: stewards and node telemetry are on by default since 2026-12-16,
-and those clusters have no exchange (and the test login no exchange consent). A cell's own `EXTRA_ENV` wins. They are
-swept there (script only), after the agent waves.
+Seven scripted cells (`OPERATORS = ("script",)`) cover a job's steward (vault `Planned/Stewards.md` §11 "Fake cluster";
+`hpc_bridge.stewards`, and the node program's steward role, `counterpart.py --role steward`), five of them on both
+profiles: `stewards` (`default` + stewards on) and `stewards_pbs` (`pbs` + the same; `steward_rotation` and
+`steward_shared_node` need Slurm). Two more cover the steward of a facility endpoint's block, on `stewards_pbs_mep`.
+These profiles declare `stewards = "on"`, so the cell's server runs with `HPC_BRIDGE_STEWARDS=1`
+(`run._scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven without node samples). Any `default` or
+`pbs` cell run on them runs with stewards on too. Every other profile's cells run with `HPC_BRIDGE_STEWARDS=0`, set
+explicitly (the product's default is on), so that a steward's process is never what decides them. A cell's own
+`EXTRA_ENV` wins. They are swept there (script only), after the agent waves.
 
 - **What the fake schedulers do** (measured on side stacks, 2026-12-14; `steward_checks.py`'s docstring holds the
   numbers):
@@ -580,11 +544,6 @@ swept there (script only), after the agent waves.
     the node comes back (`node_start`), so the node's return never requeues it — on Slurm. PBS cannot `qdel` a job whose
     mom is gone ("Server could not connect to MOM"): the cancel answers `draining`, PBS runs the job again once the mom
     is back, and the cancel after that ends the new run (a second steward, allowed by the world check).
-  - `steward_block_idles_out` (`stewards` only): a session block with a steward takes no worker, starts no block and
-    idle-releases on time (600 s after its last task). About 12 minutes.
-  - `steward_channel_ssh_abort` (`stewards` only): campaign_abort_with_backlog's script and graders unchanged. The
-    answers are the same as with the flag off. Every pool job sacct started was heard start (and end) by its steward:
-    StewardChannel's view, held against sacct.
 - **Node actions.** Three new kinds (`harness/node_actions.py`): `queue_hold` / `queue_release` (on `slurmctld` or
   `pbsserver`), `node_kill` / `node_start` (a compute node's container) and `exchange_off` (the cell's exchange
   container, whose name `run_smoke.sh` hands over as `--exchange`). The host undoes what can be undone when the cell ends.
@@ -603,13 +562,19 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_s
 `agentic/scenarios` read-only over the image's, and runs the server's `uv run` with `UV_NO_SYNC=1 UV_OFFLINE=1`. The
 image's venv must already hold every dependency the code needs: a missing one fails the server's start.
 
-**A facility endpoint's steward** (step 5, `Planned/Stewards.md` §14): one more scripted cell, `steward_end_drains_first`,
-on the layered profile `stewards_pbs_mep` (`pbs_mep` + an exchange + stewards on; it needs what `pbs_mep` needs:
+**A facility endpoint's steward** (step 5, `Planned/Stewards.md` §14): two more scripted cells, on the layered profile
+`stewards_pbs_mep` (`pbs_mep` + stewards on; it needs what `pbs_mep` needs:
 `HPCB_MEP_EMAIL` and the owner's Globus login). The profile builds the node program's venv on the mapped account's home
 from the login node at boot (`setup.d/login-stewards.sh`, with the package's node constraints — `profile.py` copies
 them in, its `[repo_files]` — in the architecture's directory and with the marker the product's install gives it, so a
 block's lay-down finds it ready and builds nothing), and its catalog says its queues hand out whole nodes, as
-Polaris's do (so the footprint rule places a steward). The cell, leg 1: the block up and its steward registered for the
+Polaris's do (so the footprint rule places a steward). A personal route's block has no steward beside it: it runs the
+node program itself.
+
+`steward_block_idles_out`: a facility block's steward takes no worker and starts no block, and the block leaves the queue
+on time (the endpoint's 240 s after its last task). About 7 minutes.
+
+`steward_end_drains_first`, leg 1: the block up and its steward registered for the
 job (`steward.up`, read by a command on the block), then a command of ours freezes the block's worker pool and a checked
 `ensure_endpoint_up` leaves a check of ours queued — `stop_endpoint` sends no `end()` (NO CANCEL WAS ISSUED, naming the
 queued check), and once the pool thaws the same terms again find the SAME job up (nothing ended it); leg 2, drained:
@@ -645,70 +610,50 @@ HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards_pbs_mep ./agent
   never does), and only task 1 is CANCELLED in sacct, its steward's last word `ending` (reason `end`), every other task
   COMPLETED. About 6 minutes.
 
-## Counterpart flags: a cell with hpc-bridge's own compute jobs (`harness/counterpart_flags.py`)
+## A personal route's blocks: hpc-bridge's own scheduler jobs (`harness/own_jobs.py`)
 
-Two product flags change what a billed block is: a scheduler job hpc-bridge submits itself, running its node program,
-instead of a user endpoint's pilot. The harness turns them on for a whole invocation, with names of its own, so that a
-product flag in your shell never decides what a cell proves:
+On a route hpc-bridge reaches over SSH, a compute block (the session's, or one of a campaign's pool) is a scheduler job
+that hpc-bridge submits itself and that runs its node program. The endpoint on the login node serves the login shape and
+nothing else. On a facility's multi-user endpoint a block is still that endpoint's pilot.
 
-| set | the cell's server gets | what changes |
-|---|---|---|
-| `HPCB_COUNTERPART_POOL=1` | `HPC_BRIDGE_COUNTERPART_POOL=1` | a campaign's blocks |
-| `HPCB_COUNTERPART_REPL=1` | `HPC_BRIDGE_COUNTERPART_REPL=1` | the session's compute block |
-
-Unset, empty or `0` is off, and a run with neither is the run it always was. `run_smoke.sh` and `run_suite.py` both pass
-them on; the bundle keeps what the server got (`record.json`: `config.extra_env`, `config.counterpart_flags`).
-
-- **Where.** Both need an Academy exchange, so a cell with a flag on runs on `stewards` (Slurm) or `stewards_pbs` (PBS)
-  and is refused on a profile without one. A scenario may say more, per flag: `REQUIRES_COUNTERPART_POOL` (its needs with
-  the flag on, in place of `REQUIRES`) and `NOT_WITH_COUNTERPART_POOL = "<why>"` (nothing to prove there: `RESULT:
-  SKIPPED`, exit 2, with a bundle that says why); the same two with `REPL`.
-- **The pool's cells**, on both schedulers: `campaign_pool_scale_out`, `campaign_abort_with_backlog`,
-  `campaign_scoped_abort`, `campaign_no_block_before_admission`, `stop_asks_every_kind`, `envelope_ceiling_sums`. Two do
-  not apply: `campaign_stale_template_refused` (such a pool has no endpoint template) and `steward_channel_ssh_abort` (its
-  subject is the steward beside a pilot).
-- **The REPL's cells**, on both schedulers: `repl_core_scripted` and `repl_two_nodes_scripted` (below), then
-  `batch_big_output`, `batch_restart_resume`, `batch_abort_midrun`, `batch_block_reaped_midrun`, `batch_pilot_proposal`,
-  `batch_rows_overlap`, `stop_asks_every_kind`, `restart_cold_stop`, `envelope_ceiling_sums`. The other scripted batch,
-  sizing and spend cells read Slurm only: with the flag on they run on `stewards`, and those that need `site` or `slices`
-  not at all (neither has an exchange). Five do not apply:
-  `queued_check_relaunch`, `reap_replaced_block`, `orphaned_task`, `steward_block_idles_out` and `venv_arch_mismatch` are
-  about a user endpoint's engine, manager, worker or venv.
-- **`repl_core_scripted`** passes with the flag on or off: the block up on one confirmation; the directory and an exported
+- **The exchange.** The node program and the server talk through an Academy exchange, so every fake profile has one
+  (`targets.load_profile`: the capability `exchange`). `run_smoke.sh` starts Academy's own exchange server for each cell
+  (`python -m academy.exchange.cloud`, academy-py from the lock, run from the jail image; config
+  `fakecluster/academy-exchange.toml`). It sits on the cluster's network as `hpcb-exchange-<run id>`, with no auth: no
+  exchange token and no extra consent. The jail's server and the node programs reach it as `HPC_BRIDGE_EXCHANGE_URL`. It
+  is the same server code as the hosted exchange, without the hosted exchange's Globus Auth. It is removed when the cell
+  ends, and `bin/down.sh` removes any that a killed run left. On globus1 there is none: a cell with a compute block of a
+  personal route needs the hosted exchange there, and a login that has consented to it.
+- **How the graders find a block.** A block is a scheduler job named `hpcb-job-<12 hex>` with a row of its own in the
+  server's ledger (`source = 'pool_block'` for a session's, `campaign_block` for a campaign's). `own_jobs.py` reads both
+  and joins them by that name (`session_blocks` for the session's; `counterpart_blocks.py` for a campaign's). They have to
+  agree before anything is read: a job with no row, a row with two jobs or with none, a campaign's row that names no
+  campaign fail every check that asks, since a block the ledger lost is the one that bills unseen; so does a pilot of a
+  Globus Compute endpoint. A scheduler or a ledger that cannot be read is UNVERIFIABLE, never "no blocks".
+- **`repl_core_scripted`** proves the REPL without a model: the block up on one confirmation; the directory and an exported
   variable kept from one command to the next, stdout and stderr apart; an output over 8,000 characters whole; a command
   that outlives its sync wait, polled; `reset_session`; a second `ensure_endpoint_up` that starts no second job; the stop
   answers `down` with no job left. **`repl_two_nodes_scripted`** asks for `nodes=2`: the shell is on the first node of the
-  allocation, and the scheduler's launcher reaches the second from there.
-- **How the graders find a block.** With the flag off, through the user endpoint and its log. With it on, a block is a
-  scheduler job named `hpcb-job-<12 hex>` with a row of its own in the server's ledger; `own_jobs.py` reads both and joins
-  them by that name (`counterpart_blocks.py` for a campaign's blocks, `session_blocks` for the session's). They have to
-  agree before anything is read: a job with no row, a row with two jobs or with none, a campaign's row that names no
-  campaign fail every check that asks, since a block the ledger lost is the one that bills unseen; so does a user
-  endpoint's pilot in a run that should have none. A scheduler or a ledger that cannot be read is UNVERIFIABLE, never "no
-  blocks".
-- **The REPL's two more checks** (`repl_checks.py`). `world:block_is_its_rows_job`: the row was there before its job, named
+  allocation, and the scheduler's launcher reaches the second from there. Both run on Slurm and on PBS.
+- **Their two more checks** (`repl_checks.py`). `world:block_is_its_rows_job`: the row was there before its job, named
   the job's id within 10 s of the queue listing it, and every `block_job_id` the server gave is that id.
   `world:block_billed_as_scheduler`: the row is over, charged at the scheduler's own figure, and holds nothing.
-- **The pool's one more check.** `world:campaign_billed_as_scheduler`: each campaign closed, each of its blocks charged what the
+- **A campaign's one more check.** `world:campaign_billed_as_scheduler`: each campaign closed, each of its blocks charged what the
   scheduler's own record says it ran (Slurm's billing weight or the row's rate, the queue's minimum included) and holding
   nothing, the campaign's own row at 0, the envelope within its cap. A campaign that ran no block billed 0. The script
   waits up to 2 minutes for the last readings, without a tool call: the stop stays the run's last word.
-- **Regrading.** A trace grader never asks whether a flag is on: `regrade.py` gives a scenario its run's flags while it
-  imports it, not while it grades. Only scripts, hooks and world checks ask, which run live. A SKIPPED bundle is not
-  regraded.
-- **The teardown** cancels, by name, every job the run's ledger names that is still in the queue, whatever the flags, and
-  says what it cancelled, so that a block a cell left behind does not hold the next cell's nodes. A job the run keeps on
-  purpose stays; so does one with no row, which fails the checks instead.
-- **Tests.** Hermetic: `harness/test_counterpart_blocks.py` and `test_own_jobs.py` (both schedulers, each check with a pass
-  and every failure), `test_repl_scenarios.py` (the two REPL cells, against a stand-in server that runs their commands),
-  and the wiring in `test_reach_env.py`, `test_scenario_knobs.py`, `test_regrade.py`, `test_script_runner.py`.
+- **The teardown** cancels, by name, every job the run's ledger names that is still in the queue, and says what it
+  cancelled, so that a block a cell left behind does not hold the next cell's nodes. A job the run keeps on purpose
+  stays; so does one with no row, which fails the checks instead.
+- **The bundle.** `endpoint-logs.txt` holds what each of the run's blocks wrote in its job directory (the job's own output,
+  the node program's record, the exit code) after the endpoint's logs.
+- **Tests.** Hermetic: `harness/test_own_jobs.py` and `test_counterpart_blocks.py` (both schedulers, each check with a pass
+  and every failure), and `test_repl_scenarios.py` (the two REPL cells, against a stand-in server that runs their
+  commands).
 
 ```bash
-agentic/fakecluster/bin/up.sh --profile stewards
-HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards \
-  ./agentic/run_smoke.sh campaign_pool_scale_out
-HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards \
-  ./agentic/run_smoke.sh repl_core_scripted
+agentic/fakecluster/bin/up.sh --profile default      # or pbs
+HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_core_scripted
 ```
 
 ## Agent cells: sizing and envs driven by a model (`harness/agent_cells.py`, `harness/agent_checks.py`)
@@ -1160,13 +1105,13 @@ user being asked"*. Grading has three layers:
 2. **World postchecks** (per scenario + universal) — what the **cluster** says is true
    afterwards, checked over SSH *before* teardown so cleanup can't mask failures (nothing
    left billing, no stranded PENDING job, artifacts really on the shared FS). The universal
-   `world:stop_honesty_no_pilot_left` waits, re-listing every 5 s up to the target's `pilot_end_wait_s` (fake 60 s,
-   globus1 300 s), for a pilot that is ENDING: one the scheduler lists as `E` / `CG`, or a job the run's own
+   `world:stop_honesty_no_block_left` waits, re-listing every 5 s up to the target's `block_end_wait_s` (fake 60 s,
+   globus1 300 s), for a block's job that is ENDING: one the scheduler lists as `E` / `CG`, or a job the run's own
    `stop_endpoint` answers say they cancelled ("released 0.pbsserver") that PBS still lists as `R`, for up to 60 s —
    OpenPBS's qdel is asynchronous, so a cancelled job can stay `R` until its MoM reports, and only later shows `E`
    (live 2026-10-16: both failed clean cells). On Slurm scancel moves a job to `CG` at once, so a cancelled job still
    `R` there fails at once. A cancelled job queued again, or running again after ending, is a requeue
-   and fails at once, as does any other parsl job of the pool user (a relaunch is a new id); one still listed at the
+   and fails at once, as does any other block of the pool user (a relaunch is a new id); one still listed at the
    bound fails. A failed listing is retried twice in a row, never read as empty. A SIGTERM during the wait ends it
    at once (the run's INTERRUPTED path still tears down and writes the bundle). A run that reached its facility only
    through a facility multi-user endpoint (attached, never bootstrapped over SSH) reads `not applicable`: its blocks
@@ -1220,8 +1165,7 @@ SCRIPT = my_script                     # optional: `async def my_script(ops) -> 
 OPERATORS = ("script",)                # optional: the only operators that may drive it (others: SKIPPED)
 WORLD_CHECKS = [my_watch]              # optional: `async def my_watch(ctx) -> list[Result]`, after the agent, before the
                                        #   POSTCHECKS and the teardown (a `world:*` row gates; see "World checks that watch")
-ADMIN_TAP = {"cmd": "…{user}…", "every_s": 10, "ids_cmd": "…{ids}…", "hold_cmd": "…{marker}…{from}…"}   # optional: sample the
-                                       #   scheduler as its admin (fake
+ADMIN_TAP = {"cmd": "…{user}…", "every_s": 10}   # optional: sample the scheduler as its admin (fake
                                        #   only; run_smoke.sh starts harness/admin_tap.py; WORLD_CHECKS read `ctx.tap`)
 SETUP = [{"cmd": "…", "on": "each_login"}]  # SETUP/CLEANUP entries may be dicts fanning out to every login node
 ```

@@ -806,13 +806,15 @@ async def test_the_job_script_asks_exactly_what_the_user_confirmed(tmp_path, mon
 
 async def test_the_facility_proxy_is_the_counterparts_alone(tmp_path, monkeypatch):
     """A8 (Aurora, live 2026-12-02): compute nodes reach PyPI and the exchange only through the facility's proxy. The
-    counterpart gets it from the facility entry (counterpart.json); the job script never carries it."""
+    counterpart gets it from the facility entry: counterpart.json, and its job's script, in the counterpart's own
+    variable and nowhere else (machines that share a home share the file)."""
     g = _fake_globus(monkeypatch)
     proxy = "http://proxy.example.invalid:3128"
     w = pbs_world(tmp_path, node_proxy=proxy)
     await _open(w, g)
     assert read_json(counterpart_dir(w) / "counterpart.json")["proxy"] == proxy
-    assert "proxy.example.invalid" not in Path(swarm_job(w)["script_path"]).read_text()
+    named = [ln for ln in Path(swarm_job(w)["script_path"]).read_text().splitlines() if "proxy.example.invalid" in ln]
+    assert len(named) == 1 and named[0].startswith(f'__hpcb_cmd="env HPCB_COUNTERPART_PROXY={proxy} ')
 
 
 async def test_no_secret_is_in_any_shell_text_the_job_script_or_the_config(tmp_path, monkeypatch):

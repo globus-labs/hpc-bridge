@@ -21,7 +21,6 @@ SRC = Path(hpc_bridge.__file__).parent
 OWN_TASKS = {
     "reconciler.py": "the owner itself",
     "server.py": "_heartbeat awaits the tool call it runs, and cancels it with the call",
-    "warmth.py": "_check_states awaits the lookups it starts",
     "counterpart.py": "the node program: it runs on a compute node, not in the server",
 }
 

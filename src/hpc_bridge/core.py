@@ -377,9 +377,7 @@ async def _open_campaign(app: AppCtx, pool: Any = None, envelope: Any = None, co
                                       campaign_id=campaign_id, agent_id=agent.consent, exclude_jobs=exclude_jobs)
     if out.phase == "needs_confirmation" and (beside := earlier.campaign_note(app)):
         out.notice = beside + (out.notice or "")
-    if asked := login_gate.take_consent_note(app):   # its pool's placement asked the stewards' optional consent
-        out.notice = f"{out.notice} {asked}" if out.notice else asked
-    return out
+    return calls._said_landed(app, out)
 
 
 def _report_setting(app: AppCtx) -> issue_report.Setting:
@@ -792,7 +790,7 @@ class Core:
         pin = manager.pin
         app = AppCtx(
             facility=bind_facility(facility, stewards),   # its blocks' block memory: stewards on only
-            profile=Profile(mode=config._env_mode(), uep_idle_heartbeats=config.uep_idle_heartbeats()),  # type: ignore[arg-type]
+            profile=Profile(mode=config._env_mode()),  # type: ignore[arg-type]
             state=EndpointState(endpoint_id=endpoint_id),
             scratch_root=binding._resolve_scratch_root(facility),
             charge_factor=config.charge_factor(),
@@ -825,15 +823,10 @@ class Core:
         return call
 
     async def close(self) -> None:
-        """The server is going away: what may still be queued on each bound endpoint is written to the record, and
-        waited for (bounded) — a server that starts again must see it (#24) —, the background tasks end, then the
-        runners close. What was sent runs on: the next server collects it from the ledger."""
+        """The server is going away: the background tasks end, then the runners close. What was sent runs on: the next
+        server collects it from the ledger."""
         app = self.app
         bound = app.views()
-        for view in bound:
-            if view.state.endpoint_id is not None:
-                warmth._persist_checks(view, view.state.endpoint_id)
-        await warmth._flush_all(app, timeout=5.0)
         await app.reconciler.close()
         for view in bound:
             view.tasks.clear()  # drop any live poll handles — their blocks are going away with the process

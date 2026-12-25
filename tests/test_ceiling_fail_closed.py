@@ -16,11 +16,11 @@ ensure_endpoint_up's own spend question and run_shell are not refused.
 from __future__ import annotations
 
 import re
-from types import SimpleNamespace
 
 import pytest
 
 from tests.fake_sched import FakeSched
+from tests.support import node_block
 from tests.test_batch_phase2a import _app, _confirmed, _new_session, _submit
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 
@@ -55,10 +55,11 @@ def _envelopes(app) -> list[dict]:
 
 
 @pytest.fixture
-def world(tmp_path):
-    """Phase 2a's world: a facility whose login shape is this machine's bash, a fake Slurm on its PATH."""
-    sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+def world(tmp_path, monkeypatch):
+    """Phase 2a's world: a facility whose login shape is this machine's bash, a fake Slurm on its PATH, a block a job of
+    its own."""
+    node_block.quick(monkeypatch, tmp_path)
+    return _app(tmp_path, FakeSched(tmp_path / "sched", user="u")).test_world
 
 
 # ---- the parser: what reads, what does not -----------------------------------------------------------------------------

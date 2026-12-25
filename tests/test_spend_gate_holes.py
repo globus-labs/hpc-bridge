@@ -6,18 +6,17 @@
 - The env presets HPC_BRIDGE_ACCOUNT / HPC_BRIDGE_PARTITION apply only to the facility HPC_BRIDGE_MACHINE names (by id,
   subject or the alias the startup pin resolved); a connect where one goes unused says so in one clause, never its value.
 - A partition or account switch on a confirmed block is a different block: the call answers `needs_confirmation` unless
-  it confirms itself, and either way an answer says what became of the old block. Nothing cancels that block; it is
-  billed once to the latest it can bill, and a switch back that the same job answers keeps its age and its clock. A task
-  that finished on the old block never vouches for the new one.
+  it confirms itself, and either way an answer says what became of the old block. A node job is ended by the switch.
+  Nothing cancels a block behind Globus Compute; it is billed once to the latest it can bill, and a switch back that the
+  same job answers keeps its age and its clock. A task that finished on the old block never vouches for the new one.
 - A stop keeps the session's partition and account; a connect_facility or a teardown forgets them.
 """
 import time
 from pathlib import Path
 
 import pytest
-from globus_compute_sdk.errors import TaskExecutionFailed
 
-from hpc_bridge import binding, connect, scheduler_ops, server, warmth
+from hpc_bridge import binding, connect, server, warmth
 from hpc_bridge.context import LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.facility.remote import SlurmFacility
@@ -30,7 +29,9 @@ from hpc_bridge.notices.spend import _needs_account_notice, _switch_fate, _unapp
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _poll_task, _run_shell, _shape_runtime, _stop_endpoint
+from tests.fake_sched import FakeSched
 from tests.fakes import FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support import node_block
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_mep_server import _Status
 
@@ -57,66 +58,70 @@ def _ssh_entry(*, scheduler: str = "slurm", account_required: bool = True, id: s
                                 "compute": e.compute.model_copy(update={"scheduler": scheduler})})
 
 
-def _ssh_app(monkeypatch, entry=None, *, account: str = "") -> AppCtx:
+def _ssh_world(monkeypatch, tmp_path, entry=None, *, account: str = ""):
     """A REAL SlurmFacility built from a catalog entry (binding._facility_from_entry), its endpoint already up (no
-    bootstrap), with a fake runner that records every config it is built with."""
+    bootstrap): its block is a node job of the entry's (fake) scheduler."""
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "u")
-    fac = binding._facility_from_entry(entry or _ssh_entry(), account=account)
+    node_block.quick(monkeypatch, tmp_path)
+    entry = entry or _ssh_entry()
+    fac = binding._facility_from_entry(entry, account=account)
     assert isinstance(fac, SlurmFacility)
     fac._client_factory = _Web
     app = AppCtx(facility=fac, profile=Profile())
     app.state = EndpointState(endpoint_id="eid-1", reused=True)
-    app.built = []
+    return node_block.equip(app, tmp_path, FakeSched(tmp_path / "sched", scheduler=entry.compute.scheduler, user="u"))
 
-    def factory(eid, user_endpoint_config=None, **_kw):
-        app.built.append(dict(user_endpoint_config or {}))
-        return _FakeRunner(eid, _Res(0, "ok", ""), canary_result=_ok())
 
-    app.runner_factory = factory
-    return app
+def _submitted(w) -> list:
+    return w.sched.calls("sbatch") + w.sched.calls("qsub")
+
+
+def _submitted_ids(w) -> list[str]:
+    return sorted(w.sched.jobs(), key=int)
 
 
 # --- the account floor on an SSH facility ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
-async def test_an_account_required_ssh_entry_starts_nothing_without_an_account(monkeypatch, scheduler):
-    app = _ssh_app(monkeypatch, _ssh_entry(scheduler=scheduler))
+async def test_an_account_required_ssh_entry_starts_nothing_without_an_account(monkeypatch, tmp_path, scheduler):
+    w = _ssh_world(monkeypatch, tmp_path, _ssh_entry(scheduler=scheduler))
+    app = w.app
     res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert res.status == "needs_account" and res.block_state == "cold" and res.account is None
-    assert app.built == []                                       # no runner, nothing submitted
+    assert _submitted(w) == []
     assert app.shapes["compute"].spend_confirmed is False          # the re-call with account= re-gates cleanly
     # run_shell takes the same floor before any dispatch
     out = await _run_shell(app, "hostname")
-    assert out.phase in ("needs_confirmation", "needs_account") and app.built == []
-    res = await _ensure_endpoint_up(app, shape="compute", account="abc123", confirm_spend=True)
-    assert res.status == "up" and app.built[-1]["account"] == "abc123"
+    assert out.phase in ("needs_confirmation", "needs_account") and _submitted(w) == []
+    res = await node_block.up(w, shape="compute", account="abc123")
+    assert res.account == w.sched.job(res.block_job_id)["account"] == "abc123"
 
 
-async def test_the_floor_takes_the_facilitys_own_configured_account(monkeypatch):
+async def test_the_floor_takes_the_facilitys_own_configured_account(monkeypatch, tmp_path):
     # the startup pin's HPC_BRIDGE_ACCOUNT (or a preset for the machine it names) is the facility's default account:
     # it is what the block is charged to, so the floor must not ask for another
-    app = _ssh_app(monkeypatch, account="abc123")
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "up" and app.built[-1]["account"] == "abc123"
+    w = _ssh_world(monkeypatch, tmp_path, account="abc123")
+    res = await node_block.up(w)
+    assert w.sched.job(res.block_job_id)["account"] == "abc123"
 
 
-async def test_an_ssh_entry_that_needs_no_account_is_unchanged(monkeypatch):
-    app = _ssh_app(monkeypatch, _ssh_entry(account_required=False))
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+async def test_an_ssh_entry_that_needs_no_account_is_unchanged(monkeypatch, tmp_path):
+    w = _ssh_world(monkeypatch, tmp_path, _ssh_entry(account_required=False))
+    assert (await node_block.up(w)).status == "up"
 
 
-async def test_a_bring_your_own_facility_keeps_todays_behaviour(monkeypatch):
+async def test_a_bring_your_own_facility_keeps_todays_behaviour(monkeypatch, tmp_path):
     # a session entry has no curated account_required: hpc-bridge does not know, so it never floors the start
     entry = binding._entry_from_details("mine", FacilityDetails(
         ssh_host="login.example.edu", interface="ib0", env_setup="module load x", scratch_root="/scratch/{user}",
         partition="batch"))
-    app = _ssh_app(monkeypatch, entry)
-    assert (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+    w = _ssh_world(monkeypatch, tmp_path, entry)
+    assert (await node_block.up(w)).status == "up"
 
 
-async def test_the_needs_account_notice_points_an_ssh_user_at_the_login_shape(monkeypatch):
-    app = _ssh_app(monkeypatch)
+async def test_the_needs_account_notice_points_an_ssh_user_at_the_login_shape(monkeypatch, tmp_path):
+    app = _ssh_world(monkeypatch, tmp_path).app
     notice = (await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)).notice
     assert "LOGIN NAME is not an account" in notice and "ensure_endpoint_up(account=" in notice
     assert "shape='login'" in notice and "connect_facility" in notice   # where an SSH user finds the account
@@ -300,7 +305,8 @@ async def test_the_startup_pin_still_applies_both_presets(monkeypatch, machine):
 
 
 async def _warm(facility=None, job: str | None = "112"):
-    """A billed compute shape on an SSH-like facility (it has a login shape): confirmed, warm, one command run."""
+    """A billed compute shape on an endpoint the user runs (it has a login shape, and Globus Compute starts its blocks):
+    confirmed, warm, one command run."""
     f = facility or FakeFacility()
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
@@ -315,6 +321,14 @@ async def _warm(facility=None, job: str | None = "112"):
     assert res.status == "up"
     assert (await _run_shell(app, "true")).phase == "complete"
     return app
+
+
+async def _job(monkeypatch, tmp_path):
+    """The same terms on a personal route: the block is a node job, up, one command run."""
+    w = _ssh_world(monkeypatch, tmp_path)
+    await node_block.up(w, partition="debug", account="hpcb")
+    assert (await node_block.sh(w, "true")).phase == "complete"
+    return w
 
 
 @pytest.mark.parametrize("switch", [{"partition": "compute"}, {"account": "hpcb-gpu"}])
@@ -370,57 +384,59 @@ async def test_an_unconfirmed_shape_has_nothing_to_drop_and_claims_no_previous_b
     assert res.status == "needs_confirmation" and "previous block" not in res.notice
 
 
-async def test_the_ssh_switch_notice_says_the_old_block_idles_out_and_stop_cancels_it():
-    app = await _warm()
-    notice = (await _ensure_endpoint_up(app, partition="compute")).notice
-    assert "Confirm spend again" in notice and "partition 'debug'" in notice and "account 'hpcb'" in notice
-    assert "Nothing cancels the previous block on a switch" in notice and "min_blocks=0" in notice
-    assert "idle-releases ~600s after its last task" in notice
-    assert "call stop_endpoint before confirming the new block" in notice
-    assert "on 'compute'" in notice                                    # the head names the new block's partition
+async def test_the_switch_notice_names_the_old_terms_and_the_job_it_ended(monkeypatch, tmp_path):
+    w = await _job(monkeypatch, tmp_path)
+    old = _submitted_ids(w)[0]
+    res = await _ensure_endpoint_up(w.app, partition="compute")
+    assert res.status == "needs_confirmation" and w.sched.job(old)["state"] == "CANCELLED", res
+    assert "Confirm spend again" in res.notice and "partition 'debug'" in res.notice and "account 'hpcb'" in res.notice
+    assert f"its job {old} was cancelled" in res.notice and "not cancelled" not in res.notice
+    assert "partition 'compute'" in res.notice                         # the question names the new block's partition
 
 
-async def test_after_an_ssh_switch_stop_cancels_the_old_block_and_keeps_the_new_choice(monkeypatch):
-    # what the notice promises: stop_endpoint releases every block of this endpoint (the old partition's too), and the
-    # new choice is what the next block uses
-    app = await _warm()
-    assert (await _ensure_endpoint_up(app, partition="compute")).status == "needs_confirmation"
-    seen = {}
-
-    async def release(a, eid, run_login, **_kw):
-        seen["cmd"] = scheduler_ops._release_cmd_for(a, eid)
-        return True, "released 112"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and "uep.fake-eid" in seen["cmd"]   # every block of the endpoint, by its marker
-    assert app.sent_checks == {}                                       # the old block answered every check: none queued
-    res = await _ensure_endpoint_up(app)
+async def test_a_stop_after_a_switch_finds_nothing_left_and_keeps_the_new_choice(monkeypatch, tmp_path):
+    # what the notice promises: the old partition's job is over, and the new choice is what the next block uses
+    w = await _job(monkeypatch, tmp_path)
+    assert (await _ensure_endpoint_up(w.app, partition="compute")).status == "needs_confirmation"
+    stop = await _stop_endpoint(w.app)
+    assert stop.status == "down" and stop.spend_stopped is True and stop.block_job_id is None, stop
+    res = await _ensure_endpoint_up(w.app)
     assert res.status == "needs_confirmation" and res.partition == "compute"
+    res = await node_block.up(w)
+    assert w.sched.job(res.block_job_id)["partition"] == "compute" and len(_submitted_ids(w)) == 2
 
 
-async def test_a_switch_away_from_a_block_still_being_requested_keeps_the_stop_draining_on_its_check(monkeypatch):
+def _queued(app, *answers) -> list[_FakeRunner]:
+    """A runner per build, as the server makes them, each one's check answered as `answers` says in turn; None: still
+    queued. The runners built."""
+    built: list[_FakeRunner] = []
+    left = list(answers)
+
+    def factory(eid, user_endpoint_config=None, **_kw):
+        answer = left.pop(0) if left else None
+        built.append(_FakeRunner(eid, _Res(0, "", ""),
+                                 canary_result=answer or CanaryResult(ok=False, error="timeout")))
+        return built[-1]
+
+    app.runner_factory = factory
+    return built
+
+
+async def test_a_switch_away_from_a_block_still_being_requested_keeps_the_stop_draining_on_its_check():
     # spend confirmed, the block never seen up (our check still queued for it), then an unconfirmed switch: the old
-    # terms' check stays queued on their user endpoint, which can start a block for it — the stop must not take
-    # "released 7" as done (the 0.1.14 stop-during-provisioning race, now read from the check itself)
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
+    # terms' check stays queued on the facility endpoint, which can start a block for it — the stop must not answer
+    # that nothing is left (the 0.1.14 stop-during-provisioning race)
+    app = _mep_app()
+    _queued(app)
     assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "provisioning"
-    assert (await _ensure_endpoint_up(app, partition="compute")).status == "needs_confirmation"
-
-    async def release(a, eid, run_login, **_kw):
-        return True, "released 7"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    res = await _ensure_endpoint_up(app, partition="compute")
+    assert res.status == "needs_confirmation" and "A check of ours was still queued there" in res.notice, res.notice
     stop = await _stop_endpoint(app)
-    assert stop.status == "draining" and stop.notice.startswith("compute block released over AMQP (released 7).")
-    assert "check for the block on partition 'debug' (task check-1) is still queued" in stop.notice
+    assert stop.status == "draining" and stop.spend_stopped is False, stop
+    assert "A check of ours was still queued there (partition 'debug'" in stop.notice, stop.notice
 
 
-async def test_an_ssh_switch_banks_the_old_block_to_the_latest_it_can_bill():
+async def test_a_switch_banks_the_old_block_to_the_latest_it_can_bill():
     # nothing cancels it, so it bills until its idle window after its last task (+ the release bound): an upper bound
     app = await _warm()
     app.charge_factor = 1.0
@@ -466,25 +482,17 @@ async def test_a_switch_on_a_facility_endpoint_asks_again_and_names_the_block_it
 # --- a stop keeps the session's partition and account ---------------------------------------------------------------
 
 
-async def _ssh_stop(app, monkeypatch):
-    async def release(a, eid, run_login, **_kw):
-        return True, "released 112"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    return await _stop_endpoint(app)
-
-
-async def test_a_stop_keeps_the_chosen_partition_and_account(monkeypatch):
-    app = await _warm()
-    assert (await _ssh_stop(app, monkeypatch)).status == "down"
-    assert "compute" not in app.shapes
-    res = await _ensure_endpoint_up(app)
+async def test_a_stop_keeps_the_chosen_partition_and_account(monkeypatch, tmp_path):
+    w = await _job(monkeypatch, tmp_path)
+    assert (await _stop_endpoint(w.app)).status == "down"
+    assert "compute" not in w.app.shapes
+    res = await _ensure_endpoint_up(w.app)
     # the spend question is asked again (a fresh shape), for the terms the session chose
     assert res.status == "needs_confirmation" and res.partition == "debug" and res.account == "hpcb"
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert app.built[-1]["partition"] == "debug" and app.built[-1]["account"] == "hpcb"
-    rt = app.shapes["compute"]
-    assert rt.block.job == "112" and warmth._guard_job(rt) == "112"   # #186's guard covers the new block
+    res = await node_block.up(w)
+    job = w.sched.job(res.block_job_id)
+    assert job["partition"] == "debug" and job["account"] == "hpcb"
+    assert _submitted_ids(w)[1:] == [res.block_job_id]                # a job of its own, not the one the stop ended
 
 
 async def test_a_facility_endpoint_stop_keeps_them_too():
@@ -518,13 +526,13 @@ async def test_dropping_the_binding_forgets_them():
     assert _shape_runtime(app, "compute").user_endpoint_config.get("account") is None
 
 
-async def test_a_new_globus_login_keeps_them(monkeypatch):
+async def test_a_new_globus_login_keeps_them(monkeypatch, tmp_path):
     # chosen: a new login resets per-identity VERDICTS (no-account, the mapped user), not the session's terms — the live
     # shape keeps its account across a login, so a stopped one does too; a start still asks for spend again
-    app = await _warm()
-    await _ssh_stop(app, monkeypatch)
-    warmth._forget_identity_verdicts(app)
-    res = await _ensure_endpoint_up(app)
+    w = await _job(monkeypatch, tmp_path)
+    assert (await _stop_endpoint(w.app)).status == "down"
+    warmth._forget_identity_verdicts(w.app)
+    res = await _ensure_endpoint_up(w.app)
     assert res.status == "needs_confirmation" and res.partition == "debug" and res.account == "hpcb"
 
 
@@ -604,74 +612,35 @@ async def test_a_new_block_with_no_job_id_on_other_terms_is_not_dated_as_the_one
     assert rt.block.since == t0 + 200
 
 
-async def test_a_switch_from_a_block_seen_up_leaves_no_check_queued(monkeypatch):
-    # a voided confirmation (a failed dispatch, a rebuild, a new login) is not a block that was never seen up: every
-    # check was answered, so a stop's confirmed release is `down` at once — no wait, no "still queued"
-    app = await _warm()
-    rt = app.shapes["compute"]
-    warmth._void_warm(rt)
-    await _ensure_endpoint_up(app, partition="compute")
-    slept = []
-
-    async def release(a, eid, run_login, **_kw):
-        return True, "released 112"
-
-    async def sleep(s):
-        slept.append(s)
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and stop.spend_stopped is True and slept == []
-
-
-async def test_a_voided_confirmation_of_a_block_seen_up_does_not_make_the_stop_wait(monkeypatch):
-    app = await _warm()
-    app.facility.fresh_ueps = True                                     # even where a stop may wait for a check
+@pytest.mark.parametrize("switch", [True, False], ids=["switched", "stopped"])
+async def test_a_block_seen_up_leaves_no_check_queued(switch):
+    # a voided confirmation (a failed dispatch, a rebuild, a new login) is not a block that was never seen up: its check
+    # was answered, so a switch and a stop name its job, and no check "still queued"
+    app = _mep_app()
+    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
     warmth._void_warm(app.shapes["compute"])
-    slept = []
-
-    async def release(a, eid, run_login, **_kw):
-        return True, "released 112"
-
-    async def sleep(s):
-        slept.append(s)
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
+    if switch:
+        res = await _ensure_endpoint_up(app, partition="other")
+        assert "That block, scheduler job 100, was not cancelled" in res.notice and "check of ours" not in res.notice
     stop = await _stop_endpoint(app)
-    assert stop.status == "down" and slept == []
+    assert stop.block_job_id == "100" and "cheduler job 100 may still be running" in stop.notice, stop.notice
+    assert "check of ours" not in stop.notice and "still queued" not in stop.notice, stop.notice
+    assert [(b.job, b.kind) for b in app.left_blocks] == [("100", "block")]
 
 
-async def test_a_confirmation_on_new_terms_does_not_end_the_old_terms_queued_check(monkeypatch):
-    # the old terms' check is queued on THEIR user endpoint: a block that comes up on the new terms answers the new
-    # runner's check, not that one — so a stop still sees it (and names its terms) until the endpoint gives it up
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
-    canary = {"now": CanaryResult(ok=False, error="timeout")}
-    runners = []
-
-    def factory(eid, user_endpoint_config=None, **_kw):   # a runner per build, as the server makes them
-        runners.append(_FakeRunner(eid, _Res(0, "", ""), canary_result=canary["now"]))
-        return runners[-1]
-
-    app.runner_factory = factory
+async def test_a_confirmation_on_new_terms_does_not_end_the_old_terms_queued_check():
+    # the old terms' check is queued for THEIR block: a block that comes up on the new terms answers the new runner's
+    # check, not that one — so a stop still names it, with its terms
+    app = _mep_app()
+    built = _queued(app, None, _ok("113"))
     assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "provisioning"
     assert (await _ensure_endpoint_up(app, partition="compute")).status == "needs_confirmation"
-    canary["now"] = _ok("113")
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"   # the new block is up and confirmed
-
-    async def release(a, eid, run_login, **_kw):
-        return True, "released 113"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    assert len(built) == 2
     stop = await _stop_endpoint(app)
-    assert stop.status == "draining" and "check for the block on partition 'debug'" in stop.notice
-    assert "partition 'compute'" not in stop.notice
-    runners[0].checks[0].fail(TaskExecutionFailed("BadStateException", "0"))                # the debug endpoint gives it up
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and "has given up hpc-bridge's check for the block on partition 'debug'" in stop.notice
+    assert stop.status == "draining" and stop.block_job_id == "113", stop
+    assert stop.notice.count("A check of ours") == 1
+    assert "A check of ours was still queued there (partition 'debug'" in stop.notice, stop.notice
 
 
 async def test_a_facility_switch_after_a_kicked_reap_names_the_replacement_it_leaves():
@@ -686,14 +655,17 @@ async def test_a_facility_switch_after_a_kicked_reap_names_the_replacement_it_le
     assert [(b.job, b.how) for b in app.left_blocks] == [("101", "switch")]
 
 
-async def test_a_switch_confirmed_in_the_same_call_says_once_what_became_of_the_old_block():
-    app = await _warm()
-    res = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
-    assert res.status == "up"
-    assert res.notice.startswith("This confirmation is for a new block: the partition or account changed from "
-                                 "partition 'debug', account 'hpcb'. Nothing cancelled the previous block")
-    assert "stop_endpoint cancels every block of this endpoint, this new one included" in res.notice
-    assert "This confirmation is for a new block" not in (await _ensure_endpoint_up(app)).notice   # once
+async def test_a_switch_confirmed_in_the_same_call_says_once_what_became_of_the_old_block(monkeypatch, tmp_path):
+    w = await _job(monkeypatch, tmp_path)
+    old = _submitted_ids(w)[0]
+    res = await _ensure_endpoint_up(w.app, partition="compute", confirm_spend=True)
+    assert res.status == "provisioning" and res.block_job_id == _submitted_ids(w)[1], res
+    assert f"The previous block was ended: its job {old} was cancelled" in res.notice, res.notice
+    assert ("This confirmation is for a new block: the partition or account changed from partition 'debug', account "
+            "'hpcb'.") in res.notice
+    again = await node_block.came_up(w, res)
+    assert again.status == "up" and "This confirmation is for a new block" not in again.notice   # once
+    assert old not in again.notice
     mep = _mep_app("100")
     assert (await _ensure_endpoint_up(mep, confirm_spend=True)).status == "up"
     res = await _ensure_endpoint_up(mep, partition="other", confirm_spend=True)
@@ -708,9 +680,9 @@ def test_a_reconnect_and_a_switch_name_a_left_block_in_the_same_words(kind):
     fac.scheduler = "pbs"
     app = AppCtx(facility=fac, profile=Profile())
     clause = _left_block_clause(left, "pbs")
-    assert clause in connect._prior_note("0 node-hours", left, "pbs", same=True, old_mep=True)
+    assert clause in connect._prior_note("0 node-hours", left, "pbs", same=True, old_gc=True)
     switch = _left_block_clause(left, "pbs", subject="that block")
-    assert switch[1:] in _switch_fate(app, left, confirmed=False)       # (capitalised there)
+    assert switch[1:] in _switch_fate(app, left)       # (capitalised there)
     assert clause.split("was not cancelled")[1] == switch.split("was not cancelled")[1]
     assert ("`qdel 7.pbs01` on that facility ends it" in clause) is (kind == "block")
     assert ("a block the facility starts for it bills" in clause) is (kind == "check")
@@ -724,29 +696,6 @@ async def test_the_choice_never_reaches_the_login_shape():
 
 
 # --- a registry facility's scheduler directives cannot be set per session ---------------------------------------------
-
-
-@pytest.mark.parametrize("rows", ["H 7.pbs01 - held: needs -l filesystems\n", "P 7 - AssocGrpSubmitJobsLimit\n"],
-                         ids=["held", "pending-for-good"])
-async def test_a_held_pilot_offers_details_only_for_a_facility_you_bring(rows):
-    def app_for(machine, byo):
-        app = AppCtx(facility=FakeFacility(), profile=Profile())
-        app.machine = machine
-        if byo:
-            app.session_facilities[machine] = binding._entry_from_details(machine, FacilityDetails(
-                ssh_host="login.example.edu", interface="ib0", env_setup="module load x",
-                scratch_root="/scratch/{user}", partition="batch"))
-        return app
-
-    async def run_login(cmd):
-        return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout=rows)
-
-    mine = await scheduler_ops._pilot_status_over_login(app_for("mine", True), "eid", 30.0, run_login)
-    registry = await scheduler_ops._pilot_status_over_login(app_for("expanse", False), "eid", 30.0, run_login)
-    assert mine is not None and registry is not None and mine[0] == registry[0] == "held"
-    assert "connect_facility with details=" in mine[1]
-    assert "connect_facility with details=" not in registry[1] and "registry entry" in registry[1]
-    assert "cannot change per session yet" in registry[1]
 
 
 def test_the_agent_facing_texts_promise_no_directive_a_registry_facility_cannot_take():

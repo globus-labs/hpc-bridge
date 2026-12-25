@@ -1308,13 +1308,14 @@ async def test_train_f1_no_login_refuses_a_job_that_does_not_fit_before_any_cap_
         assert ssh.scripts == [] and "the scheduler could not be read" in words, words
 
 
-async def test_train_f1_no_login_refuses_open_campaign_on_slurm_with_a_master_open(tmp_path, monkeypatch):
-    """BEFORE: the read rode the open master and stood, and the next login call (Slurm's deadline in the cluster's local
-    time, `parsl_pool._deadline_local`) met no login: busy / deadline_unread, "call again in about 30 s" — a wait that never
-    clears. AFTER: refused, no_login, at the read, the yes kept on the envelope."""
-    from tests.test_campaign_phase3a import _open, _opened, _world
+async def test_train_f1_no_login_refuses_open_campaign_on_slurm_with_a_master_open(slurm, tmp_path, monkeypatch):
+    """The read rides the open master and stands, but nothing of a campaign can be written without a login: refused,
+    no_login, at the read, the yes kept on the envelope — never "call again", a wait that would not clear."""
+    from tests.support import node_block
+    from tests.test_campaign_phase3a import _open, _opened
 
-    w = _world(tmp_path)
+    node_block.quick(monkeypatch, tmp_path)   # a campaign's blocks are node jobs: a sign-in to the exchange
+    w = slurm
     await _opened(w.app)                                                # an envelope open, read once
     ssh = _UsersSsh(w.sched, tmp_path, open_=True)
     w.app.facility.over_open_master = ssh

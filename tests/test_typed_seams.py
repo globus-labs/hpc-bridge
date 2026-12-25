@@ -28,14 +28,13 @@ from hpc_bridge.sched_adapter import PBS, SLURM, adapter_for, of, scheduler_name
 SRC = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge"
 SEAM = SRC / "facility" / "base.py"
 
-# The `== "pbs"` / `== "slurm"` comparisons this stage left, by module: the Parsl stack Stage 11 deletes (its compute
-# templates in facility/remote.py, the pilot and release queries in scheduler_ops.py), discovery's parse of what a
+# The `== "pbs"` / `== "slurm"` comparisons still there, by module: a profile's own defaults, which only one scheduler
+# has (facility/remote.py: PBS's cpus_per_node and select_options, Slurm's exclusive), discovery's parse of what a
 # login node printed, the PBS directive grammar (uep_template._directive_problem), PBS's queue-placed sizing rule
 # (resources.effective), and the uploaded node program, which cannot import hpc_bridge (counterpart.py). A new branch
 # on the raw name goes through the adapter (sched_adapter) instead: lower a count here when one goes, never raise it.
 SCHEDULER_COMPARES = {
-    "facility/remote.py": 7,
-    "scheduler_ops.py": 5,
+    "facility/remote.py": 3,
     "discovery.py": 3,
     "uep_template.py": 1,
     "resources.py": 1,
@@ -115,13 +114,13 @@ def test_capabilities_follow_the_route():
     personal, facility = capabilities_of(SimpleNamespace()), capabilities_of(SimpleNamespace(supported_shapes=("compute",)))
     assert personal.route == "personal" and personal.personal_route and not personal.facility_endpoint
     assert personal.shapes == ("login", "compute")
-    assert (personal.has_login_channel, personal.can_cancel_blocks, personal.can_meter_scheduler,
-            personal.supports_direct_jobs, personal.owns_template, personal.teardown_deletes_endpoint,
-            personal.whole_gb_memory) == (True, True, True, True, True, True, False)
+    assert (personal.has_login_channel, personal.can_meter_scheduler, personal.supports_direct_jobs,
+            personal.owns_template, personal.teardown_deletes_endpoint, personal.whole_gb_memory) == (
+        True, True, True, True, True, False)
     assert facility.route == "facility" and facility.facility_endpoint and facility.shapes == ("compute",)
-    assert (facility.has_login_channel, facility.can_cancel_blocks, facility.can_meter_scheduler,
-            facility.supports_direct_jobs, facility.owns_template, facility.teardown_deletes_endpoint,
-            facility.whole_gb_memory) == (False, False, False, False, False, False, True)
+    assert (facility.has_login_channel, facility.can_meter_scheduler, facility.supports_direct_jobs,
+            facility.owns_template, facility.teardown_deletes_endpoint, facility.whole_gb_memory) == (
+        False, False, False, False, False, True)
     with pytest.raises(AttributeError):   # frozen
         personal.route = "facility"  # type: ignore[misc]
     assert FacilityCapabilities.of_route("facility", ("compute",)) == facility
@@ -144,14 +143,12 @@ def test_the_uep_and_ssh_views_default_what_a_facility_leaves_out():
         assert isinstance(uep, UepContract) and isinstance(ssh, SshGateway)
         cfg = {"compute": True}
         assert uep.dispatch_uec(cfg) is cfg and uep.sanitize_uec(cfg) is cfg and not uep.dispatches
-        assert (uep.fresh_ueps, uep.logs_block_requests, uep.takes_resources, uep.block_size, uep.takes_size_key,
-                uep.load_template, uep.adopt_endpoint, dict(uep.key_map), dict(uep.user_opts)) == (
-                    False, False, None, None, None, None, None, {}, {})
-        assert (ssh.target, ssh.login_exec, ssh.teardown, ssh.bootstrap, ssh.worker_init_note, ssh.select_note) == (
-            None, None, None, None, "", "")
+        assert (uep.asks_block_memory, uep.block_size, uep.takes_size_key, uep.load_template, uep.adopt_endpoint,
+                dict(uep.key_map), dict(uep.user_opts)) == (False, None, None, None, None, {}, {})
+        assert (ssh.target, ssh.login_exec, ssh.teardown, ssh.bootstrap, ssh.worker_init_note) == (
+            None, None, None, None, "")
     local = uep_of(LocalFacility(cli=None))
     assert local.keeps_block_warm is not None and local.keeps_block_warm(Profile(mode="interactive")) is True
-    assert uep_of(SimpleNamespace(fresh_ueps="yes")).fresh_ueps is False   # only True is True
 
 
 def test_the_scheduler_adapter_keeps_every_readers_default():

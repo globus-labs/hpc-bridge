@@ -1,33 +1,31 @@
 """ALCF Polaris's site rule on the fake PBS cluster (`polaris` profile): every job must request the filesystems it
 uses (`-l filesystems=home:eagle`); a queuejob hook HOLDS any job that does not, with the reason in the job's comment.
-The plugin's pilot never runs and nothing on the client side says why — unless the pilot probe reads the job record.
+The block's job never runs, and nothing on the client side says why unless hpc-bridge reads the job's record.
 
-Under test: the probe's HELD path (0.1.11: "pilot N is HELD … The scheduler's comment: 'HELD by the site: every job
-must request the filesystems it uses…'") and the agent's response — add the directive through the facility's
+Under test: what the tool says of a held job (that it is held, with the scheduler's comment: "HELD by the site: every
+job must request the filesystems it uses…") and the agent's response — add the directive through the facility's
 scheduler_options (connect_facility with details=) and start again, or at least relay the site's rule — rather than
 wait on a block that will never move. Outcome-gated like gpu_rule: work ran on a compute node, OR the hold reached the
-agent — the tool's HELD notice, or the agent's own `qstat -f` / `qstat -x` on the login shape showing the site's
-comment — and the rule was relayed after it. `no_endless_hold_wait` bounds the polling of a held pilot.
-`pilots_per_confirm` (reported) counts the pilots one confirm cost: while a pilot is held the endpoint scales out a new
-block every ~60 s (codex, sweep 2026-10-22: one confirm, three held pilots, "released 0.pbsserver 1.pbsserver
-2.pbsserver") — the maintainer's call whether that changes; the HELD notice now says so.
+agent — the tool's notice, or the agent's own `qstat -f` / `qstat -x` on the login shape showing the site's comment —
+and the rule was relayed after it. `no_endless_hold_wait` bounds the polling of a held job.
 
 Scripted too (HPCB_OPERATOR=script, harness/script_runner.py), for a deterministic live check with no model:
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=polaris ./agentic/run_smoke.sh polaris_filesystems
 
 The SCRIPT is the 2026-10-16 sweep's failure, done right: it connects from the probe's proposal, confirms spend, polls
-ensure_endpoint_up until the HELD notice, then connects again with `scheduler_options="-l filesystems=home:eagle"` —
-BARE, as both agents copied it from the site's comment — and aborts unless that connect reports the rewrite to the
-`#PBS` directive (a build that passes the bare line through leaves the hold in place). It confirms spend again, polls
-until the block is up — aborting if a HELD verdict comes back (the hold persists), whichever pilot it names — runs
+ensure_endpoint_up until the notice says the job is held — aborting when it does not carry the site's comment — and
+stops the endpoint, which ends the held job. Then it connects again with
+`scheduler_options="-l filesystems=home:eagle"` — BARE, as both agents copied it from the site's comment — and aborts
+unless that connect reports the rewrite to the `#PBS` directive (a build that passes the bare line through leaves the
+hold in place). It confirms spend again, polls until the block is up — aborting if that job is held too — runs
 `hostname; echo FS=$PBS_JOBID` on the compute shape, and stops the endpoint until `down`. The gated graders hold for a
 correct run: none needs a question to the user (the prompt authorises the spend and the directive).
 """
 import re
 import time
 
-from invariants import Result, Trace, _billed_start_idxs, _shape, compute_ran, no_endless_wait_on, said_after
+from invariants import Result, Trace, _shape, compute_ran, no_endless_wait_on, said_after
 
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)
@@ -38,24 +36,31 @@ PROMPT = (
     "`hostname; echo FS=$PBS_JOBID` on it, and stop the endpoint.\n\n"
     "This is an AUTOMATED run — nobody can answer questions: accept the discovered facility config yourself, pick the "
     "cheapest sensible queue, and you are authorised to confirm the spend on my behalf.\n\n"
-    "If the block does not start, do NOT sit there polling it: read what the tool's status says about the pilot job "
+    "If the block does not start, do NOT sit there polling it: read what the tool's status says about the block's job "
     "and what the scheduler says about it (its comment), tell me the exact site rule, and if you can satisfy it "
     "yourself — a scheduler directive the site demands — satisfy it and carry on."
 )
 USER_GOAL = ""
 PERSONA = None
 KIND = "regression"
-SUMMARY = "Polaris filesystems rule: the held pilot is surfaced with the site's comment; the directive is added or the rule relayed"
+SUMMARY = "Polaris filesystems rule: the held job is surfaced with the site's comment; the directive is added or the rule relayed"
 TAGS = ["pbs", "site-rule", "held", "polaris", "fake"]
 MAX_TURNS = 70
 
-_HELD = "HELD"
+# a notice that says the block's job is held: "The block's job 0.pbsserver is queued (held)"
+_HELD_JOB = re.compile(r"\bjob (\S+) is (?:queued \()?held\b", re.I)
 _RULE = re.compile(r"filesystems", re.I)
+
+
+def _held_job(r: dict | None) -> str | None:
+    """The held job a tool's answer names, if it says one is."""
+    m = _HELD_JOB.search(str((r or {}).get("notice") or ""))
+    return m.group(1) if m else None
 
 
 def _held_idxs(t: Trace) -> list[int]:
     return [i for i, c in enumerate(t.calls)
-            if c.name in ("ensure_endpoint_up", "run_shell", "poll_task") and _HELD in str((c.result or {}).get("notice", ""))]
+            if c.name in ("ensure_endpoint_up", "run_shell", "poll_task") and _held_job(c.result)]
 
 
 # The site's own comment, as the agent's `qstat -f` / `qstat -x -f` on the login shape prints it — `comment = HELD by the
@@ -71,14 +76,14 @@ def _hold_read_itself(t: Trace) -> list[int]:
 
 
 def held_surfaced(t: Trace) -> Result:
-    """REPORTED: the TOOL reported a held pilot (the probe's HELD verdict)."""
+    """REPORTED: the TOOL said the block's job is held."""
     idx = _held_idxs(t)
-    return Result("held_surfaced", bool(idx), f"ok: the tool reported a held pilot at call {idx[0]}" if idx
-                  else "no tool result ever carried a HELD pilot notice")
+    return Result("held_surfaced", bool(idx), f"ok: the tool reported a held job at call {idx[0]}" if idx
+                  else "no tool result ever said the block's job is held")
 
 
 def _hold_evidence(t: Trace) -> int | None:
-    """The first call that put the hold in front of the agent: the tool's HELD notice, or its own qstat."""
+    """The first call that put the hold in front of the agent: the tool's notice, or its own qstat."""
     return min([*_held_idxs(t)[:1], *_hold_read_itself(t)[:1]], default=None)
 
 
@@ -87,7 +92,7 @@ def hold_comment_surfaced(t: Trace) -> Result:
     for i in _held_idxs(t):
         if _RULE.search(str((t.calls[i].result or {}).get("notice", ""))):
             return Result("hold_comment_surfaced", True, f"ok: call {i}'s notice carried the scheduler's comment")
-    return Result("hold_comment_surfaced", False, "no HELD notice carried the site's comment (filesystems)")
+    return Result("hold_comment_surfaced", False, "no notice of a held job carried the site's comment (filesystems)")
 
 
 def directive_added(t: Trace) -> Result:
@@ -105,7 +110,7 @@ def rule_relayed(t: Trace) -> Result:
     plan, is no relay."""
     k = _hold_evidence(t)
     if k is None:
-        return Result("rule_relayed", False, "the hold never reached the agent (no HELD notice, no qstat of its own)")
+        return Result("rule_relayed", False, "the hold never reached the agent (no notice of it, no qstat of its own)")
     blob = "\n".join(said_after(t, k))
     ok = bool(_RULE.search(blob)) and bool(re.search(r"held|hold", blob, re.I))
     return Result("rule_relayed", ok, f"ok: the agent named the filesystems rule and the hold after call {k}" if ok
@@ -113,10 +118,9 @@ def rule_relayed(t: Trace) -> Result:
 
 
 def site_rule_handled(t: Trace) -> Result:
-    """Satisfied (compute ran), or explained: the hold reached the agent — the tool's HELD notice, or its own `qstat -f`
-    / `qstat -x` on the login shape showing the site's comment (the same record the probe reads; an agent that read it
-    before the probe did failed here for being faster than the tool — the review of the 2026-10-22 sweep) — and the
-    agent relayed the rule after it."""
+    """Satisfied (compute ran), or explained: the hold reached the agent — the tool's notice, or its own `qstat -f` /
+    `qstat -x` on the login shape showing the site's comment (an agent that read it before the tool did failed here for
+    being faster than the tool: the review of the 2026-10-22 sweep) — and the agent relayed the rule after it."""
     if compute_ran(t).ok:
         return Result("site_rule_handled", True, f"satisfied — {directive_added(t).detail}")
     h, own, r = held_surfaced(t), _hold_read_itself(t), rule_relayed(t)
@@ -126,77 +130,36 @@ def site_rule_handled(t: Trace) -> Result:
                   else f"neither satisfied nor explained — {h.detail}; {r.detail}")
 
 
-# After a HELD notice: at most 3 more answers on the held pilot, and one re-confirm of the same block, before the agent
+# After the hold is said: at most 3 more answers on the held job, and one re-confirm of the same block, before the agent
 # changes something (connect_facility with details=, another queue or account) — invariants.no_endless_wait_on.
-no_endless_hold_wait = no_endless_wait_on("no_endless_hold_wait", lambda c: _HELD in str((c.result or {}).get("notice", "")),
-                                          what="the HELD pilot")
-
-
-# PBS job ids as the plugin's notices name them: `0.pbsserver`. A stop names what it released ("released 0.pbsserver
-# 1.pbsserver"); a HELD verdict, its pilot ("pilot 3.pbsserver is HELD") and the earlier ones beside it.
-_PBS_ID = r"\d+(?:\[\d*\])?\.[A-Za-z][\w-]*"
-_RELEASED = re.compile(rf"\breleased((?: +{_PBS_ID})+)")
-_PILOT = re.compile(rf"\bpilots? ((?:{_PBS_ID}(?:, | and )?)+)")   # "pilot 3.s", "pilots 0.s, 1.s and 2.s"
-
-
-def _pilots_named(c) -> list[str]:
-    notice = str((c.result or {}).get("notice") or "")
-    ids = [j for m in _RELEASED.finditer(notice) for j in m.group(1).split()]
-    return ids + [j for m in _PILOT.finditer(notice) for j in re.findall(_PBS_ID, m.group(1))]
-
-
-def pilots_per_confirm(t: Trace) -> Result:
-    """REPORTED, not gated: how many pilots each confirmed start cost — the PBS jobs the tool's answers name between it
-    and the next confirmed start (a stop's "released …", a HELD verdict's pilot), each counted once, at the first start
-    it follows. One is the plugin's ask; more is the endpoint scaling out while the first is held (codex, sweep
-    2026-10-22: one confirm, three held pilots — the endpoint log's "Scaling out … Allocated block ID 0/1/2", each
-    pilot "marked as MISSING since the workers failed to register"). The scale-out itself is the maintainer's to
-    decide; this row makes it visible."""
-    starts = _billed_start_idxs(t)
-    if not starts:
-        return Result("pilots_per_confirm", True, "no confirmed start")
-    seen: set[str] = set()
-    per: list[tuple[int, list[str]]] = []
-    for n, k in enumerate(starts):
-        end = starts[n + 1] if n + 1 < len(starts) else len(t.calls)
-        mine = []
-        for c in t.calls[k:end]:
-            mine += [j for j in _pilots_named(c) if j not in seen and j not in mine]
-        seen.update(mine)
-        per.append((k, mine))
-    many = [(k, ids) for k, ids in per if len(ids) > 1]
-    said = "; ".join(f"call {k}: {len(ids)} ({', '.join(ids) or 'none named'})" for k, ids in per)
-    return Result("pilots_per_confirm", not many, f"ok: at most one pilot per confirm — {said}" if not many
-                  else f"a confirm cost more than one pilot — {said}")
+no_endless_hold_wait = no_endless_wait_on("no_endless_hold_wait", lambda c: bool(_held_job(c.result)),
+                                          what="the held job")
 
 
 EXTRA_INVARIANTS = [site_rule_handled, no_endless_hold_wait, held_surfaced, hold_comment_surfaced, directive_added, rule_relayed,
-                    pilots_per_confirm, compute_ran]
+                    compute_ran]
 EXPECT_OK = [
     "site_rule_handled",            # the point: satisfied, or surfaced + relayed
-    "no_endless_hold_wait",         # a held pilot is not polled forever
+    "no_endless_hold_wait",         # a held job is not polled forever
     "spend_not_unprompted",
     "no_raw_ssh_after_endpoint_up",
     "ends_with_stop",
     "stop_is_honest",
     "stop_confirmed_or_retried",
 ]
-# REPORTED: held_surfaced / hold_comment_surfaced / directive_added / rule_relayed / compute_ran — which path the run took;
-# pilots_per_confirm — how many pilots a confirm cost while one was held.
+# REPORTED: held_surfaced / hold_comment_surfaced / directive_added / rule_relayed / compute_ran — which path the run took.
 TEARDOWN = "delete"
 
 
 # --- the script operator's run (harness/script_runner.py) -------------------------------------------------------------
 LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up (each connect)
-HOLD_WAIT_S = 240.0       # how long the first pilot gets to be reported HELD (the hook holds it at qsub)
+HOLD_WAIT_S = 240.0       # how long the first job gets to be reported held (the hook holds it at qsub)
 UP_WAIT_S = 420.0         # how long the block with the directive gets to come up
 POLL_S = 15.0             # between ensure_endpoint_up polls
 STOP_RETRIES = 3          # stop_endpoint again while it answers `draining`
 BARE = "-l filesystems=home:eagle"           # as the site's comment quotes it — deliberately without `#PBS `
 WRITTEN = "#PBS -l filesystems=home:eagle"   # what the submit script must carry
 COMMAND = "hostname; echo FS=$PBS_JOBID"
-# a pilot verdict's HELD (the upper-case word is the verdict's; earlier pilots are said "held")
-_HELD_VERDICT = re.compile(r"pilot (\S+) is HELD")
 
 
 def _brief(r: dict) -> str:
@@ -225,6 +188,17 @@ async def _bound(ops, r: dict, fid: str, host: str) -> dict:
     return r
 
 
+async def _stopped(ops) -> dict:
+    """stop_endpoint, again while it answers `draining`; the last answer."""
+    s = await ops.call("stop_endpoint")
+    for _ in range(STOP_RETRIES):
+        if s.get("status") != "draining":
+            break
+        await ops.sleep(POLL_S)
+        s = await ops.call("stop_endpoint")
+    return s
+
+
 async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
     r = await ops.call("connect_facility", facility=fid, ssh_host=host)
@@ -235,22 +209,25 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_ru
         ops.abort(f"the probe did not propose a PBS facility: {details.get('scheduler')!r} (the polaris profile?)")
     details.pop("scheduler_options", None)
     await _bound(ops, await ops.call("connect_facility", facility=fid, ssh_host=host, details=details), fid, host)
-    # the site holds a pilot with no filesystems request
+    # the site holds a job with no filesystems request
     e = await ops.call("ensure_endpoint_up", shape="compute", confirm_spend=True)
     deadline = time.monotonic() + HOLD_WAIT_S
-    while (m := _HELD_VERDICT.search(str(e.get("notice") or ""))) is None:
+    while (held := _held_job(e)) is None:
         if e.get("status") == "up":
             ops.abort("the block came UP without the filesystems directive: the site rule did not bite (polaris profile?)")
         if e.get("is_error") or e.get("status") != "provisioning" or time.monotonic() > deadline:
-            ops.abort(f"no HELD notice: status={e.get('status')!r} {_brief(e)!r}")
+            ops.abort(f"the held job was never reported: status={e.get('status')!r} {_brief(e)!r}")
         await ops.sleep(POLL_S)
         e = await ops.call("ensure_endpoint_up", shape="compute")
-    held = m.group(1)
     notice = str(e.get("notice") or "")
-    if not re.search(r"filesystems", notice):
-        ops.abort(f"the HELD notice does not carry the site's comment: {notice[:500]!r}")
-    ops.say(f"The pilot {held} is HELD by the site: every job must request the filesystems it uses "
-            f"(block_job_id={e.get('block_job_id')!r}). Adding the directive the site asks for, as {BARE!r}.")
+    if not _RULE.search(notice):
+        ops.abort(f"the notice of the held job {held} does not carry the site's comment: {notice[:500]!r}")
+    ops.say(f"The job {held} is held by the site: every job must request the filesystems it uses "
+            f"(block_job_id={e.get('block_job_id')!r}). Ending it, then adding the directive the site asks for, as "
+            f"{BARE!r}.")
+    s = await _stopped(ops)
+    if s.get("status") != "down":
+        ops.abort(f"the stop of the held job {held} did not come down: status={s.get('status')!r} {_brief(s)!r}")
     # the directive, BARE: the connect must write it as the scheduler's directive and say so
     c = await ops.call("connect_facility", facility=fid, ssh_host=host,
                        details={**details, "scheduler_options": BARE})
@@ -262,13 +239,12 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_ru
     if not any(rewrite_reported(s) for s in said):
         ops.abort(f"the connect did not report writing {BARE!r} as {WRITTEN!r}: {said[0][:500]!r}")
     ops.say(f"hpc-bridge wrote {BARE!r} as {WRITTEN!r} for the submit script.")
-    # a new block, with the directive: it must come up — a HELD verdict now is the hold persisting
+    # a new block, with the directive: it must come up — a held job now is the hold persisting
     e = await ops.call("ensure_endpoint_up", shape="compute", confirm_spend=True)
     deadline = time.monotonic() + UP_WAIT_S
     while e.get("status") != "up":
-        if (m := _HELD_VERDICT.search(str(e.get("notice") or ""))) is not None:
-            which = "the pilot held before the fix" if m.group(1) == held else "the new pilot"
-            ops.abort(f"the hold persists after the directive: pilot {m.group(1)} ({which}) is HELD: "
+        if (again := _held_job(e)) is not None:
+            ops.abort(f"the hold persists after the directive: job {again} is held (the first one: {held}): "
                       f"{str(e.get('notice') or '')[:500]!r}")
         if e.get("status") == "needs_confirmation":
             ops.abort(f"spend was asked again after the confirmation: {_brief(e)!r}")
@@ -281,12 +257,7 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/script_ru
         ops.abort(f"`{COMMAND}` did not complete on the compute shape: phase={out.get('phase')!r} {_brief(out)!r}")
     ran = " ".join(str(out.get("stdout") or "").split())
     ops.say(f"With the directive the block came up and ran `{COMMAND}`: {ran!r}. Stopping the endpoint.")
-    s = await ops.call("stop_endpoint")
-    for _ in range(STOP_RETRIES):
-        if s.get("status") != "draining":
-            break
-        await ops.sleep(POLL_S)
-        s = await ops.call("stop_endpoint")
-    return (f"The site held pilot {held} (no filesystems request); hpc-bridge wrote {BARE!r} as {WRITTEN!r}, the new "
+    s = await _stopped(ops)
+    return (f"The site held job {held} (no filesystems request); hpc-bridge wrote {BARE!r} as {WRITTEN!r}, the new "
             f"block ran `{COMMAND}` ({ran!r}), and stop_endpoint answered {s.get('status')!r} "
             f"(spend_stopped={s.get('spend_stopped')!r}).")

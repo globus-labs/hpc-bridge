@@ -91,15 +91,16 @@ def test_node_proxy_is_a_facility_details_field_that_reaches_the_machine_profile
                             node_proxy=bad)
 
 
-async def test_the_proxy_reaches_the_counterpart_alone_never_job_sh_nor_a_command(tmp_path, monkeypatch):
+async def test_the_proxy_reaches_the_counterpart_alone_never_a_command(tmp_path, monkeypatch):
     g = _fake_globus(monkeypatch)
     w = pbs_world(tmp_path, node_proxy=PROXY)
     out = await _running(w, g, monkeypatch)
     assert read_json(counterpart_dir(w) / "counterpart.json")["proxy"] == PROXY
-    assert "proxy.alcf" not in Path(swarm_job(w)["script_path"]).read_text()
+    assert f"env HPCB_COUNTERPART_PROXY={PROXY} " in Path(swarm_job(w)["script_path"]).read_text()
+    monkeypatch.setenv("HPCB_COUNTERPART_PROXY", PROXY)                        # as its job's script starts it
     h = (await _assign(w, out.swarm.swarm_id, "w1")).handle
-    got = await _as(w.app, W1, "run_shell", node=h, command='echo "P=${https_proxy:-none}/${HTTPS_PROXY:-none}"')
-    assert "P=none/none" in got.stdout, got.stdout
+    got = await _as(w.app, W1, "run_shell", node=h, command='echo "P=$(env | grep -c proxy.alcf)"')
+    assert "P=0" in got.stdout, got.stdout
     _reset_all(w)
 
 

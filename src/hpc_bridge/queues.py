@@ -10,10 +10,10 @@ the agent proposes, the user decides — hpc-bridge never switches a block's que
   say it in one line where the block is not on it: its limits and its rate against the block's queue (`quick_start`).
   The rate is never understated: an interactive lane can cost more.
 - The estimated start. Before a Slurm block is submitted, `sbatch --test-only` with exactly the block's directives
-  (`test_only_cmd`; it submits nothing); while a pilot or job is queued, the scheduler's planned start (`squeue --start`
-  on Slurm, `estimated.start_time` in `qstat -f` on PBS). Always said as an estimate; one the scheduler does not give
-  (N/A, Unknown, unparsable) is never made up. The reads are free and read-only, ride the login shape only while it is
-  up and idle (no SSH, never on a route without one, never provisioning anything), are capped in time
+  (`test_only_script`; it submits nothing); while a block or job is queued, the scheduler's planned start (`squeue
+  --start` on Slurm, `estimated.start_time` in `qstat -f` on PBS). Always said as an estimate; one the scheduler does
+  not give (N/A, Unknown, unparsable) is never made up. The reads are free and read-only, ride the login shape only
+  while it is up and idle (no SSH, never on a route without one, never provisioning anything), are capped in time
   (`ESTIMATE_TIMEOUT_S`) and never fail the answer they would join.
 
 The quick-start half is pure; the estimate half reads through an injected login runner that never provisions
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, assert_never
 
 from . import resources
-from .models import NAME, PartitionShape
+from .models import PartitionShape
 from .sched_adapter import adapter_for
 
 # ---- the quick-start queue ------------------------------------------------------------------------------------------
@@ -146,44 +146,24 @@ class Estimate:
     offset_s: int | None
 
 
-def test_only_script(wire: Mapping[str, Any]) -> list[str] | None:
-    """The block's submit script as parsl's SlurmProvider writes it for `wire` — the config hpc-bridge's own Slurm
-    template renders (facility/remote.py `dispatch_uec`): its nodes, time in minutes and one task per node, then the
-    facility's scheduler_options, `--exclusive` unless the config says false (parsl's default is true), the partition,
-    the account, the memory and the CPUs per task — with a job name, no output files and `true` for a body. What
-    `sbatch --test-only` weighs; None where the walltime does not read."""
-    from .config import _parse_hhmmss
+def test_only_script(app: Any, uec: Mapping[str, Any]) -> list[str] | None:
+    """What `sbatch --test-only` weighs for the compute config `uec`: the directives of the very job hpc-bridge would
+    submit for it (`sched_jobs.job_header`), with no output files and `true` for a body. Not its `--deadline`, which is
+    said only as the job is written. None where the walltime does not read."""
+    from . import counterpart_driver, sched_jobs, terms
 
-    minutes = _parse_hhmmss(wire.get("walltime")) // 60   # parsl's wtime_to_minutes: whole minutes, rounded down
-    nodes = wire.get("nodes_per_block")
-    nodes = nodes if isinstance(nodes, int) and not isinstance(nodes, bool) and nodes > 0 else 1
-    if minutes < 1:
+    wall = terms.block_wall_s(uec, terms.block_size(app, uec)[0], uec.keys())
+    if wall < 60:   # under Slurm's minute, or not read (0): no walltime to weigh
         return None
-    lines = ["#!/bin/bash", "#SBATCH --job-name=hpcb-start-estimate", "#SBATCH --output=/dev/null",
-             "#SBATCH --error=/dev/null", f"#SBATCH --nodes={nodes}", f"#SBATCH --time={minutes}",
-             "#SBATCH --ntasks-per-node=1"]
-    opts = wire.get("scheduler_options")
-    if isinstance(opts, str):
-        lines += [ln.strip() for ln in opts.split("\n") if ln.strip()]
-    if wire.get("exclusive", True) is not False:
-        lines.append("#SBATCH --exclusive")
-    for key in ("partition", "account"):
-        value = wire.get(key)
-        if isinstance(value, str) and NAME.fullmatch(value):
-            lines.append(f"#SBATCH --{key}={value}")
-    for key, line in (("mem_per_node", "#SBATCH --mem={}g"), ("cores_per_node", "#SBATCH --cpus-per-task={}")):
-        value = wire.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            lines.append(line.format(value))
-    return lines + ["true"]
+    spec = counterpart_driver._spec(app, uec, {"walltime_s": wall, "worst_case": 0.0})
+    head = [ln for ln in sched_jobs.job_header(app, job_id="start-estimate", spec=spec)
+            if sched_jobs.DEADLINE_MARK not in ln]
+    return [*head, "#SBATCH --output=/dev/null", "#SBATCH --error=/dev/null", "true"]
 
 
-def test_only_cmd(wire: Mapping[str, Any]) -> str | None:
-    """`sbatch --test-only` on the block's own script (`test_only_script`, fed on stdin, each line quoted): it checks
-    the request and says when the job would start, and submits nothing. Times as epoch seconds (SLURM_TIME_FORMAT)."""
-    lines = test_only_script(wire)
-    if lines is None:
-        return None
+def test_only_cmd(lines: Iterable[str]) -> str:
+    """`sbatch --test-only` on a script (`test_only_script`, fed on stdin, each line quoted): it checks the request and
+    says when the job would start, and submits nothing. Times as epoch seconds (SLURM_TIME_FORMAT)."""
     script = " ".join(shlex.quote(ln) for ln in lines)
     return (_PREFIX + f"o=$(printf '%s\\n' {script} | SLURM_TIME_FORMAT=%s $T sbatch --test-only 2>&1); {_NOW}; "
             "printf '%s\\n' \"$o\" | sed -n 's/.* to start at \\([^ ]*\\).*/HPCB_START \\1/p' | head -n 1")
@@ -296,18 +276,18 @@ def _reachable(app: Any) -> bool:
 
 async def before_submit(app: Any, uec: Mapping[str, Any], run_login: LoginRunner) -> str:
     """The terms' sentence for a block not yet submitted: Slurm's `sbatch --test-only` estimate for exactly the block
-    `uec` (a compute config) would submit, through hpc-bridge's own template (`dispatch_uec`), or "" — not Slurm, no
-    login shell, no estimate. PBS has no test submission."""
-    from .context import facility_uep, sched_of
+    `uec` (a compute config) would submit as a job of hpc-bridge's own, or "" — not Slurm, no login shell, no estimate.
+    PBS has no test submission."""
+    from . import counterpart_driver
+    from .context import sched_of
 
-    uep = facility_uep(app)
-    if not (_reachable(app) and sched_of(app).tests_a_submit and uep.dispatches and uec.get("compute")):
+    if not (_reachable(app) and counterpart_driver.serves(app) and sched_of(app).tests_a_submit and uec.get("compute")):
         return ""
     try:
-        cmd = test_only_cmd(uep.dispatch_uec(dict(uec)))
-    except Exception:  # noqa: BLE001 - a config that cannot be read as the wire: no estimate, never a failed answer
+        lines = test_only_script(app, uec)
+    except Exception:  # noqa: BLE001 - a config no job could be written from: no estimate, never a failed answer
         return ""
-    est = await _read(run_login, cmd, queued=False) if cmd else None
+    est = await _read(run_login, test_only_cmd(lines), queued=False) if lines else None
     if est is None:
         return ""
     return (f"Slurm estimates a block on these terms would start {when_words(est)} — its answer to sbatch "
@@ -315,7 +295,7 @@ async def before_submit(app: Any, uec: Mapping[str, Any], run_login: LoginRunner
 
 
 async def while_queued(app: Any, job: str, run_login: LoginRunner, *, what: str = "it", array: bool = False) -> str:
-    """The sentence for a queued job (`what` names it: a block's pilot, a Job): the scheduler's planned start, or "" —
+    """The sentence for a queued job (`what` names it: a block's, a Job): the scheduler's planned start, or "" —
     no login shell, an id that is not one job's, no plan given. `array`: a Jobs-mode array, its base id recorded — on
     Slurm the plan read is its first pending task's, and said so; on PBS none is read."""
     from .context import scheduler_of

@@ -48,6 +48,8 @@ function fromPayload() {
                seenBy: x.seenBy || "", sampledPastBound: !!x.sampledPastBound, sampledNeverRead: !!x.sampledNeverRead,
                // a swarm's job: its id, queue, the nodes it asked, and each node's host, worker and state (else null)
                swarm: x.swarm || null,
+               // a block or campaign whose nodes their own node program samples: why one has no sample ("": a steward's)
+               unheard: x.unheard || "",
                // what the spend meter holds for it against its envelope's cap (ledger.job_hold; `held` is nodes held)
                capHeld: Number.isFinite(x.held) ? x.held : null,
                // what it has billed so far, the figure its envelope's `spent` counts, and where it comes from

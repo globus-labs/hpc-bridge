@@ -36,6 +36,7 @@ from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from tests.support import node_block
 from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE, DELTA_SCHEMA, DELTA_TEMPLATE, SEEDS, _session
 from tests.test_resource_requests import _Sized
 from tests.test_spend_terms import _runners
@@ -46,6 +47,12 @@ if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, 
 
 DELTA_ACCOUNT = "abcd-delta-gpu"
 ANVIL_ACCOUNT = "abc123456"
+
+
+@pytest.fixture(autouse=True)
+def _signed_in(monkeypatch, tmp_path):
+    """The block of an SSH route is a node job: its terms are stated to a user who has signed in to the exchange."""
+    node_block.quick(monkeypatch, tmp_path)
 
 
 # The new model and check, imported where a test needs them, so the behaviour tests run (red) on a tree without them.
@@ -95,7 +102,6 @@ def _ssh_app(eid: str, account: str) -> AppCtx:
     SlurmFacility's config, its wire, and the registry's partitions and allocation units."""
     entry = _entry(eid).route("personal")
     real = SlurmFacility(profile_from_catalog_entry(entry, user="u", account=account), cli=None)
-    real.takes_resources = True
     app = AppCtx(facility=_Sized(real), profile=Profile())
     _runners(app)
     return app
@@ -664,7 +670,7 @@ def test_a_job_s_a_campaign_s_and_a_swarm_s_terms_say_their_worst_case_in_the_al
     (GPU-hours on a GPU partition, core-hours on `cpu`: billing ÷ 1000, rounded up to the cent, the billing in the
     basis), as a block's terms already did. Words only: the envelope still counts `worst_case` in billing units. Red on
     6e32375 (no such fields: only billing units)."""
-    from hpc_bridge import parsl_pool, pool_backend, sched_jobs, swarm
+    from hpc_bridge import counterpart_pool, pool_backend, sched_jobs, swarm
     from hpc_bridge.terms import cost_words
 
     app = _ssh_app("delta", DELTA_ACCOUNT)
@@ -678,7 +684,7 @@ def test_a_job_s_a_campaign_s_and_a_swarm_s_terms_say_their_worst_case_in_the_al
     assert (cpu.worst_case, cpu.max_charge, cpu.charge_unit) == (4200.0, 4.2, "core-hours"), cpu
     spec = pool_backend.PoolSpec(max_blocks=1, walltime="00:30:00", walltime_s=1800.0, task_walltime_s=60.0,
                          drain_period_s=60, account=DELTA_ACCOUNT, partition="gpuA100x4")
-    camp = parsl_pool.ParslPool().plan(app, spec, time.time() + 3600, None).terms
+    camp = counterpart_pool.CounterpartPoolBackend().plan(app, spec, time.time() + 3600, None).terms
     assert camp.unit == "billing units" and camp.charge_unit == "GPU-hours", camp
     assert camp.max_charge == math.ceil(camp.worst_case / 1000 * 100 - 1e-9) / 100, camp
     assert (camp.charge_basis or "").startswith(camp.basis), camp.charge_basis
@@ -694,9 +700,8 @@ def test_the_cost_line_is_empty_where_there_is_no_billing_to_convert_and_a_listi
     billing units, or its allocation listing's unit (Anvil's SU) on the same figure. Red on 6e32375 (no such fields)."""
     from hpc_bridge import sched_jobs
     from hpc_bridge.terms import cost_words
-    from tests.test_issues_373_379_387 import _polaris_personal
 
-    pa = _polaris_personal()
+    pa = _ssh_app("polaris", "MyProject")
     spec = sched_jobs.spec_of(pa, command="true", session_id="default", account="MyProject", partition="preemptable",
                               nodes=1, cores=None, memory_gb=None, gpus=None, whole_node=True, walltime="01:00:00",
                               array=None, depends_on=None)

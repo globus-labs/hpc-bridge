@@ -87,4 +87,4 @@ def test_the_cell_is_scripted_fake_only_and_gates_its_graders():
     assert lb.OPERATORS == ("script",) and lb.TARGETS == ("fake",) and lb.TEARDOWN == "delete"
     assert lb.REQUIRES == {"login_nodes": 2, "mfa": "none"}
     assert {f.__name__ for f in lb.EXTRA_INVARIANTS} <= set(lb.EXPECT_OK)
-    assert lb.EXTRA_ENV == {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "1"}
+    assert lb.EXTRA_ENV == {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "0.2"}

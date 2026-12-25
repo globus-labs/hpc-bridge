@@ -1,4 +1,7 @@
-"""Provision a Globus Compute endpoint on a remote Slurm login node over SSH.
+"""Provision a Globus Compute endpoint on a remote login node over SSH.
+
+The endpoint serves the login shape and nothing else (`_LOGIN_TEMPLATE`): compute here runs as scheduler jobs of
+hpc-bridge's own (counterpart_driver), which it submits through that login shape.
 
 The facility-agnostic runtime (dispatch / session shell / cost) is unchanged;
 everything machine-specific lives in a `MachineProfile` (data), so new HPC
@@ -36,6 +39,7 @@ from .. import footprint as _footprint
 from ..credentials import build_minimal_storage_db
 from ..models import AllocationUnits, LoginFootprint, PartitionShape
 from ..profile import Profile
+from ..shapes import LOGIN_WORKERS
 from ..state import EndpointRecord, LoginNodeStore
 
 if TYPE_CHECKING:
@@ -261,9 +265,9 @@ class SshTarget:
         return " ".join(shlex.quote(o) for o in self.preauth_argv(command))
 
 
-# Teardown SSH ops (gce stop, squeue, scancel) hit a possibly-loaded login node with *fresh*
-# connections; bound them tighter than the 120s default so stop_endpoint releases the allocation
-# promptly instead of dragging on a slow sshd.
+# Teardown SSH ops (gce stop, list, delete) hit a possibly-loaded login node with *fresh*
+# connections; bound them tighter than the 120s default so a teardown answers promptly instead
+# of dragging on a slow sshd.
 _TEARDOWN_SSH_S = 30.0
 # Bootstrap steps run `env_setup` first, and on a FIRST connect that is the toolchain install (uv + the
 # endpoint stack into the user's home — several minutes on a slow home filesystem: Expanse took >120 s and
@@ -618,14 +622,16 @@ class MachineProfile:
     interface: str          # address_by_interface ifname for the worker (e.g. ib0)
     partition: str
     account: str
-    worker_init: str        # replays env_setup on the compute worker (parsl writes it into sbatch)
+    worker_init: str        # env_setup, as a job of hpc-bridge's own runs it on its nodes (`block_setup`)
     # Human-readable label shown in the Globus web UI / `gce list` (distinct from the
     # endpoint_name used for registration). Defaults to endpoint_name when unset.
     display_name: str | None = None
     walltime: str = "00:30:00"
-    max_workers_per_node: int = 2     # parsl workers per node (the engine's slots)
-    nodes_per_block: int = 1          # nodes requested per scheduler block
-    max_blocks: int = 1               # ceiling on concurrent scheduler blocks Parsl may hold
+    # not a block's workers here (sizing.block_workers), nor the login shape's (shapes): what a batch counts on until it
+    # has seen its block (block_terms.workers_of)
+    max_workers_per_node: int = 2
+    nodes_per_block: int = 1          # nodes a block asks for
+    max_blocks: int = 1               # nothing on this route: a block is one job
     available_accelerators: int | list[str] | None = None  # GPU count or device IDs
     amqp_port: int = 443    # facilities firewall the default AMQPS 5671; 443 is allowed
     scheduler_options: str | None = None
@@ -635,15 +641,14 @@ class MachineProfile:
     # unknown (try). `none`: no steward is placed (hpc_bridge.stewards)
     node_exchange: str | None = None
     scratch_root: str | None = None  # session-shell root on the shared filesystem
-    scheduler: Literal["slurm", "pbs"] = "slurm"  # "slurm" | "pbs" — selects the config_template branch
-    cpus_per_node: int | None = None  # PBS: emitted as PBSProProvider.cpus_per_node; Slurm: unused
-    # PBS: PBSProProvider.select_options, the chunk resources parsl appends to its own select=<nodes>:ncpus=<cpus>
+    scheduler: Literal["slurm", "pbs"] = "slurm"  # "slurm" | "pbs" — what its jobs are written for
+    cpus_per_node: int | None = None  # PBS: a whole node's ncpus; Slurm: unused
+    # PBS: the chunk resources a job's select=<nodes>:ncpus=<cpus> carries after them
     # (`ngpus=4`): the node count stays the block's. Validated where it enters (catalog.entry.select_options_problem).
     select_options: str | None = None
-    exclusive: bool | None = None  # Slurm: SlurmProvider.exclusive (None = Parsl's default, True — a whole node)
+    exclusive: bool | None = None  # Slurm: the entry's word on whole nodes (None: the partition's)
     # Slurm: the GPUs a compute block asks per node when nothing asks any (catalog Defaults.gpus_per_node), on a
-    # partition not known to have none (terms.with_default_gpus), sent as gpus= is: hpc-bridge's own
-    # `#SBATCH --gpus-per-node` (resources.slurm_wire). None: no GPU unless asked.
+    # partition not known to have none (terms.with_default_gpus), asked for as gpus= is. None: no GPU unless asked.
     gpus_per_node: int | None = None
     account_required: bool = False  # the entry's: warmth._provision starts no block without an account (False: BYO)
     # What discovery or the registry knows of each partition (models.PartitionShape): per-core or whole-node, the
@@ -779,8 +784,6 @@ def _still_wanted(wanted: Callable[[], bool] | None, what: str, undone: str) -> 
         raise RuntimeError(f"{what}; the endpoint was torn down or replaced meanwhile, so it was not {undone}")
 
 
-_JOBID = re.compile(r"^\d+(_\d+)?$")  # plain or array slurm job id (guards what we scancel)
-_JOBID_PBS = re.compile(r"^\d+(\.\S+)?$")  # PBS: bare or host-qualified (1234567.polaris-pbs-01)
 _TRACEBACK = "Traceback (most recent call last)"
 _FRAME = re.compile(r'File "(?P<path>[^"]+)", line (?P<line>\d+), in (?P<fn>\S+)')
 
@@ -1143,6 +1146,7 @@ class RemoteEndpointCLI:
         base = f"{self.remote_dir}/{name}"
         await self._write_file(f"{base}/config.yaml", manager_yaml)
         await self._write_file(f"{base}/user_config_template.yaml.j2", uep_yaml)
+        await self._write_file(f"{base}/user_config_schema.json", _LOGIN_SCHEMA)   # over the default of `configure`
 
     async def _write_file(self, path: str, content: str) -> None:
         # Double-quote (NOT shlex.quote) so the remote shell expands $HOME; content
@@ -1418,7 +1422,7 @@ class RemoteEndpointCLI:
             return False
         # `stop` returns before the daemon has exited on a slow filesystem (Expanse, live 2026-09-04) and
         # `delete` refuses a running endpoint: wait for it to land, then force — the manager has been told to
-        # stop and its blocks are cancelled by marker regardless.
+        # stop.
         for _ in range(8):
             await _sleep(2.5)
             if await self.status(name) != "running":
@@ -1498,61 +1502,6 @@ class RemoteEndpointCLI:
             return "failed", "the pid files there could not be checked: " + (said_end((err or "").strip()) or "rc=4")
         return ("removed", "") if rc == 0 else ("failed", said_end((err or out or "").strip()) or f"rc={rc}")
 
-    async def cancel_blocks(self, endpoint_id: str, scheduler: str = "slurm") -> list[str]:
-        """Best-effort cancel of THIS endpoint's scheduler blocks; returns the cancelled IDs.
-
-        An ungraceful `stop` (it can die on a psutil traceback) won't scale Parsl's block in,
-        so the compute keeps its allocation until walltime. We find our blocks precisely by
-        their StdOut path, which Parsl writes under the endpoint's UEP dir
-        (`uep.<endpoint_id>.*`) — so we never touch another GlobusComputeEngine endpoint's
-        jobs. Never raises: teardown must not crash on a flaky scheduler query."""
-        marker = f"uep.{endpoint_id}"
-        if scheduler == "pbs":
-            return await self._cancel_blocks_pbs(marker)
-        try:
-            squeue = 'squeue -u "$USER" -h -O "JobID:30,StdOut:1024" 2>/dev/null'
-            rc, out, _err = await ssh_exec(self.target, squeue, login=True, timeout=_TEARDOWN_SSH_S)
-        except Exception:  # noqa: BLE001 - scheduler unreachable -> nothing to cancel
-            return []
-        if rc != 0:
-            return []
-        ids = [
-            line.split()[0]
-            for line in out.splitlines()
-            if marker in line and line.split() and _JOBID.match(line.split()[0])
-        ]
-        if ids:
-            try:
-                await ssh_exec(self.target, "scancel " + " ".join(ids), login=True, timeout=_TEARDOWN_SSH_S)
-            except Exception:  # noqa: BLE001 - best-effort
-                pass
-        return ids
-
-    async def _cancel_blocks_pbs(self, marker: str) -> list[str]:
-        """PBS variant of cancel_blocks: qstat -f -> unwrap continuations -> match marker -> qdel.
-
-        Bare `qstat -f` (NOT `-u $USER`): on PBS Pro the -u filter suppresses full-format output
-        entirely, so `qstat -f -u $USER` returns nothing and the cancel silently no-ops (caught in
-        live Polaris validation). The endpoint-unique `uep.<eid>` marker scopes the match to us."""
-        try:
-            rc, out, _err = await ssh_exec(self.target, "qstat -f 2>/dev/null", login=True, timeout=_TEARDOWN_SSH_S)
-        except Exception:  # noqa: BLE001 - scheduler unreachable -> nothing to cancel
-            return []
-        if rc != 0:
-            return []
-        out = out.replace("\n\t", "")  # qstat -f wraps a long value onto lines that start with a tab
-        ids: list[str] = []
-        for record in out.split("Job Id: ")[1:]:
-            jid = record.split(None, 1)[0] if record.split() else ""
-            if marker in record and _JOBID_PBS.match(jid):
-                ids.append(jid)
-        if ids:
-            try:
-                await ssh_exec(self.target, "qdel " + " ".join(ids), login=True, timeout=_TEARDOWN_SSH_S)
-            except Exception:  # noqa: BLE001 - best-effort
-                pass
-        return ids
-
     async def endpoint_id(self, name: str) -> str:
         rc, out, err = await self._gce("list")
         if rc != 0:
@@ -1595,249 +1544,79 @@ class RemoteEndpointCLI:
         self.target = replace(self.target, host=host, ssh_alias=alias, host_key_alias=trusted)
 
 
-# The COMPUTE user endpoint (both templates) exits once idle (`idle_heartbeats_soft`, Profile.uep_idle_heartbeats;
-# its hard idle limit then applies too), and its config carries `hpcb_block`: a number hpc-bridge changes per block
-# request (warmth._fresh_block). The web service keys a user endpoint on its config, so each block request gets a
-# FRESH user endpoint and every pilot is its first: one cancelled, or dead before it connects, reads MISSING to parsl,
-# which then fails our queued check (bad state) instead of starting another block for it — live 2026-10-16,
-# `queued_check_relaunch`. An endpoint configured before that change has neither line, and is never given fresh user
-# endpoints (`fresh_ueps`): one of its user endpoints would never exit.
-# The number also reaches that user endpoint's OWN log: globus-compute-endpoint 4.18 writes nothing into a user
-# endpoint's directory that names its config (the rendered config goes to the process on stdin and into its log only
-# under `debug: true`; endpoint.json holds only its own id), but it logs its `endpoint_setup` command at its start
-# ("running endpoint_setup command: …"). So the line below — a no-op, `true` with the number as its argument, rendered
-# `| int` so only digits ever reach that shell — names the block request in its log, and a stop can find the user
-# endpoint a check of ours went to (stopping._settle_by_evidence; `logs_block_requests`). A template without it (an
-# endpoint configured before this change) leaves the stop with nothing to match: it stays `draining` there.
-# A block's size (hpc_bridge.resources, 2026-10-24): the Slurm template renders parsl's `cores_per_node` and
-# `mem_per_node` (--cpus-per-task with one task per node, --mem=<GB>g) beside `exclusive`; a block of more than one node
-# takes SimpleLauncher on both templates — ONE worker, in the batch script on the first node, from which the user's
-# `srun -N<n>` / `mpiexec` reach every node as from an salloc shell (SrunLauncher would start a worker pool on every
-# node as a job step that holds their CPUs; SingleNodeLauncher starts <n> pools, all on the first node). One node keeps
-# SrunLauncher / SingleNodeLauncher. That launcher line marks a template that takes a resource request
-# (`takes_resources`); an endpoint configured before it renders none of it, and a request there is refused.
-# `strategy_period: 5` (both templates; 30 on endpoints configured before this change): a new user endpoint scales
-# out only on its first scaling pass, one period after it starts, and a first SSH result pays that wait twice
-# (login shape, then compute). It is not the scheduler query rate (parsl polls Slurm/PBS at most every 60 s).
-# warmth._IDLE_GRACE_S is two of these passes plus 5 s; a test ties them.
-_SLURM_TEMPLATE = """\
-{% if compute | default(true) %}
-# hpc-bridge block request {{ hpcb_block | default(0) | int }}
-idle_heartbeats_soft: @@IDLEHB@@
-endpoint_setup: "true hpcb_block={{ hpcb_block | default(0) | int }}"
-{% endif %}
+# The personal endpoint runs one shape: the login one, a worker on the login node that is free and gives every command
+# its channel. What bills is a job hpc-bridge submits itself (sched_jobs, counterpart_driver, counterpart_pool), so the
+# template names no scheduler and is the same on Slurm and PBS.
+# Its first line is a YAML comment: the env_setup the endpoint was started with, which `configured_worker_init` reads
+# back from the published template, so that a teardown can still run the CLI there after the entry's env_setup changed.
+# Its second line refuses a config that asks for a compute block, as an hpc-bridge up to 0.1.39 on another computer of
+# the user's does: this template reads none of those keys, so its commands would run on the login node. `_LOGIN_SCHEMA`
+# refuses it first, in words the user can act on; the guard holds without that file. StrictUndefined makes the
+# undefined name an error. A string arrives quoted ('"LocalProvider"'), hence `in`, never `==`.
+# `strategy_period: 5` (parsl's default is 30): a new user endpoint starts its workers only on its first scaling pass,
+# one period after it starts, and the first answer over the login channel waits for it.
+_LOGIN_TEMPLATE = """\
+# hpc-bridge env_setup: @@ENV_SETUP@@
+{% if compute | default(false) or is_slurm | default(false) or 'LocalProvider' not in provider_type | \
+default('LocalProvider') %}{{ compute_blocks_require_newer_hpc_bridge }}{% endif -%}
 engine:
   type: GlobusComputeEngine
   run_in_sandbox: true
-  max_workers_per_node: {{ max_workers_per_node | default(@@MAXW@@) }}
-{% if drain_period is defined and drain_period %}
-  drain_period: {{ drain_period | int }}
-{% endif %}
+  max_workers_per_node: {{ max_workers_per_node | default(@@WORKERS@@) }}
   address:
     type: address_by_interface
     ifname: {{ interface | default(@@IFACE@@) }}
-{% if available_accelerators is defined and available_accelerators %}
-{% if available_accelerators is iterable and available_accelerators is not string %}
-  available_accelerators: [{{ available_accelerators | join(', ') }}]
-{% else %}
-  available_accelerators: {{ available_accelerators }}
-{% endif %}
-{% endif %}
   job_status_kwargs:
-    max_idletime: {{ max_idletime | default(@@IDLE@@) | float }}
+    max_idletime: @@IDLE@@
     strategy_period: 5
   provider:
-    type: {{ provider_type | default('SlurmProvider') }}
-{% if compute | default(true) %}
-    partition: {{ partition | default(@@PARTITION@@) }}
-    account: {{ account | default(@@ACCOUNT@@) }}
-    walltime: {{ walltime | default(@@WALLTIME@@) }}
-    nodes_per_block: {{ nodes_per_block | default(@@NODES@@) }}
-{% if cores_per_node is defined and cores_per_node %}
-    cores_per_node: {{ cores_per_node }}
-{% endif %}
-{% if mem_per_node is defined and mem_per_node %}
-    mem_per_node: {{ mem_per_node }}
-{% endif %}
-    worker_init: {{ worker_init | default(@@WORKER_INIT@@) }}
-    launcher:
-      type: {{ 'SimpleLauncher' if (nodes_per_block | default(@@NODES@@) | int) > 1 else 'SrunLauncher' }}
-    init_blocks: {{ init_blocks | default(@@EAGER@@) }}
-    min_blocks: 0
-    max_blocks: {{ max_blocks | default(@@MAXBLK@@) }}
-{% if exclusive is defined and exclusive is not none %}
-    exclusive: {{ 'true' if exclusive else 'false' }}
-{% endif %}
-{% if scheduler_options is defined and scheduler_options %}
-    scheduler_options: {{ scheduler_options }}
-{% endif %}
-{% else %}
+    type: LocalProvider
     init_blocks: 1
     min_blocks: 0
-    max_blocks: {{ max_blocks | default(@@MAXBLK@@) }}
-{% endif %}
+    max_blocks: 1
 """
 
-# PBS: `account:` is emitted ONLY when non-empty. parsl's PBSProProvider adds `-A <account>` whenever the value is not
-# None, so an empty string produced a bare `-A` and qsub took the SCRIPT PATH as the account name, then read the script
-# from stdin — an empty "STDIN" job that exited 127, which the pilot probe then reported as "never submitted" (found on
-# the fake OpenPBS cluster, 2026-09-06: every facility we had met before required an account, so it never showed).
-_PBS_TEMPLATE = """\
-{% if compute | default(true) %}
-# hpc-bridge block request {{ hpcb_block | default(0) | int }}
-idle_heartbeats_soft: @@IDLEHB@@
-endpoint_setup: "true hpcb_block={{ hpcb_block | default(0) | int }}"
-{% endif %}
-engine:
-  type: GlobusComputeEngine
-  run_in_sandbox: true
-  max_workers_per_node: {{ max_workers_per_node | default(@@MAXW@@) }}
-{% if drain_period is defined and drain_period %}
-  drain_period: {{ drain_period | int }}
-{% endif %}
-  address:
-    type: address_by_interface
-    ifname: {{ interface | default(@@IFACE@@) }}
-{% if available_accelerators is defined and available_accelerators %}
-{% if available_accelerators is iterable and available_accelerators is not string %}
-  available_accelerators: [{{ available_accelerators | join(', ') }}]
-{% else %}
-  available_accelerators: {{ available_accelerators }}
-{% endif %}
-{% endif %}
-  job_status_kwargs:
-    max_idletime: {{ max_idletime | default(@@IDLE@@) | float }}
-    strategy_period: 5
-  provider:
-    type: {{ provider_type | default('PBSProProvider') }}
-{% if compute | default(true) %}
-{% if (account | default(@@ACCOUNT@@)) not in ("", '""', none) %}
-    account: {{ account | default(@@ACCOUNT@@) }}
-{% endif %}
-    queue: {{ partition | default(@@PARTITION@@) }}
-    walltime: {{ walltime | default(@@WALLTIME@@) }}
-    nodes_per_block: {{ nodes_per_block | default(@@NODES@@) }}
-{% if cpus_per_node is defined and cpus_per_node %}
-    cpus_per_node: {{ cpus_per_node }}
-{% endif %}
-{% if select_options is defined and select_options %}
-    select_options: {{ select_options }}
-{% endif %}
-    worker_init: {{ worker_init | default(@@WORKER_INIT@@) }}
-    launcher:
-      type: {{ 'SimpleLauncher' if (nodes_per_block | default(@@NODES@@) | int) > 1 else 'SingleNodeLauncher' }}
-    init_blocks: {{ init_blocks | default(@@EAGER@@) }}
-    min_blocks: 0
-    max_blocks: {{ max_blocks | default(@@MAXBLK@@) }}
-{% if scheduler_options is defined and scheduler_options %}
-    scheduler_options: {{ scheduler_options }}
-{% endif %}
-{% else %}
-    init_blocks: 1
-    min_blocks: 0
-    max_blocks: {{ max_blocks | default(@@MAXBLK@@) }}
-{% endif %}
-"""
+# What the endpoint accepts of a config, checked before the template is rendered (`user_config_schema.json`): anything,
+# since a login config carries the facility's defaults too, but the keys that ask for a compute block. The refusal
+# quotes the refused key's part of this and the asking hpc-bridge shows the first 600 characters of it: so each key says
+# what to do, first, and in few words.
+_UPGRADE = ("This endpoint runs login-node commands only. For compute blocks, upgrade hpc-bridge on the computer that "
+            "sent this (to a version after 0.1.39), and connect to the facility by name, not with "
+            "HPC_BRIDGE_ENDPOINT_ID.")
+_LOGIN_SCHEMA = json.dumps({
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+        "compute": {"description": _UPGRADE, "type": "boolean", "enum": [False]},
+        "provider_type": {"description": _UPGRADE, "type": "string", "enum": ["LocalProvider"]},
+        "is_slurm": {"description": _UPGRADE, "type": "boolean", "enum": [False]},
+    },
+    "additionalProperties": True,
+}, indent=2) + "\n"
 
-
-# The compute branch's idle-exit line (this plugin's templates; an endpoint configured earlier has none).
-_IDLE_HEARTBEATS_LINE = re.compile(r"^\s*idle_heartbeats_soft:\s*(\d+)\s*$", re.M)
-
-
-# The compute branch's block-request line (this plugin's templates; one configured before it has none).
-_BLOCK_REQUEST_LINE = re.compile(
-    r'^\s*endpoint_setup: "true hpcb_block=\{\{ hpcb_block \| default\(0\) \| int \}\}"\s*$', re.M)
-# What that line writes into the user endpoint's own log at its start (globus-compute-endpoint's Endpoint._run_command:
-# `running endpoint_setup command: <command>`), the number appended: what a stop's evidence matches (scheduler_ops).
-BLOCK_REQUEST_LOG = "running endpoint_setup command: true hpcb_block="
-# The block-request numbers warmth._fresh_block draws (and a record may carry back): a positive whole number below
-# 2**48, so the template renders it as digits only (`| int`) and JSON keeps it exact.
-BLOCK_MAX = 2 ** 48
-
-
-def block_number(value: object) -> int | None:
-    """A block-request number as hpc-bridge draws it, or None — anything else (a string an earlier plugin drew, a bool,
-    a value out of range) names no user endpoint a stop or a probe can find. The one rule for every reader."""
-    if isinstance(value, int) and not isinstance(value, bool) and 0 < value < BLOCK_MAX:
-        return value
-    return None
-
-
-# The compute branch's `init_blocks` default, as `config_template` writes it (`@@EAGER@@`: 1 in interactive mode, 0 in
-# batch); the login branch's literal `init_blocks: 1` is not this line.
-_INIT_BLOCKS_LINE = re.compile(r"^\s*init_blocks: \{\{ init_blocks \| default\((\d+)\) \}\}\s*$", re.M)
-
-
-def compute_init_blocks(template: object) -> int | None:
-    """The `init_blocks` an endpoint's published UEP template gives a compute user endpoint by default — how many blocks
-    each new life of one submits at once, task or not — or None when that is not read exactly once."""
-    found = _INIT_BLOCKS_LINE.findall(str(template or ""))
-    return int(found[0]) if len(found) == 1 else None
-
-
-def logs_block_requests(template: object) -> bool:
-    """Whether an endpoint's published UEP template writes each block request's number into its compute user endpoint's
-    own log (the `endpoint_setup` line above): only then can a stop tell which user endpoint a check of ours went to."""
-    return _BLOCK_REQUEST_LINE.search(str(template or "")) is not None
-
-
-_SELECT_LINE = re.compile(r"^\s*select_options: \{\{ select_options \}\}\s*$", re.M)
-# The launcher line both templates carry since resource requests (2026-10-24): SimpleLauncher for a block of several
-# nodes. A template with it renders cores_per_node / mem_per_node (Slurm) and the launcher a block of N nodes needs.
-_RESOURCES_LINE = re.compile(
-    r"^\s*type: \{\{ 'SimpleLauncher' if \(nodes_per_block \| default\(\d+\) \| int\) > 1 ", re.M)
-
-
-def takes_resources(template: object) -> bool:
-    """Whether an endpoint's published UEP template renders a resource request (this plugin's, 2026-10-24): one
-    configured before it asks for whole nodes (or the registry's `exclusive`) and launches a worker on every node of a
-    multi-node block, whatever the config carries — so a request there is refused, never silently dropped."""
-    return _RESOURCES_LINE.search(str(template or "")) is not None
-
-
-# Batch phase 3a: the lines a campaign pool needs rendered (both templates, 2026-12-01) — the engine's `drain_period`
-# (parsl's manager stops taking tasks that many seconds after it starts, so every task it takes has the block's room
-# for its whole bound: pool_terms.drain_period_s) and the job-status `max_idletime` (the pool's own idle release,
-# 120 s on SSH, raised to a queue's minimum charge). An endpoint configured before renders neither: its blocks would
-# drain never and idle-release at the endpoint's own window, so a campaign there is refused (`stale_template`).
-_DRAIN_LINE = re.compile(r"^\s*drain_period: \{\{ drain_period \| int \}\}\s*$", re.M)
-_IDLE_RENDERED_LINE = re.compile(r"^\s*max_idletime: \{\{ max_idletime \| default\(", re.M)
-
-
-def takes_pools(template: object) -> bool:
-    """Whether an endpoint's published UEP template renders what a campaign pool needs (this plugin's, batch phase
-    3a): its `drain_period` and its own `max_idletime`."""
-    text = str(template or "")
-    return _DRAIN_LINE.search(text) is not None and _IDLE_RENDERED_LINE.search(text) is not None
-
-
-def takes_select_options(template: object) -> bool:
-    """Whether an endpoint's published UEP template renders `select_options` into its PBS provider (this plugin's,
-    2026-10-20): one configured before it gets parsl's bare select=<nodes>:ncpus=… whatever the config carries."""
-    return _SELECT_LINE.search(str(template or "")) is not None
-
-
-def gives_fresh_ueps(template: object) -> bool:
-    """Whether an endpoint's published UEP template lets an idle compute user endpoint EXIT (`idle_heartbeats_soft`
-    above 0): only then may hpc-bridge start a fresh one per block request (warmth._fresh_block) — under a template
-    without it (an earlier plugin's, or one set to 0) each would stay running on the login node for good."""
-    m = _IDLE_HEARTBEATS_LINE.search(str(template or ""))
-    return m is not None and int(m.group(1)) > 0
-
-
-# Our template's worker_init line; its default literal is the endpoint's own worker_init as configured (one JSON
-# encoding from plugins up to 0.1.23, two since).
+# The template's first line.
+_ENV_SETUP_LINE = re.compile(r"^# hpc-bridge env_setup: (.+)$", re.M)
+# The worker_init line of a template an earlier hpc-bridge wrote; its default literal is the endpoint's own as
+# configured (one JSON encoding from plugins up to 0.1.23, two since).
 _WORKER_INIT_LINE = re.compile(r"^\s*worker_init: \{\{ worker_init \| default\((.+)\) \}\}\s*$", re.M)
 
 
+def _env_setup_line(env_setup: str) -> str:
+    """`env_setup` as the template's comment line holds it: one line of JSON, each `{` as its JSON escape, so nothing
+    in it opens a Jinja mark (`{{`, `{%`, `{#`)."""
+    return json.dumps(env_setup).replace("{", "\\u007b")
+
+
 def configured_worker_init(template: object, *, prefer: str | None = None) -> str | None:
-    """The worker_init an endpoint was configured with, read from its published UEP template (`get_endpoint_metadata`
-    → `user_config_template`), or None when that is not one of ours or cannot be read. The default is encoded once
-    (plugins up to 0.1.23) or twice (since): when a once-encoded value is itself a JSON string, both readings are
-    possible, and the one equal to `prefer` (the profile's worker_init) wins; else the twice-encoded reading."""
+    """The env_setup an endpoint was started with, read from its published UEP template (`get_endpoint_metadata` →
+    `user_config_template`), or None when that is not one of ours or cannot be read. This plugin's template says it on
+    its first line. An earlier one's worker_init default is encoded once (plugins up to 0.1.23) or twice (since): when
+    a once-encoded value is itself a JSON string, both readings are possible, and the one equal to `prefer` (the
+    profile's worker_init) wins; else the twice-encoded reading."""
     if not isinstance(template, str):
         return None
-    m = _WORKER_INIT_LINE.search(template)
+    said = _ENV_SETUP_LINE.search(template)
+    m = said or _WORKER_INIT_LINE.search(template)
     if m is None:
         return None
     try:
@@ -1846,6 +1625,8 @@ def configured_worker_init(template: object, *, prefer: str | None = None) -> st
         return None
     if not isinstance(value, str):
         return None
+    if said is not None:
+        return value
     readings = [value]
     if len(value) >= 2 and value[0] == value[-1] == '"':
         try:
@@ -1884,45 +1665,22 @@ class SlurmFacility:
         # The catalog entry's `auth_method` ("ssh-key" | "mfa-otp"): the ops that MUST SSH (bootstrap, teardown)
         # consult it to raise the one-time-code handoff BEFORE a failing attempt, instead of after one.
         self.auth_method = auth_method
-        # The endpoint's own configured worker_init (adopt_endpoint read it, or provision started it with the
-        # profile's), sent with every task in place of the profile's: its blocks keep the environment its manager was
-        # started with, and teardown runs the CLI there. None ⇒ unknown, the profile's is sent.
+        # The env_setup the endpoint was started with (adopt_endpoint read it, or provision started it with the
+        # profile's): teardown runs the CLI there, and its login shape keeps it. None ⇒ unknown. A job hpc-bridge
+        # submits runs the profile's (`block_setup`).
         self.endpoint_worker_init: str | None = None
         self.worker_init_note = ""  # set when the endpoint's own differs from this facility's env_setup
-        self._adopted: str | None = None  # the endpoint id whose worker_init is known (READ, or started here)
+        self._adopted: str | None = None  # the endpoint id whose env_setup is known (READ, or started here)
         self._past_dead_pin: str | None = None  # a repair's pinned node that did not answer (repair_endpoint_env)
         # the pinned target a teardown left to ride the alias's master (`ride_master_on_node`): restored after it
         self._ridden_from: SshTarget | None = None
         # endpoint ids a new laptop's reattach found online but whose login worker never answered (connect: the
         # session's AppCtx.ghost_endpoints): `find_online_endpoint` never re-adopts them
         self.ghosts: set[str] = set()
-        # Whether the bound endpoint's template is one that gives each block request its own compute user endpoint and
-        # lets it exit when idle (this plugin's: `idle_heartbeats_soft` on the compute branch). Read with the
-        # worker_init (adopt_endpoint), set when provision writes it; False until known — a template of an earlier
-        # plugin keeps one compute user endpoint, which never exits (warmth._fresh_block).
-        self.fresh_ueps = False
-        # Whether that template also names each block request in its compute user endpoint's own log (this plugin's:
-        # the `endpoint_setup` line), so a stop can find the user endpoint a check went to. Known with `fresh_ueps`.
-        self.logs_block_requests = False
-        # The `init_blocks` a compute user endpoint starts with by default (0 in batch mode, 1 in interactive), read
-        # with the rest; None: unknown. With 1, ANY new life of a user endpoint submits a block, task or not, so a stop
-        # does not settle a check by its user endpoint's fate there (stopping._settle_by_evidence).
-        self.compute_init_blocks: int | None = None
-        # Said at connect when the profile carries select_options and the running endpoint's template does not render
-        # them (`takes_select_options`): its blocks would get parsl's bare select, and only a fresh configure fixes it.
-        self.select_note = ""
-        # Whether the bound endpoint's template renders a resource request (`takes_resources`: cores, memory, the
-        # launcher a multi-node block needs) — set when provision writes it, read with the rest by adopt_endpoint; None
-        # until known. Only True gets the default slice of a per-core partition (hpc_bridge.resources); a request on an
-        # endpoint whose template does not take it is refused (teardown and connect again to configure it).
-        self.takes_resources: bool | None = None
         # Whether its compute blocks ask their partition's block memory (`PartitionShape.block_memory_mb`, D1 of PR
         # #383): only with stewards on — the binding sets it from the server's flag (stewards.bind_facility); off, the
         # blocks are byte for byte what they were.
         self.block_memory = False
-        # Whether it renders what a campaign pool needs (`takes_pools`, batch phase 3a: drain_period, max_idletime);
-        # None until known. A campaign on an endpoint whose template does not is refused (`stale_template`).
-        self.takes_pools: bool | None = None
         # The endpoints whose manager a teardown's stop signalled and still saw running past its wait (`_teardown`):
         # on the next teardown that sees it so again, it is stuck, not shutting down (review round 1: "again in a
         # minute" on every call, forever). Cleared for an endpoint once a teardown stops its manager, and whenever
@@ -1958,38 +1716,19 @@ class SlurmFacility:
         return self.profile.scheduler
 
     async def adopt_endpoint(self, endpoint_id: str) -> None:
-        """Learn the bound endpoint's own worker_init from its published template, once per endpoint id (best-effort:
-        unreadable ⇒ the profile's is sent, as before). An edited env_setup does not reach a reused endpoint's blocks —
-        its manager and UEP template still run the old one — so `worker_init_note` says so. A difference that is only
-        the upgrade-on-read (a line an earlier hpc-bridge generated, which this plugin reads as its short line) is not
-        an edit and gets no note."""
+        """Learn the env_setup the bound endpoint was started with from its published template, once per endpoint id
+        (best-effort: unreadable ⇒ unknown). An edited env_setup does not reach a reused endpoint — its manager and its
+        login shape still run the old one — so `worker_init_note` says so. A difference that is only the
+        upgrade-on-read (a line an earlier hpc-bridge generated, which this plugin reads as its short line) is not an
+        edit and gets no note."""
         if endpoint_id == self._adopted:
             return
-        self.endpoint_worker_init, self.worker_init_note, self.fresh_ueps = None, "", False
-        self.select_note = ""
-        self.logs_block_requests, self.compute_init_blocks = False, None
-        self.takes_resources = None
-        self.takes_pools = None
+        self.endpoint_worker_init, self.worker_init_note = None, ""
         try:
             md = await endpoint_metadata(self._client_factory, endpoint_id)
-        except Exception:  # noqa: BLE001 - metadata is a courtesy: the profile's worker_init is the fallback; retried
+        except Exception:  # noqa: BLE001 - metadata is a courtesy: the profile's env_setup is the fallback; retried
             return
         self._adopted = endpoint_id  # only a read that SUCCEEDED is cached (a cancel or an error is tried again)
-        tmpl = md.get("user_config_template")
-        # only a template READ says what it renders: metadata without one says nothing about select_options
-        if (self.profile.select_options and self.profile.scheduler == "pbs" and isinstance(tmpl, str) and tmpl.strip()
-                and not takes_select_options(tmpl)):
-            self.select_note = (
-                f"this endpoint was configured before hpc-bridge wrote select_options into its template, so its blocks "
-                f"ask for select=<nodes>:ncpus=… without {self.profile.select_options[:60]!r}: teardown_endpoint, then "
-                "connect_facility, to configure it again with them. ")
-        self.fresh_ueps = gives_fresh_ueps(md.get("user_config_template"))
-        self.logs_block_requests = logs_block_requests(md.get("user_config_template"))
-        # only a template READ says what it renders (metadata without one: not known, as for select_note)
-        if isinstance(tmpl, str) and tmpl.strip():
-            self.takes_resources = takes_resources(tmpl)
-            self.takes_pools = takes_pools(tmpl)
-        self.compute_init_blocks = compute_init_blocks(md.get("user_config_template"))
         own = configured_worker_init(md.get("user_config_template"), prefer=self.profile.worker_init)
         if own is None:
             return
@@ -1999,116 +1738,71 @@ class SlurmFacility:
         same = spelled_as_default(migrate_env_setup(own), user=user)
         if own != self.profile.worker_init and same != self.profile.worker_init:
             self.worker_init_note = (
-                "this endpoint was started with a different env_setup than this facility's current one, and its "
-                "blocks keep the one it was started with. Only if its blocks fail or you changed env_setup or "
-                "venv_dir: teardown_endpoint, then connect_facility, to start it with the current one. ")
+                "this endpoint was started with a different env_setup than this facility's current one. The next block "
+                "or job takes the current one; the endpoint and its login shape keep the one they were started with. "
+                "Only if the login shape fails or you changed venv_dir: teardown_endpoint, then connect_facility, to "
+                "start it with the current one. ")
             if endpoint_venv.is_line(migrate_env_setup(own)) and not endpoint_venv.is_line(self.profile.worker_init):
                 # hpc-bridge's own line replaced by an empty or hand-written one, on a running endpoint (live on
                 # globus1, 2026-10-13: an agent emptied env_setup to "fix" an architecture mismatch)
                 self.worker_init_note += (
                     "WARNING: the current env_setup is not hpc-bridge's own line, and this endpoint is running from "
                     "hpc-bridge's venv. hpc-bridge neither builds nor checks a venv for it, so a new bring-up with it "
-                    "fails unless it provides globus-compute-endpoint itself. It cannot fix a pilot that says its venv "
-                    "does not run on the compute nodes' architecture (that notice says what can). Teardown still "
-                    "stops this endpoint through the venv it was started with. ")
-
-    @property
-    def _blocks_worker_init(self) -> str:
-        """What its blocks run first: the endpoint's own worker_init where it is known, else the profile's."""
-        return self.endpoint_worker_init if self.endpoint_worker_init is not None else self.profile.worker_init
+                    "fails unless it provides globus-compute-endpoint itself. Teardown still stops this endpoint "
+                    "through the venv it was started with. ")
 
     @property
     def block_setup(self) -> str:
-        """That for a job hpc-bridge submits itself, which runs no endpoint worker (`endpoint_venv.site_setup`)."""
-        return endpoint_venv.site_setup(self._blocks_worker_init)
+        """What a job hpc-bridge submits runs first on its nodes: the entry's own setup as it is now
+        (`endpoint_venv.site_setup`). Not the endpoint's: the job starts no endpoint worker, so an edited env_setup
+        reaches the next job with no teardown."""
+        return endpoint_venv.site_setup(self.profile.worker_init)
 
     def dispatch_uec(self, uec: dict) -> dict:
-        """The config sent with a task: the endpoint's own worker_init when known (see adopt_endpoint), and — on the
-        compute shape — the block's size as this scheduler's template renders it (hpc_bridge.resources: a slice's
-        cores, memory and GPUs, or whole nodes; the request keeps hpc-bridge's names in the runtime config, mapped only
-        here). The block's workers follow it (batch row sizing, `sizing.block_workers`). A block's steward
-        (stewards.KEY, carried in the runtime config and popped here, never sent as it is) becomes worker_init text,
-        after the endpoint's own worker_init is chosen: `<its snippet>; <that worker_init>` (stewards.into_wire). A
-        config without the key is sent exactly as before."""
-        from .. import stewards
-
-        steward = uec.get(stewards.KEY)
-        if stewards.KEY in uec:
-            uec = {k: v for k, v in uec.items() if k != stewards.KEY}
+        """The config sent with a login shape task: `uec` with the env_setup the endpoint was started with, where that
+        is known (adopt_endpoint). The template does not render it, but the web service keys a user endpoint on its
+        config: under an edited env_setup the login shape would otherwise start a second user endpoint and leave the
+        first one running on the login node, which has no idle exit."""
         if self.endpoint_worker_init is not None and "worker_init" in uec:
-            uec = {**uec, "worker_init": self.endpoint_worker_init}
-        if not uec.get("compute"):
-            return uec
-        from .. import resources, sizing
-
-        size = self.block_size(uec)
-        uec = {**{k: v for k, v in uec.items() if k != resources.WORKERS},
-               "max_workers_per_node": sizing.block_workers(uec, size)}
-        if self.profile.scheduler == "pbs":
-            wire = resources.pbs_wire(uec, size, resources.shape_of(self.profile.partitions, uec.get("partition")))
-        else:
-            wire = resources.slurm_wire(uec, size)
-        if steward is None:
-            return wire
-        return stewards.into_wire(wire, steward, own_default=self._blocks_worker_init)
+            return {**uec, "worker_init": self.endpoint_worker_init}
+        return uec
 
     def block_size(self, uec: dict) -> Any:
-        """What the compute config `uec` asks for gets on this facility (hpc_bridge.resources.effective)."""
+        """What the compute config `uec` asks for gets on this facility (hpc_bridge.resources.effective): a job of
+        hpc-bridge's own takes any size."""
         from .. import resources
 
         shape = resources.shape_of(self.profile.partitions, uec.get("partition"))
         cpus = self.profile.cpus_per_node if self.profile.scheduler == "pbs" else None
-        size = resources.effective(uec, shape, channel="ssh", takes=self.takes_resources, profile_cpus=cpus,
-                                   scheduler=self.profile.scheduler)
-        if self.block_memory and self.takes_resources is True:   # stewards on (D1): as sent, as said
+        size = resources.effective(uec, shape, channel="ssh", profile_cpus=cpus, scheduler=self.profile.scheduler)
+        if self.block_memory:   # stewards on (D1): as sent, as said
             size = resources.with_block_memory(size, shape, self.profile.scheduler or "slurm")
         return size
 
     def config_template(self, hpc: Profile) -> tuple[str, dict]:
-        """Return (jinja_template_str, default_user_opts) for the UEP template.
+        """(the UEP template, the defaults that seed every shape's config).
 
-        ONE template serves every shape: provider.type and resources are Jinja
-        variables rendered per task from user_endpoint_config (see shapes.py). Defaults
-        come from the MachineProfile so a bare submit still resolves. min_blocks is
-        always 0 (+ max_idletime) so an idle slurm block self-releases — the cost net,
-        validated live on Anvil. LocalProvider ignores the slurm keys.
+        The template serves the login shape and no other (`_LOGIN_TEMPLATE`). The defaults are the MachineProfile's:
+        they seed the login shape's config and the compute shape's, which `counterpart_driver` reads for the job it
+        submits.
 
-        Profile defaults are injected as json.dumps'd literals via sentinel
-        substitution (not %-formatting) so values containing quotes/%/braces can't
-        break Jinja compilation.
-
-        Two render-time invariants imposed by the endpoint manager (`render_config_user_template`
-        → `_sanitize_user_json`), both learned by live debugging:
-        - It json.dumps's every *string* user_opt, so `"SlurmProvider"` arrives as
-          `'"SlurmProvider"'`. Branch on the BOOLEAN `compute` (bools pass through the
-          sanitizer unchanged), never a string equality — a string compare silently fails
-          and drops the whole provider block.
-        - Because the sanitizer already quotes strings, the template must NOT also `| tojson`
-          a string value (worker_init, scheduler_options) — that double-encodes it (embedded
-          quotes) and breaks the worker. The json.dumps'd defaults are pre-quoted to match."""
+        The profile's values go into the template as JSON literals by sentinel substitution (not %-formatting), so one
+        with quotes, `%` or braces cannot break Jinja's parse. The endpoint manager's `render_config_user_template` then
+        json.dumps's every STRING of a task's config (`_sanitize_user_json`; bools and numbers pass as they are), so
+        the template must not also `| tojson` one: `interface` arrives quoted, and the default here is quoted to
+        match."""
         p = self.profile
-        eager = 1 if hpc.mode == "interactive" else 0
-        template = _PBS_TEMPLATE if p.scheduler == "pbs" else _SLURM_TEMPLATE
         subs = {
-            "@@MAXW@@": str(p.max_workers_per_node),
+            "@@WORKERS@@": str(LOGIN_WORKERS),
             "@@IFACE@@": json.dumps(p.interface),
             "@@IDLE@@": repr(float(hpc.max_idletime_s)),
-            "@@IDLEHB@@": str(hpc.uep_idle_heartbeats),
-            "@@PARTITION@@": json.dumps(p.partition),
-            "@@ACCOUNT@@": json.dumps(p.account),
-            "@@WALLTIME@@": json.dumps(p.walltime),
-            # Encoded twice, so the default reaches the YAML as a quoted scalar, as a sanitized UEC value does (a plain
-            # one breaks on the `: ` hpc-bridge's env_setup line contains). It is the fallback for a task whose config
-            # carries no worker_init; `configured_worker_init` reads it back (either encoding).
-            "@@WORKER_INIT@@": json.dumps(json.dumps(p.worker_init)),
-            "@@EAGER@@": str(eager),
-            "@@NODES@@": str(p.nodes_per_block),
-            "@@MAXBLK@@": str(p.max_blocks),
+            "@@ENV_SETUP@@": _env_setup_line(p.worker_init),   # last: nothing in it is taken for a sentinel
         }
-        for token, value in subs.items():
-            template = template.replace(token, value)
-        # These ride every task's user_endpoint_config. `worker_init` is the profile's here; `dispatch_uec` sends the
-        # endpoint's OWN configured one instead once `adopt_endpoint` has read it.
+        template = _LOGIN_TEMPLATE
+        for name, value in subs.items():
+            template = template.replace(name, value)
+        # `worker_init` is the profile's here; `dispatch_uec` sends the endpoint's OWN one instead once `adopt_endpoint`
+        # has read it.
         defaults: dict = {
             "interface": p.interface,
             "partition": p.partition,
@@ -2500,23 +2194,15 @@ class SlurmFacility:
         await self.cli.write_config(name, manager, uep)
         # the template on disk is this profile's now: forget what an earlier read learned, also if `start` fails below
         # (the daemon may register anyway, and a retry's reuse must read it again)
-        self._adopted, self.endpoint_worker_init, self.worker_init_note, self.fresh_ueps = None, None, "", False
-        self.logs_block_requests, self.compute_init_blocks, self.select_note = False, None, ""
-        self.takes_resources = None
-        self.takes_pools = None
+        self._adopted, self.endpoint_worker_init, self.worker_init_note = None, None, ""
         eid, host, addr = await self.cli.start(name)
         self._outlived_stop.discard(eid)   # a new manager: an earlier one's slow stops are not its own
         node = getattr(self.cli, "login_node", None)   # the node it started on (`uname -n`, the same connection)
-        # WE just wrote this endpoint's template and started it, so its own worker_init is this profile's. Do not read
+        # WE just wrote this endpoint's template and started it, so its own env_setup is this profile's. Do not read
         # it back: on a restart under the same id `start` returns at once and the daemon re-registers seconds later, so
         # the web service would still serve the OLD template (review 2026-10-13), and every task would carry the old
         # line. Recorded as known (a teardown runs the CLI in it, even after a reconnect changed env_setup).
         self._adopted, self.endpoint_worker_init, self.worker_init_note = eid, self.profile.worker_init, ""
-        self.fresh_ueps = hpc.uep_idle_heartbeats > 0  # the template just written is this plugin's
-        self.logs_block_requests = True  # …and it names each block request in its compute user endpoint's log
-        self.compute_init_blocks = compute_init_blocks(uep)  # …and starts this many blocks per new life
-        self.takes_resources = takes_resources(uep)  # …and renders a block's size (hpc_bridge.resources)
-        self.takes_pools = takes_pools(uep)  # …and what a campaign pool needs (hpc_bridge.work_queue)
         # the node's FQDN, else the address this connection reached — each only if the client reaches it on the
         # alias's own path (its port; never an address through a proxy) — else the alias
         target = getattr(self.cli, "target", None)
@@ -2533,11 +2219,12 @@ class SlurmFacility:
         return EndpointHandle(endpoint_id=eid, name=name, login_host=host, login_node=node)
 
     async def teardown(self, endpoint_id: str, *, wipe_credentials: bool = False) -> dict[str, Any]:
-        """Stop the endpoint, cancel its scheduler block(s), DELETE it (directory + registration + its
-        `uep.*` dirs) and drop its record — the explicit destroy. Every op runs over SSH, bounded by
-        `_TEARDOWN_SSH_S`. `wipe_credentials=True` also removes the remote storage.db — but ONLY if
-        hpc-bridge seeded it (`_seeded_by_us`): a token store that was already on the login node (a shared
-        account the facility's own endpoint uses, say) is never ours to delete.
+        """Stop the endpoint, DELETE it (directory + registration + its `uep.*` dirs) and drop its record — the
+        explicit destroy. It holds no scheduler job: hpc-bridge's own jobs are ended by the caller
+        (stopping._teardown_node_jobs), by their ids. Every op runs over SSH, bounded by `_TEARDOWN_SSH_S`.
+        `wipe_credentials=True` also removes the remote storage.db — but ONLY if hpc-bridge seeded it
+        (`_seeded_by_us`): a token store that was already on the login node (a shared account the facility's own
+        endpoint uses, say) is never ours to delete.
 
         Returns what was MEASURED, so the tool's notice can tell the truth (review 2026-09-05: every word
         used to come from an intention): {"stopped", "deleted", "credentials_wiped", "ssh_failed": bool, "error": str,
@@ -2568,22 +2255,18 @@ class SlurmFacility:
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": why[4:].strip()}
         if not usable:
-            # blocks are released without the CLI (squeue/scancel); the manager needs one
-            await self.cli.cancel_blocks(endpoint_id, self.profile.scheduler)
             node = getattr(self.cli, "login_node", None)
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": False, "delete_error": "",
-                    "error": (why + ". Its blocks were cancelled. Stop the endpoint's globus-compute-endpoint process "
+                    "error": (why + ". Stop the endpoint's globus-compute-endpoint process "
                               f"on {f'login node {node}' if node else 'the login node'} yourself; the next "
                               "connect_facility builds a fresh venv.")}
         try:
             rc, err = await self.cli.stop(name)
         except TimeoutError:  # a slow filesystem: the stop may be finishing there — the status re-check below decides
             rc, err = None, "the stop timed out on the login node"
-        except WrongLoginNode as wrong:   # it did nothing there, and nothing after it runs but the scheduler's cancel
-            # the cancel is the cluster's (squeue/scancel by the endpoint's marker), right from any login node: the
-            # backstop when the release over the login channel was not confirmed
-            return self._on_another_node(wrong, await self.cli.cancel_blocks(endpoint_id, self.profile.scheduler))
+        except WrongLoginNode as wrong:   # it did nothing there, and nothing after it runs
+            return self._on_another_node(wrong)
         if rc == 255:  # ssh itself failed: nothing ran on the login node
             return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                     "ssh_failed": True, "error": said_end(err)}
@@ -2605,10 +2288,6 @@ class SlurmFacility:
             shutting_down = not stuck
         elif stopped is True:   # this manager is gone: a later one of the same id starts its own count
             self._outlived_stop.discard(endpoint_id)
-        # `stop` kills the manager, but an ungraceful stop leaves Parsl's block holding the
-        # allocation until walltime (no manager left to scale it in). Explicitly cancel this
-        # endpoint's blocks so "teardown released the compute" actually holds.
-        await self.cli.cancel_blocks(endpoint_id, self.profile.scheduler)
         # A slow filesystem (Expanse: minutes) can time an SSH op out AFTER the stop succeeded: report what is known
         # instead of letting the timeout escape as "nothing was removed, still running" (review 2026-10-05).
         delete_error = ""
@@ -2807,11 +2486,11 @@ class SlurmFacility:
                 self._drop_pin()   # this address (or name) served another login node: it is no node's
                 seen_elsewhere = True
 
-    def _on_another_node(self, wrong: WrongLoginNode, cancelled: list[str]) -> dict[str, Any]:
+    def _on_another_node(self, wrong: WrongLoginNode) -> dict[str, Any]:
         """The teardown's report when a step's connection reached a login node other than the endpoint's: nothing was
-        stopped or removed there; its scheduler blocks were cancelled (`cancelled`). A pinned route that did names no
-        node: the pin is dropped and the alias used from here. The error names both nodes and how the user opens a
-        connection that lands on the right one — on a load-balanced pool, a lottery."""
+        stopped or removed there. A pinned route that did names no node: the pin is dropped and the alias used from
+        here. The error names both nodes and how the user opens a connection that lands on the right one — on a
+        load-balanced pool, a lottery."""
         if _is_pinned(self.cli.target):
             self._drop_pin()
             self.cli.target = self._alias_target()
@@ -2821,13 +2500,11 @@ class SlurmFacility:
             how = (f" To finish, open hpc-bridge's ssh connection so that it lands on {wrong.node}: in your own "
                    f"terminal, `{target.preauth_command('uname -n')}` prints the login node it reaches; while that is "
                    f"another node, close it (`{shlex.join(target.control_argv('exit'))}`) and run it again")
-        blocks = (f"its scheduler blocks were cancelled ({', '.join(cancelled)})" if cancelled else
-                  "no scheduler block of it was found to cancel")
         return {"stopped": False, "deleted": False, "credentials_wiped": False, "ssh_kept": "",
                 "ssh_failed": False, "wrong_node": wrong.reached,
                 "error": (f"{wrong}, and each step that changes a login node checks that first: nothing was stopped or "
-                          f"removed; {blocks}. {self.alias or target.host} spreads new connections over its login "
-                          "nodes: each new login lands on one of them, so reaching this one may take several tries."
+                          f"removed. {self.alias or target.host} spreads new connections over its login nodes: "
+                          "each new login lands on one of them, so reaching this one may take several tries."
                           f"{how}")}
 
     async def login_exec(self, command: str) -> tuple[int, str, str]:

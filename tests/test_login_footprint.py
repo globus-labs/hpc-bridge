@@ -315,16 +315,10 @@ async def test_a_read_that_fails_is_held_for_the_minute():
 
 
 async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeypatch):
-    # review round 1, T3/F2 — through the real stop_endpoint tool: a down stop carries a fresh read ("Left on the
-    # login node: …"); with its 280 s budget spent, no read goes out (what is held, or "not read just now")
-    from hpc_bridge import scheduler_ops
+    # review round 1, T3/F2 — through the real stop_endpoint tool: a stop carries a fresh read ("Left on the login node:
+    # …"); with its 280 s budget spent, no read goes out (what is held, or "not read just now")
     from tests.support.sessions import _Ctx
 
-    async def release(a, eid, *rest, **kw):
-        return True, "released 1 block"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, runner = _app()
     await _warm(app)
     st = await server.stop_endpoint(_Ctx(app))
@@ -333,23 +327,19 @@ async def test_the_stop_tool_says_what_it_leaves_and_keeps_to_its_budget(monkeyp
     reads = _reads(runner)
     app.footprint = None
     monkeypatch.setattr("hpc_bridge.stopping.STOP_BUDGET_S", 3.0)
+    later: list = []   # the background read it starts for the next answer, which may go out before this one returns
+    monkeypatch.setattr("hpc_bridge.commands._footprint_soon", later.append)
     st = await server.stop_endpoint(_Ctx(app))
-    assert _reads(runner) == reads and st.login_footprint is None
+    assert _reads(runner) == reads and len(later) == 1 and st.login_footprint is None
     assert "What the stop leaves on the login node: not read" in st.notice
 
 
-async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left(monkeypatch):
+async def test_a_held_read_says_its_age_and_is_never_what_a_stop_left():
     # review round 2, C4 (stale_fresh.py): a read held 55 s was said as "(read just now)", and a pre-stop read whose
     # fresh read did not come back was said as what the stop left. Now the words carry the read's age, and a stop counts
     # only a read made during it
-    from hpc_bridge import scheduler_ops
     from tests.support.sessions import _Ctx
 
-    async def release(a, eid, *rest, **kw):
-        return True, "released 1 block"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app, runner = _app()
     await _warm(app)
     held = footprint.parse(_LINE, at=time.time() - 55)
@@ -442,9 +432,6 @@ class _TeardownCli:
 
     async def status(self, name):
         return "running"
-
-    async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
-        return []
 
     async def delete(self, name):
         return True

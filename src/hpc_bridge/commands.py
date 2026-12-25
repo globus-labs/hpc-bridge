@@ -11,7 +11,6 @@ from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 from . import (
-    bring_up,
     calls,
     counterpart_driver,
     dispatch,
@@ -32,7 +31,6 @@ from . import (
 from .agents import IMPLICIT, Agent
 from .block_runner import BlockRunner
 from .config import (
-    PROVISION_GRACE_S,
     _task_ceiling_s,
 )
 from .context import (
@@ -45,9 +43,6 @@ from .context import (
     _no_facility_bound,
     facility_caps,
     facility_ssh,
-)
-from .cost import (
-    _billable,
 )
 from .lifecycle import BlockState
 from .login import NO_LOGIN, LoginNeededError
@@ -130,7 +125,7 @@ def _login_reader(app: AppCtx, on: str | None = None, *, idle_only: bool = True)
     comes back `failed`
     with nothing sent. Never a warm-up, a canary, a repair or a bootstrap: no SSH, and no other facility's login node
     after a re-bind (`_not_up_for_read`, under app.lock in the dispatch's own locked step). The other internal reads
-    (earlier.refresh, the pilot probe) could take it in place of `_login_runner` in one line (idle_only=False to keep
+    (earlier.refresh) could take it in place of `_login_runner` in one line (idle_only=False to keep
     queuing behind the worker)."""
     read = _Read(on if on is not None else app.state.endpoint_id, idle_only)
 
@@ -318,70 +313,15 @@ async def _ready_locked(
     return runner, session, rt, guard
 
 
-# How long run_shell's cold answer reuses the last pilot probe's words on a still-cold block before probing again: the
-# probe is a login-shape round trip (two, with its check), and an agent may poll run_shell every few seconds.
-_COLD_PROBE_REUSE_S = 60.0
-# ...and how long its own probe may take: the login shape has ONE worker, and a command of the agent's on it would hold
-# the probe for the whole sync-wait. Cut off at this, or skipped while the login shape has work in flight, the answer
-# is the plain cold start and nothing is recorded (the next answer probes again). The probe's internal dispatch is not
-# tracked, so cancelling it leaves nothing behind but the read-only command.
-_COLD_PROBE_WAIT_S = 15.0
-
-
 async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockState) -> ShellOutcome:
-    """run_shell's and reset_session's answer on a shape that is not warm (`_cold_outcome`). A billed block still
-    cold past the cold-start grace says what ensure_endpoint_up's answer says of its pilot (#32, #213) — queued, HELD,
-    already FINISHED, or none in the scheduler and likely REJECTED, with the reply its user endpoint logged — so an
-    agent polling run_shell learns it too, not "allocating nodes…" forever (Perlmutter report, 2026-10-29): the last
-    probe of this cold spell on these terms while it is under `_COLD_PROBE_REUSE_S` old (ensure_endpoint_up's or an
-    earlier answer's), else a probe of its own, bounded by `_COLD_PROBE_WAIT_S` and skipped while the login shape is
-    busy. On the probe's read alone the phase stays cold_start. Where it quoted a refusal of these terms (`probe_said`
-    keeps whether it did, until its look is spent: `_look_owed`), the answer may instead be the void
-    ensure_endpoint_up's would be (`_void_logged_refusal`, #212's D1: the same look, words and recorded verdict), said
-    `failed` with the block cold, as a REJECTED check is (`_cold_outcome`): a poll does not leave the old yes for the
-    runner to send a check again on. The look is skipped while the login shape is busy as it would start (read again
-    then: the probe took up to `_COLD_PROBE_WAIT_S`), and stays owed for the next poll. The grace clock starts here too,
-    as on ensure_endpoint_up's first cold poll."""
+    """run_shell's and reset_session's answer on a shape that is not warm (`_cold_outcome`). A personal route's block
+    says itself where its job stands: queued, held, refused, over (#32, #213), as ensure_endpoint_up's answer does."""
     out = _cold_outcome(block, rt.last_canary, app=app, rt=rt)
     if out.phase == "cold_start" and (driver := rt.block.driver) is not None:   # it knows: nothing more to read
         out.notice = driver.cold().words
         return out
     if out.phase == "cold_start" and shape == "login" and (words := _login_check_notice(rt.last_canary)):
         out.notice = words   # no allocation on a login node: what the service says of its check, once looked up
-    eid = app.state.endpoint_id
-    if (out.phase != "cold_start" or not eid or not _billable(rt) or not rt.spend_confirmed
-            or not facility_caps(app).can_meter_scheduler):
-        return out
-    async with app.lock:
-        if app.shapes.get(shape) is not rt or app.state.endpoint_id != eid:
-            return out
-        now = time.monotonic()
-        probed = rt.block   # the block the probe reads (read before it, as the probe reads it)
-        if probed.cold_since is None:
-            probed.cold_since = now
-        since = probed.cold_since
-        elapsed, seen = now - since, rt.probe_said
-        busy = calls._login_busy(app)
-    if elapsed < PROVISION_GRACE_S:
-        return out
-    if seen is not None and seen[0] is probed and seen[1] >= since and now - seen[1] < _COLD_PROBE_REUSE_S:
-        found, refused = seen[2], seen[3]
-    elif busy:  # its one worker is running a command: a probe would wait behind it
-        found, refused = "", False
-    else:
-        try:
-            found, probe = await asyncio.wait_for(bring_up._probe_cold_block(app, shape, rt, eid, elapsed),
-                                                  _COLD_PROBE_WAIT_S)
-        except TimeoutError:
-            found, probe = "", None
-        refused = probe is not None and probe.refused
-    if refused:
-        async with app.lock:   # as the look would start: the agent may have started a login command meanwhile
-            look = not calls._login_busy(app) and bring_up._look_owed(rt, probed)
-        if look and (voided := await bring_up._void_logged_refusal(app, shape, rt, eid, probed)) is not None:
-            return ShellOutcome(phase="failed", block_state="cold", notice="scheduler compute shape: " + voided)
-    if found:
-        out.notice = f"{out.notice} {found}" if out.notice else found
     return out
 
 
@@ -448,7 +388,7 @@ async def _dispatch_counted(
     sent_block = rt.block
     driver = sent_block.driver
 
-    def tracked() -> bool:   # (a block with a driver of its own answers whatever became of the runner)
+    def tracked() -> bool:   # (a node job answers whatever became of the runner)
         return (rt.runner is runner or driver is not None) and runner.endpoint_id == app.state.endpoint_id
 
     try:
@@ -456,10 +396,7 @@ async def _dispatch_counted(
             # submit; wait a bounded time OFF the lock, else hand back a handle
             fut = (runner.submit(payload()) if driver is None else
                    driver.send(payload(), session=session_id, key=result_key, ceiling=runner.walltime))
-            # on the record while it runs (#24): a server that restarts mid-command must still see it
-            warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
-                                      runner.walltime)
-            if driver is not None:   # (and for a later server, whose stop asks the node what it runs)
+            if driver is not None:   # on the record while it runs: a later server's stop asks the node what it runs
                 fut.record = functools.partial(
                     task_polls.record_interactive, app, fut.task_id, shape=shape, session_id=session_id,
                     result_key=result_key, handle=None, block_row=driver.row)
@@ -511,10 +448,6 @@ async def _dispatch_counted(
         async with app.lock:
             _hand_back(rt, sent_block)
             counted = None
-            if fut is not None:  # a future that failed on the client's side alone: the task may live on — evidence
-                warmth._keep_lost_command(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
-                                          ceiling_s=runner.walltime)
-                warmth._note_command_done(app, fut)  # its result is in: off the record
             if guard is not None and (refused := warmth._guard_refusal(out, guard)) is not None:
                 # refused on a replacement block: nothing ran, so no submission and no proof of life — the reap
                 return warmth._wrong_block_outcome(app, shape, rt, guard, refused, reset=reset)
@@ -998,9 +931,9 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
 
 
 def _earlier_command(app: AppCtx, task_id: str) -> str | ShellOutcome | None:
-    """A poll handle for a command an earlier server sent to a block with a driver of its own, by the task id its answer
-    carried: looked for again where it ran (`counterpart_driver.earlier_command`). An answer, where this session has to
-    connect first. None: it is not one. Under the caller's app.lock."""
+    """A poll handle for a command an earlier server sent to a block that is a job of hpc-bridge's own, by the task id
+    its answer carried: looked for again where it ran (`counterpart_driver.earlier_command`). An answer, where this
+    session has to connect first. None: it is not one. Under the caller's app.lock."""
     found = counterpart_driver.earlier_command(app, task_id)
     if found is None:
         return None
@@ -1019,7 +952,7 @@ async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     or a failure), settled into the handle as a future of our own, dated by when it ended (warmth._settle_handle) and
     said as read from the service; None while the service has it pending, when it was looked up within
     runner.LOOK_EVERY_S, or when it cannot be read. A future the SDK failed on the client's side alone is not looked up
-    here: it resolves as a lost command, as before (warmth._keep_lost_command)."""
+    here: it resolves as a lost command."""
     handle = app.tasks.get(task_id)
     rt = getattr(handle, "runtime", None) if handle is not None else None
     runner = getattr(rt, "runner", None) or getattr(app.shapes.get(handle.shape) if handle else None, "runner", None)

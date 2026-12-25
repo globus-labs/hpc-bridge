@@ -22,7 +22,6 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -112,8 +111,7 @@ async def test_1_a_warm_billed_block_says_its_spend_is_node_hours_not_a_free_tie
 
 @pytest.fixture
 def world(tmp_path):
-    sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
+    return _app(tmp_path, FakeSched(tmp_path / "sched", user="u")).test_world
 
 
 def _unlimited(monkeypatch):
@@ -192,7 +190,7 @@ def test_3_polaris_renders_the_configs_drain_period_or_none():
 @pytest.fixture
 def pbs(tmp_path):
     sched = FakeSched(tmp_path / "sched", scheduler="pbs", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]))
+    return _app(tmp_path, sched, scheduler="pbs", partitions=[WORKQ]).test_world
 
 
 async def test_4_pbs_drain_leaves_a_running_job_running(pbs):

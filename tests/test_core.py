@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import core, warmth
+from hpc_bridge import core
 from hpc_bridge.agents import IMPLICIT, Agent
 from hpc_bridge.context import TaskHandle, connected
 from hpc_bridge.core import Core
@@ -30,9 +30,8 @@ SRC = ROOT / "src" / "hpc_bridge"
 # bottom to top; server.py is above them all
 LAYERS = ("tool_titles", "block_runner", "facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls",
           "elsewhere", "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "node_job",
-          "counterpart_driver", "session_block", "bring_up", "commands", "swarm_sched", "pool_tasks", "parsl_pool",
-          "mep_pool", "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping",
-          "core")
+          "counterpart_driver", "session_block", "bring_up", "commands", "swarm_sched", "mep_pool", "chunk_evidence",
+          "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping", "core")
 
 
 def _tree(name: str) -> ast.Module:
@@ -74,14 +73,11 @@ def test_no_tool_module_imports_one_above_it():
 
 # bottom to top: each of these imports only those before it
 QUEUE = ("ledger_session", "ledger_listing", "row_engine", "pool_backend", "globus_tasks", "block_terms", "pool_terms",
-         "pool_tasks", "session_block", "parsl_pool", "mep_pool", "chunk_evidence", "counterpart_pool",
-         "counterpart_block", "backends", "work_queue")
+         "session_block", "mep_pool", "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue")
 # who may import the ones a facility's compute is behind; `block_terms` and `pool_terms` are words anyone may use
 IMPORTED_ONLY_BY = {
-    "globus_tasks": {"pool_tasks", "session_block", "task_polls"},
-    "pool_tasks": {"parsl_pool", "mep_pool"},
+    "globus_tasks": {"mep_pool", "session_block", "task_polls"},
     "session_block": {"backends"},
-    "parsl_pool": {"backends"},
     "mep_pool": {"backends"},
     "chunk_evidence": {"counterpart_pool", "counterpart_block"},
     "counterpart_pool": {"backends", "counterpart_block"},
@@ -156,12 +152,13 @@ def test_no_import_leads_back_to(name):
 
 def test_the_queue_knows_no_kind_of_pool_and_no_pool_knows_the_queue_or_another_kind():
     graph = _graph()
-    kinds = {"session_block", "parsl_pool", "mep_pool"}
-    assert not graph["work_queue"] & {*kinds, "pool_tasks", "globus_tasks"}
-    for name in ("pool_tasks", *kinds):
-        assert not graph[name] & {"work_queue", "backends"}, name
+    kinds = {"session_block", "counterpart_block", "mep_pool", "counterpart_pool"}
+    assert not graph["work_queue"] & {*kinds, "globus_tasks"}
     for name in kinds:
-        assert not graph[name] & (kinds - {name}), name
+        assert not graph[name] & {"work_queue", "backends"}, name
+    for block, pool in (("session_block", "mep_pool"), ("counterpart_block", "mep_pool"),
+                        ("session_block", "counterpart_pool")):
+        assert pool not in graph[block] and block not in graph[pool], (block, pool)
 
 
 def _names(name: str) -> tuple[set[str], set[str]]:
@@ -194,6 +191,50 @@ def test_no_patch_is_lost_on_a_name_server_only_re_exports():
             if m.group(1) in own and m.group(2) not in own[m.group(1)][0] | own[m.group(1)][1]:
                 lost.append(f"{p.name}: {m.group(1)}.{m.group(2)}")
     assert not lost, lost
+
+
+# ---- a personal endpoint runs nothing that bills (Stage 11) ----
+
+# what a Globus Compute template that asks a scheduler for nodes cannot be written without
+SCHEDULER_TEMPLATE = re.compile(r"(Slurm|PBSPro|Torque|LSF|GridEngine|Cobalt|HTCondor|Kubernetes)\w*(Provider|Launcher)|"
+                                r"\w+Launcher\b|#SBATCH|#PBS|\b(launcher|partition|queue|account|walltime|"
+                                r"nodes_per_block|scheduler_options|select_options):\s")
+
+
+def _said(path: Path) -> list[tuple[int, str]]:
+    """(line, text) of every string in `path` that is not a docstring, an f-string's own text too."""
+    tree = ast.parse(path.read_text())
+    docs = {id(n.body[0].value) for n in ast.walk(tree)
+            if isinstance(n, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+            and n.body and isinstance(n.body[0], ast.Expr)}
+    return [(n.lineno, n.value) for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+
+
+def test_the_personal_endpoint_has_one_template_and_it_names_no_scheduler():
+    """RATCHET. What bills on a personal route is a job hpc-bridge submits itself, so `facility/remote.py` holds one
+    engine template: a worker on the login node. A second one, or a scheduler's in it, is a second way to be billed."""
+    said = _said(SRC / "facility" / "remote.py")
+    engines = [text for _line, text in said if "engine:" in text]
+    assert len(engines) == 1, [t[:80] for t in engines]
+    assert re.findall(r"type: (\w+Provider)", engines[0]) == ["LocalProvider"]
+    assert len(engines[0].splitlines()) <= 20
+    assert not [(line, m.group(0)) for line, text in said if (m := SCHEDULER_TEMPLATE.search(text))]
+
+
+def test_the_template_rule_sees_the_templates_it_forbids():
+    for text in ("type: SlurmProvider", "type: PBSProProvider", "  launcher:\n    type: SrunLauncher",
+                 "scheduler_options: '#SBATCH --gpus=1'", "    nodes_per_block: 2"):
+        assert SCHEDULER_TEMPLATE.search(text), text
+
+
+def test_personal_compute_has_no_switch_and_no_second_pool():
+    """RATCHET. Node jobs are how a personal route runs, not a choice: no flag to turn them off, and no pool behind
+    Globus Compute but a facility endpoint's own."""
+    assert not (SRC / "parsl_pool.py").exists()
+    named = [f"{p.relative_to(ROOT)}:{line}" for p in sorted(SRC.rglob("*.py")) for line, text in _said(p)
+             if re.search(r"HPC_BRIDGE_COUNTERPART_(POOL|REPL)", text)]
+    assert not named, named
 
 
 # ---- Core: a session, with no MCP server anywhere --------------------------------------------------------------------
@@ -289,9 +330,9 @@ def test_two_calls_have_their_own_notes_and_agent():
     assert two.app.call.login_landed != "signed in" and (one.agent.id, two.agent.id) == ("a1", "a2")
 
 
-async def test_close_ends_every_facility_s_work(monkeypatch):
+async def test_close_ends_every_facility_s_work():
     session, bound = _facilities("anvil", "delta")
-    closed, written = [], []
+    closed = []
 
     class Runner:
         def __init__(self, name: str) -> None:
@@ -300,7 +341,6 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
         def close(self) -> None:
             closed.append(self.name)
 
-    monkeypatch.setattr(warmth, "_persist_checks", lambda app, eid: written.append(eid))
     for name, context in bound.items():
         context.state.endpoint_id = f"ep-{name}"
         _shape_runtime(session.app.on(context), "compute").runner = Runner(name)
@@ -311,7 +351,6 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
     ran = session.app.reconciler.start("batch", asyncio.sleep(3600))
     await session.close()
     assert sorted(closed) == ["a swarm's", "anvil", "anvil's builds", "delta", "delta's builds"]
-    assert sorted(written) == ["ep-anvil", "ep-delta"]
     assert ran.cancelled() and not any(c.tasks for c in bound.values())
 
 

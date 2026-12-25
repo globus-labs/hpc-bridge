@@ -15,11 +15,20 @@ it is the preset; an account it remembers from an earlier session is only sugges
 without asking. Jobs have a budget of their own, approved once: see [Jobs and their budget](#jobs-and-their-budget).
 
 Changing the partition, the account, the size or the walltime later means a new block, so it asks again, and the
-switch does not cancel the old block. On an SSH-bootstrap facility it idles out on its own, and a stop before you
-confirm the new block ends it at once. On a facility-run endpoint nothing can cancel it: the agent gives you its job id, when
+switch does not by itself end the old block at once. On your own endpoint over SSH, hpc-bridge cancels the old job once
+its node says nothing runs there, and until then names and counts it. On a facility-run endpoint nothing can cancel it: the agent gives you its job id, when
 hpc-bridge knows it, and the command that ends it. The partition, account, size and walltime you chose are kept for
 the session, after a stop too. On a facility-run, compute-only endpoint there is no free tier at all, so the question
 comes at the first command.
+
+## What a block is
+
+On your own endpoint (the SSH bootstrap), a compute block is an ordinary batch job that hpc-bridge submits for you.
+`squeue` or `qstat` shows it as `hpcb-job-…`, and you can cancel it there as you would any job. Its node takes your
+commands through the Academy exchange, a hosted message service, so compute there needs your consent to that exchange
+(asked in your browser the first time; [The Globus login](login.md)) and compute nodes that can reach it. A campaign's
+blocks are jobs of the same kind. The first block on a facility also installs a small program of hpc-bridge's in your
+home there, which can add a minute or two. On a facility-run endpoint, the block is started by the facility's endpoint.
 
 ## What a block costs
 
@@ -54,7 +63,8 @@ confirmed in it. The unit is the one the terms named: your allocation's own (GPU
 else the scheduler's billing units, else node-hours. A node-hour is not your allocation's unit on most Slurm sites,
 where a service unit is often a core-hour. While a block runs, the figure is the larger of the scheduler's own reading
 and hpc-bridge's clock; after it ends, the scheduler's, where hpc-bridge can read it. Amounts in two units are given
-apart, never added.
+apart, never added. A cancelled job that the scheduler's accounting does not list yet is counted at its worst case until
+it does, and a reading made while it was still queued says nothing about what it billed afterwards.
 
 Where the rate is not known, set `HPC_BRIDGE_CHARGE_FACTOR` to your allocation's service-unit rate per node-hour, and the
 figure is node-hours × that rate. The rate is for one facility: once the session has spent on a second one, each amount
@@ -73,9 +83,9 @@ Your working directory and environment persist between commands on the same bloc
 A command that takes longer than about two minutes comes back as a running task with a handle, and
 the agent polls it for you. This is the right way to run long work: a running task keeps the block
 busy, so the idle timeout never reclaims it under you. Do not ask for work to be backgrounded with
-`nohup` or `&`; a detached process does not count as activity, and the block can be released while it
-is still running. If the endpoint disappears while a task is pending, the task is reported as
-orphaned rather than left to poll forever.
+`nohup` or `&`: hpc-bridge cannot poll a detached process. On a facility-run endpoint it does not keep the block alive, so
+the block can be released while it is still running; on your own endpoint it keeps the block's job running, and billing,
+with nothing to show for it. A command is reported as lost only when the block it ran on is gone.
 
 A task cannot outlive its block (the block's walltime is 30 minutes on Expanse by default, 15 on Anvil's facility
 endpoint). Each task's limit is the block's walltime less 20 seconds, counted from when the task starts. A task that
@@ -135,17 +145,13 @@ instead.
 A session can be connected to several facilities at once. A stop is for one of them, and its answer names what the
 session still has up on the others, so ask the agent to stop each one.
 
-- **SSH-bootstrap facility:** the agent cancels the block through the scheduler and confirms it is
-  gone. The stop also waits for hpc-bridge's own check (the small task it sends to see whether a block
-  is up) to be dropped, since the endpoint could start a block to run it; until then it says spend is
-  not confirmed stopped, and the agent calls stop again. If the small worker process that held the
-  check failed and exited without reporting it (a Globus Compute race), the stop reads that on the login
-  node, for free, and confirms. A check that stays queued ends with a teardown.
-  Each block request runs a small worker process for that block on the login node, which exits ten
-  minutes after its last task (`HPC_BRIDGE_UEP_IDLE_HEARTBEATS`). Your personal endpoint on the login node stays online, costing nothing (it is a
-  `globus-compute-endpoint` process in your home directory there), so the next session reconnects with
-  no SSH. Ask for a teardown only if you want that endpoint removed entirely, for instance because your
-  facility forbids persistent processes on login nodes.
+- **SSH-bootstrap facility:** the agent cancels the block's job (`scancel` or `qdel`) and says it is stopped only once
+  the scheduler no longer lists it. Until then it says `draining`, with what is left and, where it matters, the commands
+  you can run yourself. A block another session of yours is still using is named and left alone, and a teardown is
+  refused while there is one (below). Your personal endpoint on the login node stays online, costing nothing (a `globus-compute-endpoint` process in
+  your home directory there), so the next session reconnects with no SSH. It runs only your login-node commands. Ask for
+  a teardown only if you want it removed entirely, for instance because your facility forbids persistent processes on
+  login nodes.
 - **Facility-run endpoint:** hpc-bridge has no cancel channel into the facility's block, so a stop
   issues no cancel. No more work is sent, and the block keeps billing until the facility's idle
   timeout reclaims it (about ten minutes on `globus-labs`) or its walltime ends. The stop says so
@@ -172,12 +178,15 @@ session still has up on the others, so ask the agent to stop each one.
 - **Batches:** a stop is refused while a batch's rows are running on the block. Ask the agent to abort the batch, or
   let its rows finish, then stop.
 
-A stop is refused while a command of yours is still running on the block, because releasing the block
-would not end it: the endpoint would start another block to finish it. Interrupting a long command
-(Esc in Claude Code) cancels the agent's call, not the command. The command keeps running on the block
-as a task, and the stop is refused until it ends or the agent polls it to completion. On an SSH-bootstrap
-facility a teardown abandons it. On a facility-run endpoint nothing can end it early, and the stop waits
-for it unless it has had no result long after its time limit. It is then presumed lost and abandoned.
+A stop is refused while a command of yours is still running on the block, because it would cut that command off (your
+own endpoint) or could not end it (a facility-run one). Interrupting a long command (Esc in Claude Code) ends it on your
+own endpoint, and leaves the block; on a facility-run endpoint it cancels only the agent's call, and the command keeps
+running as a task until it ends or the agent polls it to completion. On your own endpoint a teardown abandons it. On a
+facility-run endpoint nothing can end it early, and the stop waits for it unless it has had no result long after its
+time limit. It is then presumed lost and abandoned.
+
+An endpoint you run yourself (`HPC_BRIDGE_ENDPOINT_ID`) behaves like a facility-run one: a stop says `draining`, and a
+teardown only disconnects from it.
 
 ## A block an earlier session left
 
@@ -193,13 +202,21 @@ against the scheduler before it starts anything:
   `down` only once that is confirmed; otherwise it says `draining` and gives you the job id and the command that
   ends it.
 
-Only blocks started from this machine by a session that is gone are reused or released; a block another session is
-still using, or another machine started, is named and never touched. On a facility-run endpoint the earlier block is
-named but can't be checked or cancelled, like any block there.
+Only blocks started from this machine by a session that is gone are reused, or released by a stop; a block another
+session is still using, or another machine started, is named and left alone. A **teardown** of your own endpoint is
+refused while another running session has a block there, because once the endpoint is gone hpc-bridge cannot end that
+block any more. The answer names its job, and nothing is cancelled or changed: ask for a stop in that session first,
+then for the teardown again. If you can't get to that session, cancel the job yourself with the command shown.
+
+A block that an **older version of hpc-bridge** started on your own endpoint is named too, but never cancelled or
+reused: cancel it yourself with the command shown. It
+normally ends with its endpoint too, but hpc-bridge cannot confirm that after a teardown: check with the command. On a
+facility-run endpoint the earlier block is named but can't be checked or cancelled, like any block there.
 
 ## If you walk away
 
 Idle blocks release themselves after the facility's timeout. A session that ends without a stop
-therefore costs at most that timeout on top of what you used. Quitting Claude Code does not cancel
+therefore costs at most that timeout on top of what you used (on your own endpoint the block's job ends itself after the
+same idle time, once nothing runs on it). Quitting Claude Code does not cancel
 a block; ask for a stop first if you want it released now. Jobs run on until they finish, reach their walltime or
 reach their budget's deadline; ending a session does not cancel them.

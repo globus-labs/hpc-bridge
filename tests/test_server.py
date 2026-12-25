@@ -2,7 +2,6 @@ import time
 from pathlib import Path
 
 import pytest
-from globus_compute_sdk.errors import TaskExecutionFailed
 
 from hpc_bridge import binding
 from hpc_bridge.context import Block, PendingPreauth
@@ -12,25 +11,18 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _shape_runtime, mcp
 from tests.fakes import FakeFacility
-from tests.support.runners import _DoneFuture, _FakeRunner, _PendingFuture, _Res, _sdk_get_task
+from tests.support import node_block
+from tests.support.runners import _DoneFuture, _FakeRunner, _PendingFuture, _Res
 from tests.support.sessions import (
     _SBATCH_REFUSED,
-    _bash,
     _confirm_slurm,
     _Ctx,
-    _job_answer,
-    _none,
     _queued_app,
-    _restarted_app,
-    _scripted_login,
-    _settle_clock,
-    _skew,
-    _ssh_app,
-    _stub_scheduler,
     _unbound_app,
     _wait_for_the_ops,
     _warm_app,
 )
+from tests.test_batch_phase2a import pbs, world  # noqa: F401 - the fixtures, by name
 
 # The Anvil SSH entry left the registry 2026-09-04 (Anvil is its multi-user endpoint there); the SSH startup-path
 # tests below keep using the retired entry as a fixture.
@@ -64,31 +56,6 @@ async def test_billed_compute_result_surfaces_its_idle_and_task_bounds():
     assert "poll" in low, f"warm compute notice must name the poll-handle behaviour; got {res.notice!r}"
     assert "detach" in low, f"warm compute notice must warn against detaching long work; got {res.notice!r}"
     assert "110" not in low, f"the ~110s per-task cap is gone in item 2; got {res.notice!r}"
-
-
-def test_pilot_status_cmd_and_summarize():
-    # #32: the read-only pilot query is scheduler-specific and marker-scoped; the summary maps the
-    # scheduler state to a category (a rejected pilot -> "no pilot in the scheduler").
-    from hpc_bridge.server import _pilot_status_cmd, _summarize_pilot
-    assert "qstat -x -f" in _pilot_status_cmd("pbs", "E") and "uep.E" in _pilot_status_cmd("pbs", "E")
-    slurm_cmd = _pilot_status_cmd("slurm", "E")
-    assert "squeue" in slurm_cmd and "uep.E" in slurm_cmd
-    # awk filters the marker (exits 0 on no-match) — no `grep`, whose non-zero no-match exit could
-    # mask the empty "no pilot -> rejected" result under a pipefail shell.
-    assert "grep" not in slurm_cmd and "index($0" in slurm_cmd
-    from hpc_bridge.server import PROVISION_GRACE_S
-    past = PROVISION_GRACE_S + 5
-    # a VISIBLE pilot is categorized at once, regardless of the grace clock
-    assert _summarize_pilot("R 42.aurora\n", 0)[0] == "starting"
-    assert _summarize_pilot("Q 42.aurora\n", 0)[0] == "queued"
-    assert _summarize_pilot("H 42.aurora\n", 0)[0] == "held"
-    assert _summarize_pilot("PENDING 42\n", 0)[0] == "queued"   # slurm long-form
-    assert _summarize_pilot("RUNNING 42\n", 0)[0] == "starting"
-    # NO pilot: quiet during the cold-start grace (no false alarm), 'rejected' only past it
-    early = _summarize_pilot("", 0)
-    assert early[0] == "starting" and early[1] == ""
-    late = _summarize_pilot("", past)
-    assert late[0] == "rejected" and "REJECTED" in late[1] and "qstat" in late[1]
 
 
 _REJECTED = CanaryResult(ok=False, error="GlobusAPIError: 400 user_endpoint_config failed validation")
@@ -158,56 +125,6 @@ async def test_run_shell_cold_outcome_carries_dispatch_error():
     out = await _run_shell(app, "echo hi", shape="compute")
     assert out.phase == "cold_start"
     assert "failed validation" in (out.notice or "")
-
-
-def _split_shape_factory(login_res):
-    """A runner_factory whose COMPUTE runner fails the canary (-> provisioning) while its LOGIN
-    runner is warm and returns `login_res` from run() — so the #32 pilot query has something to read."""
-    def factory(eid, user_endpoint_config=None, **_kw):  # **_kw absorbs walltime/timeout (#31 _runner_for)
-        if user_endpoint_config and user_endpoint_config.get("compute"):
-            return _FakeRunner(eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-        return _FakeRunner(eid, login_res)
-    return factory
-
-
-async def test_provisioning_billed_block_surfaces_pilot_rejection():
-    # #32: PAST the cold-start grace, a billed block with NO pilot in the scheduler gets the rejection
-    # hint (not a silent "allocating…"). We pre-age the grace clock to land past the window.
-    import time as _time
-
-    from hpc_bridge.server import PROVISION_GRACE_S
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
-    app.runner_factory = _split_shape_factory(_Res(0, "", ""))  # empty pilot query -> no pilot
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)   # the request: its grace starts here
-    _shape_runtime(app, "compute").block.cold_since = _time.monotonic() - (PROVISION_GRACE_S + 10)
-    res = await _ensure_endpoint_up(app, shape="compute")   # polled again past it
-    assert res.status == "provisioning"
-    assert "REJECTED" in (res.notice or ""), f"expected a rejection hint past grace; got {res.notice!r}"
-
-
-async def test_provisioning_within_grace_does_not_cry_rejection():
-    # #32 (the globus1 false-alarm fix): during the normal cold-start window a not-yet-visible pilot
-    # must NOT be called rejected — the notice stays the plain "allocating…".
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
-    app.runner_factory = _split_shape_factory(_Res(0, "", ""))  # no pilot visible yet
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)  # fresh -> elapsed ~0
-    assert res.status == "provisioning"
-    assert "REJECTED" not in (res.notice or "") and "allocating nodes" in (res.notice or "")
-
-
-async def test_provisioning_notice_reports_queued_pilot():
-    # When the pilot IS queued, the notice says so (an honest wait, not a false rejection).
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile())
-    app.runner_factory = _split_shape_factory(_Res(0, "PENDING 8675991\n", ""))
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "provisioning"
-    assert "queued" in (res.notice or "") and "8675991" in (res.notice or "")
 
 
 async def test_ensure_endpoint_up_provisioning_when_manager_up_but_worker_cold():
@@ -281,24 +198,6 @@ async def test_poll_task_and_reset_session_tools_hand_the_agent_the_marked_end(m
     out = await getattr(server, tool)(*args, ctx=_Ctx(_unbound_app()))
     assert out.stdout.startswith("[hpc-bridge: stdout too long") and out.stdout.endswith("row 5000\n")
     assert out.notice and out.notice.startswith("stdout too long for one result")
-
-
-async def test_pilot_probe_reads_a_long_scheduler_history_uncut():
-    # PBS `qstat -x` keeps finished jobs for weeks; a reused endpoint's leftover pilots (271 = our own release) pass
-    # 16,000 chars at ~115 rows. A cut result's marker line read as a LIVE pilot turned "rejected" into "queued".
-    from hpc_bridge import scheduler_ops, server
-    from hpc_bridge.runner import MAX_OUTPUT_CHARS
-
-    rows = "".join(f"F {6200000 + i}.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov 271 Job run at Mon Oct 05 at 14:02 "
-                   "on (x3005c0s37b1n0:ncpus=64:ngpus=4) and finished\n" for i in range(130))
-    assert len(rows) > MAX_OUTPUT_CHARS
-    app = _warm_app(rows)
-    cat, _ = await scheduler_ops._pilot_status_over_login(app, "eid", 10_000, server._login_runner(app))
-    assert cat == "rejected"  # no live pilot, past the grace
-    died = rows + "F 6300000.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov 1 Job run and failed\n"
-    app = _warm_app(died)
-    cat, _ = await scheduler_ops._pilot_status_over_login(app, "eid", 10, server._login_runner(app))
-    assert cat == "finished"
 
 
 async def test_run_shell_cold_returns_cold_start():
@@ -451,758 +350,39 @@ async def test_ensure_endpoint_up_reports_down_on_provision_failure():
     assert res.notice and "Linux" in res.notice
 
 
-async def test_stop_releases_block_over_login_and_keeps_endpoint(monkeypatch):
-    # Option A: stop `scancel`s the block over the LOGIN shape (AMQP, no SSH) and LEAVES the manager
-    # online for reuse — it must NOT call the facility teardown / gce stop, and must keep the
-    # endpoint_id + login shape so a reconnect is zero-SSH.
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
+# --- a stop decided by its evidence ----------------------------------------------------------------------------------
 
-    class _NoTeardown(FakeFacility):
-        async def teardown(self, eid):  # must NOT be called under Option A
-            raise AssertionError("stop must not tear the endpoint down")
 
-    f = _NoTeardown()
-    app = AppCtx(facility=f, profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=slurm_runner)
-    app.shapes["login"] = ShapeRuntime(
-        user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0)
-    )
-    seen = {}
-
-    async def fake_run_shell(a, command, session_id="default", shape="compute"):
-        seen["shape"], seen["cmd"] = shape, command
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released 123\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
-    res = await _stop_endpoint(app)
-    assert seen["shape"] == "login"  # the scancel rode AMQP, not SSH
-    assert "scancel" in seen["cmd"] and "uep.eid-1" in seen["cmd"]
-    assert "compute" not in app.shapes  # billed shape dropped -> a later run re-provisions fresh
-    assert slurm_runner.closed  # its (now-dead) runner was closed
-    assert "login" in app.shapes  # login shape kept (warm, free, for cheap reconnect)
-    assert app.state.endpoint_id == "eid-1"  # endpoint NOT torn down
-    assert res.status == "down"  # cancel CONFIRMED (login channel was warm) -> honest "down"
-    assert res.endpoint_id == "eid-1" and res.block_state == "cold"
-    assert "online for reuse" in (res.notice or "")
-
-
-async def test_stop_is_honest_when_release_channel_is_cold(monkeypatch):
-    # Issue #24: if the login release channel is cold, the scancel dispatch comes back non-complete
-    # ("allocating nodes…"), so the cancel is NOT confirmed. stop_endpoint must NOT then claim
-    # status="down" (an agent reading that walks away while the block keeps burning). It reports the
-    # honest status="draining" and says spend is not confirmed stopped — idle-release backstops it.
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    app.facility.manager_up = True  # the MANAGER is online; only the login WORKER is cold (not a gone endpoint)
-    slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=slurm_runner)
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
-    calls = {"n": 0}
-
-    async def cold_run_shell(a, command, session_id="default", shape="compute"):
-        calls["n"] += 1  # login worker never warms -> every dispatch is a cold_start (not complete)
-        return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", cold_run_shell)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining"  # honest: NOT "down" while the cancel is unconfirmed
-    assert res.status not in ("down", "stopped")
-    assert "not confirmed" in (res.notice or "").lower()
-    assert calls["n"] >= 2  # it RETRIED the cold channel rather than giving up on the first miss
-    assert "compute" not in app.shapes and slurm_runner.closed  # billed shape still dropped (spend clock banked)
-
-
-def _queued_check(runner, task_id="check-1"):
-    """A check (canary) `runner` sent that no worker has answered: still queued on the compute user endpoint."""
-    fut = _PendingFuture()
-    fut.task_id = task_id
-    runner.checks.append(fut)
-    return fut
-
-
-async def test_stop_during_provisioning_is_draining_not_down(monkeypatch):
-    # The stop-during-provisioning race (spend_revoked, 2026-09-05): the block was REQUESTED (spend_confirmed) but never
-    # CONFIRMED running, and the scancel finds no job yet ("released none"). Our check is still queued on the endpoint,
-    # which can start a block for it after this stop: claiming "down" would leak that pilot (live 2026-10-16,
-    # queued_check_relaunch), so the stop says `draining` — from the check, not from a clock.
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    app.facility.manager_up = True  # the endpoint is up (not orphaned) — only the block isn't visible yet
-    slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
-    _queued_check(slurm_runner)
-    app.shapes["compute"] = ShapeRuntime(
-        user_endpoint_config={"compute": True}, runner=slurm_runner,
-        spend_confirmed=True, block=Block(),  # requested, never confirmed running
-    )
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-
-    async def released_nothing(a, command, session_id="default", shape="compute"):
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", released_nothing)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and res.spend_stopped is not True
-    assert "is still queued on the endpoint" in (res.notice or "") and "only teardown_endpoint does" in (res.notice or "")
-
-    # RECOVERY on a fresh compute user endpoint: the stop looks again while our check is queued — "released none", then
-    # the pilot lands and is cancelled, and the endpoint gives the check up: `down` in ONE call
-    skew = _skew(monkeypatch)
-    _settle_clock(monkeypatch, skew)
-    app3 = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-3"))
-    app3.facility.fresh_ueps = True
-    runner3 = _FakeRunner("eid-3", _Res(0, "", ""))
-    _queued_check(runner3)
-    app3.shapes["compute"] = ShapeRuntime(
-        user_endpoint_config={"compute": True}, runner=runner3, spend_confirmed=True, block=Block(),
-    )
-    app3.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    seq = ["released none\n", "released none\n", "released 12345\n"]  # pilot lands on the 3rd look
-    runner3.lookup = lambda tid: ({"pending": True, "status": "waiting-for-nodes"} if seq else
-                                  {"pending": False, "status": "failed"})
-
-    async def lands_then_cancelled(a, command, session_id="default", shape="compute"):
-        return ShellOutcome(phase="complete", exit_code=0, stdout=seq.pop(0) if seq else "released none\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", lands_then_cancelled)
-    res3 = await _stop_endpoint(app3)
-    assert res3.status == "down" and "released 12345" in (res3.notice or "")  # caught the late pilot in ONE stop call
-
-    # control: a block CONFIRMED running (warm), no check of ours queued, whose scancel finds nothing: honest "down"
-    app2 = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-2"))
-    app2.shapes["compute"] = ShapeRuntime(
-        user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-2", _Res(0, "", "")),
-        spend_confirmed=True, block=Block(warm_confirmed_at=1.0),  # was confirmed running
-    )
-    app2.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", released_nothing)
-    assert (await _stop_endpoint(app2)).status == "down"
-
-
-async def test_stop_retries_cold_channel_then_confirms(monkeypatch):
-    # The first dispatch wakes the cold login worker (returns cold_start); a bounded retry catches
-    # it once warm and CONFIRMS the cancel -> honest "down". This is the common, recoverable case.
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
-    calls = {"n": 0}
-
-    async def warming_run_shell(a, command, session_id="default", shape="compute"):
-        calls["n"] += 1
-        if calls["n"] == 1:  # cold on the first hit (worker scaled in) ...
-            return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released 456\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", warming_run_shell)
-    res = await _stop_endpoint(app)
-    assert res.status == "down"  # ... confirmed on retry
-    assert calls["n"] == 2 and "online for reuse" in (res.notice or "")
-
-
-# --- a stop decided by its evidence: our checks still queued on a compute user endpoint (#24) ------------------------
-# Live 2026-10-15 (submit_policy_rejected, slurm_worker_died): ensure_endpoint_up said REJECTED / pilot FINISHED, then
-# stop_endpoint said "still being submitted … one may land shortly", and the agents believed the earlier answer. Live
-# 2026-10-16 (queued_check_relaunch): on main a stop answered `down` "released 4" while our check was still queued, and
-# the endpoint submitted job 5 for it 53 s later. Now a stop answers `down` only once every check of ours has resolved.
-
-
-def _kinds(log):
-    return [k for k, _ in log]
-
-
-async def _dead_pilot_app(monkeypatch, *, pbs=False, fresh=False):
-    """A billed block, spend confirmed and still cold, whose provisioning probe reported its pilot FINISHED — the
-    slurm_worker_died cell's state: pilot 12, exit status 42; our check still queued."""
-    app, runner = _queued_app(monkeypatch, pbs=pbs, fresh=fresh)
-    rows = "F 12.pbsserver 42 Job failed\n" if pbs else "F 12 42 FAILED\n"
-    _scripted_login(monkeypatch, probes=[rows])
-    res = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert res.status == "provisioning" and "already FINISHED (exit status 42)" in res.notice
-    return app, runner
-
-
-async def test_a_stop_that_cancelled_the_pilot_of_a_check_still_queued_is_not_down(monkeypatch):
-    # the live hazard (2026-10-16, queued_check_relaunch phase 1, on main): our check queued, its pilot (job 4) in the
-    # queue; the stop cancelled it — "released 4" — and answered `down`; the endpoint submitted job 5 for the check 53 s
-    # later. An endpoint of an earlier plugin (one compute user endpoint) is not waited on: the answer is `draining`.
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    _scripted_login(monkeypatch, releases=["released 4\n"])
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and res.spend_stopped is not True
-    assert res.notice.startswith("compute block released over AMQP (released 4).")
-    assert "is still queued on the endpoint, which can start a block to run it" in res.notice
-
-
-async def test_a_check_still_queued_keeps_the_stop_draining(monkeypatch):
-    # the hazard: the scheduler holds none of ours, but our check is still queued — the endpoint can start a block for
-    # it (after a cancel parsl submits another while a task is outstanding). Main answered `down` here.
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and res.spend_stopped is not True and _kinds(log) == ["release"]
-    assert ("hpc-bridge's check for the block on the default partition (task check-1) is still queued on the endpoint, "
-            "which can start a block to run it") in res.notice
-    assert "only teardown_endpoint does" in res.notice and "about a minute" not in res.notice  # one user endpoint
-    assert "still being submitted" not in res.notice and "idle-release" not in res.notice
-    assert [c.tid for c in app.sent_checks[app.state.endpoint_id]] == ["check-1"]
-    # a second stop (the shape is gone) still sees it: the endpoint kept it
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app)).status == "draining"
-    # it resolves (failed: the endpoint gave it up) — the next stop is `down`, and forgets it
-    runner.checks[0].fail(TaskExecutionFailed("BadStateException", "0"))
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and res.spend_stopped is True and "has given up hpc-bridge's check" in res.notice
-    assert app.state.endpoint_id not in app.sent_checks
-
-
-async def test_a_check_the_service_says_is_still_pending_is_pending_whatever_the_local_future_says(monkeypatch):
-    # the local future can fail on the client's side alone (the SDK's result watcher quitting) while the task lives on:
-    # a registered task is asked about by id
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    runner.checks[0].fail(RuntimeError("SDK thread quit unexpectedly."))
-    runner.lookup = lambda tid: {"pending": True, "status": "waiting-for-nodes"}
-    for _ in range(2):   # the shape is gone after the first: the second stop still asks the service
-        _scripted_login(monkeypatch)
-        assert (await _stop_endpoint(app)).status == "draining"
-    # the service answers it failed (given up): `down`
-    runner.lookup = lambda tid: {"pending": False, "status": "failed", "task_id": tid}
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app)).status == "down"
-
-
-async def test_a_check_whose_task_cannot_be_looked_up_keeps_the_stop_draining(monkeypatch):
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-
-    def broken(tid):
-        raise RuntimeError("service unreachable")
-
-    runner.lookup = broken
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "its state could not be read from the service" in res.notice
-
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_a_fresh_user_endpoints_first_pilot_cancelled_ends_its_check_and_one_stop_is_down(monkeypatch, pbs):
-    # the design: a fresh compute user endpoint per block request, so the pilot this stop cancels is that endpoint's
-    # first — parsl reads it MISSING at its next status poll and fails our check (bad state). The stop waits (bounded)
-    # for that, releasing again as it looks, so one call usually ends `down`.
-    from hpc_bridge import config
-    from hpc_bridge.server import _stop_endpoint
-
-    skew = _skew(monkeypatch)
-    _settle_clock(monkeypatch, skew)
-    app, runner = _queued_app(monkeypatch, pbs=pbs, fresh=True)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    job = "4.pbs" if pbs else "4"
-    looks = {"n": 0}
-
-    def lookup(tid):  # given up ~60 s after the cancel: the first look sees it queued, a later one failed
-        looks["n"] += 1
-        return ({"pending": True, "status": "waiting-for-nodes"} if skew[0] < 60 else
-                {"pending": False, "status": "failed", "task_id": tid})
-
-    runner.lookup = lookup
-    log = _scripted_login(monkeypatch, releases=[f"released {job}\n"])
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and res.spend_stopped is True
-    assert f"compute block released over AMQP (released {job})" in res.notice
-    assert "has given up hpc-bridge's check" in res.notice and looks["n"] >= 2
-    assert skew[0] <= config.stop_check_wait_s() and _kinds(log).count("release") >= 2
-
-
-async def test_the_stops_wait_for_a_check_is_bounded_and_says_what_it_waited(monkeypatch):
-    from hpc_bridge import config
-    from hpc_bridge.server import _stop_endpoint
-
-    skew = _skew(monkeypatch)
-    _settle_clock(monkeypatch, skew)
-    app, runner = _queued_app(monkeypatch, fresh=True)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    runner.lookup = lambda tid: {"pending": True, "status": "waiting-for-nodes"}   # never given up
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and f"This stop waited {int(config.stop_check_wait_s())} s" in res.notice
-    assert "Call stop_endpoint again in about a minute" in res.notice and "teardown_endpoint ends it" in res.notice
-    assert config.stop_check_wait_s() - 1 < skew[0] <= config.stop_check_wait_s()
-    # an endpoint of an earlier plugin (one user endpoint, which relaunches instead) is not waited on
-    skew2 = skew[0]
-    app2, _runner2 = _queued_app(monkeypatch, fresh=False)
-    assert (await _ensure_endpoint_up(app2, confirm_spend=True)).status == "provisioning"
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app2)).status == "draining" and skew[0] == skew2
-
-
-async def test_a_check_that_ran_on_a_block_that_came_up_during_the_stop_gets_that_block_cancelled(monkeypatch):
-    # the check resolves OK during the stop: a block came up for it and ran it — still up, so one more release cancels
-    # it, and only then `down`
-    from hpc_bridge.server import _stop_endpoint
-
-    skew = _skew(monkeypatch)
-    _settle_clock(monkeypatch, skew)
-    app, runner = _queued_app(monkeypatch, fresh=True)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    runner.lookup = lambda tid: ({"pending": True, "status": "waiting-for-launch"} if skew[0] < 10 else
-                                 {"pending": False, "status": "success", "task_id": tid})
-    log = _scripted_login(monkeypatch, releases=["released none\n", "released none\n", "released 5\n"])
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and "released 5" in res.notice and "ran hpc-bridge's last check" in res.notice
-    assert _kinds(log).count("release") == 3
-
-
-async def test_a_check_sent_while_the_stop_released_is_counted_as_queued(monkeypatch):
-    # the release runs off the lock: a concurrent ensure_endpoint_up can send a new check meanwhile, which this stop
-    # never looked at — not a `down`
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    runner.checks[0].fail(TaskExecutionFailed("BadStateException", "0"))   # the endpoint gave the first check up
-    busy = {}
-
-    async def run(a, command, session_id="default", shape="compute"):
-        if "HPCB_ERR" not in command and not busy:
-            busy["ensure"] = await _ensure_endpoint_up(app)   # the concurrent call: it sends check-2
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n" if "HPCB_ERR" not in command
-                            else "", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    res = await _stop_endpoint(app)
-    assert busy["ensure"].status == "provisioning" and [c.task_id for c in runner.checks] == ["check-1", "check-2"]
-    assert res.status == "draining" and "(task check-2) is still queued on the endpoint" in res.notice
-
-
-async def test_a_task_of_ours_on_the_block_is_still_refused_before_any_check_is_looked_at(monkeypatch):
-    # the busy refusal comes first: releasing would not end our work (the endpoint relaunches for it)
-    from concurrent.futures import Future
-
-    from hpc_bridge.context import TaskHandle
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    app.tasks["compute-1"] = TaskHandle(future=Future(), shape="compute", session_id="default", command="sleep 180",
-                                        submitted_at=time.monotonic(), ceiling_s=1780.0)
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "up" and "can't stop yet" in res.notice and log == []
-
-
-async def test_stop_after_a_rejected_submission_is_down_and_says_nothing_was_created(monkeypatch):
-    from hpc_bridge.server import _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app()
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=_SBATCH_REFUSED))
-    res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
-    assert res.status == "down" and "REJECTED" in res.notice and "The new block was not created" in res.notice
-    log = _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    # the check failed with the rejection: nothing queued, nothing created — one look, and the words agree with
-    # the REJECTED answer instead of saying a block was released or may still land
-    assert stop.status == "down" and stop.spend_stopped is True and _kinds(log) == ["release"]
-    assert "nothing to cancel" in stop.notice and "REJECTED" in stop.notice and "no block was created" in stop.notice
-    assert "released over AMQP" not in stop.notice
-    assert "compute" not in app.shapes
-
-
-async def test_rejected_submission_on_pbs_is_down_with_one_look(monkeypatch):
-    # the PBS twin of the REJECTED → `down` (qsub refused: no job id)
-    from hpc_bridge.server import _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=(
-            "Failed to start block 0: Cannot launch job parsl.pbs.0: Could not read job ID from submit command "
-            "standard output; recode=38, stderr='qsub: Job violates queue and/or server resource limits'")))
-    res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
-    assert res.status == "down" and "REJECTED" in res.notice
-    log = _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and stop.spend_stopped is True and "nothing to cancel" in stop.notice
-    assert [c for k, c in log] and all("qdel" in c for k, c in log) and _kinds(log) == ["release"]
-
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_a_dead_pilot_whose_check_is_still_queued_is_draining_naming_it(monkeypatch, pbs):
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = await _dead_pilot_app(monkeypatch, pbs=pbs)
-    job = "12.pbsserver" if pbs else "12"
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and f"Pilot {job} FINISHED (exit status 42) before it ran it." in res.notice
-    assert "is still queued on the endpoint" in res.notice
-    assert "still being submitted" not in res.notice and "idle-release" not in res.notice
-
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_a_dead_pilot_whose_check_was_given_up_is_down_naming_it(monkeypatch, pbs):
-    # a fresh user endpoint's first pilot died before it connected: parsl reads it MISSING and fails our check — the
-    # stop's look sees that, and says so with the exit status the provisioning answer reported
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = await _dead_pilot_app(monkeypatch, pbs=pbs)
-    job = "12.pbsserver" if pbs else "12"
-    runner.checks[0].fail(TaskExecutionFailed("BadStateException: Error 1: EXIT CODE: 42", "0"))
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and res.spend_stopped is True and _kinds(log) == ["release"]
-    assert (f"Pilot {job} FINISHED (exit status 42) before it ran hpc-bridge's check for the block on the default "
-            f"{'queue' if pbs else 'partition'} (task check-1), and the endpoint has given it up, so it starts no block "
-            "for it") in res.notice
-    assert all("qdel" in c for _, c in log) if pbs else all("scancel" in c for _, c in log)
-
-
-async def test_a_replacement_pilot_cancelled_while_the_check_is_still_queued_is_not_down(monkeypatch):
-    # an endpoint of an earlier plugin (one user endpoint): cancelling a replacement does not end our check, so the
-    # endpoint submits another — `draining`, saying what this stop cancelled
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = await _dead_pilot_app(monkeypatch)
-    _scripted_login(monkeypatch, releases=["released 13\n"])
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and res.notice.startswith("compute block released over AMQP (released 13).")
-    assert "is still queued on the endpoint" in res.notice
-
-
-async def test_ensure_records_a_dead_pilot_and_a_worker_answering_resolves_the_check(monkeypatch):
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = await _dead_pilot_app(monkeypatch)
-    rt = app.shapes["compute"]
-    assert (rt.dead_pilot.job, rt.dead_pilot.exit_status) == ("12", "42") and "12" in rt.dead_pilot.known
-    runner._canary = _job_answer("14")   # a block comes up and a worker answers: the queued check ran
-    assert (await _ensure_endpoint_up(app)).status == "up"
-    assert rt.dead_pilot is None and runner.sent_checks() == []
-    log = _scripted_login(monkeypatch, releases=["released 14\n"])
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and _kinds(log) == ["release"]
-
-
-async def test_a_switch_keeps_the_old_terms_check_and_the_stop_names_it(monkeypatch):
-    # confirm on debug (its check queued), switch to compute: the old runner is retired with its check, labelled with
-    # the terms it asked for — a stop still waits for it and names that block
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "provisioning"
-    assert (await _ensure_endpoint_up(app, partition="compute")).status == "needs_confirmation"
-    eid = app.state.endpoint_id
-    assert [c.terms for c in app.sent_checks[eid]] == [("debug", None)]
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "check for the block on partition 'debug' (task check-1)" in res.notice
-
-
-async def test_a_reap_found_by_a_check_then_a_switch_and_a_rejection_keeps_the_stop_honest(monkeypatch):
-    # Review R1: a warm block on A (job 112) stops answering — the timeout reap says its check "may already have asked
-    # the facility for a new block". The switch to B and its confirmation come in one call, and B is REJECTED. A's check
-    # is still queued on A's user endpoint: the stop must not answer `down`, and names A's block.
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch)
-    runner._canary = _job_answer("112")
-    assert (await _ensure_endpoint_up(app, partition="A", confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    rt.block.warm_confirmed_at -= 100
-    runner._canary = CanaryResult(ok=False, error="timeout")
-    reap = await _ensure_endpoint_up(app)
-    assert reap.status == "needs_confirmation" and "did not answer a check" in reap.notice
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=_SBATCH_REFUSED))
-    assert (await _ensure_endpoint_up(app, partition="B", confirm_spend=True)).status == "down"
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "draining" and "check for the block on partition 'A'" in stop.notice
-
-
-async def test_a_switch_then_a_rejection_says_what_exists_and_the_stop_names_the_old_block(monkeypatch):
-    # Review R6: the ensure said "The new block was not created", the stop then "the compute block was still being
-    # submitted … one may land shortly"; and the receipt before the rejection said "…this new one included"
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "provisioning"
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=_SBATCH_REFUSED))
-    res = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
-    assert res.status == "down" and "this new one included" not in res.notice
-    assert res.notice.startswith("The partition or account changed from partition 'debug' in this call. Nothing cancels")
-    assert "The scheduler REJECTED the block submission (submitted on partition 'compute', no account named)" in res.notice
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "draining"
-    assert "check for the block on partition 'debug' (task check-1) is still queued" in stop.notice
-    assert "partition 'compute'" not in stop.notice                    # nothing of the rejected terms was created
-
-
-async def test_a_probe_that_races_a_switch_never_records_the_old_terms_dead_pilot_on_the_new_terms(monkeypatch):
-    # Review R5: the provisioning probe runs off the lock; a switch meanwhile — the old terms' check (with its terms)
-    # is the endpoint's to keep, not the new shape's dead pilot to name
-    from hpc_bridge.models import ShellOutcome
-
-    app, _runner = _queued_app(monkeypatch)
-    switched = {}
-
-    async def run(a, command, session_id="default", shape="compute"):
-        if "HPCB_ERR" in command and not switched:
-            switched["r"] = await _ensure_endpoint_up(app, partition="B")   # the concurrent call, while the probe runs
-            return ShellOutcome(phase="complete", exit_code=0, stdout="F 12 42 FAILED\n", block_state="warm")
-        return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
-    assert switched["r"].status == "needs_confirmation" and app.shapes["compute"].dead_pilot is None
-    assert [c.terms for c in app.sent_checks[app.state.endpoint_id]] == [("A", None)]
-
-
-async def test_a_reconnect_to_the_same_endpoint_keeps_our_queued_check(monkeypatch):
-    # Review R2: a re-bind (connect_facility to the same endpoint — what the FINISHED notice of a facility you brought
-    # points at) dropped the shape; its check is still queued there, and the next stop must still see it
-    from hpc_bridge import connect
-    from hpc_bridge.server import _stop_endpoint
-    from tests.fakes import FakeCatalog, fake_entry
-
-    app, _runner = await _dead_pilot_app(monkeypatch, pbs=True)
-    app.machine = "anvil"
-    eid = app.state.endpoint_id
-    monkeypatch.setattr(binding, "make_catalog", lambda: FakeCatalog([fake_entry(id="anvil", facility_key="purdue")]))
-    monkeypatch.setattr(binding, "_facility_from_entry", lambda e, *, account, **_: app.facility)
-
-    async def run_login(cmd):
-        from hpc_bridge.models import ShellOutcome
-        return ShellOutcome(phase="complete", block_state="warm", exit_code=0, stdout="")
-
-    await connect._connect_facility(app, "anvil", run_login=run_login)
-    assert app.state.endpoint_id == eid and "compute" not in app.shapes
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "draining" and "Pilot 12.pbsserver FINISHED (exit status 42)" in stop.notice
-
-
-async def test_a_teardown_stopped_at_its_code_gate_keeps_our_check_and_a_finished_one_drops_it(monkeypatch):
-    from hpc_bridge.models import EndpointStatus
-    from hpc_bridge.server import _stop_endpoint, _teardown_endpoint
-
-    app, _runner = await _dead_pilot_app(monkeypatch)
-    eid = app.state.endpoint_id
-
-    async def gate(a, e, **kw):   # the one-time-code facility: the teardown asks for a code after its release step
-        return EndpointStatus(status="up", block_state="cold", endpoint_id=e, notice="needs a one-time code")
-
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", gate)
-    _scripted_login(monkeypatch)
-    assert (await _teardown_endpoint(app)).status == "up"
-    assert [getattr(c.future, "task_id", None) for c in app.sent_checks[eid]] == ["check-1"]   # kept by the drop
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app)).status == "draining"
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _scripted_login(monkeypatch)
-    assert (await _teardown_endpoint(app)).status == "down" and eid not in app.sent_checks
-
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_a_queued_check_keeps_the_stop_draining_on_an_offline_endpoint_too(monkeypatch, pbs):
-    # Follow-ups 2026-12-06 (lost-command follow-up review round 1): with the endpoint OFFLINE the orphaned stop answered
-    # `down` while our check was still queued there — and that check can start a billed block once the endpoint is
-    # back. `draining` now, spend NOT stopped, naming the check, what may still start, and how the user looks for it in
-    # the scheduler's queue and ends it by its job id. Nothing is sent through the offline endpoint again.
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = await _dead_pilot_app(monkeypatch, pbs=pbs)
-    eid = app.state.endpoint_id
-    _scripted_login(monkeypatch, releases=[None] * 3)   # a cold channel: the release could not look
-    cold = await _stop_endpoint(app)
-    assert cold.status == "draining" and "the login release channel was cold, and hpc-bridge's check" in cold.notice
-    assert eid in app.sent_checks   # R7: never a cancel it did not make
-    app.facility.manager_up = False   # the endpoint went offline; the check stays queued at the service
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    gone = await _stop_endpoint(app)
-    notice = gone.notice or ""
-    assert gone.status == "draining" and gone.spend_stopped is False, gone
-    assert "Spend is NOT confirmed stopped" in notice and "reads OFFLINE" in notice and "ORPHANED" in notice, notice
-    assert "hpc-bridge's check for the block on" in notice and "(task check-1) is still queued there" in notice, notice
-    # what holds NOW: no block for it while the endpoint is offline; a restart of this same endpoint is what bills
-    assert "While the endpoint is offline nothing starts a block for it, so the scheduler's queue holds none" in notice
-    assert ("once this same endpoint runs again it can start a billed block to run it, and connect_facility to this "
-            "facility restarts it") in notice, notice
-    # …what ends it now (teardown over SSH works while it is offline), then what to do if it comes back first
-    assert ("To end it now, teardown_endpoint works over SSH while the endpoint is offline: it deletes the endpoint, "
-            "which ends it") in notice, notice
-    assert notice.index("To end it now") < notice.index("If the endpoint comes back first"), notice
-    cancel, listing = ("qdel", "qstat") if pbs else ("scancel", "squeue")
-    assert f"find such a block with `{listing} -u $USER` and end it by its job id with `{cancel} <job>`" in notice
-    assert "not known here" not in notice and "job 1" not in notice and gone.block_job_id is None, notice
-    assert "Do not call stop_endpoint again while it is offline" in notice and "nothing is spending" not in notice
-    # kept: an OFFLINE status can be transient, and the check can start a block once the endpoint is back
-    assert eid in app.sent_checks
-
-
-async def test_an_offline_stop_names_the_block_job_it_knew_once(monkeypatch):
-    # Review round 1: the bound block's job, known before the stop dropped its shape, was not named (`job=None`) where
-    # the lost-command answer on an offline endpoint names it. Named once, with the user's own check and cancel of it.
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = await _dead_pilot_app(monkeypatch)
-    app.shapes["compute"].block.job = "112"
-    app.facility.manager_up = False
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    st = await _stop_endpoint(app)
-    notice = st.notice or ""
-    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == "112", st
-    assert ("The block hpc-bridge started there before, job 112, may still be listed: the user checks it with "
-            "`squeue -j 112` and ends it with `scancel 112` in their own terminal on the facility.") in notice, notice
-    assert notice.count("112") == 3 and "not known here" not in notice, notice
-
-
-async def test_a_cold_stop_of_an_offline_endpoint_names_the_recorded_job_once_and_keeps_spend_not_stopped(monkeypatch):
-    # Review round 1: a stop with nothing bound reaches an earlier session's endpoint, offline, with our check still
-    # queued. Its answer said "(its job is not known here: `squeue -u $USER` lists it)" and then "The record names job
-    # 40: … `scancel 40`"; and the record's lead (earlier._cold_part) turned the stop's spend_stopped false into None.
-    from hpc_bridge.state import SentCheckStore
-    from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
-
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    SentCheckStore().save(EID, [{"task_id": "chk-9", "partition": None, "account": None, "sent_at": 0.0,
-                                 "what": "check"}])
-    fac.manager_up = False
-    later = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    from hpc_bridge.server import _stop_endpoint
-
-    st = await _stop_endpoint(later)
-    notice = st.notice or ""
-    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == "40", st
-    assert "(task chk-9) may still be queued there" in notice and "not known here" not in notice, notice
-    assert notice.count("scancel 40") == 1, notice
-
-
-async def test_an_offline_stop_with_a_check_whose_state_cannot_be_read_is_draining_spend_not_stopped(monkeypatch):
-    # Review round 1 (mutant M5 passed every stop test): a check the service could not be asked about after a restart
-    # counts as pending — `draining`, spend_stopped false, and said so.
-    from types import SimpleNamespace
-
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    SentCheckStore().save("fake-eid", [{"task_id": "t1", "partition": None, "account": None, "sent_at": 0.0,
-                                        "what": "check"}])
-
-    def get_task(_tid):
-        raise RuntimeError("the web service could not be reached")
-
-    app = _restarted_app(monkeypatch, "fake-eid", SimpleNamespace(get_task=get_task))
-    app.facility.manager_up = False
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    st = await _stop_endpoint(app)
-    notice = st.notice or ""
-    assert st.status == "draining" and st.spend_stopped is False, st
-    assert ("(task t1) may still be queued there (its state could not be read from the service)") in notice, notice
-
-
-async def test_an_offline_stop_counts_a_check_sent_while_its_release_ran(monkeypatch):
-    # Review round 1 (mutant M6 passed every stop test): a check another call sent while the release ran (`late`) was
-    # not looked at, and is pending: never `down`.
-    from hpc_bridge.context import SentCheck
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import _stop_endpoint
-
-    app = _restarted_app(monkeypatch, "fake-eid", None)
-    app.facility.manager_up = False
-
-    async def run(a, command, session_id="default", shape="compute"):   # a cold channel; a check sent meanwhile
-        if not a.sent_checks.get("fake-eid"):
-            a.sent_checks["fake-eid"] = [SentCheck(future=None, task_id="late-1", sent_at=time.time())]
-        return ShellOutcome(phase="cold_start", block_state="cold", notice="allocating nodes…")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    st = await _stop_endpoint(app)
-    notice = st.notice or ""
-    assert st.status == "draining" and st.spend_stopped is False, st
-    assert "(task late-1) is still queued there" in notice, notice
-
-
-async def test_an_offline_stop_with_our_record_unreadable_is_not_down(monkeypatch):
-    # The same lie on the same path: a confirmed release with the record of our checks unreadable fails closed (a check
-    # of an earlier session may still be queued), but the orphaned stop said `down`.
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app = _restarted_app(monkeypatch, "fake-eid", None)
-    root = SentCheckStore().root
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "fake-eid.json").write_text("{half a record")
-    app.facility.manager_up = False
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    st = await _stop_endpoint(app)
-    notice = st.notice or ""
-    # unknown, not false: nothing of ours is known queued (review round 1: mutant M3, always false, passed)
-    assert st.status == "draining" and st.spend_stopped is None and "reads OFFLINE" in notice, st
-    assert "record of the checks it sent to this endpoint cannot be trusted" in notice, notice
-    assert "a check of an earlier session may still be queued there" in notice, notice
-
-
-async def test_an_offline_stop_with_a_batch_submit_of_unknown_fate_is_not_down(monkeypatch):
-    # …and a batch submit of unknown fate, which the service may have queued: never `down` while one holds a stop
-    # (live_work.unknown_note), the confirmed release's rule, now on the offline endpoint too.
+async def test_a_stop_says_a_batch_submit_of_unknown_fate(monkeypatch):
+    # a batch submit of unknown fate, which the service may have queued: the stop of a block behind Globus Compute says
+    # it (live_work.unknown_note), as what may start a block there after the stop
     from hpc_bridge import live_work
     from hpc_bridge.server import _stop_endpoint
 
-    app = _restarted_app(monkeypatch, "fake-eid", None)
+    app = _warm_app("")
+    assert (await _ensure_endpoint_up(app)).status == "up"
     monkeypatch.setattr(live_work, "unknown_note", lambda _app: "batch-1 has 3 submit(s) of unknown fate (row(s) 0, 1, 2)")
-    app.facility.manager_up = False
-    _scripted_login(monkeypatch, releases=[None] * 3)
     st = await _stop_endpoint(app)
-    assert st.status == "draining" and st.spend_stopped is None, st   # may have queued: unknown, not false
-    assert "reads OFFLINE" in (st.notice or "") and "batch-1 has 3 submit(s) of unknown fate" in (st.notice or "")
-    assert "nothing starts a block for them" in (st.notice or "") and "for it," not in (st.notice or ""), st.notice
-    monkeypatch.setattr(live_work, "unknown_note", lambda _app: None)      # nothing of ours queued: `down`, as before
-    _scripted_login(monkeypatch, releases=[None] * 3)
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert "Also: batch-1 has 3 submit(s) of unknown fate (row(s) 0, 1, 2)." in (st.notice or ""), st.notice
+    monkeypatch.setattr(live_work, "unknown_note", lambda _app: None)      # nothing of ours queued
     st = await _stop_endpoint(app)
-    assert st.status == "down" and "ORPHANED" in (st.notice or "") and st.spend_stopped is not False, st
+    assert "Also:" not in (st.notice or ""), st.notice
 
 
-async def test_a_switch_away_from_a_dead_pilot_then_a_rejection_still_names_the_dead_pilot(monkeypatch):
+@pytest.mark.parametrize("kind,queue,refusal", [("world", "main", "Invalid account"), ("pbs", "workq", "Unknown queue")])
+async def test_stop_after_a_rejected_submission_is_down_and_says_nothing_was_created(kind, queue, refusal, request):
     from hpc_bridge.server import _stop_endpoint
 
-    app, _runner = await _dead_pilot_app(monkeypatch)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=_SBATCH_REFUSED))
-    assert (await _ensure_endpoint_up(app, partition="other", confirm_spend=True)).status == "down"
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    # the rejection ends nothing of the old terms' user endpoint, where our check is still queued
-    assert stop.status == "draining" and "Pilot 12 FINISHED (exit status 42) before it ran it." in stop.notice
+    w = request.getfixturevalue(kind)
+    w.sched.knob(refuse=True)
+    res = await node_block.yes(w, partition=queue, walltime="01:00:00")
+    assert res.status == "down" and "REJECTED" in res.notice and refusal in res.notice, res
+    stop = await _stop_endpoint(w.app)
+    # nothing was created: the words agree with the refusal instead of saying a block was released or may still bill
+    assert (stop.status, stop.spend_stopped) == ("down", True) and "there was nothing to cancel" in stop.notice, stop
+    assert "released" not in stop.notice and "may still bill" not in stop.notice, stop.notice
+    assert not [c for c in w.sched.calls() if c[0] in ("scancel", "qdel")]
 
 
 async def test_a_rejected_submission_voids_the_spend_confirmation(monkeypatch):
@@ -1238,597 +418,71 @@ async def test_run_shell_surfaces_a_rejection_and_voids_the_confirmation_too(mon
     assert runner.canaries == canaries and runner.commands == []
 
 
-@pytest.mark.parametrize("pbs,query", [(False, "squeue"), (True, "qstat")])
-async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(monkeypatch, pbs, query):
+@pytest.mark.slow
+@pytest.mark.parametrize("kind,fails,said", [
+    ("world", {"down": ["scancel"]}, "the scheduler refused the cancel (scancel:"),
+    ("pbs", {"down": ["qdel"]}, "the scheduler refused the cancel (qdel:"),
+    ("world", {"down": ["squeue"]}, "the cancel went, and the scheduler's listing could not be read"),
+    ("pbs", {"down": ["qselect"]}, "the cancel went, and the scheduler's listing could not be read"),
+    ("world", {"cancel_lag": 10_000}, "the cancel went, and the scheduler still lists the job"),
+    ("pbs", {"cancel_lag": 10_000}, "the cancel went, and the scheduler still lists the job")])
+async def test_a_failed_scheduler_command_is_said_as_one_not_a_cold_channel(kind, fails, said, request, monkeypatch):
     # Review r2, S1: "release failed: squeue could not be read" was answered as "the login release channel was cold …
     # (the channel is warming)"
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
+    from hpc_bridge import counterpart_driver
+    from hpc_bridge.server import _stop_endpoint
 
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(pbs)
-    app.state = EndpointState(endpoint_id="eid-1")
-    now = time.monotonic()
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, block=Block(warm_confirmed_at=now, since=now, job="112"))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    _scripted_login(monkeypatch, releases=[f"release failed: {query} could not be read\n"] * 3)
-    res = await _stop_endpoint(app)
+    w = request.getfixturevalue(kind)
+    monkeypatch.setattr(counterpart_driver, "RELEASE_S", 0.3)
+    native = (await node_block.up(w, partition="workq" if kind == "pbs" else "main", walltime="01:00:00")).block_job_id
+    w.sched.knob(**fails)
+    res = await _stop_endpoint(w.app)
     assert res.status == "draining" and res.spend_stopped is not True
-    assert f"a scheduler command on the login node failed — 'release failed: {query} could not be read'" in res.notice
+    assert said in res.notice and f"The block's job {native} may still bill" in res.notice, res.notice
     assert "cold" not in res.notice and "warming" not in res.notice
+    w.sched.knob(down=[], cancel_lag=0)
+    w.sched.set(native, cancel_reads=0)
+    res = await _stop_endpoint(w.app)                                      # the next one, the scheduler answering again
+    assert (res.status, res.spend_stopped) == ("down", True), res
 
 
-async def test_a_pbs_release_that_could_not_cancel_an_exiting_job_keeps_what_it_cancelled(monkeypatch):
-    # PBS lists a job already EXITING (E) in qstat -f and refuses its qdel: the release used to read as a whole failure
-    # (losing the ids it did delete); now it names both, and is not a `down` while one of ours is left
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
+# --- a stop keeps to its time, whoever holds the endpoint and whatever does not answer --------------------------------
 
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(True)
-    app.state = EndpointState(endpoint_id="eid-1")
-    now = time.monotonic()
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, block=Block(warm_confirmed_at=now, since=now, job="43.pbs"))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    _scripted_login(monkeypatch, releases=["release failed: qdel refused 41.pbs; cancelled: 43.pbs\n"] * 3)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "'release failed: qdel refused 41.pbs; cancelled: 43.pbs'" in res.notice
-    from hpc_bridge import scheduler_ops
-    assert scheduler_ops._released_jobs("cancel not confirmed (release failed: qdel refused 41.pbs; cancelled: "
-                                        "43.pbs)") == ["43.pbs"]
-    assert scheduler_ops._release_failure("cancel not confirmed (release failed: squeue could not be read)") == \
-        "release failed: squeue could not be read"
 
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_a_dead_pilot_after_a_check_failed_with_an_error_is_recorded_and_named(monkeypatch, pbs):
-    # Review r2, S2: block 112 up; a check fails with an ERROR (ManagerLost: the block keeps its identity) and the call
-    # answers `provisioning`; the probe finds pilot 113 dead. It is recorded (to name), and the stop — the failed check
-    # being resolved, nothing queued — names it in its `down`.
-    from hpc_bridge.server import _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(pbs)
-    j112, j113 = ("112.pbs", "113.pbs") if pbs else ("112", "113")
-    r = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer(j112))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    rt.block.warm_confirmed_at -= 100   # past the TTL
-    r._canary = CanaryResult(ok=False, error="ManagerLost: the worker's manager was lost")
-    _scripted_login(monkeypatch, probes=[f"F {j112} 1 x\nF {j113} 42 Job failed\n"])
-    res = await _ensure_endpoint_up(app)
-    assert res.status == "provisioning" and f"pilot {j113} already FINISHED (exit status 42)" in res.notice
-    assert rt.dead_pilot is not None and rt.dead_pilot.job == j113
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and f"Pilot {j113} FINISHED (exit status 42)" in stop.notice
-
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_a_slow_probe_never_reads_this_blocks_dead_pilot_as_an_earlier_sessions(monkeypatch, pbs):
-    # Review r2, S3: the confirmation's age was read BEFORE the probe, the login clock while it ran — a probe that
-    # waited ~100 s for the login worker moved the cutoff past a pilot submitted 20 s after the confirmation
-    from hpc_bridge.models import ShellOutcome
-
-    skew = _skew(monkeypatch)
-    app = _ssh_app(pbs)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(
-        eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-    t0, base = {}, 1_000_000
-
-    async def run(a, command, session_id="default", shape="compute"):
-        if "HPCB_ERR" not in command:
-            return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
-        if "late" in t0:
-            skew[0] += 100.0   # queued behind other login-node work
-        login_now = base + int(time.monotonic() - t0["t"])
-        rows = f"F 12 42 FAILED\nHPCB_SUB 12 {base + 20}\n" if "late" in t0 else ""
-        return ShellOutcome(phase="complete", exit_code=0, stdout=f"HPCB_NOW {login_now}\n{rows}", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    t0["t"] = time.monotonic()
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    skew[0] += 30.0
-    t0["late"] = True
-    res = await _ensure_endpoint_up(app)
-    assert "pilot 12 already FINISHED (exit status 42)" in res.notice and app.shapes["compute"].dead_pilot.job == "12"
-
-
-async def test_an_earlier_sessions_dead_pilot_is_not_this_blocks(monkeypatch):
-    # the scheduler's history (sacct 6 h, PBS's qstat -x about two weeks) still lists a pilot that died long before this
-    # block's spend was confirmed: no FINISHED verdict for it, nothing recorded
-    app, _runner = _queued_app(monkeypatch)
-    _scripted_login(monkeypatch, probes=["HPCB_NOW 1000000\nF 9 42 FAILED\nHPCB_SUB 9 992800\n"])
-    res = await _ensure_endpoint_up(app, confirm_spend=True)
-    assert res.status == "provisioning" and "FINISHED" not in res.notice
-    assert app.shapes["compute"].dead_pilot is None
-    _scripted_login(monkeypatch, probes=["HPCB_NOW 1000000\nF 9 42 FAILED\nHPCB_SUB 9 992800\nF 12 42 FAILED\n"
-                                         "HPCB_SUB 12 999990\n"])
-    res = await _ensure_endpoint_up(app)
-    assert "pilot 12 already FINISHED (exit status 42)" in res.notice and app.shapes["compute"].dead_pilot.job == "12"
-
-
-@pytest.mark.parametrize("pbs", [False, True])
-async def test_with_several_blocks_a_rejection_stops_the_clock_and_the_stop_is_down(monkeypatch, pbs):
-    # Review R4 with its pair: the single-block rule left both the stop's contradiction ("still being submitted" after
-    # REJECTED) and, dropped from the void alone, a clock running for an unconfirmed block with no identity
-    from hpc_bridge.server import _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(pbs)
-    r = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r
-    _shape_runtime(app, "compute").user_endpoint_config["max_blocks"] = 2
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    rt.block.warm_confirmed_at -= 100
-    r._canary = CanaryResult(ok=False, error=_SBATCH_REFUSED)
-    res = await _ensure_endpoint_up(app)
-    assert res.status == "down" and rt.warm_since is None and not rt.spend_confirmed and rt.block.since is None
-    log = _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and "nothing to cancel" in stop.notice and _kinds(log) == ["release"]
-
-
-# --- a fresh compute user endpoint per block request (warmth._fresh_block) -------------------------------------------
-
-def _fresh_app(*, fresh=True):
-    f = FakeFacility()
-    f.workers = 1
-    f.fresh_ueps = fresh
-    app = AppCtx(facility=f, profile=Profile())
-    app.built = []
-
-    def factory(eid, user_endpoint_config=None, **_kw):
-        app.built.append(dict(user_endpoint_config or {}))
-        return _FakeRunner(eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-
-    app.runner_factory = factory
-    return app
-
-
-async def test_each_block_request_gets_its_own_compute_user_endpoint():
-    from hpc_bridge import warmth
-
-    app = _fresh_app()
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    rt = app.shapes["compute"]
-    first = rt.user_endpoint_config["hpcb_block"]
-    compute = [b for b in app.built if b.get("compute")]
-    assert compute[-1]["hpcb_block"] == first                         # the runner sends it with every task
-    # asking again while that block is still the one requested: the same user endpoint
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    assert rt.user_endpoint_config["hpcb_block"] == first
-    # a new block request (the spend asked again: a rejection, a reap, a switch, a stop) — a new one
-    warmth._void_rejected(app, rt)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    compute = [b for b in app.built if b.get("compute")]
-    assert rt.user_endpoint_config["hpcb_block"] != first and compute[-1]["hpcb_block"] != first
-    # the login shape never moves
-    login = _shape_runtime(app, "login")
-    assert "hpcb_block" not in login.user_endpoint_config
-
-
-async def test_a_confirmation_over_a_block_already_up_keeps_its_user_endpoint():
-    # a warm block (or a replacement already answering after a reap) must not be abandoned for a new user endpoint
-    app = _fresh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    block = rt.user_endpoint_config["hpcb_block"]
-    rt.block.warm_confirmed_at -= 100
-    runner._canary = _job_answer("113")                                  # a different job answers: a kicked reap
-    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation"
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.user_endpoint_config["hpcb_block"] == block and rt.block.job == "113"
-
-
-async def test_a_block_that_idled_out_gets_a_fresh_user_endpoint_on_the_same_endpoint():
-    # its compute user endpoint exits with it (idle_heartbeats_soft): the next block request is a new one, on the same
-    # manager — an idle-exited user endpoint is not a dead endpoint, nothing is stood up again
-    app = _fresh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    block, eid = rt.user_endpoint_config["hpcb_block"], app.state.endpoint_id
-    rt.block.warm_confirmed_at -= 10_000
-    res = await _ensure_endpoint_up(app)
-    assert res.status == "needs_confirmation" and "idle-released" in res.notice
-    runner._canary = _job_answer("113")
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert rt.user_endpoint_config["hpcb_block"] != block and app.state.endpoint_id == eid and rt.block.job == "113"
-
-
-async def test_an_endpoint_whose_template_is_older_keeps_one_compute_user_endpoint():
-    app = _fresh_app(fresh=False)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    assert "hpcb_block" not in app.shapes["compute"].user_endpoint_config
-
-
-async def test_a_facility_endpoint_never_gets_a_block_number(monkeypatch):
-    from hpc_bridge.facility.mep import MEPFacility
-    from tests.fakes import fake_mep_entry
-    from tests.test_mep_server import _Status
-
-    fac = MEPFacility.from_entry(fake_mep_entry(), client_factory=lambda: _Status("online"))
-    fac.fresh_ueps = True   # even if something set it: a facility's template is its own
-    app = AppCtx(facility=fac, profile=Profile())
-    app.state = EndpointState(endpoint_id=fac.endpoint_id, reused=True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    assert "hpcb_block" not in app.shapes["compute"].user_endpoint_config
-
-
-# --- review of 4fb0262: the evidence read as the SDK gives it, and kept where it can be lost ---------------------------
-# SDK 4.18's Client.get_task RAISES TaskExecutionFailed for a task the endpoint failed with an exception (a check failed
-# by bad state, by a REJECTED submission, by a dead first pilot); it returns {"pending": False, "status": "success", …}
-# for one that ran, and {"pending": True, "status": <state>} otherwise (sdk/client.py:_update_task_table).
-
-
-@pytest.mark.parametrize("local", ["the service's verdict", "a client-side failure"])
-async def test_a_rejected_submission_stop_is_down_with_the_sdks_own_get_task(monkeypatch, local):
-    # Review H1: the lookup raised TaskExecutionFailed, which read as "could not be read" — REJECTED, then `draining`
-    # on every stop (the very contradiction of 2026-10-15)
-    from hpc_bridge.server import _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app()
-    runners = []
-
-    def factory(eid, user_endpoint_config=None, **_kw):
-        r = _FakeRunner(eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error=_SBATCH_REFUSED))
-        r.lookup = _sdk_get_task(always_failed=True)
-        runners.append(r)
-        return r
-
-    app.runner_factory = factory
-    res = await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)
-    assert res.status == "down" and "REJECTED" in res.notice
-    if local == "a client-side failure":   # the future failed on the client alone: the service must be asked
-        check = runners[-1].checks[0]
-        check._exc = RuntimeError("SDK thread quit unexpectedly.")
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and stop.spend_stopped is True and "nothing to cancel" in stop.notice
-    assert "could not be read" not in stop.notice
-
-
-async def test_a_fresh_user_endpoints_cancelled_first_pilot_is_down_in_one_stop_with_the_sdks_get_task(monkeypatch):
-    # Review H1, live: the cancelled first pilot read MISSING, parsl failed the check (bad state) at +55 s — and the
-    # stop waited 91 s and answered "could not be read". Now the raise is the verdict: `down`, well inside the wait.
-    from hpc_bridge import config
-    from hpc_bridge.server import _stop_endpoint
-
-    skew = _skew(monkeypatch)
-    _settle_clock(monkeypatch, skew)
-    app, runner = _queued_app(monkeypatch, fresh=True)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-
-    def get_task(tid):
-        if skew[0] < 60:
-            return {"pending": True, "status": "waiting-for-nodes"}
-        raise TaskExecutionFailed("BadStateException", "1")
-
-    runner.lookup = get_task
-    _scripted_login(monkeypatch, releases=["released 4\n"])
-    stop = await _stop_endpoint(app)
-    assert stop.status == "down" and stop.spend_stopped is True and "has given up hpc-bridge's check" in stop.notice
-    assert 60 <= skew[0] < config.stop_check_wait_s()
-
-
-def test_each_status_shape_of_the_sdk_maps_to_one_state():
-    from types import SimpleNamespace
-
-    from globus_compute_sdk.errors import SerializationError
-
-    from hpc_bridge import warmth
-
-    def client(answer):
-        def get_task(tid):
-            if isinstance(answer, BaseException):
-                raise answer
-            return answer
-        return SimpleNamespace(get_task=get_task)
-
-    cases = {
-        "pending": {"pending": True, "status": "waiting-for-nodes"},
-        "pending/unknown": {"pending": True, "status": "unknown"},
-        "ok/result": {"pending": False, "status": "success", "result": 1},
-        "ok/no result": {"pending": False, "status": "success", "reason": "unknown"},
-        "failed/reason": {"pending": False, "status": "failed", "reason": "endpoint shut down"},
-        "failed/raised": TaskExecutionFailed("BadStateException", "1"),
-        "ok/unreadable result": SerializationError("Result Object Deserialization"),
-        "unknown/transport": ConnectionError("reset"),
-        "unknown/mismatch": ValueError("Task t returned invalid response"),
-        "unknown/not a dict": "garbage",
-    }
-    got = {k: warmth._task_state(client(v), "t") for k, v in cases.items()}
-    assert got == {k: k.split("/")[0] for k in cases}
-
-
-def test_lookups_are_batched_and_a_task_the_batch_drops_is_asked_alone():
-    # get_batch_result drops (and logs) a task it cannot unpack — one the endpoint failed with an exception among them
-    from types import SimpleNamespace
-
-    from hpc_bridge import warmth
-
-    calls = []
-
-    def batch(ids):
-        calls.append(("batch", sorted(ids)))
-        return {"a": {"pending": True, "status": "running"}, "b": {"pending": False, "status": "success"}}
-
-    def get_task(tid):
-        calls.append(("one", tid))
-        raise TaskExecutionFailed("BadStateException", "1")
-
-    got = warmth._lookup_states(SimpleNamespace(get_batch_result=batch, get_task=get_task), ["a", "b", "c"])
-    assert got == {"a": "pending", "b": "ok", "c": "failed"} and calls == [("batch", ["a", "b", "c"]), ("one", "c")]
-
-    def broken(ids):
-        raise ConnectionError("down")
-
-    assert warmth._lookup_states(SimpleNamespace(get_batch_result=broken, get_task=get_task), ["a", "b"]) == \
-        {"a": "unknown", "b": "unknown"}
-
-
-async def test_the_64_cap_never_evicts_a_check_still_queued(monkeypatch):
-    # Review M1: `del kept[:-64]` dropped check A (an older user endpoint, which relaunches a block for it); the second
-    # stop then answered `down` while A was still queued
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    runners = []
-
-    def factory(eid, user_endpoint_config=None, **_kw):
-        r = _FakeRunner(eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-        r.check_prefix = "A" if not runners else "B"
-        runners.append(r)
-        return r
-
-    app.runner_factory = factory
-    assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "provisioning"
-    a = runners[0].checks[0]
-    assert (await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)).status == "provisioning"
-    new = runners[-1]
-    for i in range(1, 64):                                   # ~5 h of re-asks on a saturated queue
-        _queued_check(new, f"B{i}")
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app)).status == "draining"
-    eid = app.state.endpoint_id
-    assert "A-1" in [c.tid for c in app.sent_checks[eid]]
-    for c in new.checks:                                     # the compute terms' user endpoint gives its checks up
-        c.fail(TaskExecutionFailed("BadStateException", "1"))
-    _scripted_login(monkeypatch)
-    second = await _stop_endpoint(app)
-    assert not a.done() and second.status == "draining" and second.spend_stopped is not True
-    assert "check for the block on partition 'debug' (task A-1) is still queued" in second.notice
-
-
-async def test_the_cap_drops_only_what_is_known_resolved_and_the_ids_listed_are_bounded(monkeypatch):
-    from hpc_bridge import warmth
-    from hpc_bridge.context import SentCheck
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    done = []
-    for i in range(70):
-        f = _PendingFuture()
-        f.task_id = f"q{i}"
-        if i < 10:                                           # the oldest ten: the service failed them
-            f.fail(TaskExecutionFailed("BadStateException", "1"))
-            done.append(f.task_id)
-        warmth._keep_checks(app, eid, [SentCheck(future=f, task_id=f.task_id)])
-    kept = [c.tid for c in app.sent_checks[eid]]
-    assert len(kept) == warmth._SENT_CHECKS_MAX and all(f"q{i}" in kept for i in range(10, 70))
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "(task q10, q11, q12 +58 more)" in res.notice
-    assert "may still be queued on the endpoint" in res.notice and "If them" not in res.notice  # 32 asked a round
-
-
-async def test_a_restarted_server_still_sees_the_check_its_predecessor_sent(monkeypatch):
-    # Review M2: AppCtx.sent_checks was memory only — a new process bound to the same endpoint answered `down`
-    from hpc_bridge import warmth
-    from hpc_bridge.context import ShapeRuntime
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, partition="debug", confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    await warmth._flush_all(app)                                                  # written off the loop
-    assert [r["task_id"] for r in SentCheckStore().load(eid)] == ["check-1"]      # written when it was sent
-    # the MCP server restarts (Claude Code relaunched): a new AppCtx, the same endpoint bound again (zero-SSH reuse);
-    # its login runner's client can look the task up by id
-    app2 = AppCtx(facility=app.facility, profile=Profile(), state=EndpointState(endpoint_id=eid))
-    app2.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, runner=runner,
-                                        block=Block(warm_confirmed_at=time.monotonic()))
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app2)
-    assert not runner.checks[0].done()
-    assert stop.status == "draining" and "check for the block on partition 'debug' (task check-1)" in stop.notice
-    runner.checks[0].fail(TaskExecutionFailed("BadStateException", "1"))           # the endpoint gives it up
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app2)).status == "down"
-    await warmth._flush_all(app2)
-    assert SentCheckStore().load(eid) == []
-
-
-async def test_a_restart_with_no_client_to_ask_is_draining_not_down(monkeypatch):
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    await warmth._flush_all(app)
-    app2 = AppCtx(facility=app.facility, profile=Profile(), state=EndpointState(endpoint_id=app.state.endpoint_id))
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app2)
-    assert stop.status == "draining" and "(its state could not be read from the service)" in stop.notice
-
-
-async def test_a_teardown_removes_the_endpoints_file(monkeypatch):
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _teardown_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    await warmth._flush_all(app)
-    assert SentCheckStore().load(eid)
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _scripted_login(monkeypatch)
-    assert (await _teardown_endpoint(app)).status == "down"
-    await warmth._flush_all(app)
-    assert SentCheckStore().load(eid) == [] and eid not in app.sent_checks
-
-
-def test_the_store_is_small_private_and_atomic(tmp_path):
-    import os
-    import stat
-
-    from hpc_bridge.state import SentCheckStore
-
-    store = SentCheckStore(tmp_path / "sc")
-    store.save("eid-1", [{"task_id": "t1", "partition": "debug", "account": None, "sent_at": 1.0, "what": "check"}])
-    path = tmp_path / "sc" / "eid-1.json"
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600 and store.load("eid-1")[0]["task_id"] == "t1"
-    assert sorted(p.name for p in (tmp_path / "sc").iterdir()) == ["eid-1.json", "eid-1.json.lock"]  # no temp file
-    store.save("../evil", [{"task_id": "t"}])                                     # never a path outside its dir
-    assert not (tmp_path / "evil.json").exists()
-    path.write_text("{not json")
-    assert store.load("eid-1") == []                                              # unreadable reads as empty
-    store.save("eid-1", [])
-    assert not path.exists()
-
-
-async def test_a_command_whose_future_failed_on_the_client_alone_keeps_the_stop_honest(monkeypatch):
-    # Review M3: the SDK's result watcher quitting fails EVERY open future locally ("SDK thread quit unexpectedly.")
-    # while the tasks live on; the handle was dropped and the stop answered `down` with the command still running.
-    # Round 2: while it may still run, the stop REFUSES, as for a live task — cancelling the block would not end it.
-    from hpc_bridge.server import _poll_task, _run_shell, _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), pending=True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    out = await _run_shell(app, "sleep 3000", agent_call=True)
-    assert out.phase == "running"
-    fut = runner.futures[-1]
-    fut.task_id = "cmd-1"
-    fut.fail(RuntimeError("SDK thread quit unexpectedly."))      # local only: the task is still on the endpoint
-    await _poll_task(app, out.task_id)
-    log = _scripted_login(monkeypatch, releases=["released 112\n"])
-    stop = await _stop_endpoint(app)
-    assert stop.status == "up" and stop.spend_stopped is False and log == []    # refused: nothing released
-    assert ("can't stop yet: hpc-bridge's command whose result the client lost (task cmd-1) may still be running on "
-            "the block") in stop.notice and "teardown_endpoint ends it now" in stop.notice
-    runner.lookup = _sdk_get_task(ok_ids=("cmd-1",))            # it finished on the endpoint
-    _scripted_login(monkeypatch, releases=["released 112\n"])
-    assert (await _stop_endpoint(app)).status == "down"
-
-
-async def test_a_command_the_service_failed_is_not_kept(monkeypatch):
-    from hpc_bridge.server import _poll_task, _run_shell
-
-    app = _ssh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), pending=True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    out = await _run_shell(app, "false", agent_call=True)
-    fut = runner.futures[-1]
-    fut.task_id = "cmd-2"
-    fut.fail(TaskExecutionFailed("WorkerLost", "1"))           # the service's verdict: it is over
-    await _poll_task(app, out.task_id)
-    assert app.state.endpoint_id not in app.sent_checks
-
-
-def test_a_check_with_no_task_id_counts_for_a_bounded_time_then_is_dropped_with_a_line(capsys):
-    # Review item 4: a submit that failed after the service may have taken it has no id to look up; it counts as
-    # unknown for _NO_ID_BOUND_S, then goes (with a line on stderr); one the service certainly never took never counts
-    from hpc_bridge import warmth
-    from hpc_bridge.context import SentCheck
-
-    now = time.time()
-    lost = _PendingFuture()
-    lost.fail(TimeoutError("read timed out"))
-    assert warmth._local_state(SentCheck(future=lost, sent_at=now - 10), now) == "unknown"
-    assert warmth._local_state(SentCheck(future=lost, sent_at=now - warmth._NO_ID_BOUND_S - 1), now) == "unsent"
-    assert "no longer counted by stop_endpoint" in capsys.readouterr().err
-    cancelled = _PendingFuture()
-    cancelled.cancel()
-    assert warmth._local_state(SentCheck(future=cancelled, sent_at=now), now) == "unsent"
-    submitting = _PendingFuture()
-    assert warmth._local_state(SentCheck(future=submitting, sent_at=now), now) == "pending"
-
-
-async def test_the_whole_stop_call_is_bounded(monkeypatch):
-    # Review: the call must end well inside a client's 300 s tool timeout, a slow release and slow lookups included
+@pytest.mark.slow
+@pytest.mark.parametrize("hangs", ["every command", "the listing after the cancel"])
+async def test_the_whole_stop_call_is_bounded(world, monkeypatch, hangs):  # noqa: F811
+    # Review: the call must end well inside a client's 300 s tool timeout, a login node that does not answer included
     import asyncio
 
-    from hpc_bridge import config, warmth
-    from hpc_bridge.models import ShellOutcome
+    from hpc_bridge import config, sched_channel, stopping
     from hpc_bridge.server import _stop_endpoint
 
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    monkeypatch.setattr(config, "STOP_CALL_BUDGET_S", 0.5)
+    begin = node_block.yes if hangs == "every command" else node_block.up  # (only a job that runs is listed on)
+    native = (await begin(world, partition="main", walltime="01:00:00")).block_job_id
+    real = sched_channel._login
 
-    async def stuck(a, command, session_id="default", shape="compute"):
-        await asyncio.sleep(30)
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
+    async def stuck(app, cmd):
+        if hangs == "every command" or "HPCB_LIST_END" in cmd:
+            await asyncio.sleep(5)
+        return await real(app, cmd)
 
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", stuck)
-    t0 = time.monotonic()
-    res = await _stop_endpoint(app)
-    assert time.monotonic() - t0 < 3 and res.status == "draining"
-    assert "the cancel did not finish within this call" in res.notice
-    # a lookup that hangs: unknown at the lookup timeout, never `down`
-    monkeypatch.setattr(config, "STOP_CALL_BUDGET_S", 180.0)
-    monkeypatch.setattr(warmth, "_LOOKUP_TIMEOUT_S", 0.2)
-    runner.lookup = lambda tid: time.sleep(1.0) or {"pending": False, "status": "failed"}
-    _scripted_login(monkeypatch)
-    t0 = time.monotonic()
-    res = await _stop_endpoint(app)
-    assert time.monotonic() - t0 < 1 and res.status == "draining" and "could not be read" in res.notice
-
-
-async def test_a_block_that_answered_a_check_after_the_last_cancel_is_not_down(monkeypatch):
-    # Review: a check (another call's) answered by a block that came up after this stop's last cancel: up now
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    runner.lookup = _sdk_get_task(ok_ids=("check-1",))            # the service: it ran — one more release follows
-    calls = {"release": 0}
-
-    async def run(a, command, session_id="default", shape="compute"):
-        if "HPCB_ERR" in command:
-            return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
-        calls["release"] += 1
-        if calls["release"] == 2:   # during the last cancel, another call's check is answered by a block coming up
-            runner._canary = _job_answer("6")
-            assert (await _ensure_endpoint_up(app)).status == "up"
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released none\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    rt = app.shapes["compute"]
-    res = await _stop_endpoint(app)
-    assert calls["release"] == 2 and res.status == "draining" and res.spend_stopped is not True
-    assert "a block came up and answered a check of hpc-bridge's after this stop's last cancel began" in res.notice
-    # …and that block, up now, may idle on to its idle bound: counted there, not to the stop's instant (review round 6)
-    from hpc_bridge import cost, warmth
-    idle = warmth._idle_window(app)
-    assert idle and cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app) >= idle
+    if hangs != "every command":
+        world.sched.knob(cancel_lag=10_000)                                # the cancelled job is listed for a while
+    with monkeypatch.context() as m:
+        m.setattr(config, "STOP_CALL_BUDGET_S", 0.5)
+        m.setattr(stopping, "STOP_AFTER_S", 0.5)                           # its last read of the ledger's jobs
+        m.setattr(sched_channel, "_login", stuck)
+        t0 = time.monotonic()
+        res = await _stop_endpoint(world.app)
+        took = time.monotonic() - t0
+    assert res.status == "draining" and res.spend_stopped is not True and native in res.notice
+    assert ("the cancel may have gone" if hangs == "every command" else "the cancel went") in res.notice, res.notice
+    assert took < 3, took
+    world.sched.knob(cancel_lag=0)
+    world.sched.set(native, cancel_reads=0)
+    res = await _stop_endpoint(world.app)                                  # the login node answers again
+    assert (res.status, res.spend_stopped, world.sched.job(native)["state"]) == ("down", True, "CANCELLED"), res
 
 
 async def test_a_connect_to_another_facility_keeps_one_with_a_check_queued(monkeypatch):
@@ -1837,7 +491,7 @@ async def test_a_connect_to_another_facility_keeps_one_with_a_check_queued(monke
     from hpc_bridge.facility.base import EndpointHandle
     from tests.fakes import FakeCatalog, fake_entry
 
-    app, _runner = _queued_app(monkeypatch)
+    app, _runner = _queued_app()
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
     first = app.on(app.here)
 
@@ -1862,272 +516,31 @@ async def test_a_connect_to_another_facility_keeps_one_with_a_check_queued(monke
     assert kept.stop in res.notice
 
 
-async def test_a_kick_met_before_a_switch_does_not_keep_the_old_user_endpoint(monkeypatch):
-    # Review: `kicked_up` must ignore a replacement met on the terms switched away from — the new terms' block is a new
-    # request, with its own user endpoint
-    app = _fresh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"))
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, partition="A", confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    rt.block.warm_confirmed_at -= 100
-    runner._canary = _job_answer("113")                             # a kicked reap on A
-    assert (await _ensure_endpoint_up(app)).status == "needs_confirmation" and rt.reap.kicked
-    block = rt.user_endpoint_config["hpcb_block"]
-    assert (await _ensure_endpoint_up(app, partition="B")).status == "needs_confirmation"
-    runner._canary = CanaryResult(ok=False, error="timeout")
-    await _ensure_endpoint_up(app, confirm_spend=True)
-    assert rt.user_endpoint_config["hpcb_block"] != block
-
-
-async def test_a_client_cancel_mid_wait_leaves_the_shape_and_checks_for_the_next_stop(monkeypatch):
-    # (from the review: passes) a client that times out mid-wait cancels the call: nothing dropped, the next stop works
-    import asyncio
-
-    from hpc_bridge.server import _stop_endpoint
-
-    app, runner = _queued_app(monkeypatch, fresh=True)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    runner.lookup = _sdk_get_task()                                   # still pending
-    entered = asyncio.Event()
-
-    async def sleep(_s):
-        entered.set()
-        await asyncio.sleep(3600)
-
-    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep)
-    _scripted_login(monkeypatch)
-    task = asyncio.ensure_future(_stop_endpoint(app))
-    await entered.wait()
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    assert "compute" in app.shapes and not app.lock.locked()
-    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "0")
-    runner.lookup = _sdk_get_task(ok_ids=("check-1",))
-    _scripted_login(monkeypatch, releases=["released 7\n", "released 7\n"])
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and "ran hpc-bridge's last check" in res.notice
-
-
-# --- review round 2 of bfa4457: lookups that outlive their round, a record shared by processes, fail closed --------
-
-
-async def test_a_lookup_round_that_runs_out_of_time_keeps_what_it_read_and_never_asks_it_again(monkeypatch):
-    # Review r2, R1: asyncio.wait_for(gather) threw every answer of the round away when it outlived its timeout, so past
-    # ~40-100 failed rows (asked one by one, serialised by the SDK) every stop answered `draining` "could not be read"
-    from types import SimpleNamespace
-
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    monkeypatch.setattr(warmth, "_LOOKUP_TIMEOUT_S", 0.5)
-    SentCheckStore().save("fake-eid", [{"task_id": f"t{i}", "partition": None, "account": None, "sent_at": 0.0,
-                                        "what": "check"} for i in range(20)])
-    asked = []
-
-    def get_task(tid):
-        time.sleep(0.05)
-        asked.append(tid)
-        raise TaskExecutionFailed("BadStateException", "1")
-
-    app = _restarted_app(monkeypatch, "fake-eid", SimpleNamespace(get_batch_result=lambda ids: {}, get_task=get_task))
-    _scripted_login(monkeypatch)
-    first = await _stop_endpoint(app)
-    n = len(asked)
-    # 20 x 50 ms do not fit in 0.5 s, however loaded the machine: some read, not all
-    assert 1 <= n < 20 and first.status == "draining" and "could not be read" in first.notice
-    time.sleep(0.2)
-    assert len(asked) <= n + 1                                   # past its deadline the round asks nothing more
-    assert set(app.resolved_checks) >= set(asked[:n])            # what was read is kept
-    monkeypatch.setattr(warmth, "_LOOKUP_TIMEOUT_S", 5.0)          # the next round has the time for the rest
-    _scripted_login(monkeypatch)
-    second = await _stop_endpoint(app)
-    assert len(asked) == len(set(asked)) == 20                   # each asked once, never again
-    await warmth._flush_all(app)
-    assert second.status == "down" and SentCheckStore().load("fake-eid") == []
-
-
-def test_one_round_asks_at_most_so_many_one_by_one(monkeypatch):
-    from types import SimpleNamespace
-
-    from hpc_bridge import warmth
-
-    monkeypatch.setattr(warmth, "_MAX_SINGLE_LOOKUPS", 5)
-    asked = []
-
-    def get_task(tid):
-        asked.append(tid)
-        return {"pending": True, "status": "waiting-for-nodes"}
-
-    out = {}
-    warmth._lookup_into(SimpleNamespace(get_task=get_task), [f"t{i}" for i in range(12)], out, time.monotonic() + 9)
-    assert len(asked) == 5 and set(out) == set(asked)
-
-
-async def test_two_processes_on_one_endpoint_keep_each_others_rows(monkeypatch):
-    # Review r2, R2: B rewrote the record with only its own rows (none, once its check was answered) and removed A's
-    # still-queued a-1; A restarted and its stop answered `down`, spend_stopped, with a-1 queued
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app_a, runner_a = _queued_app(monkeypatch)
-    runner_a.check_prefix = "a"
-    assert (await _ensure_endpoint_up(app_a, confirm_spend=True)).status == "provisioning"
-    eid = app_a.state.endpoint_id
-    app_b = AppCtx(facility=app_a.facility, profile=Profile())
-    runner_b = _FakeRunner(eid, _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
-    runner_b.check_prefix = "b"
-    app_b.runner_factory = lambda e, user_endpoint_config=None, **_kw: runner_b
-    assert (await _ensure_endpoint_up(app_b, confirm_spend=True)).status == "provisioning"
-    await warmth._flush_all(app_a)
-    await warmth._flush_all(app_b)
-    assert sorted(r["task_id"] for r in SentCheckStore().load(eid)) == ["a-1", "b-1"]     # merged, not overwritten
-    runner_b._canary = _job_answer("9")
-    assert (await _ensure_endpoint_up(app_b)).status == "up"
-    await warmth._flush_all(app_b)
-    assert [r["task_id"] for r in SentCheckStore().load(eid)] == ["a-1"]   # B removed only what it saw resolve
-    app_c = _restarted_app(monkeypatch, eid, runner_a.task_client())       # A restarted
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app_c)
-    assert not runner_a.checks[0].done() and stop.status == "draining" and "(task a-1)" in stop.notice
-    # and a process that adopts another's row and sees it resolve removes it
-    runner_a.checks[0].fail(TaskExecutionFailed("BadStateException", "1"))
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app_c)).status == "down"
-    await warmth._flush_all(app_c)
-    assert SentCheckStore().load(eid) == []
-
-
-def test_the_record_is_written_under_a_lock_merging_what_is_there(tmp_path):
-    from hpc_bridge.state import SentCheckStore
-
-    store = SentCheckStore(tmp_path / "sc")
-    row = {"task_id": "x", "partition": None, "account": None, "sent_at": 1.0, "what": "check"}
-    assert store.update("e", [row], set())
-    assert store.update("e", [{**row, "task_id": "y"}], {"x"})             # adds y, removes x (seen resolved)
-    assert store.update("e", [], {"z"})                                    # a row it does not know is kept
-    assert [r["task_id"] for r in store.load("e")] == ["y"]
-
-
-async def test_adding_a_task_writes_the_current_runners_checks_too(monkeypatch):
-    # Review r2: _keep_checks → _persist_checks left out the current runner's unanswered checks
-    from hpc_bridge import warmth
-    from hpc_bridge.context import SentCheck
-    from hpc_bridge.state import SentCheckStore
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    await warmth._flush_all(app)
-    SentCheckStore().remove(eid)                                           # as if that write had not happened
-    app.persisted_checks.clear()
-    lost = _PendingFuture()
-    lost.task_id = "cmd-9"
-    warmth._keep_checks(app, eid, [SentCheck(future=lost, task_id="cmd-9", what="command")])
-    await warmth._flush_all(app)
-    assert sorted(r["task_id"] for r in SentCheckStore().load(eid)) == ["check-1", "cmd-9"]
-
-
-async def test_a_failed_write_is_said_and_tried_again(monkeypatch, capsys):
-    import os
-
-    from hpc_bridge import warmth
-    from hpc_bridge.state import SentCheckStore
-
-    app, runner = _queued_app(monkeypatch)
-    root = SentCheckStore().root
-    root.mkdir(parents=True, exist_ok=True)
-    os.chmod(root, 0o500)                                                  # the record cannot be written
-    try:
-        assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-        await warmth._flush_all(app)
-        assert "could not write the record of checks" in capsys.readouterr().err
-    finally:
-        os.chmod(root, 0o700)
-    eid = app.state.endpoint_id
-    assert SentCheckStore().load(eid) == []
-    runner._canary = CanaryResult(ok=False, error="timeout")
-    await _ensure_endpoint_up(app, confirm_spend=True)                    # the next check: written now
-    await warmth._flush_all(app)
-    assert [r["task_id"] for r in SentCheckStore().load(eid)] == ["check-1"]
-
-
-async def test_an_unreadable_record_fails_closed_and_is_kept_aside(monkeypatch):
-    # Review r2: a corrupt record read as empty, so a check an earlier session sent went unseen and the stop said `down`
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint, _teardown_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app = _restarted_app(monkeypatch, "fake-eid", None)
-    root = SentCheckStore().root
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "fake-eid.json").write_text("{half a record")
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "draining" and stop.spend_stopped is not True
-    assert "hpc-bridge's record of the checks it sent to this endpoint cannot be trusted" in stop.notice
-    assert "teardown_endpoint ends every one of them" in stop.notice
-    aside = list(root.glob("fake-eid.json.corrupt-*"))
-    assert len(aside) == 1 and aside[0].read_text() == "{half a record"        # kept, not deleted
-    _scripted_login(monkeypatch)
-    assert (await _stop_endpoint(app)).status == "draining"                    # still said, call after call
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _scripted_login(monkeypatch)
-    assert (await _teardown_endpoint(app)).status == "down"
-    await warmth._flush_all(app)
-    assert not list(root.glob("fake-eid.json*"))
-
-
-async def test_an_id_less_check_is_never_dropped_on_an_endpoint_of_an_earlier_plugin(monkeypatch):
-    # Review r2, item 4: the 300 s drop holds only where parsl gives a check up (a fresh compute user endpoint)
-    from hpc_bridge import warmth
-    from hpc_bridge.context import SentCheck
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch, fresh=False)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    _runner.checks[0].fail(TaskExecutionFailed("BadStateException", "1"))
-    eid = app.state.endpoint_id
-    lost = _PendingFuture()
-    lost.fail(TimeoutError("read timed out"))                               # the submit may have been taken
-    warmth._keep_checks(app, eid, [SentCheck(future=lost, sent_at=time.time() - warmth._NO_ID_BOUND_S - 60)])
-    _scripted_login(monkeypatch)
-    stop = await _stop_endpoint(app)
-    assert stop.status == "draining" and "could not be read" in stop.notice
-    now = time.time()
-    old = SentCheck(future=lost, sent_at=now - warmth._NO_ID_BOUND_S - 60)
-    assert warmth._local_state(old, now, drop_no_id=False) == "unknown"
-    assert warmth._local_state(old, now, drop_no_id=True) == "unsent"
-
-
-async def test_the_budget_covers_a_lock_another_operation_holds(monkeypatch):
+@pytest.mark.slow
+async def test_the_budget_covers_a_lock_another_operation_holds(world, monkeypatch):  # noqa: F811
     # Review r2, item 5: the two lock waits and the liveness check were outside the 180 s budget
     import asyncio
 
-    from hpc_bridge import config
+    from hpc_bridge import config, stopping
     from hpc_bridge.server import _stop_endpoint
 
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
+    app = world.app
+    native = (await node_block.yes(world, partition="main", walltime="01:00:00")).block_job_id
     monkeypatch.setattr(config, "STOP_CALL_BUDGET_S", 0.6)
+    monkeypatch.setattr(stopping, "STOP_AFTER_S", 0.5)                     # its last read of the ledger's jobs
     await app.lock.acquire()                                               # e.g. a bring-up over SSH holding it
     try:
-        _scripted_login(monkeypatch)
         t0 = time.monotonic()
         res = await asyncio.wait_for(_stop_endpoint(app), 5)
     finally:
         app.lock.release()
     assert time.monotonic() - t0 < 2 and res.status == "draining" and res.spend_stopped is not True
     assert "another hpc-bridge operation holds this endpoint" in res.notice and "compute" in app.shapes
+    assert world.sched.job(native)["state"] == "PENDING"                   # nothing was cancelled
 
 
 def test_a_stop_the_lock_held_off_says_so_word_for_word():
-    from hpc_bridge.server import _lock_busy_status
+    from hpc_bridge.stopping import _lock_busy_status
 
     app = AppCtx(facility=FakeFacility(), profile=Profile())
     tail = ("Spend is NOT confirmed stopped: another hpc-bridge operation holds this endpoint (for example a bring-up "
@@ -2136,7 +549,7 @@ def test_a_stop_the_lock_held_off_says_so_word_for_word():
     res = _lock_busy_status(app, "eid-1", released=None)
     assert (res.status, res.block_state, res.endpoint_id, res.notice) == ("draining", "cold", "eid-1", tail)
     res = _lock_busy_status(app, "eid-1", released="released 4")
-    assert res.notice == "compute block released over AMQP (released 4), but " + tail
+    assert res.notice == "The block's job is gone (released 4). " + tail
 
 
 def test_every_unconfirmed_notice_call_passes_exactly_its_templates_words():
@@ -2160,358 +573,32 @@ def test_every_unconfirmed_notice_call_passes_exactly_its_templates_words():
     assert {c.args[0].value for c in calls} == set(stopping._UNCONFIRMED)
 
 
-async def test_the_budget_covers_the_liveness_check(monkeypatch):
+async def test_the_budget_covers_the_liveness_check(world, monkeypatch):  # noqa: F811
+    # …which a stop makes when its cancel did not go: is the login endpoint online at all?
     import asyncio
 
     from hpc_bridge import config
     from hpc_bridge.server import _stop_endpoint
 
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
+    native = (await node_block.yes(world, partition="main", walltime="01:00:00")).block_job_id
     monkeypatch.setattr(config, "STOP_CALL_BUDGET_S", 0.6)
+    asked = []
 
     async def slow_status(eid):
+        asked.append(eid)
         await asyncio.sleep(30)
         return True
 
-    monkeypatch.setattr(app.facility, "manager_online", slow_status)
-    _scripted_login(monkeypatch, releases=[None] * 3)                      # a cold channel: then the liveness check
+    node_block.login_down(monkeypatch)
+    monkeypatch.setattr(world.app.facility, "manager_online", slow_status)
     t0 = time.monotonic()
-    res = await asyncio.wait_for(_stop_endpoint(app), 5)
-    assert time.monotonic() - t0 < 2 and res.status == "draining"
+    res = await asyncio.wait_for(_stop_endpoint(world.app), 5)
+    assert time.monotonic() - t0 < 3 and asked and res.status == "draining"
+    assert f"the cancel did not go (ConnectionError: the login shape did not answer). The block's job {native} may still bill" \
+        in res.notice
 
 
-# --- review round 3 of 5482bb2: a lost command never makes a block unstoppable; the record never freezes the loop ----
-
-def _row(tid, what="check", **extra):
-    return {"task_id": tid, "partition": None, "account": None, "sent_at": time.time(), "what": what, **extra}
-
-
-async def test_a_lost_command_with_no_client_to_ask_never_stops_the_release(monkeypatch):
-    # Review r3, LC1: after a restart bound from env (no runner, so no SDK client yet), a command row read `unknown`
-    # and the refusal came BEFORE the release — so no login runner was ever built and every stop answered `up`
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    SentCheckStore().save("fake-eid", [_row("cmd-1", "command")])
-    app = _restarted_app(monkeypatch, "fake-eid", None)
-    for _ in range(2):
-        log = _scripted_login(monkeypatch)
-        res = await _stop_endpoint(app)
-        assert _kinds(log) == ["release"] and res.status == "draining" and res.spend_stopped is not True
-        assert ("hpc-bridge's command whose result the client lost (task cmd-1) may still be queued or running on "
-                "the endpoint (its state could not be read from the service)") in res.notice
-
-
-async def test_a_finished_command_the_service_no_longer_answers_for_never_blocks_a_stop(monkeypatch):
-    # Review r3, LC2: a 404 for a command that finished long ago read `unknown` forever, and every stop refused — job
-    # 77, a new block for later work, was never cancelled
-    from types import SimpleNamespace
-
-    from hpc_bridge.context import ShapeRuntime
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    class _NotFound(Exception):
-        http_status = 404
-
-    def get_task(tid):
-        raise _NotFound("Task not found")
-
-    SentCheckStore().save("fake-eid", [_row("cmd-old", "command")])
-    app = _restarted_app(monkeypatch, "fake-eid", SimpleNamespace(get_batch_result=lambda ids: {}, get_task=get_task))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, spend_confirmed=True,
-                                         block=Block(since=time.monotonic(), job="77"),
-                                         runner=_FakeRunner("fake-eid", _Res(0, "", "")))
-    log = _scripted_login(monkeypatch, releases=["released 77\n"])
-    res = await _stop_endpoint(app)
-    assert _kinds(log) == ["release"] and res.notice.startswith("compute block released over AMQP (released 77).")
-    assert res.status == "draining" and "(task cmd-old) may still be queued or running" in res.notice
-
-
-async def test_a_lost_command_past_its_ceiling_cannot_hold_the_stop(monkeypatch):
-    from types import SimpleNamespace
-
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    pending = SimpleNamespace(get_task=lambda tid: {"pending": True, "status": "running"})
-    SentCheckStore().save("fake-eid", [_row("cmd-2", "command", ceiling_at=time.time() - 1)])
-    app = _restarted_app(monkeypatch, "fake-eid", pending)
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert _kinds(log) == ["release"] and res.status == "draining" and "can't stop yet" not in res.notice
-    # within its ceiling, the service's `pending` is the one answer that refuses
-    SentCheckStore().save("fake-eid", [_row("cmd-3", "command", ceiling_at=time.time() + 600)])
-    app2 = _restarted_app(monkeypatch, "fake-eid", pending)
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app2)
-    assert log == [] and res.status == "up" and "(task cmd-3) may still be running" in res.notice
-
-
-async def test_a_lost_commands_ceiling_is_written_with_it(monkeypatch):
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _poll_task, _run_shell
-    from hpc_bridge.state import SentCheckStore
-
-    app = _ssh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), pending=True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    out = await _run_shell(app, "sleep 3000", agent_call=True)
-    fut = runner.futures[-1]
-    fut.task_id = "cmd-4"
-    fut.fail(RuntimeError("SDK thread quit unexpectedly."))
-    await _poll_task(app, out.task_id)
-    await warmth._flush_all(app)
-    [row] = [r for r in SentCheckStore().load("fake-eid") if r["task_id"] == "cmd-4"]
-    expected = row["sent_at"] + runner.walltime + warmth._LOST_TASK_GRACE_S
-    assert row["what"] == "command" and abs(row["ceiling_at"] - expected) < 5
-
-
-async def test_a_record_lock_held_elsewhere_fails_closed_and_the_stop_still_releases(monkeypatch):
-    # Review r3: a blocking flock on the event loop could freeze the server (an NFS home); now it is tried without
-    # blocking for a bounded time, and a lock not had fails closed
-    import fcntl
-    import os
-
-    from hpc_bridge import state
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    monkeypatch.setattr(state, "LOCK_WAIT_S", 0.2)
-    store = SentCheckStore()
-    store.save("fake-eid", [])
-    store.root.mkdir(parents=True, exist_ok=True)
-    fd = os.open(store.root / "fake-eid.json.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)                                          # another process holds it
-    try:
-        t0 = time.monotonic()
-        rows, problem = store.read("fake-eid")
-        assert time.monotonic() - t0 < 1 and rows == [] and "lock is held by another process" in problem
-        app = _restarted_app(monkeypatch, "fake-eid", None)
-        log = _scripted_login(monkeypatch)
-        res = await _stop_endpoint(app)
-        assert _kinds(log) == ["release"] and res.status == "draining"
-        assert "hpc-bridge's record of the checks it sent to this endpoint cannot be trusted" in res.notice
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-
-async def test_the_records_io_runs_off_the_event_loop(monkeypatch):
-    # a record on a home directory that hangs must not freeze the server (its heartbeats included)
-    import asyncio
-
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    def slow_read(self, eid):
-        time.sleep(0.5)
-        return [], None
-
-    monkeypatch.setattr(SentCheckStore, "read", slow_read)
-    app = _restarted_app(monkeypatch, "fake-eid", None)
-    _scripted_login(monkeypatch)
-    ticks = []
-
-    async def ticker():
-        while True:
-            ticks.append(time.monotonic())
-            await asyncio.sleep(0.05)
-
-    t = asyncio.ensure_future(ticker())
-    try:
-        await _stop_endpoint(app)
-    finally:
-        t.cancel()
-    assert len(ticks) >= 5                                                   # the loop kept running meanwhile
-
-
-# --- review round 4 of e4d9937: a sent task is on the record from its submit ----------------------------------------
-
-async def test_a_check_whose_wait_is_cancelled_is_on_the_record(monkeypatch):
-    # Review r4, D1: the row was written only after runner.canary returned — a cancel (Esc, a kill) during the wait left
-    # a check at the service with no row, and a restarted server's stop answered `down` with it queued
-    import asyncio
-
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app, runner = _queued_app(monkeypatch)
-    gate = asyncio.Event()
-
-    async def canary(timeout=8.0):          # sent (the service took it: a task id) — then waiting on the worker
-        fut = _PendingFuture()
-        fut.task_id = "sent-1"
-        runner.checks.append(fut)
-        await gate.wait()
-
-    runner.canary = canary
-    task = asyncio.ensure_future(_ensure_endpoint_up(app, confirm_spend=True))
-    for _ in range(50):
-        await asyncio.sleep(0)
-        if runner.checks:
-            break
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    await warmth._flush_all(app)
-    eid = app.state.endpoint_id
-    assert [r["task_id"] for r in SentCheckStore().load(eid)] == ["sent-1"]
-    app2 = _restarted_app(monkeypatch, eid, None)                    # restarted
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app2)
-    assert not runner.checks[0].done() and res.status == "draining" and "(task sent-1)" in res.notice
-
-
-async def test_a_check_is_on_the_record_at_its_submit_and_its_late_id_replaces_the_placeholder(monkeypatch):
-    # Review r4: the row waited for the canary's whole wait, and a task id that arrived after it waited for a later save
-    import asyncio
-
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app, runner = _queued_app(monkeypatch)
-    sent = {}
-
-    async def canary(timeout=8.0):          # as GlobusRunner: the submit, its on_sent hook, then the wait
-        if "fut" not in sent:   # one check, waited on again (the login shape's canary rides this fake runner too)
-            sent["fut"] = _PendingFuture()                        # the SDK has no task id for it yet
-            runner.checks.append(sent["fut"])
-        runner.on_sent()
-        await warmth._flush_all(app)
-        sent["at_submit"] = SentCheckStore().load(app.state.endpoint_id)
-        return CanaryResult(ok=False, error="timeout")
-
-    runner.canary = canary
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    [row] = sent["at_submit"]
-    assert row["no_id"] is True                                     # on the record before the wait
-    app2 = _restarted_app(monkeypatch, eid, None)                   # a restart now: fail closed, not `down`
-    _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app2)
-    assert res.status == "draining" and "may still be queued" in res.notice
-    sent["fut"].task_id = "late-1"                                  # the SDK's submit thread answers, late
-    for _ in range(40):
-        await asyncio.sleep(0.05)
-        await warmth._flush_all(app)
-        if [r["task_id"] for r in SentCheckStore().load(eid)] == ["late-1"]:
-            break
-    assert [(r["task_id"], r["no_id"]) for r in SentCheckStore().load(eid)] == [("late-1", False)]
-
-
-def test_the_runner_calls_on_sent_right_after_the_submit():
-    pytest.importorskip("globus_compute_sdk")
-    import asyncio
-
-    from hpc_bridge.runner import GlobusRunner
-    from tests.test_runner import _CanaryFuture, _QueueExecutor
-
-    pending = _CanaryFuture(pending=True)
-    ex = _QueueExecutor(pending)
-    r = GlobusRunner("eid", executor_factory=lambda: ex)
-    seen = []
-    r.on_sent = lambda: seen.append([f for f, _, _ in r.sent_checks()])
-    asyncio.run(r.canary(timeout=0.1))
-    assert seen == [[pending]]
-
-
-async def test_a_command_running_when_the_server_restarts_is_on_the_record(monkeypatch):
-    # Review r4: the command's path had the same gap — in flight, it was on no record, so a restart answered `down`
-    import asyncio
-    from types import SimpleNamespace
-
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _poll_task, _run_shell, _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    app = _ssh_app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), pending=True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    runner.timeout = 0.01
-    out = await _run_shell(app, "sleep 3000", agent_call=True)
-    assert out.phase == "running"
-    runner.futures[-1].task_id = "cmd-7"
-    for _ in range(40):                                              # the id watcher writes it as soon as it is set
-        await asyncio.sleep(0.05)
-        await warmth._flush_all(app)
-        if [r["task_id"] for r in SentCheckStore().load("fake-eid")] == ["cmd-7"]:
-            break
-    assert [r["what"] for r in SentCheckStore().load("fake-eid")] == ["command"]
-    running = SimpleNamespace(get_task=lambda tid: {"pending": True, "status": "running"})
-    app2 = _restarted_app(monkeypatch, "fake-eid", running)          # the server restarts mid-command
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app2)
-    assert log == [] and res.status == "up" and "(task cmd-7) may still be running" in res.notice
-    runner.futures[-1].finish(_Res(0, "", ""))                       # it finishes: off the record
-    await _poll_task(app, out.task_id)
-    await warmth._flush_all(app)
-    assert SentCheckStore().load("fake-eid") == []
-
-
-async def test_shutdown_writes_and_flushes_the_record(monkeypatch):
-    from hpc_bridge import server, warmth
-    from hpc_bridge.state import SentCheckStore
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    await warmth._flush_all(app)
-    SentCheckStore().remove(eid)                                      # as if its write had been lost
-    app.persisted_checks.clear()
-    await server.Core(app).close()
-    assert [r["task_id"] for r in SentCheckStore().load(eid)] == ["check-1"]
-
-
-async def test_the_records_io_has_a_thread_of_its_own(monkeypatch):
-    import threading
-
-    from hpc_bridge import warmth
-    from hpc_bridge.state import SentCheckStore
-
-    names = []
-    real = SentCheckStore.read
-
-    def read(self, eid):
-        names.append(threading.current_thread().name)
-        return real(self, eid)
-
-    monkeypatch.setattr(SentCheckStore, "read", read)
-    await warmth._read_checks("fake-eid")
-    assert names and names[0].startswith("hpc-bridge-record")
-
-
-# --- review round 5 of f445ae1: no record write crosses into another directory, and the stop's refusal never waits ---
-
-async def test_a_record_write_goes_where_it_was_decided_not_where_the_environment_points_later(monkeypatch, tmp_path):
-    # Review r5: _write_job built SentCheckStore() in the worker thread, so a write queued by one test ran with the
-    # NEXT test's HPC_BRIDGE_STATE_DIR (and, between tests, the real ~/.hpc-bridge)
-    from hpc_bridge import warmth
-    from hpc_bridge.state import SentCheckStore
-
-    app, _runner = _queued_app(monkeypatch)
-    first = tmp_path / "first"
-    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(first))
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"   # queues its write
-    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path / "later"))                   # changed before it runs
-    await warmth._flush_all(app)
-    assert [r["task_id"] for r in SentCheckStore(first / "sent-checks").load("fake-eid")] == ["check-1"]
-    assert not (tmp_path / "later" / "sent-checks" / "fake-eid.json").exists()
-
-
-def test_the_records_thread_never_keeps_the_interpreter_alive():
-    from hpc_bridge import warmth
-
-    assert warmth._STORE_POOL.submit(lambda: 7).result(5) == 7
-    assert warmth._STORE_POOL._thread is not None and warmth._STORE_POOL._thread.daemon
-
+# --- a test never writes the real state directory --------------------------------------------------------------------
 
 def test_a_test_never_reaches_the_real_state_dir(monkeypatch):
     from hpc_bridge import state
@@ -2519,20 +606,6 @@ def test_a_test_never_reaches_the_real_state_dir(monkeypatch):
     monkeypatch.delenv("HPC_BRIDGE_STATE_DIR", raising=False)
     with pytest.raises(RuntimeError, match=r"real ~/\.hpc-bridge"):
         state._state_dir()
-
-
-def test_reading_or_removing_a_record_never_creates_its_directory(tmp_path):
-    # found 2026-10-16: agentic/harness's teardown scenarios drove the real teardown with the default state dir, and the
-    # record's removal (and a read) created an empty ~/.hpc-bridge/sent-checks/ — only a write with rows may create it
-    from hpc_bridge.state import SentCheckStore
-
-    store = SentCheckStore(tmp_path / "sent-checks")
-    assert store.read("fake-eid") == ([], None)
-    store.remove("fake-eid")
-    assert store.update("fake-eid", [], {"x"}) is True
-    assert not (tmp_path / "sent-checks").exists()
-    assert store.update("fake-eid", [{"task_id": "t", "what": "check"}], set())
-    assert (tmp_path / "sent-checks" / "fake-eid.json").exists()
 
 
 def test_the_guard_is_hpc_bridges_own_flag_not_running_under_pytest(monkeypatch):
@@ -2548,327 +621,7 @@ def test_the_guard_is_hpc_bridges_own_flag_not_running_under_pytest(monkeypatch)
     assert state._state_dir() == Path.home() / ".hpc-bridge"                # read, never created here
 
 
-async def test_a_failed_record_write_is_tried_again_by_itself(monkeypatch):
-    # Review (final, LOW): a failed write waited for another change — a restart before one lost its rows
-    import asyncio
-
-    from hpc_bridge import warmth
-    from hpc_bridge.state import SentCheckStore
-
-    monkeypatch.setattr(warmth, "_RETRY_BASE_S", 0.05, raising=False)
-    real = SentCheckStore.update
-    calls = {"n": 0}
-
-    def flaky(self, eid, add, drop):
-        calls["n"] += 1
-        return False if calls["n"] <= 2 else real(self, eid, add, drop)   # (a second try fails too)
-
-    monkeypatch.setattr(SentCheckStore, "update", flaky)
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    for _ in range(60):                                                     # no further change of ours
-        await asyncio.sleep(0.05)
-        await warmth._flush_all(app)
-        if SentCheckStore().load("fake-eid"):
-            break
-    assert calls["n"] >= 3 and [r["task_id"] for r in SentCheckStore().load("fake-eid")] == ["check-1"]
-
-
-async def test_a_command_in_its_sync_wait_refuses_the_stop_whatever_the_record_thread_is_doing(monkeypatch):
-    # Review r5, the flake (test_a_rebind_under_a_waiting_call[True]): the stop flushed and read the record BEFORE its
-    # busy check, on the one record thread — a job left on it (an earlier test's, or a slow home directory) let the
-    # call's 0.3 s sync-wait run out first, so the refusal named a running task instead of the call in its sync-wait
-    import asyncio
-    from concurrent.futures import Future
-
-    from hpc_bridge import warmth
-    from hpc_bridge.server import _stop_endpoint
-
-    app = _ssh_app()
-
-    class _Blocking(_FakeRunner):
-        def submit(self, command):
-            fut: Future = Future()
-            self.futures.append(fut)
-            return fut
-
-    runner = _Blocking("fake-eid", _Res(0, "", ""), canary_result=_job_answer("112"), timeout=0.3)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "up"
-    rt = app.shapes["compute"]
-    try:
-        call = asyncio.ensure_future(_run_shell(app, "python train.py", agent_call=True))
-        for _ in range(300):
-            await asyncio.sleep(0.01)
-            if rt.inflight == 1:
-                break
-        warmth._STORE_POOL.submit(time.sleep, 0.6)                 # the record thread is busy for longer
-        st = await _stop_endpoint(app)
-        assert st.status == "up" and "sync-wait" in st.notice
-        await call
-    finally:
-        for f in runner.futures:
-            if not f.done():
-                f.set_result(_Res(0, "", ""))
-
-
-# --- live run 2026-10-16 (draining_restop): what a cold release channel says about idle-release ---------------------
-
-async def test_a_cold_release_offers_idle_release_only_when_nothing_of_ours_is_queued(monkeypatch):
-    # idle-release (min_blocks=0) ends a block ~10 min after its last task only while no task of ours is outstanding:
-    # the cold-channel answer said "idle-release will reclaim it … is the backstop" whatever was queued
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
-    from hpc_bridge.state import SentCheckStore
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app()
-    app.state = EndpointState(endpoint_id="eid-1")
-    now = time.monotonic()
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")),
-                                         spend_confirmed=True, block=Block(warm_confirmed_at=now, since=now, job="112"))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining"
-    assert "No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block" in res.notice
-    # with the record of our tasks untrusted, no backstop is offered: the store is named
-    root = SentCheckStore().root
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "eid-1.json").write_text("{torn")
-    _scripted_login(monkeypatch, releases=[None] * 3)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "idle-release" not in res.notice and "cannot be trusted" in res.notice
-
-
-async def test_a_busy_release_channel_with_a_check_queued_names_it_not_idle_release(monkeypatch):
-    from hpc_bridge import server
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = _queued_app(monkeypatch)
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    monkeypatch.setattr("hpc_bridge.commands._busy_session", lambda a, shape, sid: "login-9" if sid == server._INTERNAL_SESSION
-                        else None)
-
-    async def busy(a, command, session_id="default", shape="compute"):
-        return ShellOutcome(phase="failed", block_state="warm", notice="session busy")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", busy)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "could not be sent" in res.notice and "idle-release does not end that" in res.notice
-    assert "is the backstop" not in res.notice
-
-
-# --- cancel: qdel/qstat on the cost-critical stop path (PBS) --------------------------------
-
-
-def test_release_cmd_pbs_uses_qstat_and_qdel():
-    from hpc_bridge.server import _release_cmd
-
-    cmd = _release_cmd("pbs", "abc-123")
-    assert "qstat -f" in cmd and "qdel" in cmd
-    assert "uep.abc-123" in cmd
-    assert "scancel" not in cmd and "squeue" not in cmd
-    # Must NOT filter qstat -f by -u: PBS Pro yields empty full-format output with -u, silently
-    # no-opping the cancel (live Polaris bug). Bare `qstat -f` + the unique marker scopes it.
-    assert "-u" not in cmd
-
-
-def test_release_cmd_slurm_uses_squeue_and_scancel():
-    from hpc_bridge.server import _release_cmd
-
-    cmd = _release_cmd("slurm", "abc-123")
-    assert "squeue" in cmd and "scancel" in cmd and "uep.abc-123" in cmd
-
-
-@pytest.mark.parametrize("scheduler,query,cancel", [("slurm", "squeue", "scancel"), ("pbs", "qstat", "qdel")])
-def test_the_release_says_a_failed_scheduler_command_never_released_none(tmp_path, scheduler, query, cancel):
-    # `squeue … 2>/dev/null | …` turned an unreachable scheduler into an empty listing, i.e. "released none": a
-    # confirmed release, which now feeds the `down` after a rejected submission and a pilot watch's end
-    from hpc_bridge.server import _release_cmd
-
-    eid = "eid-1"
-    if scheduler == "slurm":
-        two = f"41 /h/uep.{eid}.a/x.stdout\n43 /h/uep.{eid}.a/y.stdout\n42 /h/uep.other.a/z.stdout\n"
-    else:
-        two = "".join(f"Job Id: {j}.pbs\n    Output_Path = login:/h/uep.{e}.a/x.stdout\n"
-                      for j, e in (("41", eid), ("43", eid), ("42", "other")))
-    cmd = _release_cmd(scheduler, eid)
-    jobs = "41 43" if scheduler == "slurm" else "41.pbs 43.pbs"
-    assert _bash(cmd, _stub_scheduler(tmp_path / "a", **{query: ("", 1)})).strip() == \
-        f"release failed: {query} could not be read"
-    assert _bash(cmd, _stub_scheduler(tmp_path / "b", **{query: (two, 0), cancel: ("", 1)})).strip() == \
-        f"release failed: {cancel} refused {jobs}; cancelled: none"
-    assert _bash(cmd, _stub_scheduler(tmp_path / "c", **{query: ("", 0)})).strip() == "released none"
-    assert _bash(cmd, _stub_scheduler(tmp_path / "d", **{query: (two, 0), cancel: ("", 0)})).strip() == \
-        f"released {jobs}"                                   # every id on the one line, never another endpoint's
-    calls = (tmp_path / "d" / "calls").read_text()
-    assert all(f"{cancel} {j}\n" in calls for j in jobs.split())               # one cancel per job
-    # the scheduler refuses ONE (PBS: a job already exiting, still listed): the line says which, and keeps the other
-    env = _stub_scheduler(tmp_path / "e", **{query: (two, 0)})
-    first, second = jobs.split()
-    stub = tmp_path / "e" / "bin" / cancel
-    stub.write_text(f"#!/bin/sh\n[ \"$1\" = {first} ] && exit 35\nexit 0\n")
-    stub.chmod(0o755)
-    assert _bash(cmd, env).strip() == f"release failed: {cancel} refused {first}; cancelled: {second}"
-
-
-@pytest.mark.parametrize("scheduler,query,cancel", [("slurm", "squeue", "scancel"), ("pbs", "qstat", "qdel")])
-@pytest.mark.parametrize("keep", [None, ((), (4242,))])
-def test_the_release_says_which_jobs_had_not_started(tmp_path, scheduler, query, cancel, keep):
-    """Before the line every caller reads, and only this endpoint's: one of them has billed nothing. On PBS a job that
-    has a start time has started, whatever its state is now, and its state is the attribute's own line, never another
-    one's text."""
-    from hpc_bridge.scheduler_ops import _release_cmd, _waiting_jobs
-
-    eid = "0c0c0c0c-0000-4000-8000-000000000001"
-    began = "\n    stime = Mon Jan  5 09:00:00 2026"
-    jobs = (("41", eid, "PENDING", "Q"), ("43", eid, "RUNNING", "R\n    comment = was job_state = Q"),
-            ("44", eid, "PENDING", "H"), ("45", eid, "RUNNING", f"H{began}"), ("42", "other", "PENDING", "Q"))
-    if scheduler == "slurm":
-        listed = "".join(f"{j:<30}{state:<12}/h/uep.{e}.a/x.stdout\n" for j, e, state, _ in jobs)
-    else:
-        listed = "".join(f"Job Id: {j}.pbs\n    job_state = {s}\n    Output_Path = login:/h/uep.{e}.a/x.stdout\n"
-                         for j, e, _, s in jobs)
-    env = {**_stub_scheduler(tmp_path, **{query: (listed, 0), cancel: ("", 0)}), "HOME": str(tmp_path)}
-    lines = _bash(_release_cmd(scheduler, eid, keep=keep), env).strip().splitlines()
-    dot = "" if scheduler == "slurm" else ".pbs"
-    assert _waiting_jobs(lines) == {f"41{dot}", f"44{dot}"}, lines
-    assert lines[-1] == f"released 41{dot} 43{dot} 44{dot} 45{dot}", lines
-
-
-@pytest.mark.parametrize("shell", ["sh", "bash", "dash"])
-def test_the_waiting_jobs_of_a_pbs_listing_are_read_as_any_login_shell_does(tmp_path, shell):
-    """qstat -f breaks its long lines, here inside the endpoint's own directory name; and an id that would be a file
-    pattern to the shell is said as it is, whatever files are there."""
-    import os
-    import shutil
-    import subprocess
-
-    from hpc_bridge.scheduler_ops import _waiting_jobs, _waiting_sh
-
-    if not shutil.which(shell):
-        pytest.skip(f"no {shell} here")
-    (tmp_path / "471.pbs").touch()
-    listed = "Job Id: 47[1].pbs\n    job_state = Q\n    Output_Path = login:/h/uep.0c0c\n\t0c0c.a/x.stdout\n"
-    out = subprocess.run([shell, "-c", _waiting_sh("pbs", "uep.0c0c0c0c")], cwd=tmp_path, capture_output=True, text=True,
-                         check=False, env={"PATH": os.environ["PATH"], "q": listed})
-    assert _waiting_jobs(out.stdout.splitlines()) == {"47[1].pbs"}, out
-
-
-@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
-def test_the_pilot_probe_says_a_failed_scheduler_query_and_when_each_finished_pilot_was_submitted(tmp_path, scheduler):
-    from hpc_bridge.scheduler_ops import _pilot_status_cmd
-
-    eid = "eid-1"
-    cmd = _pilot_status_cmd(scheduler, eid)
-    if scheduler == "slurm":
-        ok = {"squeue": ("", 0), "sacct": (f"FAILED|1108|42:0|sbatch /h/uep.{eid}.a/s/p.1|999000\n", 0)}
-        out = _bash(cmd, _stub_scheduler(tmp_path / "ok", **ok))
-        assert "HPCB_NOW 1000000" in out and "F 1108 42 FAILED" in out and "HPCB_SUB 1108 999000" in out
-        assert "HPCB_FAIL" not in out
-        out = _bash(cmd, _stub_scheduler(tmp_path / "q", squeue=("", 1), sacct=("", 0)))
-        assert "HPCB_FAIL squeue" in out and "HPCB_FAIL sacct" not in out
-        out = _bash(cmd, _stub_scheduler(tmp_path / "a", squeue=("", 0), sacct=("", 1)))
-        assert "HPCB_FAIL sacct" in out and "HPCB_FAIL squeue" not in out
-    else:
-        rec = (f"Job Id: 1108.pbs\n    job_state = F\n    Exit_status = 42\n    ctime = Thu Jan 01 12:00:00 1970\n"
-               f"    Output_Path = login:/h/uep.{eid}.a/s/y.stdout\n")
-        out = _bash(cmd, _stub_scheduler(tmp_path / "ok", qstat=(rec, 0)))
-        assert "HPCB_NOW 1000000" in out and "F 1108.pbs 42" in out and "HPCB_SUB 1108.pbs 43200" in out
-        assert "HPCB_QT" not in out and "HPCB_FAIL" not in out
-        assert "HPCB_FAIL qstat" in _bash(cmd, _stub_scheduler(tmp_path / "q", qstat=("", 2)))
-
-
-async def test_the_probe_reads_a_failed_listing_as_no_verdict_and_leaves_out_an_earlier_sessions_dead_pilot():
-    from hpc_bridge import scheduler_ops
-    from hpc_bridge.models import ShellOutcome
-
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-
-    def runner(stdout):
-        async def run(cmd):
-            return ShellOutcome(phase="complete", exit_code=0, stdout=stdout, block_state="warm")
-        return run
-
-    # the live listing failed: no verdict (never "no pilot … likely REJECTED"), and the notice is left as it was
-    failed = "HPCB_NOW 1000000\nHPCB_FAIL squeue\n"
-    assert await scheduler_ops._pilot_status_over_login(app, "eid-1", 999, runner(failed)) is None
-    notice, probe = await scheduler_ops._augment_provisioning(app, "eid-1", "allocating nodes…", 999, runner(failed))
-    assert notice == "allocating nodes…" and probe.failed == {"squeue"} and probe.dead is None
-    # a pilot that died 2 h before this block's spend was confirmed is an earlier session's: not this block's verdict
-    old = "HPCB_NOW 1000000\nF 1108 42 FAILED\nHPCB_SUB 1108 992000\n"
-    probe = await scheduler_ops._probe_pilots_over_login(app, "eid-1", 999, runner(old), confirmed_at=time.monotonic() - 600)
-    assert probe.category != "finished" and probe.dead is None and "1108" in probe.jobs
-    fresh = "HPCB_NOW 1000000\nF 1108 42 FAILED\nHPCB_SUB 1108 999700\n"
-    probe = await scheduler_ops._probe_pilots_over_login(app, "eid-1", 999, runner(fresh), confirmed_at=time.monotonic() - 600)
-    assert probe.dead == ("1108", "42")
-    unknown = "HPCB_NOW 1000000\nF 1108 42 FAILED\n"            # no submit time: it counts (the safe side)
-    probe = await scheduler_ops._probe_pilots_over_login(app, "eid-1", 999, runner(unknown), confirmed_at=time.monotonic() - 600)
-    assert probe.dead == ("1108", "42")
-
-
-async def test_a_failed_release_is_never_a_confirmed_one(monkeypatch):
-    # the line the one-liner prints for a failed scheduler command is unconfirmed
-    from hpc_bridge import scheduler_ops
-    from hpc_bridge.models import ShellOutcome
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-
-    async def failing(cmd):
-        return ShellOutcome(phase="complete", exit_code=0, stdout="release failed: squeue could not be read\n",
-                            block_state="warm")
-
-    confirmed, detail = await scheduler_ops._release_blocks_over_login(app, "eid-1", failing)
-    assert confirmed is False and "release failed: squeue could not be read" in detail
-
-
-async def test_stop_dispatches_pbs_release_cmd_when_facility_scheduler_is_pbs(monkeypatch):
-    # _release_blocks_over_login must branch on the facility's scheduler (PBS uses
-    # qstat/qdel, never squeue/scancel) so a PBS block is actually cancelled, not silently
-    # missed by a Slurm-only command.
-    from types import SimpleNamespace
-
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
-
-    class _PbsFacility(FakeFacility):
-        def __init__(self):
-            super().__init__()
-            self.profile = SimpleNamespace(scheduler="pbs")
-
-    app = AppCtx(facility=_PbsFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0))
-    seen = {}
-
-    async def fake_run_shell(a, command, session_id="default", shape="compute"):
-        seen["cmd"] = command
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released 123\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
-    await _stop_endpoint(app)
-    assert "qstat -f" in seen["cmd"] and "qdel" in seen["cmd"]
-    assert "scancel" not in seen["cmd"] and "squeue" not in seen["cmd"]
-    assert "uep.eid-1" in seen["cmd"]
-
-
-async def test_stop_after_a_dead_pbs_pilot_is_draining_naming_it(monkeypatch):
-    # the PBS twin: the release rides qdel, and the words come from our check — still queued, so `draining`, naming the
-    # pilot that died before it ran it (no scheduler-history read at the stop: the check is the evidence)
-    from hpc_bridge.server import _stop_endpoint
-
-    app, _runner = await _dead_pilot_app(monkeypatch, pbs=True)
-    log = _scripted_login(monkeypatch)
-    res = await _stop_endpoint(app)
-    assert res.status == "draining" and "Pilot 12.pbsserver FINISHED (exit status 42) before it ran it." in res.notice
-    assert "check for the block on the default queue (task check-1) is still queued" in res.notice
-    assert "still being submitted" not in res.notice and "idle-release" not in res.notice
-    # an endpoint of an earlier plugin (one compute user endpoint): a cancel never ends the check there
-    assert "set up by an earlier hpc-bridge" in res.notice and "only teardown_endpoint does" in res.notice
-    assert "Call stop_endpoint again in about a minute" not in res.notice
-    assert _kinds(log) == ["release"] and all("qdel" in c for _, c in log)
+# --- teardown --------------------------------------------------------------------------------------------------------
 
 
 async def test_teardown_endpoint_stops_manager_and_clears_state(monkeypatch):
@@ -3988,38 +1741,26 @@ async def test_partition_change_rejected_while_task_running():
     assert app.shapes["compute"].user_endpoint_config.get("partition") != "gpu"
 
 
-async def test_stop_endpoint_drains_task_registry(monkeypatch):
-    # A close site (stop_endpoint here) drops the released block's poll handles so no dead future is
-    # polled; poll_task then reports the task ended.
-    from hpc_bridge.models import ShellOutcome
-    from hpc_bridge.server import ShapeRuntime, TaskHandle, _poll_task, _stop_endpoint
+@pytest.mark.slow
+async def test_a_stop_keeps_the_result_of_a_finished_command(world):  # noqa: F811
+    # A close site (stop_endpoint here) drops the handles of what can answer no more; a FINISHED command's is kept, and
+    # its result is still given after the block is gone.
+    import asyncio
 
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")  # no real sleeps in the retry loop
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    slurm_runner = _FakeRunner("eid-1", _Res(0, "", ""))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=slurm_runner)
-    app.shapes["login"] = ShapeRuntime(
-        user_endpoint_config={"provider_type": "LocalProvider"}, block=Block(warm_confirmed_at=1.0)
-    )
-    app.tasks["compute-1"] = TaskHandle(
-        future=_PendingFuture(), shape="compute", session_id="default",
-        command="sleep 999", submitted_at=time.monotonic(), ceiling_s=1780.0,
-    )
+    from hpc_bridge.server import _poll_task, _stop_endpoint
 
-    async def fake_run_shell(a, command, session_id="default", shape="compute"):
-        return ShellOutcome(phase="complete", exit_code=0, stdout="released\n", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", fake_run_shell)
-    # 2026-09-05 (fake-cluster chaos): a stop under a RUNNING task no longer drains it — releasing the block does not
-    # end the task, the endpoint relaunches a block for it. The stop REFUSES and the handle stays pollable.
+    app = world.app
+    await node_block.up(world, partition="main", walltime="01:00:00")
+    out = await _run_shell(app, "sleep 0.3; echo done", agent_call=True, sync_wait=0.05)
+    assert out.phase == "running", out
+    for _ in range(200):
+        if app.tasks[out.task_id].future.done():
+            break
+        await asyncio.sleep(0.05)
     res = await _stop_endpoint(app)
-    assert res.status == "up" and "compute-1" in app.tasks and "can't stop yet" in res.notice
-    # once the task has finished the stop proceeds; a FINISHED handle is kept (its result stays retrievable)
-    app.tasks["compute-1"].future.finish(_Res(0, "done", ""))
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and "compute-1" in app.tasks
-    got = await _poll_task(app, "compute-1")
-    assert got.phase == "complete" and got.stdout == "done"
+    assert res.status == "down" and out.task_id in app.tasks, res
+    got = await _poll_task(app, out.task_id)
+    assert got.phase == "complete" and got.stdout.strip() == "done", got
 
 
 async def test_second_command_on_busy_session_is_rejected():
@@ -4144,22 +1885,25 @@ async def test_drain_keeps_finished_handles_drops_running():
     assert done_id in app.tasks and live_id not in app.tasks
 
 
-async def test_ssh_teardown_reports_the_spend_it_ended(monkeypatch):
+async def test_teardown_reports_the_spend_it_ended(world, monkeypatch):  # noqa: F811
     # review nit: teardown cleared app.shapes and THEN summed session spend -> always 0.0
     from hpc_bridge import server as srv
-    f = FakeFacility()
-    f.workers = 1
-    app = AppCtx(facility=f, profile=Profile(), charge_factor=1.0)   # priced: with no factor it reads None
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""))
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    _shape_runtime(app, "compute").spend_accrued = 3.5
 
-    async def _released(app_, eid, *rest, **kw):
-        return True, "released"
+    app = world.app
 
-    monkeypatch.setattr("hpc_bridge.scheduler_ops._release_blocks_over_login", _released)
+    async def deleted(eid, *, wipe_credentials=False):
+        return {"stopped": True, "deleted": True}
+
+    async def no_code_wanted(*a, **kw):
+        return None
+
+    app.facility.teardown = deleted
+    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", no_code_wanted)
+    native = (await node_block.up(world, partition="main", walltime="01:00:00")).block_job_id
+    node_block.ran(world, native, 3150, billing=4)                        # 4 units an hour, 52.5 minutes
     res = await srv._teardown_endpoint(app)
-    assert res.status == "down" and res.session_spend >= 3.5
+    assert (res.status, world.sched.job(native)["state"]) == ("down", "CANCELLED"), res
+    assert res.session_spend == pytest.approx(3.5, abs=0.02), res
 
 
 async def test_poll_on_a_dead_endpoint_is_terminal_not_running():
@@ -4208,84 +1952,27 @@ async def _poll_task_for_test(app, task_id, wait=0.0):
     return await _poll_task(app, task_id, wait)
 
 
-async def test_ssh_stop_refuses_while_a_task_runs_and_keeps_its_handle(monkeypatch):
+@pytest.mark.slow
+async def test_a_stop_refuses_while_a_task_runs_and_keeps_its_handle(world):  # noqa: F811
     # Fake-cluster chaos run 2026-09-05 (stop_while_running): stop_endpoint under a RUNNING compute task answered
-    # "down, released 7" while the endpoint relaunched block-1 for the orphaned task and poll_task then said the
-    # task was gone. Releasing a block does not end the task it hosts. Refuse, like the facility-endpoint stop.
-    from concurrent.futures import Future
+    # "down, released 7" and poll_task then said the task was gone. Refuse, like the facility-endpoint stop.
+    from hpc_bridge.server import _poll_task, _stop_endpoint
 
-    from hpc_bridge.context import TaskHandle
-    from hpc_bridge.server import ShapeRuntime, _stop_endpoint
-
-    app = AppCtx(facility=FakeFacility(), profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"})
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True, "walltime": "00:30:00"},
-                                         runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.tasks["compute-1"] = TaskHandle(future=Future(), shape="compute", session_id="default", command="sleep 180",
-                                        submitted_at=time.monotonic(), ceiling_s=1780.0)  # not done: still RUNNING
-
-    released = []
-
-    async def fake_release(a, eid, runner, **kw):
-        released.append(eid)
-        return True, "released 7"
-
-    monkeypatch.setattr("hpc_bridge.scheduler_ops._release_blocks_over_login", fake_release)
+    app = world.app
+    native = (await node_block.up(world, partition="main", walltime="01:00:00")).block_job_id
+    out = await _run_shell(app, "sleep 1; echo over", agent_call=True, sync_wait=0.05)
+    assert out.phase == "running", out
     res = await _stop_endpoint(app)
     assert res.status == "up" and res.block_state == "warm"
-    assert "can't stop yet" in res.notice and "compute-1" in res.notice and "poll_task" in res.notice and "teardown_endpoint" in res.notice
-    assert released == [] and "compute-1" in app.tasks and "compute" in app.shapes  # nothing released, handle kept
-    app.tasks["compute-1"].future.set_result(None)  # the task finished: the same stop now releases
-    res = await _stop_endpoint(app)
-    assert res.status == "down" and released == ["eid-1"]
-
-
-def test_summarize_pilot_names_a_pilot_that_ran_and_died():
-    # PBS with -x lists finished jobs: every row F/E ⇒ the block ran and its worker exited — not "never submitted"
-    # (fake OpenPBS 2026-09-06: an empty-account submit became an empty STDIN job, exit 127, read as REJECTED).
-    from hpc_bridge.server import _summarize_pilot
-    cat, why = _summarize_pilot("F 1.pbsserver 127\n", 200)
-    assert cat == "finished" and "1.pbsserver" in why and "exit status 127" in why and "submit_scripts" in why
-    # a live pilot beside an old finished one: the live state wins
-    assert _summarize_pilot("F 1.pbsserver 127\nR 3.pbsserver -\n", 200)[0] == "starting"
-    assert _summarize_pilot("F 1.pbsserver 127\nQ 3.pbsserver -\n", 200)[0] == "queued"
-    # leftovers are NOT a diagnosis: a pilot deleted before it ran (no exit status — a held pilot cancelled by a re-bind)
-    # and one killed/qdel'd (271) read as "no pilot": starting within the grace, rejected after it
-    assert _summarize_pilot("F 4.pbsserver - HELD by the site\n", 10)[0] == "starting"
-    assert _summarize_pilot("F 4.pbsserver - HELD by the site\nF 5.pbsserver 271 Job run … terminated\n", 200)[0] == "rejected"
-    assert _summarize_pilot("F 5.pbsserver 271 terminated\nQ 6.pbsserver -\n", 200)[0] == "queued"
-
-
-def test_summarize_pilot_relays_a_held_jobs_comment():
-    # PBS: the probe prints `STATE JOBID comment…`; a Polaris-style hook's comment is the site's own explanation
-    from hpc_bridge.server import _pilot_status_cmd, _summarize_pilot
-    assert "comment = " in _pilot_status_cmd("pbs", "E")
-    cat, why = _summarize_pilot("H 5.pbsserver - HELD by the site: every job must request -l filesystems=home:eagle\n", 30)
-    assert cat == "held" and "5.pbsserver" in why and "filesystems=home:eagle" in why and "scheduler_options" in why
-    cat2, why2 = _summarize_pilot("H 42.aurora\n", 0)          # no comment: the generic hint
-    assert cat2 == "held" and "bad scheduler directive" in why2
-    assert _summarize_pilot("Q 7.pbsserver - \n", 10)[0] == "queued"   # a trailing empty comment is fine
-    assert _summarize_pilot("PD 12345\nR 12346\n", 10)[0] == "starting"       # Slurm rows have no exit column
-
-
-def test_slurm_pilot_probe_reads_finished_pilots_and_pending_reasons():
-    # the Slurm twin of the PBS fix (0.1.13): sacct rows (SubmitLine carries the uep marker) for pilots that ran and
-    # died, and squeue's Reason for a PENDING job the scheduler will never start
-    from hpc_bridge.server import _pilot_status_cmd, _summarize_pilot
-    cmd = _pilot_status_cmd("slurm", "E")
-    assert "sacct -X -n -P" in cmd and "SubmitLine" in cmd and "Reason:60" in cmd and "uep.E" in cmd
-    assert "COMPLETED" in cmd and "CANCELLED" in cmd   # a clean/cancelled end is not a diagnosis
-    cat, why = _summarize_pilot("F 12 42 FAILED\n", 200)
-    assert cat == "finished" and "12" in why and "exit status 42" in why
-    assert _summarize_pilot("F 12 - CANCELLED\n", 200)[0] == "rejected"         # our own scancel: ignored past the grace
-    assert _summarize_pilot("F 12 - CANCELLED\n", 10)[0] == "starting"
-    cat, why = _summarize_pilot("PENDING 13 - PartitionTimeLimit\n", 30)
-    assert cat == "held" and "PartitionTimeLimit" in why and "will not start" in why
-    assert _summarize_pilot("PENDING 13 - AssocMaxJobsLimit\n", 30)[0] == "held"
-    cat, why = _summarize_pilot("PENDING 13 - Priority\n", 30)
-    assert cat == "queued" and "reason Priority" in why
-    assert _summarize_pilot("PENDING 13 - None\n", 30) == ("queued", "— pilot 13 is queued (PENDING); waiting on the scheduler.")
-    assert _summarize_pilot("RUNNING 14 - None\nF 12 42 FAILED\n", 30)[0] == "starting"   # a live pilot wins
+    assert "can't stop yet" in res.notice and out.task_id in res.notice and "poll_task" in res.notice and "teardown_endpoint" in res.notice
+    assert world.sched.job(native)["state"] == "RUNNING" and out.task_id in app.tasks and "compute" in app.shapes  # kept
+    for _ in range(100):
+        got = await _poll_task(app, out.task_id, wait=0.2)
+        if got.phase != "running":
+            break
+    assert (got.phase, got.stdout.strip()) == ("complete", "over"), got
+    res = await _stop_endpoint(app)                                        # the task finished: the same stop now releases
+    assert (res.status, world.sched.job(native)["state"]) == ("down", "CANCELLED"), res
 
 
 async def test_reaped_block_under_a_live_session_reasks_spend_then_recovers():

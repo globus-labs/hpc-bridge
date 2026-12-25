@@ -22,7 +22,7 @@ The block is the one the user confirmed for `run_shell`, and a batch adds no spe
 
 ### A resume on the other kind
 
-The user's yes on a resume can give a block of the other kind, since `HPC_BRIDGE_COUNTERPART_REPL` is read at the yes. The batch's record names the kind it runs on (`batch.backend`), and rows of the kind before can still be out. `Handover` holds both classes: `now` sizes and sends, `before` only settles what it sent. A row goes back to the class that sent it, told by its `Sent.note` here and by its `task_id` after a restart. A row with no `task_id` can only be a task of Globus Compute's (the node program's rows are named before they go), so the batch's task groups are read whatever other rows are asked for, and only that read says that every task was accounted for. The class before is given no block, so what it learns of an old block never touches the new one.
+A batch's record names the kind of block it runs on (`batch.backend`), and a yes on a resume can give a block of the other kind (the session was re-bound between a facility endpoint and a personal route). `Handover` holds both classes: `now` sizes and sends, `before` only settles what it sent. A row goes back to the class that sent it, told by its `Sent.note` here and by its `task_id` after a restart. A row with no `task_id` can only be a task of Globus Compute's (the node program's rows are named before they go). The class before is given no block, so what it learns of an old block never touches the new one.
 
 > [!warning] Rules a change must keep
 > - **The name is on the ledger before the row goes**, and what is asked again under it is the stand-in, never the row.

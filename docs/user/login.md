@@ -24,12 +24,19 @@ for nothing extra; those redirects are the facility's policy, enforced by Globus
 ## What you are consenting to
 
 The minimum the Globus Compute software itself asks for: permission to submit compute tasks under
-your identity, plus your Globus identity information. That is the whole login. One more consent page,
-for the **Academy exchange** that the steward beside each job and block reports through, is optional and
-asked separately, the first time a steward is about to start ([The steward beside your
-work](stewards.md)). Declining it, or ignoring it, leaves your login as it was: hpc-bridge works as
-before, without stewards. With `HPC_BRIDGE_STEWARDS=0` it is never asked. hpc-bridge does not ask for
-file transfer, search, or any other Globus service.
+your identity, plus your Globus identity information. That is the whole login.
+
+One more consent page, for the **Academy exchange**, is asked separately, the first time something needs it:
+
+- **On your own endpoint (the SSH bootstrap) a compute block or a campaign needs it.** Your commands and their output
+  travel to and from the block through the exchange. Without the consent no block is offered; login-node commands and
+  batch jobs (`submit_job`) still work.
+- **For the stewards** beside your jobs and blocks it is optional ([The steward beside your work](stewards.md)).
+  Declining it, or ignoring it, leaves your login as it was. On a facility-run endpoint, hpc-bridge then works as
+  before, without stewards.
+
+Ask the agent to ask again with `authenticate(stewards=True)`. With `HPC_BRIDGE_STEWARDS=0` it is asked only for
+compute on your own endpoint. hpc-bridge does not ask for file transfer, search, or any other Globus service.
 
 ## Paste mode
 

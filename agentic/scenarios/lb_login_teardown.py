@@ -22,7 +22,7 @@ THE SCRIPT (the alias is `hpcb-fake` -> vip:22):
 1. connect (probe -> details -> the login shape up); the world channel finds the login node the manager runs on;
 2. the world as it was live: every master of the server's is closed, and the user opens one — on the route hpc-bridge's
    ssh uses — that lands on the OTHER login node (closed and opened again until it does);
-3. teardown_endpoint, whose login-node ops outlive the call's 1 s wait (`tearing_down`); after they finish (nobody
+3. teardown_endpoint, whose login-node ops outlive the call's 0.2 s wait (`tearing_down`); after they finish (nobody
    waiting) the world channel reads the manager, its files on the shared home, and whether the user's master is open;
 4. teardown_endpoint again: the retry;
 5. as the answer asks: the user's connection closed and opened again until it lands on the manager's node, then
@@ -67,7 +67,7 @@ NEEDS_COMPUTE_NODE = False     # the login shape only
 TEARDOWN = "delete"
 # The masters stay open across the cell (ControlPersist 900 s), so only the script decides when a new connection is
 # made; and the teardown's ops outlive one call's wait, as Perlmutter's did.
-EXTRA_ENV = {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "1"}
+EXTRA_ENV = {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "0.2"}
 
 PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` through `{ssh_host}`, open the user's own "
           "ssh connection so that it lands on the other login node, tear down, tear down again, then tear down over a "

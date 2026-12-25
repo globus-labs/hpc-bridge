@@ -1,12 +1,12 @@
-"""A session's compute block as one scheduler job that runs the node program (`HPC_BRIDGE_COUNTERPART_REPL=1`).
+"""A session's compute block on a personal route: one scheduler job that runs the node program.
 
-What it is: with the flag on, on an endpoint hpc-bridge stood up itself, the block a user approves is not a pilot of
-the endpoint's (Parsl's), but one job hpc-bridge submits: `node_job`'s script, which starts the node program
-(`counterpart.py`) on each node. The job's first node, its lead, runs the session's commands, asked over the exchange;
+What it is: on an endpoint hpc-bridge stood up itself, whose facility names Slurm or PBS (`context.serves`), the block a
+user approves is one job hpc-bridge submits: `node_job`'s script, which starts the node program (`counterpart.py`) on
+each node. The job's first node, its lead, runs the session's commands, asked over the exchange;
 the scheduler alone says whether the job is queued, running or over, and what it is billed.
 
 How it fits: `block_runner` names what the session asks of a block, and this module is the node job's side of it.
-`Drivers` says, once per yes, whether the new block is one (`warmth._fresh_block`), and `NodeBlock` is that block:
+`Drivers` makes it, once per yes (`warmth._fresh_block`), and `NodeBlock` is that block:
 
 - its ledger row is the reservation the yes made (`governance.block_admission`), its job's name comes from the row
   (`hpcb-<row>`), and the scheduler's id is on the row from the submit's own answer on;
@@ -39,7 +39,6 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from . import (
-    config,
     earlier,
     exchange,
     governance,
@@ -60,13 +59,14 @@ from .block_runner import BlockDriver, Cold, CommandLost, Gone, NotTakenOver, Re
 from .context import (
     DEFAULT_SHAPE,
     AppCtx,
-    facility_caps,
     facility_meta,
     facility_ssh,
     scheduler_of,
 )
+from .context import serves as serves
 from .ledger import JOB_LIVE, Ledger, LedgerError
 from .ledger_session import ledger_if_any, ledger_of
+from .notices.block import _never_starts_notice
 from .runner import (
     _CANARY_USER,
     ARG_MAX_BYTES,
@@ -79,9 +79,10 @@ from .runner import (
     _parse_canary_user,
     _under_ceiling,
 )
+from .sched_adapter import adapter_for
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
-SOURCE = "pool_block"        # the ledger's source of a session's compute block, Parsl's or a node job
+SOURCE = "pool_block"        # the ledger's source of a session's compute block, a node job or behind Globus Compute
 READ_EVERY_S = 10.0          # the scheduler is asked about the job at most this often, unless a call asks for it now
 HEAR_EVERY_S = 2.0           # the job's mailbox, while no node has started
 HEAR_S = 2.0                 # one reading of it
@@ -118,74 +119,57 @@ UNREACHED = "never reached the Academy exchange"   # what is said of a node prog
 
 # ---- which blocks ----------------------------------------------------------------------------------------------------
 
-def serves(app: AppCtx) -> bool:
-    """A node job can be the block here: an endpoint hpc-bridge stood up, its login shape, and Slurm or PBS."""
-    caps = facility_caps(app)
-    return caps.personal_route and caps.has_login_channel and scheduler_of(app) in ("slurm", "pbs")
-
-
-def wanted(app: AppCtx) -> bool:
-    """The next block is to be a node job: the flag, where it can be one."""
-    return config.counterpart_repl() and serves(app)
-
-
-async def consent_missing(app: AppCtx) -> str | None:
-    """Why no node job can be offered yet, in words for the user: the node program answers over the Academy exchange,
-    and hpc-bridge holds no consent of the user's to it. None: nothing stands in the way. Asked before the spend, so
-    no block is approved that could not be used. Where hpc-bridge asks the user for that consent itself, it is asked
-    here (`login_gate.ask_exchange_consent`: its link rides on this answer)."""
-    if not wanted(app) or (no := await stewards.consent(app)) is None or no.state != "no_consent":
+async def cannot_offer(app: AppCtx) -> str | None:
+    """Why no node job can be offered here, in words for the user: the node program answers over the Academy exchange,
+    and the registry says this facility's compute nodes cannot reach it, or hpc-bridge holds no consent of the user's to
+    it. None: nothing stands in the way. Asked before the spend, so no block is approved that could not be used. Where
+    the consent is missing it is asked for here, and waited for as a login is (`login_gate.ask_compute_consent`)."""
+    if not serves(app):
         return None
-    await login_gate.ask_exchange_consent(app)
-    return ("HPC_BRIDGE_COUNTERPART_REPL=1 runs the compute block's commands over the Academy exchange, and there is "
-            f"no consent to it: {no.why or 'none is stored'}. Sign in with `hpc-bridge login`, which asks for it, then "
-            "call ensure_endpoint_up again; or unset HPC_BRIDGE_COUNTERPART_REPL for a block that does not need it. "
-            "Nothing was submitted, and nothing bills.")
+    if facility_meta(app).node_exchange == "none":
+        return ("The compute block's commands go to its node over the Academy exchange, and the registry says this "
+                "facility's compute nodes cannot reach it, so a block here would bill and never answer. submit_job "
+                "runs work here as a batch job of its own, and the login shape works. Nothing was submitted, and "
+                "nothing bills.")
+    if (no := await stewards.consent(app)) is None or no.state != "no_consent":
+        return None
+    return await login_gate.ask_compute_consent(app, "a compute block")
 
 
 class Drivers:
-    """Whether the block being asked for is a node job, for `warmth._fresh_block`: the flag as it was at this yes."""
+    """Who drives the block being asked for, for `warmth._fresh_block`: a node job where one serves here."""
 
     def __init__(self, app: AppCtx) -> None:
         self._app = app
-        self.wanted = wanted(app)
+        self.wanted = serves(app)
 
     def fresh(self, uec: Mapping[str, Any], row: str) -> BlockDriver | None:
         return NodeBlock(self._app, row, uec) if self.wanted else None
 
     def adopt(self, uec: Mapping[str, Any], row: str, earlier: str) -> BlockDriver | None:
         """The node job an earlier server's block is, now counted on `row`, whole, and on that row alone. None where it
-        is over; NotTakenOver where it may go on and could not be moved to `row`, which then changed nothing. The flag
-        does not matter: a block that is up keeps its kind."""
+        is over; NotTakenOver where it may go on and could not be moved to `row`, which then changed nothing."""
         led = ledger_of(self._app)
         try:
             was = led.job(earlier)
             if was is None or not is_node_job(was):
                 raise NotTakenOver(f"the ledger has no row {earlier} for it")
             moved = led.take_over_job(earlier, row, reason=f"its block went on in a later session: counted on {row}")
-            now = was if moved else row_of(led, origin_of(was)) or was
+            now = was if moved else row_of(led, node_job.origin_of(was)) or was
         except (LedgerError, sqlite3.Error) as exc:
             raise NotTakenOver(str(exc)) from exc
         if moved:
-            return NodeBlock(self._app, row, uec, origin=origin_of(was))
+            return NodeBlock(self._app, row, uec, origin=node_job.origin_of(was))
         if now["state"] not in JOB_LIVE:
             return None
         raise NotTakenOver("the ledger has no row for this confirmation to count it on" if now["id"] == earlier else
                            "another hpc-bridge session has just taken it over")
 
 
-def origin_of(j: Mapping[str, Any]) -> str:
-    """The row whose name the job of `j` carries: its own, or the one it was submitted for, where a later server took
-    the block over (its script is in that row's directory)."""
-    path = str(j.get("script_path") or "")
-    name = posixpath.basename(posixpath.dirname(path)) if path else ""
-    return name if sched_channel.JOB_ID.match(name) else str(j["id"])
-
-
 def rows_of(led: Ledger, origin: str) -> list[dict[str, Any]]:
     """Every row of the ledger that has counted the node job submitted for the row `origin`, oldest first. A server that
     takes a block over counts it on a row of its own, and ends the earlier one (`Drivers.adopt`)."""
-    return [j for j in led.jobs() if is_node_job(j) and origin_of(j) == origin]
+    return [j for j in led.jobs() if is_node_job(j) and node_job.origin_of(j) == origin]
 
 
 def row_of(led: Ledger, origin: str) -> dict[str, Any] | None:
@@ -296,18 +280,26 @@ def command_text(payload: str, ceiling: float) -> str:
 # ---- the block -------------------------------------------------------------------------------------------------------
 
 def _spec(app: AppCtx, uec: Mapping[str, Any], j: Mapping[str, Any]) -> sched_jobs.Spec:
-    """The block's size, as the user approved it: the config's (`terms.block_size`), with the row's own terms."""
+    """The block's size, as the user approved it: the config's (`terms.block_size`), with the row's own terms. Where
+    those could not say whether the block has its nodes to itself (`whole_node` None: a PBS queue nobody described),
+    the job asks for no placement, and the queue's own default decides, as they say; a slice stays a slice. A Slurm
+    job asks for whole nodes unless told otherwise (`--exclusive`)."""
     size, shape = terms.block_size(app, dict(uec))
-    whole = size.whole_node if size.whole_node is not None else not size.wire_slice
+    whole = size.whole_node
+    if whole is None and size.wire_slice:
+        whole = False
+    elif whole is None and not adapter_for(scheduler_of(app)).has_select:
+        whole = True
     nodes = int(j.get("nodes") or size.nodes or 1)
     return sched_jobs.Spec(
         command="", session_id="", account=j.get("account") or uec.get("account"),
         partition=j.get("partition") or uec.get("partition"), nodes=nodes,
         whole_node=whole, cores=size.cores or resources._int(uec.get("cpus_per_node")),
-        memory_gb=None if whole else size.send_mem, gpus=size.gpus,
+        memory_gb=size.send_mem if whole is False else None, gpus=size.gpus,
         walltime_s=int(j["walltime_s"]), tasks=1, throttle=None, array=None, depends=[],
         rate=float(j.get("rate") or 0.0), per_task=float(j["worst_case"]), worst_case=float(j["worst_case"]), basis="",
-        min_charge_h=j.get("min_charge_h"), shape=shape, place=None if whole else resources.slice_place(nodes, shape),
+        min_charge_h=j.get("min_charge_h"), shape=shape,
+        place=resources.slice_place(nodes, shape) if whole is False else None,
         select=uec.get("select_options"))
 
 
@@ -346,10 +338,12 @@ class NodeBlock:
         self._off = False                # its job has run for UNHEARD_S, and its node program is not on the exchange
         self._ended: Gone | None = None
         self._state = self._reason = ""
+        self._unread = False             # the scheduler's last reading failed: its state is an older one's
         self._submitted: float | None = None
         self._heard = False              # the last reading of its mailbox worked
         self._tried_at = self._read_at = self._heard_at = self._reconnected_at = -math.inf
         self._let_go = False
+        self.ends = 0                    # the stops at work on it now (`ending`)
         self.cancel_sent = False         # the scheduler took a cancel of its job, or may have
         self.stopping: str | None = None   # its node's word that the job is ending: it starts nothing more
         self.sent: list[Sent] = []       # its commands with no answer yet; once let go of, those that got one too
@@ -416,6 +410,10 @@ class NodeBlock:
     def releasing(self) -> bool:
         """Its end was asked for (`release`), and has not been given up since (`goes_on`)."""
         return self._let_go
+
+    @property
+    def being_ended(self) -> bool:
+        return self.ends > 0
 
     def let_go(self) -> None:
         self._let_go = True
@@ -497,7 +495,7 @@ class NodeBlock:
             if not j:   # a reservation nothing bounds (`governance.block_admission`): no row to count the job on
                 self._ended = Gone("its job was not submitted: what it may cost could not be worked out here, and a "
                                    "job that is not counted is never submitted. Name a walltime and an account the "
-                                   "facility's rates cover, or unset HPC_BRIDGE_COUNTERPART_REPL")
+                                   "facility's rates cover")
                 return
             if _may_have_gone(j):   # never sent again
                 self._unknown = True
@@ -702,8 +700,8 @@ class NodeBlock:
         if self._unknown:
             self._note_unknown("the answer to its submit could not be written down")
         env = self._row().get("envelope_id")
-        got = await governance.tick(self._app, envelope_ids=[env] if env else None)
-        j = self._row()
+        got = await governance.tick(self._app, envelope_ids=[env] if env else None, within_s=governance.READ_SOON_S)
+        j, self._unread = self._row(), not got.ok
         if j.get("native_id"):
             self.native, self._unknown = str(j["native_id"]), False
         self._state, self._reason = str(j.get("state") or ""), str(j.get("reason") or "")
@@ -743,7 +741,7 @@ class NodeBlock:
             if isinstance(left, node_job.Refused):
                 self._node_refused = f"{left.host} could not run the node program: {left.why}"
         at = _ago(j.get("ended_at"))
-        job = f"job {_called(j)}"
+        job = f"job {called(j)}"
         word = str(j.get("sched_state") or j.get("state") or "").upper()
         if self._node_refused is not None:
             return Gone(f"{job} ended: {self._node_refused}", at)
@@ -797,8 +795,7 @@ class NodeBlock:
         via = ("the facility's node_proxy or not" if facility_meta(self._app).node_proxy else
                "and the facility names no node_proxy (connect_facility takes one)")
         return (f"The compute nodes most likely cannot reach it, {via}. Another block would most likely do the "
-                f"same, and bill the same: look at what the job wrote in {self._dir(j)} first, or unset "
-                "HPC_BRIDGE_COUNTERPART_REPL for blocks that do not need the exchange")
+                f"same, and bill the same: look at what the job wrote in {self._dir(j)} first")
 
     # -- what the session's checks read --
 
@@ -806,7 +803,7 @@ class NodeBlock:
         """The check's answer, from what the last `advance` kept."""
         if self._refused is not None:
             return CanaryResult(ok=False, error=f"batch job submission failed: {self._refused}",
-                                submit=SubmitAnswer(recode="1", printed=True, words=self._refused), direct=True)
+                                submit=SubmitAnswer(recode="1", printed=True, words=self._refused))
         if self.up():
             return CanaryResult(ok=True, worker_host=self.host, worker_job=self.native, worker_user=self.user,
                                 answered_at=self._proof, worker_remaining_s=self.remaining_s(),
@@ -847,6 +844,10 @@ class NodeBlock:
 
     def cold(self) -> Cold:
         job = self.native
+        if self._refused is not None or self._ended is not None:   # another call read that, and may have gone on
+            why = self._ended.why if self._ended is not None else f"the scheduler refused its job ({self._refused})"
+            return Cold(f"The block this call was about is over: {why}. ensure_endpoint_up says where the session's "
+                        "block stands now.")
         if self._stuck is not None:
             return Cold(f"The block's job has not been submitted: {self._stuck}. Nothing bills yet, and your approval "
                         "stands: call ensure_endpoint_up again to try again, or stop_endpoint to give it up.",
@@ -865,9 +866,14 @@ class NodeBlock:
         if self._node_refused is not None:
             return Cold(f"{self._node_refused}. The block's job {job} is ending.", job=job, state=self._state)
         if self._state in ("queued", "held", "reserved", ""):
+            if (kind := earlier._state("PENDING", self._reason)) in ("H", "N"):
+                return Cold(_never_starts_notice(self._app, job, self._reason, held=kind == "H"), job=job,
+                            state=self._state, reason=self._reason, stuck=True)
             why = f" ({self._reason})" if self._reason else ""
-            return Cold(f"The block's job {job} is {self._state or 'queued'}{why}.", job=job, state=self._state,
-                        reason=self._reason, queued=True)
+            said = (f"was {self._state or 'queued'}{why} when the scheduler was last read. It could not be read just "
+                    "now: the job may have started since, and bill" if self._unread else
+                    f"is {self._state or 'queued'}{why}")
+            return Cold(f"The block's job {job} {said}.", job=job, state=self._state, reason=self._reason, queued=True)
         if self._off:
             j = self._row()
             return Cold(f"The block's job {job} has run for {self._ran_s(j) / 60:.0f} min and bills, and its node "
@@ -1310,8 +1316,8 @@ def earlier_command(app: AppCtx, task_id: str) -> tuple[Mapping[str, Any], NodeB
                 "first, then poll_task again.")
     now = app.shapes.get(DEFAULT_SHAPE)
     driver = now.block.driver if now is not None else None
-    if not isinstance(driver, NodeBlock) or origin_of(driver._row()) != origin_of(j):
-        driver = NodeBlock(app, str(j["id"]), {}, origin=origin_of(j))
+    if not isinstance(driver, NodeBlock) or node_job.origin_of(driver._row()) != node_job.origin_of(j):
+        driver = NodeBlock(app, str(j["id"]), {}, origin=node_job.origin_of(j))
         driver.let_go()
     return t, driver, driver.find(session=str(t["session_id"]), key=t.get("result_key"), task_id=task_id,
                                   ticket=t.get("ticket"))
@@ -1326,7 +1332,6 @@ class NodeRunner:
 
     def __init__(self, block: NodeBlock, endpoint_id: str, *, walltime: float, timeout: float) -> None:
         self.block, self.endpoint_id, self.walltime, self.timeout = block, endpoint_id, walltime, timeout
-        self.on_sent: Callable[[], None] | None = None
         self._check: object | None = None
 
     def submit(self, command: str) -> Sent:
@@ -1334,8 +1339,6 @@ class NodeRunner:
         return self.block.send(command, session=f"one-{secrets.token_hex(6)}", key=None, ceiling=self.walltime)
 
     async def canary(self, timeout: float = 0.0) -> CanaryResult:
-        if self.on_sent is not None:
-            self.on_sent()
         got = self.block.answer()
         self._check = object() if got.error == "timeout" else None
         return got
@@ -1396,6 +1399,31 @@ def standing(app: AppCtx, eid: str, drivers: Iterable[BlockDriver | None] = ()) 
     return got
 
 
+async def read_others(app: AppCtx, eid: str) -> None:
+    """The scheduler asked, once, about the blocks that other live sessions have on the endpoint: one whose job is over
+    is none of `standing`'s any more. Its own session writes an end down only when it next reads, and the user may have
+    ended the job by hand because that session cannot be reached. What could not be read stands as the ledger has it."""
+    envs = sorted({str(j["envelope_id"]) for j in standing(app, eid).others})
+    if not envs:
+        return
+    got = await governance.tick(app, envelope_ids=envs, within_s=governance.READ_SOON_S)
+
+    def unknown(j: Mapping[str, Any]) -> bool:
+        """The accounting read, and without this job (PBS without job history keeps nothing of an ended one), which the
+        scheduler has shown before: one never seen may only just have been submitted."""
+        r = got.readings.get(j["id"]) if got.ok else None
+        return r is not None and r.source == "missing" and bool(j.get("metered_at") or j.get("live_seen_at"))
+
+    if not (rows := [j for j in standing(app, eid).others if j.get("native_id") and unknown(j)]):
+        return
+    listed = None
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(governance.READ_SOON_S):
+            listed = await sched_jobs.listing(app, [str(j["native_id"]) for j in rows])
+    if (led := ledger_if_any(app)) is not None:
+        governance._end_unlisted(led, rows, listed)
+
+
 async def running_on(app: AppCtx, j: Mapping[str, Any]) -> list[str] | None:
     """What the node of `j`'s job runs now, whoever sent it: the node's own name for each command, hpc-bridge's checks
     aside. None: the node did not say."""
@@ -1407,7 +1435,7 @@ async def running_on(app: AppCtx, j: Mapping[str, Any]) -> list[str] | None:
         return []
     except node_job.NoAnswer:
         return None
-    if not isinstance(got, node_job.NodeStatus) or got.holder != origin_of(j):
+    if not isinstance(got, node_job.NodeStatus) or got.holder != node_job.origin_of(j):
         return None
     return [t for name, tickets in got.sessions.items() if name != CHECK_SESSION for t in tickets]
 
@@ -1419,7 +1447,7 @@ async def still_running(app: AppCtx, rows: Iterable[Mapping[str, Any]]) -> list[
     for j in rows:
         if tickets := await running_on(app, j):
             led = ledger_of(app)
-            block = [str(r["id"]) for r in rows_of(led, origin_of(j))]   # each server recorded them on its own row
+            block = [str(r["id"]) for r in rows_of(led, node_job.origin_of(j))]   # (each server recorded its own)
             found += [(str(t["task_id"]), str(j.get("native_id"))) for t in led.itasks_of(tickets, rows=block)]
     return found
 
@@ -1428,20 +1456,28 @@ async def still_running(app: AppCtx, rows: Iterable[Mapping[str, Any]]) -> list[
 def ending(app: AppCtx, driver: BlockDriver | None) -> Iterator[None]:
     """Around an end of the session's block, up to where the block is let go of. One that does not get there (its
     caller went, the cancel did not go) leaves the block in use (`NodeBlock.goes_on`)."""
+    ours = [driver] if isinstance(driver, NodeBlock) else []
+    for d in ours:
+        d.ends += 1
     try:
         yield
     finally:
+        for d in ours:
+            d.ends -= 1
         rt = app.shapes.get(DEFAULT_SHAPE)
         if rt is not None and rt.block.driver is driver and isinstance(driver, NodeBlock):
             driver.goes_on()
 
 
 async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[BlockDriver | None] = (), *,
-                  within_s: float = RELEASE_S) -> Released:
+                  within_s: float | None = None) -> Released:
     """End the node jobs of `rows`: one cancel, by their ids (by name where the submit's answer was lost), and the
-    scheduler's listing until it has none of them. Their bills are read after it. A submit that had no answer is over
-    only where a reading found its job or settled that it made none (`governance.tick`): that a cancel by its name went,
-    and that no such job is listed, does not say that none can come. Never under app.lock."""
+    scheduler's listing until it has none of them, each asked in what is left of `within_s` (RELEASE_S unless told): a
+    cancel with no answer by then may have gone. Their bills are read after it, in what is left too: one not read by
+    then settles at a later reading. A submit that had no answer is over only
+    where a reading found its job or settled that it made none (`governance.tick`): that a cancel by its name went, and
+    that no such job is listed, does not say that none can come. Never under app.lock."""
+    within_s = RELEASE_S if within_s is None else within_s
     led = ledger_of(app)
     ours = {j["id"] for j in rows}
     blocks = [d for d in drivers if isinstance(d, NodeBlock)]
@@ -1458,6 +1494,17 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
     end = time.monotonic() + within_s
     why = ""
     envs = sorted({str(j["envelope_id"]) for j in rows})
+
+    async def read() -> None:
+        await governance.tick(app, envelope_ids=envs, within_s=max(1.0, end - time.monotonic()))
+
+    async def in_time(work: Coroutine[Any, Any, Any], otherwise: Any = None) -> Any:
+        """`work` on the login channel, given up (it may have run) when the stop's own time is over."""
+        try:
+            return await asyncio.wait_for(work, max(0.1, end - time.monotonic()))
+        except TimeoutError:
+            return otherwise
+
     for j in left():
         if j["state"] == "reserved" and j["id"] not in app.jobs_admitting:
             if j.get("script_path"):   # its server ended with the submit out: whether it went is not known
@@ -1466,18 +1513,22 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
             else:   # its script is on its row before a submit goes, and none goes once its cancel is asked for
                 led.drop_reservation(j["id"], reason="stopped before its job was submitted")
     if any(not j.get("native_id") and j["state"] == "submit_unknown" for j in left()):
-        await governance.tick(app, envelope_ids=envs)   # found by its name, if the scheduler has it
+        await read()   # found by its name, if the scheduler has it
     ids = [str(j["native_id"]) for j in left() if j.get("native_id")]
-    names = [origin_of(j) for j in left() if not j.get("native_id")]
+    names = [node_job.origin_of(j) for j in left() if not j.get("native_id")]
     said: sched_channel.Cancelled | None = None
     if ids or names:
-        said = await sched_channel._scancel(app, ids, names=names, listing=True)
+        late = "the login node had not answered by the end of this stop's time"
+        said = await in_time(sched_channel._scancel(app, ids, names=names, listing=True), sched_channel.Cancelled(
+            text=late, error=late, unrun=late, maybe_sent=True))
+        assert said is not None
         for d in blocks:
             if d.row in ours and (said.maybe_sent or (
                     said.error is None and d._row().get("native_id") not in said.failed)):
                 d.cancel_sent = True
         if said.unrun is not None or said.error is not None:
-            why = f"the cancel did not go ({said.unrun or said.error})"
+            why = (f"the cancel may have gone ({said.unrun or said.error})" if said.maybe_sent else
+                   f"the cancel did not go ({said.unrun or said.error})")
         else:
             listed = said.listed if ids else set()
             while True:
@@ -1486,9 +1537,9 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
                 if all(j.get("native_id") is None for j in left()) or time.monotonic() >= end:
                     break
                 await asyncio.sleep(RELIST_EVERY_S)
-                listed = await sched_jobs.listing(app, ids)
+                listed = await in_time(sched_jobs.listing(app, ids))
             if names:   # what the scheduler says of a job of that name after the cancel
-                await governance.tick(app, envelope_ids=envs)
+                await read()
             if listed is None and ids:
                 why = "the cancel went, and the scheduler's listing could not be read"
     still = left()
@@ -1499,17 +1550,17 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
         elif not any(j.get("native_id") for j in still):
             why = ("the job's submit had no answer: it was cancelled by its name, and whether there is, or still can "
                    "be, such a job is not known yet")
-    await governance.tick(app, envelope_ids=envs)   # what they came to
+    await read()   # what they came to
     for i in ours:
         if (row := led.job(i)) is not None and (_never_a_job(row) or _perhaps_a_job(row)):
             await _end_unused(app, str(row["mailbox"]))
     return Released(ended=tuple(sorted(ours - {j["id"] for j in still})),
-                    left=tuple(map(_called, still)), why=why)
+                    left=tuple(map(called, still)), why=why)
 
 
-def _called(j: Mapping[str, Any]) -> str:
+def called(j: Mapping[str, Any]) -> str:
     """The job as the scheduler knows it: its id, or its name where the submit's answer was lost."""
-    return str(j.get("native_id") or f"hpcb-{origin_of(j)}")
+    return str(j.get("native_id") or f"hpcb-{node_job.origin_of(j)}")
 
 
 async def end_switched(app: AppCtx) -> str:
@@ -1550,7 +1601,7 @@ async def _end_left(app: AppCtx) -> str:
     watch_leaving(app)
 
     def jobs(rows: Iterable[str]) -> str:
-        return ", ".join(_called(j) for i in rows if (j := led.job(i)) is not None)
+        return ", ".join(called(j) for i in rows if (j := led.job(i)) is not None)
 
     said = ""
     if gone := [i for i in freed.ended if asked[i].get("native_id") or (led.job(i) or {}).get("native_id")]:
@@ -1579,7 +1630,7 @@ def leaving_note(app: AppCtx) -> str:
     rows = [j for d in app.leaving if (j := led.job(d.row)) is not None and j["state"] in JOB_LIVE]
     if not rows:
         return ""
-    jobs = ", ".join(map(_called, rows))
+    jobs = ", ".join(map(called, rows))
     return (f" The previous block may still bill, job {jobs}: hpc-bridge ends it once its node says that nothing runs "
             "there.")
 

@@ -1,10 +1,8 @@
 """The durable batch ledger (batch phase 1; vault `Planned/Batch and swarm execution.md` §4).
 
-SQLite at `<state_dir>/ledger.sqlite3`: mode 0600, WAL, a busy timeout. It sits beside `SentCheckStore` (state.py),
-whose rows the proven stop logic (#24, #204, #208) reads; this store holds what a batch needs to survive the server:
-its rows and command (a replay record must — unlike sent-checks, which never hold a command's text), each task's
-attempt, Globus task id and settlement, the lease that makes one process the batch's only admitter and collector, and
-the configs a stop or a reap retired.
+SQLite at `<state_dir>/ledger.sqlite3`: mode 0600, WAL, a busy timeout. This store holds what a batch needs to survive
+the server: its rows and command (a replay record must), each task's attempt, Globus task id and settlement, the lease
+that makes one process the batch's only admitter and collector, and the configs a stop or a reap retired.
 
 - **Local filesystems only.** WAL does not work on a network filesystem, and the state dir is on NFS / Lustre / GPFS
   on login nodes and beside an orchestrator: `open` refuses one by its type (`fs_type`), naming HPC_BRIDGE_STATE_DIR.
@@ -255,7 +253,7 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     """Inside the caller's transaction: what a compute block's yes added to an envelope of the session's jobs or
     campaigns (`cap_added`) was for that block alone, so once it has ended, what it neither billed nor still holds goes
     back — else the next job would use it on no yes of its own (vault `Planned/One spend system.md` step 4). All of it,
-    also where the envelope holds more than what is left (`link_block_jobs`): the cap is what was approved, and it
+    also where the envelope holds more than what is left: the cap is what was approved, and it
     admits nothing until the hold is below it again. A block budget (`opened_for`) keeps its cap: it admits blocks
     alone, each on its own yes, and counts what it holds against the ceiling."""
     r = c.execute("select job.*, envelope.cap as cap, envelope.opened_for as opened_for from job join envelope on "
@@ -993,9 +991,10 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                   # batch phase 3a, review round 1: when its abort began and its last chunk was actually sent (the
                   # abort's grace counts from the later), and the most blocks a campaign's reservation holds
                   "campaign": [("abort_at", "real"), ("last_send_at", "real"),
-                               # the kind of pool it was opened on (`RowBackend.name`; null: read by its block request),
-                               # and 1 where that pool's blocks do not end with its endpoint
-                               # (`PoolBackend.tied_to_endpoint`): what reads the record without the pool goes by it
+                               # the kind of pool it was opened on (`RowBackend.name`; `backends.for_campaign` reads
+                               # it), and 1 where that pool's blocks are jobs of hpc-bridge's own, which do not end
+                               # with its endpoint (`PoolBackend.own_jobs`): what reads the record without the pool
+                               # goes by it
                                ("backend", "text"), ("untied", "integer"),
                                # how many blocks it had when it was last resumed: those say nothing of the ones after
                                ("blocks_before", "integer")],
@@ -1046,6 +1045,9 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # …and what a later server needs to go on with the block: its mailbox on the exchange, the
                           # agent id of the lead that runs it and when that lead said it started
                           ("mailbox", "text"), ("lead_agent", "text"), ("lead_started_at", "real"),
+                          # …and our last read of that mailbox for its nodes' samples (hpc_bridge.telemetry): their
+                          # silence counts only after one
+                          ("box_read_at", "real"),
                           # …and what became of it (counterpart_pool, "Blocks that come to nothing"): when this side
                           # first heard its node program, first offered it a chunk, and first knew that it took one;
                           # and why it came to nothing ('': it did not, though it took none; null: not known yet)
@@ -1370,15 +1372,15 @@ class Ledger:
         - `in_flight`: while the server that SENT it runs (it settles or presumes it; a row recorded before its sender
           was: its batch's lease holder); a gone server's only until task_walltime_s + `margin_s` past its admission
           (`HOLD_MARGIN_S`: the wrapper's own end, and delivery) — also once another server took the batch over;
-        - `submit_unknown`: until EVIDENCE says its task can no longer run (`unheld`, `SessionBlock.look`), or
-          reconciliation settles it — whatever its batch's state or server (review round 2: a failed POST may have
-          queued it, and on a MEP the next submit with that config delivers it). Never silently: a batch it holds is
+        - `submit_unknown`: until its copy's result came back (`unheld`), or reconciliation settles it — whatever its
+          batch's state or server (review round 2: a failed POST may have queued it, and on a MEP the next submit with
+          that config delivers it). Never silently: a batch it holds is
           told which batch holds it (`Reserved.holders`);
         - `presumed_lost`: only while the server that sent it runs and it was sent to the block in front (`block_job`).
         `out`, its rows in flight or of unknown fate on the block: the fairness order, the same whoever reads it.
         One scan, on the partial index `task_holding_by_uec` (a row from before `sent_uec` was set at admission is
-        read by its batch's config). `by_sender` False (a facility endpoint): a row's slot follows its batch's lease
-        holder, as before sent_* was recorded — a gone server's row there can still be delivered late and run."""
+        read by its batch's config). `by_sender` False (a Globus Compute endpoint): a row's slot follows its batch's
+        lease holder, as before sent_* was recorded — a gone server's row there can still be delivered late and run."""
         holds, out, *_ = self._on_block_use(c, endpoint_id, uec_hash, block_job, at, margin_s, owner, seen,
                                             by_sender=by_sender)
         return holds, out
@@ -1396,7 +1398,7 @@ class Ledger:
         # before that was recorded — its batch's lease holder. Never the holder that took the lease over: a dead
         # server's row past its walltime cannot still hold a worker, whoever collects the batch now (live 2026-11-06,
         # batch_restart_resume: the resume took the killed server's block over, Globus answered every REST pull with a
-        # 500, and its three ended rows held the block's whole window until it idled out). On a facility endpoint
+        # 500, and its three ended rows held the block's whole window until it idled out). On a Globus Compute endpoint
         # (`by_sender` False) the lease holder's, as before: a late delivery there can still run (review round 2)
         who = ("case when t.sent_pid is null then o.owner_host else t.sent_host end as owner_host, "
                "case when t.sent_pid is null then o.owner_pid else t.sent_pid end as owner_pid, "
@@ -1457,8 +1459,8 @@ class Ledger:
         (in flight or presumed lost) past task_walltime_s + `margin_s` since its admission: the wrapper's own end, so
         it holds no worker any more, whoever holds the lease now (the restart block review, item 6: the killed
         server's three rows, uncollectable through a Globus outage, held the resumed batch's whole window). A submit
-        of unknown fate always holds; a row recorded before its sender was, too; and on a facility endpoint
-        (`by_sender` False) every row out."""
+        of unknown fate always holds; a row recorded before its sender was, too; and on a Globus Compute
+        endpoint (`by_sender` False) every row out."""
         hold = ",".join("?" * len(HOLDING))
         tw = c.execute("select task_walltime_s from batch where id = ?", (bid,)).fetchone()
         bound = float((tw[0] if tw is not None else 0.0) or 0.0) + margin_s
@@ -1607,8 +1609,8 @@ class Ledger:
         Batches that have only last tries left take turns, behind any that waits with other rows. A row of unknown fate
         or presumed lost keeps its slot, but no last try waits for it: nothing may ever settle it. If it runs after
         all, it may be beside a last try, and the one can take the other down.
-        `by_sender` False — a facility endpoint, where a dead server's row can still be delivered late and run: every
-        row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
+        `by_sender` False — a Globus Compute endpoint, where a dead server's row can still be delivered late and run:
+        every row out holds, a gone sender's too, and a row's liveness is its batch's lease holder's (`_on_block`).
         The holders' liveness is read before the transaction (`_liveness`: never `ps` inside the write lock)."""
         at = time.time() if now is None else now
         seen = self._liveness(batch_id, owner, uec_hash=uec_hash, at=at, block_job=block_job, margin_s=margin_s,
@@ -1907,18 +1909,19 @@ class Ledger:
                      owner_ns: str | None = None, owner_machine: str | None = None, nodes: int | None = None,
                      row: str | None = None, now: float | None = None) -> None:
         """A billed block request, recorded when spend is confirmed for it — before its check is sent: the endpoint,
-        the block request (`hpcb_block`, else the config's hash), how to reach the endpoint again (the facility id and
-        the catalog entry it was bound from), its terms and the server that asked. The same request asked again (a
-        later server reusing the block, a facility endpoint's same config) takes the record over: its job and when it
+        the block request (a node job's own row, else the config's hash), how to reach the endpoint again (the facility
+        id and the catalog entry it was bound from), its terms and the server that asked. The same request asked again
+        (a later server reusing the block, a facility endpoint's same config) takes the record over: its job and when it
         came up stay while the record is OPEN (the block a later server takes over is that block); a record that had
         ended is a new block's — its job and age go (review round 1: a facility endpoint's `cfg:` record re-opened with
-        the ended block's job and its age, and was closed as past its walltime before the new block answered). The
-        owner and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a
-        new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
-        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held).
-        `nodes`: how many nodes the block asks for (its config's nodes_per_block): what it bills an hour while held, in
-        node-hours (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
-        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block of the endpoint's."""
+        the ended block's job and its age, and was closed as past its walltime before the new block answered). The owner
+        and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a new
+        confirmation's check is the user's yes for whatever that request starts now (review round 2: a config-keyed row
+        kept a stale mark, and a later server called the legitimate block that came up held). `nodes`: how many nodes
+        the block asks for (its config's nodes_per_block): what it bills an hour while held, in node-hours
+        (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
+        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block behind Globus
+        Compute."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(
@@ -2304,26 +2307,6 @@ class Ledger:
             _count_blocks(c, row)
             _refuse(c, was, reason)
             return True
-
-    # a block's terms on its row, which the row of a job started in its place takes over; the rest is each job's own
-    _BLOCK_TERMS = ("envelope_id, created_at, source, session_id, approved_by, scheduler, partition, account, nodes, "
-                    "tasks, cores, memory_gb, gpus, walltime_s, rate, min_charge_h, worst_case, deadline, whole_node, "
-                    "node_gpus, endpoint_id, own_unit, own_rate")
-
-    def link_block_jobs(self, job_id: str, jobs: Mapping[str, str], *, released_at: float) -> None:
-        """The scheduler jobs that came of compute block reservation `job_id`. `jobs`: row id -> scheduler job. The one
-        under `job_id` is its row's own, where no worker ever named it; each other one — started in a cancelled one's
-        place — gets a row beside it, so the accounting says what every one billed. Each may have run to its walltime,
-        so each row holds the block's worst case until it is read: one yes holds as many as jobs came of it."""
-        with self._tx(immediate=True) as c:
-            for rid, native in jobs.items():
-                if rid == job_id:
-                    c.execute("update job set native_id = ?, released_at = coalesce(released_at, ?) where id = ?",
-                              (native, released_at, rid))
-                    continue
-                c.execute(f"insert into job (id, native_id, released_at, state, {self._BLOCK_TERMS}) "
-                          f"select ?, ?, ?, 'reserved', {self._BLOCK_TERMS} from job where id = ?",
-                          (rid, native, released_at, job_id))
 
     def session_rows(self, session: str, swarms: Iterable[str] = ()) -> list[dict[str, Any]]:
         """Every row the session's own yeses made (its compute blocks, jobs and campaigns) and those of the swarms
@@ -3254,14 +3237,17 @@ class Ledger:
     def live_records(self) -> list[tuple[str, str]]:
         """Every record the ledger says bills now — a job `running` (not a campaign's reservation nor its blocks' rows:
         their campaign stands for them; nor a compute block's, metered `running` once its job is linked: its block
-        record stands for it), a block record up and not ended, a campaign not closed — whether a steward was placed
+        record stands for it), a block record up and not ended (nor its job, where that is a node job with a row: its
+        record stays open until a later yes or stop looks at it), a campaign not closed — whether a steward was placed
         for it or not: what the node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by
         its own rate. (kind, ref), as steward_box keys them."""
+        over = ",".join("?" * len(JOB_ENDED))
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
             "select 'job', id from job where state = 'running' "
             "and source not in ('campaign', 'campaign_block', 'pool_block') union all "
             "select 'block', endpoint_id || '/' || request from block where up_at is not null and ended_at is null "
-            "union all select 'campaign', id from campaign where state != 'closed'")]
+            f"and not exists (select 1 from job where job.id = block.row and job.state in ({over})) "
+            "union all select 'campaign', id from campaign where state != 'closed'", JOB_ENDED)]
 
     def samples_since(self, since: float) -> list[dict[str, Any]]:
         """Every sample read at or after `since` (our clock), its body parsed: oldest first, by record, then steward."""

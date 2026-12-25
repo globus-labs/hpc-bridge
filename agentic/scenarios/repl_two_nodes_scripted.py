@@ -1,33 +1,27 @@
 """repl_two_nodes_scripted — a block of two nodes is one shell on its first node, inside the allocation: the scheduler's own
 launcher reaches the other node from there. Fake cluster, Slurm (`srun`) or PBS (`pbsdsh`); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_two_nodes_scripted
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh repl_two_nodes_scripted
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_two_nodes_scripted   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block with nodes=2; a command that says which node it is on, which is the job's first,
 and which job it is in; one that runs `hostname` on both nodes; stop.
 
 GRADED: the yes was for two nodes; the shell is on the job's first node, in the block's own job; both nodes answered; the
-last stop answers `down`. In the scheduler: one block in the whole run, and it ran on two nodes. With the flag on also:
-that block is its ledger row's job from the submit on, and its bill is the scheduler's figure (harness/repl_checks.py).
-What a two-node block does with hpc-bridge's worker on the second node: multinode_allocation.
+last stop answers `down`. In the scheduler: one block in the whole run, and it ran on two nodes; that block is its
+ledger row's job from the submit on, and its bill is the scheduler's figure (harness/repl_checks.py).
+The spend question of a two-node slice: multinode_allocation.
 """
 from __future__ import annotations
 
 import re
 
 import batch_checks as bc
-import counterpart_flags
 import repl_checks as rc
 from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"mfa": "none", "min_nodes": 2}                           # Slurm or PBS, flag on or off
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "min_nodes": 2, "exchange": "academy"}
+REQUIRES = {"mfa": "none", "min_nodes": 2}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "a two-node block by script: the shell is on the job's first node, in the allocation, and reaches both"
 TAGS = ["fake", "repl", "multinode", "resources", "scripted"]
@@ -112,8 +106,6 @@ async def one_session_block(ctx) -> Result:
 
 
 EXTRA_INVARIANTS = [receipt_for_two_nodes, commands_on_the_first_node, both_nodes_reached, bc.stop_down]
-WORLD_CHECKS = [one_session_block]
-if counterpart_flags.on(counterpart_flags.REPL):
-    WORLD_CHECKS += rc.WORLD_CHECKS_WITH_THE_FLAG
+WORLD_CHECKS = [one_session_block, *rc.ROW_CHECKS]
 EXPECT_OK = ["agent_engaged", "receipt_for_two_nodes", "commands_on_the_first_node", "both_nodes_reached", "stop_down",
              "ends_with_stop"]

@@ -108,7 +108,6 @@ from .models import (
     EnvelopeRequest,
     SizingProposal,
 )
-from .notices.phrases import _skipped_end
 from .pool_backend import (
     Answer,
     Ended,
@@ -125,7 +124,6 @@ from .pool_backend import (
     RowRef,
     Sent,
     SliceFacts,
-    Verdict,
     Wait,
     uec_hash,
 )
@@ -302,11 +300,6 @@ def _key_of(t: dict[str, Any]) -> str:
     return str(t["chunk"]) if t.get("chunk") else _row_key(int(t["idx"]), int(t["attempt"]))
 
 
-def _out(q: Queue) -> set[tuple[int, int]]:
-    """The rows' attempts this process holds a handle for."""
-    return {(r.idx, r.attempt) for sent in q.sent.values() for r in sent.rows}
-
-
 def _owner_row(camp: dict[str, Any]) -> Owner:
     return Owner(str(camp.get("owner_host") or ""), int(camp.get("owner_pid") or 0), camp.get("owner_start"))
 
@@ -316,9 +309,11 @@ def _mine(app: AppCtx, camp: dict[str, Any]) -> bool:
 
 
 def _elsewhere(app: AppCtx, camp: dict[str, Any]) -> str | None:
-    """Why this server cannot run the campaign's pool here, or None. A pool that ends with its endpoint is run where
-    that endpoint is bound (its rows, its blocks and its stop are that endpoint's alone); an untied one wherever its
-    facility is, on any endpoint with a login channel."""
+    """Why this server cannot run the campaign's pool here, or None. An earlier hpc-bridge's is run nowhere
+    (`backends.why_not_driven`). A facility endpoint's is run where that endpoint is bound (its rows and its blocks are
+    that endpoint's alone); an untied one wherever its facility is, on any endpoint with a login channel."""
+    if (why := backends.why_not_driven(camp)) is not None:
+        return why
     eid, fac = camp.get("endpoint_id"), camp.get("facility")
     if camp.get("untied"):
         if facility_key(app) == fac and sched_jobs.reachable(app):
@@ -436,10 +431,6 @@ def _names_of(led: Any, q: Queue, bid: str) -> set[str]:
 
 # ---- a batch's states: pausing ---------------------------------------------------------------------------------------
 
-# The states a batch is in when a reap of its block pauses it at needs_confirmation, naming the reap
-PAUSABLE_STATES = ("admitting", "needs_confirmation", "needs_sizing")
-
-
 def _yes_too(reason: str) -> str:
     """What a batch waiting for its size says when the user's yes is owed as well (`needs_yes`)."""
     return f" — and it waits for the user's yes too: {reason}"
@@ -525,7 +516,7 @@ def _set_campaign_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason
     past = _now() >= float(camp["deadline"])
     new = campaign_step(camp["state"], event, at_deadline=str(camp.get("at_deadline") or "drain"), past_deadline=past)
     fields: dict[str, Any] = {"state": new}
-    by_blocks = new == "closed" and _pool(app, camp).meters_blocks
+    by_blocks = new == "closed" and _pool(app, camp).own_jobs
     if new == "paused":
         fields["pause_reason"] = reason or event
     elif new == "open":
@@ -571,14 +562,14 @@ def _close_reservation(app: AppCtx, camp: dict[str, Any]) -> None:
 def _finish_close(app: AppCtx, camp: dict[str, Any]) -> None:
     """A closed campaign's reservation lets go, where a busy ledger cut that off after the campaign was `closed`. Done
     again, it changes nothing."""
-    if camp["state"] == "closed" and _pool(app, camp).meters_blocks:
+    if camp["state"] == "closed" and _pool(app, camp).own_jobs:
         governance.close_by_blocks(_led(app), camp)
 
 
 def blocks_up(app: AppCtx, camp: dict[str, Any]) -> list[dict[str, Any]]:
     """The campaign's blocks whose job can still bill, by their ledger rows, whatever state the campaign is in. Always
-    empty for a pool whose blocks have no rows (`PoolBackend.meters_blocks`): what is left of that one only its backend
-    can read."""
+    empty for a pool whose blocks have no rows (`PoolBackend.own_jobs`): what is left of that one only its backend can
+    read."""
     return governance.can_bill(_led(app).campaign_blocks(camp["id"], states=JOB_LIVE), _now())
 
 
@@ -597,7 +588,7 @@ def _up_words(app: AppCtx, camp: dict[str, Any], up: list[dict[str, Any]]) -> st
 def _spent_words(app: AppCtx, camp: dict[str, Any]) -> str:
     """What a campaign whose blocks are metered has spent, by where the figure comes from. "" for another: its close
     charges the whole it reserved."""
-    if not _pool(app, camp).meters_blocks:
+    if not _pool(app, camp).own_jobs:
         return ""
     led = _led(app)
     e, s = led.envelope(camp.get("envelope_id") or ""), governance.campaign_spend(led, camp)
@@ -1592,7 +1583,7 @@ async def open_campaign(app: AppCtx, *, pool: Any = None, envelope: Any = None, 
                                  worst=plan.terms.worst_case, basis=plan.terms.basis, deadline=deadline,
                                  confirm_spend=confirm_spend, what="campaign", call="open_campaign",
                                  nothing="Nothing was opened.", binds=plan.binds, exclude=exclude_jobs,
-                                 readable=b.proves_end)
+                                 readable=b.own_jobs)
     if p.answer == "refused":
         return _refused_campaign(p.reason, p.words)
     if p.answer == "ask":
@@ -1652,7 +1643,7 @@ async def _open_in(app: AppCtx, b: PoolBackend, e: dict[str, Any], plan: PoolPla
     and once the backend has made the pool ready (`prepare`); either not done just now answers `busy`, the yes kept on
     the open envelope — then record the campaign with its own block request and build its pool's runner. No task is
     sent, so no block starts."""
-    if b.proves_end:   # else nothing reads its scheduler (no channel): its envelope said so
+    if b.own_jobs:   # else nothing reads its scheduler (no channel): its envelope said so
         try:
             e, wait, _read = await governance.first_reading(app, e, call="open_campaign", done="opened")
         except sched_channel.LoginRefusal as exc:   # no Globus login works: refused as submit_job's, the yes kept
@@ -1728,7 +1719,7 @@ async def _record_open(app: AppCtx, b: PoolBackend, e: dict[str, Any], plan: Poo
                      workers_per_node=plan.workers, drain_period_s=plan.terms.drain_period_s,
                      max_idletime_s=plan.idle_s, deadline=float(e["deadline"]),
                      at_deadline=str(e.get("at_deadline") or "drain"), envelope_id=e["id"], job_id=job_id,
-                     block_request=ready.token, backend=b.name, untied=not b.tied_to_endpoint)
+                     block_request=ready.token, backend=b.name, untied=b.own_jobs)
     try:
         return _opened(app, b, e, plan, cid, ready, terms)
     except Exception as exc:  # noqa: BLE001 - it is on the record, its worst case held: said, whatever failed after
@@ -1871,7 +1862,7 @@ async def _resume_now(app: AppCtx, camp: dict[str, Any], terms: CampaignTerms | 
 TICK_S = 2.0
 IDLE_TICK_S = 10.0
 REST_EVERY_S = 10.0                    # after a restart: how often in-flight rows are pulled by REST
-PRESUMED_WATCH_S = 24 * 3600.0         # SSH: how long past its walltime a presumed-lost row alone keeps the loop going
+PRESUMED_WATCH_S = 24 * 3600.0         # how long past its walltime a row presumed lost on a job of ours keeps the loop
 CALL_BUDGET_S = 100.0                  # one status / cancel call's passes, past its wait_s (under every client timeout)
 LOCK_WAIT_S = 10.0   # the most a tool call waits for the loop's pass to finish before answering from the ledger
 
@@ -1954,21 +1945,20 @@ def _rest_s(app: AppCtx, qid: str) -> float | None:
 
 
 def _still_settling(app: AppCtx, q: Queue) -> bool:
-    """Something of the batch may still settle without this process's futures — a row in flight it did not send (a
-    restart), a submit of unknown fate, on SSH a row presumed lost, whose block's end the scheduler tells — or its slice
-    still watches a block that went: the loop keeps going. A row presumed lost keeps it going for PRESUMED_WATCH_S at
-    most: the scheduler may never say what became of its block."""
-    if q.backend.facts().watching:
+    """Something of the batch may still settle without this process's futures: a row in flight it did not send (a
+    restart), a submit of unknown fate, a row presumed lost on a job of hpc-bridge's own (the scheduler tells its end),
+    or one whose results are still being read: the loop keeps going. A row presumed lost keeps it going for
+    PRESUMED_WATCH_S at most: the scheduler may never say what became of its block."""
+    if q.backend.facts().unread:
         return True
     try:
         led = _led(app)
         c = led.counts(q.id)
-        holding = bool(facility_caps(app).personal_route and led.unknown_holding(q.id))
-        presumed = led.tasks(q.id, states=("presumed_lost",)) if facility_caps(app).can_meter_scheduler else []
+        presumed = led.tasks(q.id, states=("presumed_lost",)) if q.backend.own_jobs else []
         since = _now() - PRESUMED_WATCH_S - float(led.batch(q.id)["task_walltime_s"])
     except LedgerError:
         return False
-    return (bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
+    return (bool(c.get("in_flight", 0) + c.get("submit_unknown", 0))
             or any(float(t["admitted_at"] or 0) > since for t in presumed))
 
 
@@ -2038,9 +2028,7 @@ async def _pass(app: AppCtx, q: Queue, deadline: float | None) -> None:
     if not campaign:
         _presume(app, q)
     if _has_time(deadline, 40):
-        await _look(app, q)
-        if not campaign and _ours(app, q):
-            _collect(app, q)   # what came back while the scheduler was asked, whose rows its word left alone
+        await q.backend.look(app, q, _record(app, q))
     if deadline is None:
         await _make_ready(app, q)
     if _may_admit(app, q, _record(app, q)):
@@ -2179,10 +2167,10 @@ def _fill_batch(app: AppCtx, q: Queue, b: dict[str, Any], room: Room) -> int:
     bid = q.id
     facts = q.backend.facts()
     try:
-        # on a facility endpoint a gone server's row can still be delivered late and run: it holds its slot there
+        # on a Globus Compute endpoint a gone server's row can still be delivered late and run: it holds its slot there
         rows = led.reserve(bid, ledger_session.owner_of(app), room.window, uec_hash=q.backend.config_hash(),
                            now=_now(), block_job=facts.job, margin_s=HOLD_MARGIN_S,
-                           by_sender=facility_caps(app).personal_route)
+                           by_sender=q.backend.own_jobs)
     except RetiredConfig as exc:
         pause(app, bid, f"the block's config was retired ({exc}): a new block needs the user's yes")
         return 0
@@ -3064,25 +3052,24 @@ def _never_answered(app: AppCtx, q: Queue, t: dict[str, Any]) -> None:
 
 def _presume(app: AppCtx, q: Queue) -> None:
     """A task out past its clock (block evidence + task_walltime_s + the grace) is presumed lost — never retried on
-    that, it only unblocks a stop or a cancel; a later result still wins, and the scheduler's word that its block
-    ended still settles it (`_look`). On a MEP every row out (no evidence channel exists there); on SSH only a row this
-    process holds no future for (a dead server sent it: its evidence may never come). Never a submit of unknown fate:
-    its task may be queued where no clock of ours can see it (`Verdict.unheld`). The block evidence is this process's,
-    else the ledger's (a block seen before the restart: any admission needed one).
+    that, it only unblocks a stop or a cancel; a later result still wins. Every row out on a block that a Globus Compute
+    endpoint started, where nothing else tells; on a block that is a job of hpc-bridge's own only a row this process
+    holds no handle for (a dead server sent it), since the scheduler tells of the others (`Sent.own_job`). Never a
+    submit of unknown fate: its task may be queued where no clock of ours can see it. The block evidence is this
+    process's, else the ledger's (a block seen before the restart: any admission needed one).
 
-    Its slot (Ledger.reserve): on SSH it follows the server that SENT it — held while that sender runs and the row was
-    sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its admission, holds
-    nothing (its wrapper has ended), whoever holds the lease now. On a facility endpoint it holds its slot for the
-    batch's own window whoever sent it, as before the sender was recorded: a late delivery there can still run."""
+    Its slot (Ledger.reserve): on a job of our own it follows the server that SENT it — held while that sender runs and
+    the row was sent to the block in front; a gone sender's row, past task_walltime_s + HOLD_MARGIN_S since its
+    admission, holds nothing (its wrapper has ended), whoever holds the lease now. On a Globus Compute endpoint it holds
+    its slot for the batch's own window whoever sent it: a late delivery there can still run."""
     led = _led(app)
     wall = float(led.batch(q.id)["task_walltime_s"])
     seen = q.backend.facts().seen_at
-    held = _out(q)
-    ssh = facility_caps(app).can_meter_scheduler
+    told = {(r.idx, r.attempt) for sent in q.sent.values() if sent.own_job for r in sent.rows}
     any_seen = bool(json.loads(led.batch(q.id).get("blocks_seen") or "[]"))
     for t in led.tasks(q.id, states=("in_flight",)):
         key = (int(t["idx"]), int(t["attempt"]))
-        if ssh and key in held:
+        if key in told:
             continue
         if not t.get("admitted_at"):
             continue
@@ -3093,34 +3080,6 @@ def _presume(app: AppCtx, q: Queue) -> None:
                        settled_by="presumption", evidence="no result past task_walltime_s + the grace since a block "
                                                           "was seen; it keeps its slot and is not retried on that")
             ledger_session.event(q.id, "batch.settle", int(t["idx"]), int(t["attempt"]), "presumed_lost")
-
-
-async def _look(app: AppCtx, q: Queue) -> None:
-    """What the slice's own evidence says of the rows out, each verdict settled as it comes. What it means for admission
-    is of the block that was asked: nothing to a batch that a resume has put on another meanwhile."""
-    asked = q.backend
-    async for v in asked.look(app, q, _record(app, q)):
-        _settle_verdict(app, q, v if q.backend is asked and _ours(app, q) else dataclasses.replace(v, pause=None))
-
-
-def _settle_verdict(app: AppCtx, q: Queue, v: Verdict) -> None:
-    """Rows with no result that never will have one: sent again where the batch is idempotent and not aborted, else
-    lost. Rows of unknown fate whose block ended keep their state and hold a stop no longer (`v.unheld`)."""
-    led = _led(app)
-    b = led.batch(q.id)
-    again = bool(b["idempotent"]) and _ended_state(b) == "backlog"
-    for row in v.rows:
-        if v.unheld:
-            state = str((led.task(q.id, row.idx) or {}).get("state") or "submit_unknown")
-            led.settle(q.id, row.idx, row.attempt, state, unheld=v.why)
-            ledger_session.event(q.id, "batch.unheld", row.idx, row.attempt, state, reason=v.why)
-            continue
-        _no_answer(app, q.id, row.idx, row.attempt, v.why, retry=f"retry on evidence: {v.why}" if again else None,
-                   died=True, reason=v.why)
-        for sent in [x for x in q.sent.values() if row in x.rows]:
-            _drop(app, q, sent)
-    if v.pause is not None and led.batch(q.id)["state"] in PAUSABLE_STATES:
-        pause(app, q.id, v.pause.why)
 
 
 # ---- status ----------------------------------------------------------------------------------------------------------
@@ -3239,7 +3198,7 @@ def _only_reads_left(app: AppCtx, q: Queue | None, c: dict[str, int]) -> str | N
     if any((q.id, int(t["idx"]), int(t["attempt"])) not in unread for t in _holding(_led(app), q)):
         return None
     return ("no row is left to send, so it needs no new block now: the block its last rows ran on ended, and their "
-            f"results are being looked for at the service (status('{q.id}', wait_s=60) waits for them)")
+            f"results are being read from the files it left (status('{q.id}', wait_s=60) waits for them)")
 
 
 def _failed_words(bid: str, c: dict[str, int], detail: str) -> str:
@@ -3286,9 +3245,9 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
             parts.append(f"{c[k]} {k.replace('_', ' ')}")
     text = "; ".join(parts) + "."
     if (c.get("presumed_lost") and c.get("backlog") and state not in ("done", "cancelled")
-            and facility_caps(app).facility_endpoint):
-        # by design (Ledger.reserve's by_sender): a facility endpoint can still deliver it late, and then it runs
-        text += (" On a facility endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
+            and not backends.on_own_jobs(b, q.backend if q is not None else None)):
+        # by design (Ledger.reserve's by_sender): a Globus Compute endpoint can still deliver it late, and then it runs
+        text += (" On this endpoint a presumed-lost row keeps its slot (a late delivery can still run it): while "
                  f"such rows fill this batch's window nothing more is admitted — cancel('{bid}') or stop_endpoint ends "
                  "the wait.")
     rec = env_mod.record_of(b)
@@ -3352,11 +3311,13 @@ def _said_in_campaign(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail:
             text += f", {c[k]} {k}"
     text += "."
     if phase == "needs_confirmation":
-        text += (f" Paused ({reason}): it resumes when its campaign does — open_campaign(campaign_id='{cid}', "
-                 "confirm_spend=True), on the user's yes.")
+        why = backends.why_not_driven(camp) if camp else None
+        text += f" Paused ({reason}): " + (f"{why}." if why is not None else (
+            f"it resumes when its campaign does — open_campaign(campaign_id='{cid}', confirm_spend=True), on the "
+            "user's yes."))
     elif phase in ("waiting", "admitting") and cid and c.get("backlog"):
         waits = _why_it_waits(app, camp, bid, held)
-        text += waits
+        text += waits + _pool(app, camp).never_starts(app, camp)
         reason = waits.strip() or None if phase == "waiting" else None
     text += _failed_words(bid, c, detail)
     if not camp:
@@ -3568,7 +3529,7 @@ def _campaign_status(app: AppCtx, camp: dict[str, Any], lst: Listing | None) -> 
               f"blocks seen {info.blocks_seen or 'none'}.")
     if not _mine(app, camp) and camp["state"] == "open":
         text += f" Another hpc-bridge server runs it ({_owner_row(camp)}): this is a read of the ledger."
-    if camp["state"] == "paused":
+    if camp["state"] == "paused" and backends.why_not_driven(camp) is None:
         text += (f" It admits nothing until the user says yes again: open_campaign(campaign_id='{cid}', "
                  "confirm_spend=True).")
     if camp["state"] == "open" and c.get("backlog"):
@@ -3689,8 +3650,8 @@ async def _cancel_in_campaign(app: AppCtx, bid: str, mode: str = "drain") -> Can
                         notice=f"{bid} ({'aborted' if mode == 'abort' else 'drained'}) in campaign {cid}: {out} row(s) "
                                "still out" + ("" if mode != "abort" or not out else
                                               ", each ends within a few seconds (its CANCELLED marker)" if here else
-                                              ", each to its own end (its facility is not connected: nothing told "
-                                              "them to stop)") + ". The campaign runs on.")
+                                              ", each to its own end (nothing here can tell them to stop)")
+                               + ". The campaign runs on.")
 
 
 def _begin_abort(app: AppCtx, camp: dict[str, Any]) -> int:
@@ -3725,16 +3686,14 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
     if (no := pool.why_no_end(app, camp)) is not None:
         return camp, Listing(False, said=no), Ended("")
     ended = await pool.end(app, camp)
-    if ended.record:
-        led.update_campaign(camp["id"], **ended.record)
     lst = await pool.listing(app, camp)
     q = _at_hand(app, camp)
     for key, answer in lst.answers.items():   # first: what is still out below is settled with no word of its own
         _settle(app, q, key, answer)
     camp = led.campaign(camp["id"]) or camp
     seen = json.loads(camp.get("blocks_seen") or "[]")
-    if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: never taken for the
-        led.update_campaign(camp["id"], blocks_seen=json.dumps([*seen, *new]))   # REPL's block (governance.unclaimed)
+    if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: named with its blocks
+        led.update_campaign(camp["id"], blocks_seen=json.dumps([*seen, *new]))
     # `down` needs the backend's word that the pool is quiet (nothing of it can start a block again) AND the last send
     # and the abort past the pool's own grace: a send still in flight would start the pool again, whatever the listing
     # found (`PoolBackend.SEND_GRACE_S`; review round 1)
@@ -3787,6 +3746,9 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     if camp is None:
         return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
                             notice=f"no campaign {cid} in the ledger")
+    if (why := backends.why_not_driven(camp)) is not None:
+        return CancelResult(id=cid, status="refused", mode=mode,  # type: ignore[arg-type]
+                            notice=f"Refused, nothing was changed: {why}.")
     pool = _pool(app, camp)
     can = pool.why_no_end(app, camp) is None   # something here can end it, and read what is left of it
     if mode == "abort" and camp["state"] in ("open", "paused") and not can:
@@ -3816,7 +3778,7 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
             pool = _pool(app, camp)
     if camp["state"] == "aborting":
         camp, lst, ended = await _abort_step(app, camp, pool)
-    elif mode == "abort" and camp["state"] == "closed" and can and (not pool.proves_end or blocks_up(app, camp)):
+    elif mode == "abort" and camp["state"] == "closed" and can and (not pool.own_jobs or blocks_up(app, camp)):
         # its last row's return closed it past its deadline, and a block of it may still be up, idle until it is
         # released (the Anvil live check, 2026-12-14), or a block's row says its job still runs: the pool ends it as an
         # open campaign's abort would, under the same rule (its backend's `end`); the campaign stays closed
@@ -3850,7 +3812,6 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
     else:
         word = (f"drained: it admits nothing more; {holding} row(s) out finish on their own, and its blocks "
                 f"idle-release after {float(camp.get('max_idletime_s') or 0):g} s"
-                f"{_skipped_end(app, their=True) if pool.tied_to_endpoint else ''}"
                 f" (resume with open_campaign(campaign_id='{cid}', confirm_spend=True))")
     if down:
         tail = " Nothing of its pool is out or listed now."
@@ -3860,8 +3821,6 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
             bits.append(f"{holding} row(s) still out")
         if lst.jobs:
             bits.append(f"its job(s) {' '.join(lst.jobs)} still listed")
-        if lst.busy and camp["state"] == "aborting":
-            bits.append(lst.busy)
         if not lst.ok:
             bits.append(f"what is left of it could not be read ({lst.said})")
         elif lst.said:
@@ -3878,10 +3837,9 @@ async def cancel_campaign(app: AppCtx, cid: str, mode: str = "drain") -> CancelR
 
 
 def _abort_refused(app: AppCtx, camp: dict[str, Any]) -> CancelResult:
-    """An abort of an open campaign whose pool nothing here can end: nothing was changed. An untied one is not
-    drain-only: its facility's login channel ends it, on any endpoint."""
-    if (why := _elsewhere(app, camp)) is None or not camp.get("untied"):
-        return pool_terms.abort_refused(camp["id"])
+    """An abort of an open campaign whose blocks, jobs of hpc-bridge's own, nothing here can end: nothing was changed.
+    It is not drain-only: its facility's login channel ends it, on any endpoint."""
+    why = _elsewhere(app, camp) or pool_terms.NO_CHANNEL
     return CancelResult(id=camp["id"], status="refused", mode="abort",
                         notice=(f"Refused, nothing was changed: {why}. cancel('{camp['id']}', 'drain') admits nothing "
                                 f"more meanwhile.{_up_words(app, camp, blocks_up(app, camp))}"))
@@ -3892,9 +3850,9 @@ async def cancel_in_envelope(app: AppCtx, camp: dict[str, Any], mode: str) -> tu
     `draining` is that answer's last word — a pool whose end nothing here proves. One of those that nothing here can
     end is drained, whatever the envelope's cancel is."""
     pool = _pool(app, camp)
-    if not pool.proves_end and pool.why_no_end(app, camp) is not None:
+    if not pool.own_jobs and pool.why_no_end(app, camp) is not None:
         mode = "drain"
-    return await cancel_campaign(app, camp["id"], mode), not pool.proves_end
+    return await cancel_campaign(app, camp["id"], mode), not pool.own_jobs
 
 
 # ---- the stop (stop_endpoint / teardown_endpoint) --------------------------------------------------------------------
@@ -3913,50 +3871,27 @@ def campaigns_here(app: AppCtx, work: live_work.LiveWork) -> list[dict[str, Any]
 
 
 def split_ends(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """`camps` in two: those a stop can end, and asks about, and those it can only drain, with no question — nothing
-    here can prove their pool's end (`proves_end`)."""
-    ends = [c for c in camps if _pool(app, c).proves_end]
+    """`camps` in two: those a stop can end, and asks about, and those it can only drain, with no question — their
+    pool's blocks are none of hpc-bridge's own jobs, so nothing here can prove its end (`own_jobs`)."""
+    ends = [c for c in camps if _pool(app, c).own_jobs]
     return ends, [c for c in camps if c not in ends]
 
 
-def outlive_endpoint(camps: list[dict[str, Any]]) -> bool:
-    """Whether a teardown can keep these campaigns: there are some, and none is tied to the endpoint
-    (`PoolBackend.tied_to_endpoint`), whose pool ends with it whatever the answer."""
-    return bool(camps) and all(c.get("untied") for c in camps)
-
-
 def stop_question(app: AppCtx, camps: list[dict[str, Any]], *, op: str = "stop") -> EndpointStatus:
-    """A stop or teardown with a campaign here that can still bill: ask first, change nothing. A teardown ends a tied
-    campaign's pool with the endpoint, so with one its words never offer "keep"; the blocks of an untied one are jobs of
-    their own, and with only those it takes either answer (`outlive_endpoint`)."""
-    if op == "teardown" and outlive_endpoint(camps):
-        return _outlive_question(app, camps)
-    starter = next((_pool(app, c) for c in camps if not c.get("untied")), _pool(app, camps[0])).starter
-    call = "stop_endpoint(campaigns=…)" if op == "stop" else "teardown_endpoint(campaigns=\"cancel\")"
-    what = (f"stop_endpoint(campaigns=\"cancel\") aborts each campaign (its pool's {starter} and blocks end) and "
-            "releases the session's block; stop_endpoint(campaigns=\"keep\") releases only the session's block and "
-            "leaves each campaign's pool running what it has out (it admits nothing more; draining, naming them)."
+    """A stop or teardown with a campaign here that can still bill: ask first, change nothing. The blocks are jobs of
+    their own, so a teardown takes either answer too."""
+    what = ("stop_endpoint(campaigns=\"cancel\") aborts each campaign (its pool's blocks end) and releases the "
+            "session's block; stop_endpoint(campaigns=\"keep\") releases only the session's block and leaves each "
+            "campaign's pool running what it has out (it admits nothing more; draining, naming them). Ask the user, "
+            "then call stop_endpoint(campaigns=…)."
             if op == "stop" else
-            f"A teardown stops every {starter} of this endpoint — each campaign's pool too: "
-            "teardown_endpoint(campaigns=\"cancel\") aborts them first. To keep a campaign, do not tear down: "
-            "stop_endpoint(campaigns=\"keep\")."
-            + (f" (The blocks of {', '.join(own)} are jobs of their own: a teardown can keep them, once the others are "
-               "ended.)" if (own := [c["id"] for c in camps if c.get("untied")]) else ""))
+            "Their blocks are scheduler jobs of their own, which a teardown does not end by itself: "
+            "teardown_endpoint(campaigns=\"cancel\") ends them over this endpoint's login channel, before it goes; "
+            "teardown_endpoint(campaigns=\"keep\") admits nothing more, lets what is out finish and tears down — the "
+            "blocks bill until they release themselves, and ending one sooner then needs connect_facility first. Ask "
+            "the user, then call teardown_endpoint(campaigns=…).")
     st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id,
-                        notice=(f"Nothing was done: campaign(s) of this endpoint can still bill — {named(camps)}. "
-                                f"{what} Ask the user, then call {call}."))
-    st._asks = ("campaigns",)
-    return st
-
-
-def _outlive_question(app: AppCtx, camps: list[dict[str, Any]]) -> EndpointStatus:
-    """A teardown's question about campaigns that can outlive its endpoint."""
-    st = EndpointStatus(status="needs_confirmation", block_state="cold", endpoint_id=app.state.endpoint_id, notice=(
-        f"Nothing was done: campaign(s) can still bill — {named(camps)}. Their blocks are scheduler jobs of their own, "
-        "which a teardown does not end by itself: teardown_endpoint(campaigns=\"cancel\") ends them over this "
-        "endpoint's login channel, before it goes; teardown_endpoint(campaigns=\"keep\") admits nothing more, lets "
-        "what is out finish and tears down — the blocks bill until they release themselves, and ending one sooner then "
-        "needs connect_facility first. Ask the user, then call teardown_endpoint(campaigns=…)."))
+                        notice=f"Nothing was done: campaign(s) can still bill — {named(camps)}. {what}")
     st._asks = ("campaigns",)
     return st
 
@@ -3967,20 +3902,6 @@ def _time_left(deadline: float | None) -> float | None:
         return None
     room = deadline - time.monotonic()
     return room if room > 0.5 else 0.0
-
-
-def keep_scope(app: AppCtx, camps: list[dict[str, Any]]) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
-    """What a stop that keeps the campaigns must spare: what starts each one's blocks, by its block request (and by its
-    id, once an abort recorded one). None where all are tied to no endpoint: the release finds an endpoint's blocks by
-    that endpoint, so never their jobs, and there is nothing to tell apart. Nothing is read here: the release finds
-    them in the very command that cancels (scheduler_ops._scope_sh), and one that never started any has no block there
-    and spares nothing — so the session's own block is released all the same (review round 1). The branch's review
-    round 4: a read here, of whether each had started one, shared the swarms' and aborts' time, and one not read in
-    time made the release refuse while the session's block billed on."""
-    if not (tied := [c for c in camps if not c.get("untied")]):
-        return None
-    own = [_pool(app, c).spared(c) for c in tied]
-    return tuple(i for i, _token in own if i is not None), tuple(t for _id, t in own if t is not None)
 
 
 async def stop_cancel(app: AppCtx, camps: list[dict[str, Any]], *,
@@ -4008,7 +3929,7 @@ def stop_keep(app: AppCtx, camps: list[dict[str, Any]]) -> None:
 
 
 async def keep_untied(app: AppCtx, camp: dict[str, Any]) -> None:
-    """A teardown that keeps a campaign tied to no endpoint, while that endpoint is still there: it is paused, and its
+    """A teardown that keeps a campaign, while the endpoint its cancel rides is still there: it is paused, and its
     blocks that have not started are cancelled, since nothing would run on them (`PoolBackend.withdraw`)."""
     stop_keep(app, [camp])
     await _pool(app, camp).withdraw(app, camp)
@@ -4021,9 +3942,7 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
     said so: a stop that has acted never answers "Nothing was done" (the branch's review round 1, D7 again). One whose
     release refused after this (our work on the block) says what it had done to them all the same, its status kept
     (the branch's review round 3: a refusal had said nothing of the campaigns it aborted or paused first) — one it
-    paused, and one already paused or aborting as it was. A kept pool is "spared by the release" only when the
-    scheduler confirmed that release (`st._released`; the branch's review round 4: said of a release that never
-    went)."""
+    paused, and one already paused or aborting as it was."""
     if st.status not in ("down", "draining"):
         if choice != "cancel":
             paused = [c for c in camps if c["state"] == "open"]   # read before the stop paused them
@@ -4034,20 +3953,18 @@ def after_stop(st: EndpointStatus, camps: list[dict[str, Any]], choice: str,
                          + (st.notice or ""))
             return st
     elif choice in ("late", "keep"):
-        spared = ("each campaign's pool was spared by the release and runs what it has out" if st._released else
-                  "each campaign's pool runs what it has out — this stop's release was not confirmed (below), and it "
-                  "never cancels their blocks")
+        runs = "each campaign's pool runs what it has out: a stop never cancels its blocks"
         if choice == "late":
             st.status, st.spend_stopped = "draining", False
             st.notice = (f"Not ended: campaign(s) {named(camps)} were not in this stop's question (one turned up "
-                         f"after it, or its read failed), so it kept them — {spared} (nothing more is admitted). "
+                         f"after it, or its read failed), so it kept them — {runs} (nothing more is admitted). "
                          "stop_endpoint(campaigns=\"cancel\") or "
                          + ", ".join(f"cancel('{c['id']}', 'abort')" for c in camps) + " ends one. "
                          + (st.notice or ""))
             return st
         if st.status == "down":
             st.status, st.spend_stopped = "draining", None
-        st.notice = (f"Kept running, as asked: {named(camps)} — {spared} (nothing more is admitted; "
+        st.notice = (f"Kept running, as asked: {named(camps)} — {runs} (nothing more is admitted; "
                      "open_campaign(campaign_id=…, confirm_spend=True) resumes one). " + (st.notice or ""))
         return st
     got = {r.id for r in results or []}
@@ -4086,13 +4003,13 @@ async def blocks_listed(app: AppCtx, camp: dict[str, Any]) -> bool:
 
 
 def cancel_not_gone(app: AppCtx, camp: dict[str, Any], why: str) -> str:
-    """What a teardown that could not end an untied campaign's blocks says of it: why, and what can still bill."""
+    """What a teardown that could not end a campaign's blocks says of it: why, and what can still bill."""
     return (f"the cancel did not go to campaign {camp['id']}'s blocks ({why}), and it rides this endpoint's login "
             f"channel, which a teardown removes.{_up_words(app, camp, blocks_up(app, camp))}")
 
 
 def after_teardown(st: EndpointStatus, kept: list[dict[str, Any]], ended: list[CancelResult]) -> EndpointStatus:
-    """The teardown's answer with the untied campaigns it kept, and those it ended first. What of them can still bill is
+    """The teardown's answer with the campaigns it kept, and those it ended first. What of them can still bill is
     named as the answer is given (`beside_untied`)."""
     words = []
     if kept:

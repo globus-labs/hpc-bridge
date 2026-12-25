@@ -7,8 +7,8 @@ user owned, on the assumption that concurrent runs use distinct users. That assu
 (see pool.py) and one run's teardown killed another's blocks mid-task. Now:
 
 - endpoints are stopped/deleted BY NAME — this run's `HPC_BRIDGE_ENDPOINT_NAME` only;
-- pilot blocks are cancelled by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir —
-  the same scope the server's `_release_cmd` uses — for this run's endpoint uuid(s) only;
+- a Globus Compute endpoint's blocks are cancelled by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir,
+  for this run's endpoint uuid(s) only;
 - with NO endpoint uuid known, cancel NOTHING (and say so) rather than fall back to user-wide.
 """
 from __future__ import annotations
@@ -33,15 +33,6 @@ GCE_FIND = (
     "done"
 )
 GCE = f'"$({GCE_FIND})"'
-
-
-def restore_planted_entry_points_cmd() -> str:
-    """Put back what `venv_arch_mismatch` plants, in case its cell was killed before its CLEANUP: the keyed venv's real
-    entry point (moved to `bin/.gce-real` behind a wrapper that fails off the login node) and its arch marker. Runs
-    before every cell on a pool user; a no-op when nothing is planted."""
-    return ('n=0; for r in "$HOME"/hpc-bridge/gce-venv-endpoint-*/bin/.gce-real; do [ -e "$r" ] || continue; '
-            'd="${r%/bin/.gce-real}"; mv -f "$r" "$d/bin/globus-compute-endpoint" && uname -m > "$d/.hpcb-arch" && '
-            'n=$((n+1)); done; echo "planted entry points restored: $n"')
 
 
 def plugin_versions(repo_root: Path | None = None) -> tuple[str, str]:
@@ -91,18 +82,6 @@ def build_endpoint_venv_cmd(gce: str, python: str, sdk: str | None = None) -> st
             '"$K/bin/globus-compute-endpoint" version')
 
 
-def build_unkeyed_venv_cmd(gce: str, python: str) -> str:
-    """The unkeyed `$HOME/hpc-bridge/gce-venv` as 0.1.23's discovery line builds it (`uv venv` at the client's Python,
-    then the endpoint at the plugin's pin), plus `texttable<1.7.2`. Built ahead of that line, its own guards (`[ -d ]
-    ||`, `command -v ||`) skip its unbounded install, which since texttable 1.7.2 (2026-10-18) breaks
-    `globus-compute-endpoint list`: the old bootstrap's `start` then could not find its endpoint, and left a manager
-    running on the pool user."""
-    return ('V="$HOME/hpc-bridge/gce-venv"; mkdir -p "$HOME/hpc-bridge" && '
-            f'uv venv -q "$V" --python {python} && '
-            f'uv pip install -q --python "$V/bin/python" "globus-compute-endpoint=={gce}" "texttable<1.7.2" && '
-            '"$V/bin/globus-compute-endpoint" version')
-
-
 def endpoint_uuid_cmd(endpoint_name: str) -> str:
     """Print this endpoint's registered uuid (from its endpoint.json), or nothing if unregistered."""
     ep = shlex.quote(endpoint_name)
@@ -113,12 +92,10 @@ def endpoint_uuid_cmd(endpoint_name: str) -> str:
 
 
 def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
-    """Cancel ONLY the pilot blocks of `eids` (matched by their `uep.<eid>` marker). Never `-u`.
+    """Cancel ONLY the blocks of the endpoints `eids` (matched by their `uep.<eid>` marker). Never `-u`.
 
-    A DELIBERATE copy of the product's `server._release_cmd` (same marker semantics), not an import:
-    the harness must keep working when the code under test is broken, and it runs on the host while
-    the product runs in the jail. `test_pool_and_cluster_ops.py` pins the two to the same marker
-    scoping so they cannot drift apart silently (code-quality review 2026-09-03)."""
+    For the blocks Globus Compute submitted: a facility endpoint's, and those an older hpc-bridge's endpoint left in a
+    returning user's first session. A personal route's block is a job of hpc-bridge's own (`_own_jobs_listing`)."""
     if not eids:
         return 'echo "cancel: no endpoint uuid known for this run — cancelling NOTHING (never user-wide)"'
     markers = shlex.quote(" ".join(f"uep.{e}" for e in eids))
@@ -127,7 +104,7 @@ def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
     if scheduler == "pbs":
         # Only THIS pool user's jobs: `qstat -f` lists every user's where the server lets users read others' jobs
         # (`query_other_jobs`: Polaris, the fake `pbs_mep` profile), and a facility endpoint's uuid among the run's ids
-        # matches the MAPPED account's pilot (its output lives under uep.<that uuid>) — a qdel the server refuses, which
+        # matches the MAPPED account's block (its output lives under uep.<that uuid>) — a qdel the server refuses, which
         # this line used to report as "cancelled". The record's `Job_Owner = <user>@<host>` line scopes it (the `@`
         # keeps hpcbridge-test from matching hpcbridge-test-00); `qstat -f -u` would list nothing on PBS Pro.
         listing = (
@@ -152,7 +129,7 @@ def _cancel_and_say(listing: str, cancel: str, label: str = "") -> str:
 
 def _own_jobs_listing(scheduler: str) -> str:
     """Print `<job id> <state> <name>` for each of this user's jobs named `hpcb-job-<…>`: those hpc-bridge submits itself
-    (submit_job's, and the blocks of a run with a counterpart flag on). The state is the scheduler's own letter(s)."""
+    (submit_job's, and the compute blocks of a personal route). The state is the scheduler's own letter(s)."""
     if scheduler == "pbs":   # `qstat -w` would cut the name to 15 columns; `qstat -f` may list other users' jobs
         return ("qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g' "
                 "| awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
@@ -244,15 +221,29 @@ def token_store_cleanup_cmd() -> str:
     return 'if [ -f "$HOME/.globus_compute/storage.db" ]; then rm -f "$HOME/.globus_compute/storage.db"; echo "token store removed"; else echo "no token store"; fi'
 
 
-def capture_logs_cmd(endpoint_name: str, eids: list[str], *, tail_lines: int = 2000) -> str:
+_JOB_LOGS = ("job.sh", "submit.said", "*.out", "counterparts/*")   # of a job's directory; never its job.env
+
+
+def _shell_path(path: str) -> str:
+    """`path` as a shell word, a leading `~/` or `$HOME/` left to the login node's own $HOME."""
+    for home in ("~/", "$HOME/"):
+        if path.startswith(home):
+            return '"$HOME/"' + shlex.quote(path[len(home):])
+    return shlex.quote(path)
+
+
+def capture_logs_cmd(endpoint_name: str, eids: list[str], *, jobs: list[str] | tuple[str, ...] = (),
+                     tail_lines: int = 2000) -> str:
     """Print (with `=== path` headers) the tail of the manager's endpoint.log, each UEP's
     endpoint.log, and the blocks' submit-script stdout/stderr — the evidence a post-mortem needs
-    and which `delete` erases. Bounded per file so a chatty log can't bloat the bundle."""
+    and which `delete` erases — and what the run's own blocks left in their job directories (`jobs`: each one's
+    script, by its ledger row). Bounded per file so a chatty log can't bloat the bundle."""
     ep = shlex.quote(endpoint_name)
     globs = [f'"$HOME/.globus_compute/"{ep}/endpoint.log']
     for e in eids:
         globs.append(f'"$HOME/.globus_compute/uep."{shlex.quote(e)}.*/endpoint.log')
         globs.append(f'"$HOME/.globus_compute/uep."{shlex.quote(e)}.*/submit_scripts/*.std*')
+    globs += [f"{_shell_path(path.rsplit('/', 1)[0])}/{name}" for path in jobs for name in _JOB_LOGS]
     files = " ".join(globs)
     n = int(tail_lines)
     return (
@@ -282,9 +273,8 @@ _PS_LISTING = 'ps -ww -u "$(whoami)" -o pid=,args='
 #  - a process TITLE the daemon sets — args START with `Globus Compute Endpoint` (`… *(<uuid>, <name>) [state]`); or
 #  - an entry-point COMMAND LINE — one of the first three words is `globus-compute-endpoint` (`<python> <gce> start
 #    <name>`, `<gce> _start-user-endpoint …`; uv's trampoline in a keyed `gce-venv-endpoint-*` venv execs
-#    `<venv>/bin/python <venv>/bin/globus-compute-endpoint …`), `.gce-real` (venv_arch_mismatch's real entry point,
-#    moved aside behind its wrapper: `<venv>/bin/python <venv>/bin/.gce-real start <name>` until the daemon sets its
-#    title) or a `globus_compute_endpoint…` module (`python -m …`), and the first word is not a shell.
+#    `<venv>/bin/python <venv>/bin/globus-compute-endpoint …`) or a `globus_compute_endpoint…` module (`python -m …`),
+#    and the first word is not a shell.
 # …that names this run: the endpoint name as a whole token, or `uep.<eid>` (a user endpoint the manager forked is
 # named `uep.<manager uuid>.<config hash>`). Why anchored: a shell whose args merely CONTAIN the text — the stop
 # guard's own `bash -c "… globus-compute-endpoint stop <name> …"` and its `$(…)` subshells — matched an unanchored
@@ -308,7 +298,7 @@ function tok(s, t,   i, j, b, a) {
   if (base($2) !~ /^-?(ba|da|z|k|c|tc)?sh$/)
     for (k = 2; k <= 4 && k <= NF; k++) {
       w = base($k)
-      if (w == "globus-compute-endpoint" || w == ".gce-real" || index(w, "globus_compute_endpoint") == 1) entry = 1
+      if (w == "globus-compute-endpoint" || index(w, "globus_compute_endpoint") == 1) entry = 1
     }
   if (!title && !entry) next
   hit = tok(args, n)
@@ -375,43 +365,3 @@ def leftover_manager_cmd(endpoint_name: str, eids: list[str] | tuple[str, ...] =
             f'{listing} >/dev/null 2>&1 || {{ echo "HPCB_UNVERIFIABLE: ps failed on $(hostname)"; exit 0; }}; '
             f'out=""; for i in $(seq 1 {int(tries)}); do out=$({listing} | {filt}); '
             f'[ -z "$out" ] && break; sleep {int(pause_s)}; done; [ -n "$out" ] && printf \'%s\\n\' "$out"; true')
-
-
-# --- world checks over the run's pilot jobs (Slurm accounting) -----------------------------------------------------
-# A scenario stamps the cell's start on the login node in SETUP (`stamp_t0_cmd`), and a POSTCHECK reads back every
-# pilot job (`parsl*`) this pool user SUBMITTED since then (`parsl_jobs_since_cmd`) as one line:
-#   parsl_jobs=<n>; overlap=<k>; old=<state of the first>; jobs=<id>:<state>,…
-# `overlap` counts jobs that STARTED while an earlier one was still running — "never two blocks at once". Fake cluster
-# (sacct needs slurmdbd); python3 is on every node. Its Python must hold no single quote (it rides in '…').
-_PARSL_JOBS_PY = """
-import sys
-t0, END = sys.argv[1], "9999-12-31T23:59:59"
-rows = []
-for line in sys.stdin:
-    f = line.strip().split("|")
-    if len(f) >= 6 and f[1].startswith("parsl") and f[3] >= t0:
-        rows.append(f)
-rows.sort(key=lambda f: (f[3], f[0]))
-overlap, last_end = 0, ""
-for f in sorted((f for f in rows if f[4][:1].isdigit()), key=lambda f: f[4]):
-    if last_end and f[4] < last_end:
-        overlap += 1
-    last_end = max(last_end, f[5] if f[5][:1].isdigit() else END)
-state = lambda f: (f[2].split() or ["?"])[0]
-print("parsl_jobs=%d; overlap=%d; old=%s; jobs=%s" % (len(rows), overlap, state(rows[0]) if rows else "none",
-      ",".join(f[0] + ":" + state(f) for f in rows) or "none"))
-"""
-
-
-def stamp_t0_cmd(t0_file: str) -> str:
-    """SETUP: record the cell's start on the login node, in the format sacct prints (`2026-10-13T10:00:00`)."""
-    return f"date +%Y-%m-%dT%H:%M:%S > {t0_file}"
-
-
-def parsl_jobs_since_cmd(t0_file: str) -> str:
-    """POSTCHECK: one line describing this pool user's pilot jobs submitted since `stamp_t0_cmd` (see above). Fails
-    (rc 1) when the stamp is missing, so a check against it can never pass vacuously."""
-    assert "'" not in _PARSL_JOBS_PY
-    return (f'T0="$(cat {t0_file} 2>/dev/null)"; [ -n "$T0" ] || {{ echo "no t0 stamp at {t0_file}"; exit 1; }}; '
-            'sacct -u "$(whoami)" -X -n -P -S "$T0" -o JobID,JobName,State,Submit,Start,End 2>/dev/null '
-            f"| python3 -c '{_PARSL_JOBS_PY}' \"$T0\"")

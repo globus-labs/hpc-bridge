@@ -21,11 +21,12 @@ import asyncio
 import json
 import math
 import shlex
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from . import ledger_session, pool_terms, resources, sched_channel, stewards, warmth
+from . import globus_tasks, ledger_session, pool_terms, resources, row_engine, sched_channel, stewards, warmth
 from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep, scheduler_of
 from .models import BlockLeft, CampaignTerms, CancelResult, EndpointStatus
@@ -34,18 +35,22 @@ from .pool_backend import (
     Answer,
     Ended,
     Listing,
+    NearEnd,
     OpenPool,
     Pause,
+    PoolBackend,
     PoolPlan,
     PoolRefusal,
     PoolSpec,
     Queue,
     Record,
+    Recovered,
     Room,
+    RowRef,
     Sent,
+    SliceFacts,
     Wait,
 )
-from .pool_tasks import PoolTasks
 from .pool_terms import (
     ENGINE_IDLE_S,
     LATE_IDLE_MARGIN_S,
@@ -57,6 +62,7 @@ from .pool_terms import (
     slot_words,
     worst_case,
 )
+from .runner import LOST_WORKER
 from .sched_adapter import adapter_for
 from .sched_channel import fig, iso_utc
 from .terms import billing_cost, block_size, cost_line, gpu_line_refusal
@@ -70,6 +76,11 @@ FACILITY_BINDS = ("The envelope binds what hpc-bridge starts: this campaign's po
                   "once. It cannot bind a shell or code it cannot see — a qsub or sbatch inside a row, Python's "
                   "subprocess. A hard cap needs the site: an sbank suballocation, a Slurm GrpTRESMins, or a small "
                   "dedicated account.")
+
+STEWARD_READ_EVERY_S = 10.0    # how often a campaign's own server reads its stewards' mailbox (hpc_bridge.stewards)
+# …within this: a real read is a round trip, then a 1 s idle listen that says the mailbox is empty, and stewards.read
+# keeps 1 s of its budget as the listen's own margin — at 1 s an empty mailbox's read could never succeed
+STEWARD_READ_S = 3.0
 
 
 @dataclass
@@ -127,7 +138,7 @@ def fit_facility_pool(app: AppCtx, spec: PoolSpec, *, pool_token: int | None,
         if getattr(spec, word) is not None and not (uep.takes_size_key is not None and uep.takes_size_key(key)):
             raise not_rendered(key, f"the facility's endpoint sets the block size — leave {word}= out")
     rt = warmth._seed_uec(app, "compute", session_size=False)   # the facility's compute defaults, fitted to its schema
-    for k in (*resources.SIZE_KEYS, resources.WORKERS, "hpcb_block", "hpcb_pool", "max_idletime", "drain_period",
+    for k in (*resources.SIZE_KEYS, resources.WORKERS, "hpcb_pool", "max_idletime", "drain_period",
               "available_accelerators"):
         rt.pop(k, None)
     if spec.partition:
@@ -279,16 +290,16 @@ def _usable_words(app: AppCtx, spec: PoolSpec, size: resources.Size, partition: 
 
 async def _place_steward(app: AppCtx, plan: PoolPlan, token: int, cid: str,
                          fitted: _Fitted) -> tuple[dict[str, Any], stewards.Prepared | None]:
-    """A facility pool's steward (off app.lock): the placement (stewards.prepare_pool, facility: the install and a
-    credential this process laid down there must cover the pool's walltime), then the pool fitted again with its key —
+    """A facility pool's steward (off app.lock): the placement (stewards.prepare_pool: the install and a credential this
+    process laid down there must cover the pool's walltime), then the pool fitted again with its key —
     taken only where the template renders the steward's line added before what it renders with none
     (stewards.adds_only_the_steward) and the schema's bounds still hold. Anything else: the pool's config as it was,
     and why none (`not_rendered`), its placement's mailbox discarded. Returns (the wire to send, the placement)."""
-    prep = await stewards.prepare_pool(app, fitted.runtime, walltime_s=plan.spec.walltime_s, facility=True)
+    prep = await stewards.prepare_pool(app, fitted.runtime, walltime_s=plan.spec.walltime_s)
     if prep is None or not prep.placement.mailbox:
         return fitted.wire, prep
     key = stewards.key_of(prep.placement.mailbox, cid)
-    text = stewards.snippet(prep.placement.mailbox, cid, plan.spec.walltime_s, wait=True)
+    text = stewards.snippet(prep.placement.mailbox, cid, plan.spec.walltime_s)
     try:
         keyed = await asyncio.to_thread(fit_facility_pool, app, plan.spec, pool_token=token, min_charge_h=plan.min_h,
                                         steward=key)
@@ -415,22 +426,50 @@ def _checks_left(rec: Record) -> bool:
     return bool(getattr(pool_terms.terms_of(rec), "row_walltime_check", False))
 
 
-class MepPool(PoolTasks):
-    """The facility endpoint's pool: planned by reading the facility's own template back. No login shape reaches its
+def runner_for(app: AppCtx, rec: Record) -> Any:
+    """The pool's runner: for the campaign's OWN endpoint and its recorded config (never the bound endpoint's: a server
+    bound elsewhere never sends a campaign's rows)."""
+    ceiling = row_engine.chunk_bound_s(float(rec["task_walltime_s"])) + 60.0
+    return app.runner_factory(str(rec.get("endpoint_id") or ""), user_endpoint_config=pool_terms.uec_of(rec),
+                              walltime=ceiling, timeout=min(30.0, ceiling))
+
+
+class MepPool(PoolBackend):
+    """The facility endpoint's pool: planned by reading the facility's own template back. `rec`: the campaign whose pool
+    this is, as recorded when it opened; None: the pool is not open yet, and only planned. No login shape reaches its
     scheduler, so it is ended and read through its blocks' stewards, where one is placed in them (hpc_bridge.stewards;
     vault `Planned/Stewards.md` §9), and only drained where none is.
+
+    A task is a chunk (`row_engine.chunk_script`): one or more rows of one batch, sent through the pool's own runner,
+    its own Executor for its own config. What the task's output says of each row is the answer (`read`); a chunk with
+    no future here is asked for at the service, by its id or its task group (`recover`).
 
     Its template may render no drain_period (the terms' `row_walltime_check`): each row's wrapper then checks that its
     block has the row's bound left, and a chunk whose block had too little sends its rows back. Nothing goes out while
     every block is that near its end (`_held_until`)."""
 
     name: ClassVar[str] = "mep"
-    proves_end: ClassVar[bool] = False
+    starter: ClassVar[str] = "user endpoint"
+    # the SDK's submitter thread sends after the submit returned, and a stray submit revived a user endpoint and a block
+    # in ~18 s (spike S5)
+    SEND_GRACE_S: ClassVar[float] = 60.0
+    own_jobs: ClassVar[bool] = False
 
     def __init__(self, rec: Record | None = None) -> None:
-        super().__init__(rec)
+        self.rec = rec
+        self.runner: Any = None           # the pool's own, built at its first use (`_runner`)
+        self.old_runners: list[Any] = []  # those whose result channel failed, closed once nothing is out
+        self.steward_read: float = 0.0    # when its stewards' mailbox was last read
         # blocks too near their end that sent a chunk's rows back: job -> (when it has ended or idle-released, s left)
         self.near_end: dict[str, tuple[float, float]] = {}
+
+    def _runner(self, app: AppCtx) -> Any:
+        if self.runner is None:
+            assert self.rec is not None   # a pool that is only planned sends and reads nothing
+            self.runner = runner_for(app, self.rec)
+        return self.runner
+
+    # ---- planned and opened ----
 
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         """Any facility endpoint may: its template, read here if it was not yet, decides pool by pool (`plan`)."""
@@ -524,11 +563,51 @@ class MepPool(PoolTasks):
         wire, prep = await _place_steward(app, plan, token, campaign_id, fitted)
         return OpenPool(wire, token, prep)
 
+    # ---- admission ----
+
     def room(self, app: AppCtx, q: Queue, rec: Record) -> Room | Wait | Pause:
         if (held := self._held_until(app, rec)) is not None:
             return Wait("every block of the pool is too near its end for a row: nothing is sent before "
                         f"{iso_utc(held)}, when one has ended or idle-released")
         return Room(pool_terms.window_of(rec), check_left=_checks_left(rec))
+
+    def config_hash(self) -> str:
+        assert self.rec is not None
+        return str(self.rec["uec_hash"])
+
+    def send(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...], script: str, key: str) -> Sent:
+        try:
+            return Sent(key, rows, self._runner(app).submit(script))
+        except Exception:   # never sent: the next chunk gets a runner of its own
+            self.runner = None
+            raise
+
+    def dropped(self, app: AppCtx, sent: Sent) -> None:
+        pass
+
+    async def withdraw(self, app: AppCtx, rec: Record) -> None:
+        pass   # nothing here reaches its scheduler
+
+    # ---- what came back ----
+
+    def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
+        got = row_engine.parse_chunk(row_engine.shell_fields(result)[1])
+        return Answer(key=got.chunk, reports=got.reports, unstarted=got.unstarted,
+                      near_end=NearEnd(got.late_job, max(0.0, float(got.late_left or 0))) if got.late else None,
+                      error=f"the chunk could not run: {got.failed}" if got.failed and not got.reports else None)
+
+    def failure(self, exc: BaseException) -> Answer | None:
+        if globus_tasks.client_side(exc):
+            # the SDK's result watcher quit (a laptop asleep, a network down), not the task, which runs on in the pool:
+            # its chunk keeps its slot, the next one gets a runner of its own, and `recover` reads its result by REST
+            if self.runner is not None:
+                print(f"hpc-bridge: a pool's result channel failed ({type(exc).__name__}: {exc}); rebuilding its "
+                      "runner, results by REST", file=sys.stderr)
+                self.old_runners.append(self.runner)
+                self.runner = None
+            return None
+        text = f"{type(exc).__name__}: {exc}"   # the endpoint's verdict on the whole task
+        return Answer(error=text, lost=bool(LOST_WORKER.search(text)))
 
     def learn(self, app: AppCtx, q: Queue, sent: Sent | None, answer: Answer) -> None:
         if answer.near_end is None or answer.reports or self.rec is None:
@@ -555,6 +634,57 @@ class MepPool(PoolTasks):
                    if t.get("job_id") and isinstance(t.get("started_at"), int | float)
                    and float(t["started_at"]) + wall > now} - set(near)
         return None if healthy else min(near.values())
+
+    async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
+                      recorded: Callable[[], frozenset[str]]) -> Recovered | None:
+        if not known and not groups:   # its server died before the service named a group: nowhere to look
+            return Recovered()
+        who = f"campaign {q.id}"
+        client = globus_tasks.reading_client(app, self._runner(app), who)
+        if client is None:
+            return None
+        return await globus_tasks.recover(client, who, q, known, groups, recorded,
+                                          read=lambda result: self.read(app, q, None, result),
+                                          names_its_rows=lambda answer: bool(answer.key))   # its chunk
+
+    # ---- the slice between its rows ----
+
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
+        await self._read_stewards(app, rec)
+
+    async def _read_stewards(self, app: AppCtx, rec: Record) -> None:
+        """The campaign's stewards' mailbox, read by its own server at most every STEWARD_READ_EVERY_S, within
+        STEWARD_READ_S (hpc_bridge.stewards: what they say is kept in the steward table, never in a campaign, batch or
+        row record — it settles nothing). So a pass spends at most STEWARD_READ_S (3 s) more, one pass in ten seconds
+        at most, only in the campaign's own session, never under app.lock. Stewards off, no mailbox, or closed:
+        nothing."""
+        if not (app.stewards and rec.get("session") == app.session_token and rec["state"] != "closed"):
+            return
+        if pool_terms._now() - self.steward_read < STEWARD_READ_EVERY_S:
+            return
+        self.steward_read = pool_terms._now()
+        try:
+            await stewards.read(app, "campaign", str(rec["id"]), budget_s=STEWARD_READ_S)
+        except Exception:  # noqa: BLE001 - a read that failed is no evidence of anything: tried again next time
+            pass
+
+    async def ready(self, app: AppCtx, q: Queue, rec: Record) -> Pause | None:
+        return None
+
+    def facts(self) -> SliceFacts:
+        groups = (getattr(r, "task_group_id", None) for r in (self.runner, *self.old_runners) if r is not None)
+        return SliceFacts(groups=tuple(str(g) for g in groups if g))
+
+    def passed(self, app: AppCtx, q: Queue) -> None:
+        if not q.sent:
+            globus_tasks.close_all(self.old_runners)
+
+    def close(self) -> None:
+        globus_tasks.close_all(self.old_runners)
+        if self.runner is not None:
+            self.runner.close()
+
+    # ---- its end ----
 
     def _row_check_words(self, app: AppCtx, rec: Record) -> str:
         """What each row's check of its block's remaining walltime did, said plainly: a block too near its end that
@@ -630,12 +760,15 @@ class MepPool(PoolTasks):
         stewards too (its listing never settles it: §13 Q4)."""
         return rec["state"] == "paused" or (rec["state"] == "aborting" and _steward_placed(app, rec))
 
-    def spared(self, rec: Record) -> tuple[str | None, int | None]:
-        return None, None
+    # ---- how it is said ----
+
+    def ended_words(self, ended: Ended) -> str:
+        return ended.said
 
     def status_words(self, app: AppCtx, rec: Record, listed: Sequence[str]) -> str:
         ends = f" {_facility_ends(app, rec)}" if rec["state"] == "paused" else ""
-        return ends + super().status_words(app, rec, listed) + self._row_check_words(app, rec)
+        still = f" Still listed by the scheduler: {' '.join(listed)}." if listed else ""
+        return ends + still + self._row_check_words(app, rec)
 
     def cancel_answer(self, app: AppCtx, rec: Record, mode: str, holding: int, dropped: int,
                       ended: Ended | None) -> CancelResult | None:

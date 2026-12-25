@@ -15,13 +15,11 @@ Pinned here, each where a naive merge of the two goes wrong:
 """
 from __future__ import annotations
 
-import time
-
 from hpc_bridge import binding, server
-from hpc_bridge.context import SeenPilots, SshLeft
+from hpc_bridge.context import SshLeft
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.lifecycle import EndpointState
-from tests.fakes import fake_mep_entry
+from tests.fakes import FakeFacility, fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_failed_details import BAD, GOOD, HOST, World, _app, _details
 from tests.test_mep_server import _Status
@@ -108,16 +106,17 @@ async def test_a_facility_endpoint_attached_after_a_dropped_details_names_the_fa
                                                                                     canary_result=_ok())
     res = await server._connect_facility(app, "byo", details=_details())   # details= override the catalogued id
     assert res.phase == "failed" and "is not kept" in (res.notice or "") and "byo" in app.failed_details
-    # meanwhile an SSH endpoint of this session holds a pilot the scheduler keeps HELD
+    # meanwhile this session's block on its own endpoint is a job that is still queued
     old = "0b1c2d3e-0000-4000-8000-0000000000aa"
+    app.facility = FakeFacility()
+    app.facility.scheduler = "slurm"                                       # an endpoint hpc-bridge stood up over SSH
     app.state = EndpointState(endpoint_id=old)
-    app.ssh_left[old] = SshLeft(up=False, pilots=SeenPilots(jobs=(("0.pbsserver", "H", "x", "H"),),
-                                                            at=time.monotonic()))
+    app.ssh_left[old] = SshLeft(up=False, job="41", name="hpcb-block")
     mep = await server._connect_facility(app, "byo")
     assert mep.phase == "needs_account", mep.notice
     notice = mep.notice or ""
     left = f"This connect cancels nothing on the endpoint it left ({old})"
-    assert notice.startswith(LEAD) and left in notice and "pilot 0.pbsserver, held" in notice
+    assert notice.startswith(LEAD) and left in notice and "(job 41) was not up yet" in notice
     assert notice.index(LEAD) < notice.index(left) < notice.index("Nothing new is started or billed by this connect")
     assert "Nothing is started or billed yet" not in notice
     assert notice.count("failed to come up") == 1 and notice.count(left) == 1   # each said once

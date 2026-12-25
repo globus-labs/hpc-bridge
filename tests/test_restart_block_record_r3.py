@@ -21,16 +21,13 @@ import sys
 from hpc_bridge import earlier, work_queue
 from hpc_bridge.catalog.entry import CatalogEntry
 from hpc_bridge.context import AppCtx
-from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.models import EndpointStatus, JobInfo
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
-from tests.fakes import fake_mep_entry
-from tests.support.sessions import _scripted_login
-from tests.test_mep_server import _Status
-from tests.test_restart_block_record import EID, _listing, _open, _server, _session_1, _Slurm
-from tests.test_restart_block_record_r2 import _Counted, _pinned, _set
+from tests.support import node_block
+from tests.test_restart_block_record import EID, _cancelled, _open, _runs, _server, _session_1, _Slurm
+from tests.test_restart_block_record_r2 import _Counted, _pinned, _set, _untouched
 
 # --- A. the record of the endpoint a bring-up learnt is read before its block --------------------------------------
 
@@ -40,47 +37,47 @@ def _entry() -> CatalogEntry:
 
 
 async def _connect_failed(monkeypatch, fac):
-    """Session 1 left job 40; a new server connected the same facility, and its login bring-up failed: the facility is
-    bound (app.machine, its entry), no endpoint id (connect.py's failure path)."""
-    _s1, n = await _session_1(monkeypatch, fac)
+    """Session 1 left its block (the job returned); a new server connected the same facility, and its login bring-up
+    failed: the facility is bound (app.machine, its entry), no endpoint id (connect.py's failure path)."""
+    _s1, job = await _session_1(monkeypatch, fac)
     s2 = _server(monkeypatch, fac)
     s2.machine, s2.bound_entry = "mine", _entry()
     assert s2.state.endpoint_id is None
-    return s2, n
+    return s2, job
 
 
 async def test_a_after_a_failed_connect_a_yes_on_other_terms_reads_the_record_and_asks_first(monkeypatch):
-    s2, n = await _connect_failed(monkeypatch, _Slurm())
-    log = _scripted_login(monkeypatch, probes=[_listing(n=n)])
+    fac = _Slurm()
+    s2, job = await _connect_failed(monkeypatch, fac)
     st = await _ensure_endpoint_up(s2, partition="other", confirm_spend=True)
-    assert [k for k, _c in log] == ["probe"]                                    # read by the endpoint id it learnt
-    assert not [u for u in s2.built if u.get("compute")], "a second block started on a record nobody read"
-    assert st.status == "needs_confirmation" and "block job 40 (RUNNING)" in st.notice
+    assert "squeue" in fac.world.login.commands[0]                              # read by the endpoint id it learnt
+    assert len(node_block.submitted(fac.world)) == 1, "a second block started on a record nobody read"
+    assert st.status == "needs_confirmation" and f"block job {job} (RUNNING)" in st.notice
     assert "second block" in st.notice
 
 
 async def test_a_after_a_failed_connect_a_yes_on_its_terms_reuses_the_block(monkeypatch):
-    s2, n = await _connect_failed(monkeypatch, _Slurm())
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
+    fac = _Slurm()
+    s2, job = await _connect_failed(monkeypatch, fac)
     st = await _ensure_endpoint_up(s2, confirm_spend=True)
-    assert s2.shapes["compute"].user_endpoint_config["hpcb_block"] == n and "Reused block job 40" in st.notice
+    assert len(node_block.submitted(fac.world)) == 1 and st.block_job_id == job
+    assert f"Reused block job {job}" in st.notice
 
 
 async def test_a_a_pin_by_the_entrys_subject_names_the_record_and_reads_it_after_the_yes(monkeypatch):
     fac = _Counted()
-    _s1, n = await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     subject = _entry().subject
     assert subject != "mine"                                  # the record's facility string is "mine"
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", subject)
     fac.attempts, fac.manager_up = 0, False
     s2 = _server(monkeypatch, fac)
-    log = _scripted_login(monkeypatch, probes=[_listing(n=n)])
     ask = await _ensure_endpoint_up(s2)                       # the spend question: named, nothing brought up
-    assert fac.attempts == 0 and log == [] and "block job 40" in ask.notice
+    assert _untouched(fac) and f"block job {job}" in ask.notice
     fac.manager_up = None                                     # the yes brings it up (the facility's own bring-up)
     st = await _ensure_endpoint_up(s2, confirm_spend=True)
-    assert [k for k, _c in log] == ["probe"] and "Reused block job 40" in st.notice
-    assert s2.shapes["compute"].user_endpoint_config["hpcb_block"] == n
+    assert "squeue" in fac.world.login.commands[0] and len(node_block.submitted(fac.world)) == 1
+    assert st.block_job_id == job and f"Reused block job {job}" in st.notice
 
 
 # --- B. liveness: one spec ----------------------------------------------------------------------------------------------
@@ -157,31 +154,30 @@ def test_b_a_liveness_read_that_fails_is_live(monkeypatch):
     assert earlier._whose(app, r) == "live"
 
 
-async def _cold_stop_left_alone(monkeypatch, fac) -> EndpointStatus:
+async def _cold_stop_left_alone(monkeypatch, fac, job: str) -> EndpointStatus:
     s2 = _server(monkeypatch, fac, bound=False)               # the earlier server reads as dead by its pid here
-    log = _scripted_login(monkeypatch, probes=[_listing()])
     st = await _stop_endpoint(s2)
-    assert [k for k, _c in log] == ["probe"], "another server's live block was released"
-    assert st.status == "draining" and st.spend_stopped is not True and "scancel 40" in st.notice
+    assert _cancelled(fac) == [] and _runs(fac, job), "another server's live block was released"
+    assert st.status == "draining" and st.spend_stopped is not True and f"scancel {job}" in st.notice
     return st
 
 
 async def test_b_a_mac_never_releases_a_linux_containers_block(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_machine=None, owner_ns="pid:[4026532198]", owner_host="3f2a9c1d0b7e")    # no machine-id in there
     monkeypatch.setattr(earlier, "_MACHINE", "A1B2C3D4-MAC")
     monkeypatch.setattr(earlier, "_me_ns", lambda: None)
-    await _cold_stop_left_alone(monkeypatch, fac)
+    await _cold_stop_left_alone(monkeypatch, fac, job)
 
 
 async def test_b_a_linux_container_with_no_machine_id_never_releases_a_macs_block(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_machine="A1B2C3D4-MAC", owner_ns=None, owner_host="the-mac.local")
     monkeypatch.setattr(earlier, "_MACHINE", "")               # read, and unknown (the project's image)
     monkeypatch.setattr(earlier, "_me_ns", lambda: "pid:[4026532198]")
-    await _cold_stop_left_alone(monkeypatch, fac)
+    await _cold_stop_left_alone(monkeypatch, fac, job)
 
 
 def _darwin(monkeypatch, tmp_path, run=None, *, ioreg: bool = True, which: str | None = None):
@@ -251,7 +247,7 @@ def test_b_the_linux_machine_id_file(monkeypatch, tmp_path):
 
 async def test_c_a_record_read_that_fails_in_the_cold_stop_is_draining_never_down(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_machine="0f0e0d0c-another-machine")             # read first through the scheduler, then read again
     real = earlier._records
 
@@ -260,10 +256,9 @@ async def test_c_a_record_read_that_fails_in_the_cold_stop_is_draining_never_dow
 
     monkeypatch.setattr(earlier, "_records", locked)
     s2 = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, probes=[_listing()])
     st = await _stop_endpoint(s2)
     assert st.status == "draining" and st.spend_stopped is not True, st.notice
-    assert "job 40" in st.notice and "database is locked" in st.notice and "no endpoint was up" not in st.notice
+    assert f"job {job}" in st.notice and "database is locked" in st.notice and "no endpoint was up" not in st.notice
 
 
 # --- D. nits -------------------------------------------------------------------------------------------------------------
@@ -288,15 +283,14 @@ async def test_d_a_failed_bring_up_keeps_the_calls_terms_in_its_answer(monkeypat
     assert st.partition == "other", "the call's partition was dropped unsaid"
 
 
-def test_d_a_facility_endpoint_batch_held_by_presumed_lost_rows_says_what_unblocks_it():
-    from tests.test_batch_phase1 import _owner
+async def test_d_a_facility_endpoint_batch_held_by_presumed_lost_rows_says_what_unblocks_it():
+    from tests.test_batch_phase1 import _batch_app, _start
 
-    app = AppCtx(facility=MEPFacility.from_entry(fake_mep_entry(), client_factory=lambda: _Status("online")),
-                 profile=Profile())
-    led = app.ledger = Ledger.open()
-    led.add_batch("b1", command="x", rows=[{"n": 0}, {"n": 1}], task_walltime_s=60, capacity=1, results_dir="/r",
-                  idempotent=False, endpoint_id="mep", uec_hash="h", session_id="s", owner=_owner())
-    assert len(led.reserve("b1", _owner(), 1, uec_hash="h", by_sender=False)) == 1
-    led._con.execute("update task set state = 'presumed_lost' where state = 'in_flight'")
-    text = work_queue._status_of(app, "b1").notice or ""
-    assert "presumed lost" in text and "keeps its slot" in text and "cancel('b1')" in text
+    app, _rt, _runner = await _batch_app(mep=True)
+    bid = (await _start(app, n=3)).batch_id
+    app.ledger._con.execute("update task set state = 'presumed_lost' where state = 'in_flight'")
+    text = work_queue._status_of(app, bid).notice or ""
+    assert "presumed lost" in text and "keeps its slot" in text and f"cancel('{bid}')" in text
+    app.batches.pop(bid)   # …and from a server that does not run the batch: its record says what runs its rows
+    text = work_queue._status_of(app, bid).notice or ""
+    assert "keeps its slot" in text and f"cancel('{bid}')" in text, text

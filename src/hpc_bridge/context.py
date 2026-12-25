@@ -14,7 +14,7 @@ import asyncio
 import copy
 import secrets
 from collections import deque
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -50,8 +50,8 @@ DEFAULT_SHAPE = "compute"
 class Block:
     """The block a shape's spend clock is on, as hpc-bridge knows it (`ShapeRuntime.block`). A reap, a rejected
     submission or a switch starts a fresh one. The record is the block's identity: evidence gathered on it (a task's
-    result, a batch row's, a pilot probe's reading) keeps the record it was gathered on, and is proof of life for that
-    block only (`warmth._same_block`)."""
+    result, a batch row's) keeps the record it was gathered on, and is proof of life for that block only
+    (`warmth._same_block`)."""
 
     # When a worker of the block last answered (a check, a task's result): the warm trust a call skips its check on.
     # Voided alone by a failed dispatch or check, which keeps the block's identity (warmth._void_warm).
@@ -66,9 +66,8 @@ class Block:
     scheduler_start: float | None = None
     # The scheduler job id the block's canary reported when it was first confirmed warm (None: unknown).
     job: str | None = None
-    # When this block first went 'provisioning' (cleared on warm, at a terminal verdict and at a new block request) —
-    # the grace clock for the #32 pilot-rejection hint, so a not-yet-visible pilot during a normal cold start isn't
-    # cried as rejected. The block's own: a fresh block never inherits an earlier one's (#19's class).
+    # When this block first went 'provisioning' (cleared on warm, at a terminal verdict and at a new block request):
+    # how long it has been cold. The block's own: a fresh block never inherits an earlier one's (#19's class).
     cold_since: float | None = None
     # The block's last proof of life when something voided warm_confirmed_at (a failed dispatch or check, a runner
     # rebuild) without finding it gone: the idle clock and the billing bound keep counting from it (warmth._void_warm).
@@ -94,9 +93,6 @@ class Block:
     # The last check a worker of THIS block answered: what a first confirmation dates the block by and takes its job
     # from (warmth._provision) — never a check another block answered (the runtime's `last_canary` may be one).
     answer: CanaryResult | None = None
-    # The block's request went to a compute user endpoint of its own (warmth._fresh_block): no work of an earlier block
-    # waits there, so its check never queues behind any (warmth._billed_behind).
-    own_endpoint: bool = False
     # The failed check of THIS block whose submit command may have queued its job — it exited 0, printed a job receipt
     # or timed out (runner.may_have_queued; #212): the confirmation stands for that job and no further check is sent on
     # it (warmth._confirm_worker: another would submit another job); the answers say so (bring_up._cold_verdict). A stop
@@ -111,20 +107,21 @@ class Block:
     behind_from: float | None = None
     behind_until: float | None = None
     behind_held: list[Any] = field(default_factory=list, repr=False, compare=False)
-    # What runs this block: None for Parsl's (a pilot job the user endpoint submits), else the driver of the scheduler
-    # job hpc-bridge submits for it (block_runner). Decided once, where the block's request is made
-    # (warmth._fresh_block), so a block keeps its kind while it lives, and the next yes decides again.
+    # What runs this block: the driver of the scheduler job hpc-bridge submits for it (block_runner), or None for a
+    # block behind Globus Compute, which the endpoint submits (a facility's own endpoint, one the user runs). Decided
+    # once, where the block's request is made (warmth._fresh_block), so a block keeps its kind while it lives.
     driver: BlockDriver | None = field(default=None, repr=False, compare=False)
 
     def over(self) -> Gone | None:
-        """Its job has ended, as its own driver knows. None for a Parsl block: only a check tells there."""
+        """Its job has ended, as its own driver knows. None for a block behind Globus Compute: only a check tells
+        there."""
         return self.driver.gone() if self.driver is not None else None
 
 
 def block_now(rt: ShapeRuntime | None) -> tuple[Literal["warm", "cold", "provisioning"], str | None]:
     """The state and the scheduler job an answer gives for a shape's block when it names the block without a check. A
-    Parsl block is said warm for as long as its runtime exists; one with a driver is queued until its node answered,
-    and gone once its job ended."""
+    block behind Globus Compute is said warm for as long as its runtime exists; a job of hpc-bridge's own is queued
+    until its node answered, and gone once it ended."""
     if rt is None or rt.block.over() is not None:
         return "cold", None
     if rt.block.driver is None or rt.block.job is not None:
@@ -134,12 +131,12 @@ def block_now(rt: ShapeRuntime | None) -> tuple[Literal["warm", "cold", "provisi
 
 @dataclass
 class LetGoRow:
-    """A batch row of ours still out on the endpoint when another server took its batch's lease (live_work.let_go): the
-    lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
-    block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
+    """A batch row of ours still out on a Globus Compute endpoint's block when another server took its batch's lease
+    (live_work.let_go): the lease holder collects it, and it still runs on the block it went out on — so it is work on
+    that block, an earlier block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
     (warmth._no_idle_block) until it ends: its own future resolves, or the ledger's row for its attempt is settled
     (warmth._let_go_ended). No time ends it: a row queued behind a relaunched block runs past any bound guessed for it
-    (review round 4 of the spend clock, N8)."""
+    (review round 4 of the spend clock, N8). A node job's rows need none: its end is asked, never presumed."""
 
     block: Block = field(repr=False, compare=False)
     future: Any = field(repr=False, compare=False)   # its handle (`pool_backend.Handle`)
@@ -154,30 +151,18 @@ class BlockClock:
     """What the session's evidence has counted for one compute block, by its reservation's id (`AppCtx.block_clocks`):
     the block's own share of the spend clock, which `spend_view.write_clocks` puts on that reservation's ledger row at
     each answer. Everything that adds to the runtime's clock adds here too (`cost.accrue`). A yes that got no row has
-    one as well, under an id no row has (`cost.start_clock`): it is written nowhere, and keeps that block's job off the
-    rows of the others (`spend_view._no_row`)."""
+    one as well, under an id no row has (`cost.start_clock`): it is written nowhere."""
 
     nodes: int = 1
-    metered: bool = False        # its facility's scheduler can be read (an SSH endpoint): that settles the row
+    metered: bool = False        # a job of hpc-bridge's own: the scheduler's accounting settles its row
     hours: float = 0.0           # node-hours counted so far, less the interval still running
     seen: bool = False           # its clock has started: it billed, and never reads 0 (cost._MIN_BILLED_S)
-    job: str | None = None       # its scheduler job, once a worker said it
     # How this session let go of it (None: it is still the runtime's block): "released" — the scheduler confirmed it
     # gone —, "left" — it may run on: counted to the latest it can —, "gone" — it ended by itself —, or "refused" — the
     # scheduler refused its submission, so no block came of it.
     ended: str | None = None
     until: float | None = None   # when its hours end (monotonic): it idled out before anyone looked, say
     endpoint_id: str | None = None   # the endpoint it was asked for on, once known: whose releases may have ended it
-    # The scheduler jobs its own may be among: every one a release there has cancelled since the yes, and the pilot a
-    # probe saw there but could not tell for its own (`SeenPilots.exact`). Once its own is known, those its engine may
-    # have started in its place (spend_view._add_replacements)
-    maybe: tuple[str, ...] = ()
-    # The jobs (base ids) the release that cancelled them listed as not started: nothing else says so (cost)
-    waiting: frozenset[str] = frozenset()
-    # Something shows that a block of it may have run, and nothing names its job: a release there may have gone out and
-    # its answer was lost (it may have cancelled one), or our check ran after the block was let go of
-    unread: bool = False
-    checks: tuple[Any, ...] = ()   # the checks (futures) still queued when it was let go of: one that runs has a block
     gone: bool = False           # a stop, or a teardown's release, saw nothing of it left there
     queued: bool = False         # let go of with our check still queued there: a block may yet start for it
     settled: bool = False        # its row says how it ended: nothing more is written
@@ -190,8 +175,8 @@ class LeftBehind:
     is out where its check went, so it may bill on there: its clock runs on here — from `since`, over `nodes` — until
     that work has ended (`work`: what `Block.behind_held` held, each read by its own evidence), when it is banked into
     the session's spend to `idle` and the release margin after that end, as a block left is banked to its latest end
-    (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave). `job`, `scheduler`
-    and `no_stop` say how the user can end it themselves where nothing here can."""
+    (warmth._settle_left_behind; review round 4 of the spend clock, N9: it was banked at the leave). `job` and
+    `scheduler` say how the user can end it themselves: nothing here can."""
 
     since: float
     nodes: int
@@ -200,9 +185,6 @@ class LeftBehind:
     endpoint_id: str | None = None
     job: str | None = None       # the block's scheduler job, when known
     scheduler: str = "slurm"
-    # no stop of ours ends it: let go of on a facility endpoint (no cancel channel), or its endpoint torn down since
-    # with the release not confirmed (stopping._finish_teardown; review round 6)
-    no_stop: bool = False
     reservation: str | None = None   # the block's ledger row: its clock runs on there too (`BlockClock`)
 
 
@@ -225,28 +207,23 @@ class Switch:
     """A partition, account, size or walltime switch on a block spend was confirmed for (`ShapeRuntime.switch`;
     warmth._repoint):
     that confirmation covered the old terms' block only, so the switch drops it and the next start asks again. A
-    confirmation clears it. (A block the old terms asked for that may still land is not tracked here: the check that
-    asked for it is — the old runner's SentCheck, which the endpoint keeps when the switch retires that runner.)"""
+    confirmation clears it."""
 
     # The (partition, account, size, walltime) the confirmation covered (terms.block_key; the size is terms.size_key's).
     terms: tuple[Any, ...] | None = None
-    # On a facility endpoint, the block or check the switch left billing, to name.
+    # Behind Globus Compute, the block or check the switch left billing, to name.
     left: LeftBlock | None = None
     # A switch while spend was asked anyway (a reap): the terms the reap was on. The re-ask says the terms changed since
     # while they differ from these — back on them, the block the reap found is that confirmation's again.
     reap_terms: tuple[Any, ...] | None = None
-    # The old terms' block had a driver of its own (`Block.driver`): hpc-bridge ends it (`FacilityContext.leaving`),
-    # and the call that switched says what became of it.
+    # The old terms' block was a job of hpc-bridge's own (`Block.driver`): it is ended (`FacilityContext.leaving`), and
+    # the call that switched says what became of it.
     ends: bool = False
     # The switches moved the block's size: the re-ask says "partition, account or size" even when the terms are back to
     # the confirmed ones.
     size_moved: bool = False
     # The same for the block's walltime: "…, account or walltime".
     walltime_moved: bool = False
-    # On an SSH endpoint: whether the old terms' block had come up (a worker answered on it: then it idle-releases after
-    # its last task), and the pilots last seen for it.
-    left_up: bool | None = None
-    left_pilots: SeenPilots | None = None
 
 
 @dataclass
@@ -264,7 +241,7 @@ class Presumed:
 @dataclass(frozen=True)
 class Rejection:
     """A shape's block submission that failed (one block; `ShapeRuntime.rejection`, set by warmth._void_rejected). The
-    re-ask says why (notices.spend._reask_prefix), and a stop expects no pilot from it (stopping._stop_endpoint)."""
+    re-ask says why (notices.spend._reask_prefix)."""
 
     cause: str
     partition: str | None   # the terms it was on
@@ -348,31 +325,10 @@ class ShapeRuntime:
     # What the block held (resources.Size.key) as the user last saw it — the last spend question's terms, or the terms a
     # confirming call named itself (bring_up._ensure_endpoint_up): the confirmation covers that size and no other.
     question_size: tuple[Any, ...] | None = None
-    # A pilot of this shape that ran and died before any worker answered: the pilot probe reported it FINISHED with an
-    # exit status of its own (scheduler_ops.PilotProbe.dead; recorded by bring_up._ensure_endpoint_up). Cleared when a
-    # worker answers a check (warmth._check_resolved) or the scheduler rejects a submission; a switch hands it to the
-    # endpoint's pilot watch (warmth._repoint). NOT cleared by a fresh confirm_spend: a confirmation is the user's
-    # assent, not news about the endpoint — the check those pilots were started for is still queued (the runner waits
-    # on it again rather than sending another), so the next pilot is for the same check and likely dies the same way.
-    dead_pilot: DeadPilot | None = None
-    # When spend was last confirmed for this shape (time.monotonic()): a pilot that FINISHED and was submitted before it
-    # is an earlier session's, not this block's (scheduler_ops._probe_pilots_over_login's `since_s`).
+    # When spend was last confirmed for this shape (time.monotonic()), and the same moment on the wall clock
+    # (time.time()): time.monotonic() stops while the machine sleeps (macOS, Linux).
     confirmed_at: float | None = None
-    # The same moment on the wall clock (time.time()): time.monotonic() stops while the machine sleeps (macOS, Linux),
-    # so the confirmation's age the probe compares with the scheduler's submit times is the larger of the two.
     confirmed_wall: float | None = None
-    # The pilots the last provisioning probe listed live for this endpoint (scheduler_ops.PilotProbe.live; recorded by
-    # bring_up._ensure_endpoint_up on the block request it was for): so a switch or a reconnect can say what of it is
-    # still queued or HELD — a held pilot never starts on its own, so it runs no task and never idle-releases. The
-    # block's own pilot leaves it once a worker answers on it, and again when that block is found gone (a reap).
-    pilots: SeenPilots | None = None
-    # What the last pilot probe past the cold-start grace added to a still-cold block's answer, as (the block it was
-    # about, when — time.monotonic() —, the words; "" when it could not tell, whether they quoted a refusal of these
-    # terms — scheduler_ops.PilotProbe.refused — whose look with the stop's evidence is still owed: cleared once a look
-    # comes back or is cut off, bring_up._spend_look): run_shell's cold answer reuses it for a while rather than probing
-    # on every call (commands._cold_answer). Good only for that block (`Block`: a switch, a reap and a rejection each
-    # start another) and the cold spell it was taken in (after its `cold_since`).
-    probe_said: tuple[Block, float, str, bool] | None = None
     # The block an earlier hpc-bridge server left running that this confirmation took over, on the same terms
     # (hpc_bridge.earlier: its block request, so the check lands on it): the answer that confirmed says so, once.
     earlier_reused: EarlierBlock | None = None
@@ -387,11 +343,11 @@ class ShapeRuntime:
 @dataclass(frozen=True)
 class EarlierBlock:
     """A billed block request an EARLIER hpc-bridge server process made (hpc_bridge.earlier: the ledger's `block`
-    record, written when its spend was confirmed), as this process last read it from the scheduler. `jobs`: its pilots
-    the scheduler lists live — (job, state, reason, word) as scheduler_ops._live_pilots — matched by the record's job or
-    by the block request their user endpoint was started for; empty when none is listed yet (a request still young:
-    its check may still be queued). `verified`: the scheduler was read (False: the listing failed, or a facility
-    endpoint, where hpc-bridge has no scheduler channel — named from the record alone). Times: the wall clock."""
+    record, written when its spend was confirmed), as this process last read it from the scheduler. `jobs`: the job of
+    a node job while the scheduler lists it live — (job, state, reason, word), `earlier._state`'s letter —; empty when
+    it is not listed yet (submitted just now). `verified`: the scheduler was read (False: the listing failed, or a
+    block behind Globus Compute, or one an older version had the endpoint start — named from the record alone). Times:
+    the wall clock."""
 
     endpoint_id: str
     request: str
@@ -409,11 +365,11 @@ class EarlierBlock:
     mep: bool = False
     owner: str = ""             # the server that asked, for a notice ("pid N on host")
     owner_host: str = ""        # …and its host alone
-    # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a held
-    # request is named, never reused — a check to it would start its user endpoint again and submit another job.
+    # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a check to
+    # it would start its user endpoint again and submit another job.
     held: str | None = None
-    # The ledger row of its job, for a block that is a node job (hpc_bridge.counterpart_driver): then `jobs` is that
-    # one job as the scheduler lists it, found by the row, and a session that takes the block over submits nothing.
+    # The ledger row of its job, for a block that is a node job (hpc_bridge.counterpart_driver): `jobs` is found by it,
+    # and a session that takes the block over submits nothing.
     row: str | None = None
     deadline: float | None = None   # …and when (wall clock) it ends whatever it runs, or leaves the queue, on its row
     ours: bool = False   # …and one this very session asked for: a stop that could not end it, or a re-connect, left it
@@ -442,66 +398,13 @@ class EarlierView:
 
 
 @dataclass(frozen=True)
-class SeenPilots:
-    """Pilot jobs a provisioning probe listed LIVE for this endpoint (queued, held or running in the scheduler), oldest
-    first by job number, as (job, state, reason, word), and when it looked (time.monotonic()). The state is
-    scheduler_ops._pilot_state's: H — held (PBS state H, a Slurm JobHeld* reason): it never starts until released; N —
-    it will not start as submitted (a per-job limit, an invalid account …: the reason says which); R — running; any
-    other letter (PBS Q/W…, Slurm's PENDING) — waiting, which may start later, a limit or an outage included. The word
-    is the state as the scheduler listed it (Slurm's PENDING, PBS's Q), for a notice to name it in that scheduler's
-    words. A probe lists every pilot of the endpoint (its `uep.<eid>` marker): an earlier block request's, left by a
-    switch or a reconnect, or another session's, is listed beside the current one."""
-
-    jobs: tuple[tuple[str, str, str, str], ...]
-    at: float
-    subject: str | None = None  # the pilot the probe's verdict was about (its block request's newest), if listed
-    exact: bool = False  # the probe told `subject` by its user endpoint (PilotProbe.exact), not guessed it
-
-    @property
-    def subject_state(self) -> str | None:
-        return next((p[1] for p in self.jobs if p[0] == self.subject), None)
-
-    def reason(self, job: str) -> str:
-        return next((p[2] for p in self.jobs if p[0] == job), "")
-
-    @property
-    def held(self) -> tuple[str, ...]:
-        return tuple(p[0] for p in self.jobs if p[1] == "H")
-
-    @property
-    def never(self) -> tuple[str, ...]:
-        """Will not start as submitted: never runs, never idle-releases, until cancelled."""
-        return tuple(p[0] for p in self.jobs if p[1] == "N")
-
-    @property
-    def waiting(self) -> tuple[str, ...]:
-        """Not running, held or refused as submitted: a pilot that may still start."""
-        return tuple(p[0] for p in self.jobs if p[1] not in ("H", "N", "R"))
-
-    @property
-    def running(self) -> tuple[str, ...]:
-        return tuple(p[0] for p in self.jobs if p[1] == "R")
-
-    def without(self, jobs: Collection[str | None]) -> SeenPilots | None:
-        """These pilots less `jobs` (a block's own, once it came up or is gone); None when none is left."""
-        kept = tuple(p for p in self.jobs if p[0] not in jobs)
-        if not kept:
-            return None
-        gone = self.subject in jobs
-        return SeenPilots(jobs=kept, at=self.at, subject=None if gone else self.subject, exact=self.exact and not gone)
-
-
-@dataclass(frozen=True)
 class SshLeft:
-    """What a re-bind leaves of an SSH endpoint's compute shape (warmth._ssh_left), to say: nothing cancels a block on
-    a re-bind. `up`: its block came up (a worker answered), so it idle-releases after its last task; `job`: that block's
-    scheduler job, when known; `pilots`: other pilots the last probe saw live (queued, held or starting). `name`: the
-    block is a node job (`block_runner.BlockDriver`), up or asked for and not up yet, and this its scheduler name."""
+    """The session's node job a re-bind left running on its endpoint, or a stop could not see ended (warmth._ssh_left),
+    to say. `up`: a worker had answered on it; `job`: its scheduler job, when known; `name`: the job's name, which a
+    listing shows it by before its id is known."""
 
     up: bool
     job: str | None = None
-    pilots: SeenPilots | None = None
-    held: str | None = None      # a held block's cause (#212: runner.queued_cause): a job of it may be queued
     name: str | None = None
 
 
@@ -610,17 +513,6 @@ def _left_state(b: LeftBlock, now: float) -> str:
 
 
 @dataclass(frozen=True)
-class DeadPilot:
-    """A pilot that ran and died before it ran hpc-bridge's check: the block started and its worker exited (a failed
-    worker_init, an environment the compute node lacks). Kept to NAME it — a stop says what became of the check it was
-    started for; that check's own state (SentCheck) is the evidence."""
-
-    job: str                     # the pilot's scheduler job, as the FINISHED notice named it
-    exit_status: str             # its exit status, as reported
-    known: frozenset[str] = frozenset()  # every pilot job of this endpoint the probe listed with it
-
-
-@dataclass(frozen=True)
 class FailedDetails:
     """A configuration given this session with details= whose bring-up failed on the login node before it was ever
     proven (connect._drop_failed_details): the host it named, and the failure as its answer said it — for the next
@@ -634,50 +526,6 @@ class DroppedConfigError(RuntimeError):
     """A bring-up asked of the facility still bound after connect dropped its configuration
     (connect._drop_failed_details): refused before anything runs (warmth._provision) — the configuration is not kept,
     so no tool brings it up. Its text is the whole answer (notices.phrases._hpc_bridge_error shows it as it is)."""
-
-
-@dataclass
-class SentCheck:
-    """A task of ours sent to a COMPUTE user endpoint that has not been seen to finish — #24's evidence: a check
-    (canary) no worker has answered, a command whose result the client lost (its future failed on the client's side
-    alone, e.g. the SDK's result watcher quitting, while the task lives on), or a batch row settled on the scheduler's
-    word that its block ended, which parsl counts until it gives that block up. While it is queued the endpoint can
-    start a block to run it: after a stop cancelled one, parsl submits another for a task still outstanding (live
-    2026-10-16, `queued_check_relaunch`). So a stop answers `down` only once every one has resolved
-    (warmth._check_states). Kept past its runner's close and the shape's drop, per endpoint, in `AppCtx.sent_checks`,
-    and on disk by task id (state.SentCheckStore), so a restarted server still sees it."""
-
-    future: Any                  # the SDK's future (`task_id` once registered); None: read back from disk
-    client: Any = None           # the SDK Client that looks it up (get_task / get_batch_result); None: any of ours
-    terms: tuple[str | None, str | None] = (None, None)  # the partition and account of the block it asked for
-    dead: DeadPilot | None = None  # a pilot that died before it ran this check, to name
-    task_id: str | None = None   # as registered (the future's, or the one read back from disk)
-    sent_at: float = 0.0         # when it was sent (wall clock, time.time())
-    what: Literal["check", "command", "row"] = "check"
-    # a command's: past this (wall clock: its ceiling — it is killed at its walltime once running — plus the grace a
-    # queued one gets) it can no longer make a stop refuse; a batch row's: past this a stop no longer waits for it
-    # (session_block.RELEASE_OLD_UEP_S, warmth._counted_out); None: unknown, or a check
-    ceiling_at: float | None = None
-    # the key of its row on disk when it has no task id (read back from a record: the submit's row, written before the
-    # service answered with an id)
-    row_key: str | None = None
-    # the block request a check was sent for (`hpcb_block`, warmth._fresh_block), as its runner read it at the send: the
-    # one thing on the login node that names its compute user endpoint — that endpoint's own log carries it from its
-    # start (the template's endpoint_setup line) — so a stop can read that endpoint's fate when the service cannot say
-    # (stopping._settle_by_evidence). None: not known (a command, an endpoint of an earlier plugin, an older record).
-    block: int | None = None
-    # when this process first saw its task id (wall clock): the service had taken it by then — never earlier than it did
-    # (runner.GlobusRunner.taken_at). What the stop's evidence dates a check by; None: not seen (or an older record).
-    taken_at: float | None = None
-    # the same moment on this process's monotonic clock (never written to disk): an age measured from it cannot be
-    # stretched by a step of the wall clock. None: read back from disk (the wall time is all there is), or not seen.
-    taken_mono: float | None = None
-
-    @property
-    def tid(self) -> str | None:
-        """Its task id: the one recorded, else the future's once the web service registered it."""
-        got = self.task_id or getattr(self.future, "task_id", None)
-        return str(got) if got else None
 
 
 LoginRun = Callable[[str], Awaitable[ShellOutcome]]   # one command on the login shape, and its outcome
@@ -843,27 +691,6 @@ class SessionState:
     # HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of ONE facility, so once a second one's blocks have billed, the
     # session's figure is node-hours (cost.spend_unit). Never cleared, as `released_spend` is not.
     billed_on: set[str] = field(default_factory=set)
-    # Per endpoint id: the tasks of ours its compute user endpoints may still hold (SentCheck), taken from each compute
-    # runner as it is retired (a stop, a switch, a rebuild, a re-bind: warmth._retire_runner), from a command whose
-    # result the client lost, and from disk after a restart (warmth._our_checks), so a later stop still sees them. A
-    # stop drops the ones it found resolved; a teardown drops the endpoint's. Keyed by endpoint, so a reconnect to the
-    # same one keeps them.
-    sent_checks: dict[str, list[SentCheck]] = field(default_factory=dict)
-    # Per endpoint id: the task ids this process last wrote to disk for it, and the ones it last removed there as seen
-    # resolved (warmth._persist_checks writes only on a change, and again after a failed write).
-    persisted_checks: dict[str, tuple[frozenset[str], frozenset[str]]] = field(default_factory=dict)
-    # Task id -> how it resolved ("ok" / "failed"; "unsent"; "lost": its user endpoint is gone for good, read on the
-    # login node by a stop, stopping._settle_by_evidence), as seen this session: never asked again, and removed from the
-    # record on disk by this process (warmth._check_states, _settle_checks, _persist_checks). Bounded
-    # (warmth._trim_resolved).
-    resolved_checks: dict[str, str] = field(default_factory=dict)
-    # The record writes still to do per endpoint (the latest only), written off the event loop (warmth._schedule_flush)
-    checks_pending: dict[str, Any] = field(default_factory=dict)  # warmth._RecordJob
-    # Per endpoint id: the commands of ours sent to its compute block and not finished yet, written to the record so a
-    # restarted server still sees one still running (warmth._note_command_sent).
-    commands_sent: dict[str, list[SentCheck]] = field(default_factory=dict)
-    # Per endpoint id: how many writes of its record failed in a row (warmth._done_job retries with a backoff).
-    record_retries: dict[str, int] = field(default_factory=dict)
     # The host-sleep counter as the last tool call read it (warmth.sleep_counter: seconds this machine has slept since
     # boot, as far as its clocks say), and what the next tool answer says of a sleep found since (warmth.note_wake):
     # the result connections renewed. Said once.
@@ -1045,18 +872,21 @@ def facility_ssh(app: AppCtx) -> SshGateway:
     """The bound facility's SSH side, empty where it has none (facility.base.SshGateway)."""
     return ssh_of(app.facility)
 
-def _facility_shapes(facility: object) -> tuple[str, ...]:
-    """The shapes `facility` can serve (bound or not): its `supported_shapes`, else every shape."""
-    return capabilities_of(facility).shapes
-
 def _supported_shapes(app: AppCtx) -> tuple[str, ...]:
     """The shapes the bound facility can serve. Default: every shape (a personal endpoint renders
     our own template, which has both). A facility-run multi-user endpoint declares
     `supported_shapes=("compute",)` — its schema REJECTS the LocalProvider login shape — and the
     server derives the rest from that single fact (`facility_caps`): no login shape ⇒ no free channel for the
-    allocation listing / the pilot query / the scancel release ⇒ stop is draining-only, teardown is
-    a no-op, every shape is billed."""
+    allocation listing or a scheduler command ⇒ stop is draining-only, teardown is a detach, every shape is billed."""
     return facility_caps(app).shapes
+
+def serves(app: AppCtx) -> bool:
+    """The session's block here is a node job: an endpoint hpc-bridge stood up, its login shape, and a batch scheduler
+    the facility names. Not so on a facility's own endpoint, nor on one the user runs themselves
+    (HPC_BRIDGE_ENDPOINT_ID), which names none: Globus Compute starts the blocks there, and hpc-bridge can neither
+    read nor cancel them."""
+    caps = facility_caps(app)
+    return caps.personal_route and caps.has_login_channel and facility_meta(app).scheduler in ("slurm", "pbs")
 
 def scheduler_of(app: AppCtx) -> str:
     """The bound facility's batch scheduler, by one precedence (review 2026-12: two readers had read it in opposite

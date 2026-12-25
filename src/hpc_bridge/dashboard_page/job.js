@@ -310,7 +310,7 @@ function nodeDetail(nd, win) {
   const box = el("section", {class: "nodedetail"});
   const title = nd.idx != null ? swarmNodeWords({idx: nd.idx, host: nd.host, worker: nd.worker, state: nd.nodeState}) : nd.host;
   box.append(el("h3", null, title, el("span", {class: "muted", text: " · " + (n.lastP < 0 ? "no sample yet"
-    : n.ended ? (nd.idx != null ? "its counterpart" : "its steward") + " ended " + clock(nd.t1)
+    : n.ended ? (nd.idx != null ? "its counterpart" : h.unheard ? "its node program" : "its steward") + " ended " + clock(nd.t1)
       : "last sample " + clock(n.lastP) + (n.silent ? " (" + ago(n.heardAgo) + ": unknown since)" : ""))}),
     el("a", {class: "back small", tabindex: 0, text: " close", onclick: () => setState({n: ""}, "drawer")})));
   box.append(el("div", {class: "kv"},
@@ -350,7 +350,7 @@ function nodeDetail(nd, win) {
   };
   figs.forEach((f) => f.bind(sync));
   box.append(grid);
-  box.append(disclosure("raw", {class: "rawbox"}, el("summary", {text: "Its last sample, as the steward sent it"}), el("pre", {class: "raw", text: rawSample(nd)})));
+  box.append(disclosure("raw", {class: "rawbox"}, el("summary", {text: "Its last sample, as its node sent it"}), el("pre", {class: "raw", text: rawSample(nd)})));
   return box;
 }
 
@@ -435,5 +435,5 @@ function idsDetails(h) {
       row("its rate", h.rateWhy),
       row("last read by the meter", h.lastRead == null ? null : when(h.lastRead) + (TZ ? " " + TZ : "") + " (" + agoSec(h.lastRead) + ")"),
       row("its walltime", h.walltime ? span(h.walltime) : null),
-      row(h.swarm ? "why not sampled" : "why no steward", h.why))));
+      row(h.swarm || h.unheard ? "why not sampled" : "why no steward", h.why))));
 }

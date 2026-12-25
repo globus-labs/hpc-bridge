@@ -1,10 +1,12 @@
 """Resource requests through ensure_endpoint_up (D1–D3, vault `Planned/Resource requests.md`): the spend question
 proposes a slice on a per-core partition, a whole node on a whole-node one; cores=/memory_gb=/gpus=/nodes=/whole_node=
 persist for the session and a change is a term switch (spend is asked again, the old block handled as a partition
-switch handles it); a request the partition cannot give, or the facility's template does not take, is refused before
-anything is submitted, saying why; the config a runner is built with carries the size as the scheduler's template
-renders it. On a facility endpoint only its own template's keys size a block."""
+switch handles it); a request the partition cannot give, or a facility endpoint's template does not take, is refused
+before anything is submitted, saying why; the block's job asks the scheduler for that size. On a facility endpoint only
+its own template's keys size a block."""
 import dataclasses
+
+import pytest
 
 from hpc_bridge import connect, warmth
 from hpc_bridge.catalog.entry import CatalogEntry
@@ -15,12 +17,23 @@ from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import FacilityDetails, PartitionShape, ShellOutcome
 from hpc_bridge.notices.spend import _connect_terms_note
 from hpc_bridge.profile import Profile
-from hpc_bridge.resources import CORES, MEM, NODES, WHOLE
+from hpc_bridge.resources import CORES, MEM, WHOLE
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
 from hpc_bridge.terms import size_key
 from tests.fakes import FakeFacility, fake_mep_entry
+from tests.support.node_block import (  # noqa: F401 - the fixture
+    asks,
+    came_up,
+    confirm,
+    node_jobs,
+    on_node,
+    submitted,
+    yes,
+)
 from tests.test_mep_server import ANVIL_SCHEMA, DELTA_SCHEMA, _Meta, _Templated
 from tests.test_spend_terms import _mep_app, _runners
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 # Anvil's `shared`: DefMemPerCPU=1896 and — read live 2026-11-10 — MaxMemPerCPU=1896, the share Slurm enforces
 SHARED = PartitionShape(name="shared", kind="per_core", why="SelectType=select/cons_tres, OverSubscribe=NO",
@@ -32,8 +45,8 @@ CAPPED = PartitionShape(name="capped", kind="per_core", cores=128, max_cores_per
 
 
 class _Sized(FakeFacility):
-    """An SSH facility as the server sees one: it comes up warm (a fake), with a REAL SlurmFacility's config, its size
-    mapping (dispatch_uec, block_size) and what discovery saw of its partitions."""
+    """An SSH facility as the server sees one: its login endpoint comes up warm (a fake), with a REAL SlurmFacility's
+    config, its size mapping (dispatch_uec, block_size) and what discovery saw of its partitions."""
 
     def __init__(self, real: SlurmFacility) -> None:
         super().__init__()
@@ -45,10 +58,6 @@ class _Sized(FakeFacility):
         self.allocation_units = getattr(real, "allocation_units", None)
         self.scheduler = real.profile.scheduler
 
-    @property
-    def takes_resources(self):
-        return self._real.takes_resources
-
     def config_template(self, profile):
         return self._real.config_template(profile)
 
@@ -59,12 +68,11 @@ class _Sized(FakeFacility):
         return self._real.block_size(uec)
 
 
-def _app(*, takes: bool | None = True, partitions=(SHARED, WHOLE_P, CAPPED), **kw) -> AppCtx:
+def _app(*, partitions=(SHARED, WHOLE_P, CAPPED), **kw) -> AppCtx:
     prof = remote.MachineProfile(name="anvil-byo", endpoint_name="hpc-bridge-anvil", env_setup="true",
                                  interface="ib0", partition="shared", account="", worker_init="true",
                                  partitions=tuple(partitions))
     real = SlurmFacility(dataclasses.replace(prof, **kw), cli=None)
-    real.takes_resources = takes
     app = AppCtx(facility=_Sized(real), profile=Profile())
     _runners(app)
     return app
@@ -76,11 +84,11 @@ def _compute(app: AppCtx) -> dict:
 
 # ---- D3: the spend question proposes a slice ------------------------------------------------------------------------
 
-async def test_the_spend_question_proposes_a_slice_on_a_per_core_partition():
-    app = _app()
-    res = await _ensure_endpoint_up(app, shape="compute")
+async def test_the_spend_question_proposes_a_slice_on_a_per_core_partition(tmp_path):
+    w = on_node(_app(), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute")
     b = res.block
-    assert res.status == "needs_confirmation" and app.built == []
+    assert res.status == "needs_confirmation" and submitted(w) == []
     assert (b.whole_node, b.cores_per_node, b.memory_gb, b.memory_default, b.size_source) == (
         False, 8, 14.8, True, "proposed")
     assert (b.max_charge, b.charge_basis) == (4.4, "8 cores × 0.55 h")   # 30 min + the 3 min allowance
@@ -90,15 +98,17 @@ async def test_the_spend_question_proposes_a_slice_on_a_per_core_partition():
             ) in res.notice
     assert "hpc-bridge's proposal for this per-core partition, a slice and not the whole node" in res.notice
     assert "with cores=/memory_gb=/gpus=/nodes= in the same call" in res.notice
-    # confirmed as proposed: the block asks for that slice — exclusive off, 8 cores, the partition's memory default
-    up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert up.status == "up" and up.block.size_source == "proposed"
-    sent = app.built[-1]
-    assert (sent[WHOLE], sent[CORES]) == (False, 8) and MEM not in sent and sent[NODES] == 1
+    # confirmed as proposed: the block's job asks for that slice — not exclusive, 8 cores, the partition's memory default
+    answer = await yes(w)
+    assert answer.block.size_source == "proposed" and (await came_up(w, answer)).status == "up"
+    asked = asks(w)
+    assert {"--nodes=1", "--ntasks-per-node=1", "--cpus-per-task=8"} <= set(asked) and "--exclusive" not in asked
+    assert not [line for line in asked if line.startswith("--mem")]
 
 
-async def test_a_whole_node_partition_is_a_whole_node_and_a_slice_there_is_refused():
-    app = _app()
+async def test_a_whole_node_partition_is_a_whole_node_and_a_slice_there_is_refused(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
     res = await _ensure_endpoint_up(app, shape="compute", partition="wholenode")
     b = res.block
     assert res.status == "needs_confirmation"
@@ -110,17 +120,17 @@ async def test_a_whole_node_partition_is_a_whole_node_and_a_slice_there_is_refus
     refused = await _ensure_endpoint_up(app, shape="compute", partition="wholenode", cores=8)
     assert "hands out whole nodes only" in refused.notice and "a per-core partition (shared, capped)" in refused.notice
     assert refused.status == "needs_confirmation"            # the standing state, never a `down`
-    assert (dict(_compute(app)), dict(app.compute_choice)) == before and app.built == []
+    assert (dict(_compute(app)), dict(app.compute_choice)) == before and submitted(w) == []
 
 
-async def test_a_request_is_what_the_block_asks_for_and_it_persists_for_the_session():
-    app = _app()
-    res = await _ensure_endpoint_up(app, shape="compute", cores=2, memory_gb=2, confirm_spend=True)
+async def test_a_request_is_what_the_block_asks_for_and_it_persists_for_the_session(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
+    res = await yes(w, cores=2, memory_gb=2)
     b = res.block
-    assert res.status == "up" and (b.cores_per_node, b.memory_gb, b.memory_default, b.size_source) == (
-        2, 2.0, False, "this_call")
-    sent = app.built[-1]
-    assert (sent[WHOLE], sent[CORES], sent[MEM]) == (False, 2, 2)
+    assert (b.cores_per_node, b.memory_gb, b.memory_default, b.size_source) == (2, 2.0, False, "this_call")
+    assert (await came_up(w, res)).status == "up"
+    assert {"--cpus-per-task=2", "--mem=2G"} <= set(asks(w)) and "--exclusive" not in asks(w)
     # a stop drops the shape; the next block is seeded with the session's size (as its partition and account)
     warmth._drop_compute_shape_locked(app)
     again = await _ensure_endpoint_up(app, shape="compute")
@@ -128,9 +138,11 @@ async def test_a_request_is_what_the_block_asks_for_and_it_persists_for_the_sess
     assert (_compute(app)[CORES], _compute(app)[MEM]) == (2, 2) and again.block.cores_per_node == 2
 
 
-async def test_a_size_change_is_a_term_switch_and_the_terms_can_come_back():
-    app = _app()
-    await _ensure_endpoint_up(app, shape="compute", cores=2, confirm_spend=True)
+@pytest.mark.slow
+async def test_a_size_change_is_a_term_switch_and_the_terms_can_come_back(tmp_path):
+    w = on_node(_app(), tmp_path / "a")
+    app = w.app
+    assert (await confirm(w, cores=2)).status == "up"
     switched = await _ensure_endpoint_up(app, shape="compute", cores=4)
     assert switched.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed
     assert "the partition, account or size has changed since spend was confirmed" in switched.notice
@@ -140,15 +152,15 @@ async def test_a_size_change_is_a_term_switch_and_the_terms_can_come_back():
     assert ("a partition, account or size switch dropped the confirmation, and the terms are back to the ones it "
             "covered (partition 'shared', 1 node × 2 cores, 3.7 GB)") in back.notice
     # changing and confirming in one call: its answer says what the confirmation is for (a receipt)
-    moved = await _ensure_endpoint_up(app, shape="compute", cores=6, confirm_spend=True)
-    assert moved.status == "up"
+    moved = await yes(w, cores=6)
     assert moved.notice.startswith("This confirmation is for a new block: the partition, account or size changed "
                                    "from partition 'shared', 1 node × 2 cores, 3.7 GB.")
+    assert (await came_up(w, moved)).status == "up" and "--cpus-per-task=6" in asks(w)
     # a partition switch alone keeps the old wording
     # a partition switch onto a partition whose block holds the same keeps the old wording; one whose block differs
     # (capped: no per-core memory default) says the size moved too
     app2 = _app(partitions=(SHARED, SHARED.model_copy(update={"name": "twin"}), CAPPED))
-    await _ensure_endpoint_up(app2, shape="compute", confirm_spend=True)
+    assert (await confirm(on_node(app2, tmp_path / "b"))).status == "up"
     p = await _ensure_endpoint_up(app2, shape="compute", partition="twin")
     assert "the partition or account has changed since spend was confirmed" in p.notice
     p = await _ensure_endpoint_up(app2, shape="compute", partition="capped")
@@ -166,66 +178,38 @@ async def test_whole_node_true_clears_a_slice_and_conflicts_with_fewer_cores():
     assert "every core of a node (128" in clash.notice and _compute(app)[WHOLE] is True
 
 
-async def test_a_request_over_a_qos_cap_or_a_node_is_refused_before_anything_is_submitted():
-    app = _app()
+async def test_a_request_over_a_qos_cap_or_a_node_is_refused_before_anything_is_submitted(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
     capped = await _ensure_endpoint_up(app, shape="compute", partition="capped", cores=128, confirm_spend=True)
     assert "over the QOS cap of partition 'capped': at most 127 cores per job" in capped.notice
-    assert capped.status == "needs_confirmation" and app.built == [] and app.compute_choice == {}
+    assert capped.status == "needs_confirmation" and submitted(w) == [] and app.compute_choice == {}
     big = await _ensure_endpoint_up(app, shape="compute", memory_gb=512)
     assert "more than a node of partition 'shared' has (251.4 GB)" in big.notice
     bad = await _ensure_endpoint_up(app, shape="compute", cores=0)
     assert "invalid cores 0" in bad.notice and bad.status == "needs_confirmation"
 
 
-async def test_an_endpoint_whose_template_predates_resource_requests_refuses_them_and_proposes_nothing():
-    app = _app(takes=False)
-    app.state.endpoint_id = "e-old"
-    plain = await _ensure_endpoint_up(app, shape="compute")
-    # its old size is parsl's default whole node — said, with the cost and the way to a slice (review round 1, #7/#8)
-    assert plain.block.whole_node is True and plain.block.size_source == "facility" and plain.block.max_charge == 70.4
-    assert ("1 whole node (parsl's default: exclusive — this endpoint's template predates block sizes; 128 cores) for "
-            "up to 00:30:00") in plain.notice
-    assert "Partition 'shared' can give a slice of a node, but this endpoint was configured before" in plain.notice
-    refused = await _ensure_endpoint_up(app, shape="compute", cores=4)
-    assert "configured before hpc-bridge wrote a block's size into its template" in refused.notice
-    assert "teardown_endpoint, then connect_facility" in refused.notice and CORES not in _compute(app)
-
-
-async def test_a_size_asked_before_the_bring_up_met_an_older_endpoint_is_refused_before_any_check():
-    # a startup pin: nothing is known of the template until the bring-up adopts the endpoint it reaches — an older one
-    app = _app(takes=None)
-    fac = app.facility
-
-    async def adopt(eid):
-        fac._real.takes_resources = False
-
-    fac.adopt_endpoint = adopt
-    assert (await _ensure_endpoint_up(app, shape="compute", cores=4)).status == "needs_confirmation"   # not yet known
-    res = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert res.status == "down" and "configured before hpc-bridge wrote a block's size" in res.notice
-    assert "(cores)" in res.notice and app.built == [] and not app.shapes["compute"].spend_confirmed
-    # whole nodes are what an older template asks for anyway: not refused
-    assert (await _ensure_endpoint_up(app, shape="compute", whole_node=True)).status == "needs_confirmation"
-
-
-async def test_several_nodes_are_one_shell_on_the_first_node():
-    app = _app()
-    res = await _ensure_endpoint_up(app, shape="compute", nodes=2, cores=4)
+async def test_several_nodes_are_one_shell_on_the_first_node(tmp_path):
+    w = on_node(_app(), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute", nodes=2, cores=4)
     assert "2 nodes × 4 cores, 7.4 GB (the partition's default per core)" in res.notice
     assert "2 nodes: one shell, on the first node — run work across them with srun from it" in res.notice
     assert "nodes you do not use still bill" in res.notice and res.block.max_charge == 4.4
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1][NODES] == 2 and app.built[-1][CORES] == 4
+    await yes(w)
+    assert {"--nodes=2", "--ntasks-per-node=1", "--cpus-per-task=4"} <= set(asks(w))
 
 
-async def test_the_login_shape_has_no_size_and_a_live_command_blocks_a_size_change():
-    app = _app()
+async def test_the_login_shape_has_no_size_and_a_live_command_blocks_a_size_change(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
     login = await _ensure_endpoint_up(app, shape="login", cores=4)
     assert "with no block to size; ignored cores" in login.notice
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+    assert (await confirm(w)).status == "up"
     app.shapes["compute"].inflight = 1
     busy = await _ensure_endpoint_up(app, shape="compute", cores=4)
     assert "can't change the block's size (cores=4)" in busy.notice and CORES not in _compute(app)
+    assert len(submitted(w)) == 1
 
 
 async def test_a_rejected_block_then_a_new_size_is_not_the_same_terms_again():
@@ -240,15 +224,13 @@ async def test_a_rejected_block_then_a_new_size_is_not_the_same_terms_again():
     assert "The partition, account or size has changed since" in changed.notice
 
 
-async def test_pbs_a_slice_of_a_queue_and_its_select():
+async def test_pbs_a_slice_of_a_queue_and_its_select(tmp_path):
     workq = PartitionShape(name="workq", kind="per_core", cores=64, memory_gb=256.0, gpus=4, place="free:shared")
-    app = _app(partitions=(workq,), scheduler="pbs", partition="workq", cpus_per_node=64)
-    res = await _ensure_endpoint_up(app, shape="compute", gpus=1)
+    w = on_node(_app(partitions=(workq,), scheduler="pbs", partition="workq", cpus_per_node=64), tmp_path)
+    res = await _ensure_endpoint_up(w.app, shape="compute", gpus=1)
     assert "queue 'workq'" in res.notice and "1 node × 8 cores, 32 GB, 1 GPU" in res.notice
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    sent = app.built[-1]
-    assert sent["cpus_per_node"] == 8 and sent["select_options"] == "mem=32gb:ngpus=1"
-    assert sent["scheduler_options"].endswith("#PBS -l place=free:shared")
+    await yes(w)
+    assert {"-l select=1:ncpus=8:mem=32gb:ngpus=1", "-l place=free:shared", "-q workq"} <= set(asks(w))
 
 
 # ---- connect: the next block's terms ask about the slice --------------------------------------------------------------
@@ -367,7 +349,7 @@ def test_a_facility_endpoint_reads_its_partitions_from_the_registry_entry():
     assert [p.name for p in fac.partitions] == ["shared"] and fac.partitions[0].mem_per_core_mb == 1896
 
 
-async def test_the_expanse_entry_proposes_a_slice_on_shared_and_a_whole_node_on_compute():
+async def test_the_expanse_entry_proposes_a_slice_on_shared_and_a_whole_node_on_compute(tmp_path):
     # the registry carries the classification (no probe for a curated facility): `shared` per core with its QOS's
     # 127-CPU cap, `compute` whole nodes — and the entry's `exclusive: false` for shared is no slice request on compute
     from pathlib import Path
@@ -378,10 +360,8 @@ async def test_the_expanse_entry_proposes_a_slice_on_shared_and_a_whole_node_on_
     seeds = Path(remote.__file__).resolve().parents[1] / "catalog" / "seed"
     entry = next(e for e in BundledCatalog(seeds / "sdsc-expanse.yaml").entries() if e.id == "expanse")
     prof = profile_from_catalog_entry(entry, user="u", account="abc123")
-    real = SlurmFacility(prof, cli=None)
-    real.takes_resources = True
-    app = AppCtx(facility=_Sized(real), profile=Profile())
-    _runners(app)
+    app = AppCtx(facility=_Sized(SlurmFacility(prof, cli=None)), profile=Profile())
+    w = on_node(app, tmp_path)
     shared = await _ensure_endpoint_up(app, shape="compute")
     assert (shared.block.cores_per_node, shared.block.size_source, shared.block.whole_node) == (8, "proposed", False)
     over = await _ensure_endpoint_up(app, shape="compute", cores=128)
@@ -389,5 +369,6 @@ async def test_the_expanse_entry_proposes_a_slice_on_shared_and_a_whole_node_on_
     compute = await _ensure_endpoint_up(app, shape="compute", partition="compute")
     assert compute.status == "needs_confirmation" and compute.block.whole_node is True
     assert compute.block.size_source == "partition" and "whole-node charging" in compute.notice
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1][WHOLE] is True and CORES not in app.built[-1]
+    await yes(w)
+    assert {"--partition=compute", "--exclusive"} <= set(asks(w))
+    assert not [line for line in asks(w) if line.startswith("--cpus-per-task")]

@@ -13,7 +13,8 @@ from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell
 from tests.fakes import FakeCatalog, FakeFacility, fake_mep_entry
-from tests.test_spend_terms import _runners, _ssh_connect, _ssh_entry
+from tests.support import node_block
+from tests.test_spend_terms import _node_jobs, _runners, _ssh_connect, _ssh_entry
 from tests.test_spend_terms_review import _DRAFT, NESI_SCHEMA, _Meta, _nesi, _nesi_entry
 
 
@@ -148,12 +149,13 @@ def test_ingest_refuses_an_account_directive(tmp_path, where):
 # --- a PBS facility says "queue" throughout ------------------------------------------------------------------------------
 
 
-async def test_pbs_switch_wording_uses_queue(monkeypatch):
+async def test_pbs_switch_wording_uses_queue(monkeypatch, tmp_path):
     app, _ = await _ssh_connect(monkeypatch, _ssh_entry(scheduler="pbs"))
-    assert (await _ensure_endpoint_up(app, shape="compute", account="p1", confirm_spend=True)).status == "up"
+    w = _node_jobs(monkeypatch, tmp_path, app, "pbs")
+    job = (await node_block.up(w, account="p1")).block_job_id
     res = await _ensure_endpoint_up(app, shape="compute", partition="prod")
     assert "the queue or account has changed since spend was confirmed" in res.notice
-    assert "keeps the new queue, account and size" in res.notice and "partition" not in res.notice.lower()
+    assert f"its job {job} was cancelled" in res.notice and "partition" not in res.notice.lower()
     back = await _ensure_endpoint_up(app, shape="compute", partition="shared", confirm_spend=True)
     assert "partition" not in (back.notice or "").lower()
     sw = await _ensure_endpoint_up(app, shape="compute", partition="debug", confirm_spend=True)

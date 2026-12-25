@@ -195,7 +195,7 @@ def test_a_node_jobs_program_is_told_what_kind_of_job_it_is_in(tmp_path):
     text = node_job.script(app, _job(spec=_spec(nodes=2, walltime_s=1799.5), deadline_at=2e9, idle_s=300,
                                      lead_only=True, whole_node=False, results_in_scratch=True))
     (cmd,) = re.findall(r'^__hpcb_cmd="(.*)"$', text, re.M)
-    kw = counterpart.parse_args([*cmd.replace("'", "").replace("$__hpcb_job", "77").split()[2:], "--node", "0"])
+    kw = counterpart.parse_args([*cmd.replace("'", "").replace("$__hpcb_job", "77").split()[4:], "--node", "0"])
     assert (kw["swarm_id"], kw["job_id"], kw["mailbox"], kw["native"]) == (HOLDER, JOB, BOX, "77")
     assert (kw["dead_man_s"], kw["deadline"]) == (1800, 2e9)          # its lease: the walltime, whole
     assert (kw["idle_s"], kw["lead_only"], kw["whole_node"], kw["scratch"]) == (300, True, False, "$__hpcb_scratch")
@@ -362,6 +362,26 @@ async def test_a_job_of_several_nodes_hears_each_and_runs_on_its_lead_alone(w):
     assert (await _done(w, by_node[0].agent, "echo yes")).stdout == "yes\n"
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize(("own", "other"), [("http://proxy.example.invalid:3128", None),
+                                            (None, "http://proxy.example.invalid:3128")], ids=["a proxy", "directly"])
+async def test_a_job_goes_out_as_its_own_facility_does_whichever_wrote_the_home_last(w, own, other):
+    """Two machines with one home (ALCF's Crux and Sophia, live 2026-12-25): an install for the other one, after this
+    job's, leaves its own way out in the home's counterpart.json. The nodes of this job, over any launcher, are told
+    theirs by its script."""
+    w.app.facility.profile.node_proxy = own
+    native, _box = await _submitted(w, spec=_spec(nodes=2), lead_only=True)
+    w.app.facility.profile.node_proxy = other
+    (counterpart_dir(w) / "counterpart.json").write_text(json.dumps(node_install.node_config(w.app, w.exchange.url)))
+    w.exchange.start(w, hosts=HOSTS[:2], native=native)
+    said = (w.home / "counterparts.way").read_text().splitlines()
+    assert said == [own or ""] * 2
+    got = subprocess.run(
+        [sys.executable, "-c", "from hpc_bridge import counterpart as c; print(c.read_config().get('proxy') or '')"],
+        env={**os.environ, "HOME": str(w.home), "HPCB_COUNTERPART_PROXY": said[0]}, capture_output=True, text=True)
+    assert got.stdout.strip() == (own or ""), got.stderr
+
+
 async def test_a_job_nothing_runs_in_ends_and_says_so(pbs, monkeypatch):
     monkeypatch.setattr(counterpart, "exit_within", lambda s: None)   # (they end this process, and the job)
     monkeypatch.setattr(counterpart, "cancel_if_left", lambda *a: None)
@@ -394,16 +414,34 @@ def _event(**said) -> dict:
             "counterpart": str(uuid.uuid4()), "lead": True, "seq": 1, "began": 5.0, **said}
 
 
-async def test_only_this_jobs_starts_are_kept_and_the_rest_are_the_callers(pbs):
+async def test_only_this_jobs_starts_are_kept(pbs):
     box = pbs.exchange.new_mailbox("job")
     mine = _event()
-    sample = {"kind": "sample", "seq": 2}
-    for ev in ({"kind": "started"}, _event(job="job-ffffffffffff"), _event(counterpart="x; rm"), sample, mine):
+    for ev in ({"kind": "started"}, _event(job="job-ffffffffffff"), _event(counterpart="x; rm"), mine):
         pbs.exchange.post(box, ev)
-    kept, other = [], []
-    await node_job.hear(pbs.app, box, job_id=JOB, keep=kept.append, other=other.append)
+    kept = []
+    await node_job.hear(pbs.app, box, job_id=JOB, keep=kept.append)
     assert kept == [node_job.Started(mine["counterpart"], 0, HOSTS[0], True, 5.0)]
-    assert other == [sample]
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["telemetry", "no telemetry"])
+async def test_the_samples_a_read_takes_are_kept_whatever_became_of_the_rest(pbs, on):
+    """A read takes them off the exchange: nobody else can keep them. Only this job's, and none with telemetry off."""
+    pbs.app.stewards, pbs.app.telemetry = True, on
+    box, agent = pbs.exchange.new_mailbox("job"), str(uuid.uuid4())
+    for seq, job in ((2, JOB), (3, "job-ffffffffffff"), (4, JOB)):
+        pbs.exchange.post(box, {"v": 1, "kind": "sample", "agent": agent, "seq": seq, "t": 5.0, "record": job,
+                                "host": HOSTS[0], "node": 0})
+    pbs.exchange.post(box, _event())
+
+    def full(_got):
+        raise OSError("the ledger is on a full disk")
+
+    with pytest.raises(OSError, match="full disk"):
+        await node_job.hear(pbs.app, box, job_id=JOB, keep=full)
+    kept = ledger_of(pbs.app).samples_since(0)
+    assert [(s["kind"], s["ref"], s["agent"], s["seq"]) for s in kept] == (
+        [("job", JOB, agent, 2), ("job", JOB, agent, 4)] if on else [])
 
 
 async def test_a_start_that_could_not_be_kept_is_the_callers_error(pbs):

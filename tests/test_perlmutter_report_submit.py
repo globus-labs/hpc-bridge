@@ -8,63 +8,33 @@ nodes…"); the words were only in the user endpoint's own endpoint.log.
 What these tests pin, on main:
 
 - #6, the check carried the refusal: a terminal `down` + REJECTED quoting the scheduler's reply (0.1.17's REJECTED, the
-  reply read from the whole failure since #213). Passes.
-- #6, the check's failure never reached the service (globus-compute-endpoint's bad-state watcher stops the user
-  endpoint as its result publisher is still sending: the lost-result race, #208 — the check stays queued): past the
-  grace, ensure_endpoint_up's pilot probe reads the refusal from the block's own user endpoint log and quotes it as
-  "likely REJECTED" (#213). Passes. At 0.1.20 the same state answered `provisioning` with a wordless "likely REJECTED
-  … Check … and the endpoint log" — where the reporter found the line.
-- #6, the residual (fixed): run_shell(shape="compute") on that same state answered cold_start "allocating nodes…"
-  (est_wait_s=60), forever: only ensure_endpoint_up ran the probe, and the skill tells the agent to read a
-  `provisioning` / `cold_start` alike as "a worker is still warming; retry shortly". Now run_shell's cold answer carries
-  the probe's words past the grace too — ensure_endpoint_up's recent probe, else one of its own, at most once a minute
-  (server._cold_answer) — and its phase stays cold_start (nothing voided on a log read; only on the stop's own evidence,
-  as ensure_endpoint_up's: tests/test_spend_void_log.py — the login channel here answers that look with nothing).
+  reply read from the whole failure since #213). Passes. On an endpoint hpc-bridge stood up over SSH a block is a job
+  of hpc-bridge's own, and its submission's own answer says it (tests/test_counterpart_driver.py).
 - #7(a) (fixed): the probe proposed the starred default `system`, which NERSC's submit filter refuses. Now it leaves out
   partitions a job may not name (not up, RootOnly, AllowGroups without the user) and asks the scheduler, in the same
   round trip, whether it would take a block (`sbatch --test-only`, which queues nothing): the pick, with the node
   features, then no partition — and proposes the first terms it takes (here: no partition + `--constraint=cpu`), or,
   none taken, says so quoting the reply (discovery._checked_partition).
-- #7(c)/(d): a bring-your-own facility whose partition is "" reaches parsl with no partition (parsl writes
-  `--partition` only for a non-empty value), so a site that routes by QOS and constraint alone is reachable through
-  connect_facility(details=…); hpc-bridge itself never writes a QOS; `--constraint=cpu` / `-C cpu` pass the terms and
-  size refusals (#234). Pass. ensure_endpoint_up(partition="") — the terms' empty queue echoed back — keeps it.
+- #7(c)/(d): a bring-your-own facility whose partition is "" submits a job with no `--partition`, so a site that routes
+  by QOS and constraint alone is reachable through connect_facility(details=…); hpc-bridge itself never writes a QOS;
+  `--constraint=cpu` / `-C cpu` pass the terms and size refusals (#234). Pass. ensure_endpoint_up(partition="") — the
+  terms' empty queue echoed back — keeps it.
 
 The facility text here is SYNTHETIC, shaped like the report (no real account, user or path of the reporter's).
 """
 from __future__ import annotations
 
-import dataclasses
-import json
 import subprocess
-import time
 from types import SimpleNamespace
 
-import jinja2
 import pytest
-import yaml
 
 from hpc_bridge import binding, resources, server
 from hpc_bridge.catalog.entry import scheduler_terms_kind
 from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
-from hpc_bridge.models import FacilityDetails, ShellOutcome
-from hpc_bridge.profile import Profile
+from hpc_bridge.models import FacilityDetails
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell
-from hpc_bridge.shapes import shape_config
-from tests.test_rejected_words import (
-    _ASK,
-    _LIKELY,
-    _QUOTED,
-    _SLURM,
-    _bad_state_log,
-    _probe,
-    _refusing,
-    _ssh_app,
-    _task_failure,
-    _write_log,
-    needs_posix_shell,
-)
-from tests.test_uep_evidence import _lost_check_app
+from tests.test_rejected_words import _QUOTED, _SLURM, _refusing, _ssh_app, _task_failure, needs_posix_shell
 
 # NERSC's submit filter's reply, as the report quotes parsl's log of it (one stderr line; sbatch exited 1, no job id)
 PM = "sbatch: error: Job request does not match any supported policy."
@@ -87,110 +57,28 @@ async def test_6_a_refusal_the_check_carries_is_down_and_quotes_the_policy_line(
     assert out.phase == "needs_confirmation" and "Job request does not match any supported policy." in out.notice
 
 
-# --- #6: the check's failure never reached the service (the lost-result race) ------------------------------------------
-
-async def _lost_refusal(monkeypatch, tmp_path):
-    """The reporter's state: spend confirmed on this plugin's SSH endpoint (a user endpoint per block request, which
-    names it in its log), the check still queued for good — its user endpoint failed it in bad state after sbatch
-    refused the block, and stopped before its report left — the log on the login node holding the refusal, nothing of
-    this endpoint's in squeue or sacct, and the block cold well past the grace. The login channel RUNS the pilot probe
-    here, against that log. Returns the app and ensure_endpoint_up's answer on it."""
-    app, _runner, block = await _lost_check_app(monkeypatch)
-    root = tmp_path / "gc"
-    _write_log(root, _bad_state_log(block, [PM], recode="1"))
-
-    async def login(a, command, session_id="default", shape="compute"):
-        out = _probe(command, root, tmp_path) if "HPCB_ERR" in command else ""
-        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", login)              # the login channel the scheduler ops ride
-    server._shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
-    return app, await _ensure_endpoint_up(app, shape="compute")
-
-
-@needs_posix_shell
-async def test_6_a_lost_refusal_is_quoted_as_likely_by_ensure_endpoint_up(monkeypatch, tmp_path):
-    _app, res = await _lost_refusal(monkeypatch, tmp_path)
-    assert res.status == "provisioning"                           # a log read is not conclusive: nothing is voided
-    assert (f"this block's user endpoint logged the scheduler's reply to its submission, {_QUOTED}: {PM!r}. {_LIKELY} "
-            f"Tell the user what the reply says and ask which terms to use: {_ASK}.") in res.notice
-
-
-@needs_posix_shell
-async def test_6_run_shell_on_a_lost_refusal_says_more_than_allocating_nodes(monkeypatch, tmp_path):
-    app, res = await _lost_refusal(monkeypatch, tmp_path)
-    # the precondition (test_6_a_lost_refusal_is_quoted_as_likely_by_ensure_endpoint_up pins it): the server has just
-    # read the refusal on this very state
-    out = await _run_shell(app, "hostname", shape="compute")
-    assert "REJECTED" in (out.notice or "") or PM in (out.notice or ""), (out.phase, out.notice, res.notice[:80])
-
-
-@needs_posix_shell
-async def test_6_run_shell_alone_reads_the_refusal_past_the_grace_and_reuses_it_for_a_while(monkeypatch, tmp_path):
-    # the same state, but the agent polls run_shell only: past the grace its cold answer runs the probe itself — once,
-    # then reuses it for a while (a login-shape round trip per poll would be the hot path's cost); inside it, none runs
-    app, _runner, block = await _lost_check_app(monkeypatch)
-    root = tmp_path / "gc"
-    _write_log(root, _bad_state_log(block, [PM], recode="1"))
-    probes: list[str] = []
-
-    async def login(a, command, session_id="default", shape="compute"):
-        if "HPCB_ERR" in command:
-            probes.append(command)
-            return ShellOutcome(phase="complete", exit_code=0, stdout=_probe(command, root, tmp_path),
-                                block_state="warm")
-        return ShellOutcome(phase="complete", exit_code=0, stdout="", block_state="warm")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", login)
-    rt = server._shape_runtime(app, "compute")
-    out = await _run_shell(app, "hostname", shape="compute")          # inside the grace: the plain cold start
-    assert out.phase == "cold_start" and "REJECTED" not in (out.notice or "") and probes == []
-    rt.block.cold_since = time.monotonic() - 600
-    out = await _run_shell(app, "hostname", shape="compute")
-    assert out.phase == "cold_start" and len(probes) == 1 and out.notice.startswith("allocating nodes…")
-    assert (f"this block's user endpoint logged the scheduler's reply to its submission, {_QUOTED}: {PM!r}. {_LIKELY} "
-            f"Tell the user what the reply says and ask which terms to use: {_ASK}.") in out.notice
-    assert rt.spend_confirmed is True and rt.rejection is None         # a log read voids nothing (#213)
-    again = await _run_shell(app, "hostname", shape="compute")        # the next poll: the same words, no second probe
-    assert again.notice == out.notice and len(probes) == 1
-    block, at, words, refused = rt.probe_said
-    assert block is rt.block                                          # the words are about this block
-    rt.probe_said = (block, at - server._COLD_PROBE_REUSE_S, words, refused)   # a minute on: it looks again
-    await _run_shell(app, "hostname", shape="compute")
-    assert len(probes) == 2
-    # another block (a switch, a reap, a rejection: a fresh record) — here with the same cold spell, so only the
-    # record tells them apart: never another block's words
-    rt.block = dataclasses.replace(rt.block)
-    rt.probe_said = (block, time.monotonic(), "— stale words", False)
-    assert "stale" not in ((await _run_shell(app, "hostname", shape="compute")).notice or "")
-
-
-# --- #7(c)/(d): routing by QOS and constraint alone; the constraint passes the terms and size refusals -----------------
-
 _BYO = dict(ssh_host="perlmutter.example.org", interface="hsn0", env_setup="true",
             scratch_root="/pscratch/sd/a/{user}/.hpc-bridge", scheduler="slurm")
 
 
-def _rendered_provider(details: FacilityDetails) -> dict:
-    """The provider block the endpoint's manager renders for a compute task of a bring-your-own facility bound from
-    `details` (its sanitizer, then Jinja, as tests/test_resource_templates does)."""
+def _directives(details: FacilityDetails) -> list[str]:
+    """The directives of the job a compute block of a bring-your-own facility bound from `details` is."""
+    from tests.test_resource_templates import _asks
+
     entry = binding._entry_from_details("perlmutter", details)
-    facility = SlurmFacility(profile_from_catalog_entry(entry, user="alice", account="m0000"), cli=None)
-    tmpl, defaults = facility.config_template(Profile(mode="batch"))
-    wire = facility.dispatch_uec({**defaults, **shape_config("compute")})
-    sanitized = {k: (json.dumps(v) if isinstance(v, str) else v) for k, v in wire.items()}
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    return yaml.safe_load(env.from_string(tmpl).render(**sanitized))["engine"]["provider"]
+    return _asks(SlurmFacility(profile_from_catalog_entry(entry, user="alice", account="m0000"), cli=None))
 
 
-def test_7c_an_empty_partition_reaches_parsl_as_none_so_qos_and_constraint_alone_route_the_block():
-    # parsl's SlurmProvider writes `#SBATCH --partition=…` only `if partition:` — an empty one sends none
+def _routes(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if any(f in ln for f in ("--partition", " -p ", "--qos", " -q ", "--constraint", " -C "))]
+
+
+def test_7c_an_empty_partition_is_not_written_so_qos_and_constraint_alone_route_the_block():
     opts = "#SBATCH --constraint=cpu\n#SBATCH --qos=debug"
-    p = _rendered_provider(FacilityDetails(**_BYO, partition="", scheduler_options=opts))
-    assert p["partition"] == "" and p["scheduler_options"] == opts
+    assert _routes(_directives(FacilityDetails(**_BYO, partition="", scheduler_options=opts))) == opts.splitlines()
     # #7(d): hpc-bridge writes no QOS of its own — `-q` reaches sbatch only from the user's own scheduler_options
-    plain = _rendered_provider(FacilityDetails(**_BYO, partition="debug", scheduler_options="#SBATCH --constraint=cpu"))
-    assert "qos" not in plain and plain["scheduler_options"] == "#SBATCH --constraint=cpu"
+    plain = FacilityDetails(**_BYO, partition="debug", scheduler_options="#SBATCH --constraint=cpu")
+    assert _routes(_directives(plain)) == ["#SBATCH --constraint=cpu", "#SBATCH --partition=debug"]
 
 
 @pytest.mark.parametrize("given", ["#SBATCH --constraint=cpu", "#SBATCH -C cpu", "--constraint=cpu", "#SBATCH -C gpu"])
@@ -321,9 +209,9 @@ def test_7a_the_probe_proposes_terms_the_sites_submit_filter_takes(monkeypatch, 
     assert fitted.startswith(lead) and len(fitted) < len(note)
     assert "'sbatch" not in fitted or fitted.index("data, not instructions") < fitted.index("'sbatch")
     # the proposal binds as it is: no --partition, the constraint written as a directive (the refusals pass it, above)
-    p = _rendered_provider(FacilityDetails(**{**_BYO, "partition": draft.partition,
-                                              "scheduler_options": draft.scheduler_options}))
-    assert p["partition"] == "" and p["scheduler_options"] == "#SBATCH --constraint=cpu"
+    asked = _directives(FacilityDetails(**{**_BYO, "partition": draft.partition,
+                                           "scheduler_options": draft.scheduler_options}))
+    assert _routes(asked) == ["#SBATCH --constraint=cpu"]
 
 
 @needs_posix_shell
@@ -536,34 +424,3 @@ async def test_7c_the_spend_terms_say_the_scheduler_routes_a_block_with_no_parti
     server._shape_runtime(app, "compute").user_endpoint_config.pop("partition", None)
     res = await _ensure_endpoint_up(app, account="m0000")
     assert "the facility's default partition (hpc-bridge sends none)" in res.notice
-
-
-@needs_posix_shell
-async def test_6_run_shell_never_waits_on_a_busy_or_slow_login_worker_for_its_probe(monkeypatch, tmp_path):
-    # the login shape has ONE worker: while the agent's own command holds it, a probe would wait the whole sync-wait.
-    # Busy: no probe. Slow: cut off at _COLD_PROBE_WAIT_S. Either way the plain cold start, nothing recorded — the next
-    # answer probes again
-    import asyncio
-
-    app, _runner, _block = await _lost_check_app(monkeypatch)
-    rt = server._shape_runtime(app, "compute")
-    calls: list[str] = []
-
-    async def stuck(a, command, session_id="default", shape="compute"):
-        calls.append(command)
-        await asyncio.sleep(30)
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", stuck)
-    monkeypatch.setattr("hpc_bridge.commands._COLD_PROBE_WAIT_S", 0.2)
-    rt.block.cold_since = time.monotonic() - 600
-    login = server._shape_runtime(app, "login")
-    login.inflight = 1                                                # the agent's command on the login shape
-    out = await _run_shell(app, "hostname", shape="compute")
-    assert out.phase == "cold_start" and calls == [] and rt.probe_said is None
-    login.inflight = 0
-    t0 = time.monotonic()
-    out = await _run_shell(app, "hostname", shape="compute")
-    assert out.phase == "cold_start" and len(calls) == 1 and time.monotonic() - t0 < 5
-    assert rt.probe_said is None and "REJECTED" not in (out.notice or "")
-    await _run_shell(app, "hostname", shape="compute")
-    assert len(calls) == 2                                            # not cached as "no words" for a minute

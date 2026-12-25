@@ -1,20 +1,13 @@
 # counterpart_pool.py
 
 > [!abstract] Role
-> A campaign's pool whose blocks are scheduler jobs of hpc-bridge's own (`CounterpartPoolBackend`, a [[pool_backend]]). Each block is one [[node_job]]; a chunk of rows is one command on its node program. Off unless `HPC_BRIDGE_COUNTERPART_POOL=1` when the campaign is opened, on an endpoint of the user's own; else that campaign runs on [[parsl_pool]].
+> A campaign's pool on an endpoint of the user's own (`CounterpartPoolBackend`, a [[pool_backend]]): each block is a scheduler job of hpc-bridge's own, one [[node_job]], and a chunk of rows is one command on its node program.
 
 ## What it is
 
-[[parsl_pool]] asks Globus Compute for blocks: parsl's own scaler submits them from the login node, and a chunk goes out
-as a Compute task. Here hpc-bridge submits each block itself (`sbatch`, `qsub`) and talks to it over the Academy
-exchange. So a block has a row of its own in the [[ledger]] (`source='campaign_block'`, its job named `hpcb-<job id>`),
-its charge is the scheduler's own figure, and `scancel` or `qdel` of that job ends it. A campaign of this kind is tied to
-no endpoint (`tied_to_endpoint=False`): it goes on when the endpoint is torn down, and ends at its own abort or deadline.
+hpc-bridge submits each block itself (`sbatch`, `qsub`) through the login shape and talks to it over the Academy exchange. So a block has a row of its own in the [[ledger]] (`source='campaign_block'`, its job named `hpcb-<job id>`), its charge is the scheduler's own figure, and `scancel` or `qdel` of that job ends it. A campaign of this kind is tied to no endpoint (`own_jobs`): it goes on when the endpoint is torn down, and ends at its own abort or deadline. The plan is [[pool_terms]] `pool_plan`.
 
-`open_campaign` states the same terms either way: the plan is shared with [[parsl_pool]] ([[pool_terms]]).
-On PBS a block's slice asks to share its node where the queue's default place is exclusive (`resources.slice_place`, as
-an endpoint's block does), or it would hold, and could bill, the whole node. A facility entry's `select_options` go on its
-chunk.
+On PBS a block's slice asks to share its node where the queue's default place is exclusive (`resources.slice_place`), or it would hold, and could bill, the whole node. A facility entry's `select_options` go on its chunk. `takes_pools` refuses where there is no login channel; on an endpoint the user runs (`HPC_BRIDGE_ENDPOINT_ID`: its facility names no scheduler, `context.serves`); where the consent to the exchange is not given when this call asks for it (`no_consent`; [[login_gate]] `ask_compute_consent`), or the registry says the compute nodes cannot reach it (`node_exchange: none`, `unreachable`).
 
 ## How it works
 
@@ -45,6 +38,9 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   their submits, back to the last that worked, whatever else is live. Those up or queued have their turn: the campaign
   stays open on them and `status_words` says why no more are started. With none left and rows waiting, it pauses with
   the reasons.
+- **A block that does not start by itself** (`never_starts`: the scheduler holds it, or can never start it as submitted)
+  is named in the status of the campaign and of its batches, with the scheduler's reason or the site's comment and what
+  the user can do: the words of the session's block ([[notices]] `_never_starts_notice`).
 - **A refusal beside another block** (`_was_refused`) says only that the queue takes no more at once. One more is asked for
   after `FULL_S` (10 min), or as soon as none is left; `status` says so meanwhile.
 - **A resume starts the count again**: the campaign's `blocks_before` is how many it had by then.
@@ -112,7 +108,8 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   answers its ticket; one that never had it runs the stand-in, and its rows go back to the backlog.
 - **`end`** cancels every block by its job id. A block whose submit was never answered is looked for by its name; the
   next reading finds it, or proves that it never was and frees its place ([[sched_channel]] "A job's submit"). A
-  cancel the scheduler refused, or could not be reached for, is never said to have gone (`went`), so a teardown does not go on over it.
+  cancel the scheduler refused, or could not be reached for, is never said to have gone (`went`), so a teardown does not
+  go on over it. One that no answer came back for may have run ("maybe"). `ended_words` says which it was.
   What the reading after the cancel says of a block stands. Every `ABORT_READ_S` it also asks, by their names, for the
   blocks the record calls refused or ended while one could still run: by name, since an old id may be another job's.
 - **`listing`** brings the rows up to date and is quiet only with nothing reserved or unanswered, and, in an abort, once
@@ -125,22 +122,19 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 
 ### The environment of its rows
 
-A block's job first runs what an endpoint's block runs first (`facility_ssh(app).block_setup`): the endpoint's own
-`worker_init`, else the profile's `env_setup`, without hpc-bridge's own line, which only activates the endpoint's venv. So
-rows have the modules, the conda environment and the variables they have in [[parsl_pool]]. [[node_job]] says how it runs.
-A campaign's `env` ([[envs]]) comes after it.
+A block's job first runs the facility's site setup from the current registry entry (`facility_ssh(app).block_setup`), without hpc-bridge's own line, which only activates the endpoint's venv. [[node_job]] says how it runs. A campaign's `env` ([[envs]]) comes after it.
 
 ### The sign-in
 
 The exchange needs the user's sign-in. When it refuses (`signed_out`), no chunk and no block goes out, `status` says how
 to sign in, and what runs on the blocks finishes there and is read from its files.
 
-> [!warning] What it does not take over from parsl_pool
-> - `nodes` above 1 is refused: a block is one node. Ask for more blocks.
+> [!warning] `nodes` above 1 is refused
+> A block is one node. Ask for more blocks.
 
 ## What it doesn't do
 - Settle, pause, close or chunk anything: [[work_queue]] does, and this module never imports it.
 - Run on a facility's multi-user endpoint: [[mep_pool]].
 
 ## See also
-[[pool_backend]] · [[node_job]] · [[counterpart]] · [[work_queue]] · [[parsl_pool]] · [[pool_terms]] · [[backends]] · [[row_engine]] · [[governance]] · [[stewards]]
+[[pool_backend]] · [[node_job]] · [[counterpart]] · [[work_queue]] · [[pool_terms]] · [[backends]] · [[row_engine]] · [[governance]] · [[stewards]]

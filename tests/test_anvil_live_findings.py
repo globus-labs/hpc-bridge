@@ -15,10 +15,23 @@ its fix. The node side (the generated bash, run for real): tests/test_anvil_live
 from __future__ import annotations
 
 import json
-import os
+
+import pytest
 
 from hpc_bridge import row_engine, server
+from tests.support.node_block import (  # noqa: F401 - the fixture
+    asks,
+    came_up,
+    ended,
+    later,
+    node_jobs,
+    on_node,
+    submitted,
+    yes,
+)
 from tests.test_batch_sizing import _app_with, _canary, _measure, _report, _run, _sized_app, _yes
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 # =====================================================================================================================
 # F1 — over its cores, on evidence
@@ -137,32 +150,32 @@ async def test_g1_run_shell_carries_it_when_it_is_the_first_to_report_it(tmp_pat
 # G2 — a size-first batch resumed after a restart asks for its own block
 # =====================================================================================================================
 
-async def test_g2_a_size_first_batch_resumed_after_a_restart_asks_for_its_derived_block():
+async def _block_ended(tmp_path):
+    """A size-first batch (2 CPUs and 1.5 GB a row, 4 at once: a 9-CPU block), its block ended at its walltime before
+    any row went out: its world and its id."""
     from hpc_bridge import work_queue
-    from hpc_bridge.ledger import Ledger, Owner
-    from hpc_bridge.resources import CORES, MEM
-    from tests.test_batch_phase1 import _owner
 
-    canary = _canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192))
-    app = _sized_app(canary)
-    out = await _yes(app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
-    assert out.batch_id and app.built[-1][CORES] == 9, app.built
-    work_queue.pause(app, out.batch_id, "the block ended (its walltime)")   # its first rows settle as the block ends
-    await work_queue.tick(app, out.batch_id)
-    assert not app.ledger.counts(out.batch_id).get("in_flight"), app.ledger.counts(out.batch_id)
-    app.ledger.close()                                            # the server is killed; a new one starts, no block
-    app2 = _sized_app(canary)
-    app2.batch_owner = _owner(pid=os.getpid() + 100_000, host=Owner.here().host)
-    app2.ledger = Ledger.open()
-    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
-    app2.ledger.lease_stale_s = 0.0
-    asked = await server._run_batch(app2, batch_id=out.batch_id)
+    w = on_node(_sized_app(), tmp_path)
+    out = await _yes(w.app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
+    assert out.batch_id and "--cpus-per-task=9" in asks(w), (out.phase, out.notice)
+    assert (await came_up(w, await yes(w))).status == "up"
+    await ended(w, "TIMEOUT")
+    work_queue.pause(w.app, out.batch_id, "the block ended (its walltime)")
+    await work_queue.tick(w.app, out.batch_id)
+    assert not w.app.ledger.counts(out.batch_id).get("in_flight"), w.app.ledger.counts(out.batch_id)
+    return w, out.batch_id
+
+
+async def test_g2_a_size_first_batch_resumed_after_a_restart_asks_for_its_derived_block(tmp_path):
+    w, bid = await _block_ended(tmp_path)
+    w = later(w, _sized_app())                                    # the server is killed; a new one starts, no block
+    asked = await server._run_batch(w.app, batch_id=bid)
     assert asked.block is not None and asked.block.cores_per_node == 9, (asked.phase, asked.block, asked.notice)
     assert asked.block.derived_from and "4 rows at once" in asked.block.derived_from, asked.block
-    # nothing billed started before the yes (the restarted server's read of the scheduler is a free login runner)
-    assert [u for u in app2.built if u.get("compute")] == []
-    res = await server._run_batch(app2, batch_id=out.batch_id, confirm_spend=True)
-    assert app2.built and app2.built[-1][CORES] == 9 and app2.built[-1][MEM] >= 6, app2.built
+    assert len(submitted(w)) == 1                                 # nothing billed started before the yes
+    res = await server._run_batch(w.app, batch_id=bid, confirm_spend=True)
+    [mem] = [line.removeprefix("--mem=") for line in asks(w) if line.startswith("--mem=")]
+    assert len(submitted(w)) == 2 and "--cpus-per-task=9" in asks(w) and mem == "7G", asks(w)
     assert res.block is not None and res.block.derived_from, (res.phase, res.block, res.notice)
     assert res.phase in ("admitting", "waiting"), (res.phase, res.notice)
 
@@ -213,7 +226,8 @@ async def test_g4_every_tools_memory_gb_takes_a_fraction(tmp_path):
         prop = schemas[tool]["properties"]["memory_gb"]
         types = {x.get("type") for x in prop.get("anyOf", [prop])}
         assert "number" in types and "integer" not in types, (tool, prop)
-    st = await server._ensure_endpoint_up(_app(), "compute", cores=2, memory_gb=1.5)
+    w = on_node(_app(), tmp_path / "block")
+    st = await server._ensure_endpoint_up(w.app, "compute", cores=2, memory_gb=1.5)
     assert st.status == "needs_confirmation" and st.block.memory_gb == 1.5, (st.status, st.notice)
     jobs_app = _jobs_app(tmp_path, FakeSched(tmp_path / "sched", user="u"), partitions=[SLICED])
     job = await _submit(jobs_app, partition="shared", cores=2, memory_gb=1.5)
@@ -233,31 +247,30 @@ def test_g4_the_request_takes_a_fraction_and_refuses_what_is_no_amount():
     assert resources.requested(cores=1.5)[1] is not None                     # cores stay whole
 
 
-async def test_g4_a_block_of_one_and_a_half_gb_is_asked_of_slurm_in_megabytes():
-    from hpc_bridge.resources import MEM
+async def test_g4_a_block_of_one_and_a_half_gb_is_asked_of_slurm_in_megabytes(tmp_path):
     from tests.test_resource_requests import _app
 
-    app = _app()
-    asked = await server._ensure_endpoint_up(app, "compute", cores=2, memory_gb=1.5)
+    w = on_node(_app(), tmp_path / "a")
+    asked = await server._ensure_endpoint_up(w.app, "compute", cores=2, memory_gb=1.5)
     assert asked.status == "needs_confirmation" and "2 cores, 1.5 GB" in (asked.notice or ""), asked.notice
-    st = await server._ensure_endpoint_up(app, "compute", cores=2, memory_gb=1.5, confirm_spend=True)
+    st = await yes(w, cores=2, memory_gb=1.5)
     assert st.status in ("up", "provisioning"), (st.status, st.notice)
     assert st.block is not None and st.block.memory_gb == 1.5, st.block
-    sent = app.built[-1]
-    assert MEM not in sent and "#SBATCH --mem=1536M" in (sent.get("scheduler_options") or ""), sent
-    app2 = _app()
-    await server._ensure_endpoint_up(app2, "compute", cores=2, memory_gb=2, confirm_spend=True)
-    assert app2.built[-1][MEM] == 2                                          # a whole GB: parsl's own key, as before
+    assert {"--cpus-per-task=2", "--mem=1536M"} <= set(asks(w)), asks(w)
+    w2 = on_node(_app(), tmp_path / "b")
+    await yes(w2, cores=2, memory_gb=2)
+    assert "--mem=2G" in asks(w2), asks(w2)                                  # a whole GB is asked in GB
 
 
 def test_g4_pbs_and_a_facility_template_get_what_they_take():
     from hpc_bridge import resources
     from hpc_bridge.models import PartitionShape
+    from tests.test_resource_templates import _asks, _pbs
 
     shape = PartitionShape(name="shared", kind="per_core", cores=128, memory_gb=256.0)
     uec = {resources.CORES: 2, resources.MEM: 1.5, resources.WHOLE: False, "compute": True}
-    pbs = resources.pbs_wire(uec, resources.effective(uec, shape, channel="ssh", scheduler="pbs"), shape)
-    assert "mem=1536mb" in pbs["select_options"], pbs
+    pbs = _asks(_pbs(partition="shared", partitions=(shape,)), **uec)
+    assert "#PBS -l select=1:ncpus=2:mem=1536mb" in pbs, pbs
     mep = resources.effective(uec, shape, channel="mep", takes=True)
     assert mep.memory_gb == 2.0 and mep.send_mem == 2, mep            # a template's GB key: whole, rounded UP
 

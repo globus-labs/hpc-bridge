@@ -485,6 +485,28 @@ def test_a_block_no_reading_ever_read_keeps_its_worst_case_past_the_close(tmp_pa
     assert (s.spent, s.worst) == (pytest.approx(5.2), pytest.approx(4.2))
 
 
+@pytest.mark.parametrize("ran", [2.0, 0.0])
+def test_a_block_last_read_in_the_queue_keeps_its_worst_case_until_it_is_listed(tmp_path, ran):
+    """Its campaign was closed and its job cancelled, and the last reading had found it waiting: it may have started
+    since. The campaign says up to its worst case, never 0, until the accounting lists what it ran — or that it never
+    did."""
+    led = Ledger.open(tmp_path)
+    cid, _res, env = _campaign(led)
+    jid = _block(led, cid, native_id="77")
+    governance.record_reading(led, led.job(jid), meter.Reading(0.0, 4.2, "PENDING", "sacct", counts={"PENDING": 1}),
+                              time.time() - 60)
+    governance._end_unlisted(led, [led.job(jid)], set())
+    led.update_envelope(env, state="draining")
+    _closed(led, cid)
+    s = governance.campaign_spend(led, led.campaign(cid))
+    assert (s.spent, s.worst, s.held, led.envelope_held(env)) == (pytest.approx(4.2),) * 4, s
+    _read(led, jid, charged=ran, state="COMPLETED" if ran else "CANCELLED")
+    governance.close_settled(led, {env}, time.time())
+    s = governance.campaign_spend(led, led.campaign(cid))
+    assert (s.spent, s.worst, s.held) == (pytest.approx(ran), 0.0, pytest.approx(ran)), s
+    assert led.envelope(env)["state"] == "closed" and led.envelope_held(env) == pytest.approx(ran)
+
+
 def test_the_envelope_waits_for_a_block_that_can_still_bill(tmp_path):
     led = Ledger.open(tmp_path)
     cid, _res, env = _campaign(led)

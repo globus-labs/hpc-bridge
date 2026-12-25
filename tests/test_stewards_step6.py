@@ -194,8 +194,8 @@ async def test_the_rotation_loop_starts_with_a_mailbox_and_ends_with_nothing_ope
 
 
 async def test_a_blocks_or_campaigns_row_starts_the_rotation_loop_too(ssh, monkeypatch):
-    """An SSH block or campaign placed after the bind's look (which found nothing open and ended) restarts the loop:
-    its row (keep_box, which use_block calls under app.lock: a task scheduled, never awaited)."""
+    """A block or campaign placed after the bind's look (which found nothing open and ended) restarts the loop:
+    its row (keep_box, called under app.lock: a task scheduled, never awaited)."""
     ssh.app.batch_autoloop = True
     looks: list[str] = []
 

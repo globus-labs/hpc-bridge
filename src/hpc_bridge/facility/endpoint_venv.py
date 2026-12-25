@@ -213,9 +213,6 @@ _LINE_RE = re.compile(
     + re.escape(_LINE_TAIL) + r"\Z",
     re.S,
 )
-# The one line the worker's check prints (also what the pilot probe quotes from a block's stderr).
-WORKER_SAID = re.compile(r"^hpc-bridge: endpoint venv (?P<venv>\S+) \(built on (?P<built>[^)]*)\) does not run on "
-                         r"(?P<host>\S+) \((?P<arch>[^)]*)\)$")
 
 
 def short_env_setup(base: str = "{venv}", *, python: str | None = None, gce: str | None = None,
@@ -315,7 +312,7 @@ def site_setup(env_setup: str | None) -> str:
     """What of `env_setup` a job that runs no endpoint worker runs first: all of a hand-written one, and of one that
     ends in hpc-bridge's line (this version's or an earlier one's) what comes before it (a site's `module load …; `).
     The line itself activates the endpoint's venv, which such a job has no use for; its `unset PYTHONHOME` stays in its
-    place, so a command sees what it would on the endpoint's own block. "" where nothing is left."""
+    place, so a command there sees what one on the login node does. "" where nothing is left."""
     text = migrate_env_setup(env_setup or "")
     m = _LINE_RE.fullmatch(text)
     before = text if m is None else m.group("prefix")

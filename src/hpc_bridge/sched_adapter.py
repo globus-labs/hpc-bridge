@@ -12,7 +12,7 @@ A leaf: it imports nothing of hpc_bridge at import time (the meter's command and
 strict leaves (`uep_template`, `resources`) can read it too.
 
 Not here: `counterpart.py`'s own scancel / qdel — it is uploaded to the nodes and runs where hpc_bridge cannot be
-imported — and the scheduler-specific UEP templates (`facility.remote`), which hold Parsl's provider configuration.
+imported.
 """
 from __future__ import annotations
 
@@ -69,6 +69,10 @@ class SchedulerAdapter(Protocol):
     def accounting_misses_queued(self) -> bool:
         """Whether its accounting read misses jobs only its queue lists (sacct has no row for an array's pending tasks:
         squeue fills them in); PBS's qstat lists both."""
+        ...
+    @property
+    def may_keep_no_history(self) -> bool:
+        """Whether its accounting may know nothing of an ended job: a PBS server's job history is the site's choice."""
         ...
     @property
     def arrays_must_rerun(self) -> bool:
@@ -135,6 +139,15 @@ class SchedulerAdapter(Protocol):
     def user_jobs_listing(self) -> str:
         """The user's own listing, as the user would type it in their terminal (`squeue -u $USER`)."""
         ...
+    @property
+    def comments_on_a_wait(self) -> bool:
+        """Why a job waits is the site's own free text (PBS's `comment`), not one of the scheduler's words for it
+        (Slurm's Reason): quoted, and never acted on."""
+        ...
+
+    def job_details(self, job: str) -> str:
+        """The user's own full read of one job, as the user would type it."""
+        ...
 
     def meter_cmd(self, since: float, now: float) -> str:
         """The meter's accounting read: sacct from `since` (epoch seconds; `now` bounds its window), or qstat's
@@ -147,11 +160,6 @@ class SchedulerAdapter(Protocol):
 
     def list_ids(self, user: str) -> str:
         """The command that lists the user's job ids, one a line (`user`: a shell word, quoted as the caller needs)."""
-        ...
-
-    def pick_waiting(self, marker: str) -> str:
-        """The shell filter that picks, from a release's own listing (`scheduler_ops._release_cmd`'s query), the ids of
-        the jobs that carry `marker` (a quoted shell word) and had not started."""
         ...
 
     def job_name_directive(self, name: str) -> str:
@@ -175,6 +183,7 @@ class SlurmAdapter:
     pool_overrun_blocks: int = 1
     states_billing: bool = True
     accounting_misses_queued: bool = True
+    may_keep_no_history: bool = False
     arrays_must_rerun: bool = False
     has_select: bool = False
     bare_walltime_is_seconds: bool = False
@@ -189,6 +198,7 @@ class SlurmAdapter:
     route_gpus_per_node: bool = True
     job_id_env: str = "${SLURM_JOB_ID:-}"
     user_jobs_listing: str = "squeue -u $USER"
+    comments_on_a_wait: bool = False
 
     @property
     def meter_mark(self) -> str:
@@ -206,11 +216,11 @@ class SlurmAdapter:
 
         return meter.parse_slurm(raw)
 
+    def job_details(self, job: str) -> str:
+        return f"scontrol show job {job}"
+
     def list_ids(self, user: str) -> str:
         return f"squeue -h -u {user} -o %i"
-
-    def pick_waiting(self, marker: str) -> str:
-        return f"awk -v m={marker} 'index($0,m) && $2==\"PENDING\"{{print $1}}'"
 
     def job_name_directive(self, name: str) -> str:
         return f"#SBATCH --job-name={name}"
@@ -231,6 +241,7 @@ class PbsAdapter:
     pool_overrun_blocks: int = 2
     states_billing: bool = False
     accounting_misses_queued: bool = False
+    may_keep_no_history: bool = True
     arrays_must_rerun: bool = True
     has_select: bool = True
     bare_walltime_is_seconds: bool = True
@@ -245,6 +256,7 @@ class PbsAdapter:
     route_gpus_per_node: bool = False
     job_id_env: str = "${PBS_JOBID:-}"
     user_jobs_listing: str = "qstat -u $USER"
+    comments_on_a_wait: bool = True
 
     @property
     def meter_mark(self) -> str:
@@ -262,15 +274,11 @@ class PbsAdapter:
 
         return meter.parse_pbs(raw)
 
+    def job_details(self, job: str) -> str:
+        return f"qstat -f {job}"
+
     def list_ids(self, user: str) -> str:
         return f"qselect -u {user}"
-
-    def pick_waiting(self, marker: str) -> str:
-        # A record is a whole job, so each attribute is matched from its line's start (`\n *`): a comment or a variable
-        # may hold the same words. The gsub joins the lines qstat -f broke. A job with a start time has started,
-        # whatever its state is now (held or queued again).
-        return (f"awk -v m={marker} 'BEGIN{{RS=\"Job Id: \"}} {{gsub(/\\n\\t/,\"\")}} index($0,m) "
-                "&& /\\n *job_state = [QHW]/ && !/\\n *stime = /{print $1}'")
 
     def job_name_directive(self, name: str) -> str:
         return f"#PBS -N {name}"

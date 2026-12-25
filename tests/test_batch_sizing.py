@@ -56,6 +56,7 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _shape_runtime
 from tests.fakes import FakeFacility
+from tests.support.node_block import asks, came_up, node_jobs, on_node, submitted, yes  # noqa: F401 - the fixture
 from tests.support.runners import _Res
 from tests.test_batch_phase1 import _BatchRunner, _owner, _row_of
 
@@ -110,7 +111,8 @@ def _app_with(measure=None, *, mep: bool = False, workers: int = 5, runner=None)
 
 
 def _sized_app(canary=None):
-    """hpc-bridge's own SSH template on a per-core partition (Anvil's `shared`: 128 cores, 251.4 GB), no block yet."""
+    """A personal route on a per-core partition (Anvil's `shared`: 128 cores, 251.4 GB), no block yet. Its block is a node
+    job: `on_node` gives it the scheduler and the node (with `node_jobs`)."""
     from tests.test_resource_requests import _app
     from tests.test_spend_terms import _runners
 
@@ -223,15 +225,17 @@ def test_derive_block_bigger_than_a_node_is_refused_with_the_numbers():
     assert "campaign" in text                                          # several nodes: phase 3's pools
 
 
-async def test_size_first_without_a_concurrency_asks_for_it():
-    app = _sized_app()
-    out = await _run(app, cores=2, memory_gb=1.0)
+async def test_size_first_without_a_concurrency_asks_for_it(tmp_path):
+    w = on_node(_sized_app(), tmp_path)
+    out = await _run(w.app, cores=2, memory_gb=1.0)
     assert out.phase == "needs_sizing" and "concurrency" in out.sizing.missing, out
-    assert app.built == []
+    assert submitted(w) == []
 
 
-async def test_size_first_answers_the_spend_question_with_the_derived_block():
-    app = _sized_app()
+@pytest.mark.usefixtures("node_jobs")
+async def test_size_first_answers_the_spend_question_with_the_derived_block(tmp_path):
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     out = await _run(app, n=10, cores=2, memory_gb=1.5, concurrency=4)
     assert out.phase == "needs_confirmation", out
     b = out.block
@@ -240,25 +244,30 @@ async def test_size_first_answers_the_spend_question_with_the_derived_block():
     assert b.derived_from and "4" in b.derived_from and "2 CPU" in b.derived_from
     assert (out.sizing.concurrency, out.sizing.cores, out.sizing.derived) == (4, 2, True)
     assert "4 rows at once" in out.notice
-    assert app.built == [] and (app.ledger is None or not app.ledger.batches())      # nothing started or recorded
+    assert submitted(w) == [] and (app.ledger is None or not app.ledger.batches())      # nothing started or recorded
 
 
-async def test_size_first_yes_starts_exactly_the_derived_block_and_no_row_value_enters_the_config():
-    from hpc_bridge.resources import CORES, MEM
+@pytest.mark.usefixtures("node_jobs")
+async def test_size_first_yes_starts_exactly_the_derived_block_and_no_row_value_enters_the_config(tmp_path):
+    from hpc_bridge.resources import WORKERS
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
-    out = await _yes(app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
+    w = on_node(_sized_app(), tmp_path)
+    out = await _yes(w.app, n=10, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
     assert out.phase in ("admitting", "waiting"), out
-    sent = app.built[-1]
-    assert sent[CORES] == 9 and sent[MEM] >= 6 and sent.get("max_workers_per_node") == 5
-    for uec in app.built:
-        assert not {"cores", "memory_gb", "gpus", "concurrency", "pin", "pilot"} & set(uec), uec
+    asked = asks(w)
+    assert len(submitted(w)) == 1 and {"--nodes=1", "--cpus-per-task=9"} <= set(asked), asked
+    assert "--exclusive" not in asked, asked
+    [mem] = [line.removeprefix("--mem=") for line in asked if line.startswith("--mem=")]
+    assert mem.endswith("G") and int(mem[:-1]) >= 6, mem
+    uec = w.app.shapes["compute"].user_endpoint_config
+    assert uec[WORKERS] == 5 and not {"cores", "memory_gb", "gpus", "concurrency", "pin", "pilot"} & set(uec), uec
 
 
-async def test_size_first_on_a_whole_node_partition_states_the_whole_node():
+@pytest.mark.usefixtures("node_jobs")
+async def test_size_first_on_a_whole_node_partition_states_the_whole_node(tmp_path):
     """A partition that hands out only whole nodes cannot be sliced to the rows: the terms say the whole node (its cost)
     and how many rows it would fit, beside the concurrency asked."""
-    app = _sized_app()
+    app = on_node(_sized_app(), tmp_path).app
     app.compute_choice["partition"] = "wholenode"
     out = await _run(app, n=1, cores=4, memory_gb=2.0, concurrency=2)
     assert out.phase == "needs_confirmation" and out.block.whole_node is True, out
@@ -266,18 +275,25 @@ async def test_size_first_on_a_whole_node_partition_states_the_whole_node():
     assert "whole node" in out.notice and "31" in out.notice         # ⌊(128 − 1) ÷ 4⌋ rows would fit the node
 
 
-async def test_a_second_batch_that_fits_the_derived_block_rides_it_and_one_that_cannot_is_refused():
+@pytest.mark.slow
+@pytest.mark.usefixtures("node_jobs")
+async def test_a_second_batch_that_fits_the_derived_block_rides_it_and_one_that_cannot_is_refused(tmp_path, monkeypatch):
     """On an approved block a sized batch is checked against what the block MEASURED: one whose rows fit rides it
     (no new block, no new yes); one whose row cannot fit is refused with the numbers and the block it would need."""
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     first = await _yes(app, cores=2, memory_gb=1.5, concurrency=4)   # quoted, then the yes (Anvil review r2)
     assert first.batch_id
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "9")                     # what its node measures: the slice it got
+    st = await came_up(w, await yes(w))
+    assert st.status == "up" and st.measured.cpus <= 9, (st.status, st.measured)
     same = await _run(app, cores=1, memory_gb=1.0, concurrency=4)
     assert same.phase in ("admitting", "waiting") and same.batch_id, same
     assert app.ledger.batch(same.batch_id)["uec_hash"] == app.ledger.batch(first.batch_id)["uec_hash"]
     bigger = await _run(app, cores=16, memory_gb=4.0, concurrency=4)
-    assert bigger.phase == "refused" and "16" in bigger.reason and "9" in bigger.reason, bigger
+    assert bigger.phase == "refused" and "16" in bigger.reason and str(st.measured.cpus) in bigger.reason, bigger
     assert "65" in bigger.notice                                      # 4 × 16 + 1: the block that batch would need
+    assert len(submitted(w)) == 1
 
 
 # ---- measuring the block from inside ----------------------------------------------------------------------------------
@@ -704,8 +720,9 @@ def test_a_slot_keeps_smt_siblings_together_and_a_one_cpu_row_takes_one_thread(t
 
 # ---- run_batch: default, ask, validate, pilot ------------------------------------------------------------------------
 
-async def test_no_sizing_and_no_block_answers_needs_sizing_with_the_facts():
-    app = _sized_app()
+async def test_no_sizing_and_no_block_answers_needs_sizing_with_the_facts(tmp_path):
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     out = await _run(app, n=40)
     assert out.phase == "needs_sizing", out
     f = out.facts
@@ -716,7 +733,7 @@ async def test_no_sizing_and_no_block_answers_needs_sizing_with_the_facts():
     assert (one.concurrency, eight.concurrency) == (32, 15)
     assert {"cores", "concurrency"} <= set(out.sizing.missing)
     assert "pilot" in out.notice
-    assert app.built == [] and (app.ledger is None or not app.ledger.batches())
+    assert submitted(w) == [] and (app.ledger is None or not app.ledger.batches())
 
 
 async def test_no_sizing_on_an_approved_cpu_block_defaults_to_one_cpu_per_row_and_says_so():
@@ -826,11 +843,12 @@ def test_the_pilot_proposal():
     assert sizing.pilot_proposal([{"cpu_s": 99.0, "wall_s": 1.0, "peak_rss_kb": 1}], m).cores == 8
 
 
-async def test_a_pilot_with_no_block_asks_for_the_pilots_block_first():
-    app = _sized_app()
-    out = await _run(app, pilot=1)
+@pytest.mark.usefixtures("node_jobs")
+async def test_a_pilot_with_no_block_asks_for_the_pilots_block_first(tmp_path):
+    w = on_node(_sized_app(), tmp_path)
+    out = await _run(w.app, pilot=1)
     assert out.phase == "needs_confirmation" and "pilot" in out.notice and out.block is not None, out
-    assert app.built == []
+    assert submitted(w) == []
 
 
 async def test_a_multi_node_block_is_refused_pointing_to_campaign_pools():
@@ -952,19 +970,6 @@ def test_the_width_cap_bounds_one_node_and_the_derived_block():
     assert "32" in str(e.value)
 
 
-def test_a_whole_node_of_unknown_cores_runs_up_to_the_worker_ceiling():
-    """Ruling 2: our template renders a high ceiling there; parsl caps the pool at the node's CPUs, and the idle workers'
-    memory is measured and taken off what rows may use."""
-    from hpc_bridge import sizing
-    from tests.test_resource_requests import _app
-
-    real = _app(partitions=()).facility._real
-    sent = real.dispatch_uec({"compute": True, "partition": "shared", "max_workers_per_node": 2, "nodes_per_block": 1})
-    assert sent["max_workers_per_node"] == sizing.WORKER_CEILING
-    derived = real.dispatch_uec({"compute": True, "partition": "shared", "cores_per_node": 9, "hpcb_workers": 5})
-    assert derived["max_workers_per_node"] == 5 and "hpcb_workers" not in derived
-
-
 @pytest.mark.parametrize(("uec", "cores", "workers"), [
     ({"hpcb_workers": 5}, 9, 5), ({"max_workers_per_node": 2}, 16, 16), ({"max_workers_per_node": 2}, None, 1024),
     ({"hpcb_workers": True}, 16, 16), ({"hpcb_workers": 0}, None, 1024)])
@@ -1006,18 +1011,6 @@ async def test_admissions_carry_each_rows_size_in_the_journal(tmp_path, monkeypa
 
 
 # ---- the block: workers follow it, row values never reach its config --------------------------------------------------
-
-def test_our_ssh_template_runs_as_many_workers_as_the_block_has_cores():
-    from hpc_bridge.resources import CORES
-    from tests.test_resource_requests import _app
-
-    real = _app().facility._real
-    uec = {"compute": True, "partition": "shared", CORES: 16, "max_workers_per_node": 2, "nodes_per_block": 1}
-    assert real.dispatch_uec(uec)["max_workers_per_node"] == 16
-    whole = {"compute": True, "partition": "wholenode", "exclusive": True, "max_workers_per_node": 2,
-             "nodes_per_block": 1}
-    assert real.dispatch_uec(whole)["max_workers_per_node"] == 128             # the partition's node
-
 
 async def test_row_values_never_enter_the_user_endpoint_config():
     app, rt, _runner = _app_with(_measure(cpus=8, cpu_ids=tuple(range(8)), workers=9))

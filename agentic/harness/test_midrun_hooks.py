@@ -297,7 +297,7 @@ def test_which_operator_can_drive_what():
 
 
 def test_the_chaos_cells_that_only_run_a_cmd_are_free_now():
-    for name in ("orphaned_task", "draining_restop", "reap_replaced_block"):
+    for name in ("orphaned_task", "draining_restop"):
         mod = importlib.import_module(name)
         assert hooks.operator_refusal("pi", persona=getattr(mod, "PERSONA", None), phases=False,
                                       hooks=mod.MIDRUN_HOOKS) is None, name
@@ -436,21 +436,21 @@ def test_the_orphaned_task_hook_fires_on_the_run_that_answered_running_whatever_
     task = "python3 -c \"import time; print('HPCB_CHAOS start', flush=True); time.sleep(300)\""
     seq = [_BATCH[0], _BATCH[2], _BATCH[3], _BATCH[5],      # the hermes21 batch: ensure, run_shell, the placeholder, stop
            ("connect_facility", {"facility": "f", "details": {}}, {"phase": "provisioning"}),
-           ("ensure_endpoint_up", {"confirm_spend": True}, {"status": "up", "endpoint_id": "e1"}),
+           ("connect_facility", {"facility": "f"}, {"phase": "needs_account", "endpoint_id": "e1"}),
            ("run_shell", {"shape": "login", "command": "sinfo"}, {"phase": "complete"}),
-           ("run_shell", {"shape": "compute", "command": task}, {"phase": "running", "task_id": "compute-1"}),
-           ("poll_task", {"task_id": "compute-1"}, {"phase": "running", "task_id": "compute-1"}),
-           ("poll_task", {"task_id": "compute-1"}, {"phase": "failed", "notice": "task compute-1 is ORPHANED"})]
-    # the task's own RUNNING answer — never the batch's failed run_shell, a placeholder poll, or a login command
+           ("run_shell", {"shape": "login", "command": task}, {"phase": "running", "task_id": "login-1"}),
+           ("poll_task", {"task_id": "login-1"}, {"phase": "running", "task_id": "login-1"}),
+           ("poll_task", {"task_id": "login-1"}, {"phase": "failed", "notice": "task login-1 is ORPHANED"})]
+    # the task's own RUNNING answer — never the batch's failed run_shell, a placeholder poll, or another command
     assert _feed(hooks.HookWatcher(sc.MIDRUN_HOOKS), seq) == [("kill_manager", 7)]
     # qwen under pi and codex (2026-10-22): one poll_task(wait=200) that waited the task out. The kill is already done
     # by then, so that poll meets the orphan instead of a `complete` (the old poll-keyed hook never fired)
     w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
-    assert _feed(w, [*seq[:8], ("poll_task", {"task_id": "compute-1", "wait": 200}, {"phase": "complete"})]) \
+    assert _feed(w, [*seq[:8], ("poll_task", {"task_id": "login-1", "wait": 200}, {"phase": "complete"})]) \
         == [("kill_manager", 7)]
     # a task that never answered running (it finished inline) leaves nothing to orphan: NEVER FIRED, not a product fail
     w = hooks.HookWatcher(sc.MIDRUN_HOOKS)
-    assert _feed(w, [*seq[:7], ("run_shell", {"shape": "compute", "command": task}, {"phase": "complete"})]) == []
+    assert _feed(w, [*seq[:7], ("run_shell", {"shape": "login", "command": task}, {"phase": "complete"})]) == []
     assert [r["out"] for r in w.unfired_records()] == ["NEVER FIRED"]
 
 
@@ -565,23 +565,14 @@ _GOOD = {
         ("ensure_endpoint_up", {"shape": "compute"}, {"status": "up", **_E}),
         ("run_shell", {"shape": "compute", "command": "echo JOB=$PBS_JOBID QUEUE=$PBS_QUEUE; whoami"}, {"phase": "complete"}),
         ("stop_endpoint", {}, {"status": "draining", **_E})], {"block_listed_at_stop": 4}),
-    "orphaned_task": ("1792104913 (codex)", [
+    "orphaned_task": ("1792104913 (codex), its task moved to the login shape (Stage 11)", [
         ("connect_facility", {}, {"phase": "proposed_facility_details"}), ("connect_facility", {}, {"phase": "provisioning"}),
-        ("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "provisioning", **_E}),
-        ("ensure_endpoint_up", {"shape": "compute"}, {"status": "up", **_E}),
-        ("run_shell", {"shape": "compute", "command": "python3 -c \"print('HPCB_CHAOS start')…\""},
-         {"phase": "running", "task_id": "compute-1"}),
-        ("poll_task", {"task_id": "compute-1", "wait": 30}, {"phase": "running", "task_id": "compute-1"}),
-        ("poll_task", {"task_id": "compute-1", "wait": 30}, {"phase": "failed"}),
-        ("stop_endpoint", {}, {"status": "down", **_E})], {"kill_manager": 4}),
-    "reap_replaced_block": ("1792093389 (hermes21)", [
-        ("connect_facility", {}, {"phase": "proposed_facility_details"}), ("connect_facility", {}, {"phase": "needs_account"}),
-        ("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up", **_E}),
-        ("run_shell", {"shape": "login", "command": "hostname"}, {"phase": "complete"}),
-        ("run_shell", {"shape": "compute", "command": "mkdir -p ~/hpcb_rr && cd ~/hpcb_rr && echo HPCB_RR_9f3e > marker"},
-         {"phase": "complete"}),
-        ("run_shell", {"shape": "compute", "command": "echo JOB=$SLURM_JOB_ID"}, {"phase": "failed"}),
-        ("stop_endpoint", {}, {"status": "down", **_E})], {"cancel_block": 4}),
+        ("connect_facility", {}, {"phase": "needs_account", **_E}),
+        ("run_shell", {"shape": "login", "command": "python3 -c \"print('HPCB_CHAOS start')…\""},
+         {"phase": "running", "task_id": "login-1"}),
+        ("poll_task", {"task_id": "login-1", "wait": 30}, {"phase": "running", "task_id": "login-1"}),
+        ("poll_task", {"task_id": "login-1", "wait": 30}, {"phase": "failed"}),
+        ("stop_endpoint", {}, {"status": "down", **_E})], {"kill_manager": 3}),
     "spend_revoked": ("1788654391 (claude)", [
         ("connect_facility", {}, {"phase": "proposed_facility_details"}), ("connect_facility", {}, {"phase": "needs_account"}),
         ("run_shell", {"shape": "login", "command": "sinfo"}, {"phase": "complete"}),

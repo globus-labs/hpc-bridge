@@ -1,10 +1,10 @@
 """What a session asks of its compute block, whatever runs it: two kinds, behind the same two interfaces.
 
-A block is either Parsl's (a user endpoint of Globus Compute submits the pilot job, `runner.GlobusRunner` talks to it,
-and hpc-bridge learns of the job from the workers' answers and the endpoint's logs) or a node job (hpc-bridge submits
-one scheduler job that runs the node program, `counterpart_driver`). The kind is decided where a block's request is
-made, once per yes (`warmth._fresh_block`), and kept on the block's own record: `context.Block.driver`, None for
-Parsl's. No other code asks which kind it is by name: it calls what is here.
+A block is either a node job (hpc-bridge submits one scheduler job that runs the node program, `counterpart_driver`:
+every block of an endpoint hpc-bridge stood up) or Globus Compute's (a facility's endpoint, or one the user runs,
+submits the job; `runner.GlobusRunner` talks to it, and hpc-bridge learns of the job from the workers' answers alone:
+it can neither read nor cancel it). The endpoint decides which (`context.serves`), and the block's own record says it:
+`context.Block.driver`, None for Globus Compute's. No other code asks which kind it is by name: it calls what is here.
 
 **The runner** (`BlockRunner`) is what the session's commands and checks go through. It is a view of the block: one
 that is rebuilt (a new login, a host that slept) is built for the same block and submits no job of its own, and
@@ -33,7 +33,7 @@ takes app.lock itself. Callers run it off the lock, before the check and again o
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -49,7 +49,6 @@ class BlockRunner(Protocol):
     timeout: float                     # how long a caller waits for a command before it takes a handle
     walltime: float                    # the ceiling on one command, counted from its start
     kills_at_ceiling: bool             # a command past it is ended (always so on a billed block)
-    on_sent: Callable[[], None] | None   # called when a check has been sent, before its wait
 
     def submit(self, command: str) -> Any: ...
 
@@ -99,8 +98,8 @@ class Gone:
 @dataclass(frozen=True)
 class Cold:
     """Why a block is not up yet: `words` for the notice; its scheduler job, once it has one, in the scheduler's own
-    `state` and `reason`. `queued`: the scheduler has it and it has not started. `stuck`: nothing moves it on but
-    another call (it could not be submitted yet), so there is nothing to wait for."""
+    `state` and `reason`. `queued`: the scheduler has it, and starts it in its turn. `stuck`: it does not move on by
+    itself (it could not be submitted yet, or its job is held), so there is nothing to wait for."""
 
     words: str
     job: str | None = None
@@ -149,6 +148,14 @@ class BlockDriver(Protocol):
     def cancel(self, fut: Any) -> None:
         """End the command of `fut` on the node. The block, and every other command on it, stays."""
 
+    @property
+    def releasing(self) -> bool:
+        """The block's end was asked for (`counterpart_driver.release`): its job's cancel goes, or has gone."""
+
+    @property
+    def being_ended(self) -> bool:
+        """A stop or a teardown is at work on the block, and has not answered yet (`counterpart_driver.ending`)."""
+
     def let_go(self) -> None:
         """The session is done with this block: no job is submitted for it from here on, and the reservation of one
         never submitted is given back. A job that was submitted is left as it is."""
@@ -168,7 +175,7 @@ class BlockDrivers(Protocol):
     """Makes the driver of a block whose request is being made (`warmth.DRIVERS`)."""
 
     def fresh(self, uec: Mapping[str, Any], row: str) -> BlockDriver | None:
-        """The driver of a new block with the config `uec`, counted on the ledger row `row`; None: Parsl's block."""
+        """The driver of a new block with the config `uec`, counted on the ledger row `row`; None: Globus Compute's."""
 
     def adopt(self, uec: Mapping[str, Any], row: str, earlier: str) -> BlockDriver | None:
         """The driver of a block an earlier server left up, counted on `row` from here on; `earlier`: its own row. None

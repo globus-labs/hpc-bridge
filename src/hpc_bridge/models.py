@@ -52,7 +52,7 @@ SessionSpendUnit = Annotated[SpendUnit | None, Field(description=(
 SessionSpendBasis = Annotated[BilledBasis | None, Field(description=(
     "Where session_spend comes from: \"scheduler\" (its accounting, as last read), \"clock\" (some of it is a "
     "running or released block's own time, held or since the last reading) or \"worst_case\" (some of it was never "
-    "read and is counted at the most it could bill). null: nothing billed yet."))]
+    "read, or not since it waited in the queue, and is counted at the most it could bill). null: nothing billed yet."))]
 SessionSpendOther = Annotated[dict[str, float] | None, Field(description=(
     "What this session billed in units other than session_spend_unit (another facility's allocation), by unit. Never "
     "add them together. null: nothing."))]
@@ -95,13 +95,13 @@ AccountSource = Literal["this_call", "earlier_call", "env", "none_set", "none_ne
 #   proposed     hpc-bridge's default slice on a per-core partition (a few cores and their memory): ask the user
 #   partition    a whole node because the partition hands out only whole nodes (its scheduler settings say so)
 #   facility     nothing asked and nothing known of the partition: the facility's own default (a registry entry's
-#                `exclusive`, parsl's whole node, or a facility endpoint's template)
+#                `exclusive`, the default whole node, or a facility endpoint's template)
 SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "facility"]
 # Where a block's walltime comes from (BlockTerms): ensure_endpoint_up(walltime=…) this call or an earlier one this
 # binding, or the route's default (the registry entry's, the facility details', or a facility endpoint's own).
 WalltimeSource = Literal["this_call", "earlier_call", "default"]
-# The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool and
-# scheduler_ops read them; review 2026-12): none of these lets a value become code.
+# The value checks of what reaches a scheduler's command line or a shell, in one place (review
+# 2026-12): none of these lets a value become code.
 # Each is applied with `fullmatch`: a whole value, never a prefix, and never one with a trailing newline (`$` with
 # `match` let '01:00:00\n' through: review 2026-12, round 1).
 NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")                                     # a partition, account, queue
@@ -432,7 +432,7 @@ class BlockTerms(BaseModel):
     memory_share_mb: int | None = None
     memory_share_known: bool = False
     size_source: SizeSource | None = None
-    # Where a size nothing here asked for comes from: "parsl's default: exclusive", "the facility's scheduler_options",
+    # Where a size nothing here asked for comes from: "the default: exclusive", "the facility's scheduler_options",
     # "the facility template's own default (parsl's is the whole node)" … — the terms never claim a slice they cannot
     # show (review round 1).
     size_why: str | None = None
@@ -509,11 +509,12 @@ class JobInfo(BaseModel):
     spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case
     is held). `billed_basis`: where that figure comes from — scheduler (the accounting, as last read at `read_at`),
     clock (it runs, and its clock — its rate × the time since the start the scheduler reported, to its walltime and
-    its hold — says more than that reading: the accounting lags) or worst_case (nothing read: `billed` None, not read
-    yet; a figure, a reservation charged its worst case at its close; 0, a refused job). `committed` stays the
-    scheduler's (its hold less `charged`); its envelope's `committed` is its hold less `spent`, so while a clock runs
-    the jobs' sum is more than the envelope's by the clocks (`EnvelopeInfo.spent_clock`). `read_at`: when the meter last
-    read the scheduler's accounting of it (ISO UTC; None: never)."""
+    its hold — says more than that reading: the accounting lags) or worst_case (nothing read, or, of a job that is
+    over, nothing since it waited in the queue: `billed` None, not known yet; a figure, a reservation charged its worst
+    case at its close; 0, a refused job). `committed` stays the scheduler's (its hold less `charged`); its envelope's
+    `committed` is its hold less `spent`, so while a clock runs the jobs' sum is more than the envelope's by the clocks
+    (`EnvelopeInfo.spent_clock`). `read_at`: when the meter last read the scheduler's accounting of it (ISO UTC; None:
+    never)."""
 
     job_id: str
     native_id: str | None = None
@@ -598,9 +599,9 @@ class EnvelopeInfo(BaseModel):
     while a row runs, the larger of the scheduler's last reading and its own clock (the user's D4). `spent_clock`: how
     much of `spent` is by those clocks — the accounting's own figure lags, and catches up by the job's end;
     `spent_worst_case`: how much is reservations charged their whole worst case at their close, never read (a
-    campaign's pool; a compute block's whose job no reading read); the rest is the scheduler's accounting. `read_at`:
-    when the meter last read the scheduler's accounting for it (ISO UTC; None: never — a facility endpoint's is never
-    read)."""
+    campaign's pool; a block's whose job no reading read, or none since it waited in the queue: until one lists it, it
+    may have started and billed); the rest is the scheduler's accounting. `read_at`: when the meter last read the
+    scheduler's accounting for it (ISO UTC; None: never — a facility endpoint's is never read)."""
 
     envelope_id: str
     state: Literal["proposed", "open", "exhausted", "draining", "closed"]
@@ -693,7 +694,7 @@ class _OmitsNullReason(ToolAnswer):
 _OMITTED_WHEN_NULL = frozenset({"reason", "login_footprint", "session_spend_basis", "session_spend_other"})
 # …when it is empty: what the session has up on its other facilities (EndpointStatus.elsewhere)
 _OMITTED_WHEN_EMPTY = frozenset({"elsewhere"})
-# …and a LoginStatus's stewards-consent fields (LoginStatus), so a login's own answer carries none of them
+# …and a LoginStatus's exchange-consent fields (LoginStatus), so a login's own answer carries none of them
 _CONSENT_FIELDS = frozenset({"consent", "consent_stands", "oauth_error"})
 
 
@@ -907,13 +908,12 @@ class EndpointStatus(_OmitsNullReason):
     # asked again on the endpoint bound now.)
     # draining: stop_endpoint did NOT confirm that spend stopped. The cases, which the notice and
     # `spend_stopped` tell apart:
-    #   - an endpoint hpc-bridge stood up over SSH: the block cancel was sent but not confirmed (the
-    #     login release channel was cold or busy, the pilot had not landed yet, or a dispatch reached
-    #     the block during the release), or it could NOT be sent (the release channel was busy with
-    #     another scheduler command of ours). Idle-release is the backstop, and calling stop_endpoint
-    #     again confirms (`spend_stopped` None: unknown).
-    #   - a facility multi-user endpoint: NO cancel was issued — hpc-bridge has no cancel channel
-    #     there. It stopped submitting; the block bills until the facility's idle-release or its
+    #   - a facility reached over SSH, where a block is a scheduler job of hpc-bridge's own: its cancel was sent but
+    #     not confirmed (the scheduler still lists it), or could NOT be sent (the login node did not answer, or was
+    #     busy with another scheduler command of ours). The job's own idle end and its walltime are the backstop, and
+    #     calling stop_endpoint again confirms (`spend_stopped` None: unknown).
+    #   - a facility multi-user endpoint, or an endpoint the user runs: NO cancel was issued — hpc-bridge has no
+    #     cancel channel there. It stopped submitting; the block bills until the facility's idle-release or its
     #     walltime. FINAL: calling again never yields "down". The notice names the block's scheduler
     #     job (`block_job_id`), the latest it can bill until, and the user's own cancel command
     #     (`spend_stopped` False while a block is presumed up or a check of ours is queued).
@@ -922,6 +922,8 @@ class EndpointStatus(_OmitsNullReason):
     #     be read (the user is told).
     #   - another call had the user's yes to a new block while this one ran (a teardown too): that block is left as it
     #     is, whatever became of the one this call was for (`spend_stopped` False). Call again for it.
+    #   - a teardown deleted the endpoint, but a block that an older hpc-bridge started through it could not be shown to
+    #     have ended, or the record of such blocks could not be read (`spend_stopped` None).
     # Never claim "down" while spend may continue — an agent that reads "down" walks away while the
     # block may still burn (issues #24, #178).
     # tearing_down: teardown_endpoint started the login-node ops (gce stop + delete over SSH) and they outlived
@@ -953,8 +955,8 @@ class EndpointStatus(_OmitsNullReason):
     # facility default). None for the login shape.
     account: str | None = None
     # The scheduler job id of the billed block this result is about, when hpc-bridge knows it: from the block's check
-    # once it is up; while it provisions on an SSH endpoint, the newest pilot job the scheduler lists for the endpoint
-    # (the one the notice's pilot verdict names — queued, HELD or starting); on a stop or a detach of a facility
+    # once it is up; while it provisions on a facility reached over SSH, the job hpc-bridge submitted for it (queued,
+    # HELD or starting); on a stop or a detach of a facility
     # endpoint, the block left running (the notice names the command that ends it); on a stop or a teardown that left
     # none of its own running, the new block another call confirmed meanwhile. None: unknown, or no block.
     block_job_id: str | None = None
@@ -1025,7 +1027,7 @@ class EndpointStatus(_OmitsNullReason):
     # (not on the wire) a `provisioning` answer a wait can help — a check sent to the block still out (or landed, its
     # answer unread) when the answer was decided under the session's lock (`_watch`), no verdict that ends the polling
     # (bring_up._cold_verdict), no login the user must open (`preauth_command`), no facility endpoint reading offline or
-    # past its five-minute notice, and no pilot the probe read as held, likely rejected or finished: what
+    # past its five-minute notice, and no job the scheduler holds: what
     # ensure_endpoint_up's `wait_s` watches (bring_up._wait_for_block). Never read from the notice's words
     _waits: bool = PrivateAttr(default=False)
     # (not on the wire) with `_waits`: the check this call's own pass left out (warmth.Watch), taken under the lock —
@@ -1343,15 +1345,16 @@ class CampaignResult(_OmitsNullReason):
     """open_campaign's answer. phase: needs_confirmation (nothing opened or started: `terms`, the `envelope` it would
     open or use, and `user_endpoint_config` — the template keys the pool would send, its own token added on the yes;
     `reason` envelope_needed | envelope_exhausted | envelope_new_session | restart) | needs_account | refused
-    (`reason`: stale_template, mep — a facility endpoint whose template could not be read —, not_rendered — a key the
-    pool needs that the facility's template fixes otherwise —, schema, no_facility, invalid, unbounded, envelope_limit,
+    (`reason`: mep — a facility endpoint whose template could not be read —, not_rendered — a key the pool needs that
+    the facility's template fixes otherwise —, schema, no_consent, unreachable — the facility's compute nodes cannot
+    reach the exchange the blocks take their work over —, no_facility, invalid, unbounded, envelope_limit,
     envelope_ceiling, envelope_unit — a job the meter counts bills in another unit than the envelope —, no_login — no
     Globus login works, and the notice says how to sign in —, closed) | busy
-    (`reason` login_channel_busy | meter_unread | deadline_unread | endpoint_changed | call_in_flight: nothing opened
-    and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and the
-    deadline said in the cluster's local time; the session's endpoint changed while it was read; the same call again
-    shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is under
-    way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
+    (`reason` login_channel_busy | meter_unread | installing | failed | endpoint_changed | call_in_flight: nothing
+    opened and nothing refused — the envelope's first admission waits for one reading of what else the user runs, and
+    the program each block runs has to be on the facility; the session's endpoint changed while it was read; the same
+    call again shortly, no new yes — but call_in_flight: a connect_facility or a teardown_endpoint of this facility is
+    under way or waiting; made again once it has run, the call states its terms afresh) | open (`campaign`: opened
     — or resumed — with NO block started: its pool's first block starts with the first row admitted)."""
 
     phase: CampaignPhase
@@ -1380,7 +1383,7 @@ class LoginShellResult(ToolAnswer):
 class AllocationOption(BaseModel):
     """One allocation the user could charge to — the agent-facing choice (from connect_facility)."""
 
-    account: str  # the value that becomes SlurmProvider.account
+    account: str  # what a job is charged to (`--account`, `-A`)
     balance: float
     units: str = "SU"
     type: str | None = None  # e.g. CPU / GPU, when the facility distinguishes them
@@ -1495,7 +1498,7 @@ class FacilityDetails(BaseModel):
     walltime: str = Field(default="00:30:00", description="Default block walltime (HH:MM:SS).")
     cpus_per_node: int | None = Field(
         default=None,
-        description="PBS only: cores per node to request (PBSProProvider.cpus_per_node). "
+        description="PBS only: cores per node to request (the job's `ncpus`). "
         "Omit for Slurm (ignored) or to accept the scheduler default. E.g. Polaris: 32.",
     )
     select_options: str | None = Field(
@@ -1523,9 +1526,9 @@ class FacilityDetails(BaseModel):
         "chunk's resources (ngpus=4) go in `select_options`, the line's other resources (filesystems=…) on a line of "
         "their own; a block's cores, memory, GPUs and whole node are ensure_endpoint_up(cores=, memory_gb=, gpus=, "
         "whole_node=), never a directive here (#SBATCH --exclusive/-c/-n/--mem/--gres=gpu/--gpus, #PBS -l "
-        "place/ncpus/mem/ngpus). Never the pilot's output file (#SBATCH -o: hpc-bridge "
-        "finds and cancels its pilots by parsl's own) or error file (#SBATCH -e: where it reads why a pilot died), or "
-        "an array (#SBATCH -a, #PBS -J).",
+        "place/ncpus/mem/ngpus). Never the job's output file (#SBATCH -o: hpc-bridge "
+        "gives sbatch its own) or error file (#SBATCH -e: a job's errors go into that one), or an array "
+        "(#SBATCH -a, #PBS -J).",
         examples=["#PBS -l filesystems=home:eagle", "#SBATCH --constraint=gpu"],
     )
     amqp_port: int = Field(default=443, description="AMQPS port (443 is near-universally allowed).")
@@ -1652,11 +1655,11 @@ ConsentOutcome = Literal["given", "held", "unchecked", "asked", "declined", "lap
 
 
 class LoginStatus(ToolAnswer):
-    """Result of authenticate() / complete_login(): where the Globus login stands — or, for the stewards' optional
-    exchange consent (authenticate(stewards=True), complete_login(code, stewards=True); vault `Planned/Stewards.md` §8,
-    B), where that consent stands, never said as the login's: `consent` (the outcome, which the headline reads: never
-    "Globus login failed"), `consent_stands` (after this answer, a consent that works is stored, so stewards are on:
-    a declined, lapsed or failed re-ask leaves an earlier one standing; None: not checked), and `oauth_error` (the
+    """Result of authenticate() / complete_login(): where the Globus login stands — or, for the consent to the Academy
+    exchange (authenticate(stewards=True), complete_login(code, stewards=True); vault `Planned/Stewards.md` §8, B),
+    where that consent stands, never said as the login's: `consent` (the outcome, which the headline reads: never
+    "Globus login failed"), `consent_stands` (after this answer, a consent that works is stored: a declined, lapsed or
+    failed re-ask leaves an earlier one standing; None: not checked), and `oauth_error` (the
     error code Globus redirected back with — any error redirect without a code reads as a decline, so this tells
     `access_denied`, the Deny button, from anything else). The three are left out of a login's own answer."""
 

@@ -1,49 +1,17 @@
-"""Batch phase 3a (vault `Planned/Batch and swarm execution.md` §0, §2, §3, §5, §6, §7, §10 "Phase 3"): campaign pools
-on an endpoint hpc-bridge stood up over SSH — a pool of its own (its own user endpoint, `init_blocks: 0`,
-`min_blocks: 0`, `max_blocks` > 1, `drain_period`, `max_idletime`), a window sized to its capacity, adaptive chunking,
-a stop scoped to the campaign, and the phase-2a envelope binding it. Written failing first (a strict xfail module at
-stage A, ba62976); green with the build (stage B), the mark off.
-Facility multi-user endpoints (drain-only campaigns, Polaris's pinned pools) are phase 3b: here they are refused.
+"""A campaign from the call that opens it to its end (vault `Planned/Batch and swarm execution.md` §0, §2, §3, §5-§7):
+the terms and the yes, the refusals by name, the rows within the pool's window, a stop scoped to the campaign, a server
+that starts again, and the pure parts below them (the state machine, the window, the chunks, the worst case).
 
-The surface these tests are written against (the stage-A checkpoint fixes it):
+`world` is a personal route, where a campaign's blocks are jobs of hpc-bridge's own (tests/support/node_block.py: a real
+login shape under bash, a fake Slurm, a stand-in exchange). `mep` is a facility's own endpoint, whose blocks Globus
+Compute asks for (tests/support/facility_pool.py): what a chunk's task says of its rows is tested there. What a pool of
+node jobs does with its rows is tests/test_counterpart_pool.py's.
 
-- MCP tool 18, `open_campaign(pool=None, envelope=None, confirm_spend=False, campaign_id=None)` (server seam
-  `server._open_campaign(app, pool=dict, envelope=dict, confirm_spend=False, campaign_id=None)`) → `CampaignResult`
-  {phase: needs_confirmation | needs_account | refused | open, reason, campaign: CampaignInfo, terms: CampaignTerms,
-  envelope: EnvelopeInfo, notice}. `reason` on needs_confirmation: envelope_needed | envelope_exhausted |
-  envelope_new_session | restart; on refused: stale_template | mep | no_facility | invalid | unbounded |
-  envelope_limit | envelope_ceiling | closed. `campaign_id=` with confirm_spend=True resumes a paused campaign.
-- `pool` (`models.CampaignPool`): max_blocks (required), walltime "HH:MM:SS" (required, per block), task_walltime_s
-  (required: the most one row of any batch of the campaign may run; it fixes drain_period), partition, account,
-  nodes (1 only in 3a), cores, memory_gb, gpus, whole_node (a block's size, as ensure_endpoint_up's), workers_per_node
-  (default: one per GPU, else the block's cores), max_idletime (s; default 120 on SSH, never below the queue's minimum
-  charge). `envelope` is submit_job's `EnvelopeRequest`, plus `max_concurrent_blocks`.
-- `CampaignInfo`: campaign_id ("camp-" + 12 hex), state (open | paused | aborting | closed), reason,
-  user_endpoint_config (the pool's wire config, as the template renders it), token (its block request: a fresh
-  `hpcb_block` number — the pool's own user endpoint), uep_id_seen, window, workers_per_block, chunk, batch_ids,
-  blocks_seen, counts, deadline, drain_period_s, max_idletime_s, envelope_id.
-- `CampaignTerms`: facility, scheduler, account, partition, nodes_per_block, max_blocks, init_blocks (0), min_blocks
-  (0), cores_per_node, memory_gb, gpus_per_node, workers_per_node, walltime, task_walltime_s, drain_period_s,
-  max_idletime_s, rate, unit, min_charge_h, worst_case, basis, deadline, binds, site_backstop.
-- `run_batch(…, campaign_id=…)`: rows go to the campaign's pool, never the session's block, with no spend question
-  (the campaign's envelope is the approval); `capacity` is the pool's window, `chunk` the rows per task.
-- `status("camp-…")` → BatchStatus(kind="campaign", phase open | needs_confirmation | draining | closed, campaign,
-  envelope); `cancel("camp-…", "drain"|"abort")` → CancelResult (down only once nothing of the pool can bill).
-- `stop_endpoint(…, campaigns=None|"cancel"|"keep")` (server seam `server._stop_endpoint(app, campaigns=…)`): with a
-  campaign that can still bill, a stop with no choice asks and changes nothing (as `jobs` and `handoffs` do).
-- the pure parts, in `hpc_bridge.work_queue`, `pool_terms`, `parsl_pool` and `row_engine`: STATES, `step(state, event, *, at_deadline="drain", past_deadline=False) -> state`,
-  `PoolStateError`,
-  `window(max_blocks, workers_per_node, *, nodes_per_block=1, measured=None)`, `next_chunk(row_walls, *, window,
-  backlog)`, CHUNK_TARGET_S, CHUNK_SPAN_S, CHUNK_MAX, POOL_MARGIN_S, POOL_IDLE_S, `chunk_bound_s(task_walltime_s)`,
-  `drain_period_s(walltime_s, task_walltime_s)`, `PoolRefusal`, `worst_case(*, max_blocks, rate, walltime_s, idle_s,
-  min_charge_h, horizon_s)`, `abort_cmd(scheduler, eid, token)` (the login-shape one-liner: SIGTERM the pool's user
-  endpoint, then cancel ITS jobs only), `chunk_script(command, rows, *, results_dir, batch_id, task_walltime_s,
-  span_s)` + `parse_chunk(stdout)`.
-- `facility.remote.takes_pools(template)`, and `SlurmFacility.takes_pools` (True | False | None) learnt in
-  `adopt_endpoint` as `takes_resources` is.
-- The ledger: a `campaign` table, `batch.campaign_id`, `task.chunk`; `Ledger.campaign(id)` / `campaigns(...)`; an
-  earlier ledger gains them on open. The campaign's whole-life worst case is reserved against its envelope (a `job`
-  row, source "campaign"); a stop retires its config (`retired`).
+The tool: `open_campaign(pool=None, envelope=None, confirm_spend=False, campaign_id=None)` (server seam
+`server._open_campaign`) answers a `CampaignResult` {phase: needs_confirmation | needs_account | refused | open, reason,
+campaign, terms, envelope, notice}. `reason` on needs_confirmation: envelope_needed | envelope_exhausted |
+envelope_new_session | restart; on refused: mep | no_facility | invalid | unbounded | envelope_limit | envelope_ceiling |
+closed. `campaign_id=` with confirm_spend=True resumes a paused campaign.
 """
 from __future__ import annotations
 
@@ -54,7 +22,6 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -62,21 +29,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import row_engine
+from hpc_bridge import row_engine, stewards
 from hpc_bridge.facility import remote
-from hpc_bridge.models import PartitionShape
+from hpc_bridge.models import EndpointStatus, PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
 from tests.fake_sched import FakeSched
-from tests.support.runners import _DoneFuture, _FakeRunner, _Res
-from tests.test_batch_phase1 import _BatchRunner
+from tests.support import node_block
+from tests.support.facility_pool import _new_app, _pool_runners, _rows, _sent, facility_world
+from tests.support.facility_pool import _opened as mep_opened
+from tests.support.facility_pool import _with_rows as mep_with_rows
+from tests.support.facility_world import _Meta
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture, by name
 
 _BASH = shutil.which("bash")
 pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
 
-HERE = Path(__file__).resolve().parent
-FIX = HERE / "pool_fixtures"
+FIX = Path(__file__).resolve().parent / "pool_fixtures"
 EID = "7e0f6c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b"
+OLD_ROWS = "batch-0000000000aa"
 # a whole-node partition of 4-core nodes, billing 1 per CPU-hour: one block bills 4 units an hour
 WHOLE = PartitionShape(name="main", kind="whole_node", cores=4, memory_gb=16.0, billing={"cpu": 1.0})
 # Perlmutter's `preempt`, in small: a 2-hour minimum charge per job
@@ -86,93 +57,41 @@ POOL = {"max_blocks": 2, "walltime": "01:00:00", "task_walltime_s": 300, "partit
         "workers_per_node": 4}
 
 
-# ---- the world: hpc-bridge's own SSH endpoint, its login node a bash with a fake Slurm, pools that hold their tasks --
+# ---- the world: a personal route, its login node a bash with a fake Slurm --------------------------------------------------
 
-class _Meta:
-    def __init__(self, template: str):
-        self.template = template
-
-    def get_endpoint_status(self, eid):
-        return {"status": "online"}
-
-    def get_endpoint_metadata(self, eid):
-        return {"user_config_template": self.template, "endpoint_version": "4.18.0", "python_version": "3.12.3"}
-
-
-class _Login(_FakeRunner):
-    """The free login shape: every command runs under bash with the fake Slurm first on PATH and the world's HOME."""
-
-    def __init__(self, world):
-        super().__init__(EID, _Res(0, "", ""))
-        self.world = world
-
-    def submit(self, command):
-        self.commands.append(command)
-        env = {**self.world.sched.env(), "HOME": str(self.world.home), "TMPDIR": str(self.world.home)}
-        p = subprocess.run([_BASH, "-c", command], capture_output=True, text=True, env=env, timeout=60)
-        fut = _DoneFuture(_Res(p.returncode, p.stdout, p.stderr))
-        self.futures.append(fut)
-        return fut
-
-
-class _BlockRunner(_BatchRunner):
-    """A compute runner (a pool's, or the session's block): its submits stay queued until the test runs them on a
-    "block" — this machine's bash, as ShellFunction runs a command, with what a scheduler and parsl give a worker (its
-    job id and end time, the worker count). Whatever the product's wrapper prints is the result: nothing here knows
-    its format."""
-
-    def run_queued(self, w, *, workers: int = 4, job: str = "1001", limit: int | None = None) -> int:
-        ran = 0
-        for fut, cmd in zip(list(self.futures), list(self.commands), strict=False):
-            if fut.done() or (limit is not None and ran >= limit):
-                continue
-            env = {"PATH": os.environ["PATH"], "HOME": str(w.home), "TMPDIR": str(w.home), "SLURM_JOB_ID": job,
-                   "SLURM_JOB_END_TIME": str(int(time.time()) + 3000), "PARSL_WORKER_COUNT": str(workers)}
-            p = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True, env=env, timeout=120)
-            fut.finish(_Res(p.returncode, p.stdout, p.stderr))
-            ran += 1
-        return ran
-
-
-def _world(tmp: Path, *, takes_pools: bool | None = True, template: str | None = None, partitions=(WHOLE, PREEMPT),
-           facility=None) -> SimpleNamespace:
-    sched = FakeSched(tmp / "sched", user="u")
-    home = tmp / "home"
-    (home / ".globus_compute").mkdir(parents=True, exist_ok=True)
-    prof = remote.MachineProfile(name="fakehpc", endpoint_name="hpc-bridge-fakehpc", env_setup="true",
-                                 interface="eth0", partition="main", account="", worker_init="true",
-                                 scheduler="slurm", partitions=tuple(partitions))
+def _world(tmp: Path, *, partitions=(WHOLE, PREEMPT), scheduler="slurm", facility=None,
+           before=None) -> SimpleNamespace:
+    """A server on a personal route of `fakehpc`, signed in to the exchange. `before`: the world of the server that ran
+    here before it, whose scheduler, clock and exchange go on."""
+    sched = FakeSched(tmp / "sched", scheduler=scheduler, user="u") if before is None else before.sched
     fac = facility
     if fac is None:
-        tmpl = template if template is not None else remote.SlurmFacility(prof, cli=None).config_template(Profile())[0]
-        meta = _Meta(tmpl)
+        prof = remote.MachineProfile(name="fakehpc", endpoint_name="hpc-bridge-fakehpc", env_setup="true",
+                                     interface="eth0", partition=partitions[0].name if partitions else "main",
+                                     account="", worker_init="true", scheduler=scheduler,
+                                     partitions=tuple(partitions))
+        meta = _Meta(remote.SlurmFacility(prof, cli=None).config_template(Profile())[0])
         fac = remote.SlurmFacility(prof, cli=None, client_factory=lambda: meta)
-        fac.takes_resources, fac.fresh_ueps, fac.logs_block_requests = True, True, True
-        fac.takes_pools = takes_pools
     app = AppCtx(facility=fac, profile=Profile())
     app.state.endpoint_id = EID
     app.machine = "fakehpc"
     app.scratch_root = str(tmp / "scratch")
     app.batch_autoloop = False
-    w = SimpleNamespace(tmp=tmp, sched=sched, home=home, app=app, compute=[], fac=fac)
-    w.login = _Login(w)
-
-    def factory(eid, user_endpoint_config=None, **_kw):
-        uec = dict(user_endpoint_config or {})
-        if not uec.get("compute"):
-            return w.login
-        r = _BlockRunner()
-        r.endpoint_id, r.user_endpoint_config = eid, uec
-        w.compute.append(r)
-        return r
-
-    app.runner_factory = factory
+    w = node_block.equip(app, tmp, sched, **({} if before is None else
+                                             {"clock": before.clock, "exchange": before.exchange}))
+    stewards.local(app).token = ("xchg-value-for-tests", time.time() + 48 * 3600)
+    w.fac, w.compute, w.again = fac, [], lambda: _world(tmp, facility=fac, before=w)
     return w
 
 
 @pytest.fixture
 def world(tmp_path):
     return _world(tmp_path)
+
+
+@pytest.fixture
+def mep(tmp_path):
+    return facility_world(tmp_path)
 
 
 async def _open(app, pool=None, *, envelope=None, confirm_spend=False, **kw):
@@ -196,37 +115,23 @@ async def _opened(app, pool=None, **kw):
     return out
 
 
-def _pool_runners(w, token) -> list:
-    return [r for r in w.compute if r.user_endpoint_config.get("hpcb_block") == token]
+async def _with_rows(w, n=10):
+    c = (await _opened(w.app)).campaign
+    return c, await _rows(w.app, c.campaign_id, n)
 
 
-def _sent(w) -> int:
-    return sum(len(r.commands) for r in w.compute)
+async def _blocks_asked(w, n=1) -> list[str]:
+    """The jobs of the campaigns' blocks once the scheduler has `n` of them (a pool submits them behind the call)."""
+    from hpc_bridge import work_queue
 
-
-async def _rows(app, cid, n=40, *, walltime=60.0, command="echo {x}", **kw):
-    from hpc_bridge import server
-
-    return await server._run_batch(app, command=command, rows=[{"x": i} for i in range(n)],
-                                   task_walltime_s=walltime, campaign_id=cid, **kw)
-
-
-def _new_app(w):
-    """Another server on the same state dir (a later chat, or this one restarted): its own session; the first server's
-    process is gone."""
-    from hpc_bridge.ledger import Ledger, Owner
-
-    if w.app.ledger is not None:
-        w.app.ledger.close()
-    old = w.app
-    w2 = _world(w.tmp, facility=w.fac)
-    w2.sched, w2.compute = w.sched, w.compute
-    app2 = w2.app
-    app2.batch_owner = Owner(host=Owner.here().host, pid=os.getpid() + 100_000)
-    app2.ledger = Ledger.open()
-    app2.ledger.pid_alive = lambda pid: pid != os.getpid()
-    assert app2.session_token != old.session_token
-    return w2
+    for _ in range(200):
+        jobs = [jid for jid, job in w.sched.jobs().items() if job["state"] in ("PENDING", "RUNNING")]
+        if len(jobs) >= n:
+            return jobs
+        for c in w.app.ledger.campaigns():
+            await work_queue.tick(w.app, c["id"])
+        await asyncio.sleep(0.02)
+    raise AssertionError(w.sched.jobs())
 
 
 # ---- 1. the state machine (pure) ---------------------------------------------------------------------------------
@@ -342,75 +247,6 @@ def test_the_worst_case_never_understates():
                            horizon_s=day) == pytest.approx(1 * 4 * (24 * (2 / (600 / 3600)) + 2.05))
 
 
-# ---- 3. the template: what a pool needs rendered, and the marker for it --------------------------------------------------
-
-def test_takes_pools_reads_this_plugins_templates_and_not_an_earlier_one():
-    for sched in ("slurm", "pbs"):
-        prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="eth0",
-                                     partition="main", account="", worker_init="true", scheduler=sched)
-        tmpl, _ = remote.SlurmFacility(prof, cli=None).config_template(Profile())
-        assert remote.takes_pools(tmpl), sched
-        old = (FIX / f"{sched}-template-0.1.27.yaml.j2").read_text()
-        assert not remote.takes_pools(old), sched
-        assert remote.takes_resources(old) and remote.logs_block_requests(old)   # the fixture is that era's template
-    assert not remote.takes_pools(None) and not remote.takes_pools("")
-
-
-async def test_adopt_endpoint_learns_whether_the_template_takes_a_pool(monkeypatch):
-    prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="eth0",
-                                 partition="main", account="", worker_init="true")
-    f = remote.SlurmFacility(prof, cli=None)
-    tmpl, _ = f.config_template(Profile())
-    for eid, text, want in (("e1", tmpl, True), ("e2", (FIX / "slurm-template-0.1.27.yaml.j2").read_text(), False),
-                            ("e3", None, None)):
-        async def md(_factory, _eid, text=text):
-            return {"user_config_template": text}
-
-        monkeypatch.setattr(remote, "endpoint_metadata", md)
-        await f.adopt_endpoint(eid)
-        assert f.takes_pools is want, eid
-
-
-def _render(fac, wire: dict) -> dict:
-    import jinja2
-    import yaml
-
-    tmpl, _ = fac.config_template(Profile())
-    sanitized = {k: (json.dumps(v) if isinstance(v, str) else v) for k, v in wire.items()}   # as the manager does
-    return yaml.safe_load(jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(tmpl).render(**sanitized))
-
-
-async def test_the_pools_config_renders_its_bounds_through_hpc_bridges_template(world):
-    """The UEC is fixed when the campaign opens, as rendered: no block at the start, none held, at most max_blocks, the
-    manager drains in time for a whole task, the pool's own idle release, and the user endpoint's log names its token."""
-    out = await _opened(world.app)
-    c = out.campaign
-    wire = c.user_endpoint_config
-    assert wire["compute"] is True and wire["hpcb_block"] == c.token and isinstance(c.token, int) and c.token > 0
-    cfg = _render(world.fac, wire)
-    eng, prov = cfg["engine"], cfg["engine"]["provider"]
-    assert (prov["init_blocks"], prov["min_blocks"], prov["max_blocks"]) == (0, 0, 2)
-    assert prov["nodes_per_block"] == 1 and prov["walltime"] == "01:00:00"
-    assert eng["drain_period"] == c.drain_period_s == out.terms.drain_period_s
-    assert eng["job_status_kwargs"]["max_idletime"] == pytest.approx(120.0) == c.max_idletime_s
-    assert eng["max_workers_per_node"] == 4
-    assert f"hpcb_block={c.token}" in cfg["endpoint_setup"]
-    assert "--deadline=" in (prov.get("scheduler_options") or "")      # every pool block carries the deadline (§3)
-
-
-async def test_each_campaign_gets_its_own_user_endpoint_never_the_sessions(world):
-    from hpc_bridge import warmth
-
-    rt = warmth._shape_runtime(world.app, "compute")
-    rt.user_endpoint_config["hpcb_block"] = 4242
-    a = await _opened(world.app)
-    b = await _opened(world.app, {**POOL, "max_blocks": 1})
-    assert len({a.campaign.token, b.campaign.token, 4242}) == 3
-    assert a.campaign.campaign_id != b.campaign.campaign_id and re.fullmatch(r"camp-[0-9a-f]{12}",
-                                                                             a.campaign.campaign_id)
-    assert rt.user_endpoint_config["hpcb_block"] == 4242               # the session's block request is untouched
-
-
 # ---- 4. opening: the terms first, nothing started, the envelope reserved --------------------------------------------------
 
 async def test_the_first_call_states_the_terms_and_records_and_starts_nothing(world):
@@ -427,7 +263,7 @@ async def test_the_first_call_states_the_terms_and_records_and_starts_nothing(wo
     assert out.campaign is None
     listing = await server._status(world.app)
     assert not [e for e in listing.entries if e.id.startswith("camp-")] and not listing.entries
-    assert world.compute == [] and world.sched.calls("sbatch") == []
+    assert not world.sched.jobs() and not world.app.ledger.campaigns()
 
 
 async def test_the_yes_opens_the_campaign_with_no_block_and_reserves_its_worst_case(world):
@@ -442,9 +278,7 @@ async def test_the_yes_opens_the_campaign_with_no_block_and_reserves_its_worst_c
     c = out.campaign
     assert c.state == "open" and c.window == 2 and c.chunk == 1, c
     assert out.envelope.state == "open" and out.envelope.committed + out.envelope.spent >= out.terms.worst_case - 0.05
-    runners = _pool_runners(world, c.token)
-    assert all(r.commands == [] and r.canaries == 0 for r in runners), [(r.commands, r.canaries) for r in runners]
-    assert world.sched.calls("sbatch") == []
+    assert re.fullmatch(r"camp-[0-9a-f]{12}", c.campaign_id) and not world.sched.jobs()
     st = await server._status(world.app, c.campaign_id)
     assert st.kind == "campaign" and st.phase == "open" and st.campaign.campaign_id == c.campaign_id, st
     assert st.envelope is not None and st.envelope.envelope_id == c.envelope_id
@@ -506,25 +340,6 @@ async def test_max_concurrent_blocks_bounds_the_sum_of_the_pools(world):
 
 # ---- 5. refusals by name -----------------------------------------------------------------------------------------------
 
-async def test_an_endpoint_whose_template_predates_pools_is_refused_by_name(tmp_path):
-    """`campaign_stale_template_refused`: an endpoint configured before hpc-bridge wrote a pool's keys into its template
-    would ignore drain_period and the pool's idle release — refused, naming the fix; nothing recorded, no envelope."""
-    from hpc_bridge import server
-
-    w = _world(tmp_path, takes_pools=False, template=(FIX / "slurm-template-0.1.27.yaml.j2").read_text())
-    for yes in (False, True):
-        out = await _open(w.app, confirm_spend=yes)
-        assert out.phase == "refused" and out.reason == "stale_template", out
-        assert "teardown_endpoint" in out.notice and "connect_facility" in out.notice and "drain_period" in out.notice
-    assert (await server._status(w.app)).entries == [] and w.compute == []
-
-
-async def test_a_template_not_read_yet_is_read_before_anything_is_offered(tmp_path):
-    w = _world(tmp_path, takes_pools=None, template=(FIX / "slurm-template-0.1.27.yaml.j2").read_text())
-    out = await _open(w.app)
-    assert out.phase == "refused" and out.reason == "stale_template", out
-
-
 async def test_a_facility_endpoint_is_refused_here(tmp_path):
     """Drain-only campaigns on a facility multi-user endpoint are phase 3b's: refused by name, nothing recorded."""
     from tests.fakes import FakeFacility
@@ -534,7 +349,7 @@ async def test_a_facility_endpoint_is_refused_here(tmp_path):
     w = _world(tmp_path, facility=f)
     out = await _open(w.app, confirm_spend=True)
     assert out.phase == "refused" and out.reason == "mep", out
-    assert "facility" in (out.notice or "").lower() and w.compute == []
+    assert "facility" in (out.notice or "").lower() and not w.sched.jobs()
 
 
 async def test_no_facility_bound(tmp_path):
@@ -557,7 +372,7 @@ async def test_no_facility_bound(tmp_path):
     ({"workers_per_node": 0}, "workers_per_node"),
     ({"partition": "main; rm -rf ~"}, "partition"),
     ({"max_idletime": 5}, "max_idletime"),
-    ({"hpcb_block": 7}, "hpcb_block"),                     # the token is the server's, never the caller's
+    ({"hpcb_pool": 7}, "hpcb_pool"),                       # the pool's number is the server's, never the caller's
     ({"min_blocks": 1}, "min_blocks"),                     # a pool holds no block: hpc-bridge's template fixes 0
 ])
 async def test_a_pool_that_cannot_be_bounded_or_is_not_data_is_refused_by_name(world, over, word):
@@ -565,7 +380,7 @@ async def test_a_pool_that_cannot_be_bounded_or_is_not_data_is_refused_by_name(w
     out = await _open(world.app, pool, confirm_spend=True)
     assert out.phase == "refused" and out.reason == "invalid", out
     assert word in (out.notice or ""), out.notice
-    assert world.compute == [] and out.campaign is None
+    assert not world.sched.jobs() and out.campaign is None
 
 
 async def test_a_rate_that_cannot_be_read_is_unbounded(tmp_path):
@@ -576,37 +391,37 @@ async def test_a_rate_that_cannot_be_read_is_unbounded(tmp_path):
 
 # ---- 6. admission: the pool's own runner, its window, its chunks -----------------------------------------------------------
 
-async def test_rows_go_to_the_pool_within_its_window_and_never_to_the_sessions_block(world):
-    out = await _opened(world.app)
+async def test_rows_go_to_the_pool_within_its_window_and_never_to_the_sessions_block(mep):
+    out = await mep_opened(mep.app)
     c = out.campaign
-    b = await _rows(world.app, c.campaign_id, 40)
+    b = await _rows(mep.app, c.campaign_id, 40)
     assert b.batch_id and b.phase in ("admitting", "waiting") and b.capacity == 2 and b.chunk == 1, b
-    pools = _pool_runners(world, c.token)
+    pools = _pool_runners(mep, c.token)
     assert len(pools) == 1 and len(pools[0].commands) == 2, [len(r.commands) for r in pools]
-    assert "compute" not in world.app.shapes or not world.app.shapes["compute"].spend_confirmed
-    assert all(r in pools for r in world.compute if r.commands)          # nothing went to another config
+    assert "compute" not in mep.app.shapes or not mep.app.shapes["compute"].spend_confirmed
+    assert all(r in pools for r in mep.compute if r.commands)          # nothing went to another config
 
 
-async def test_the_window_grows_to_the_workers_a_block_reports(world):
+async def test_the_window_grows_to_the_workers_a_block_reports(mep):
     from hpc_bridge import server
 
-    out = await _opened(world.app)
+    out = await mep_opened(mep.app)
     c = out.campaign
-    b = await _rows(world.app, c.campaign_id, 40)
-    runner = _pool_runners(world, c.token)[0]
-    assert runner.run_queued(world, workers=4) == 2
-    st = await server._status(world.app, b.batch_id)
+    b = await _rows(mep.app, c.campaign_id, 40)
+    runner = _pool_runners(mep, c.token)[0]
+    assert runner.run_queued(mep, workers=4) == 2
+    st = await server._status(mep.app, b.batch_id)
     assert st.capacity == 8, st
     out_now = sum(1 for f in runner.futures if not f.done())
     assert 2 < out_now <= 8, out_now
 
 
-async def test_two_batches_share_the_campaigns_window(world):
-    out = await _opened(world.app)
+async def test_two_batches_share_the_campaigns_window(mep):
+    out = await mep_opened(mep.app)
     c = out.campaign
-    await _rows(world.app, c.campaign_id, 10)
-    await _rows(world.app, c.campaign_id, 10, command="echo again {x}")
-    runner = _pool_runners(world, c.token)[0]
+    await _rows(mep.app, c.campaign_id, 10)
+    await _rows(mep.app, c.campaign_id, 10, command="echo again {x}")
+    runner = _pool_runners(mep, c.token)[0]
     assert sum(1 for f in runner.futures if not f.done()) <= 2
 
 
@@ -617,7 +432,7 @@ async def test_a_row_longer_than_the_pool_allows_and_a_size_of_its_own_are_refus
     assert long.phase == "refused" and "task_walltime_s" in (long.notice or "") and "300" in long.notice, long
     sized = await _rows(world.app, cid, 3, cores=2)
     assert sized.phase == "refused" and "campaign" in (sized.notice or ""), sized
-    assert _sent(world) == 0
+    assert not world.app.ledger.batches() and not world.sched.jobs()
 
 
 async def test_an_unknown_campaign_is_refused(world):
@@ -660,141 +475,54 @@ def test_a_chunk_starts_no_row_past_its_span_and_says_which_rows_it_never_starte
 
 # ---- 7. the stop scoped to the campaign ------------------------------------------------------------------------------------
 
-def _uep(home: Path, token: int, *, args: str | None = None) -> tuple[str, subprocess.Popen]:
-    """A compute user endpoint of EID on the login node: its directory, its log naming its block request (the template's
-    endpoint_setup line), its daemon.pid, and its live process (its arguments name its directory, as a real one's do)."""
-    uep = str(uuid.uuid4())
-    d = home / ".globus_compute" / f"uep.{EID}.{uep}"
-    d.mkdir(parents=True)
-    (d / "endpoint.log").write_text(f"2026-12-01 10:00:00,000 INFO MainProcess-1 Endpoint._run_command:1 "
-                                    f"{remote.BLOCK_REQUEST_LOG}{token}\n")
-    title = args if args is not None else f"globus-compute-endpoint uep.{EID}.{uep}"
-    proc = subprocess.Popen([_BASH, "-c", f'exec -a "{title}" sleep 300'])
-    (d / "daemon.pid").write_text(f"{proc.pid}\n")
-    return uep, proc
-
-
-def _job(sched: FakeSched, home: Path, uep: str | None, *, name="parsl.SlurmProvider.block-0") -> str:
-    out = (f"{home}/.globus_compute/uep.{EID}.{uep}/submit_scripts/parsl.slurm.1.submit.stdout" if uep
-           else f"{home}/hpc-bridge/jobs/job-0123456789ab/slurm.out")
-    return sched.add_job(name=name, state="RUNNING", reason="None", stdout=out)
-
-
-def _gone(proc: subprocess.Popen, wait_s: float = 5.0) -> bool:
-    try:
-        proc.wait(timeout=wait_s)
-        return True
-    except subprocess.TimeoutExpired:
-        return False
-
-
-def test_the_abort_ends_only_the_campaigns_user_endpoint_and_its_blocks(tmp_path):
-    """`campaign_scoped_abort`, at the login node: SIGTERM to the pool's user endpoint (found by its block request, a
-    whole-line match — token 12 is not 123), then a cancel of the jobs of THAT user endpoint's directory only. Another
-    campaign's pool, the session's block and a Jobs-mode job are left running."""
-    from hpc_bridge import parsl_pool
-
-    sched, home = FakeSched(tmp_path / "sched", user="u"), tmp_path / "home"
-    a, pa = _uep(home, 12)
-    b, pb = _uep(home, 123)
-    s, ps = _uep(home, 777)
-    ja, jb, js, jj = _job(sched, home, a), _job(sched, home, b), _job(sched, home, s), _job(sched, home, None, name="j")
-    try:
-        cmd = parsl_pool.abort_cmd("slurm", EID, 12)
-        p = subprocess.run([_BASH, "-c", cmd], capture_output=True, text=True, timeout=60,
-                           env={**sched.env(), "HOME": str(home)})
-        assert _gone(pa), p.stdout + p.stderr
-        assert pb.poll() is None and ps.poll() is None
-        assert sched.job(ja)["state"] == "CANCELLED"
-        assert {k: sched.job(k)["state"] for k in (jb, js, jj)} == {jb: "RUNNING", js: "RUNNING", jj: "RUNNING"}
-        assert [c[1:] for c in sched.calls("scancel")] == [[ja]]
-        assert a in p.stdout and b not in p.stdout and s not in p.stdout, p.stdout
-    finally:
-        for proc in (pa, pb, ps):
-            proc.kill()
-
-
-def test_a_stale_pid_file_never_kills_another_process(tmp_path):
-    """daemon.pid outlives its process; the pid may be another program's by now: only a process whose arguments name
-    the user endpoint's directory is signalled."""
-    from hpc_bridge import parsl_pool
-
-    sched, home = FakeSched(tmp_path / "sched", user="u"), tmp_path / "home"
-    a, pa = _uep(home, 12, args="vim notes.txt")
-    try:
-        p = subprocess.run([_BASH, "-c", parsl_pool.abort_cmd("slurm", EID, 12)], capture_output=True, text=True,
-                           timeout=60, env={**sched.env(), "HOME": str(home)})
-        assert pa.poll() is None, p.stdout
-        assert "stale" in p.stdout and a in p.stdout, p.stdout
-    finally:
-        pa.kill()
-
-
-@pytest.mark.parametrize("eid,token", [("not-a-uuid", 12), (EID, 0), (EID, True), (EID, "12"), (EID, 2 ** 48)])
-def test_the_abort_command_is_built_from_validated_values_only(eid, token):
-    from hpc_bridge import parsl_pool
-
-    with pytest.raises(ValueError):
-        parsl_pool.abort_cmd("slurm", eid, token)
-
-
-async def _with_rows(w, n=10):
-    out = await _opened(w.app)
-    c = out.campaign
-    b = await _rows(w.app, c.campaign_id, n)
-    return c, b
-
-
 async def test_abort_drops_the_backlog_retires_the_config_and_is_draining_while_a_pool_job_is_listed(world):
     """`campaign_abort_with_backlog`: the backlog becomes cancelled, the config is retired before anything else (no
     later admission can revive the pool), and `down` waits for the scheduler to list nothing of the pool."""
     from hpc_bridge import server
 
     c, _b = await _with_rows(world, 10)
-    uep, proc = _uep(world.home, c.token)
-    job = _job(world.sched, world.home, uep)
+    job, = await _blocks_asked(world)
+    world.sched.set(job, state="RUNNING", reason="None")
     world.sched.knob(cancel_lag=50)                        # the block stays COMPLETING for a while
-    try:
-        res = await server._cancel(world.app, c.campaign_id, "abort")
-        assert res.status == "draining" and res.backlog_dropped == 8, res
-        assert any(bl.job_id == job for bl in res.blocks_left), res
-        assert world.app.ledger.retired(EID, world.app.ledger.campaign(c.campaign_id)["uec_hash"])
-        again = await _rows(world.app, c.campaign_id, 3)
-        assert again.phase == "refused" and again.reason in ("closed", "aborting"), again
-        assert len(_pool_runners(world, c.token)[0].commands) == 2      # nothing sent after the abort
-        st = await server._status(world.app, c.campaign_id)
-        assert st.phase == "draining" and st.campaign.state == "aborting", st
-    finally:
-        proc.kill()
+    res = await server._cancel(world.app, c.campaign_id, "abort")
+    assert res.status == "draining" and res.backlog_dropped == 10, res
+    assert any(bl.job_id == job for bl in res.blocks_left), res
+    assert world.app.ledger.retired(EID, world.app.ledger.campaign(c.campaign_id)["uec_hash"])
+    again = await _rows(world.app, c.campaign_id, 3)
+    assert again.phase == "refused" and again.reason in ("closed", "aborting"), again
+    assert list(world.sched.jobs()) == [job]               # nothing asked for after the abort
+    st = await server._status(world.app, c.campaign_id)
+    assert st.phase == "draining" and st.campaign.state == "aborting", st
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_a_campaigns_abort_leaves_another_campaign_and_the_session_block_running(world):
-    from hpc_bridge import server, warmth
+    from hpc_bridge import server
 
-    rt = warmth._shape_runtime(world.app, "compute")
-    rt.spend_confirmed = True
-    rt.user_endpoint_config["hpcb_block"] = 777
+    up = await node_block.up(world, partition="main")
     a, _ = await _with_rows(world, 4)
     bout = await _opened(world.app, {**POOL, "max_blocks": 1})
+    await _blocks_asked(world, 2)
     await server._cancel(world.app, a.campaign_id, "abort")
     st = await server._status(world.app, bout.campaign.campaign_id)
     assert st.phase == "open" and st.campaign.state == "open", st
-    assert rt.spend_confirmed and rt.user_endpoint_config["hpcb_block"] == 777
+    states = {jid: j["state"] for jid, j in world.sched.jobs().items()}
+    assert states.pop(up.block_job_id) == "RUNNING" and set(states.values()) == {"CANCELLED"}, states
     more = await _rows(world.app, bout.campaign.campaign_id, 2)
     assert more.phase in ("admitting", "waiting"), more
 
 
-async def test_drain_admits_nothing_more_and_keeps_what_is_in_flight(world):
+async def test_drain_admits_nothing_more_and_keeps_what_is_in_flight(mep):
     from hpc_bridge import server
 
-    c, b = await _with_rows(world, 10)
-    res = await server._cancel(world.app, c.campaign_id, "drain")
+    c, b = await mep_with_rows(mep, 10)
+    res = await server._cancel(mep.app, c.campaign_id, "drain")
     assert res.status == "draining" and res.in_flight == 2 and res.backlog_dropped == 0, res
-    runner = _pool_runners(world, c.token)[0]
-    assert runner.run_queued(world) == 2
-    await server._status(world.app, b.batch_id)
+    runner = _pool_runners(mep, c.token)[0]
+    assert runner.run_queued(mep) == 2
+    await server._status(mep.app, b.batch_id)
     assert len(runner.commands) == 2                       # the freed slots were not refilled
-    st = await server._status(world.app, c.campaign_id)
+    st = await server._status(mep.app, c.campaign_id)
     assert st.campaign.state == "paused" and st.reason == "drain", st
 
 
@@ -806,26 +534,6 @@ async def test_a_stop_with_an_open_campaign_asks_first_and_changes_nothing(world
     assert st.status == "needs_confirmation" and c.campaign_id in (st.notice or ""), st
     assert world.sched.calls("scancel") == []
     assert (await server._status(world.app, c.campaign_id)).campaign.state == "open"
-
-
-async def test_a_stop_that_keeps_the_campaign_spares_its_pool(world):
-    from hpc_bridge import server, warmth
-
-    rt = warmth._shape_runtime(world.app, "compute")      # the session's own block, confirmed and up
-    rt.spend_confirmed = True
-    rt.user_endpoint_config["hpcb_block"] = 777
-    c, _b = await _with_rows(world, 4)
-    uep, proc = _uep(world.home, c.token)
-    sess_uep, sproc = _uep(world.home, 777)
-    pool_job, sess_job = _job(world.sched, world.home, uep), _job(world.sched, world.home, sess_uep)
-    try:
-        st = await server._stop_endpoint(world.app, campaigns="keep")
-        assert st.status == "draining" and c.campaign_id in (st.notice or ""), st
-        assert world.sched.job(pool_job)["state"] == "RUNNING" and proc.poll() is None
-        assert world.sched.job(sess_job)["state"] == "CANCELLED"
-    finally:
-        proc.kill()
-        sproc.kill()
 
 
 @pytest.mark.slow
@@ -840,20 +548,94 @@ async def test_a_stop_that_cancels_the_campaigns_aborts_each(world):
 
 # ---- 8. restarts and sessions ----------------------------------------------------------------------------------------------
 
-async def test_a_new_server_reads_the_campaign_and_admits_nothing_until_the_user_says_yes_again(world):
+async def test_a_new_server_reads_the_campaign_and_admits_nothing_until_the_user_says_yes_again(mep):
     from hpc_bridge import server
 
-    c, b = await _with_rows(world, 10)
-    sent = _sent(world)
-    w2 = _new_app(world)
+    c, b = await mep_with_rows(mep, 10)
+    sent = _sent(mep)
+    w2 = _new_app(mep)
     st = await server._status(w2.app, c.campaign_id)
     assert st.phase == "needs_confirmation" and st.reason in ("restart", "new_session"), st
     again = await _rows(w2.app, c.campaign_id, 3)
-    assert again.phase == "needs_confirmation" and _sent(world) == sent, again
+    assert again.phase == "needs_confirmation" and _sent(mep) == sent, again
     await server._status(w2.app, b.batch_id)
-    assert _sent(world) == sent                            # a plain status never resumes spend
+    assert _sent(mep) == sent                            # a plain status never resumes spend
     yes = await server._open_campaign(w2.app, campaign_id=c.campaign_id, confirm_spend=True)
     assert yes.phase == "open" and yes.campaign.token == c.token, yes   # the same pool, the same user endpoint
+
+
+async def _earlier_campaign(w, state: str) -> tuple[SimpleNamespace, str]:
+    """The next server, and a campaign in its ledger as an hpc-bridge before node jobs left it on a personal endpoint:
+    its blocks asked for by Globus Compute with a block request of their own, no kind of pool named, one row out and
+    one in the backlog (a closed one's both done)."""
+    cid = (await _opened(w.app)).campaign.campaign_id
+    led = w.app.ledger
+    camp = led.campaign(cid)
+    led.update_campaign(cid, uec=json.dumps({"hpcb_block": 4711, "max_blocks": 2, "partition": "main"}),
+                        uec_hash="an-earlier-config", backend=None, untied=0, blocks_seen='["7001"]')
+    led.add_batch(OLD_ROWS, command="echo {x}", rows=[{"x": 0}, {"x": 1}], task_walltime_s=300, capacity=4,
+                  results_dir=str(w.tmp / "scratch"), idempotent=False, endpoint_id=EID, facility=camp["facility"],
+                  session_id=camp["session"], uec_hash="an-earlier-config", campaign_id=cid, owner=w.app.batch_owner)
+    done = state == "closed"
+    with led._tx() as con:
+        con.execute("update task set state = ?, attempt = 1, chunk = 'chunk-0000000000aa', task_id = ?, admitted_at = ? "
+                    "where idx = 0", ("done" if done else "in_flight", str(uuid.uuid4()), time.time() - 60))
+        if done:
+            con.execute("update task set state = 'done' where idx = 1")
+            con.execute("update batch set state = 'done'")
+    led.update_campaign(cid, state=state, pause_reason="drain" if state == "paused" else None)
+    return node_block.later(w, w.again().app), cid
+
+
+@pytest.mark.parametrize("state", ["open", "paused", "aborting", "closed"])
+async def test_a_campaign_of_an_earlier_hpc_bridge_is_read_and_left_alone(world, state):
+    """Its blocks are of a kind that this version neither starts, reads nor ends. The record is readable in every state;
+    every call that would send, resume or end it is refused, and nothing is changed; a stop and a teardown name it with
+    no question; and past its deadline it closes with its last row out."""
+    from hpc_bridge import server
+
+    w, cid = await _earlier_campaign(world, state)
+    app, led, known = w.app, w.app.ledger, "opened by an earlier hpc-bridge"
+    st = await server._status(app, cid)
+    kept = "paused" if state == "open" else state   # its server is gone
+    assert (st.kind, st.campaign.state, st.tasks) == ("campaign", kept, 2) and st.counts.in_flight == (kept != "closed")
+    assert (known in st.notice) is (kept != "closed") and "confirm_spend" not in st.notice, st.notice
+    rows = await server._status(app, OLD_ROWS)
+    assert rows.tasks == 2 and "confirm_spend" not in rows.notice, rows.notice
+    opened, sent = await server._open_campaign(app, campaign_id=cid, confirm_spend=True), await _rows(app, cid, 1)
+    assert (opened.phase, sent.phase) == ("refused", "refused"), (opened, sent)
+    assert opened.reason == ("elsewhere" if kept == "paused" else "closed") and known in sent.notice, (opened, sent)
+    for mode in ("drain", "abort"):
+        ended = await server._cancel(app, cid, mode)
+        assert ended.status == "refused" and known in ended.notice, ended
+    whole = await server._cancel(app, led.campaign(cid)["envelope_id"])
+    assert whole.status == ("down" if kept == "closed" else "draining"), whole
+    assert led.campaign(cid)["state"] == kept and w.sched.jobs() == {} and w.exchange.calls == []
+
+    async def stop(**_kw):
+        return EndpointStatus(status="down", spend_stopped=True)
+
+    async def teardown(_eid, **_kw):
+        return {"stopped": True, "deleted": True}
+
+    app.facility.stop, app.facility.teardown = stop, teardown
+    for st in (await server._stop_endpoint(app), await server._stop_endpoint(app, campaigns="cancel"),
+               await server._teardown_endpoint(app)):
+        if kept == "closed":
+            assert st.status == "down" and cid not in (st.notice or ""), st
+        else:
+            assert (st.status, st.spend_stopped) == ("draining", None) and cid in st.notice, st
+    if kept != "closed":
+        led.update_campaign(cid, deadline=time.time() - 1)
+        assert (await server._status(app, cid)).campaign.state == kept   # what is out can still come back
+        app.campaigns.clear()
+        task = {"status": "failed", "exception": "WorkerLost: its block ended"}
+        asked = SimpleNamespace(get_task_batch=lambda ids: {"results": {i: task for i in ids}})
+        w.login.task_client = lambda: SimpleNamespace(_compute_web_client=SimpleNamespace(v2=asked))
+        await server._status(app, cid)   # reads the answer; the next one finds nothing out
+        st = await server._status(app, cid)
+        assert st.campaign.state == "closed" and st.counts.in_flight == 0, st
+        assert (await server._stop_endpoint(app)).status == "down"
 
 
 # ---- 9. the ledger, and the tool -------------------------------------------------------------------------------------------
@@ -894,5 +676,3 @@ def test_open_campaign_is_the_eighteenth_tool_and_says_what_it_binds():
     assert "campaign_id" in (tools["run_batch"].description or "")
     assert "campaigns" in (tools["stop_endpoint"].description or "")
 
-
-_ = (sys, _DoneFuture)

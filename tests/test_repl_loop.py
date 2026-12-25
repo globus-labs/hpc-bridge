@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import scheduler_ops, work_queue
+from hpc_bridge import work_queue
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _shape_runtime
@@ -84,12 +84,11 @@ def test_24_a_block_parsl_could_not_write_is_not_called_a_scheduler_rejection():
     assert "No space left on device" in said and "filesystem" in said, said
 
 
-async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_scheduler(monkeypatch):
+async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_scheduler():
     from hpc_bridge import server
     from hpc_bridge.runner import _failed_canary
-    from tests.test_rejected_words import _JOB, _UEP_DIR, _refusing, _released_none, _ssh_app, _task_failure
+    from tests.test_rejected_words import _JOB, _UEP_DIR, _refusing, _ssh_app, _task_failure
 
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     # as the endpoint writes it: the script's path in the user endpoint's dir puts the cause past the 600-char diagnosis
     full = _task_failure(f"Unable to create script {_UEP_DIR}/submit_scripts/{_JOB}.submit due to [Errno 28] No space "
                          "left on device")
@@ -107,10 +106,9 @@ async def test_24_the_answer_the_reask_and_the_stop_name_a_full_home_not_the_sch
     assert "REJECTED" not in again.notice and "not because the scheduler refused these terms" in again.notice, (
         again.notice)
     assert "repeats a request the scheduler refuses" not in again.notice, again.notice
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", _released_none)
     stop = await server._stop_endpoint(app)
-    assert stop.status == "down", stop
-    assert stop.notice.startswith("nothing to cancel: the block's submission failed ("), stop.notice
+    assert app.left_blocks == [] and stop.block_job_id is None, stop
+    assert "No block of ours is known to be running there" in stop.notice, stop.notice
     assert "REJECTED" not in stop.notice, stop.notice
 
 
@@ -153,69 +151,45 @@ def test_24_a_submit_command_that_timed_out_may_have_queued_a_job():
     assert "may" in said and "queued" in said and "squeue" in said and "qstat" in said, said
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the login node's shell: sh, awk")
-def test_24_the_cold_probe_names_a_logged_failure_that_is_no_refusal(tmp_path):
-    """scheduler_ops._REFUSAL_AWK read only parsl's SubmitException (`; recode=`): a block error logged for any other
-    cause — a full home — left the cold probe's plain "likely REJECTED (e.g. inactive allocation, wrong account, or
-    bad queue)"."""
-    from hpc_bridge import scheduler_ops
-    from hpc_bridge.scheduler_ops import _pilot_status_cmd
-    from tests.test_rejected_words import _PID, _T, EID, REJECTED, _probe, _write_log
-
-    error = f"\tFailed to start block 0: {_FULL_HOME}"
-    log = (f"{_T}10,000001 INFO {_PID} globus_compute_endpoint.endpoint.endpoint:920 _run_command running "
-           "endpoint_setup command: true hpcb_block=8\n"
-           f"========== Endpoint begins: {REJECTED.uuid}\n"
-           f"{_T}22,455661 ERROR {_PID} parsl.executors.status_handling:145 set_bad_state_and_fail_all Setting bad "
-           f"state due to exception\nparsl.jobs.errors.TooManyJobFailuresError: Error 1:\n{error}\n\n"
-           f"{_T}22,515000 INFO {_PID} globus_compute_endpoint.endpoint.endpoint:626 start_interchange \n"
-           f"---------- Endpoint shutdown: {REJECTED.uuid}\n")
-    root = tmp_path / "gc"
-    _write_log(root, log)
-    out = _probe(_pilot_status_cmd("slurm", EID, 8), root, tmp_path)
-    _cat, notice = scheduler_ops._summarize_pilot(out, 58.0)
-    assert "REJECTED" not in notice and "No space left on device" in notice, notice
-
-
 # ---- #19: a new block's cold-start grace starts with its own request ---------------------------------------------------
 
 
-def _cold_app(monkeypatch) -> tuple[AppCtx, list[float]]:
-    """A billed shape whose block never answers (a check that times out: queued), and the elapsed time each pilot probe
-    is handed."""
+def _cold_app() -> AppCtx:
+    """A billed shape whose block never answers (a check that times out: queued)."""
     f = FakeFacility()
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())
     app.runner_factory = lambda eid, **kw: _FakeRunner(eid, _Res(0, "", ""),
                                                        canary_result=CanaryResult(ok=False, error="timeout"))
-    seen: list[float] = []
+    return app
 
-    async def probe(app, eid, notice, elapsed, run_login, **kw):
-        seen.append(elapsed)
-        return "", None
-    monkeypatch.setattr(scheduler_ops, "_augment_provisioning", probe)
-    return app, seen
+
+def _waited(app: AppCtx) -> float:
+    """How long the block has been cold: what the bring-up's answer and its patience are counted from."""
+    since = _shape_runtime(app, "compute").block.cold_since
+    assert since is not None
+    return time.monotonic() - since
 
 
 @pytest.mark.parametrize("switch", [{"partition": "B"}, {"account": "other"}])
-async def test_19_a_switch_while_the_old_block_is_queued_starts_the_new_blocks_grace(monkeypatch, switch):
+async def test_19_a_switch_while_the_old_block_is_queued_starts_the_new_blocks_grace(switch):
     """The review's probe (slice 2 C2): block A queued for ten minutes, then the user moves to new terms."""
-    app, seen = _cold_app(monkeypatch)
+    app = _cold_app()
     st = await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
     assert st.status == "provisioning", st
     _shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
     st = await _ensure_endpoint_up(app, confirm_spend=True, **switch)   # a NEW block request
     assert st.status == "provisioning", st
-    assert seen[-1] < 5, seen   # its own clock, not the old block's 600 s
+    assert _waited(app) < 5   # its own clock, not the old block's 600 s
 
 
-async def test_19_the_same_terms_polled_again_keep_their_clock(monkeypatch):
+async def test_19_the_same_terms_polled_again_keep_their_clock():
     """No new request: the block still queued keeps its cold-start clock (the grace is spent once, #32)."""
-    app, seen = _cold_app(monkeypatch)
+    app = _cold_app()
     await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
     _shape_runtime(app, "compute").block.cold_since = time.monotonic() - 600
     await _ensure_endpoint_up(app, partition="A", confirm_spend=True)
-    assert seen[-1] > 590, seen
+    assert _waited(app) > 590
 
 
 # ---- #23: the reuse check falls back to SSH on any web error, and builds the SDK Client off the event loop ------------
@@ -329,9 +303,6 @@ class _SlowRunner:
 
     async def canary(self, timeout=8.0):
         return CanaryResult(ok=True, worker_host="n1")
-
-    def sent_checks(self):
-        return []
 
     def task_client(self):
         return None

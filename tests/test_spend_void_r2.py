@@ -12,18 +12,16 @@
 5. a new confirmation upserting a config-keyed record kept its stale `held` mark, so a later server called a legitimate
    block (job 40) held: a new confirmation's request clears the mark.
 """
+import pytest
+
 from hpc_bridge import server, work_queue
 from hpc_bridge.runner import CanaryResult, _failed_canary
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
 from tests.fakes import MEP_UUID
 from tests.support.runners import _FakeRunner, _Res
 from tests.test_batch_phase1 import _batch_app, _ok_report, _start
-from tests.test_rejected_words import (  # noqa: F401  (_short_gap: the autouse fixture its cells need)
-    RECEIPT,
-    TIMED_OUT,
-    _short_gap,
-)
-from tests.test_restart_block_record import EID, _answer, _connect, _listing, _mep_server, _open, _server, _Slurm
+from tests.test_rejected_words import RECEIPT, TIMED_OUT
+from tests.test_restart_block_record import _answer, _mep_server, _open
 
 _MAYBE = "may have queued a job"
 
@@ -48,18 +46,20 @@ async def test_1_a_running_batch_never_sends_a_row_to_a_block_that_became_held()
     assert "held" in (run.backend._marker_block_why_not(app) or "")
 
 
-async def test_2_a_later_server_on_a_facility_endpoint_names_a_held_request_and_asks_first(monkeypatch):
+@pytest.mark.parametrize("exc,why", [(RECEIPT, "its submit command exited 0"),
+                                     (TIMED_OUT, "its submit command timed out")], ids=["exit_0", "timed_out"])
+async def test_2_a_later_server_on_a_facility_endpoint_names_a_held_request_and_asks_first(monkeypatch, exc, why):
     s1 = _mep_server(monkeypatch, earlier_dead=False)
-    s1._r = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_failed_canary(TIMED_OUT))
+    s1._r = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_failed_canary(exc))
     s1.runner_factory = lambda eid, user_endpoint_config=None, **_kw: s1._r
     await server._connect_facility(s1, "globus1")
     assert (await _ensure_endpoint_up(s1, partition="compute", confirm_spend=True)).status == "provisioning"
-    assert [r["held"] for r in _open(MEP_UUID)] == ["its submit command timed out"]
+    assert [r["held"] for r in _open(MEP_UUID)] == [why]
     s2 = _mep_server(monkeypatch)
     s2._r = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=_answer("300"))
     s2.runner_factory = lambda eid, user_endpoint_config=None, **_kw: s2._r
     res = await server._connect_facility(s2, "globus1")
-    assert _MAYBE in res.notice and "its submit command timed out" in res.notice, res.notice
+    assert _MAYBE in res.notice and why in res.notice, res.notice
     assert "may still start one for its check" not in res.notice
     first = await _ensure_endpoint_up(s2, partition="compute", confirm_spend=True)
     assert first.status == "needs_confirmation" and s2._r.canaries == 0, (first.status, s2._r.canaries)
@@ -108,17 +108,21 @@ async def test_4_a_second_held_submit_on_the_same_terms_keeps_the_first_named(mo
 
 
 async def test_5_a_new_confirmation_clears_a_stale_held_mark_on_the_record_it_takes_over(monkeypatch):
-    fac = _Slurm()
-    fac.fresh_ueps = False            # an endpoint of an earlier plugin: requests keyed by config
-    s1 = _server(monkeypatch, fac, canary=_failed_canary(RECEIPT), earlier_dead=False)
-    await _connect(s1)
+    def on(app, canary):
+        r = _FakeRunner(MEP_UUID, _Res(0, "ok", ""), canary_result=canary)
+        app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: r
+        return r
+
+    s1 = _mep_server(monkeypatch, earlier_dead=False)            # a facility endpoint: requests keyed by config
+    runner = on(s1, _failed_canary(RECEIPT))
+    await server._connect_facility(s1, "globus1")
     assert (await _ensure_endpoint_up(s1, partition="a", confirm_spend=True)).status == "provisioning"
-    assert [r["held"] for r in _open(EID)] == ["its submit command exited 0"]
+    assert [r["held"] for r in _open(MEP_UUID)] == ["its submit command exited 0"]
     await _ensure_endpoint_up(s1, partition="b")                 # a switch: the hold ends, nothing confirmed
-    s1.compute._canary = _answer("40")
+    runner._canary = _answer("40")
     up = await _ensure_endpoint_up(s1, partition="a", confirm_spend=True)   # back, and the user's yes: it comes up
     assert up.status == "up"
-    assert [(r["job"], r["held"]) for r in _open(EID)] == [("40", None)]
-    s2 = _server(monkeypatch, fac, canary=_answer("40"))
-    res, _ = await _connect(s2, _listing("40"))
-    assert _MAYBE not in res.notice and "left block job 40 (RUNNING)" in res.notice, res.notice
+    assert [(r["job"], r["held"]) for r in _open(MEP_UUID)] == [("40", None)]
+    s2 = _mep_server(monkeypatch, job="40")
+    res = await server._connect_facility(s2, "globus1")
+    assert _MAYBE not in res.notice and "job 40" in res.notice, res.notice

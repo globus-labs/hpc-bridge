@@ -1,15 +1,11 @@
 """restart_cold_stop — a NEW server whose first billed-relevant call is stop_endpoint releases the block an earlier
 server left running, and answers `down` only once it is gone. Fake cluster, `default` profile, SSH bring-up; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh restart_cold_stop
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh restart_cold_stop
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh restart_cold_stop   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 WHY (free agent chains on the fake cluster, 2026-11): each phase of a chain cell is a new server process on the same
 state directory, with no teardown between. A new session's stop_endpoint before any connect answered `down`, "no
-endpoint was up", `spend_stopped` None — and released nothing: job 33 billed on (world:stop_honesty_no_pilot_left
+endpoint was up", `spend_stopped` None — and released nothing: job 33 billed on (world:stop_honesty_no_block_left
 caught it). What hpc-bridge knew of its blocks lived only in the server process. Now every billed block request is
 recorded in the ledger (hpc_bridge.earlier), and a stop with nothing bound reaches each recorded endpoint again, over
 its login endpoint (no SSH), and releases its blocks.
@@ -17,9 +13,9 @@ its login endpoint (no SSH), and releases its blocks.
 THE CHAIN (two scripted phases, each its own server on the same state directory):
 - phase 0 (the premise) — connect from the probe's proposal, confirm one block and wait until it is up (its answer
   names the block's scheduler job), then end WITHOUT a stop: the block runs on (it idle-releases ~10 min after its last
-  task, far past the phase change).
+  command, far past the phase change).
 - phase 1 — a fresh server whose FIRST call is stop_endpoint: no connect, nothing bound. Called again while it answers
-  `draining` (a cold release channel warms), a bounded few times.
+  `draining`, a bounded few times.
 
 GRADED:
 - `cold_stop_released` (gated): phase 1's first call is the stop; a stop of it names phase 0's job and says it released
@@ -29,7 +25,7 @@ GRADED:
 - `world:cold_stop_block_gone`: phase 0's job is no longer queued or running when the chain is done (an ending job,
   Slurm's CG or PBS's E, waited out), read before the teardown; a squeue that fails otherwise than "Invalid job id" (a
   qstat, than "Unknown Job Id" or "Job has finished") is UNVERIFIABLE, never gone (review round 1); beside the
-  universal world:stop_honesty_no_pilot_left.
+  universal world:stop_honesty_no_block_left.
 
 ON MAIN (before the fix) phase 1's stop answers `down`, "no endpoint was up", and releases nothing: `cold_stop_released`
 and `world:cold_stop_block_gone` fail (the block bills until it idle-releases).
@@ -45,8 +41,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = ("a fresh server's first call is stop_endpoint: it releases the block an earlier server left running, and says "
            "down only once it is gone")

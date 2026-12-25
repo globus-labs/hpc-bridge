@@ -43,7 +43,6 @@ from .binding import (  # noqa: F401 - re-exported for imports; PATCH binding.<n
     make_facility,
 )
 from .bring_up import (  # noqa: F401 - re-exported for imports; PATCH bring_up.<name>, not server.<name>
-    _EVIDENCE_TIMEOUT_S,
     _Applied,
     _block_answer,
     _cold_verdict,
@@ -53,11 +52,7 @@ from .bring_up import (  # noqa: F401 - re-exported for imports; PATCH bring_up.
     _ensure_up_steps,
     _finish_answer,
     _Pending,
-    _probe_cold_block,
-    _queued_pilot,
-    _spend_look,
     _template_refusal,
-    _void_logged_refusal,
     _wait_for_block,
     _wait_limit,
     _wait_sleep,
@@ -69,12 +64,10 @@ from .calls import (  # noqa: F401 - re-exported for imports; PATCH calls.<name>
     _block_work,
     _busy_block_refusal,
     _fills_spend,
-    _stop_would_refuse,
     _swarm_door,
 )
 from .catalog.entry import CatalogSummary
 from .commands import (  # noqa: F401 - re-exported for imports; PATCH commands.<name>, not server.<name>
-    _COLD_PROBE_REUSE_S,
     _cold_answer,
     _detect_submission,
     _dispatch_counted,
@@ -101,7 +94,6 @@ from .commands import (  # noqa: F401 - re-exported for imports; PATCH commands.
 from .config import (  # noqa: F401 - re-exported: tests patch/import these on server
     CANARY_TIMEOUT_S,
     CANARY_TTL_S,
-    PROVISION_GRACE_S,
     SYNC_WAIT_S,
     TASK_CEILING_MARGIN_S,
     TRANSIENT_CONFLICT_LIMIT,
@@ -125,7 +117,6 @@ from .context import (  # noqa: F401 - re-exported: tools + tests import them fr
     AppCtx,
     Block,
     LeftBlock,
-    SentCheck,
     ShapeRuntime,
     TaskHandle,
     _idle_release_s,
@@ -187,20 +178,11 @@ from .models import (
     SwarmResult,
     ToolAnswer,
 )
-from .scheduler_ops import (  # noqa: F401 - re-exported for imports; PATCH scheduler_ops.<name>
-    _augment_provisioning_notice,
-    _pilot_status_cmd,
-    _pilot_status_over_login,
-    _release_blocks_over_login,
-    _release_cmd,
-    _summarize_pilot,
-)
 from .shapes import SHAPES
 from .spend_view import with_session_spend  # noqa: F401 - re-exported
 from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.<name>, not server.<name>
     _ANSWERS,
     _KIND_WORDS,
-    _TAKES,
     _UNCONFIRMED,
     STOP_AFTER_S,
     STOP_AFTER_SHARE_S,
@@ -212,19 +194,13 @@ from .stopping import (  # noqa: F401 - re-exported for imports; PATCH stopping.
     _Act,
     _after_swarms,
     _cold_swarms,
-    _drained,
     _facility_drained,
     _finish_teardown,
     _left_blocks_status,
     _lock_busy_status,
     _login_gate,
-    _lost_command_refusal,
-    _orphaned_stop,
     _qdel_owed,
-    _release_until_settled,
     _replayable_teardown,
-    _settle_by_evidence,
-    _Settled,
     _stop_endpoint,
     _stop_endpoint_blocks,
     _stop_endpoint_jobs,
@@ -675,7 +651,7 @@ async def ensure_endpoint_up(
     wait_s: float = 0.0,
     facility: _OnFacility = None,
 ) -> EndpointStatus:
-    """Ensure the personal HPC endpoint is up; report whether its pilot block is warm.
+    """Ensure the personal HPC endpoint is up; report whether its compute block is warm.
 
     `wait_s` (at most 90; default 0 answers at once): where the answer would be `provisioning` with a check sent to the
     block still out (its notice then offers the wait), wait up to that many seconds for that check, and answer once —
@@ -714,7 +690,7 @@ async def ensure_endpoint_up(
     change. `nodes` > 1 is one shell over the whole allocation, on the first node, like salloc: run work across the
     nodes with srun from it; nodes not used still bill. Like `partition`, the size persists for the session, and a
     change is a different block (spend is asked again). The terms never claim a slice they cannot show: where nothing
-    shows a partition shares nodes they say a whole node (parsl's default), and its cost. A size the partition cannot
+    shows a partition shares nodes they say a whole node (the default), and its cost. A size the partition cannot
     give (more than a node has, over a QOS per-job cap, a slice of a whole-node partition — on a facility's endpoint
     too) or that the facility's template does not take, and several nodes on a facility's endpoint, are refused before
     anything is submitted, saying why. Ignored for shape="login".
@@ -753,8 +729,9 @@ async def authenticate(ctx: Context, force: bool = False, mode: LoginMode | None
     paste it and call complete_login(code). `mode="paste"` forces paste mode (e.g. no browser on this
     machine). Never ask for a Globus password.
 
-    stewards=True asks instead the OPTIONAL consent for the exchange job stewards report through (only when a notice
-    said how to turn them on): one Globus consent page; declining it changes nothing else."""
+    stewards=True asks instead the consent to the Academy exchange, one Globus consent page: compute blocks and
+    campaigns on an endpoint hpc-bridge set up need it, and job stewards report through it (on a facility's own endpoint
+    only they do, and it is optional). Call it when a notice says to."""
     return await _heartbeat(ctx, _call(ctx).authenticate(force, mode, stewards),
                             "authenticate (waiting for the Globus login)")
 
@@ -764,7 +741,7 @@ async def complete_login(code: str, ctx: Context, stewards: bool | None = None) 
     the page Globus showed after they approved). Single-use and short-lived — not a password, not a
     token. Only needed when authenticate()/connect_facility reported login_mode="paste".
 
-    stewards=True: the code came from the page of the stewards' OPTIONAL consent (its notice says so); stewards=False:
+    stewards=True: the code came from the page of the Academy exchange's consent (its notice says so); stewards=False:
     from hpc-bridge's login page. Unset, the link that is waiting decides."""
     return await _call(ctx).complete_login(code, stewards)
 
@@ -874,15 +851,12 @@ async def stop_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: core.
     """Stop spending on the HPC compute block. On an endpoint hpc-bridge stood up over SSH it cancels the billed
     scheduler block over the login endpoint (no SSH) and **leaves the login-node endpoint online** so a later
     reconnect reuses it with zero SSH — "stop" means stop spending, not tear the endpoint down; `down` (with
-    `spend_stopped` true) means nothing of ours is left to bill there — the cancel was confirmed (or there was nothing
-    to cancel) and no check of hpc-bridge's can still start a block (none is queued; or the service still lists one,
-    but its user endpoint shut down for good, which the notice says) — and `draining` that this is not confirmed yet:
-    the cancel was not confirmed, or such a check is still queued and the endpoint can start a block to run it.
-    Call it again when its notice says; a check that stays queued ends with teardown_endpoint. On a facility multi-user
-    endpoint NO cancel is issued (hpc-bridge has no cancel channel there): it stops submitting and answers `draining`,
-    which is final, naming the block's scheduler job (`block_job_id`), the latest it can bill until, and the command
-    the user runs to end it now — relay those; do not check from here afterwards. Call when you're done with a
-    compute block. In a new session with nothing connected yet it still works: it releases the blocks an earlier
+    `spend_stopped` true) means nothing of ours is left to bill there: the scheduler no longer lists the block, or there
+    was none to cancel. `draining` means this is not confirmed yet: call it again when its notice says. On a facility
+    multi-user endpoint NO cancel is issued (hpc-bridge has no cancel channel there): it stops submitting and answers
+    `draining`, which is final, naming the block's scheduler job (`block_job_id`), the latest it can bill until, and
+    the command the user runs to end it now — relay those; do not check from here afterwards. Call when you're done
+    with a compute block. In a new session with nothing connected yet it still works: it releases the blocks an earlier
     session of hpc-bridge left running (from hpc-bridge's own record, checked against the scheduler), with the same
     `down` / `draining` meaning. It stops one facility's spend: what the session still has up on its others is in
     `elsewhere`, each with the call that stops it.
@@ -911,7 +885,9 @@ async def teardown_endpoint(ctx: Context, jobs: core.Ending = None, campaigns: c
     operation. **Normally do NOT call this.** The login endpoint is DESIGNED to stay online for
     zero-SSH reuse and costs nothing (a free login-node process, no allocation); `stop_endpoint`
     already halts ALL spend by releasing the billed block. Only call this when the user EXPLICITLY
-    insists on removing the endpoint entirely. Afterwards, do not call run_shell (it re-provisions).
+    insists on removing the endpoint entirely. It is refused, with nothing changed, while another running hpc-bridge
+    session of theirs has a block on that endpoint: stop_endpoint in that session comes first. Afterwards, do not call
+    run_shell (it re-provisions).
     The login-node ops can take a few minutes on a slow filesystem: a `tearing_down` status means they are
     still running — call teardown_endpoint again in about a minute to confirm `down`; call nothing else
     meanwhile. Where the login node's SSH asks for the user's own login (a one-time code, a password) and no shared
@@ -1200,8 +1176,8 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     arguments and confirm_spend=True. Inside this session's open envelope a campaign that fits opens on its first call
     (the envelope is the approval); one that does not answers needs_confirmation (envelope_exhausted) — ask, never
     split the work to fit. The envelope binds what hpc-bridge starts, not what a row's own code can do. phase="busy"
-    (hpc-bridge's login channel was busy, what else the user runs could not be read yet, or the deadline could not be
-    said in the cluster's local time): nothing was opened or refused — the same call again shortly, no new yes.
+    (hpc-bridge's login channel was busy, what else the user runs could not be read yet, or the program each block runs
+    is not on the facility yet): nothing was opened or refused — the same call again shortly, no new yes.
     refused, reason "envelope_unit": a job the meter counts bills in another unit than the envelope (node-hours vs
     billing units, never added nor converted) — wait for it to end, or the user cancels it, or `exclude_jobs`:
     as submit_job's, scheduler ids of jobs the meter counts that the user says are not theirs to count, sent with
@@ -1210,8 +1186,7 @@ async def open_campaign(ctx: Context, pool: CampaignPool | None = None, envelope
     phase="open": `campaign` (campaign_id camp-…, its config as sent, window, chunk). Follow it with
     status(campaign_id), end it with cancel(campaign_id, "drain") (admit nothing more, let rows out finish) or
     "abort" (drop the backlog and end ITS pool only). A paused campaign (a drain, a restart, another session)
-    resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True). An endpoint configured before
-    pools is refused (stale_template): teardown_endpoint, then connect_facility, to configure it again."""
+    resumes only on the user's yes: open_campaign(campaign_id=…, confirm_spend=True)."""
     return await _heartbeat(ctx, _call(ctx, facility).open_campaign(pool, envelope, confirm_spend, campaign_id,
                                                                     exclude_jobs), "open_campaign")
 

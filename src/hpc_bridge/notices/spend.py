@@ -15,7 +15,6 @@ from ..context import (
     DEFAULT_SHAPE,
     AppCtx,
     LeftBlock,
-    SeenPilots,
     ShapeRuntime,
     facility_caps,
     facility_meta,
@@ -24,7 +23,7 @@ from ..context import (
 )
 from ..models import BlockTerms
 from ..terms import block_key, block_terms, queue_word, size_key, size_moved, walltime_moved, wire_keys
-from .phrases import _ago, _idle_window_text, _left_block_clause, _partition_account, _skipped_end, more_cpus_clause
+from .phrases import _left_block_clause, _partition_account, more_cpus_clause
 
 
 def _dropped_term_notice(app: AppCtx, key: str, value: str) -> str | None:
@@ -136,10 +135,6 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
         shape = resources.shape_of(facility_meta(app).partitions, t.queue)
         why = f" ({shape.why})" if shape is not None and shape.why else ""
         out += f"Whole nodes: {word} '{t.queue}' hands out only whole nodes{why}. "
-    elif t.size_why and "predates block sizes" in t.size_why and t.queue:
-        out += (f"{word.capitalize()} '{t.queue}' can give a slice of a node, but this endpoint was configured before "
-                "hpc-bridge sized blocks, so it asks for parsl's default whole node there: teardown_endpoint, then "
-                "connect_facility, to configure it again for a slice. ")
     elif t.whole_node is None and t.compute_only and t.cores_per_node and t.size_why and "parsl's" in t.size_why:
         # "counted" only where a count is shown (review round 2)
         out += ("Whether that node is shared is the facility template's own default (parsl's is the whole node), so "
@@ -347,7 +342,7 @@ def _reask_prefix(app: AppCtx | None, rt: ShapeRuntime | None) -> str:
         out += (f"The {_changed(app, rt.switch.reap_terms, rt)} was switched since, so a confirmation now starts a "
                 "block on the new terms. ")
     if app is not None and (rt.switch.terms is not None or left is not None):
-        out += _switch_fate(app, left, confirmed=False, rt=rt)
+        out += _switch_fate(app, left)
     return out
 
 def _still_left(app: AppCtx, left: LeftBlock | None) -> bool:
@@ -355,60 +350,11 @@ def _still_left(app: AppCtx, left: LeftBlock | None) -> bool:
     end (the rule warmth._prune_left applies)."""
     return left is not None and left in app.left_blocks and (left.ends_by is None or left.ends_by > time.monotonic())
 
-_HELD_NEVER = ("a held pilot never starts on its own, so it runs no task and never idle-releases: it stays in the "
-               "queue, holding hpc-bridge's check, until it is cancelled")
-
-
-def _ssh_block_fate(app: AppCtx, up: bool | None, pilots: SeenPilots | None) -> tuple[str, bool]:
-    """What an SSH endpoint's block that a switch left does now, nothing having cancelled it, and whether its pilot
-    sits held. A block that came up (`up`; None: not known) idle-releases after its last task (min_blocks=0). One that
-    never came up is its pilot (the one the last probe's verdict was about): held at the last look, it never starts and
-    never idle-releases; queued, it may still start — it runs the check queued with it, then idle-releases; never seen,
-    either may be true. ("held" in lower case: an upper-case HELD is a probe verdict's, about the current pilot.)"""
-    idle = f"idle-releases {_idle_window_text(app)} after its last task (min_blocks=0){_skipped_end(app)}"
-    if up is not False:
-        return f"it {idle}", False
-    state = pilots.subject_state if pilots is not None else None
-    if pilots is not None and pilots.subject is not None and state is not None:
-        job = pilots.subject
-        if state == "H":
-            return (f"it never came up — its pilot {job} was held at the last look ({_ago(pilots.at)}), and "
-                    f"{_HELD_NEVER}"), True
-        if state == "N":
-            return (f"it never came up — its pilot {job} was one the scheduler will not start as submitted at the "
-                    f"last look ({_ago(pilots.at)}; reason {pilots.reason(job)[:60]!r}): it never runs, and stays in "
-                    "the queue, holding hpc-bridge's check, until it is cancelled"), True
-        if state == "R":
-            return (f"it never came up — its pilot {job} was RUNNING at the last look ({_ago(pilots.at)}), its worker "
-                    f"starting: it runs hpc-bridge's check queued with it, then {idle}"), False
-        reason = pilots.reason(job)
-        why = f"; reason {reason[:60]!r}" if reason and reason.lower() != "none" else ""
-        return (f"it never came up — its pilot {job} was still queued at the last look ({_ago(pilots.at)}{why}): if "
-                f"it starts — a limit or an outage it waits on may clear — it runs hpc-bridge's check queued with it, "
-                f"then {idle}"), False
-    return (f"it never came up: if its pilot starts, it runs hpc-bridge's check queued with it, then {idle}; a pilot "
-            "the scheduler holds never starts and never idle-releases"), False
-
-
-def _switch_fate(app: AppCtx, left: LeftBlock | None, *, confirmed: bool, rt: ShapeRuntime | None = None) -> str:
-    """What became of the block a partition or account switch moved away from: nothing cancels it. On an SSH endpoint
-    a block that came up idle-releases on its own (min_blocks=0), and one that never did is said by its pilot
-    (`_ssh_block_fate`, from what the switch recorded on `rt`): a HELD one never idle-releases. stop_endpoint cancels
-    every block of the endpoint by its marker (the new choice survives the stop). A facility endpoint's `left` block is
-    named as a reconnect names one (`_left_block_clause`); None: no block of ours was known there. `confirmed`: the new
-    block is already confirmed (a stop now ends it too). A block the switch itself ends (`Switch.ends`) is said by the
-    call that ended it (counterpart_driver.end_switched)."""
-    if rt is not None and rt.switch.ends:
-        return ""
-    if facility_caps(app).can_cancel_blocks:
-        fate, held = _ssh_block_fate(app, rt.switch.left_up if rt is not None else None,
-                                     rt.switch.left_pilots if rt is not None else None)
-        if confirmed:
-            return (f"Nothing cancelled the previous block: {fate}; stop_endpoint cancels every block of this "
-                    f"endpoint, {'that one and ' if held else ''}this new one included. ")
-        return (f"Nothing cancels the previous block on a switch, even one still queued: {fate}. To end it now, call "
-                "stop_endpoint before confirming the new block: it cancels this endpoint's blocks and keeps the new "
-                f"{queue_word(app)}, account and size for the next one. ")
+def _switch_fate(app: AppCtx, left: LeftBlock | None) -> str:
+    """What became of the block a partition or account switch moved away from. A job of hpc-bridge's own is ended by the
+    switch (`Switch.ends`), and the call that ended it says so (counterpart_driver.end_switched); nothing cancels a
+    block behind Globus Compute: `left` is named as a reconnect names one (`_left_block_clause`). None: no block of
+    ours was known there."""
     if left is None:
         return ""
     clause = _left_block_clause(left, facility_meta(app).scheduler, subject="that block")
@@ -422,7 +368,7 @@ def _switch_receipt(app: AppCtx, rt: ShapeRuntime) -> str:
     if terms is None or terms == block_key(app, rt):
         return ""
     return (f"This confirmation is for a new block: the {_changed(app, terms, rt)} changed from "
-            f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch.left, confirmed=True, rt=rt))
+            f"{_old_terms(app, terms, rt)}. " + _switch_fate(app, rt.switch.left))
 
 def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ...] | None) -> str:
     """For the call that switched the partition or account, confirmed and met a REJECTED submission at once: no new
@@ -431,7 +377,7 @@ def _rejected_switch_note(app: AppCtx, rt: ShapeRuntime, switched: tuple[Any, ..
     if switched is None or switched == block_key(app, rt):
         return ""
     return (f"The {_changed(app, switched, rt)} changed from {_old_terms(app, switched, rt)} in this call. "
-            + _switch_fate(app, rt.switch.left, confirmed=False, rt=rt))
+            + _switch_fate(app, rt.switch.left))
 
 
 def _changed(app: AppCtx | None, old: tuple[Any, ...], rt: ShapeRuntime, *, back: bool = False) -> str:

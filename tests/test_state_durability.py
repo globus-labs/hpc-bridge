@@ -26,15 +26,16 @@ import psutil
 import pytest
 
 import hpc_bridge
-from hpc_bridge import config, connect, ledger, meter
+from hpc_bridge import connect, ledger, meter, server
 from hpc_bridge.facility import remote
 from hpc_bridge.facility.remote import MachineProfile, RemoteEndpointCLI, SlurmFacility, SshTarget
 from hpc_bridge.ledger import Ledger, Owner
 from hpc_bridge.server import _ensure_endpoint_up
 from hpc_bridge.state import EndpointRecord, FacilityStore, LoginNodeStore
+from tests.support.runners import _FakeRunner, _Res
 from tests.test_remote_facility import _BootstrapCLI, _FakeRemoteCLI, _kinds, _no_endpoints
 from tests.test_remote_facility import _profile as _remote_profile
-from tests.test_restart_block_record import _connect, _server, _Slurm
+from tests.test_restart_block_record import _mep_server
 
 SRC = str(Path(hpc_bridge.__file__).resolve().parents[1])   # the code under test, for a child process
 
@@ -202,8 +203,7 @@ def test_invalid_tunables_never_crash_the_server_import():
     """Slice 3 C5(a): the import failed, so the user saw "no hpc-bridge tools"."""
     bad = {k: "thirty" for k in ("HPC_BRIDGE_LEASE_STALE_S", "HPC_BRIDGE_BATCH_MARGIN_S",
                                   "HPC_BRIDGE_BATCH_MIN_FREE_MB", "HPC_BRIDGE_SYNC_WAIT_S",
-                                  "HPC_BRIDGE_METER_TIMEOUT_S", "HPC_BRIDGE_RELEASE_ATTEMPTS",
-                                  "HPC_BRIDGE_RELEASE_BACKOFF_S")}
+                                  "HPC_BRIDGE_METER_TIMEOUT_S")}
     res = subprocess.run([sys.executable, "-c", "import hpc_bridge.server"], env=_child_env(**bad),
                          capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr[-2000:]
@@ -217,16 +217,6 @@ def test_an_invalid_sync_wait_never_breaks_the_meters_command(monkeypatch, value
     monkeypatch.setenv("HPC_BRIDGE_METER_TIMEOUT_S", value)
     assert meter.timeout_s() == 15
     assert "sacct" in meter.slurm_cmd("2026-12-03T00:00:00")
-
-
-def test_an_invalid_release_retry_budget_falls_back_and_says_so(monkeypatch, capsys):
-    """Slice 3 C5(c): every stop_endpoint raised ValueError before its cancel."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_ATTEMPTS", "three")
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "6s")
-    assert config.release_attempts() == 3
-    assert config.release_backoff_s() == 6.0
-    err = capsys.readouterr().err
-    assert "HPC_BRIDGE_RELEASE_ATTEMPTS" in err and "HPC_BRIDGE_RELEASE_BACKOFF_S" in err
 
 
 # --- psutil: liveness, start time, filesystem type -------------------------------------------------------------------
@@ -300,34 +290,35 @@ def test_the_state_dirs_filesystem_is_read_from_psutils_mount_table(monkeypatch,
     assert ledger.fs_type("/homeward") == "apfs"
 
 
-# --- #7: the record of billed blocks, when it cannot be kept ---------------------------------------------------------
+# --- #7: the record of billed blocks, when it cannot be kept (on a facility endpoint; a node job is not submitted
+# without a row of its own: tests/test_block_budget.py) ---------------------------------------------------------------
 
 
 async def test_a_block_that_could_not_be_recorded_on_a_network_filesystem_is_said(monkeypatch):
     """Probe p_nfs: with the state dir on NFS the record wrote nothing and said nothing; connect said "Nothing is
     started or billed yet" to a session that could not know. Now connect and the confirming answer both say it."""
-    app = _server(monkeypatch, _Slurm(), earlier_dead=False)
+    app = _mep_server(monkeypatch, earlier_dead=False)
     app.ledger.close()
     app.ledger = None
     monkeypatch.setattr(ledger, "fs_type", lambda _p: "nfs4")      # what the mount table says for an NFS home
-    res, _ = await _connect(app)
+    res = await server._connect_facility(app, "globus1")
     assert "Nothing is started or billed yet" not in res.notice
     assert "cannot record billed blocks for later sessions" in res.notice and "nfs4" in res.notice
-    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    out = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
     assert "This block could not be recorded for later sessions" in (out.notice or "")
     assert "stop it (stop_endpoint) before you leave" in out.notice and "HPC_BRIDGE_STATE_DIR" in out.notice
 
 
 async def test_a_block_whose_record_write_failed_is_said_once(monkeypatch):
     """Any other write failure printed one stderr line per process, which reaches neither the user nor the agent."""
-    app = _server(monkeypatch, _Slurm(), earlier_dead=False)
+    app = _mep_server(monkeypatch, earlier_dead=False)
 
     def full(*_a, **_kw):
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(Ledger, "record_block", full)
-    await _connect(app)
-    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    await server._connect_facility(app, "globus1")
+    out = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
     assert "This block could not be recorded for later sessions" in (out.notice or "")
     assert "database or disk is full" in out.notice
     again = await _ensure_endpoint_up(app)
@@ -341,14 +332,16 @@ async def test_a_block_whose_record_failed_is_said_on_the_login_expired_answer_t
 
     dead = CanaryResult(ok=False, error="AuthAPIError: ('POST', 'https://auth.globus.org/v2/oauth2/token', None, 400)",
                         login_expired=True)
-    app = _server(monkeypatch, _Slurm(), earlier_dead=False, canary=dead)
+    app = _mep_server(monkeypatch, earlier_dead=False)
+    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: _FakeRunner(eid, _Res(0, "", ""),
+                                                                                   canary_result=dead)
 
     def full(*_a, **_kw):
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(Ledger, "record_block", full)
-    await _connect(app)
-    out = await _ensure_endpoint_up(app, confirm_spend=True)
+    await server._connect_facility(app, "globus1")
+    out = await _ensure_endpoint_up(app, partition="compute", confirm_spend=True)
     assert "log" in (out.notice or "").lower()                  # the login-expired answer
     assert "This block could not be recorded for later sessions" in out.notice
 
@@ -471,12 +464,9 @@ async def test_an_empty_store_file_still_records_the_pin_at_bring_up(tmp_path):
 @pytest.mark.parametrize("code", ["ENOLCK", "EOPNOTSUPP"])
 def test_a_filesystem_with_no_locks_still_takes_the_stores_writes(monkeypatch, capsys, tmp_path, code):
     """Review round 2 (3): a state dir whose filesystem has no lock service failed every write with a bare errno;
-    those writes had worked, unlocked, before. They are written unlocked (still atomic), said once on stderr. The
-    record of sent checks still fails closed there: a lost update could hide a queued check."""
+    those writes had worked, unlocked, before. They are written unlocked (still atomic), said once on stderr."""
     import errno
     import fcntl
-
-    from hpc_bridge import state
 
     def no_locks(fd, op):
         raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
@@ -488,7 +478,6 @@ def test_a_filesystem_with_no_locks_still_takes_the_stores_writes(monkeypatch, c
     assert FacilityStore(tmp_path / "facilities.json").get("h") == {"ssh_host": "h"}
     err = capsys.readouterr().err
     assert err.count("no file locks") == 1 and str(tmp_path) in err and "lose an update" in err
-    assert state.SentCheckStore(tmp_path / "sent-checks").update("eid", [{"task_id": "t"}], set()) is False
 
 
 # --- review round 2: one read-modify-write under the lock --------------------------------------------------------------
@@ -653,22 +642,3 @@ async def test_a_store_that_cannot_be_written_stops_the_bring_up_before_it_acts(
     finally:
         read_only.chmod(0o700)
         (locked_out / "endpoints.json.lock").chmod(0o600)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="flock")
-def test_a_read_on_a_filesystem_with_no_locks_says_so_for_a_read(monkeypatch, tmp_path):
-    """Review round 3 (6): the record of sent checks, read where there are no file locks, said it "was not written"."""
-    import errno
-    import fcntl
-
-    from hpc_bridge import state
-
-    sent = state.SentCheckStore(tmp_path / "sent-checks")
-    assert sent.update("eid", [{"task_id": "t"}], set())               # written while locks work
-
-    def no_locks(fd, op):
-        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
-
-    monkeypatch.setattr(fcntl, "flock", no_locks)
-    rows, problem = sent.read("eid")
-    assert rows == [] and "no file locks" in problem and "not written" not in problem, problem

@@ -89,6 +89,7 @@ from .governance import (
     abort_waits,
     add_agent,
     another_agents_envelope,
+    awaits_reading,
     ceiling,
     ceiling_unit,
     changed_words,
@@ -1746,7 +1747,7 @@ def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None
     job = f" (job {r['native_id']})" if r.get("native_id") else " (its job not known yet)"
     state = ("is still running and billing" if rt.block.since is not None
              else "is still starting, and bills while the scheduler runs it")
-    how = ("stop_endpoint releases it" if facility_caps(app).can_cancel_blocks
+    how = ("stop_endpoint ends it" if rt.block.driver is not None
            else "it ends when it idles out or reaches its walltime (hpc-bridge has no cancel channel there)")
     return f"the session's compute block it admitted{job} {state} — {how}"
 
@@ -1965,11 +1966,12 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain", *,
 
         tail += (" Its campaign(s) can still bill: " + "; ".join(_one(r) for r in camp_left)
                  + f" — call cancel('{ident}', '{mode}') again until it says down.")
-    if fac_left:   # drain-only there: final, never "call again"
-        cannot = "an abort cannot be done there, so " if mode == "abort" and any(r.mode != "abort" for r in fac_left) \
+    if drained := [r for r in fac_left if r.status != "refused"]:   # drain-only there: final, never "call again"
+        cannot = "an abort cannot be done there, so " if mode == "abort" and any(r.mode != "abort" for r in drained) \
             else ""
         tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
-                 "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
+                 "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in drained))
+    tail += "".join(f" {r.notice or r.id}" for r in fac_left if r.status == "refused")   # an earlier hpc-bridge's
     block = _admitted_block_words(app, rows) if ident.startswith("env-") else None
     rt = app.shapes.get("compute")
     current = rt.block.reservation if rt is not None and block is not None else None
@@ -2573,7 +2575,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
     walltime only where the scheduler enforces the deadline. `fresh=False`: no meter read, this facility's jobs judged
     as every other's (a teardown: it reads once it has claimed its endpoint, whose login-node ops own the channel).
     Compute blocks are not here: the stop releases those — and their budget alone is no reason to read the scheduler,
-    unless `blocks` (a stop's last read: what it released is settled by what the accounting says it ran)."""
+    unless `blocks` (a stop's last read: what it released, and a block of this session's whose walltime had run out, is
+    settled by what the accounting says it ran)."""
     led = _ledger(app)
     fac = facility_key(app)
     here = fresh and app.state.endpoint_id is not None and _can_reach(app)
@@ -2582,7 +2585,8 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
             await reconcile_pending(app, budget_s=30.0)
         ids = [e["id"] for e in led.envelopes(facility=fac)
                if any(j.get("source") != "pool_block" or (blocks and j.get("native_id"))
-                      for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))]
+                      for j in led.jobs(envelope_id=e["id"], states=JOB_LIVE))
+               or (blocks and _ran_out_unread(app, e))]
         if ids:
             await tick(app, envelope_ids=ids)
     now = sched_channel._now()
@@ -2606,6 +2610,13 @@ async def billing_jobs(app: AppCtx, *, reconcile: bool = True, fresh: bool = Tru
                 or now < float(dl) + float(j.get("walltime_s") or 0.0)):
             out.append(j)
     return out
+
+
+def _ran_out_unread(app: AppCtx, e: dict[str, Any]) -> bool:
+    """Does budget `e` hold a block of this session's that its walltime bound alone ended, its bill yet to be read?"""
+    return e.get("approved_by") == app.session_token and any(
+        awaits_reading(j) and j.get("meter_source") == RAN_OUT
+        for j in _ledger(app).jobs(envelope_id=e["id"], states=("ended",)))
 
 
 def _room_left(info: EnvelopeInfo) -> str:
@@ -2924,15 +2935,14 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     `within`: how long the scheduler's accounting is waited for. Past it a confirmed release stays `down` where the
     ledger has nothing of ours here but the released endpoint's own blocks (`_blocks_alone`); else `unconfirmed`."""
     spend_view.write_clocks(app)   # the block just released: its row says so, and names its job, before the read
-    unread: list[str] = []         # the budgets whose blocks that read was to settle, when it did not come back
+    unread: set[str] = set()       # the budgets whose blocks that read was to settle, when it did not come back
     try:   # always read again: a job admitted while the stop ran is one that can bill
         still = await asyncio.wait_for(billing_jobs(app, blocks=True), within)
     except TimeoutError:
         blocks = _blocks_alone(app, st.endpoint_id)
         if st.status != "down" or call_changed(app) is not None or blocks is None:
             return unconfirmed(st, "what of ours can still bill was not read again after the release")
-        unread = sorted({str(j["envelope_id"]) for j in blocks
-                         if j.get("native_id") and j.get("released_at") is not None})
+        unread = {str(j["envelope_id"]) for j in blocks if j.get("native_id") and j.get("released_at") is not None}
         still = await billing_jobs(app, fresh=False)   # no scheduler read: another facility's jobs, to be named
     still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     away = elsewhere(app, still)   # another facility's: named and counted, never this stop's to end or say (#368)
@@ -2942,9 +2952,15 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     block = app.shapes.get(DEFAULT_SHAPE)
     close_admission(app, newer=block.block.reservation if block is not None and block.spend_confirmed else None)
     led = _ledger(app)
+    ended_now = (st._released or "").split()   # the blocks' jobs this stop ended: one may have no figure yet
+    unread |= {str(j["envelope_id"]) for j in led.jobs(states=("ended",))
+               if awaits_reading(j) and str(j["native_id"]) in ended_now}
+    unread |= {str(e["id"]) for e in led.envelopes(facility=facility_key(app)) if _ran_out_unread(app, e)}
     if unread:
         st.notice = (f"{st.notice or ''} The scheduler's figure for what the block billed was not read yet: "
-                     f"{' or '.join(f'status({e!r})' for e in unread)} reads it.").strip()
+                     f"{' or '.join(f'status({e!r})' for e in sorted(unread))} reads it"
+                     + (", unless this PBS server keeps no job history: hpc-bridge's own estimate then stands."
+                        if sched_of(app).may_keep_no_history else ".")).strip()
     if notes:
         st.notice = f"{st.notice or ''} {' '.join(notes)}".strip()
     try:

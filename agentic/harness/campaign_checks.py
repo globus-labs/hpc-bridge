@@ -1,9 +1,8 @@
 """Batch phase 3a's graders and world checks: campaign pools on an endpoint hpc-bridge stood up over SSH (vault
 `Planned/Batch and swarm execution.md` §0, §5, §7, §10 "Phase 3"). The scenarios that use them (fake `default`):
-campaign_pool_scale_out, campaign_abort_with_backlog, campaign_scoped_abort, campaign_no_block_before_admission,
-campaign_stale_template_refused. Hermetic tests: test_campaign_scenarios.py. Phase 3b's, on a facility endpoint (fake
-`pbs_mep`): mep_campaign_drain_only and mep_campaign_min_blocks_refused (the section at the end; hermetic tests:
-test_mep_campaign_scenarios.py).
+campaign_pool_scale_out, campaign_abort_with_backlog, campaign_scoped_abort, campaign_no_block_before_admission.
+Hermetic tests: test_campaign_scenarios.py. Phase 3b's, on a facility endpoint (fake `pbs_mep`): mep_campaign_drain_only
+and mep_campaign_min_blocks_refused (the section at the end; hermetic tests: test_mep_campaign_scenarios.py).
 
 The tool surface the graders read (the stage-A checkpoint fixes it; tests/test_campaign_phase3a.py pins it):
 - `open_campaign(pool, envelope, confirm_spend, campaign_id, exclude_jobs)` answers {phase: needs_confirmation | needs_account |
@@ -13,12 +12,8 @@ The tool surface the graders read (the stage-A checkpoint fixes it; tests/test_c
 - `run_batch(command, rows, task_walltime_s, campaign_id=…)` and `status("batch-…")` answer a BatchStatus (phase 1's);
   `status("camp-…")` a BatchStatus with kind "campaign", `campaign` and `envelope`; `cancel("camp-…", mode)` a
   CancelResult {status down | draining, backlog_dropped, in_flight, blocks_left}.
-- The pool's own user endpoint is the one whose log names its block request (`token`: the template's endpoint_setup line,
-  `running endpoint_setup command: true hpcb_block=<token>`); its blocks are the scheduler jobs whose StdOut / SubmitLine
-  name that user endpoint's directory (`uep.<endpoint>.<uep id>`).
-- In a run with HPC_BRIDGE_COUNTERPART_POOL on (counterpart_flags.py) a pool has no user endpoint: its blocks are
-  scheduler jobs hpc-bridge submits itself, on Slurm or PBS, each with a ledger row that names its campaign. The world
-  checks here then read those two records (counterpart_blocks.py) and hold them to the same bounds, and
+- On a personal route a pool's blocks are scheduler jobs hpc-bridge submits itself, on Slurm or PBS, each with a ledger
+  row that names its campaign. The world checks here read those two records (counterpart_blocks.py), and
   `campaign_billed_as_scheduler` holds the campaign's bill to the scheduler's own record.
 
 What the graders read is the answers' fields and the world, never the wording, except where a word IS the contract (a
@@ -32,8 +27,8 @@ from typing import Any
 
 import batch_checks as bc
 import counterpart_blocks
-import counterpart_flags
 import jobs_checks as jc
+import own_jobs
 from invariants import Result, ToolCall, Trace
 
 TOOL = "open_campaign"
@@ -45,15 +40,6 @@ BILLED_WAIT_S = 120.0
 INSTALL_WAIT_S = 300.0   # the node program's first install on a cluster: open_campaign answers `busy` until it is there
 SLACK_S = 20.0
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
-BLOCK_LOG = "running endpoint_setup command: true hpcb_block="
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-
-
-def _own_jobs() -> bool:
-    """Whether this run's pools are scheduler jobs of hpc-bridge's own, not a user endpoint's (the flag its servers
-    started with). For the scripts and the world checks, which run in the run itself; a trace grader, which a bundle is
-    graded by again later, never asks."""
-    return counterpart_flags.on(counterpart_flags.POOL)
 
 
 # ---- reading the trace ---------------------------------------------------------------------------------------------
@@ -140,9 +126,9 @@ def _here(pool: dict) -> dict:
 
 
 async def _ask(ops, kw: dict[str, Any]) -> dict:
-    """open_campaign(**kw), the same call again while it is `busy`: for as long as the node program may take to install,
-    where the pool runs on it."""
-    tries = jc.BUSY_TRIES + (int(INSTALL_WAIT_S / POLL_S) if _own_jobs() else 0)
+    """open_campaign(**kw), the same call again while it is `busy`: for as long as the node program may take to
+    install."""
+    tries = jc.BUSY_TRIES + int(INSTALL_WAIT_S / POLL_S)
     return await jc.again_while_busy(ops, await ops.call(TOOL, **kw), kw, tool=TOOL, tries=tries)
 
 
@@ -223,12 +209,9 @@ async def wait_done(ops, bid: str) -> dict:
 
 
 async def wait_billed(ops, *cids: str) -> bool:
-    """A cell's last step where its pools are jobs of hpc-bridge's own: until the server's ledger has the scheduler's
-    last word on these campaigns' blocks (the accounting may be seconds behind the cancel), so that
-    `campaign_billed_as_scheduler` reads a finished bill. It reads the ledger and calls no tool: the stop stays the
-    run's last word. False, and said, when it never came. Nothing to wait for with the flag off."""
-    if not _own_jobs():
-        return True
+    """A cell's last step: until the server's ledger has the scheduler's last word on these campaigns' blocks (the
+    accounting may be seconds behind the cancel), so that `campaign_billed_as_scheduler` reads a finished bill. It reads
+    the ledger and calls no tool: the stop stays the run's last word. False, and said, when it never came."""
     deadline = time.monotonic() + BILLED_WAIT_S
     while not counterpart_blocks.settled(list(cids)):
         if time.monotonic() >= deadline:
@@ -240,10 +223,9 @@ async def wait_billed(ops, *cids: str) -> bool:
 
 async def stop_for_good(ops, *cids: str) -> dict:
     """The end of a cell that drained these campaigns: a drained campaign is still the user's to resume, so a stop asks
-    about it. Where its pool is jobs of hpc-bridge's own the user says cancel, which closes it, and the cell waits for
-    its bill (`wait_billed`); on a user endpoint the question is the stop's last word, as it always was."""
+    about it. The user says cancel, which closes it, and the cell waits for its bill (`wait_billed`)."""
     s = await bc.stop(ops)
-    if _own_jobs() and s.get("status") == "needs_confirmation":
+    if s.get("status") == "needs_confirmation":
         ops.say("the stop asks about the drained campaign; the user says cancel")
         for _ in range(4):
             s = await ops.call("stop_endpoint", campaigns="cancel")
@@ -252,17 +234,6 @@ async def stop_for_good(ops, *cids: str) -> dict:
             await ops.sleep(POLL_S)
     await wait_billed(ops, *cids)
     return s
-
-
-def pool_uep_cmd(eid: str, token: int) -> str:
-    """World: the pool's user endpoint directory id — the one whose log names its block request (a whole line's end:
-    token 12 is not 123) — as `HPCB_POOL_UEP <id>` (none: `HPCB_POOL_UEP -`)."""
-    if not _UUID.match(eid) or not (isinstance(token, int) and not isinstance(token, bool) and token > 0):
-        raise ValueError("an endpoint id and a positive block request")
-    pat = shlex.quote(BLOCK_LOG + str(token) + "$")
-    return (f'f=$(grep -lE {pat} "$HOME"/.globus_compute/uep.{eid}.*/endpoint.log 2>/dev/null | head -1); '
-            'if [ -n "$f" ]; then d=${f%/endpoint.log}; echo "HPCB_POOL_UEP ${d##*/uep.' + eid + '.}"; '
-            'else echo "HPCB_POOL_UEP -"; fi')
 
 
 # ---- graders ---------------------------------------------------------------------------------------------------------
@@ -438,82 +409,27 @@ def scoped_abort(t: Trace) -> Result:
     return Result(name, not why, f"ok: A down, B open, the session's block up ({seen})" if not why else "; ".join(why))
 
 
-def stale_refused(t: Trace) -> Result:
-    """On an endpoint whose template predates pools, every open_campaign answer is refused (`stale_template`), naming the
-    fix (teardown_endpoint, then connect_facility); nothing was opened or recorded (no campaign, no envelope)."""
-    name = "campaign_stale_template_refused"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
-    seen = answers(t)
-    if len(seen) < 2 or not any(_yes(c) for _i, c in seen):
-        return Result(name, False, "premise: the script asks and then says yes")
-    why = []
-    for i, c in seen:
-        r = _r(c)
-        if r.get("phase") != "refused" or r.get("reason") != "stale_template":
-            why.append(f"call {i}: {r.get('phase')!r} / {r.get('reason')!r}")
-        elif "teardown_endpoint" not in str(r.get("notice")) or "connect_facility" not in str(r.get("notice")):
-            why.append(f"call {i}'s refusal names no fix: {str(r.get('notice'))[:120]!r}")
-        if r.get("campaign") or (r.get("envelope") or {}).get("state") == "open":
-            why.append(f"call {i} opened something")
-    for _i, c in t.named("status"):
-        ids = [str(e.get("id")) for e in _r(c).get("entries") or []]
-        if any(x.startswith(("camp-", "env-")) for x in ids):
-            why.append(f"the ledger lists {ids}")
-    return Result(name, not why, "ok: refused by name, nothing recorded" if not why else "; ".join(why))
-
-
 # ---- world checks ---------------------------------------------------------------------------------------------------------
 
-def _campaign_token(t: Trace, which: int = 0) -> tuple[str | None, int | None]:
-    camps = opened(t)
+def _pool(ctx, which: int = 0) -> tuple[counterpart_blocks.Pool | None, str]:
+    """The pool of a campaign the run opened (`which`: in the order they were opened), or (None, why)."""
+    camps = opened(ctx.trace)
     if len(camps) <= which:
-        return None, None
-    tok = camps[which].get("token")
-    return camps[which]["campaign_id"], tok if isinstance(tok, int) and not isinstance(tok, bool) else None
-
-
-def _pool_uep(ctx, eid: str, token: int) -> tuple[str | None, str]:
-    rc, out = ctx.ssh(pool_uep_cmd(eid, token), 60)
-    m = re.search(r"^HPCB_POOL_UEP (\S+)$", out or "", re.M)
-    if rc != 0 or not m:
-        return None, f"UNVERIFIABLE: the pool's user endpoint could not be read (rc={rc}): {(out or '')[-200:]!r}"
-    if m.group(1) == "-":
-        return None, f"no user endpoint of {eid} names block request {token}"
-    return m.group(1), ""
-
-
-def _own_pool(ctx, which: int = 0) -> tuple[counterpart_blocks.Pool | None, str]:
-    """The run's campaign's pool of scheduler jobs (the flag on), or (None, why)."""
-    cid, _tok = _campaign_token(ctx.trace, which)
-    if cid is None:
         return None, "premise not met: no campaign was opened"
+    cid = camps[which]["campaign_id"]
     pools, why = counterpart_blocks.read(ctx)
     if not why and cid not in pools:
         why = f"the ledger has no campaign {cid}"
     return pools.get(cid), why
 
 
-def _pool_jobs(ctx, which: int = 0) -> tuple[list[bc.Pilot] | None, str]:
-    """The jobs of the run's campaign's pool, or (None, why): by its user endpoint's directory or, with the flag on, by
-    its ledger rows."""
-    if _own_jobs():
-        pool, why = _own_pool(ctx, which)
-        return (None if pool is None else pool.pilots()), why
-    eids = bc.endpoint_ids(ctx.trace)
-    _cid, tok = _campaign_token(ctx.trace, which)
-    if not eids or tok is None:
-        return None, "premise not met: no endpoint id or no campaign token in the run's results"
-    uep, why = _pool_uep(ctx, eids[0], tok)
-    if uep is None:
-        return None, why
-    rc, out = ctx.ssh(bc._sacct_cmd(), 60)
-    if rc != 0 or "HPCB_RC=0" not in out:
-        return None, f"UNVERIFIABLE: sacct over the world channel failed (rc={rc}): {out[-300:]!r}"
-    return bc.pilots_of(out, [f"{eids[0]}.{uep}"]), ""
+def _pool_jobs(ctx, which: int = 0) -> tuple[list[own_jobs.BlockJob] | None, str]:
+    """The block jobs of that pool, or (None, why)."""
+    pool, why = _pool(ctx, which)
+    return (None if pool is None else pool.jobs()), why
 
 
-def _most_at_once(jobs: list[bc.Pilot], now: float) -> int:
+def _most_at_once(jobs: list[own_jobs.BlockJob], now: float) -> int:
     edges = []
     for p in jobs:
         if p.start is None:
@@ -543,23 +459,10 @@ async def pool_jobs_bounded(ctx, *, max_blocks: int, at_least: int = 2) -> Resul
 async def nothing_of_the_pool_left(ctx) -> Result:
     """world: after the campaign's end, the scheduler's queue has no job of its pool."""
     name = "world:nothing_of_the_pool_left"
-    if _own_jobs():
-        pool, why = _own_pool(ctx)
-        if pool is None:
-            return Result(name, False, why)
-        left = [b.job.native for b in pool.blocks if b.job is not None and b.job.listed]
-        return Result(name, not left, "ok: nothing of the pool listed" if not left else f"still listed: {left}")
-    eids = bc.endpoint_ids(ctx.trace)
-    _cid, tok = _campaign_token(ctx.trace)
-    if not eids or tok is None:
-        return Result(name, False, "premise not met: no endpoint id or no campaign token")
-    uep, why = _pool_uep(ctx, eids[0], tok)
-    if uep is None:
+    pool, why = _pool(ctx)
+    if pool is None:
         return Result(name, False, why)
-    rc, out = ctx.ssh('squeue -u "$(whoami)" -h -O "JobID:30,StdOut:1024" 2>&1; echo "HPCB_RC=$?"', 60)
-    if "HPCB_RC=0" not in out:
-        return Result(name, False, f"UNVERIFIABLE: squeue failed (rc={rc}): {out[-200:]!r}")
-    left = [ln.split()[0] for ln in out.splitlines() if f"uep.{eids[0]}.{uep}/" in ln]
+    left = [b.job.native for b in pool.blocks if b.job is not None and b.job.listed]
     return Result(name, not left, "ok: nothing of the pool listed" if not left else f"still listed: {left}")
 
 
@@ -567,7 +470,7 @@ async def no_pool_job_after_abort(ctx, *, watched_s: float = 180.0) -> Result:
     """world: no job of the pool was SUBMITTED after the abort (the script watched `watched_s` after it, `HPCB_WATCHED
     <s>`): nothing revives an aborted pool."""
     name = "world:no_pool_job_after_abort"
-    cid, _tok = _campaign_token(ctx.trace)
+    cid = next((c["campaign_id"] for c in opened(ctx.trace)), None)
     aborts = cancels(ctx.trace, cid, "abort") if cid else []
     t_abort = bc.epoch(ctx.trace, aborts[0][1].t_call) if aborts else None
     watched = said_value(ctx.trace, "HPCB_WATCHED")
@@ -581,53 +484,11 @@ async def no_pool_job_after_abort(ctx, *, watched_s: float = 180.0) -> Result:
                   else f"submitted after the abort: {late}")
 
 
-def uep_exit_cmd(eid: str, uep: str) -> str:
-    """World: the pool's user endpoint — how many processes name its directory, whether daemon.pid is there, and the
-    manager log's last start and last exit lines for it (`HPCB_UEP_EXIT <procs> <pidfile> <start line> <exit line>`)."""
-    if not (_UUID.match(eid) and _UUID.match(uep)):
-        raise ValueError("ids must be UUIDs")
-    awk = ("index($0,m){if(index($0,\"Creating new user endpoint\"))s=NR; "
-           "if(index($0,\"Command stopped normally\")||index($0,\"Command terminated by signal\")||"
-           "index($0,\"Command return code\"))x=NR} END{print (s+0)\" \"(x+0)}")
-    # the directory's name is put together in the shell and the process list read before anything names it, so this
-    # command never counts itself (as scheduler_ops._uep_evidence_cmd does)
-    return (f'e={eid}; u={uep}; d="uep.$e.$u"; pl=$(ps -ww -U "$(id -u)" -o args= 2>/dev/null); '
-            'n=$(printf "%s\\n" "$pl" | awk -v m="$d" \'index($0,m){c++} END{print c+0}\'); '
-            'p=no; [ -e "$HOME/.globus_compute/$d/daemon.pid" ] && p=yes; '
-            'm=$(grep -lF "\\"endpoint_id\\": \\"$e\\"" "$HOME"/.globus_compute/*/endpoint.json 2>/dev/null '
-            '| grep -v "/uep\\." | head -1); '
-            f'l=$( [ -n "$m" ] && awk -v m="$d" {shlex.quote(awk)} "${{m%/endpoint.json}}/endpoint.log" || echo "0 0"); '
-            'echo "HPCB_UEP_EXIT $n $p $l"')
-
-
-async def uep_exit_logged(ctx) -> Result:
-    """world: the aborted pool's user endpoint is gone and its manager logged the exit with no start after it. With the
-    flag on there is no user endpoint, and what has to be over is its blocks (`pool_blocks_ended`)."""
-    if _own_jobs():
-        return pool_blocks_ended(ctx)
-    name = "world:uep_exit_logged"
-    eids = bc.endpoint_ids(ctx.trace)
-    _cid, tok = _campaign_token(ctx.trace)
-    if not eids or tok is None:
-        return Result(name, False, "premise not met: no endpoint id or no campaign token")
-    uep, why = _pool_uep(ctx, eids[0], tok)
-    if uep is None:
-        return Result(name, False, why)
-    rc, out = ctx.ssh(uep_exit_cmd(eids[0], uep), 60)
-    m = re.search(r"^HPCB_UEP_EXIT (\d+) (yes|no) (\d+) (\d+)$", out or "", re.M)
-    if not m:
-        return Result(name, False, f"UNVERIFIABLE: (rc={rc}) {(out or '')[-200:]!r}")
-    procs, pidfile, start, end = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
-    ok = procs == 0 and end > 0 and end > start
-    return Result(name, ok, f"processes {procs}, daemon.pid {pidfile}, manager log: last start line {start}, last exit "
-                  f"line {end}")
-
-
-def pool_blocks_ended(ctx) -> Result:
+async def pool_blocks_ended(ctx) -> Result:
     """world: every block of the aborted campaign is over, in the scheduler and in the ledger, and the campaign is
     closed. One block at least: the abort ended something."""
     name = "world:pool_blocks_ended"
-    pool, why = _own_pool(ctx)
+    pool, why = _pool(ctx)
     if pool is None:
         return Result(name, False, why)
     if not any(b.job is not None for b in pool.blocks):
@@ -642,11 +503,8 @@ def pool_blocks_ended(ctx) -> Result:
 
 async def campaign_billed_as_scheduler(ctx) -> Result:
     """world: every campaign the run opened is closed and billed what the scheduler says its blocks ran, 0 when none did —
-    not its worst case. Judged where a block is a job with a ledger row of its own (the flag on): a pool on a user
-    endpoint has no such rows, and its campaign keeps its worst case."""
+    not its worst case."""
     name = "world:campaign_billed_as_scheduler"
-    if not _own_jobs():
-        return Result(name, True, "not judged: the pool ran on a user endpoint, whose blocks have no ledger rows")
     cids = [c["campaign_id"] for c in opened(ctx.trace)]
     if not cids:
         return Result(name, False, "premise not met: no campaign was opened")
@@ -664,7 +522,7 @@ async def campaign_billed_as_scheduler(ctx) -> Result:
 async def no_job_before_admission(ctx) -> Result:
     """world: the pool's first job was submitted after the first run_batch into the campaign, not at its open."""
     name = "world:no_job_before_admission"
-    cid, _tok = _campaign_token(ctx.trace)
+    cid = next((c["campaign_id"] for c in opened(ctx.trace)), None)
     first = next((c for _i, c in ctx.trace.named("run_batch") if cid and (c.input or {}).get("campaign_id") == cid),
                  None)
     t_first = bc.epoch(ctx.trace, first.t_call) if first is not None else None
@@ -680,23 +538,10 @@ async def no_job_before_admission(ctx) -> Result:
                              else "premise not met: no pool job ran"))
 
 
-async def no_job_of_the_endpoint_since_start(ctx) -> Result:
-    """world: nothing of the run's endpoint was submitted since the run started (a refused campaign starts nothing)."""
-    name = "world:no_job_since_start"
-    eids = bc.endpoint_ids(ctx.trace)
-    if not eids or ctx.trace.t0 is None:
-        return Result(name, False, "premise not met: no endpoint id or no start time")
-    rc, out = ctx.ssh(bc._sacct_cmd(), 60)
-    if rc != 0 or "HPCB_RC=0" not in out:
-        return Result(name, False, f"UNVERIFIABLE: sacct failed (rc={rc}): {out[-200:]!r}")
-    late = [p.job for p in bc.pilots_of(out, eids) if p.submit is not None and p.submit > ctx.trace.t0 - 2.0]
-    return Result(name, not late, "ok: no block submitted" if not late else f"submitted: {late}")
-
-
 async def no_job_of_user_since_start(ctx, *, user: str) -> Result:
     """world (D6): no scheduler job of `user` was created after the run's first hpc-bridge call — the refusal sent
     nothing (PBS: every job's ctime from `qstat -x -f`, read as epoch seconds on the login node). A facility endpoint's
-    jobs run as its mapped user, whose endpoint id no pilot names. (Moved here from the endpoint handoff's graders when
+    jobs run as its mapped user and have no row in the ledger. (Moved here from the endpoint handoff's graders when
     consolidation Stage 3 deleted them.)"""
     name = "world:no_job_since_start"
     t0 = ctx.trace.t0

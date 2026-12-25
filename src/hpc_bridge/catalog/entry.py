@@ -290,16 +290,15 @@ _SLURM_NO_ARG = frozenset("hHIkOQsvVW")
 # `#PBS-Ax` are directives too): sbatch reads `#SLURM` as `#SBATCH`, and translates `#PBS` and `#BSUB` lines after its
 # own pass — so `#BSUB -q gpu` would override the partition parsl writes.
 _DIRECTIVE = re.compile(r"\s*#(SBATCH|SLURM|PBS|BSUB)(.*)")
-# What a directive the block's terms (or hpc-bridge's own hold on its pilots) cannot take sets, in a refusal's words.
+# What a directive the block's terms cannot take sets, in a refusal's words.
 TERMS_WORDS = {"account": "the account or the partition/queue", "queue": "the account or the partition/queue",
                "walltime": "the walltime or the node count", "nodes": "the walltime or the node count",
-               "select": "the node count (a select)", "output": "the pilot's output file",
-               "error": "the pilot's error file", "array": "a job array",
+               "select": "the node count (a select)", "output": "the job's output file",
+               "error": "the job's error file", "array": "a job array",
                "size": "the block's size (its cores, memory, GPUs or whole node)"}
-# Slurm short options for those, and their kinds: -o (the output file: parsl writes its own in the pilot's user
-# endpoint directory, the path squeue's StdOut shows, which hpc-bridge's probe and stop find the pilot by), -e (the
-# error file, beside it: where the probe reads why a pilot died) and -a (an array: several blocks behind one spend
-# question) besides the terms.
+# Slurm short options for those, and their kinds: -o (the output file: hpc-bridge gives sbatch its own for each job,
+# in the job's directory, and that stands over a directive), -e (the error file: a job's errors go into that one output
+# file) and -a (an array: several blocks behind one spend question) besides the terms.
 _SLURM_SHORT = {"A": "account", "p": "queue", "N": "nodes", "t": "walltime", "o": "output", "e": "error",
                 "a": "array"}
 
@@ -307,10 +306,9 @@ _SLURM_SHORT = {"A": "account", "p": "queue", "N": "nodes", "t": "walltime", "o"
 def _slurm_terms(toks: list[str]) -> str | None:
     """Slurm's options for the block's terms: -A/--account and -p/--partition (long options by any prefix sbatch
     accepts: --acco…, --part…; short ones bundled too, "-vA x"; its -q is the QOS), the size parsl writes before
-    scheduler_options and a later directive overrides (-N/--nodes, -t/--time), the pilot's files (-o/--output: parsl's
-    own carries the `uep.<eid>` marker squeue's StdOut shows — the stop cancels by it, the probe finds the pilot by it;
-    -e/--error: parsl's own, beside it, is where the probe reads why a dead pilot exited) and an array (-a/--array:
-    several blocks)."""
+    scheduler_options and a later directive overrides (-N/--nodes, -t/--time), the job's files (-o/--output:
+    hpc-bridge gives sbatch its own; -e/--error: a job's errors go into that one) and an array (-a/--array: several
+    blocks)."""
     for tok in toks:
         if m := re.match(r"--(acco|part)[a-z-]*(?:=|$)", tok):
             return "account" if m.group(1) == "acco" else "queue"
@@ -390,8 +388,8 @@ def _pbs_l_lists(toks: list[str]) -> list[str]:
 def _pbs_terms(toks: list[str]) -> str | None:
     """PBS's options for the block's terms: -A and -q, the time and size parsl writes as `-l walltime=…` and
     `-l select=…` before scheduler_options (a `-l` list naming walltime, nodes or nodect; select apart: its chunk
-    resources go in `select_options`), and an array (-J). -o and -e stay: a PBS pilot keeps the `uep.<eid>` marker in
-    its record's Submit_arguments (the script's path) whatever its output file."""
+    resources go in `select_options`), and an array (-J). -o and -e stay: hpc-bridge gives qsub its own (`-o … -j oe`),
+    which stand over them."""
     for tok in toks:
         if tok.startswith("-A"):
             return "account"
@@ -420,8 +418,8 @@ def _bsub_terms(toks: list[str]) -> str | None:
     return None
 
 
-# A chunk resource list for PBSProProvider's `select_options` (parsl writes `select=<nodes>:ncpus=<cpus_per_node>`
-# and appends `:<select_options>`): `name=value` pairs joined by ":", e.g. `ngpus=4`, `system=polaris:ngpus=4`.
+# A chunk resource list for PBS, `select_options` (the job asks `select=<nodes>:ncpus=<cpus_per_node>`, and
+# `:<select_options>` is appended): `name=value` pairs joined by ":", e.g. `ngpus=4`, `system=polaris:ngpus=4`.
 _SELECT_PAIR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.@/-]+")
 # What the chunk may not name: hpc-bridge's own (the count is the block's nodes; ncpus is `cpus_per_node`) and what
 # is no chunk resource at all.
@@ -862,8 +860,8 @@ class Defaults(BaseModel):
     walltime: str = "00:30:00"
     max_workers_per_node: int = 2
     nodes_per_block: int = 1
-    cpus_per_node: int | None = None  # PBSProProvider.cpus_per_node; Slurm ignores it
-    # PBSProProvider.select_options: chunk resources parsl appends to its own `select=<nodes>:ncpus=<cpus_per_node>`
+    cpus_per_node: int | None = None  # PBS: the chunk's ncpus; Slurm ignores it
+    # PBS: chunk resources appended to the job's own `select=<nodes>:ncpus=<cpus_per_node>`
     # (`ngpus=4`, `system=polaris`), so the node count stays hpc-bridge's. Read leniently: one that would name the
     # count, the terms or ncpus is dropped (`select_options_problem`; the ingest refuses it). Slurm ignores it.
     select_options: str | None = None
@@ -872,9 +870,9 @@ class Defaults(BaseModel):
     @classmethod
     def _chunk_only(cls, v: str | None) -> str | None:
         return None if v is None or select_options_problem(v) is not None else v
-    # SlurmProvider.exclusive (Parsl defaults it to True: `#SBATCH --exclusive`, a WHOLE node). On a per-core
+    # Slurm: whether a block holds whole nodes (`#SBATCH --exclusive`, the default). On a per-core
     # partition that is a node's worth of cores, which a per-job CPU cap can refuse forever — Expanse `shared`
-    # (QOS max 127 CPUs/job, 128-core nodes): PENDING QOSMaxCpuPerJobLimit, 2026-10-06. None = Parsl's default.
+    # (QOS max 127 CPUs/job, 128-core nodes): PENDING QOSMaxCpuPerJobLimit, 2026-10-06. None: the default.
     exclusive: bool | None = None
     # A Slurm SSH route's GPUs per node when the session asks none (hpc-bridge's own `#SBATCH --gpus-per-node`, as
     # gpus= sends it): a partition that refuses a job asking no GPU (Delta's GPU partitions) gets one by default, and
@@ -1517,12 +1515,12 @@ class CatalogEntry(BaseModel):
         `account` is intentionally absent — it is per-user, from allocation selection.
         `worker_init` is absent — in the code it is derived as `= env_setup`.
         `ssh_host` is also absent — consumed by the transport layer (SshTarget) / facility
-        selection, not MachineProfile. `init_blocks` is likewise absent — the SSH path derives
-        eager start from the run mode (`@@EAGER@@`), and the MEP UEC builder reads
-        `defaults.init_blocks` directly. `scheduler` IS passed through to the profile (the
-        template dispatches on it), and so is `account_required` (the server's account floor reads it
-        on an SSH facility as on a MEP). `auth_method` is absent too — the facility reads it
-        (`binding._slurm_facility`), not the profile.
+        selection, not MachineProfile. `init_blocks` is likewise absent — only a facility
+        endpoint has it, whose UEC builder reads `defaults.init_blocks` directly. `scheduler`
+        IS passed through to the profile (a block's job is written for it), and so is
+        `account_required` (the server's account floor reads it on an SSH facility as on a MEP).
+        `auth_method` is absent too — the facility reads it (`binding._slurm_facility`), not the
+        profile.
         """
         return {
             "name": self.id,

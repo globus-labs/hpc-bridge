@@ -3,7 +3,6 @@ account, the user's own scheduler commands, what a facility endpoint did not do 
 limits are lifted (`personal_route_pointer`), and the bare `hpc-bridge error: …` for a failure no notice explains."""
 from __future__ import annotations
 
-import math
 import time
 
 from ..context import (
@@ -32,32 +31,26 @@ def _idle_window_text(app: AppCtx) -> str:
     return "the facility's own idle window (hpc-bridge has not read one from its template for this config)"
 
 def _uep_exit_s(app: AppCtx) -> int | None:
-    """When an idle compute user endpoint of the bound facility usually exits after its last result, in seconds — the
-    template's fixed idle exit (`uep_template.uep_exit_of`): a facility endpoint's published one (Polaris: 10 × 30 s),
-    or, on an endpoint hpc-bridge stood up whose template gives each block request its own user endpoint
-    (`fresh_ueps`), hpc-bridge's own (Profile.uep_idle_heartbeats × the engine's 30 s). None: nothing fixes it (an
-    earlier plugin's endpoint, a template that sets none)."""
+    """When an idle compute user endpoint of the bound facility endpoint usually exits after its last result, in
+    seconds: the fixed idle exit of its published template (`uep_template.uep_exit_of`; Polaris: 10 × 30 s). None:
+    nothing fixes it, or it is no facility endpoint."""
     from .. import template_render, uep_template
 
-    uep = facility_uep(app)
-    if not facility_caps(app).owns_template:   # the request MEPFacility._render_ahead makes at connect: kept
-        got = uep_template.uep_exit_of(uep.template_text, {},
-                                       runtime=template_render.client_runtime(),
-                                       endpoint_version=uep.endpoint_version)
-        return got[2] if got else None
-    hb = int(getattr(app.profile, "uep_idle_heartbeats", 0) or 0)
-    if uep.fresh_ueps and hb > 0:
-        return math.ceil((hb + 2) * uep_template.HEARTBEAT_S)
-    return None
+    if facility_caps(app).owns_template:
+        return None
+    uep = facility_uep(app)   # (the request MEPFacility._render_ahead makes at connect: kept)
+    got = uep_template.uep_exit_of(uep.template_text, {}, runtime=template_render.client_runtime(),
+                                   endpoint_version=uep.endpoint_version)
+    return got[2] if got else None
 
 
-def _skipped_end(app: AppCtx, *, their: bool = False, end: str | None = None) -> str:
+def _skipped_end(app: AppCtx) -> str:
     """The clause that follows a text naming a min_blocks-0 block's idle release as its end: S6 saw it skipped after an
     external cancel, the block then held to its user endpoint's exit — at the latest to its walltime
     (`uep_template.skipped_end`)."""
     from .. import uep_template
 
-    return uep_template.skipped_end(_uep_exit_s(app), their=their, end=end)
+    return uep_template.skipped_end(_uep_exit_s(app))
 
 
 def _wall_clock(wall: float) -> str:

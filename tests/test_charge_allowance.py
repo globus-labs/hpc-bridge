@@ -15,22 +15,23 @@ from __future__ import annotations
 
 import re
 import time
-from types import SimpleNamespace
 
 import pytest
 
 from tests.fake_sched import FakeSched
+from tests.support import node_block
 from tests.test_batch_phase2a import _app as _jobs_app
 from tests.test_batch_phase2a import _confirmed, _submit
+from tests.test_counterpart_driver import rows_quick  # noqa: F401 - a pytest fixture, by name
 from tests.test_mep_stop_names_block import clock  # noqa: F401 - a pytest fixture, by name
 
 ALLOW = "3 min a facility may bill past it"
 
 
 @pytest.fixture
-def world(tmp_path):
-    sched = FakeSched(tmp_path / "sched", user="u")
-    return SimpleNamespace(tmp=tmp_path, sched=sched, app=_jobs_app(tmp_path, sched))
+def world(tmp_path, monkeypatch):
+    node_block.quick(monkeypatch, tmp_path)
+    return _jobs_app(tmp_path, FakeSched(tmp_path / "sched", user="u")).test_world
 
 
 def _flat(text: str | None) -> str:
@@ -55,11 +56,13 @@ def test_the_allowance_is_three_minutes_flat_on_every_walltime_and_never_below_a
 
 # ---- a REPL compute block's terms --------------------------------------------------------------------------------------
 
-async def test_a_compute_blocks_terms_count_the_walltime_and_the_allowance_said_once():
+async def test_a_compute_blocks_terms_count_the_walltime_and_the_allowance_said_once(tmp_path, monkeypatch):
     from hpc_bridge.server import _ensure_endpoint_up
     from tests.test_resource_requests import _app
 
-    res = await _ensure_endpoint_up(_app(), shape="compute", walltime="01:00:00")
+    node_block.quick(monkeypatch, tmp_path)
+    w = node_block.equip(_app(), tmp_path, FakeSched(tmp_path / "sched", user="u"))
+    res = await _ensure_endpoint_up(w.app, shape="compute", walltime="01:00:00")
     b = res.block
     assert (b.walltime, b.max_node_hours, b.max_charge, b.charge_basis) == ("01:00:00", 1.05, 8.4, "8 cores × 1.05 h")
     said = f"at most 1.05 node-hours: the walltime and {ALLOW}; at most 8.4 billing units: 8 cores × 1.05 h"
@@ -102,20 +105,39 @@ async def test_a_facility_stop_banks_a_busy_block_to_its_walltime_and_the_allowa
     assert _billed_s(app) == pytest.approx(7380, abs=0.01)
 
 
-async def test_a_batch_switching_to_its_next_block_banks_the_old_ones_rest_and_the_allowance():
-    """The block in front runs out its last minutes on its own after the switch: banked to its end (its ~70 s left) and
-    the 3 min a facility may bill past it — on origin/main, to its end alone."""
-    from hpc_bridge import work_queue
-    from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
+async def _next_block_due(kind, tmp_path):
+    """A batch on a node job of its own whose first row is done and whose second does not fit in the ~60 s left: the
+    world, the batch and the job. The batch asks for the next block."""
+    from hpc_bridge import governance
+    from tests.test_counterpart_driver import HOUR, _aged, _held, _row, _shares, _until
 
-    app, rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
-    app.charge_factor = 1.0
-    out, _run, runner = await _at_next_block(app)
-    before = app.released_spend
-    runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    await work_queue.tick(app, out.batch_id)
-    assert app.shapes["compute"] is not rt                             # switched
-    assert app.released_spend - before >= (60 + 180) / 3600, (before, app.released_spend)
+    w = _shares(kind, tmp_path)
+    got, _go = await _held(w, tmp_path, 1, more=1, own=True)
+    native = _row(w)["native_id"]
+    _aged(w, native, HOUR - 60)
+    await governance.tick(w.app)
+    (tmp_path / "go.0").touch()
+    await _until(w, got.batch_id, lambda got: got.phase == "needs_confirmation" and got.counts.done == 1)
+    return w, got.batch_id, native
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_a_batch_moving_to_its_next_block_banks_the_old_ones_rest_and_the_allowance(
+        kind, tmp_path, monkeypatch, rows_quick):  # noqa: F811
+    """Until the old block's end is confirmed it counts to its walltime's end (its ~60 s left) and the 3 min a facility
+    may bill past it."""
+    from tests.test_counterpart_driver import _batch, _jobs, _until
+
+    node_block.quick(monkeypatch, tmp_path)
+    w, bid, _native = await _next_block_due(kind, tmp_path)
+    rt = w.app.shapes["compute"]
+    left, before = rt.block.driver.remaining_s(), rt.spend_accrued
+    assert 0 < left <= 60
+    await _batch(w, batch_id=bid, confirm_spend=True)
+    await _until(w, bid, lambda _got: _jobs(w) == 2)
+    assert w.app.shapes["compute"] is not rt                           # moved on
+    assert rt.spend_accrued - before >= (left - 5 + 180) / 3600, (left, before, rt.spend_accrued)
 
 
 # ---- a block admitted against an envelope --------------------------------------------------------------------------------
@@ -268,30 +290,32 @@ async def test_a_facility_campaigns_block_bills_until_its_walltime_and_the_allow
     assert abs(_epoch(left.bill_until) - (first + wall + resources.CHARGE_ALLOWANCE_S)) <= 1.0, left
 
 
-async def test_a_batchs_confirmed_block_bills_until_its_end_and_the_allowance():
-    from hpc_bridge import resources, work_queue
-    from tests.test_batch_phase1 import _batch_app, _start
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_a_batchs_block_and_the_one_it_moved_on_from_bill_until_their_end_and_the_allowance(
+        kind, tmp_path, monkeypatch, rows_quick):  # noqa: F811
+    """The block a batch runs on, and the one before it whose node does not answer: that one may still run something,
+    so it is not cancelled, and it is named for as long as the scheduler lists its job."""
+    from hpc_bridge import resources, sched_channel
+    from hpc_bridge.ledger_session import ledger_of
+    from tests.test_counterpart_driver import _batch, _jobs, _until
 
-    app, _rt, _runner = await _batch_app()
-    out = await _start(app, n=2)
-    run = app.batches[out.batch_id]
-    run.backend.block_end_at = end = work_queue._now() + 600
-    left = run.backend.blocks_left(app, run, app.ledger.batch(out.batch_id))
-    mine = next(b for b in left if "stop_endpoint() releases it" in b.how_to_end)
-    assert abs(_epoch(mine.bill_until) - (end + resources.CHARGE_ALLOWANCE_S)) <= 1.0, mine
+    node_block.quick(monkeypatch, tmp_path)
+    w, bid, native = await _next_block_due(kind, tmp_path)
+    q, driver = w.app.batches[bid], w.app.shapes["compute"].block.driver
 
+    def named():
+        [mine] = [b for b in q.backend.blocks_left(w.app, q, ledger_of(w.app).batch(bid)) if b.job_id == native]
+        end = sched_channel._now() + driver.remaining_s()
+        assert abs(_epoch(mine.bill_until) - (end + resources.CHARGE_ALLOWANCE_S)) <= 2.0, mine
+        return mine
 
-async def test_the_block_a_batchs_switch_left_is_named_until_its_rest_and_the_allowance():
-    from hpc_bridge import work_queue
-    from tests.test_batch_phase1 import _at_next_block, _batch_app, _ok_report
-
-    app, _rt, _runner = await _batch_app(remaining_s=150.0, workers=3)
-    out, run, runner = await _at_next_block(app)
-    runner.futures[1].finish(_ok_report(1, remaining_s=70.0))
-    before = work_queue._now()
-    await work_queue.tick(app, out.batch_id)
-    (_job, end), = run.backend.switched_left
-    assert end >= before + 60 + 180 - 1, (end - before)      # its ~70 s left and the 3 min, as the bank counts it
+    assert 0 < driver.remaining_s() <= 60 and "stop_endpoint() releases it" in named().how_to_end
+    w.exchange.dead.update(w.exchange.nodes)
+    await _batch(w, batch_id=bid, confirm_spend=True)
+    await _until(w, bid, lambda _got: _jobs(w) == 2)
+    assert w.app.shapes["compute"].block.driver is not driver
+    assert "the block before" in named().how_to_end
 
 
 def test_a_job_and_a_swarms_job_bill_until_their_deadline_and_the_allowance(tmp_path):

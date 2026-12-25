@@ -933,7 +933,7 @@ async def test_the_swarms_job_script_starts_the_counterpart_from_the_same_place_
     text = Path(swarm_job(w)["script_path"]).read_text()
     assert '\n__hpcb_cp="$HOME/.hpc-bridge/counterpart"\n' in text
     cmd = re.search(r'^__hpcb_cmd="(.*)"$', text, re.M).group(1)
-    assert cmd.startswith("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm "), cmd
+    assert cmd.startswith(f"{NO_PROXY}'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm "), cmd
     assert "--role" not in text                                    # a missing role: the swarm's, as before
 
 
@@ -955,10 +955,14 @@ def _swarm_script(tmp_path: Path, *, nodes: int = 1, request: str | None = None,
                                   mailbox="0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7", deadline_at=2e9, **asked)
 
 
+NO_PROXY = "env HPCB_COUNTERPART_PROXY='' "   # said by every script, as its facility names none (node_job.body)
+
+
 def _node_args(script: str) -> list[str]:
     """What a script adds to a swarm's node command, after the arguments every one has."""
     cmd = re.search(r'^__hpcb_cmd="(.*)"$', script, re.M).group(1)
-    every = ("'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' --swarm swm-0123456789ab --job job-0123456789ab "
+    every = (f"{NO_PROXY}'$__hpcb_cp/node-python' '$__hpcb_cp/counterpart.py' "
+             "--swarm swm-0123456789ab --job job-0123456789ab "
              "--dir '$__hpcb_dir' --dead-man-s 3600 --deadline 2000000000 "
              "--mailbox 0b7c9a52-1d3e-4f60-8a71-92b3c4d5e6f7 --native $__hpcb_job --scheduler ")
     assert cmd.startswith(every), cmd

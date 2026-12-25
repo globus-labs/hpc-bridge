@@ -26,8 +26,14 @@ fresh install can list facilities with no login. The plugin never writes to it. 
    If you know whether the compute nodes reach the internet, say so in `compute.node_exchange`: `direct`,
    `proxy` (through the entry's `compute.node_proxy`) or `none`. The steward beside each job and block
    ([The steward beside your work](user/stewards.md)) reports from the compute node to the hosted Academy
-   exchange; with `none` hpc-bridge starts no steward there. Unset means unknown: the steward tries, and one that
-   cannot connect costs the job nothing.
+   exchange; with `none` hpc-bridge starts no steward there, and on the personal route offers no compute block or
+   campaign, since their commands travel over the exchange (`submit_job` still works). Unset means unknown: a steward
+   that cannot connect costs the job nothing, but a personal block there would bill and never answer, so say `none` or
+   `direct` where you know.
+   On the personal route a compute block is one batch job hpc-bridge submits: `env_setup` serves the login-node
+   endpoint (a job runs only the site's own part of it), `scheduler_options` go into the job's script, and
+   `max_blocks`, `init_blocks` and `available_accelerators` do nothing there (`max_workers_per_node` is only a
+   fallback).
 3. Open a pull request. A curator ingests it with `hpc-bridge-catalog <index-uuid> <seed>.yaml`
    (idempotent, keyed by subject) and it is live for everyone at the next `list_facilities()`.
 

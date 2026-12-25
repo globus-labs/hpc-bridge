@@ -19,7 +19,7 @@ import dataclasses
 import math
 import secrets
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -39,7 +39,7 @@ from . import (
 )
 from .block_runner import CommandLost
 from .config import _task_ceiling_s
-from .context import AppCtx, Block, LetGoRow, ShapeRuntime
+from .context import AppCtx, Block, ShapeRuntime
 from .counterpart_driver import NodeBlock
 from .ledger import HOLDING, JOB_LIVE, LedgerError
 from .models import BlockLeft
@@ -55,7 +55,6 @@ from .pool_backend import (
     RowRef,
     Sent,
     SliceFacts,
-    Verdict,
     Wait,
     uec_hash,
 )
@@ -118,6 +117,7 @@ class CounterpartSessionBlock(RowBackend):
     """The session's compute block, run by the node program, for one batch."""
 
     name: ClassVar[str] = "counterpart_block"
+    own_jobs: ClassVar[bool] = True
 
     batch_id: str
     rt: ShapeRuntime | None
@@ -162,9 +162,9 @@ class CounterpartSessionBlock(RowBackend):
         d = self._driver()
         unread = frozenset(r.ref for r in self.cut.values() if r.over_at is not None and not r.done())
         if self.rt is None or d is None:
-            return SliceFacts(watching=bool(unread), unread=unread)
+            return SliceFacts(unread=unread)
         return SliceFacts(job=d.native, workers=d.workers(), left_s=self._left(),
-                          seen_at=self.seen_at, watching=bool(unread), unread=unread)
+                          seen_at=self.seen_at, unread=unread)
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
         d = self._driver() if rt is None or rt is self.rt else None
@@ -229,14 +229,11 @@ class CounterpartSessionBlock(RowBackend):
         if rt.reap.why:
             self.owed = Pause(f"the block is gone (reaped): {rt.reap.why}")
             return self.owed if backlog else Wait(q.waiting)
-        if not rt.spend_confirmed:
+        driver = self._driver()
+        if not rt.spend_confirmed or driver is None:   # (every yes on this route brings a driver)
             return Pause("the block's spend is no longer confirmed")
         if hold := warmth.held_block(rt):
             return Pause(hold)
-        driver = self._driver()
-        if driver is None:   # a yes given since chose the other kind
-            return Pause("the session's block is now a Globus Compute one: resume the batch to run its rows there — "
-                         f"run_batch(batch_id={self.batch_id!r}, confirm_spend=True)")
         if driver.releasing:   # a row sent now would end with the block's job
             return Wait("the session's block is being released (stop_endpoint): its rows wait until that is settled")
         if driver.stopping is not None:   # its node refuses them; `ready` asks the scheduler for its end
@@ -272,7 +269,7 @@ class CounterpartSessionBlock(RowBackend):
             raise RuntimeError("this server is closing")
         rt.batch_inflight += 1
         rt.block.rows += 1
-        return Sent(key, rows, row, OnNode(rt, rt.block))
+        return Sent(key, rows, row, OnNode(rt, rt.block), own_job=True)
 
     def _start(self, app: AppCtx, row: Row, script: str, *, asked: bool) -> bool:
         return app.reconciler.start_or_none("batch-row", self._run_row(app, row, script, asked), key=row.task_id,
@@ -458,18 +455,6 @@ class CounterpartSessionBlock(RowBackend):
         if on.rt.batch_inflight > 0:
             on.rt.batch_inflight -= 1
 
-    def let_go(self, app: AppCtx, q: Queue) -> None:
-        """Another server holds the batch's lease now, and asks the node for these rows itself. One still running stays
-        work on the block it went out on (`AppCtx.let_go_rows`), until it ends or the ledger's row for it is settled."""
-        kept = [r for r in app.let_go_rows if not warmth._let_go_ended(app, r)]
-        for sent in q.sent.values():
-            if not sent.handle.done():
-                row = sent.rows[0]
-                kept.append(LetGoRow(block=sent.note.block, future=sent.handle, endpoint_id=app.state.endpoint_id,
-                                     batch_id=row.batch_id, index=row.idx, attempt=row.attempt))
-            self.dropped(app, sent)
-        app.let_go_rows = kept
-
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         return result if isinstance(result, Answer) else Answer()
 
@@ -539,12 +524,8 @@ class CounterpartSessionBlock(RowBackend):
             self.watched[origin].let_go()
         return self.watched[origin]
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
-        """No verdicts: each row's own answer says what became of it (`_read_some`). The block's end is seen here."""
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
         self._see_end(app)
-        none: tuple[Verdict, ...] = ()
-        for v in none:
-            yield v
 
     # ---- the block after this one ----
 
@@ -690,13 +671,18 @@ def parts(old: RowBackend | None) -> tuple[CounterpartSessionBlock | None, RowBa
 
 @dataclass
 class Handover(RowBackend):
-    """A batch resumed on a block of the other kind with rows still out. `now` sizes and sends; `before` only settles
-    what went out on its kind. One of the two is the node program's, and the other Globus Compute's."""
+    """A batch resumed on a block of the other kind with rows still out: it moved between the two routes of its
+    facility, or an earlier hpc-bridge sent them through a personal endpoint. `now` sizes and sends; `before` only
+    settles what went out on its kind. One of the two is the node program's, and the other Globus Compute's."""
 
     name: ClassVar[str] = "handover"
 
     now: RowBackend
     before: RowBackend
+
+    @property
+    def own_jobs(self) -> bool:
+        return self.now.own_jobs
 
     @property
     def node(self) -> CounterpartSessionBlock:
@@ -726,7 +712,7 @@ class Handover(RowBackend):
         self._of(sent).dropped(app, sent)
 
     def let_go(self, app: AppCtx, q: Queue) -> None:
-        self.node.let_go(app, q)   # reads only what a row of either kind has: its block, and whether it is counted
+        self.globus.let_go(app, q)   # it keeps its own, and gives back what is counted for either kind
 
     def read(self, app: AppCtx, q: Queue, sent: Sent | None, result: Any) -> Answer:
         if sent is None:
@@ -759,11 +745,9 @@ class Handover(RowBackend):
         return Recovered(answers={**node.answers, **rest.answers}, strays=node.strays + rest.strays,
                          failed=node.failed + rest.failed, pending=pending, complete=rest.complete and not pending)
 
-    async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
-        async for v in self.before.look(app, q, rec):
-            yield v
-        async for v in self.now.look(app, q, rec):
-            yield v
+    async def look(self, app: AppCtx, q: Queue, rec: Record) -> None:
+        await self.before.look(app, q, rec)
+        await self.now.look(app, q, rec)
 
     async def next_block(self, app: AppCtx, q: Queue, rec: Record) -> NextBlock | None:
         return await self.now.next_block(app, q, rec)
@@ -777,14 +761,11 @@ class Handover(RowBackend):
         return None if why is None else await self.globus.stop_rows(app, q, results_dir, deadline)
 
     def blocks_left(self, app: AppCtx, q: Queue, rec: Record) -> list[BlockLeft]:
-        out = self.now.blocks_left(app, q, rec)
-        named = {b.job_id for b in out if b.job_id}
-        return out + [b for b in self.before.blocks_left(app, q, rec) if not b.job_id or b.job_id not in named]
+        return self.now.blocks_left(app, q, rec) + self.before.blocks_left(app, q, rec)
 
     def facts(self) -> SliceFacts:
         now, before = self.now.facts(), self.before.facts()
-        return dataclasses.replace(now, groups=now.groups + before.groups, watching=now.watching or before.watching,
-                                   unread=now.unread | before.unread)
+        return dataclasses.replace(now, groups=now.groups + before.groups, unread=now.unread | before.unread)
 
     def measure(self, app: AppCtx, rt: ShapeRuntime | None = None) -> BlockMeasure | None:
         return self.now.measure(app, rt)

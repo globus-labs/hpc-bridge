@@ -1073,13 +1073,11 @@ async def test_a_stop_with_nothing_bound_closes_a_waiting_swarm_on_the_recorded_
 
     from hpc_bridge import ledger_session, server
     from hpc_bridge.agents import Agent
-    from tests.support.sessions import _scripted_login
-    from tests.test_restart_block_record import EID, _server, _session_1, _Slurm
+    from tests.test_restart_block_record import EID, _cancelled, _server, _session_1, _Slurm
 
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)                                         # an earlier server's block on EID
+    _s1, job = await _session_1(monkeypatch, fac)                              # an earlier server's block on EID
     s2 = _server(monkeypatch, fac, bound=False)                                # a restart: nothing bound
-    _scripted_login(monkeypatch, releases=["released 40\n"])
     led = ledger_session.ledger_of(s2)
     sid = "swm-00000000beef"
     led.ask_swarm(sid, facility="mine", endpoint_id=EID, root_id=None, coordinator="coord",
@@ -1090,6 +1088,7 @@ async def test_a_stop_with_nothing_bound_closes_a_waiting_swarm_on_the_recorded_
     row = led.swarm(sid)
     assert row["state"] == "closed" and "stop_endpoint" in (row["close_reason"] or ""), row
     assert f"{sid} (yours, confirmed, its job not submitted yet)" in _words(st), st.notice
+    assert _cancelled(fac) == [job], st.notice                                 # and the block was stopped with it
 
 
 def test_a_swarm_whose_undecided_submit_is_mid_close_is_never_closed_as_waiting(tmp_path):
