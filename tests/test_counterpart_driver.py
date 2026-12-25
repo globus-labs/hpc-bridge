@@ -3915,6 +3915,28 @@ async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first
 @pytest.mark.slow
 @rowed
 async def test_a_row_presumed_lost_is_settled_by_its_block_s_end(w, tmp_path, monkeypatch):
+@pytest.mark.parametrize("read", ["whole", "one still runs", "not read"])
+async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node_s_rows(pbs, read):
+    """One row out has the name the node program knows it by, and another has none: it may be a task of the batch's
+    group. The service is asked for the group, and only its answer says that every task was accounted for."""
+    asked, theirs = [], pool_backend.Recovered(
+        strays=[("task-1", pool_backend.Answer())] if read == "whole" else [], pending=read == "one still runs",
+        complete=read == "whole", read_all=read != "not read")
+
+    async def service(app, q, known, groups, recorded):
+        asked.append((dict(known), list(groups)))
+        return theirs
+
+    node, came = counterpart_block.CounterpartSessionBlock("batch-1", None), asyncio.get_running_loop().create_future()
+    came.set_result(pool_backend.Answer())
+    node.found["job-1:0.0"] = came
+    both = counterpart_block.Handover(now=node, before=types.SimpleNamespace(recover=service))
+    got = await both.recover(pbs.app, pool_backend.Queue("batch-1", both), {"job-1:0.0": "0.0"}, ["group-1"], frozenset)
+    assert asked == [({}, ["group-1"])], asked
+    assert (list(got.answers), got.strays, got.pending, got.complete, got.read_all) == (
+        ["0.0"], theirs.strays, theirs.pending, theirs.complete, False), got
+
+
     """Its clock ran out in a server that could not reach the node. It is not sent again on that; what it left counts
     once the block's job is over."""
     got, _ = await _held(w, tmp_path, 2, more=1, idempotent=True)

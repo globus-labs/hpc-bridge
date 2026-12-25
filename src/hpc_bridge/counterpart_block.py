@@ -746,21 +746,18 @@ class Handover(RowBackend):
 
     async def recover(self, app: AppCtx, q: Queue, known: Mapping[str, str], groups: Sequence[str],
                       recorded: Callable[[], frozenset[str]]) -> Recovered | None:
-        if not known:   # a row with no name: the node program's have theirs before they go
-            return await self.globus.recover(app, q, known, groups, recorded)
+        """Each row is asked for where its name comes from. A row with no name can only be a task of Globus Compute's,
+        looked for in the `groups`: the node program's have theirs before they go."""
         ours = {tid: at for tid, at in known.items() if counterpart_driver.is_row_id(tid)}
         theirs = {tid: at for tid, at in known.items() if tid not in ours}
-        out: Recovered | None = None
-        for part, rows in ((self.node, ours), (self.globus, theirs)):
-            got = await part.recover(app, q, rows, groups, recorded) if rows else None
-            if got is None:
-                continue
-            out = out or Recovered(read_all=not ours)
-            out.answers.update(got.answers)
-            out.strays += got.strays
-            out.failed += got.failed
-            out.pending = out.pending or got.pending
-        return out
+        node = await self.node.recover(app, q, ours, (), recorded) if ours else None
+        rest = await self.globus.recover(app, q, theirs, groups, recorded) if theirs or groups or not ours else None
+        if not ours or rest is None:
+            return rest or node
+        node = node or Recovered()
+        pending = node.pending or rest.pending
+        return Recovered(answers={**node.answers, **rest.answers}, strays=node.strays + rest.strays,
+                         failed=node.failed + rest.failed, pending=pending, complete=rest.complete and not pending)
 
     async def look(self, app: AppCtx, q: Queue, rec: Record) -> AsyncIterator[Verdict]:
         async for v in self.before.look(app, q, rec):
