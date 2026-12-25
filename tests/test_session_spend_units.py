@@ -597,12 +597,12 @@ async def test_a_batch_is_recorded_under_the_facilitys_catalog_id(monkeypatch, h
     assert ledger_session.ledger_of(app).batch(out.batch_id)["facility"] == "anvil"
 
 
-async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(tmp_path):
+async def test_a_campaigns_batch_is_recorded_under_the_facilitys_catalog_id(world):  # noqa: F811
     from hpc_bridge import ledger_session
     from tests.fakes import fake_entry
-    from tests.test_campaign_phase3a import _opened, _rows, _world
+    from tests.test_campaign_phase3a import _opened, _rows
 
-    w = _world(tmp_path)
+    w = world
     w.app.machine, w.app.bound_entry = "access:anvil", fake_entry(id="anvil", facility_key="access")
     c = (await _opened(w.app)).campaign
     assert c is not None

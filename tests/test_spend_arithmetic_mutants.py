@@ -14,7 +14,15 @@ from hpc_bridge.profile import Profile
 from hpc_bridge.resources import Size
 from hpc_bridge.server import _ensure_endpoint_up
 from tests.fakes import FakeFacility
+from tests.support import node_block
 from tests.test_resource_requests import _app as _anvil_app
+
+
+@pytest.fixture(autouse=True)
+def _signed_in(monkeypatch, tmp_path):
+    """The block of an SSH route is a node job: its terms are stated to a user who has signed in to the exchange."""
+    node_block.quick(monkeypatch, tmp_path)
+
 
 # ---- the session's figure: the spend clock ----------------------------------------------------------------------------
 

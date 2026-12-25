@@ -36,6 +36,7 @@ from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
 from hpc_bridge.models import PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from tests.support import node_block
 from tests.test_facility_cores import ANVIL_SCHEMA, ANVIL_TEMPLATE, DELTA_SCHEMA, DELTA_TEMPLATE, SEEDS, _session
 from tests.test_resource_requests import _Sized
 from tests.test_spend_terms import _runners
@@ -46,6 +47,12 @@ if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, 
 
 DELTA_ACCOUNT = "abcd-delta-gpu"
 ANVIL_ACCOUNT = "abc123456"
+
+
+@pytest.fixture(autouse=True)
+def _signed_in(monkeypatch, tmp_path):
+    """The block of an SSH route is a node job: its terms are stated to a user who has signed in to the exchange."""
+    node_block.quick(monkeypatch, tmp_path)
 
 
 # The new model and check, imported where a test needs them, so the behaviour tests run (red) on a tree without them.

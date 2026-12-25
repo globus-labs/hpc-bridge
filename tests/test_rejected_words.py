@@ -37,6 +37,7 @@ from hpc_bridge.server import AppCtx, _ensure_endpoint_up, _run_shell, _stop_end
 from tests.fakes import fake_mep_entry
 from tests.support.runners import _FakeRunner, _Res
 from tests.support.sessions import _settle_clock, _skew
+from tests.test_batch_phase2a import pbs  # noqa: F401  (a fixture)
 from tests.test_uep_evidence import REJECTED, _lost_check_app, _put_cell, _run, _two_minutes_ago, _UuidFacility
 
 needs_posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="the login node's shell: sh, awk")
@@ -111,15 +112,10 @@ _MISSING = ("Error 2:\n\tJob is marked as MISSING since the workers failed to re
 THEN_MISSING = _task_failure(f"{_SLURM}; recode=1, stdout=, stderr={_REASON}\n", after="\n" + _MISSING)
 
 
-def _ssh_app(*, pbs=False, fresh=True) -> AppCtx:
+def _ssh_app(*, fresh=True) -> AppCtx:
     """An endpoint hpc-bridge stood up over SSH: a UUID endpoint id, a login shape, and (`fresh`) a user endpoint per
     block request, whose number names its log."""
-    fac = _UuidFacility(EID, fresh=fresh)
-    if pbs:
-        from types import SimpleNamespace
-
-        fac.profile = SimpleNamespace(scheduler="pbs")
-    return AppCtx(facility=fac, profile=Profile())
+    return AppCtx(facility=_UuidFacility(EID, fresh=fresh), profile=Profile())
 
 
 def _refusing(app: AppCtx, exc: BaseException) -> None:
@@ -254,14 +250,14 @@ async def test_run_shell_meeting_the_rejection_names_the_account_it_sent_and_the
     assert "no account" not in out.notice and _named_log(app) in out.notice and runner.commands == []
 
 
-async def test_a_pbs_refusal_is_quoted_in_the_facilitys_word_for_a_queue(monkeypatch):
-    app = _ssh_app(pbs=True)
-    _refusing(app, PBS)
-    res = await _ensure_endpoint_up(app, partition="debug", account="proj", confirm_spend=True)
+async def test_a_pbs_refusal_is_quoted_in_the_facilitys_word_for_a_queue(pbs):  # noqa: F811
+    """The block is a node job here: the reply is qsub's own."""
+    pbs.sched.knob(refuse=True)
+    res = await _ensure_endpoint_up(pbs.app, partition="workq", account="proj", walltime="01:00:00",
+                                    confirm_spend=True)
     assert res.status == "down" and res.notice.startswith(
-        "the scheduler REJECTED the block submission (submitted on queue 'debug', account 'proj'). Its reply, "
-        f"{_QUOTED}: 'qsub: Unknown queue'.")
-    assert "Submit command 'qsub" not in res.notice                  # parsl's wrapper, not the scheduler
+        "the scheduler REJECTED the block submission (submitted on queue 'workq', account 'proj', walltime 01:00:00). "
+        f"Its reply, {_QUOTED}: 'qsub: Unknown queue'."), res.notice
 
 
 async def test_a_facility_endpoint_quotes_the_reply_and_claims_no_log_it_cannot_read(monkeypatch):
