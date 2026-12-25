@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from hpc_bridge import binding, earlier, server, work_queue
 from hpc_bridge.context import AppCtx, LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
@@ -26,14 +28,15 @@ from hpc_bridge.ledger import Ledger
 from hpc_bridge.models import EndpointStatus, JobInfo
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
-from tests.fakes import FakeCatalog, fake_entry, fake_mep_entry
-from tests.support.sessions import _scripted_login
+from tests.fakes import FakeCatalog, fake_mep_entry
+from tests.support import node_block
 from tests.test_mep_server import _Status
 from tests.test_restart_block_record import (
     EID,
+    _cancelled,
     _connect,
-    _listing,
     _open,
+    _runs,
     _server,
     _session_1,
     _Slurm,
@@ -52,45 +55,45 @@ def _set(**cols) -> None:
 
 async def test_1_a_hostname_change_does_not_hide_this_machines_record(monkeypatch):
     fac = _Slurm()
-    _s1, n = await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_host="dhcp-17-4.campus.example.edu")    # the laptop moved networks: gethostname followed it
     s2 = _server(monkeypatch, fac)
-    res, seen = await _connect(s2, _listing(n=n))
-    assert len(seen) == 1 and "An earlier hpc-bridge session left block job 40 (RUNNING)" in res.notice
+    res, seen = await _connect(s2)
+    assert len(seen) == 1 and f"An earlier hpc-bridge session left block job {job} (RUNNING)" in res.notice
     assert "Nothing is started or billed yet" not in res.notice
     s3 = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, releases=["released 40\n"])
     stop = await _stop_endpoint(s3)
-    assert stop.status == "down" and stop.spend_stopped is True and "released 40" in stop.notice
+    assert stop.status == "down" and stop.spend_stopped is True and f"released {job}" in stop.notice
+    assert _cancelled(fac) == [job]
 
 
 async def test_1_a_record_with_no_machine_identity_is_this_machines_when_its_hostname_is_this_one(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_machine=None, owner_host=earlier._me().host)     # unknown identity, this hostname (round 3's spec)
     s2 = _server(monkeypatch, fac, bound=False)
-    _scripted_login(monkeypatch, releases=["released 40\n"])
     stop = await _stop_endpoint(s2)
-    assert stop.status == "down" and stop.spend_stopped is True
+    assert stop.status == "down" and stop.spend_stopped is True and _cancelled(fac) == [job]
 
 
 async def test_1_a_record_of_another_machine_is_never_released_and_names_the_users_cancel(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_machine="0f0e0d0c-another-machine", owner_host="another-host.example")
-    s2 = _server(monkeypatch, fac, bound=False)
-    log = _scripted_login(monkeypatch, probes=[_listing()])     # still listed: left alone
+    s2 = _server(monkeypatch, fac, bound=False)                 # still listed: left alone
     st = await _stop_endpoint(s2)
-    assert [k for k, _c in log] == ["probe"] and st.status == "draining" and st.spend_stopped is not True
-    assert "another-host.example" in st.notice and "job 40" in st.notice and "scancel 40" in st.notice
+    assert _cancelled(fac) == [] and _runs(fac, job)
+    assert st.status == "draining" and st.spend_stopped is not True
+    assert "another-host.example" in st.notice and f"job {job}" in st.notice and f"scancel {job}" in st.notice
 
 
 async def test_1_an_elsewhere_record_whose_block_is_gone_is_closed_by_the_read(monkeypatch):
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     _set(owner_machine="0f0e0d0c-another-machine")
+    fac.world.sched.set(job, state="COMPLETED", end_time=time.time())
     s2 = _server(monkeypatch, fac)
-    res, seen = await _connect(s2, f"HPCB_NOW {int(time.time())}\n")   # the scheduler lists nothing of it
+    res, seen = await _connect(s2)
     assert len(seen) == 1 and _open(EID) == [] and "Nothing is started or billed yet" in res.notice
     s3 = _server(monkeypatch, fac, bound=False)
     assert (await _stop_endpoint(s3)).notice == "no endpoint was up"
@@ -125,15 +128,20 @@ class _Counted(_Slurm):
 
 
 async def _pinned(monkeypatch, fac, *, online: bool = True):
-    """Session 1 connected `mine` and left job 40; a new server pinned to `mine` (HPC_BRIDGE_MACHINE) that never
-    connected, its facility's manager online over the web or not."""
-    _s1, n = await _session_1(monkeypatch, fac)
+    """Session 1 connected `mine` and left its block (the job returned); a new server pinned to `mine`
+    (HPC_BRIDGE_MACHINE) that never connected, its facility's manager online over the web or not."""
+    _s1, job = await _session_1(monkeypatch, fac)
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "mine")
     fac.attempts = 0
     fac.manager_up = online
     s2 = _server(monkeypatch, fac)
     assert s2.state.endpoint_id is None
-    return s2, n
+    return s2, job
+
+
+def _untouched(fac) -> bool:
+    """Nothing was brought up: no endpoint over SSH, no login command, and no job beside the first."""
+    return fac.attempts == 0 and fac.world.login.commands == [] and len(node_block.submitted(fac.world)) == 1
 
 
 async def test_2_a_failed_pinned_bootstrap_is_tried_once_and_answered(monkeypatch):
@@ -145,55 +153,44 @@ async def test_2_a_failed_pinned_bootstrap_is_tried_once_and_answered(monkeypatc
     assert st.status == "down" and "Permission denied" in st.notice
 
 
-async def test_3_a_spend_question_with_the_endpoint_offline_brings_nothing_up(monkeypatch):
+@pytest.mark.parametrize("online", [False, True])
+async def test_3_a_spend_question_brings_nothing_up_whether_the_endpoint_is_online_or_not(monkeypatch, online):
     fac = _Counted()
-    s2, _n = await _pinned(monkeypatch, fac, online=False)
-    log = _scripted_login(monkeypatch)
+    s2, job = await _pinned(monkeypatch, fac, online=online)
     st = await _ensure_endpoint_up(s2)                     # the spend question: no yes
-    assert fac.attempts == 0 and log == [] and s2.built == []
-    assert st.status == "needs_confirmation" and "block job 40" in st.notice and "could not be read" in st.notice
-
-
-async def test_3_a_spend_question_with_the_endpoint_online_brings_nothing_up_either(monkeypatch):
-    fac = _Counted()
-    s2, n = await _pinned(monkeypatch, fac, online=True)
-    log = _scripted_login(monkeypatch, probes=[_listing(n=n)])
-    st = await _ensure_endpoint_up(s2)
-    assert fac.attempts == 0 and log == []                        # round 3: no web shortcut to bind it either
-    assert not [u for u in s2.built if u.get("compute")]          # no compute runner: nothing billed is near
-    assert st.status == "needs_confirmation" and "block job 40" in st.notice and "could not be read" in st.notice
+    assert _untouched(fac)                                 # round 3: no web shortcut to bind it either
+    assert st.status == "needs_confirmation" and f"block job {job}" in st.notice and "could not be read" in st.notice
 
 
 async def test_3_a_record_of_another_facility_never_brings_a_pinned_session_up(monkeypatch):
     fac = _Counted()
-    s2, _n = await _pinned(monkeypatch, fac, online=False)
+    s2, job = await _pinned(monkeypatch, fac, online=False)
     monkeypatch.setenv("HPC_BRIDGE_MACHINE", "another-facility")
-    log = _scripted_login(monkeypatch)
     st = await _ensure_endpoint_up(s2, confirm_spend=False)
-    assert fac.attempts == 0 and log == [] and s2.built == [] and st.status == "needs_confirmation"
-    assert "job 40" not in st.notice
+    assert _untouched(fac) and st.status == "needs_confirmation"
+    assert f"job {job}" not in st.notice
 
 
 async def test_3_after_the_yes_the_record_is_read_before_reuse_or_a_second_block(monkeypatch):
     fac = _Counted()
-    s2, n = await _pinned(monkeypatch, fac, online=False)
+    s2, job = await _pinned(monkeypatch, fac, online=False)
     ask = await _ensure_endpoint_up(s2)                     # named unverified: nothing up
-    assert fac.attempts == 0 and "block job 40" in ask.notice
+    assert _untouched(fac) and f"block job {job}" in ask.notice
     fac.manager_up = None                                   # by the yes the endpoint answers over the web: no SSH
-    log = _scripted_login(monkeypatch, probes=[_listing(n=n)])
     st = await _ensure_endpoint_up(s2, confirm_spend=True)
     # one bring-up: the facility's own, which finds the endpoint online over the web before any SSH (round 3)
-    assert fac.attempts == 1 and [k for k, _c in log] == ["probe"]
-    assert s2.shapes["compute"].user_endpoint_config["hpcb_block"] == n and "Reused block job 40" in st.notice
+    assert fac.attempts == 1 and "squeue" in fac.world.login.commands[0]
+    assert len(node_block.submitted(fac.world)) == 1 and st.block_job_id == job
+    assert f"Reused block job {job}" in st.notice
 
 
 async def test_3_after_the_yes_an_offline_endpoint_is_brought_up_once_then_read(monkeypatch):
     fac = _Counted()
-    s2, n = await _pinned(monkeypatch, fac, online=False)
-    _scripted_login(monkeypatch, probes=[_listing(n=n)])
+    s2, job = await _pinned(monkeypatch, fac, online=False)
     st = await _ensure_endpoint_up(s2, partition="other", confirm_spend=True)
     assert fac.attempts == 1                                # the yes allows the bring-up, and it happens once
-    assert st.status == "needs_confirmation" and "block job 40" in st.notice and "second block" in st.notice
+    assert st.status == "needs_confirmation" and f"block job {job}" in st.notice and "second block" in st.notice
+    assert len(node_block.submitted(fac.world)) == 1
 
 
 # --- 4. a failed ask: released all the same, never down ---------------------------------------------------------------
@@ -203,16 +200,15 @@ async def test_4_a_failed_ask_still_releases_that_endpoint_and_answers_unconfirm
     from hpc_bridge import sched_jobs
 
     fac = _Slurm()
-    await _session_1(monkeypatch, fac)
+    _s1, job = await _session_1(monkeypatch, fac)
     s2 = _server(monkeypatch, fac, bound=False)
 
     async def slow(app, budget_s=20.0, adopt=True):
         raise TimeoutError
 
     monkeypatch.setattr(sched_jobs, "hand_results", slow)
-    log = _scripted_login(monkeypatch, releases=["released 40\n"])
     st = await _stop_endpoint(s2)
-    assert [k for k, _c in log] == ["release"] and "released 40" in st.notice
+    assert _cancelled(fac) == [job] and f"released {job}" in st.notice
     assert st.status == "draining" and st.spend_stopped is not True
 
 
@@ -270,7 +266,7 @@ def test_6_on_a_facility_endpoint_a_gone_senders_row_still_holds_its_slot():
     led._con.execute("update task set state = 'presumed_lost', sent_pid = 4242, admitted_at = admitted_at - 3600 "
                      "where state = 'in_flight'")
     assert led.reserve("b1", _owner(), 1, uec_hash="h", by_sender=False) == []      # MEP: it holds
-    assert len(led.reserve("b1", _owner(), 1, uec_hash="h")) == 1                   # SSH: its wrapper has ended
+    assert len(led.reserve("b1", _owner(), 1, uec_hash="h")) == 1                   # a node job's: its wrapper has ended
 
 
 def test_6_the_presumption_docstring_says_what_holds_now():
@@ -303,6 +299,3 @@ async def test_7_a_facility_endpoints_record_is_named_as_possibly_ended(monkeypa
     await _ensure_endpoint_up(s1, confirm_spend=True)
     res = await server._connect_facility(mep_server(dead=True), "globus1")
     assert "not verified" in res.notice and "may have ended" in res.notice
-
-
-_ = fake_entry

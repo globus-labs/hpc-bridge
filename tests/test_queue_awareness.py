@@ -34,7 +34,9 @@ from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.models import PartitionShape, ShellOutcome
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
+from tests.fake_sched import FakeSched
 from tests.fakes import FakeFacility
+from tests.support import node_block
 from tests.test_facility_cores import DELTA_SCHEMA, DELTA_TEMPLATE, _session
 from tests.test_spend_terms import _runners, _ssh_connect
 
@@ -582,54 +584,35 @@ async def test_a_busy_login_worker_is_never_queued_behind(monkeypatch, busy):
     assert out.phase == "failed" and out.notice == "not read: the login worker is busy", out
 
 
-def _probe(state: str, job: str = "4242") -> scheduler_ops.PilotProbe:
-    return scheduler_ops.PilotProbe("queued", "", frozenset({job}), (), live=((job, state, "Priority", "PENDING"),),
-                                    subject=job)
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+async def test_the_provisioning_answer_says_when_the_queued_block_is_planned_to_start(monkeypatch, tmp_path):
+    """The session's block, a job of hpc-bridge's own: while it waits in the queue, each answer carries the scheduler's
+    planned start; with none given, and once the job runs, nothing is said of one."""
+    from tests.test_batch_phase2a import _app as _world_app
 
-
-def test_only_a_pilot_still_waiting_to_start_is_asked_about():
-    assert server._queued_pilot(_probe("P")) == "4242"
-    assert server._queued_pilot(_probe("Q")) == server._queued_pilot(_probe("W")) == "4242"
-    for state in ("H", "N", "R"):
-        assert server._queued_pilot(_probe(state)) is None, state
-    assert server._queued_pilot(None) is None
-    assert server._queued_pilot(scheduler_ops.PilotProbe("unknown", "", frozenset(), ())) is None
-
-
-async def test_the_provisioning_answer_says_when_the_queued_pilot_is_planned_to_start(monkeypatch):
-    app, sent = await _delta_personal(monkeypatch)
-    rt = server._shape_runtime(app, "compute")
-    rt.spend_confirmed = True
-
-    async def probe(app_, shape, rt_, eid, elapsed):
-        return "pilot 4242 is queued (Priority).", _probe("P")
-
-    monkeypatch.setattr("hpc_bridge.bring_up._probe_cold_block", probe)
-    planned = int(time.time()) + 45 * 60
-
-    async def run_shell(app_, cmd, session_id="default", shape="compute", **_kw):
-        sent.append(cmd)
-        return ShellOutcome(phase="complete", block_state="warm", exit_code=0,
-                            stdout=f"HPCB_NOW {int(time.time())} +0100\nHPCB_START {planned}\n")
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run_shell)
-    st = server.EndpointStatus(status="provisioning", block_state="provisioning", endpoint_id=app.state.endpoint_id,
-                               notice="allocating nodes on 'gpuA40x4'…")
-    applied = server._Applied(named=set(), partition="gpuA40x4", account=DELTA_ACCOUNT, receipt="",
-                              switched_from=None, was_confirmed=True, ignored_partition=None, ignored_size=[])
-    out = await server._finish_answer(app, "compute", rt, applied, server._Pending(st, 120.0, True))
-    assert sent == [queues.queued_cmd("slurm", "4242")], sent
-    assert "The scheduler estimates pilot 4242 will start ~" in out.notice, out.notice
+    node_block.quick(monkeypatch, tmp_path)
+    sched = FakeSched(tmp_path / "sched", user="u")
+    w = node_block.equip(_world_app(tmp_path, sched), tmp_path, sched)
+    st = await node_block.yes(w, partition="main", walltime="01:00:00")
+    job = st.block_job_id
+    assert st.status == "provisioning" and job and "The scheduler estimates" not in st.notice, st.notice
+    sched.set(job, expected_start=time.time() + 45 * 60)
+    st = await _ensure_endpoint_up(w.app)
+    assert st.status == "provisioning" and st.block_job_id == job, st
+    assert f"The scheduler estimates job {job} will start ~" in st.notice, st.notice
     assert (" facility time (in ~45 min) — its backfill plan (squeue --start), an estimate that moves with the queue, "
-            "never a promise.") in out.notice, out.notice
-    assert out.block_job_id == "4242"
+            "never a promise.") in st.notice, st.notice
+    sched.set(job, state="RUNNING", start_time=time.time())   # it runs, its node program still starting
+    asked = len(sched.calls("squeue"))
+    st = await _ensure_endpoint_up(w.app)
+    assert st.status == "provisioning" and "The scheduler estimates" not in st.notice, st.notice
+    assert not any("--start" in argv for argv in sched.calls("squeue")[asked:])
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 async def test_a_queued_jobs_status_says_when_the_scheduler_plans_to_start_it(tmp_path):
     """Jobs mode (the fake Slurm of batch phase 2a, under real bash): a PENDING job's status carries squeue's planned
     start (the fake prints it as Slurm does, in local time, ignoring SLURM_TIME_FORMAT); with none, nothing is said."""
-    from tests.fake_sched import FakeSched
     from tests.test_batch_phase2a import _app as _world_app
     from tests.test_batch_phase2a import _confirmed
 

@@ -324,20 +324,16 @@ def test_r2_a_running_tasks_words_never_outlast_the_block():
 
 async def test_r2_a_reused_earlier_block_states_what_is_left_of_its_walltime(monkeypatch):
     from hpc_bridge.ledger import Ledger
-    from tests.test_restart_block_record import EID, _connect, _listing, _server, _session_1, _Slurm
+    from tests.test_restart_block_record import EID, _connect, _server, _session_1, _Slurm
 
-    class Slurm15(_Slurm):
-        def config_template(self, profile):
-            return "", {"walltime": "00:15:00"}
-
-    fac = Slurm15()
-    _s1, n = await _session_1(monkeypatch, fac)
-    led = Ledger.open()
-    led._con.execute("update block set up_at = up_at - 300 where endpoint_id = ?", (EID,))   # up since 5 min ago
+    fac = _Slurm()
+    _s1, job = await _session_1(monkeypatch, fac, walltime="00:15:00")
+    fac.world.sched.set(job, start_time=time.time() - 300, elapsed=300)   # it started, and was up, 5 min ago
+    Ledger.open()._con.execute("update block set up_at = up_at - 300 where endpoint_id = ?", (EID,))
     s2 = _server(monkeypatch, fac)
-    await _connect(s2, _listing(n=n))
+    await _connect(s2)
     st = await _ensure_endpoint_up(s2, confirm_spend=True)
-    assert st.status == "up" and "Reused block job 40" in st.notice, st.notice
+    assert st.status == "up" and f"Reused block job {job}" in st.notice, st.notice
     assert "~880s" not in st.notice, st.notice
     n_s = int(st.notice.split("a task runs up to ~")[1].split("s")[0])
     assert n_s <= 600, st.notice
