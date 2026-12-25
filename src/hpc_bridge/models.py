@@ -95,7 +95,7 @@ AccountSource = Literal["this_call", "earlier_call", "env", "none_set", "none_ne
 #   proposed     hpc-bridge's default slice on a per-core partition (a few cores and their memory): ask the user
 #   partition    a whole node because the partition hands out only whole nodes (its scheduler settings say so)
 #   facility     nothing asked and nothing known of the partition: the facility's own default (a registry entry's
-#                `exclusive`, parsl's whole node, or a facility endpoint's template)
+#                `exclusive`, the default whole node, or a facility endpoint's template)
 SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "facility"]
 # Where a block's walltime comes from (BlockTerms): ensure_endpoint_up(walltime=…) this call or an earlier one this
 # binding, or the route's default (the registry entry's, the facility details', or a facility endpoint's own).
@@ -1381,7 +1381,7 @@ class LoginShellResult(ToolAnswer):
 class AllocationOption(BaseModel):
     """One allocation the user could charge to — the agent-facing choice (from connect_facility)."""
 
-    account: str  # the value that becomes SlurmProvider.account
+    account: str  # what a job is charged to (`--account`, `-A`)
     balance: float
     units: str = "SU"
     type: str | None = None  # e.g. CPU / GPU, when the facility distinguishes them
@@ -1496,7 +1496,7 @@ class FacilityDetails(BaseModel):
     walltime: str = Field(default="00:30:00", description="Default block walltime (HH:MM:SS).")
     cpus_per_node: int | None = Field(
         default=None,
-        description="PBS only: cores per node to request (PBSProProvider.cpus_per_node). "
+        description="PBS only: cores per node to request (the job's `ncpus`). "
         "Omit for Slurm (ignored) or to accept the scheduler default. E.g. Polaris: 32.",
     )
     select_options: str | None = Field(

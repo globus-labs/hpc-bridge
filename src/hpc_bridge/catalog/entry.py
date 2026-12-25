@@ -418,8 +418,8 @@ def _bsub_terms(toks: list[str]) -> str | None:
     return None
 
 
-# A chunk resource list for PBSProProvider's `select_options` (parsl writes `select=<nodes>:ncpus=<cpus_per_node>`
-# and appends `:<select_options>`): `name=value` pairs joined by ":", e.g. `ngpus=4`, `system=polaris:ngpus=4`.
+# A chunk resource list for PBS, `select_options` (the job asks `select=<nodes>:ncpus=<cpus_per_node>`, and
+# `:<select_options>` is appended): `name=value` pairs joined by ":", e.g. `ngpus=4`, `system=polaris:ngpus=4`.
 _SELECT_PAIR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.@/-]+")
 # What the chunk may not name: hpc-bridge's own (the count is the block's nodes; ncpus is `cpus_per_node`) and what
 # is no chunk resource at all.
@@ -860,8 +860,8 @@ class Defaults(BaseModel):
     walltime: str = "00:30:00"
     max_workers_per_node: int = 2
     nodes_per_block: int = 1
-    cpus_per_node: int | None = None  # PBSProProvider.cpus_per_node; Slurm ignores it
-    # PBSProProvider.select_options: chunk resources parsl appends to its own `select=<nodes>:ncpus=<cpus_per_node>`
+    cpus_per_node: int | None = None  # PBS: the chunk's ncpus; Slurm ignores it
+    # PBS: chunk resources appended to the job's own `select=<nodes>:ncpus=<cpus_per_node>`
     # (`ngpus=4`, `system=polaris`), so the node count stays hpc-bridge's. Read leniently: one that would name the
     # count, the terms or ncpus is dropped (`select_options_problem`; the ingest refuses it). Slurm ignores it.
     select_options: str | None = None
@@ -870,9 +870,9 @@ class Defaults(BaseModel):
     @classmethod
     def _chunk_only(cls, v: str | None) -> str | None:
         return None if v is None or select_options_problem(v) is not None else v
-    # SlurmProvider.exclusive (Parsl defaults it to True: `#SBATCH --exclusive`, a WHOLE node). On a per-core
+    # Slurm: whether a block holds whole nodes (`#SBATCH --exclusive`, the default). On a per-core
     # partition that is a node's worth of cores, which a per-job CPU cap can refuse forever — Expanse `shared`
-    # (QOS max 127 CPUs/job, 128-core nodes): PENDING QOSMaxCpuPerJobLimit, 2026-10-06. None = Parsl's default.
+    # (QOS max 127 CPUs/job, 128-core nodes): PENDING QOSMaxCpuPerJobLimit, 2026-10-06. None: the default.
     exclusive: bool | None = None
     # A Slurm SSH route's GPUs per node when the session asks none (hpc-bridge's own `#SBATCH --gpus-per-node`, as
     # gpus= sends it): a partition that refuses a job asking no GPU (Delta's GPU partitions) gets one by default, and
