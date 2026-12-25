@@ -2,10 +2,10 @@
 break: a stop does what the user asked of what it asked about, within one budget that fits a client's tool call, and
 says exactly what it did.
 
-A. A kept campaign's scope was read in the time the swarms' ends and the campaigns' aborts share: one not read in time
-   (a hung swarm qdel, on every call) was kept by its block request, the release found no user endpoint of it and
-   refused, and the session's own block billed on — while the answer said each campaign's pool "was spared by the
-   release", of a release that never went.
+A. A kept campaign, or a swarm whose end hung, could leave the session's own block billing on, while the answer said each
+   kept campaign's pool "was spared by the release", of a release that never went. (A campaign's blocks are jobs of
+   their own now, which no stop of the session's block can end: what is kept of that is here, and that a kept
+   campaign's block runs on is test_stop_kinds' test_h_a_stop_releases_its_block_and_only_cancel_ends_an_untied….)
 B. (The endpoint handoff's cancel and its share of the budget: deleted with it in consolidation Stage 3.)
 C. A stop with nothing bound counted its budget from before its setup (the session's lock, each recorded endpoint's
    facility, login and reads): a slow setup left the ask's and the Jobs-mode step's reads no time, and nothing bounded
@@ -27,26 +27,32 @@ from hpc_bridge import (
     commands,
     earlier,
     ledger_session,
-    parsl_pool,
+    sched_channel,
     sched_jobs,
-    scheduler_ops,
     server,
     swarm_sched,
-    warmth,
 )
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import Ledger
-from hpc_bridge.models import EndpointStatus, ShellOutcome
+from hpc_bridge.models import EndpointStatus
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_campaign_phase3a import EID as CAMP_EID
-from tests.test_campaign_phase3a import _job, _opened, _uep, _with_rows, world  # noqa: F401 - `world`: the fixture
-from tests.test_restart_block_record import EID, _connect, _listing, _server, _session_1, _Slurm
-from tests.test_stop_kinds import JID, _a_job, _a_swarm, _an_envelope
-from tests.test_stop_kinds import _login as kinds_login
+from tests.test_campaign_phase3a import _opened, _with_rows, world  # noqa: F401 - `world`: the fixture
+from tests.test_stop_kinds import (  # noqa: F401 - `site` is the fixture
+    JID,
+    _a_job,
+    _a_swarm,
+    _block,
+    _cancels,
+    _later,
+    _on_record,
+    _queued,
+    site,
+)
 from tests.test_stop_one_ask_r2 import JID2, OTHER, _running
 
 _BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(_BASH is None, reason="needs bash")
-_FAILED = "release failed: squeue could not be read"
 
 
 def _small_budget(monkeypatch) -> float:
@@ -57,41 +63,13 @@ def _small_budget(monkeypatch) -> float:
     return 8.0
 
 
-def _session_block(w) -> tuple[str, object]:
-    """The session's own block, confirmed and up: its user endpoint (block request 777) and its job."""
-    rt = warmth._shape_runtime(w.app, "compute")
-    rt.spend_confirmed = True
-    rt.user_endpoint_config["hpcb_block"] = 777
-    uep, proc = _uep(w.home, 777)
-    return _job(w.sched, w.home, uep), proc
+# ---- A. neither a kept campaign nor a hung swarm keeps the block billing; a release that did not go spares nothing ---
 
-
-def _releases(monkeypatch, *, main: str = _FAILED, scoped: str | None = None) -> list[str]:
-    """Every release over the login channel answers `main` — a scoped one of a single user endpoint (`only`) answers
-    `scoped` when given. Returns the scoped ones sent."""
-    real = commands._run_shell
-    only: list[str] = []
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-
-    async def run(a, command, *args, **kw):
-        if "released none" in command:
-            if "if(k) print" in command:
-                only.append(command)
-                if scoped is not None:
-                    return ShellOutcome(phase="complete", exit_code=0, stdout=scoped + "\n", block_state="warm")
-            return ShellOutcome(phase="complete", exit_code=0, stdout=main + "\n", block_state="warm")
-        return await real(a, command, *args, **kw)
-
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", run)
-    return only
-
-
-# ---- A. a kept campaign never makes the release refuse, and a release that did not go spares nothing --------------
-
-async def test_red_a_a_hung_swarm_end_never_leaves_the_sessions_block_billing(world, monkeypatch):  # noqa: F811
+@pytest.mark.slow
+async def test_red_a_a_hung_swarm_end_never_leaves_the_sessions_block_billing(world, node_jobs, monkeypatch):  # noqa: F811
     app = world.app
-    sess_job, sproc = _session_block(world)
-    c = (await _opened(app)).campaign               # kept, and no user endpoint of its own ever started
+    native = await _block(world)
+    c = (await _opened(app)).campaign               # kept, and no block of its own ever started
     sid = _a_swarm(app, CAMP_EID)
     budget = _small_budget(monkeypatch)
 
@@ -100,128 +78,109 @@ async def test_red_a_a_hung_swarm_end_never_leaves_the_sessions_block_billing(wo
         return ""
 
     monkeypatch.setattr(swarm_sched, "end_job", hung)
-    try:
-        t0 = time.monotonic()
-        st = await server._stop_endpoint(app, swarms="cancel", campaigns="keep", agent=Agent(id="coord"))
-        took = time.monotonic() - t0
-        assert world.sched.job(sess_job)["state"] == "CANCELLED", (st.status, st.notice)
-        assert took < budget + 2.0, f"the stop took {took:.1f} s of its {budget:g} s"
-        assert c.campaign_id in st.notice and f"Not ended: swarm(s) {sid}" in st.notice, st.notice
-    finally:
-        sproc.kill()
+    t0 = time.monotonic()
+    st = await server._stop_endpoint(app, swarms="cancel", campaigns="keep", agent=Agent(id="coord"))
+    took = time.monotonic() - t0
+    assert _cancels(world) == [native] and world.sched.job(native)["state"] == "CANCELLED", (st.status, st.notice)
+    assert took < budget + 2.0, f"the stop took {took:.1f} s of its {budget:g} s"
+    assert st.status != "down" and st.spend_stopped is not True, st       # the swarm may still bill
+    assert c.campaign_id in st.notice and f"Not ended: swarm(s) {sid}" in st.notice, st.notice
 
 
-async def test_red_a_a_keep_scope_that_finds_no_user_endpoint_spares_nothing(world):  # noqa: F811
-    sess_job, sproc = _session_block(world)
-    try:
-        cmd = scheduler_ops._release_cmd("slurm", CAMP_EID, keep=((), (4242,)))   # no user endpoint names 4242
-        said = (await parsl_pool._login(world.app, cmd)).strip().splitlines()[-1]
-        assert said == f"released {sess_job}", said
-        assert world.sched.job(sess_job)["state"] == "CANCELLED"
-    finally:
-        sproc.kill()
-
-
-async def test_pin_a_a_kept_campaigns_pool_is_spared_whether_or_not_it_was_read(world, monkeypatch):  # noqa: F811
-    """Holds on f0e2deb (its read times out, and the block request keeps the pool); fails if a campaign not read
-    spared nothing — the reviewer's first remedy, which would cancel a running pool the user kept."""
+@pytest.mark.slow
+async def test_red_a_a_release_that_did_not_go_never_says_what_it_kept_was_spared_by_it(
+        world, site, node_jobs, monkeypatch):  # noqa: F811
+    own = await _block(world)
     c, _b = await _with_rows(world, 4)
-    uep, proc = _uep(world.home, c.token)
-    pool_job = _job(world.sched, world.home, uep)
-    sess_job, sproc = _session_block(world)
-    _small_budget(monkeypatch)
+    site.start()
+    [block] = site.up()                             # the kept campaign's, a job of its own
+    real = sched_channel._login
 
-    async def unread(self, a, camp):
-        await asyncio.sleep(12.0)
+    async def no_cancel(a, cmd):
+        if "scancel" in cmd:
+            raise ConnectionError("the login shape did not answer")
+        return await real(a, cmd)
 
-    monkeypatch.setattr(parsl_pool.ParslPool, "listing", unread)
-    try:
-        st = await server._stop_endpoint(world.app, campaigns="keep")
-        assert world.sched.job(pool_job)["state"] == "RUNNING" and proc.poll() is None, (st.status, st.notice)
-        assert world.sched.job(sess_job)["state"] == "CANCELLED", (st.status, st.notice)
-    finally:
-        proc.kill()
-        sproc.kill()
-
-
-async def test_red_a_a_release_that_did_not_go_never_says_what_it_kept_was_spared_by_it(world, monkeypatch):  # noqa: F811
-    c, _b = await _with_rows(world, 2)
-    _releases(monkeypatch)
+    monkeypatch.setattr(sched_channel, "_login", no_cancel)
     st = await server._stop_endpoint(world.app, campaigns="keep")
-    assert st.status == "draining" and st.spend_stopped is not True and c.campaign_id in st.notice, st
-    assert "spared by the release" not in st.notice and "squeue could not be read" in st.notice, st.notice
+    assert st.status == "draining" and st.spend_stopped is not True, st
+    assert {world.sched.job(j)["state"] for j in (own, block)} == {"RUNNING"}
+    for named in (own, c.campaign_id, "the login shape did not answer"):  # what bills on, and why
+        assert named in st.notice, (named, st.notice)
+    assert "spared" not in st.notice and "released" not in st.notice, st.notice
 
 
 # ---- C. a stop with nothing bound: its budget starts after its setup, which is bounded ------------------------------
 
-async def _cold(monkeypatch, *, setup_s: float, slow_s: float = 0.0):
-    """A stop with nothing bound, an earlier server's block (job 40) and its Jobs-mode job 4242 on record; each
-    recorded endpoint's setup takes `setup_s`, each login call `slow_s`. Returns the new server and what was sent."""
-    fac = _Slurm()
-    s1, _n = await _session_1(monkeypatch, fac)
-    _a_job(s1, _an_envelope(s1, EID), "4242")
-    s2 = _server(monkeypatch, fac, bound=False)
-    sent = kinds_login(monkeypatch)
-    real_run, real_target = commands._run_shell, earlier._target
+async def _cold(w, monkeypatch, *, setup_s: float, slow_s: float = 0.0):
+    """A stop with nothing bound, an earlier server's block and its Jobs-mode job on record; each recorded endpoint's
+    setup takes `setup_s`, each login call `slow_s`. Returns the new server's world and the two jobs."""
+    block = await _block(w)
+    job = _queued(w, w.app)
+    w2 = _later(w)
+    real_login, real_target = sched_channel._login, earlier._target
 
-    async def slow_run(*a, **k):
+    async def slow_login(*a, **k):
         await asyncio.sleep(slow_s)
-        return await real_run(*a, **k)
+        return await real_login(*a, **k)
 
     async def slow_target(*a, **k):
         await asyncio.sleep(setup_s)
         return await real_target(*a, **k)
 
-    monkeypatch.setattr("hpc_bridge.commands._run_shell", slow_run)
+    monkeypatch.setattr(sched_channel, "_login", slow_login)
     monkeypatch.setattr(earlier, "_target", slow_target)
-    return s2, sent
+    return w2, block, job
 
 
 @pytest.mark.slow
-async def test_red_c_a_cold_stops_budget_starts_after_its_setup(monkeypatch):
+async def test_red_c_a_cold_stops_budget_starts_after_its_setup(world, node_jobs, monkeypatch):  # noqa: F811
     budget = _small_budget(monkeypatch)
     monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 6.0, raising=False)
-    s2, sent = await _cold(monkeypatch, setup_s=5.5, slow_s=0.6)
+    w2, block, job = await _cold(world, monkeypatch, setup_s=5.5, slow_s=0.6)
     t0 = time.monotonic()
-    st = await server._stop_endpoint(s2, jobs="cancel")
+    st = await server._stop_endpoint(w2.app, jobs="cancel")
     took = time.monotonic() - t0
-    assert any("scancel" in c and "4242" in c for c in sent), (st.status, st.notice)
+    assert _cancels(w2) == [job, block], (st.status, st.notice)
     assert took < 6.0 + budget + 2.0, f"the stop took {took:.1f} s"
 
 
-async def test_red_c_a_cold_stops_setup_is_bounded_and_what_it_did_not_reach_is_named(monkeypatch):
+@pytest.mark.slow
+async def test_red_c_a_cold_stops_setup_is_bounded_and_what_it_did_not_reach_is_named(world, node_jobs, monkeypatch):  # noqa: F811
     monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.0, raising=False)
-    s2, sent = await _cold(monkeypatch, setup_s=30.0)
+    w2, block, _job = await _cold(world, monkeypatch, setup_s=30.0)
     t0 = time.monotonic()
-    st = await server._stop_endpoint(s2, jobs="cancel")
+    st = await server._stop_endpoint(w2.app, jobs="cancel")
     took = time.monotonic() - t0
     assert took < 6.0, f"the stop took {took:.1f} s past a 1 s setup bound"
-    assert st.status == "draining" and st.spend_stopped is not True and EID in st.notice, st
-    assert "not reachable from here" in st.notice and "40" in st.notice, st.notice
-    assert not any("scancel" in c for c in sent), sent
+    assert st.status == "draining" and st.spend_stopped is not True and CAMP_EID in st.notice, st
+    assert "not reachable from here" in st.notice and block in st.notice, st.notice
+    assert _cancels(w2) == [] and len(_on_record(CAMP_EID)) == 1, _cancels(w2)
 
 
-async def test_red_c_a_cold_stop_waits_for_the_sessions_lock_only_within_its_setup(monkeypatch):
+@pytest.mark.slow
+async def test_red_c_a_cold_stop_waits_for_the_sessions_lock_only_within_its_setup(world, node_jobs, monkeypatch):  # noqa: F811
     monkeypatch.setattr("hpc_bridge.stopping.STOP_COLD_SETUP_S", 1.0, raising=False)
-    s2, sent = await _cold(monkeypatch, setup_s=0.0)
+    w2, block, _job = await _cold(world, monkeypatch, setup_s=0.0)
     held = asyncio.Event()
 
     async def hold():
-        async with s2.lock:
+        async with w2.app.lock:
             held.set()
             await asyncio.sleep(30.0)
 
     task = asyncio.create_task(hold())
     await held.wait()
+    before = len(w2.sched.calls())
     try:
         t0 = time.monotonic()
-        st = await server._stop_endpoint(s2)
+        st = await server._stop_endpoint(w2.app)
         took = time.monotonic() - t0
     finally:
         task.cancel()
     assert took < 6.0, f"the stop waited {took:.1f} s for the session's lock"
-    assert st.status == "draining" and st.spend_stopped is not True and "40" in st.notice, st
-    assert not any("squeue" in c or "scancel" in c for c in sent), sent
+    assert st.status == "draining" and st.spend_stopped is not True and block in st.notice, st
+    assert len(w2.sched.calls()) == before, w2.sched.calls()[before:]      # neither read nor cancelled
 
 
 def test_red_c_the_cold_setup_and_the_budget_fit_one_client_tool_call():
@@ -251,12 +210,14 @@ async def test_red_d_a_cancel_cut_short_names_the_jobs_no_cancel_here_reaches(wo
 
 # ---- E. a refusal names a block of this session's or of a server that is gone, the same one each time --------------
 
-async def test_red_e_a_refusal_never_names_another_live_sessions_block_as_this_ones(monkeypatch):
-    fac = _Slurm()
-    _s1, n = await _session_1(monkeypatch, fac)               # block job 40; its server still runs
-    s2 = _server(monkeypatch, fac, earlier_dead=False)
-    await _connect(s2, _listing(n=n))
-    assert sched_jobs.session_block(s2, EID) == {"block_state": "cold", "block_job_id": None}
+@pytest.mark.slow
+async def test_red_e_a_refusal_never_names_another_live_sessions_block_as_this_ones(world, node_jobs):  # noqa: F811
+    await _block(world)
+    w2 = _later(world, first_runs=True)                       # its server still runs
+    w2.app.state.endpoint_id = CAMP_EID
+    await earlier.refresh(w2.app, CAMP_EID, commands._login_runner(w2.app))
+    assert len(_on_record(CAMP_EID)) == 1
+    assert sched_jobs.session_block(w2.app, CAMP_EID) == {"block_state": "cold", "block_job_id": None}
 
 
 def test_pin_e_of_several_records_a_refusal_names_the_latest_whatever_their_order(world):  # noqa: F811
