@@ -1622,9 +1622,20 @@ async def test_a_later_server_s_stop_names_only_the_commands_of_its_own_block(w,
 
 
 @pytest.mark.slow
-async def test_a_command_whose_server_ended_inside_its_call_is_named_by_a_later_stop(w, tmp_path):
-    """No answer had given it a `poll_task` id yet. It is on the record from the send on, until its call answers."""
+@pytest.mark.parametrize("busy", ["", "record_itask", "itask_ticket"])
+async def test_a_command_whose_server_ended_inside_its_call_is_named_by_a_later_stop(w, tmp_path, monkeypatch, busy):
+    """No answer had given it a `poll_task` id yet. It is on the record from the send on, until its call answers; one
+    write of that record that finds the ledger busy is made up for while it runs."""
     await _up(w)
+    if busy:
+        real, tries = getattr(Ledger, busy), []
+
+        def busy_once(self, *a, **kw):
+            tries.append(1)
+            if len(tries) == 1:
+                raise LedgerBusy("another process holds the ledger")
+            return real(self, *a, **kw)
+        monkeypatch.setattr(Ledger, busy, busy_once)
     native = _row(w)["native_id"]
     call = asyncio.create_task(_long(w, tmp_path, sync_wait=60))
     while not (tmp_path / "began").exists():

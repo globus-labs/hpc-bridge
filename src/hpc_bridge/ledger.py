@@ -1783,10 +1783,10 @@ class Ledger:
                       (task_id, endpoint_id, shape, session_id, result_key, state_dir, handle, time.time(), block_row,
                        ticket))
 
-    def itask_ticket(self, task_id: str, ticket: str) -> None:
-        """The node took the command, as `ticket`: on its record, where it has one."""
+    def itask_ticket(self, task_id: str, ticket: str) -> bool:
+        """The node took the command, as `ticket`: on its record. False: it has none."""
         with self._tx() as c:
-            c.execute("update itask set ticket = ? where task_id = ?", (ticket, task_id))
+            return bool(c.execute("update itask set ticket = ? where task_id = ?", (ticket, task_id)).rowcount)
 
     def itask(self, task_id: str) -> dict[str, Any] | None:
         r = self._con.execute("select * from itask where task_id = ?", (task_id,)).fetchone()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import secrets
 import time
 from collections.abc import Callable
@@ -459,8 +460,10 @@ async def _dispatch_counted(
             warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
                                       runner.walltime)
             if driver is not None:   # (and for a later server, whose stop asks the node what it runs)
-                task_polls.record_interactive(app, fut.task_id, shape=shape, session_id=session_id,
-                                              result_key=result_key, handle=None, block_row=driver.row)
+                fut.record = functools.partial(
+                    task_polls.record_interactive, app, fut.task_id, shape=shape, session_id=session_id,
+                    result_key=result_key, handle=None, block_row=driver.row)
+                fut.record()
             res = await wait_result(fut, runner.timeout if sync_wait is None else min(runner.timeout, sync_wait))
         except concurrent.futures.CancelledError:
             # NOT this call (the client's cancel is asyncio's, handled below): the SDK cancelled the task before

@@ -256,6 +256,7 @@ class Sent(concurrent.futures.Future[Result]):
         self.task_id = task_id or str(uuid.uuid4())
         self.ticket = ticket             # the node's name for it, once it has taken it
         self.noted = ticket is not None  # the ticket is on its record (`Ledger.itask`)
+        self.record: Callable[..., bool] | None = None   # makes that record (a batch's row has one of its own)
         self.asked = asked or ticket is not None  # the node may have it
         self.kept_as = kept_as or (f"out/{self.task_id}" if key else None)
         self.least_s, self.stand_in = LEAST_S if least_s is None else least_s, stand_in
@@ -1007,8 +1008,9 @@ class NodeBlock:
         written or not: it is written at a later poll."""
         if s.ticket is not None and not s.noted:
             with contextlib.suppress(LedgerError):
-                self._led.itask_ticket(s.task_id, s.ticket)
-                s.noted = True
+                # (where it has no record though it should, the ledger was busy as it was sent: written now)
+                s.noted = (self._led.itask_ticket(s.task_id, s.ticket) or s.record is None
+                           or s.record(ticket=s.ticket))
 
     async def _quiet(self, wait_s: float) -> None:
         """The node gave no answer: the scheduler asked what became of the job, and a wait before the next ask."""
