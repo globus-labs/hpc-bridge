@@ -123,24 +123,11 @@ def _settle(led: Ledger, row: dict[str, Any], clock: BlockClock, mono: float, no
     clock.settled = linked or none_came or (clock.seen and not known)
 
 
-def _linked(app: AppCtx) -> set[str]:
-    """The session's rows that have their scheduler job."""
-    try:
-        led = ledger_session.ledger_if_any(app)
-        return {str(r["id"]) for r in led.session_rows(app.session_token) if r.get("native_id")} if led else set()
-    except _UNREADABLE:
-        return set()
-
-
-def settle_released(app: AppCtx, endpoint_id: str, *, asked: int) -> bool:
-    """A teardown's end is confirmed: nothing is left on `endpoint_id`, and its login node still answers. The rows of
-    the blocks there are settled (`_settle`). `asked`: `AppCtx.blocks_asked` before that end began (`cost.all_gone`).
-    True: the accounting is still to say what a job there billed that no worker had answered on."""
-    unnamed = {rid for rid, c in app.block_clocks.items()
-               if c.endpoint_id == endpoint_id and not c.settled and not c.seen}
+def settle_released(app: AppCtx, endpoint_id: str, *, asked: int) -> None:
+    """A teardown's end is confirmed: nothing is left on `endpoint_id`, so the rows of the blocks there are settled
+    (`_settle`). `asked`: `AppCtx.blocks_asked` before that end began (`cost.all_gone`)."""
     cost.all_gone(app, endpoint_id, asked=asked)
     write_clocks(app)
-    return bool(_linked(app) & unnamed)
 
 
 # ---- the session's bill ----------------------------------------------------------------------------------------------

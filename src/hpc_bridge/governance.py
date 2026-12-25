@@ -2414,7 +2414,7 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         top, open_, clash = _ceiling_room(app, accounts, b.price.unit, except_id=except_id)
         over_words = _block_over(app, b, float(top or 0.0), open_, clash)
         words += (f" It may be refused: {over_words} The yes first reads what an ended block here really billed."
-                  if e is not None and clash is None and _awaits_reading(app, e) else
+                  if clash is None and _to_read_first(app, b, account) else
                   f" It would be refused as it stands: {over_words}")
     return in_own_unit(info, b.own), words
 
@@ -2639,15 +2639,19 @@ def withdraw_unasked(app: AppCtx, shape: str, why: str) -> bool:
 async def _admit_block(app: AppCtx, shape: str, uec: dict[str, Any], b: BlockBudget) -> EndpointStatus | None:
     """`block_admission` past its early answers (a warm block's poll among them): the envelope's reading where one is
     needed, then the block's reservation — bound to the endpoint it started on, and a call in flight for the re-bind
-    guard. A budget of a job's or a campaign's is read first, as every admission in it is; the blocks' own only while a
-    block let go of still holds its worst case there, which a reading would settle: the room it frees may be the cap's
-    or the operator's ceiling's."""
+    guard. A budget of a job's or a campaign's is read first, as every admission in it is; the blocks' own only where a
+    reading may free some room (`_to_read_first`)."""
     e, p = b.envelope, b.price
-    if e is not None and (not is_block_budget(e) or _awaits_reading(app, e)):
-        t = await tick(app, envelope_ids=[e["id"]])
+    first = _to_read_first(app, b, uec.get("account"))
+    general = e is not None and not is_block_budget(e)
+    if first or general:
+        own = [str(e["id"])] if e is not None else []
+        t = await tick(app, envelope_ids=[*own, *(i for i in first if i not in own)],
+                       within_s=None if general else READ_SOON_S)
         if t.rebound:   # nothing reserved for an endpoint no longer bound
             return _changed_block(app, call_changed(app) or EndpointChanged(app, None))
-        e = _ledger(app).envelope(e["id"]) or e
+        if e is not None:
+            e = _ledger(app).envelope(e["id"]) or e
     if e is not None and (why := unit_refusal(e, p.unit, call=None)) is not None:   # a yes cannot fix it: never asked
         return _block_refused(app, "envelope_unit", f"this block: {why}.{'' if is_block_budget(e) else close_words(e)}")
     try:
@@ -2704,10 +2708,27 @@ def _being_confirmed(app: AppCtx) -> bool:
     return any(rid not in app.block_clocks for rid in app.block_confirming)
 
 
-def _awaits_reading(app: AppCtx, e: dict[str, Any]) -> bool:
-    """Does envelope `e` hold a block let go of that the scheduler's accounting has yet to settle?"""
-    return any(j.get("released_at") is not None and j.get("native_id") and j.get("state") in JOB_LIVE
-               for j in _ledger(app).jobs(envelope_id=e["id"]))
+def awaits_reading(j: dict[str, Any]) -> bool:
+    """Is ledger row `j` a compute block that was let go of, or that the scheduler lists no more, whose bill the
+    accounting has yet to give? It holds its worst case until a reading does."""
+    if j.get("source") != "pool_block" or not j.get("native_id"):
+        return False
+    return j.get("released_at") is not None if j.get("state") in JOB_LIVE else j.get("meter_source") == "unlisted"
+
+
+def _to_read_first(app: AppCtx, b: BlockBudget, account: str | None) -> list[str]:
+    """The budgets with a block in them that `awaits_reading`, which a yes to a block reads before it reserves: the room
+    that frees may be the cap's or the operator's ceiling's. Its own budget; and where the ceiling has no room as it
+    stands, those that this session's and a gone server's blocks on this route were counted in, for nobody else reads
+    them."""
+    led, e = _ledger(app), b.envelope
+    left: list[dict[str, Any]] = [e] if e is not None else []
+    if serves(app) and _over_ceiling(app, envelope_accounts(e) if e is not None else [account or ""], b.price.unit,
+                                     b.held + b.price.worst, except_id=str(e["id"]) if e is not None else None):
+        left += [x for x in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining"))
+                 if is_block_budget(x) and (e is None or x["id"] != e["id"])
+                 and (x.get("approved_by") == app.session_token or not _owner_alive(app, x))]
+    return [str(x["id"]) for x in left if any(map(awaits_reading, led.jobs(envelope_id=x["id"])))]
 
 
 def _reserve_block(app: AppCtx, e: dict[str, Any] | None, uec: dict[str, Any], b: BlockBudget) -> str:

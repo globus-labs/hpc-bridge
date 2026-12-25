@@ -89,6 +89,7 @@ from .governance import (
     abort_waits,
     add_agent,
     another_agents_envelope,
+    awaits_reading,
     ceiling,
     ceiling_unit,
     changed_words,
@@ -2925,15 +2926,14 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     `within`: how long the scheduler's accounting is waited for. Past it a confirmed release stays `down` where the
     ledger has nothing of ours here but the released endpoint's own blocks (`_blocks_alone`); else `unconfirmed`."""
     spend_view.write_clocks(app)   # the block just released: its row says so, and names its job, before the read
-    unread: list[str] = []         # the budgets whose blocks that read was to settle, when it did not come back
+    unread: set[str] = set()       # the budgets whose blocks that read was to settle, when it did not come back
     try:   # always read again: a job admitted while the stop ran is one that can bill
         still = await asyncio.wait_for(billing_jobs(app, blocks=True), within)
     except TimeoutError:
         blocks = _blocks_alone(app, st.endpoint_id)
         if st.status != "down" or call_changed(app) is not None or blocks is None:
             return unconfirmed(st, "what of ours can still bill was not read again after the release")
-        unread = sorted({str(j["envelope_id"]) for j in blocks
-                         if j.get("native_id") and j.get("released_at") is not None})
+        unread = {str(j["envelope_id"]) for j in blocks if j.get("native_id") and j.get("released_at") is not None}
         still = await billing_jobs(app, fresh=False)   # no scheduler read: another facility's jobs, to be named
     still = unlisted_ended(app, cancel, still)   # one the cancel's own read listed no more has ended
     away = elsewhere(app, still)   # another facility's: named and counted, never this stop's to end or say (#368)
@@ -2943,9 +2943,12 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     block = app.shapes.get(DEFAULT_SHAPE)
     close_admission(app, newer=block.block.reservation if block is not None and block.spend_confirmed else None)
     led = _ledger(app)
+    ended_now = (st._released or "").split()   # the blocks' jobs this stop ended: one may have no figure yet
+    unread |= {str(j["envelope_id"]) for j in led.jobs(states=("ended",))
+               if awaits_reading(j) and str(j["native_id"]) in ended_now}
     if unread:
         st.notice = (f"{st.notice or ''} The scheduler's figure for what the block billed was not read yet: "
-                     f"{' or '.join(f'status({e!r})' for e in unread)} reads it.").strip()
+                     f"{' or '.join(f'status({e!r})' for e in sorted(unread))} reads it.").strip()
     if notes:
         st.notice = f"{st.notice or ''} {' '.join(notes)}".strip()
     try:

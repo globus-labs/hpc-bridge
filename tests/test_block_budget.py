@@ -982,7 +982,6 @@ def _accounting_hangs(world, monkeypatch) -> list[Future]:  # noqa: F811
     reads = node_block.accounting_hangs(monkeypatch, world)
     monkeypatch.setattr(counterpart_driver, "RELEASE_S", 3.0)
     monkeypatch.setattr(stopping, "STOP_AFTER_S", 0.1)
-    monkeypatch.setattr(stopping, "TEARDOWN_READ_S", 0.1)
     return reads
 
 
@@ -1377,8 +1376,8 @@ async def test_a_gone_servers_block_in_a_jobs_budget_is_not_held_for_good_on_a_f
 @pytest.mark.parametrize("kind", ["ssh", "mep"])
 async def test_a_gone_servers_block_budget_frees_the_ceiling(kind, world, monkeypatch):  # noqa: F811
     """A server that ended with its budget open leaves nobody to close it: the next one drains it, and once its block
-    has certainly ended — a node job once the stop its refusal names read the scheduler's accounting, a facility
-    endpoint's by its walltime —, what it held no longer counts against the ceiling."""
+    has certainly ended — a node job once the next yes has read the scheduler's accounting, as its question said it
+    would, a facility endpoint's by its walltime —, what it held no longer counts against the ceiling."""
     from hpc_bridge import sched_channel
     from tests.test_batch_phase2a import _new_session
     from tests.test_restart_block_record import _mep_server
@@ -1398,9 +1397,9 @@ async def test_a_gone_servers_block_budget_frees_the_ceiling(kind, world, monkey
     out = await _block(app2, **ask)
     assert (out.status, out.reason) == ("refused", "envelope_ceiling"), out          # that block may still run
     if kind == "ssh":
-        world.sched.set(_running(world), state="TIMEOUT", elapsed=3600)
-        ended = await server._stop_endpoint(app2)                    # what the refusal names: it reads the accounting
-        assert ended.status == "down" and world.sched.job(_rows(app2)[0]["native_id"])["state"] == "TIMEOUT", ended
+        world.sched.set(_running(world), state="TIMEOUT", elapsed=360)
+        asked = await _block(app2, yes=False)
+        assert asked.status == "needs_confirmation" and "It may be refused" in asked.notice, asked.notice
     else:
         ran_out = sched_channel._now() + 2 * 3600 + governance.RAN_OUT_GRACE_S + 60
         monkeypatch.setattr(sched_channel, "_now", lambda: ran_out)

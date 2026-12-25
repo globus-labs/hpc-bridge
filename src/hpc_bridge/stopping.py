@@ -3,7 +3,6 @@ server.py, consolidation Stage 7)."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import re
 import sqlite3
@@ -1634,7 +1633,6 @@ def _teardown_rebound(app: AppCtx, act: _Act | None) -> EndpointStatus:
 
 
 JOBS_GONE_S = 60.0      # a teardown that cancels our jobs reads the scheduler this long for them to be gone…
-TEARDOWN_READ_S = 20.0  # …and its accounting this long, once, for a block no worker ever answered on
 JOBS_GONE_POLL_S = 2.0  # …this often: once its endpoint is deleted nothing here can read them (swarm_sched.GONE_WAIT_S)
 
 
@@ -1828,18 +1826,15 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
     raises — _await_teardown returns its result to whichever call is waiting."""
     try:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
+        asked = app.blocks_asked   # the blocks this teardown ends: a later yes's is none of them
         if (kept := await _teardown_node_jobs(app, fac, eid)) is not None:
             return kept
         # nothing of the endpoint's blocks is left: stop the spend clock NOW, as stop_endpoint does — not after the
         # login-node ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The
         # spend stays in the session total (app.released_spend)
-        asked = app.blocks_asked   # the blocks that end speaks of: a later yes's is none of them
         app.teardown_release = True
         await warmth._drop_compute_shape(app)
-        if spend_view.settle_released(app, eid, asked=asked):
-            # a block no worker answered on: what its job billed is read now, while the login node still answers
-            with contextlib.suppress(Exception):   # (unread: its row says at most what it was confirmed for)
-                await asyncio.wait_for(governance.tick(app), TEARDOWN_READ_S)
+        spend_view.settle_released(app, eid, asked=asked)
         async with app.lock:
             app.ssh_left.pop(eid, None)
         gate = await _teardown_preauth_gate(app, eid, fac=fac)
