@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pwd
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job
+from tests.support import node_home
 from tests.swarm_world import HOSTS, FakeClock, FakeExchange, LoginRunner, _stubs, slurm_stub
 
 HOUR = 3600.0
@@ -74,6 +76,19 @@ def equip(app: Any, tmp: Path, sched: Any, *, clock: FakeClock | None = None,
     return w
 
 
+def installed(w: Any) -> None:
+    """The node program's venv whole in `w`'s home, as an earlier install left it, its Python the stub that records each
+    start: for a world whose login node has another `uv` than the stub one."""
+    build = node_home.whole_venv(w.home).resolve()
+    subprocess.run([str(w.stubs / "uv"), "venv", str(build)], env=w.login.env(), check=True, capture_output=True)
+
+
+def asked_to_run(w: Any) -> list[str]:
+    """Every command the nodes of `w` were asked to run, in order, hpc-bridge's own checks aside."""
+    return [str(args["command"]) for _node, action, args in w.exchange.calls
+            if action == "run" and args.get("session") != counterpart_driver.CHECK_SESSION]
+
+
 def own_home() -> None:
     assert Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir), "a node's commands would write in the real ~/.hpc-bridge"
 
@@ -113,6 +128,19 @@ def ran(w: Any, native: str, seconds: float, *, billing: float = 1) -> None:
     began = w.sched.job(native)["start_time"]
     end = {"end_time": began + seconds} if w.sched.job(native).get("end_time") else {}
     w.sched.set(native, elapsed=seconds, billing=billing, **end)
+
+
+async def ended(w: Any, state: str = "COMPLETED") -> str:
+    """The session's block is over: the scheduler ended its job (`state`), its nodes answer nothing, and hpc-bridge has
+    looked and said so (the next block needs a new yes). Its job."""
+    block = w.app.shapes["compute"].block.driver
+    native = str(block.native)
+    w.exchange.dead.update(n.id for n in w.exchange.nodes.values() if str(n.native).split(".")[0] == native.split(".")[0])
+    w.sched.set(native, state=state, end_time=w.clock.t)
+    await block.advance(force=True)
+    st = await bring_up._ensure_endpoint_up(w.app)
+    assert st.status == "needs_confirmation" and native in st.notice, st
+    return native
 
 
 async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any:

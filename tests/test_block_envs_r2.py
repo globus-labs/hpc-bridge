@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ import pytest
 
 from hpc_bridge import row_engine, server
 from tests import test_block_envs as tbe
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture, by name
 from tests.support.runners import _PendingFuture, _Res
 from tests.test_block_envs import (
     _BASH,
@@ -48,7 +50,7 @@ from tests.test_block_envs import (
     _writable,
 )
 
-pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
+pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash"), pytest.mark.usefixtures("node_jobs")]
 
 _UV_REAL = shutil.which("uv")
 
@@ -58,8 +60,10 @@ def _uv_python_dir() -> str | None:
     uv-managed Python only (code review 2026-12, #26) — found offline, with no cache written; else None."""
     if _UV_REAL is None:
         return None
-    env = {**os.environ, "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_NO_CACHE": "1"}
-    found = subprocess.run([_UV_REAL, "python", "find", "--python-preference", "only-managed", PY],
+    # the user's own home, where uv keeps them, whatever HOME this run was given; no virtual environment's Python
+    env = {**os.environ, "HOME": pwd.getpwuid(os.getuid()).pw_dir, "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+           "UV_NO_CACHE": "1"}
+    found = subprocess.run([_UV_REAL, "python", "find", "--system", "--python-preference", "only-managed", PY],
                            capture_output=True, text=True, env=env, timeout=60)
     where = subprocess.run([_UV_REAL, "python", "dir"], capture_output=True, text=True, env=env, timeout=60)
     return where.stdout.strip() or None if found.returncode == 0 and where.returncode == 0 else None
@@ -83,29 +87,14 @@ def _quick_gone_recheck(monkeypatch):
 
 # ---- R2-S1: a refused block call never sets the env — whatever refused it --------------------------------------------
 
-async def _ssh_with_partitions(tmp: Path, partitions):
-    """tbe._ssh, with the partition shapes discovery (or the registry) saw: `main` is the session's partition."""
-    from tests.support.facility_world import SSH_EID, _ssh_app
-
-    block = tbe._EnvBlock(tmp, SSH_EID, scheduler="slurm", job="4242", pin=None, workers=2)
-    app = _ssh_app(tmp, block=block, partitions=partitions)
-    app.runners = tbe._EnvRunners(block)
-    app.runner_factory = app.runners
-    app.batch_autoloop = False
-    st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
-    if st.status == "needs_confirmation":   # the slice proposed once the template was read: the user's yes again
-        st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
-    assert st.status == "up", st
-    return app
-
-
 async def test_r2_s1_a_size_the_partition_refuses_never_sets_the_env(tmp_path):
     """A size refused by what discovery saw of the partition: its notice lacked the phrase S15's fix grepped for, so
     the env was built and set under a refused call. The block part now says so itself (`_nothing_set`)."""
     from hpc_bridge import resources
     from hpc_bridge.models import PartitionShape
 
-    app = await _ssh_with_partitions(tmp_path, (PartitionShape(name="main", kind="per_core", cores=32),))
+    # what discovery (or the registry) saw of `main`, the session's partition
+    app = await _ssh(tmp_path, partitions=(PartitionShape(name="main", kind="per_core", cores=32),))
     st = await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS}, cores=64)
     assert "more than a node" in (st.notice or ""), st.notice                        # the size was refused…
     assert app.shapes["compute"].user_endpoint_config.get(resources.CORES) != 64      # …and not set
@@ -113,16 +102,10 @@ async def test_r2_s1_a_size_the_partition_refuses_never_sets_the_env(tmp_path):
     assert changed == (None, None, 0), (changed, st.notice)                          # …so neither is the env
 
 
-async def test_r2_s1_a_partition_change_a_running_task_holds_never_sets_the_env(tmp_path, monkeypatch):
-    from hpc_bridge import envs
-
+async def test_r2_s1_a_partition_change_a_running_task_holds_never_sets_the_env(tmp_path):
     app = await _ssh(tmp_path)
-    slow = base64.b64encode(b"echo SLOWMARK").decode()
-    monkeypatch.setattr(tbe, "_is_build", lambda c: envs.BUILD_TAG in c or slow in c)
-    app.runners.hold_builds = True
-    out = await server._run_shell(app, "echo SLOWMARK", agent_call=True)
+    out = await server._run_shell(app, "sleep 5", agent_call=True, sync_wait=0.1)
     assert out.phase == "running", out                                               # a task holds the block
-    app.runners.hold_builds = False
     st = await server._ensure_endpoint_up(app, "compute", partition="other", env={"activate": "export HPCB_TAG=x"})
     assert "can't change partition" in (st.notice or ""), st.notice
     assert app.env_spec is None and "env was not looked at" in (st.notice or ""), (app.env_spec, st.notice)
@@ -352,8 +335,8 @@ async def test_r2_s11_a_job_submitted_after_the_pending_env_is_ready_runs_in_it(
     from tests.test_batch_phase2a import _app, _submit
 
     sched = FakeSched(tmp_path / "sched", user="u")
-    tbe._install_uv(sched.bin)
     app = _app(tmp_path, sched)
+    tbe._install_uv(app.test_world.stubs)
     spec = envs.parse({"requirements": REQS})
     k = await envs.ensure_built(app, spec)                       # built: ready…
     app.env_pending = spec                                       # …and pending until something looks
@@ -442,8 +425,8 @@ async def test_ss2_a_job_its_env_refused_says_so_and_its_resubmit_checks_the_env
     from tests.test_batch_phase2a import _app, _confirmed
 
     sched = FakeSched(tmp_path / "sched", user="u")
-    tbe._install_uv(sched.bin)
     app = _app(tmp_path, sched)
+    tbe._install_uv(app.test_world.stubs)
     out = await _confirmed(app, command="echo RAN", env={"requirements": REQS})
     job = out.job
     rec = envs.record_of(ledger_session.ledger_of(app).job(job.job_id))
@@ -469,8 +452,8 @@ async def test_ss2_a_jobs_mark_without_its_nonce_is_never_believed(tmp_path):
     from tests.test_batch_phase2a import _app, _confirmed
 
     sched = FakeSched(tmp_path / "sched", user="u")
-    tbe._install_uv(sched.bin)
     app = _app(tmp_path, sched)
+    tbe._install_uv(app.test_world.stubs)
     out = await _confirmed(app, command="echo RAN", env={"requirements": REQS})
     job = out.job
     Path(job.script_path).parent.joinpath("env_refused").write_text(
@@ -488,17 +471,13 @@ async def test_ss4_a_refusal_for_an_env_the_session_has_left_says_so_and_rebuild
 
     app = await _ssh(tmp_path)
     e = (await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})).env
-    monkeypatch.setattr(tbe, "_is_build", lambda c: envs.BUILD_TAG in c or envs.REFUSED in c)
-    app.runners.hold_builds = True
-    out = await server._run_shell(app, "echo SLOWMARK", agent_call=True)
-    assert out.phase == "running", out
-    app.runners.hold_builds = False
-    monkeypatch.setattr(tbe, "_is_build", lambda c: envs.BUILD_TAG in c)
-    await server._ensure_endpoint_up(app, "compute", env={"activate": "export HPCB_TAG=other"})   # the session moves on
+    monkeypatch.setattr(envs, "GONE_RECHECK_S", 1)
     _purge(e.path)
+    out = await server._run_shell(app, "echo SLOWMARK", agent_call=True, sync_wait=0.1)       # it looks for it again…
+    assert out.phase == "running", out
+    await server._ensure_endpoint_up(app, "compute", env={"activate": "export HPCB_TAG=other"})   # the session moves on
     builds = len(_builds(app))
-    app.runners.release()
-    got = await server._poll_task(app, out.task_id)
+    got = await server._poll_task(app, out.task_id, wait=20)
     assert got.phase == "failed" and "changed since" in (got.notice or ""), (got.phase, got.notice)
     assert len(_builds(app)) == builds                                             # nothing rebuilt for an env left
 
@@ -875,7 +854,6 @@ def test_ns7_a_lines_own_exit_trap_is_kept(tmp_path):
 def test_r2n6_a_refusal_by_the_exit_trap_still_leaves_the_commands_kept_rc(tmp_path, line):
     from hpc_bridge import envs, session_shell
 
-    (tmp_path / "home").mkdir()
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"), "LANG": "C"}
 
     def run(act_line: str, key: str):
