@@ -109,11 +109,12 @@ LEAVING_EVERY_S = 10.0       # how often that is, while one is left: each look t
 LEAVING_MAX_S = 60.0         # …up to this
 CHECK_SESSION = "hpcb-check"   # the node session hpc-bridge's own questions run in
 _OUR_END = "hpc-bridge was ending the block then"
-_SIGNALLED = (143, 137)   # the exit codes of a command that was told to end, by a TERM and by a KILL
-# The block's end reaches a command's shell as a TERM, and the shell leaves its exit code in its results directory as it
-# goes (`session_shell.wrap`): 143 then, not the code of whatever it had run last. The TERM may come twice, once
+_SIGNALLED = (143, 137, 129)   # the exit codes of a command that was told to end, by a TERM, a KILL and a HUP
+# The block's end reaches a command's shell as a TERM, or as a HUP (the kernel's own, to a command left stopped when
+# what started it is gone), and the shell leaves its exit code in its results directory as it goes
+# (`session_shell.wrap`): 143 or 129 then, not the code of whatever it had run last. The signal may come twice, once
 # from `timeout`.
-_ON_TERM = f"""trap 'trap "" TERM; exit {_SIGNALLED[0]}' TERM\n"""
+_ON_END = "".join(f"""trap 'trap "" TERM HUP; exit {rc}' {sig}\n""" for sig, rc in (("TERM", 143), ("HUP", 129)))
 _CLOSING = "this server is closing"
 UNREACHED = "never reached the Academy exchange"   # what is said of a node program nobody could give a command
 
@@ -928,7 +929,7 @@ class NodeBlock:
 
     async def _run(self, s: Sent) -> node_job.Answer | Result:
         """The command taken by the node, once, then polled to its end."""
-        text = command_text(f"{_ON_TERM if s.key else ''}{s.payload}", s.ceiling)
+        text = command_text(f"{_ON_END if s.key else ''}{s.payload}", s.ceiling)
         quiet = QUIET_S
         while s.ticket is None:
             if s.done():

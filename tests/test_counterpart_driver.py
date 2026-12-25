@@ -2471,10 +2471,11 @@ async def test_a_result_the_block_s_end_cut_says_so_after_it(w, tmp_path):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("sig, rc", [("TERM", 143), ("HUP", 129)])
 @pytest.mark.parametrize("does", ["true; sleep 60", "until false; do sleep 0.05; done"])
-async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w, tmp_path, does):
-    """The block's end reaches its shell as a TERM, and the node is gone before anybody asks: what the shell leaves is
-    not the exit code of the last thing it had run."""
+async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w, tmp_path, does, sig, rc):
+    """The block's end reaches its shell as a TERM, or as a HUP once what started it is gone, and the node is gone
+    before anybody asks: what the shell leaves is not the exit code of the last thing it had run."""
     await _up(w)
     mark, [node] = tmp_path / "mark", w.exchange.nodes.values()
     out = await commands._run_shell(w.app, f"touch {mark}; {does}", agent_call=True, sync_wait=0.1)
@@ -2482,14 +2483,14 @@ async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w
     w.exchange.dead.add(node.id)
     for pid in _under({c.proc.pid for c in node._groups()}):
         with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, getattr(signal, f"SIG{sig}"))
     for _ in range(100):              # what the shell writes as it goes
         if any(rc.stat().st_size for rc in tmp_path.glob("scratch/sessions/default/results/*/rc")):
             break
         await asyncio.sleep(0.02)
     w.sched.set(_row(w)["native_id"], state="TIMEOUT")
     got = await _polled(w, out.task_id)
-    assert (got.phase, got.exit_code) == ("complete", 143), got
+    assert (got.phase, got.exit_code) == ("complete", rc), got
     said = "walltime" if w.kind == "slurm" else "ended"     # PBS does not say what ended a job
     assert said in (got.notice or "") and "block" in got.notice, got
 
@@ -4329,9 +4330,11 @@ class AnyOrder:
                     self.w.sched.set(node.native, state="CANCELLED", end_time=self.w.clock.t)
 
     async def _time(self, seconds: float) -> None:
+        nodes = [n for n in self.w.exchange.nodes.values()   # (one whose job was over before has written its last)
+                 if self.w.sched.job(n.native)["state"] in ("PENDING", "RUNNING")]
         self.pass_(seconds)
         self._winds()
-        for node in list(self.w.exchange.nodes.values()):
+        for node in nodes:
             node.tick()
             if node.stopped:
                 node._record()   # as the program does as it ends
@@ -4445,7 +4448,8 @@ class AnyOrder:
             assert ran.count("began") <= 1, f"{at} ran twice"
             assert sent.went or not ran, f"{at} ran though it was said not to have been sent"
             if sent.said is not None and sent.said.phase == "complete" and not sent.dropped:
-                if sent.said.exit_code in (137, 143):   # none does this by itself: its block's end cut it, and is said
+                # none does this by itself: its block's end cut it, and is said
+                if sent.said.exit_code in (129, 137, 143):
                     assert sent.said.notice, at
                     continue
                 assert ran == ["began", "ended"], (at, ran)
