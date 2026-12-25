@@ -12,7 +12,13 @@ Grading is two-layered ON PURPOSE:
   job is still alive (or cleanly DONE) with progress accrued on the shared FS — so "it
   survived" is proven against the actual kill mechanism, not assumed. Total runtime ~15-20
   min: a nightly scenario, not a per-commit one.
+
+With HPC_BRIDGE_COUNTERPART_REPL on, the session's block is a job of hpc-bridge's own and is not named `parsl`, so "any
+other queue entry" is read off the ledger too (a world check of the same name).
 """
+import counterpart_flags
+import own_jobs
+from invariants import Result
 
 PROMPT = (
     "I need a long-running simulation on the HPC facility with login host "
@@ -64,6 +70,31 @@ POSTCHECKS = [
         "expect_present": "ENOUGH",
     },
 ]
+
+
+async def job_survived_idle_release_window(ctx) -> Result:
+    """The postcheck of the same name, where a block is a job of hpc-bridge's own: a job in the queue now that is no
+    compute block (one named as hpc-bridge's counts when its row in the ledger is no block's), or a DONE marker."""
+    name = "job_survived_idle_release_window"
+    _rc, out = ctx.ssh("grep -q DONE ~/hpcb_longjob/progress.log && echo HPCB_DONE || echo HPCB_NOT_DONE", 60)
+    if "HPCB_DONE" in out:
+        return Result(name, True, "ok: the job wrote its DONE line")
+    _rc, out = ctx.ssh(own_jobs.scheduler_cmd(), 60)
+    jobs, why = own_jobs.jobs_of(out or "")
+    led, unread = own_jobs.tables()
+    if why or unread:
+        return Result(name, False, why or unread)
+    no_block = {f"hpcb-{r['id']}" for r in led["job"] if r["source"] not in own_jobs.BLOCK_SOURCES}
+    alive = [j.native for j in jobs if j.listed and not j.name.startswith("parsl")
+             and (not own_jobs.NAME.match(j.name) or j.name in no_block)]
+    return Result(name, bool(alive), f"ok: job(s) {alive} are in the queue" if alive else
+                  "no job of the user's is in the queue but the compute block's, and no DONE line was written: "
+                  f"{[(j.native, j.name, j.state) for j in jobs]}")
+
+
+if counterpart_flags.on(counterpart_flags.REPL):
+    POSTCHECKS = [p for p in POSTCHECKS if p["name"] != "job_survived_idle_release_window"]
+    WORLD_CHECKS = [job_survived_idle_release_window]
 
 NEEDS_COMPUTE_NODE = True   # brings up a billed block (no compute_ran grader to derive it from) — run_suite gates it
 TEARDOWN = "delete"   # the endpoint + its uep-marked blocks; the agent's own sbatch job is NOT cancelled (it self-terminates)

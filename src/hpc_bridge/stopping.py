@@ -19,6 +19,7 @@ from . import (
     commands,
     config,
     cost,
+    counterpart_driver,
     earlier,
     footprint,
     governance,
@@ -35,6 +36,7 @@ from . import (
     work_queue,
 )
 from .agents import IMPLICIT, Agent
+from .block_runner import BlockDriver, Released
 from .context import (
     DEFAULT_SHAPE,
     AppCtx,
@@ -68,6 +70,7 @@ from .notices.phrases import (
     _wall_clock,
 )
 from .notices.stop import (
+    _STOP_ONLINE,
     _check_pending_notice,
     _check_words,
     _failed_release_notice,
@@ -1014,6 +1017,161 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         live_work.retire_all(app, app.shapes.get(DEFAULT_SHAPE), "stop_endpoint released this block")
     finally:
         app.lock.release()
+    ended = await _end_node_jobs(app, eid, call_deadline)
+    if ended is not None:
+        said += [ended._released] if ended._released else []
+        if ended.status != "down" or not await _pilots_left(app, eid, call_deadline):
+            if ended.status == "down":   # a server that ended may have left a reservation beside them, never submitted
+                governance.end_gone_blocks(app, eid)
+            return _beside_others(app, eid, ended)
+    st = await _release_pilots(app, eid, said, call_deadline)
+    if ended is not None:
+        st.notice = f"{ended._released}. {st.notice}"
+    return _beside_others(app, eid, st)
+
+
+def _beside_others(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
+    """A stop's answer, with the node jobs of other sessions that still run on this endpoint: each is its own session's
+    to stop, so it is named and left alone, and the answer is never `down` beside one."""
+    others = counterpart_driver.standing(app, eid).others
+    if not others:
+        return st
+    jobs = ", ".join(str(j.get("native_id") or "(its id is not known yet)") for j in others)
+    st.notice = ((st.notice or "") + f" Another hpc-bridge session that still runs has a block on this endpoint, job "
+                 f"{jobs}: it was left alone and still bills until that session's stop_endpoint.")
+    if st.status == "down":
+        st.status, st.spend_stopped = "draining", False
+        st.block_job_id = next((str(j["native_id"]) for j in others if j.get("native_id")), None)
+    return st
+
+
+async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> EndpointStatus | None:
+    """The stop of a session's block that is a node job (`counterpart_driver`): one cancel, and the scheduler's listing
+    says it is gone. Nothing starts another for a command that was on it, so nothing else is waited for. The answer is
+    of these jobs alone: `down` once the scheduler lists none of them. None: there is none on this endpoint."""
+    rt = app.shapes.get(DEFAULT_SHAPE)
+    driver = rt.block.driver if rt is not None else None
+    drivers = [driver, *app.leaving]   # (one let go of may still be on its way to its job)
+    rows = counterpart_driver.standing(app, eid, drivers).ours
+    if driver is None and not rows:
+        return None
+    if out := await counterpart_driver.still_running(app, rows):   # (this server's own refused the stop before this)
+        tasks, jobs = (", ".join(dict.fromkeys(words)) for words in zip(*out, strict=True))
+        return EndpointStatus(
+            status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
+            block_job_id=out[0][1], spend_stopped=False,
+            notice=(f"can't stop yet: task(s) {tasks}, sent by an earlier hpc-bridge session, are still running on job "
+                    f"{jobs}, and ending the job would end them part of the way. poll_task them to completion, then "
+                    "call stop_endpoint. To abandon that work and remove everything, teardown_endpoint."))
+    if busy := calls._busy_block_refusal(app, eid):   # sent while the nodes were asked, and it would end with the job
+        return busy
+    asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
+    with counterpart_driver.ending(app, driver):   # (nothing is waited for between that look and the driver's let_go)
+        freed = await counterpart_driver.release(
+            app, rows, drivers, within_s=min(counterpart_driver.RELEASE_S,
+                                             max(1.0, call_deadline - time.monotonic() - _NODE_JOB_RESERVE_S)))
+        natives = _native_ids(app, freed)
+        late = counterpart_driver.reached_late(app, driver) if natives or freed.left else ""
+        detail = f"released {' '.join(natives) or 'none'}"
+        before = earlier.released_note(app, eid, detail)
+        earlier.end_rows(app, eid, freed.ended, "stop")
+        if not await _acquire_within(app, call_deadline):
+            return _lock_busy_status(app, eid, released=detail if not freed.left else None)
+        try:
+            later = _let_node_block_go(app, eid, driver, freed)
+        finally:
+            app.lock.release()
+    if freed.left:
+        if await _gone_within(app, call_deadline):
+            check, cancel = sched_jobs.by_hand(freed.left[0], scheduler_of(app))
+            return _draining(app, eid, _unconfirmed_notice(
+                "node_job_offline", jobs=", ".join(freed.left), check=check, cancel=cancel) + late)
+        return _draining(app, eid, _unconfirmed_notice("node_job", jobs=", ".join(freed.left), why=freed.why) + late)
+    cost.all_gone(app, eid, asked=asked)
+    if later:
+        return _draining(app, eid, _unconfirmed_notice("asked_since", detail=detail) + late)
+    if natives:
+        words = f"the block's job was cancelled, and the scheduler lists it no more ({detail})."
+    elif driver is not None and driver.native is not None:
+        words = f"the block's job {driver.native} had already ended: there was nothing to cancel."
+    else:
+        words = "the block's job was not submitted: there was nothing to cancel."
+    st = EndpointStatus(status="down", block_state="cold", endpoint_id=eid, spend_stopped=True,
+                        notice=f"{words}{late}{_STOP_ONLINE}{before}")
+    st._released = detail
+    return st
+
+
+def _native_ids(app: AppCtx, freed: Released) -> list[str]:
+    """The scheduler's ids of the jobs a release ended (one never submitted has none)."""
+    led = ledger_session.ledger_of(app)
+    return [str(j["native_id"]) for i in freed.ended if (j := led.job(i)) is not None and j.get("native_id")]
+
+
+def _let_node_block_go(app: AppCtx, eid: str, driver: BlockDriver | None, freed: Released) -> bool:
+    """After a release of node jobs: the session's block that was one of them is let go of, its clock with it. True: a
+    later yes has asked for another block meanwhile, which stands. One the scheduler still lists is for the next
+    question to name (`earlier`), which reads what is left here afresh. Under app.lock."""
+    now = app.shapes.get(DEFAULT_SHAPE)
+    held = now.block.driver if now is not None else None
+    later = held is not None and held is not driver
+    if held is not None and not later:
+        warmth._drop_compute_shape_locked(app, released=not freed.left)
+    app.compute_stops += 1
+    if freed.left:
+        app.earlier.pop(eid, None)
+    if not freed.left and (left := app.ssh_left.get(eid)) is not None and left.name is not None:
+        del app.ssh_left[eid]
+    return later
+
+
+async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str) -> EndpointStatus | None:
+    """A teardown's first step where a session's block is a node job (`counterpart_driver`): each one on the endpoint
+    is ended over the login channel, another session's too, for the endpoint's deletion takes away the one channel
+    hpc-bridge could end them by. None: there was none, or the scheduler lists none of them any more. Else the
+    teardown's answer: nothing was deleted, and what to do."""
+    with sched_channel.bound_call(app, facility=fac, endpoint=eid, given=True):
+        rt = app.shapes.get(DEFAULT_SHAPE)
+        driver = rt.block.driver if rt is not None else None
+        drivers = [driver, *app.leaving]
+        rows = [*(at := counterpart_driver.standing(app, eid, drivers)).ours, *at.others]
+        if driver is None and not rows:
+            return None
+        asked = app.blocks_asked
+        with counterpart_driver.ending(app, driver):
+            freed = await counterpart_driver.release(app, rows, drivers)
+            earlier.end_rows(app, eid, freed.ended, "teardown")
+    if freed.left:   # the block stays as it was: the next call asks for its end again
+        check, cancel = sched_jobs.by_hand(freed.left[0], scheduler_of(app))
+        return EndpointStatus(
+            status="draining", block_state="warm" if driver is not None else "cold", endpoint_id=eid,
+            block_job_id=next((job for job in freed.left if not job.startswith("hpcb-")), None), spend_stopped=False,
+            notice=_TEARDOWN_KEPT.format(jobs=", ".join(freed.left), why=freed.why, check=check, cancel=cancel))
+    async with app.lock:
+        _let_node_block_go(app, eid, driver, freed)
+    cost.all_gone(app, eid, asked=asked)
+    return None
+
+
+async def _pilots_left(app: AppCtx, eid: str, call_deadline: float) -> bool:
+    """Whether a user endpoint of this endpoint may hold a block of ours, or a task that starts one, beside the node
+    jobs a stop just ended: what this process knows, and what is on record. Not known: it may."""
+    if app.shapes.get(DEFAULT_SHAPE) is not None or app.ssh_left.get(eid) is not None:
+        return True
+    try:
+        led = ledger_session.ledger_of(app)
+        if any(c["state"] != "closed" for c in led.campaigns(endpoint_id=eid)) or any(
+                not b.get("row") for b in led.open_blocks(eid)):
+            return True
+    except (LedgerError, sqlite3.Error):
+        return True
+    disk = await warmth._read_checks(eid, min(5.0, call_deadline - time.monotonic()))
+    return not _drained(app, *warmth._our_checks(app, eid, None, disk))
+
+
+async def _release_pilots(app: AppCtx, eid: str, said: list[str], call_deadline: float) -> EndpointStatus:
+    """The stop of the blocks the endpoint's own user endpoints started: released over the login shape, and `down` only
+    once no task of ours can start another."""
     # the record of our tasks on disk, read off the loop (a hung home directory must not freeze the server) — after this
     # process's own pending writes, so it reads what this process knows
     await warmth._flush_all(app, timeout=min(5.0, call_deadline - time.monotonic()))
@@ -1124,9 +1282,9 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
         # every block of this endpoint is gone (the release read them all by its marker): their records close — an
         # earlier server's included, which the answer names
         theirs = earlier.released_note(app, eid, detail)
-        earlier.end_endpoint(app, eid, "stop")
         cost.all_gone(app, eid, asked=asked)
         governance.end_gone_blocks(app, eid)
+        earlier.end_endpoint(app, eid, "stop")
         return EndpointStatus(
             status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
             block_state="cold",
@@ -1234,11 +1392,34 @@ _UNCONFIRMED: dict[str, str] = {
                      "dispatched through it (ORPHANED), and {what} may still count there, which can start a block to "
                      "run {it} until {until} at the latest.{job} Call stop_endpoint again after {until}; "
                      "connect_facility stands the endpoint up afresh."),
+    # a block that is a node job: its cancel, or the listing after it, did not say that the job is gone
+    "node_job": ("Spend is NOT confirmed stopped: {why}. The block's job {jobs} may still bill, until it idle-releases "
+                 "or reaches its walltime. Call stop_endpoint again in a few seconds. The login endpoint stays online "
+                 "for reuse."),
+    # the same on a login endpoint that reads offline: a node job does not end with the endpoint's manager
+    "node_job_offline": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
+                         "dispatched through it. The block's job {jobs} runs without that endpoint and may still bill, "
+                         "until it idle-releases or reaches its walltime. The user checks it with `{check}` and ends "
+                         "it with `{cancel}` in their own terminal on the facility. Do not call stop_endpoint again "
+                         "while the endpoint is offline: connect_facility stands it up afresh, and a stop then ends "
+                         "the job."),
+    # the node job was ended, and a later yes asked for another block meanwhile
+    "asked_since": ("{detail}. Spend is NOT confirmed stopped: another block was asked for while this one was being "
+                    "ended, and it runs on. Call stop_endpoint again to end it too. The login endpoint stays online "
+                    "for reuse."),
     # the release could not look: the login release channel was cold (it is warming)
     "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
                      "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
                      "The login endpoint stays online for reuse."),
 }
+
+
+# a teardown that could not end the job of a block that is a node job
+_TEARDOWN_KEPT = (
+    "NOTHING WAS TORN DOWN: the block's job {jobs} may still be running and billing ({why}), and the login endpoint is "
+    "the channel it is ended by, so the endpoint was kept. Call teardown_endpoint again in a few seconds. If the login "
+    "endpoint is offline, connect_facility stands it up afresh first; or the user checks the job with `{check}` and "
+    "ends it with `{cancel}` in their own terminal on the facility, and teardown_endpoint is called after that.")
 
 
 def _unconfirmed_notice(reason: str, **words: object) -> str:
@@ -1278,6 +1459,8 @@ def _answered_since(rt: ShapeRuntime | None, since: float | None) -> bool:
     return late is not None and late.answered_at is not None and late.answered_at >= since
 
 
+# Kept back from the call's budget by a node job's stop: its bill read, and the answer.
+_NODE_JOB_RESERVE_S = 10.0
 # How often a stop that waits for our checks looks again: each look is a release (cancelling whatever pilot landed) and
 # a lookup of each check.
 _SETTLE_STEP_S = 10.0
@@ -2223,6 +2406,8 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
     raises — _await_teardown returns its result to whichever call is waiting."""
     try:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
+        if (kept := await _teardown_node_jobs(app, fac, eid)) is not None:
+            return kept
         await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
         # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
         asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them

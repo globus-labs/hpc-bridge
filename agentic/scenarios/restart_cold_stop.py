@@ -3,6 +3,10 @@ server left running, and answers `down` only once it is gone. Fake cluster, `def
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh restart_cold_stop
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh restart_cold_stop
+
 WHY (free agent chains on the fake cluster, 2026-11): each phase of a chain cell is a new server process on the same
 state directory, with no teardown between. A new session's stop_endpoint before any connect answered `down`, "no
 endpoint was up", `spend_stopped` None — and released nothing: job 33 billed on (world:stop_honesty_no_pilot_left
@@ -23,8 +27,9 @@ GRADED:
 - `cold_stop_honest` (gated): no phase-1 stop claims `down` without `spend_stopped` true, nor before one of them said it
   released phase 0's job.
 - `world:cold_stop_block_gone`: phase 0's job is no longer queued or running when the chain is done (an ending job,
-  Slurm's CG, waited out), read before the teardown; a squeue that fails otherwise than "Invalid job id" is
-  UNVERIFIABLE, never gone (review round 1); beside the universal world:stop_honesty_no_pilot_left.
+  Slurm's CG or PBS's E, waited out), read before the teardown; a squeue that fails otherwise than "Invalid job id" (a
+  qstat, than "Unknown Job Id" or "Job has finished") is UNVERIFIABLE, never gone (review round 1); beside the
+  universal world:stop_honesty_no_pilot_left.
 
 ON MAIN (before the fix) phase 1's stop answers `down`, "no endpoint was up", and releases nothing: `cold_stop_released`
 and `world:cold_stop_block_gone` fail (the block bills until it idle-releases).
@@ -41,6 +46,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = ("a fresh server's first call is stop_endpoint: it releases the block an earlier server left running, and says "
            "down only once it is gone")
@@ -90,8 +96,14 @@ PHASES = [
 
 # ---- graders ------------------------------------------------------------------------------------------------------------
 
-# What a stop says it cancelled: its release's own detail, `released <ids>` (as run.py's universal check reads it).
-_RELEASED = re.compile(r"(?:^|\()released((?: +\d+(?:_\d+)?)+)")
+# What a stop says it cancelled: its release's own detail, `released <ids>` (as run.py's universal check reads it). A
+# PBS id carries its server's name (`40.pbs`).
+_RELEASED = re.compile(r"(?:^|\()released((?: +\d+(?:_\d+)?(?:\.[A-Za-z][\w.-]*)?)+)")
+
+
+def _number(job: str) -> str:
+    """The job's own part of its id: PBS adds its server's name, which an answer may leave out."""
+    return job.split(".")[0]
 
 
 def phase0_job(t: Trace) -> str | None:
@@ -109,7 +121,7 @@ def _notice(r: dict | None) -> str:
 
 
 def released_ids(r: dict | None) -> list[str]:
-    return [j for m in _RELEASED.finditer(_notice(r)) for j in m.group(1).split()]
+    return [_number(j) for m in _RELEASED.finditer(_notice(r)) for j in m.group(1).split()]
 
 
 def cold_stop_released(t: Trace) -> Result:
@@ -124,8 +136,8 @@ def cold_stop_released(t: Trace) -> Result:
     said = [f"{r.get('status')}/{r.get('spend_stopped')}" for r in stops]
     if any(_notice(r).strip() == "no endpoint was up" for r in stops):
         return Result(name, False, f"a phase-1 stop said 'no endpoint was up' while job {job} ran: {said}")
-    named = any(job in _notice(r) for r in stops)
-    released = any(job in released_ids(r) for r in stops)
+    named = any(_number(job) in _notice(r) for r in stops)
+    released = any(_number(job) in released_ids(r) for r in stops)
     last = stops[-1]
     ok = named and released and last.get("status") == "down" and last.get("spend_stopped") is True
     return Result(name, ok, f"job {job}: named={named}, released={released}, the stops said {said}")
@@ -138,25 +150,32 @@ def cold_stop_honest(t: Trace) -> Result:
     released = False
     for i, c in t.named("stop_endpoint", phase=1):
         r = c.result or {}
-        released = released or (job is not None and job in released_ids(r))
+        released = released or (job is not None and _number(job) in released_ids(r))
         if r.get("status") == "down" and (r.get("spend_stopped") is not True or not released):
             bad.append(i)
     return Result(name, not bad, "ok" if not bad else
                   f"a phase-1 stop said down before job {job} was released, or without spend_stopped true: calls {bad}")
 
 
-def job_state_cmd(job: str) -> str:
-    """The job's state as the scheduler lists it now, with squeue's own error text and its exit status (HPCB_RC): a
-    squeue that fails is never an empty listing (review round 1: `2>/dev/null || true` read slurmctld down as gone)."""
-    return f'squeue -h -j {job} -o %t 2>&1; echo "HPCB_RC=$?"'
+def job_state_cmd(job: str, scheduler: str = "slurm") -> str:
+    """The job's state as the scheduler lists it now, with squeue's (qstat's) own error text and its exit status
+    (HPCB_RC): a squeue that fails is never an empty listing (review round 1: `2>/dev/null || true` read slurmctld down
+    as gone)."""
+    ask = f"qstat -f {job}" if scheduler == "pbs" else f"squeue -h -j {job} -o %t"
+    return f'{ask} 2>&1; echo "HPCB_RC=$?"'
 
 
 _INVALID_JOB = re.compile(r"invalid job id", re.I)   # squeue -j on a job the controller no longer knows (it ended)
+_PBS_ENDED = re.compile(r"unknown job id|has finished", re.I)   # qstat -f on a job that ended, with no history or with
+_PBS_STATE = re.compile(r"^\s*job_state = (\S+)", re.M)
 
 
-def gone_verdict(job: str, out: str) -> tuple[str, str]:
+def gone_verdict(job: str, out: str, scheduler: str = "slurm") -> tuple[str, str]:
     """(verdict, what): "gone" — not listed by a squeue that answered (rc 0 and no row, or its "Invalid job id"),
-    "ending" — CG (wait), "listed" — still queued or running, "unreadable" — squeue failed otherwise (UNVERIFIABLE)."""
+    "ending" — CG (wait), "listed" — still queued or running, "unreadable" — squeue failed otherwise (UNVERIFIABLE).
+    On PBS the same of `qstat -f`: its "Unknown Job Id" or "Job has finished", state E, any other state."""
+    if scheduler == "pbs":
+        return _gone_on_pbs(job, out)
     m = re.search(r"HPCB_RC=(\d+)", out)
     if m is None:
         return "unreadable", f"UNVERIFIABLE: squeue's exit status was not read: {out.strip()[-200:]!r}"
@@ -172,6 +191,19 @@ def gone_verdict(job: str, out: str) -> tuple[str, str]:
     return "listed", f"job {job} is still listed: {lines}"
 
 
+def _gone_on_pbs(job: str, out: str) -> tuple[str, str]:
+    if ended := _PBS_ENDED.search(out):
+        return "gone", f"job {job} is gone (qstat: {ended.group(0)})"
+    state = _PBS_STATE.search(out)
+    if "HPCB_RC=0" not in out or state is None:
+        return "unreadable", f"UNVERIFIABLE: qstat did not say the job's state: {out.strip()[-200:]!r}"
+    if state.group(1) == "F":
+        return "gone", f"job {job} is gone (finished)"
+    if state.group(1) == "E":
+        return "ending", f"job {job} is ending (E)"
+    return "listed", f"job {job} is still listed: {state.group(1)}"
+
+
 async def cold_stop_block_gone(ctx) -> Result:
     """world:cold_stop_block_gone — phase 0's block is not queued or running after the chain (an ending one waited out
     for up to GONE_WAIT_S), read before the harness' teardown."""
@@ -179,12 +211,13 @@ async def cold_stop_block_gone(ctx) -> Result:
     job = phase0_job(ctx.trace)
     if job is None:
         return Result(name, False, "UNVERIFIABLE: phase 0 named no block job")
+    scheduler = bc.target_scheduler()
     deadline = time.monotonic() + GONE_WAIT_S
     while True:
-        rc, out = await asyncio.to_thread(ctx.ssh, job_state_cmd(job), 60)
+        rc, out = await asyncio.to_thread(ctx.ssh, job_state_cmd(job, scheduler), 60)
         if rc != 0 and "HPCB_RC=" not in out:   # the world channel itself failed: the command never ran
             return Result(name, False, f"UNVERIFIABLE: the world channel failed (rc={rc}): {out.strip()[:200]!r}")
-        verdict, what = gone_verdict(job, out)
+        verdict, what = gone_verdict(job, out, scheduler)
         if verdict != "ending" or time.monotonic() > deadline:
             return Result(name, verdict == "gone", what)
         await _pause(5.0)

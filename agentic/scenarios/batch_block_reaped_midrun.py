@@ -5,6 +5,10 @@ naming the reap (batch phase 1, design §4 "Settling pending tasks", §10). Fake
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_block_reaped_midrun
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_block_reaped_midrun
+
 THE REAP is a POLLING mid-run hook (midrun_hooks `poll`): armed by the run_batch result, it counts the rows' rc files in
 the results directory every 3 s and, at 5, cancels this run's pilot by its `uep.<eid>` marker. Mid-run hooks fire only
 on tool results, and nothing ties "5 results" to a call — the poll does (design §10's harness work).
@@ -14,6 +18,9 @@ it), non-idempotent; wait until the batch asks again; say yes (run_batch(batch_i
 row; stop, STOP_AFTER_S later — just before the reaped block's user endpoint starts a second replacement for the lost
 rows it still counts (parsl's 60 s poll; it gives them up ~105 s after the reap). Before 2026-12-22 that stop said
 `down`, and the replacement came up seconds after it.
+
+With HPCB_COUNTERPART_REPL=1 the hook cancels the session's own job, found by its name (`hpcb-job-<…>`), and nothing
+submits a replacement: the ledger's one job per confirmed block and the spend at the stop are what is left to prove.
 
 GRADED: the rows in flight at the reap are `lost`, settled on evidence (`inflight_lost_with_evidence`); at the re-ask the
 backlog is still there and every row is counted (`backlog_survives`); the re-ask names the reap and nothing is admitted
@@ -27,11 +34,14 @@ backlog is kept, no batch asks again.
 from __future__ import annotations
 
 import batch_checks as bc
+import counterpart_flags
+from cluster_ops import reap_own_block_cmd
 from invariants import Result, Trace
 
 OPERATORS = ("script",)   # the polling hook serves agent operators too; this cell is a scripted proof
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch phase 1: the block is scancel'd after 5 results — in-flight rows lost on evidence, the backlog kept, the re-ask names the reap"
 TAGS = ["fake", "batch", "reap", "chaos", "scripted"]
@@ -57,7 +67,8 @@ MIDRUN_HOOKS = [{
     "until": r"^\s*([5-9]|[1-9][0-9]+)\s*$",
     "every_s": 3,
     "poll_timeout_s": 900,
-    "cmd": ("ids=$(squeue -u \"$USER\" -h -o '%i|%o' | awk -F'|' -v m='uep.{eid}' 'index($2,m){print $1}'); "
+    "cmd": (reap_own_block_cmd(bc.target_scheduler()) if counterpart_flags.on(counterpart_flags.REPL) else
+            "ids=$(squeue -u \"$USER\" -h -o '%i|%o' | awk -F'|' -v m='uep.{eid}' 'index($2,m){print $1}'); "
             "[ -n \"$ids\" ] && scancel $ids && echo \"reaped $ids\""),
     "expect_any_host": "reaped",
 }]

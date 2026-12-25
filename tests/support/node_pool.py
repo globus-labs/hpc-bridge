@@ -58,7 +58,8 @@ def _under(roots: set[int]) -> set[int]:
 
 def kill(node: Any) -> None:
     """What the scheduler does to a job at its end: every process of it is gone at once. They are stopped first, so
-    none starts another while the rest is looked for."""
+    none starts another while the rest is looked for, and the last started is killed first: a stopped group whose
+    parent is gone gets a HUP from the kernel, and goes on."""
     commands = node._groups()
     held: set[int] = set()
     while commands and (more := _under({c.proc.pid for c in commands}) - held):
@@ -66,7 +67,7 @@ def kill(node: Any) -> None:
         for pid in more:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGSTOP)
-    for pid in held:
+    for pid in sorted(held, reverse=True):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGKILL)
     for c in commands:

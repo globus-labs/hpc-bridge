@@ -24,6 +24,27 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   it has out finish, and cancels its blocks still in the queue. A campaign's record says which kind it is, so the flag
   can change while it runs. Blocks of more than one node are refused for now. Facility
   endpoints and the default (`parsl_pool`) are unchanged.
+- **The session's compute block as a scheduler job of hpc-bridge's own, behind `HPC_BRIDGE_COUNTERPART_REPL=1`**
+  (consolidation Stage 10e; vault `Modules/counterpart_driver.md`; off by default). On an endpoint of the user's own,
+  with Slurm or PBS, a yes submits one job that runs the node program, and `run_shell` reaches it over the Academy
+  exchange. The job's id, its state and the scheduler's reason are said from the submit on; its charge is the
+  scheduler's own figure; a stop is a `scancel` or `qdel` and says `down` only when the scheduler lists the job no
+  more; a switch of terms ends the old job once its node says that nothing runs there, and until then the job is named
+  and counted; a cancelled command is ended on the node, and the block stays; commands
+  of two agent sessions run side by side; a restarted server finds the block and its commands again. A block whose node
+  program cannot reach the exchange is said so. The flag is read once per yes. It needs the consent for the Academy
+  exchange, which is said before the spend question. Facility endpoints and the default are unchanged.
+- **`run_batch` on such a block** (vault `Modules/counterpart_block.md`). Each row is a command of its own on the
+  block's node, beside `run_shell`'s, sent under a name the ledger has first, so a lost answer or a restart never runs
+  a row twice. A row is said lost only once the scheduler said that the block's job is over and its files hold no exit
+  code; one that a cancel of its block cut is lost too, and not failed with the signal's exit code. Sizing, pinning,
+  the walltime gate, an abort and the next block after a walltime pause work as they do on a Globus Compute block: as
+  many rows run at once as on one of the same size. A row goes out only where it ends before the block's walltime and
+  its deadline, and none to a block that a stop is releasing. The block in front of the next one is ended as after a
+  switch of terms, never under a row or a command that another session has there. A batch resumed after the flag
+  changed runs on the new kind, and the rows still out are settled by the kind that sent them. The ledger's `batch`
+  table has a new column, `backend`: the kind of block the batch runs on (a batch from before has none: Globus
+  Compute's).
 
 ### Removed
 
@@ -70,7 +91,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **Every compute block is in the session's budget** (consolidation Stage 8, PR 1d: step 4 of vault `Planned/One spend
   system.md`; the user's D1–D4). A block's `confirm_spend=True` opens the session's envelope on that facility and
   account at that block's worst case, when none is open; a later block that does not fit adds its own worst case to it.
-  The spend question says which, before the yes ("opens this session's budget here at X", "adds up to X …"), and
+  The spend question says which, before the yes ("opens this session's budget here at X", "adds up to X …"), and that a
+  budget of jobs or campaigns keeps its deadline where the block may run past it.
   `EndpointStatus.envelope` carries the budget: the one the yes would open (`proposed`), then as it stands. The same on
   an SSH endpoint and on a facility endpoint, with `HPC_BRIDGE_REACH` on or off. Consent stays per block. What a block's
   yes opens admits blocks alone: a job or a campaign still asks for its own, and a campaign still raises no cap. A
@@ -185,7 +207,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   swarm's job and a node job share the lines below them (`node_job.body`); a Jobs-mode job and a node job share the
   submit (`sched_jobs.submit_reserved`). Jobs-mode and swarm scripts are byte for byte what they were.
   `stewards.make_ready` lays down the program, its credential and a mailbox with `app.stewards` off too, and the
-  exchange credential is rewritten while a node job is up.
+  exchange credential is rewritten while a node job is up. A call on a node that is cancelled ends, also where the
+  answer comes at that moment (Python 3.11's `asyncio.wait_for` drops such a cancel, and a poll would go on).
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.
@@ -341,6 +364,10 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A batch's default share of a block's memory follows the block.** A batch nobody gave a memory takes its share of the
+  block it starts on. After a server restart, or on the batch's next block, a reading a few MB lower paused it as
+  `needs_sizing`. The share is now cut by the little that is missing, or taken anew where not one row fits. A memory the
+  user gave is held to as before.
 - **A job whose submit got no answer is settled.** When the login node did not answer an `sbatch` or `qsub`, the job
   stayed `submit_unknown` for ever if there was none: its worst case stayed in the envelope, `cancel`, `stop_endpoint`
   and `teardown_endpoint` answered `draining` without end, and a campaign of one block
@@ -356,6 +383,14 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A process that is over no longer counts as work on a swarm's node** (`counterpart._Command.live`). One that a
   finished command left in its process group, on a node where nothing collects orphans (a container whose first process
   is `slurmd`), kept the node "running" work for as long as its job.
+- **A budget opened for compute blocks lasts as long as its newest block.** Its deadline counted from the first yes, so
+  a block confirmed later could outlive the budget it is charged to. Each yes now extends the budget to the end of the
+  block it confirms. A budget opened for jobs or campaigns keeps the deadline the user approved.
+- **A cancelled job's commands end with it, on swarms too** (`counterpart.end_when_cancelled`). A `qdel` on PBS without
+  its cgroup hook signals the job script's own session only. The node program died of that, and what it was running,
+  each in a session of its own, ran on after a stop had said `down`. It now tells its commands to end, kills what is
+  left after 6 s, and then ends itself. In a swarm of several nodes on such a cluster this holds for the first node; on
+  the others, commands still run until the dead-man time.
 - **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
   ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is

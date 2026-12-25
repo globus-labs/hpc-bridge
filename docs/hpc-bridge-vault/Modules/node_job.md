@@ -12,7 +12,7 @@
   - **`whole_node`** (`is_whole`): what the caller says, else what the directives ask for (`--exclusive`, `place=excl`). A partition may give whole nodes to a job that asks for less, and no directive says so.
   - **`idle_s` in a job of several nodes needs `lead_only`** (`check_idle`): the lead sees its own node's commands only.
   - **`setup`** (the facility's `block_setup`, [[facility-base]]): shell text the job's own shell runs first, with `eval`, so commands inherit what it exports, `export -f` functions too. What fails in it or does not parse is said in the job's log, and the job goes on; an `exit` in it ends the job, as it ends an endpoint's block. A PYTHONHOME or PYTHONPATH it sets is for the commands: the program's interpreter runs with `-E`. An `LD_LIBRARY_PATH` reaches both. The other nodes of a job that are reached over ssh do not have it. With no `setup` the script has no line for one, so a swarm's is unchanged.
-- **The submit** (`submit`): [[sched_jobs]] `submit_reserved`, the path a Jobs-mode job takes, and its answer (`JobSubmit`):
+- **The submit** (`submit`): [[sched_jobs]] `submit_reserved`, the path a Jobs-mode job takes, and its answer (`JobSubmit`). A script that cannot be written gives the whole reservation back (`Ledger.drop_reservation`): what the yes added to the cap too, and a block budget opened for it closes.
 
 | `fate` | What happened | The row |
 |---|---|---|
@@ -25,6 +25,7 @@
   - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange.
   - `look`: the job's directory, over the login shape, when the exchange is silent — `counterparts/node0.json` (the same words; with `ended` once the job gave its allocation back for want of work), or a node's `refused.<host>.0.json` ([[node_install]] `refusal`).
 - **The calls** (`run`, `poll`, `status`, `end`): the program's actions with typed answers.
+- **A signal to a command's processes** (`signal`): TERM, KILL, or CONT to count what is left of it.
   - A `run` nobody answered is asked again once with the same `request`: a node that has it answers the ticket it gave. The caller may ask it again later the same way.
   - `Declined` is the program's own no: nothing was started. The one exception is `maybe_ran`: the first ask was lost and the job is now stopping.
 - **A command's whole output** (`output`): what the answer carries, else the file the `run` had it written to, checked ([[node_install]] `read_result`).
@@ -44,4 +45,4 @@
 - Start the mailbox's listener again: `exchange_of(app).reconnect(now)` ([[exchange]]) is for a caller whose agents are all silent.
 
 ## See also
-[[counterpart]] · [[swarm_sched]] · [[sched_jobs]] · [[node_install]] · [[stewards]] · [[exchange]] · [[governance]]
+[[counterpart]] · [[swarm_sched]] · [[sched_jobs]] · [[node_install]] · [[stewards]] · [[exchange]] · [[governance]] · [[counterpart_driver]]

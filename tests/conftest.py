@@ -1,8 +1,10 @@
 """Shared test fixtures."""
 import asyncio.base_events
 import atexit
+import contextlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -250,6 +252,22 @@ def _a_known_machine_identity(monkeypatch):
 
 
 _REAL_MONOTONIC = time.monotonic   # read at import, before any test replaces it
+
+
+@pytest.fixture(autouse=not os.path.isdir("/proc"))
+def _a_nodes_sessions_on_a_mac(monkeypatch):
+    """A node program runs on Linux and reads what is left of a command's session in /proc. A Mac has none: `ps`."""
+    from hpc_bridge import counterpart
+
+    def in_session(sid: int, proc: str = "/proc") -> bool:
+        for line in subprocess.run(["/bin/ps", "-Ao", "pid=,stat="], capture_output=True, text=True).stdout.splitlines():
+            pid, stat = line.split()
+            with contextlib.suppress(OSError):
+                if stat[0] != "Z" and os.getsid(int(pid)) == sid:
+                    return True
+        return False
+
+    monkeypatch.setattr(counterpart, "_in_session", in_session)
 
 
 @pytest.fixture(autouse=True)

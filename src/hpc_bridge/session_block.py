@@ -36,6 +36,7 @@ from typing import Any, ClassVar
 from . import (
     block_terms,
     cost,
+    counterpart_driver,
     globus_tasks,
     ledger_session,
     live_work,
@@ -45,7 +46,6 @@ from . import (
     session_shell,
     warmth,
 )
-from . import envs as env_mod
 from . import sizing as sz
 from .config import _task_ceiling_s
 from .context import (
@@ -57,7 +57,7 @@ from .context import (
     facility_caps,
     facility_uep,
 )
-from .ledger import HOLDING, TERMINAL, LedgerError
+from .ledger import LedgerError
 from .models import BlockLeft
 from .pool_backend import (
     Answer,
@@ -329,6 +329,9 @@ class SessionBlock:
             return Pause("the block's spend is no longer confirmed")
         if hold := warmth.held_block(rt):   # #212: a row is a task to the block request, which a hold never gets
             return Pause(hold)
+        if rt.block.driver is not None:   # a yes given since chose the other kind: this one's rows go to the endpoint
+            return Pause("the session's block is now one that hpc-bridge's own node program runs: resume the batch to "
+                         f"run its rows there — run_batch(batch_id={rec['id']!r}, confirm_spend=True)")
         self._runner_for_block(app, rt)
         self._sync_block(app, q, rt)
         if self.block_end_at is None:
@@ -337,117 +340,16 @@ class SessionBlock:
             return Wait(q.waiting)   # nothing left to admit: the gate has nothing to hold back, and asks for no block
         led = ledger_session.ledger_of(app)
         record: Record = {}
-        if (env := env_mod.record_of(rec)) is not None:   # block environments: rows go only once their env is there
-            if env.get("unbuildable"):
-                return Pause(f"the batch's env {env.get('key')} cannot be used: {env['unbuildable']}")
-            state = env_mod.record_state(app, env)
-            if state == "building":
-                return Wait(f"the batch's env {env.get('key')} is being built on the login node (free): nothing is "
-                            "admitted until it is ready")
-            if state == "failed":
-                why = env_mod.record_error(app, env)
-                if env.get("retried"):   # the user's one retry failed too: final, said as such (review S1)
-                    fields, words = env_mod.unusable(env, f"its rebuild on the login node failed again — {why}")
-                    return Pause(words, record=fields)
-                return Pause(f"the batch's env {env.get('key')} could not be rebuilt on the login node — {why} The "
-                             "user's yes tries the build once more; if it fails again, only another env mends it")
-            if (now := env_mod.current_record(app, env)) != env:
-                record["env"] = json.dumps(now)
-        remaining, wall = self.remaining(), float(rec["task_walltime_s"])
-        if remaining is None:
-            return Wait("the block's remaining walltime is not known yet (its first check has not answered from inside "
-                        "it): nothing is admitted until it is", record)
-        if not row_engine.admit_ok(remaining, wall) and q.next_block:
-            return Wait(f"the block in front (job {self.block_job or '?'}) has ~{max(0, int(remaining))} s of walltime "
-                        "left, too little for a row; the next block, which the user confirmed, is asked for once the "
-                        "tasks on this one finish" + ("" if fresh_ok(app) else " and this one ends"), record)
-        if not row_engine.admit_ok(remaining, wall):
-            job = f" (job {self.block_job})" if self.block_job else ""
-            return Pause(f"the block{job} has ~{max(0, int(remaining))} s of walltime left, under task_walltime_s + "
-                         f"the {row_engine.MARGIN_S:g} s margin ({int(wall + row_engine.MARGIN_S)} s): the rest needs "
-                         f"a new block, which needs the user's yes — run_batch(batch_id='{q.id}', confirm_spend=True)",
-                         record=record)
+        if (held := block_terms.env_gate(app, rec, record)) is not None:
+            return held
+        if (held := block_terms.time_gate(rec, record, left_s=self.remaining(), job=self.block_job,
+                                          next_block=q.next_block, beside=fresh_ok(app))) is not None:
+            return held
         if rec.get("cores") is None:
             return Room(block_terms.capacity_for(self._workers()), record=record)
-        measure = self.measure(app)
-        if measure is None:
-            # sized or not (review G3: an unsized row admitted before the measure ran with no slot and no memory watch):
-            # every row of a batch recorded with a size waits for the block's own measure
-            return Wait("the block's size is not measured yet (its first check has not answered from inside it): "
-                        "nothing is admitted until it is — each row then runs in a slot of its own, watched at its "
-                        "memory", record)
-        # batch row sizing: the rows' slots on the block as it measured
-        sized = self._sized_now(app, rt, rec, measure, record)
-        if not isinstance(sized, sz.Sizing):
-            return sized
-        # the node lock directory's name carries the block's token: every row of every batch on it the same one
-        slot = row_engine.Slot(cores=sized.cores, cpu_ids=measure.cpu_ids, gpus=sized.gpus, gpu_ids=measure.gpu_ids,
-                               gpu_kind=measure.gpu_kind, memory_mb=sized.memory_mb, pin=sized.pin,
-                               token=led.slot_token(app.state.endpoint_id, uec_hash(rt), now=_now()))
-        return Room(sz.fit(measure, sized).slots, slot, record=record)
-
-    def _sized_now(self, app: AppCtx, rt: ShapeRuntime, rec: Record, measure: sz.BlockMeasure,
-                   record: Record) -> sz.Sizing | Wait | Pause:
-        """The batch's row size on this measured block, as admission uses it — or why it pauses: a block of several
-        nodes (refused), a row that cannot fit (needs_sizing, with the numbers), a defaulted size on a block with GPUs
-        (asks), a pilot whose rows have all run (needs_sizing, with the proposal). A pilot's rows run with the whole
-        block; a default memory is the block's share, resolved here once. What the batch's record then says of its size
-        is added to `record`."""
-        led = ledger_session.ledger_of(app)
-        bid = self.batch_id
-
-        def ask(why: str, proposal: sz.Proposal | None = None) -> Pause:
-            return Pause(why, sizing=True, proposal=proposal, record=record)
-
-        if (why := block_terms.multi_node(rt, measure)) is not None:
-            return ask(f"{why}. {block_terms.MULTI_NODE_NOTE}")
-        defaulted = json.loads(rec.get("sizing_defaulted") or "[]")
-        if "cores" in defaulted and measure.gpu_ids:
-            return ask(f"this block has {len(measure.gpu_ids)} GPU(s): say how many each row takes "
-                       "(gpus=0 for none), and its cores and memory")
-        pilot = int(rec.get("pilot") or 0)
-        if pilot and not rec.get("proposal"):
-            saved = json.loads(rec.get("pilot_saved") or "null") or {
-                "cores": rec.get("cores"), "memory_mb": rec.get("memory_mb"), "gpus": rec.get("gpus"),
-                "concurrency": rec.get("concurrency")}
-            user = sz.Sizing(cores=int(saved.get("cores") or 1), memory_mb=saved.get("memory_mb"),
-                             gpus=int(saved.get("gpus") or 0), pin=bool(rec.get("pin", 1)))
-            if (f := sz.fit(measure, user)).why_not:   # the rows the pilot sizes cannot fit this block at all
-                record.update(sz.restored(saved))
-                return ask(f"{f.why_not}: {sz.would_need(user)}")
-            tasks = led.tasks(bid)
-            # run = out or settled; a row sent back (a busy slot, a reap's requeue) runs again (review F5a)
-            ran = [t for t in tasks if int(t.get("attempt") or 0) > 0 and t["state"] in (*HOLDING, *TERMINAL)]
-            settled = [t for t in ran if t["state"] in TERMINAL]
-            if len(settled) >= min(pilot, len(tasks)):
-                record.update(sz.restored(saved))
-                p = sz.pilot_proposal([sz.use_of(t) for t in settled], measure, gpus=user.gpus)
-                cores = (f"{p.cores} CPU(s)" if p.cores is not None else
-                         "no CPU count (their CPU-seconds could not be read, or they were killed before their end: "
-                         "ask the user for cores=)")
-                return ask(f"the pilot's {len(settled)} row(s) ran: their use suggests {cores} and "
-                           f"{p.memory_gb:g} GB per row, {p.concurrency} at once on this block — confirm or "
-                           f"change it with the user, then {sz.resize_call(bid, user.gpus)}", p)
-            # the pilot's rows hold the whole block — its CPUs, its memory, its GPUs — the user's own size kept aside
-            whole = (measure.cpus, measure.avail_mb, len(measure.gpu_ids))
-            if not rec.get("pilot_saved"):
-                record["pilot_saved"] = json.dumps(saved)
-            if (rec.get("cores"), rec.get("memory_mb"), rec.get("gpus"), rec.get("concurrency")) != (*whole, pilot):
-                record.update(cores=whole[0], memory_mb=whole[1], gpus=whole[2], concurrency=pilot)
-            if pilot - len(ran) <= 0:
-                return Wait(None, record)   # the pilot's rows are out: nothing else of the batch runs beside them
-            return sz.Sizing(cores=whole[0], memory_mb=whole[1], gpus=whole[2], concurrency=pilot,
-                             pin=bool(rec.get("pin", 1)))
-        sized = sz.Sizing(cores=int(rec["cores"]), memory_mb=rec.get("memory_mb"), gpus=int(rec.get("gpus") or 0),
-                          concurrency=rec.get("concurrency"), pin=bool(rec.get("pin", 1)))
-        f = sz.fit(measure, sized)
-        if f.why_not:
-            return ask(f"{f.why_not}: {sz.would_need(sized)}; or size the rows to fit it: "
-                       f"{sz.resize_call(bid, sized.gpus)}")
-        if sized.memory_mb is None and f.memory_mb:
-            record["memory_mb"] = f.memory_mb
-            sized = dataclasses.replace(sized, memory_mb=f.memory_mb)
-        return sized
+        return block_terms.sized_room(
+            rec, record, measure=self.measure(app), nodes=block_terms.nodes_of(rt), tasks=lambda: led.tasks(q.id),
+            token=lambda: led.slot_token(app.state.endpoint_id, uec_hash(rt), now=_now()))
 
     # ---- a task out, and what came back of it ----
 
@@ -626,7 +528,8 @@ class SessionBlock:
         now = _now()
         led = ledger_session.ledger_of(app)
         out_rows = {RowRef(self.batch_id, int(t["idx"]), int(t["attempt"])): t
-                    for t in led.tasks(self.batch_id, states=("in_flight", "presumed_lost"))}
+                    for t in led.tasks(self.batch_id, states=("in_flight", "presumed_lost"))
+                    if not counterpart_driver.is_row_id(t.get("task_id"))}   # (a node program's: `Handover`)
         for row, u in list(self.unread.items()):
             if out_rows.pop(row, None) is not None:
                 if not u.read and now - u.since < READ_WAIT_S:
@@ -787,6 +690,7 @@ class SessionBlock:
         led = ledger_session.ledger_of(app)
         rows = [r for r in led.unknown_holding(self.batch_id)
                 if r.get("unknown_since") and now - float(r["unknown_since"]) >= UNKNOWN_SETTLE_S
+                and not counterpart_driver.is_row_id(r.get("task_id"))
                 and r.get("sent_uec") and led.retired(app.state.endpoint_id, str(r["sent_uec"]))]
         if not rows:
             return
@@ -826,14 +730,11 @@ class SessionBlock:
         rt = app.shapes.get("compute")
         led = ledger_session.ledger_of(app)
         rem = self.remaining()
-        c = led.counts(q.id)
-        if not c.get("backlog", 0) or rec["state"] != "admitting":
-            q.next_block = False   # nothing left for a next block to run, or the batch was paused, drained or stopped
+        if not block_terms.next_block_due(q, rec, led.counts(q.id), rem):
             return None
-        if (not q.next_block or self.ensure_up is None or rt is None or rt is not self.rt or not fresh_ok(app)
-                or rem is None or row_engine.admit_ok(rem, float(rec["task_walltime_s"])) or q.sent or rt.inflight
-                or rt.batch_inflight or c.get("submit_unknown", 0) or c.get("in_flight", 0)
-                or warmth._live_task_handles(app, "compute")):
+        assert rem is not None   # a batch is due only when it is known
+        if (self.ensure_up is None or rt is None or rt is not self.rt or not fresh_ok(app) or rt.inflight
+                or rt.batch_inflight or warmth._live_task_handles(app, "compute")):
             return None
         old_job = self.block_job
         async with app.lock:
@@ -1014,17 +915,16 @@ def for_batch(app: AppCtx, bid: str, rt: ShapeRuntime | None, ensure_up: block_t
     """The session's block `rt` for the batch `bid` (`backends.for_batch`). `old`: what ran it here before a resume —
     itself while it is on that same block; else what it knew of the blocks before `rt` goes on (their runners, whose
     tasks may still answer; the ones that can still bill)."""
-    if rt is None:
-        return SessionBlock(bid, None)
-    if isinstance(old, SessionBlock) and old.rt is rt:
+    if rt is not None and isinstance(old, SessionBlock) and old.rt is rt:
         old.ensure_up, old.owed = ensure_up, None   # (the yes that a pause still owed would ask for)
         block = old
     else:
-        block = SessionBlock(bid, rt, ensure_up, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt))
+        block = (SessionBlock(bid, None) if rt is None else
+                 SessionBlock(bid, rt, ensure_up, runner=_batch_runner(app, rt), runner_hash=uec_hash(rt)))
         if isinstance(old, SessionBlock):
             block.old_runners = old.old_runners + ([old.runner] if old.runner is not None else [])
             block.old_uep, block.old_uep_until, block.old_uep_hash = old.old_uep, old.old_uep_until, old.old_uep_hash
             block.switched_left, block.relaunched, block.unread = old.switched_left, old.relaunched, old.unread
-    if block.block_end_at is None:   # never over what a result said since: a check can be older than that
+    if rt is not None and block.block_end_at is None:   # never over a result's word: a check can be older than that
         block._note_block(app, rt)
     return block

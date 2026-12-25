@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import importlib.util
 import json
 import os
@@ -9,6 +10,10 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+import counterpart_flags
+import pytest
+import targets
 
 HERE = Path(__file__).resolve().parent
 KNOBS = HERE / "scenario_knobs.py"
@@ -60,6 +65,56 @@ def test_a_counterpart_flag_asks_for_a_profile_with_an_exchange():
     assert both == {**off, "exchange": "academy"}
     # not applicable with the flag on: no need is stated, so the cell gets as far as run.py's SKIPPED, with its bundle
     assert _requires("campaign_stale_template_refused", HPCB_COUNTERPART_POOL="1") == {}
+
+
+# The scripted batch, stop and spend cells whose graders read the session's block off Slurm or PBS.
+_BLOCK_OF_OUR_OWN = ("batch_abort_midrun", "batch_big_output", "batch_block_reaped_midrun", "batch_pilot_proposal",
+                     "batch_restart_resume", "batch_rows_overlap", "envelope_ceiling_sums", "restart_cold_stop",
+                     "stop_asks_every_kind")
+
+
+@pytest.mark.parametrize("cell", _BLOCK_OF_OUR_OWN)
+def test_the_session_s_own_block_is_proven_on_slurm_and_on_pbs(cell):
+    """With HPCB_COUNTERPART_REPL=1 the cell runs on either profile with an exchange; off, it needs what it always did."""
+    on = _requires(cell, HPCB_COUNTERPART_REPL="1")
+    for profile in ("stewards", "stewards_pbs"):
+        assert targets.meets(on, targets.load_profile(profile)["capabilities"]) == (True, ""), profile
+    assert not targets.meets(on, targets.load_profile("default")["capabilities"])[0]      # no exchange there
+    assert _requires(cell) == {"scheduler": "slurm", "mfa": "none"}
+
+
+@pytest.mark.parametrize("cell", ["repl_core_scripted", "repl_two_nodes_scripted"])
+def test_the_scripted_repl_runs_on_slurm_and_on_pbs_with_the_flag_on_or_off(cell):
+    """One cell for both implementations of the session's block: off, on any profile of either scheduler; on, where there
+    is an exchange. The two-node cell asks for the nodes too."""
+    off, on = _requires(cell), _requires(cell, HPCB_COUNTERPART_REPL="1")
+    for profile in ("stewards", "stewards_pbs"):
+        caps = targets.load_profile(profile)["capabilities"]
+        assert targets.meets(off, caps) == targets.meets(on, caps) == (True, ""), profile
+    for profile in ("default", "pbs"):
+        caps = targets.load_profile(profile)["capabilities"]
+        assert targets.meets(off, caps) == (True, "") and not targets.meets(on, caps)[0], profile
+    one_node = {**targets.load_profile("stewards")["capabilities"], "nodes": 1}
+    assert targets.meets(on, one_node)[0] is (cell == "repl_core_scripted")
+
+
+# What each proves is a user endpoint's (its engine, its manager, its venv, a steward beside its worker).
+_A_USER_ENDPOINT_S = ("orphaned_task", "queued_check_relaunch", "reap_replaced_block", "steward_block_idles_out",
+                      "venv_arch_mismatch")
+
+
+@pytest.mark.parametrize("cell", _A_USER_ENDPOINT_S)
+def test_a_cell_about_the_user_endpoint_s_block_does_not_apply_to_a_block_of_our_own(cell, monkeypatch):
+    monkeypatch.syspath_prepend(str(HERE.parent / "scenarios"))
+    scen = importlib.import_module(cell)
+    monkeypatch.delenv("HPCB_COUNTERPART_POOL", raising=False)
+    monkeypatch.delenv("HPCB_COUNTERPART_REPL", raising=False)
+    assert counterpart_flags.not_applicable(scen) is None
+    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")                      # the pool's flag leaves the block as it was
+    assert counterpart_flags.not_applicable(scen) is None
+    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "1")
+    assert (counterpart_flags.not_applicable(scen) or "").startswith("not with HPC_BRIDGE_COUNTERPART_REPL=1: ")
+    assert counterpart_flags.requires(scen) == {}                         # it gets as far as run.py's SKIPPED
 
 
 def _run_suite():

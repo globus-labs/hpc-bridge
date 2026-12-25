@@ -4,6 +4,10 @@ profile; scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_pilot_proposal
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_pilot_proposal
+
 THE SCRIPT: connect, confirm one block; run_batch 3 rows with pilot=1 — each row keeps two CPUs busy for 6 s (two
 `yes`) and holds 200 MB; wait for `needs_sizing`; resume with the proposal (run_batch(batch_id=…, cores=…,
 memory_gb=…), no new block); collect; stop.
@@ -23,6 +27,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch row sizing: pilot=1 runs one row alone, proposes cores 2 and ~0.25-0.5 GB, the rest run at that size"
 TAGS = ["fake", "batch", "sizing", "pilot", "scripted"]
@@ -45,7 +50,7 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
-    await bc.block_up(ops)
+    await bc.block_up(ops, whole_node=True)     # PBS gives half a node by default: the pilot's two CPUs would be all
     r = await sc.accept(ops, command=COMMAND, rows=ROWS, task_walltime_s=TASK_WALLTIME_S, pilot=1)
     bid = str(r["batch_id"])
     st = await bc.wait_batch(ops, bid, until=lambda s: s.get("phase") in sc.ENDED, timeout_s=600)

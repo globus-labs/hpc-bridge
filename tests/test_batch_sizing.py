@@ -63,8 +63,9 @@ _BASH = shutil.which("bash")
 _PY3 = shutil.which("python3")
 _LINUX_PIN = sys.platform.startswith("linux") and shutil.which("taskset") is not None and hasattr(os, "sched_getaffinity")
 
-_END = str(int(time.time()) + 900)
-_ENV = {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": _END}
+def _job_env() -> dict[str, str]:
+    """A job with 15 min left as it is asked: a whole run of the tests takes longer than that."""
+    return {"SLURM_JOB_ID": "101", "SLURM_JOB_END_TIME": str(int(time.time()) + 900)}
 
 
 # ---- helpers ---------------------------------------------------------------------------------------------------------
@@ -145,7 +146,7 @@ def _report(index: int, attempt: int = 1, *, rc: int = 0, **extra):
 
 def _wrapper_env(tmp: Path, **extra) -> dict[str, str]:
     (tmp / "nodetmp").mkdir(exist_ok=True)
-    return {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "nodetmp"), **_ENV,
+    return {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "nodetmp"), **_job_env(),
             **extra}
 
 
@@ -729,6 +730,28 @@ async def test_no_sizing_on_an_approved_cpu_block_defaults_to_one_cpu_per_row_an
     assert len(runner.commands) == 4
 
 
+@pytest.mark.parametrize("size, phase, sent, memory_mb", [
+    ({}, "admitting", 2, 3490), ({"cores": 1, "memory_gb": 3500 / 1024}, "needs_sizing", 1, 3500)],
+    ids=["the block's share", "the user's"])
+@pytest.mark.parametrize("measure", [{"mem_limit_mb": 3990}, {"idle_mb": 510}], ids=["less memory", "more held"])
+async def test_the_blocks_share_is_taken_again_where_it_no_longer_fits(measure, size, phase, sent, memory_mb):
+    """A batch of two, one at once: the first on a block, the second on one confirmed anew that measures itself a
+    little smaller. Where nobody gave a memory it goes on with what that block has; one the user gave asks."""
+    from hpc_bridge import work_queue
+
+    app, rt, runner = _app_with(_measure())
+    bid = (await _run(app, 2, concurrency=1, **size)).batch_id
+    assert len(runner.commands) == 1
+    runner.futures[0].finish(_report(0))
+    rt.last_canary, rt.confirmed_at = _canary(_measure(**measure)), time.monotonic()
+    await work_queue.tick(app, bid)
+    out = await work_queue.status(app, bid)
+    assert (out.phase, len(runner.commands)) == (phase, sent), out
+    assert out.sizing.memory_gb == pytest.approx(memory_mb / 1024, abs=0.01)
+    assert app.ledger.batch(bid)["memory_mb"] == memory_mb
+    assert ("memory_gb" in out.sizing.defaulted) == (not size)
+
+
 async def test_no_sizing_on_a_gpu_block_asks():
     app, _rt, runner = _app_with(_measure(cpus=8, workers=9, gpu_ids=("0", "1"), gpu_kind="cuda"))
     out = await _run(app)
@@ -940,6 +963,16 @@ def test_a_whole_node_of_unknown_cores_runs_up_to_the_worker_ceiling():
     assert sent["max_workers_per_node"] == sizing.WORKER_CEILING
     derived = real.dispatch_uec({"compute": True, "partition": "shared", "cores_per_node": 9, "hpcb_workers": 5})
     assert derived["max_workers_per_node"] == 5 and "hpcb_workers" not in derived
+
+
+@pytest.mark.parametrize(("uec", "cores", "workers"), [
+    ({"hpcb_workers": 5}, 9, 5), ({"max_workers_per_node": 2}, 16, 16), ({"max_workers_per_node": 2}, None, 1024),
+    ({"hpcb_workers": True}, 16, 16), ({"hpcb_workers": 0}, None, 1024)])
+def test_a_block_s_workers_follow_its_rows_then_its_cores_then_the_ceiling(uec, cores, workers):
+    """Never the profile's own max_workers_per_node, which says nothing of a block's size."""
+    from hpc_bridge import resources, sizing
+
+    assert sizing.block_workers(uec, resources.Size(cores=cores)) == workers
 
 
 async def test_a_facility_endpoint_gets_the_derived_workers_only_where_its_template_renders_them(monkeypatch):

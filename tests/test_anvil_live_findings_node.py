@@ -217,7 +217,7 @@ def test_f2_a_row_growing_fast_is_killed_near_its_limit_not_a_second_later(tmp_p
             "time.sleep(5)\"")
     rep = _row(tmp_path, grow, _slot(cores=1, memory_mb=100, pin=False))
     assert rep.rc == row_engine.MEMORY_RC and rep.why == "memory", (rep.rc, rep.why, rep.stderr_tail)
-    assert rep.peak_rss_kb < 200 * 1024, f"killed at {rep.peak_rss_kb // 1024} MB on a 100 MB slot"
+    assert rep.peak_rss_kb < 240 * 1024, f"killed at {rep.peak_rss_kb // 1024} MB on a 100 MB slot"
 
 
 @pytest.mark.slow

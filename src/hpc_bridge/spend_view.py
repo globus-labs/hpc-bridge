@@ -173,6 +173,8 @@ def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], clock: BlockClock, mo
     - its scheduler job is linked: the accounting settles it — `released_at`, when its hours ended (it may have idled
       out long before anyone looked), bounds how long that is waited for (governance.released_by) and how far the
       accounting's last reading runs on (meter.billed);
+    - it is a job of hpc-bridge's own (`governance.is_own_job`), not linked because its submit's answer was lost: its
+      hold stands, for it may run on. A reading finds the job by its name, or that there is none;
     - a stop has seen everything on its endpoint gone (`BlockClock.gone`), and nothing else counts some of the jobs its
       own may be among (`_its_jobs`): they came of it, and the accounting settles each;
     - it ran: it is charged what its clock says, to the latest it can have lived;
@@ -182,24 +184,25 @@ def _settle(app: AppCtx, led: Ledger, row: dict[str, Any], clock: BlockClock, mo
       nothing of it): no block came of it, so it holds nothing, and what its yes added to the budget goes with it;
     - else it may still be queued, or run: its hold stands, and this is asked again, until such a stop or that bound."""
     rid, linked = str(row["id"]), bool(row.get("native_id"))
-    jobs = _its_jobs(app, led, row, clock, later) if not linked else []
+    known = linked or governance.is_own_job(row)   # its job has an id or a name to be read by
+    jobs = _its_jobs(app, led, row, clock, later) if not known else []
     over = clock.gone and not clock.queued   # nothing of it is left, nor of ours to start it
-    none_came = over or clock.ended == "refused" or not (clock.metered or clock.queued)
+    none_came = clock.ended == "refused" or (not known and (over or not (clock.metered or clock.queued)))
     if jobs:   # (one that may have run takes the row, and its hold, before one that had not started)
         governance.link_block_jobs(led, row, sorted(jobs, key=lambda j: meter.base_id(j) in clock.waiting), now)
-    elif not linked and clock.seen:
+    elif not known and clock.seen:
         b = governance.row_billed(led, row, now)
         led.update_job(rid, state="ended", sched_state="ENDED", charged=float(b.amount or 0.0), committed=0.0,
                        meter_source=meter.CLOCK, ended_at=now, clock_at=None,
                        reason="its block was let go of: billed by the session's own clock")
         governance.close_settled(led, {str(row["envelope_id"])}, now)
-    elif not linked and over and clock.unread and clock.ended != "refused":
+    elif not known and over and clock.unread and clock.ended != "refused":
         governance.charge_worst_case(led, row, now, "its block may have run, and its scheduler job was never known")
     elif not linked and none_came:
         led.drop_reservation(rid, reason="no block came of it")
     elif row.get("released_at") is None:
         led.update_job(rid, released_at=now if clock.until is None else now - max(0.0, mono - clock.until))
-    clock.settled = linked or clock.seen or none_came
+    clock.settled = linked or none_came or (clock.seen and not known)
 
 
 def _add_replacements(app: AppCtx, led: Ledger, now: float) -> None:

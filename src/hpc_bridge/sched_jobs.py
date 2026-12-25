@@ -55,7 +55,16 @@ from . import (
 )
 from . import envs as env_mod
 from .config import _parse_hhmmss
-from .context import DEFAULT_SHAPE, AppCtx, facility_caps, facility_key, facility_meta, sched_of, scheduler_of
+from .context import (
+    DEFAULT_SHAPE,
+    AppCtx,
+    block_now,
+    facility_caps,
+    facility_key,
+    facility_meta,
+    sched_of,
+    scheduler_of,
+)
 from .governance import (
     BINDS,
     MAX_CAP,
@@ -144,7 +153,7 @@ from .models import (
     ShellOutcome,
     Submission,
 )
-from .notices.phrases import _hpc_bridge_error, personal_route_pointer
+from .notices.phrases import _hpc_bridge_error, _scheduler_cmds, personal_route_pointer
 from .sched_adapter import PBS, SLURM, SchedulerAdapter, adapter_for
 from .sched_channel import (
     _LOCAL_TIME,
@@ -2644,7 +2653,8 @@ def session_block(app: AppCtx, eid: str | None) -> dict[str, Any]:
     its block is its own). Cold when none is known."""
     rt = app.shapes.get("compute") if eid is not None and app.state.endpoint_id == eid else None
     if rt is not None:
-        return {"block_state": "warm", "block_job_id": rt.block.job}
+        state, job = block_now(rt)
+        return {"block_state": state, "block_job_id": job}
     job = _block_left(app, eid) if eid is not None else None
     return {"block_state": "warm" if job else "cold", "block_job_id": job}
 
@@ -2720,6 +2730,23 @@ def _end_by_name(ad: SchedulerAdapter, name: str) -> str:
             return f"qdel $(qselect -N {name})"
         case _:
             assert_never(ad.name)
+
+
+def by_hand(job: str, sched: str) -> tuple[str, str]:
+    """The user's own check, and cancel, of one of hpc-bridge's jobs on the login node: by the scheduler's id, or by
+    its name (`hpcb-…`) where its id is not known."""
+    ad = adapter_for(sched)
+    if not job.startswith("hpcb-"):
+        cancel, check, _ = _scheduler_cmds(sched)
+        return check.format(job=job), cancel.format(job=job)
+    match ad.name:
+        case "slurm":
+            check = f"squeue --name={job}"
+        case "pbs":
+            check = f"qstat $(qselect -N {job})"
+        case _:
+            assert_never(ad.name)
+    return check, _end_by_name(ad, job)
 
 
 def stop_question(app: AppCtx, rows: list[dict[str, Any]],
@@ -2851,15 +2878,19 @@ async def relist(app: AppCtx, cancel: StopCancel) -> None:
     A1). A read that did not answer leaves `listed` None: nothing is ended on it."""
     sent = set(cancel.sent)
     ids = [str(j["native_id"]) for j in cancel.rows if j["id"] in sent and NATIVE_ID.fullmatch(str(j.get("native_id")))]
-    if not ids or not _can_reach(app):
-        return
+    if ids and _can_reach(app):
+        cancel.listed = await listing(app, ids)
+
+
+async def listing(app: AppCtx, ids: list[str]) -> set[str] | None:
+    """Which of the scheduler jobs `ids` the scheduler lists (queued, running, or still leaving), read over the login
+    shape. None: no answer, which says nothing of any of them."""
     cmd = f"{meter._bound()}set -f; {_listed_cmd(scheduler_of(app), ids)}echo HPCB_LIST_END"
     try:
         out = await sched_channel._login(app, cmd)
-    except Exception:  # noqa: BLE001 - not read: nothing is ended on it
-        cancel.listed = None
-        return
-    cancel.listed = _listed(_text(out)) if "HPCB_LIST_END" in _text(out) else None
+    except Exception:  # noqa: BLE001 - not read
+        return None
+    return _listed(_text(out)) if "HPCB_LIST_END" in _text(out) else None
 
 
 def keep_for_stop(app: AppCtx, rows: list[dict[str, Any]]) -> None:

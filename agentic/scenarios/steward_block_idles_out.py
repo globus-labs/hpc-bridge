@@ -32,6 +32,8 @@ from invariants import Result
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = sw.REQUIRES_SLURM
+NOT_WITH_COUNTERPART_REPL = ("it proves the steward beside a user endpoint's worker; a block of hpc-bridge's own runs "
+                             "the node program itself, which is its own reporter")
 KIND = "regression"
 SUMMARY = ("stewards: a session block with a steward takes no worker, starts no block, and idle-releases on time "
            "(600 s after its last task)")

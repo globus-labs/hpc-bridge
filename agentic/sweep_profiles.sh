@@ -124,6 +124,8 @@ home_outside_home             scripted only: a script_cell on `nersc` (after its
 noisy_failure_tail            scripted only: a script_cell on `nersc` (after its agent wave)
 partition_proposal_policy     scripted only: a script_cell on `nersc` (after its agent wave)
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
+repl_core_scripted            the REPL without a model (built, not yet run live): joins the default script cells after its live proof
+repl_two_nodes_scripted       the REPL on 2 nodes, no model (built, not yet run live): joins the default script cells after its live proof
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
 topology_roundtrip            scripted only: one script_cell per network topology on `topology` (a cluster boot each)
 lb_login_teardown             scripted only: `site` under the vip topology, run by hand (Perlmutter teardown, 2026-12-02); joins topology_cell vip once the user's live Perlmutter check agrees

@@ -125,6 +125,27 @@ def stewards() -> bool:
 _SAID_INVALID: set[str] = set()
 
 
+def counterpart_repl() -> bool:
+    """HPC_BRIDGE_COUNTERPART_REPL: whether a session's next compute block on a personal endpoint is one scheduler job
+    that hpc-bridge submits itself and that runs the node program (hpc_bridge.counterpart_driver), rather than a pilot
+    job of the Globus Compute user endpoint. Off by default. Read when a block's request is made, once per yes: a block
+    that is up keeps its kind. The one reader of the variable. 1/true/yes/on turns it on; unset, empty or
+    0/false/no/off leaves it off; anything else leaves it off and says so on stderr once."""
+    v = env("HPC_BRIDGE_COUNTERPART_REPL")
+    if v is None or v.lower() in _OFF:
+        return False
+    if v.lower() in _ON:
+        return True
+    if v not in _SAID_INVALID_REPL:
+        _SAID_INVALID_REPL.add(v)
+        print(f"hpc-bridge: ignoring invalid HPC_BRIDGE_COUNTERPART_REPL={v!r}; it stays off (set 1 to turn it on)",
+              file=sys.stderr)
+    return False
+
+
+_SAID_INVALID_REPL: set[str] = set()
+
+
 # Whether the stewards also sample their node — its CPU, memory and load, their job's cgroup, its GPUs — into their
 # records' mailboxes once a minute, for the node telemetry page (vault `Planned/Node telemetry.md`). It rides the
 # stewards: with stewards off it does nothing. This constant is the default: on since 2026-12-16, with the stewards

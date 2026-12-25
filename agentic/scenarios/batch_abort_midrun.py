@@ -4,6 +4,10 @@ profile; scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_abort_midrun
 
+With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_abort_midrun
+
 In phase 1 the batch shares the session's block, so an abort never cancels the block or ends its user endpoint
 (interactive work runs there too): it writes the CANCELLED marker in the results directory, over the free login shape,
 and each running wrapper — watching it every second — kills its command's process group and settles the attempt
@@ -32,6 +36,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch phase 1: cancel(abort) kills the task in flight within seconds (the CANCELLED marker) and drops the backlog; the block stays the session's"
 TAGS = ["fake", "batch", "cancel", "stop", "scripted"]

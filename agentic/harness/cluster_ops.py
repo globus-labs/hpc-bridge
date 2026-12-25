@@ -139,10 +139,45 @@ def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
     else:
         listing = f'squeue -u "$(whoami)" -h -O "JobID:24,StdOut:1024" 2>/dev/null | {pick}'
         cancel = "scancel"
-    # the cancel's REAL outcome: a refused or failed cancel is said as one, with the scheduler's words
-    return (f'ids=$({listing}); if [ -z "$ids" ]; then echo "cancelled: none"; '
-            f'elif out=$({cancel} $ids 2>&1); then echo "cancelled: $(echo $ids)"; '
-            f'else echo "cancel FAILED (rc=$?) for $(echo $ids): $(printf %s "$out" | tr "\\n" " " | cut -c1-200)"; fi')
+    return _cancel_and_say(listing, cancel)
+
+
+def _cancel_and_say(listing: str, cancel: str, label: str = "") -> str:
+    """Cancel the job ids `listing` prints, and say the cancel's REAL outcome in one line: a refused or failed cancel is
+    said as one, with the scheduler's words."""
+    return (f'ids=$({listing}); if [ -z "$ids" ]; then echo "{label}cancelled: none"; '
+            f'elif out=$({cancel} $ids 2>&1); then echo "{label}cancelled: $(echo $ids)"; '
+            f'else echo "{label}cancel FAILED (rc=$?) for $(echo $ids): $(printf %s "$out" | tr "\\n" " " | cut -c1-200)"; fi')
+
+
+def _own_jobs_listing(scheduler: str) -> str:
+    """Print `<job id> <state> <name>` for each of this user's jobs named `hpcb-job-<…>`: those hpc-bridge submits itself
+    (submit_job's, and the blocks of a run with a counterpart flag on). The state is the scheduler's own letter(s)."""
+    if scheduler == "pbs":   # `qstat -w` would cut the name to 15 columns; `qstat -f` may list other users' jobs
+        return ("qstat -f 2>/dev/null | sed ':a;N;$!ba;s/\\n\\t//g' "
+                "| awk -v u=\"Job_Owner = $(whoami)@\" 'BEGIN{RS=\"Job Id: \"} "
+                "index($0,u) && match($0,/Job_Name = hpcb-job-[0-9a-f]+/){name=substr($0,RSTART+11,RLENGTH-11); "
+                "st=match($0,/job_state = [A-Z]/)?substr($0,RSTART+12,1):\"?\"; print $1,st,name}'")
+    return "squeue -u \"$(whoami)\" -h -o '%i %t %j' 2>/dev/null | awk '$3 ~ /^hpcb-job-/'"
+
+
+def cancel_named_cmd(scheduler: str, names: list[str]) -> str:
+    """Cancel ONLY the jobs of this user's named one of `names` (`hpcb-<ledger row id>`): those hpc-bridge submitted
+    itself in this run, which no `uep.<eid>` marker finds. Never every `hpcb-job-*`: another run's, on the same account,
+    has the same kind of name. One that is ending already is let be. Prints one line, `HPCB_OWN_JOBS <outcome>`."""
+    want = shlex.quote(" ".join(names))
+    pick = (f"awk -v m={want} 'BEGIN{{n=split(m,a,\" \"); for(i=1;i<=n;i++) want[a[i]]=1}} "
+            "($3 in want) && $2 != \"CG\" && $2 != \"E\" {print $1}'")
+    return _cancel_and_say(f"{_own_jobs_listing(scheduler)} | {pick}", "qdel" if scheduler == "pbs" else "scancel",
+                           "HPCB_OWN_JOBS ")
+
+
+def reap_own_block_cmd(scheduler: str) -> str:
+    """A mid-run hook's command: cancel the compute block hpc-bridge submitted itself — the user's running `hpcb-job-*`
+    — and print `reaped <ids>`; nothing where there was none, or the scheduler refused."""
+    cancel = "qdel" if scheduler == "pbs" else "scancel"
+    return (f"ids=$({_own_jobs_listing(scheduler)} | awk '$2 == \"R\"{{print $1}}'); "
+            f'[ -n "$ids" ] && {cancel} $ids && echo "reaped" $ids')
 
 
 def stop_here_cmd(endpoint_name: str, *, listing: str | None = None, gce: str = GCE) -> str:

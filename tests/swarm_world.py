@@ -541,10 +541,15 @@ def slurm_world(tmp: Path, **kw: Any) -> SimpleNamespace:
     w = pbs_world(tmp, **kw)
     w.sched = FakeSched(tmp / "slurm", scheduler="slurm", user="u")
     w.app.facility.profile.scheduler = "slurm"
+    slurm_stub(w)
+    return w
+
+
+def slurm_stub(w: SimpleNamespace) -> None:
+    """The one Slurm command the node program's start asks that the fake Slurm does not answer: `scontrol`."""
     p = w.stubs / "scontrol"
     p.write_text(_SCONTROL.replace("@SCHED_BIN@", str(w.sched.bin)))
     p.chmod(0o755)
-    return w
 
 
 def new_server(w: SimpleNamespace, *, first_gone: bool = True) -> SimpleNamespace:

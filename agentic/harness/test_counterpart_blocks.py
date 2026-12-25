@@ -2,7 +2,8 @@
 have HPC_BRIDGE_COUNTERPART_POOL on: the scheduler's jobs named `hpcb-job-<12 hex>`, joined to the ledger's
 `campaign_block` rows. Every ledger here is the product's own schema with rows written by the test; what the scheduler
 says is canned, as Slurm's sacct + squeue and as PBS's qstat JSON. Each world check has a pass and each failure, on both
-schedulers. The first way (a pool on a user endpoint) is test_campaign_scenarios.py's."""
+schedulers. The first way (a pool on a user endpoint) is test_campaign_scenarios.py's. A session's
+block, read from the same two records: test_own_jobs.py."""
 from __future__ import annotations
 
 import asyncio
@@ -25,6 +26,7 @@ import batch_checks as bc  # noqa: E402
 import campaign_checks as cc  # noqa: E402
 import counterpart_blocks as cb  # noqa: E402
 import jobs_checks as jc  # noqa: E402
+import own_jobs  # noqa: E402
 import targets  # noqa: E402
 from invariants import Trace  # noqa: E402
 from test_batch_scenarios import _drive, _Server, _stub_sdk  # noqa: E402
@@ -64,10 +66,11 @@ class _Run:
     unless the test says otherwise (`says`: the scheduler's word for it; `row`: its row's columns); `set` changes a
     ledger row, `jobs` is what the scheduler lists."""
 
-    def __init__(self, tmp_path: Path, scheduler: str, unit: str = "billing units"):
+    def __init__(self, tmp_path: Path, scheduler: str, unit: str = "billing units", *, campaign: bool = True):
         from hpc_bridge.ledger import Ledger
 
         self.dir, self.scheduler = tmp_path, scheduler
+        self.gave = "mem=2G,"   # Slurm: "" on a cluster that counts no memory
         Ledger.open(tmp_path)
         self.con = sqlite3.connect(tmp_path / "ledger.sqlite3", isolation_level=None)
         have = {r[1] for r in self.con.execute("pragma table_info(job)")}
@@ -75,7 +78,8 @@ class _Run:
             self.con.execute(f"alter table job add column {cb.LINK} text")
         self._add("envelope", id=ENV, created_at=T0 + 1, unit=unit, cap=10.0, deadline=T0 + 7200, state="closed")
         self.jobs: list[dict] = []
-        self.campaign(CID, RESERVED)
+        if campaign:
+            self.campaign(CID, RESERVED)
 
     def _add(self, table: str, **cols) -> None:
         self.con.execute(f"insert into {table} ({', '.join(cols)}) values ({', '.join('?' * len(cols))})",
@@ -88,7 +92,8 @@ class _Run:
                   uec="{}", uec_hash="x", task_walltime_s=60, walltime_s=600, max_blocks=2, deadline=T0 + 7200, state=state)
 
     def block(self, n: int, says: str = "COMPLETED", submit: float = 31, start: float | None = 35,
-              end: float | None = 200, *, listed: str = "", reserved: str = RESERVED, job: bool = True, **row) -> str:
+              end: float | None = 200, *, listed: str = "", nodes: int = 1, reserved: str = RESERVED, job: bool = True,
+              **row) -> str:
         t = [None if x is None else T0 + x for x in (submit, start, end)]
         ident = _bid(n)
         charged = round(BILLING * _hours(t[1], t[2]), 6)
@@ -99,17 +104,21 @@ class _Run:
                 "ended_at": t[2], cb.LINK: reserved, **row}
         self._add("job", **cols)
         if job:
-            self.job(100 + n, f"hpcb-{ident}", says, submit, start, end, listed=listed)
+            self.job(100 + n, f"hpcb-{ident}", says, submit, start, end, listed=listed, nodes=nodes)
         return ident
+
+    def session_block(self, n: int, says: str = "COMPLETED", *args, **row) -> str:
+        """The same, for a block of the session's: a row that names no campaign."""
+        return self.block(n, says, *args, **{"source": own_jobs.SESSION, "partition": "main", cb.LINK: None, **row})
 
     def _native(self, n: int) -> str:
         return str(n) if self.scheduler == "slurm" else f"{n}.pbsserver"
 
     def job(self, native: int, name: str, state: str = "COMPLETED", submit: float = 31, start: float | None = 35,
-            end: float | None = 200, *, listed: str = "") -> None:
+            end: float | None = 200, *, listed: str = "", nodes: int = 1) -> None:
         self.jobs.append({"native": native, "name": name, "state": state, "submit": T0 + submit,
                           "start": None if start is None else T0 + start, "end": None if end is None else T0 + end,
-                          "listed": listed})
+                          "listed": listed, "nodes": nodes})
 
     def set(self, table: str, ident: str, **cols) -> None:
         self.con.execute(f"update {table} set {', '.join(f'{k} = ?' for k in cols)} where id = ?",
@@ -122,8 +131,9 @@ class _Run:
         def t(x):
             return str(int(x)) if x is not None else "Unknown"
         lines = [f"{j['native']}|{j['name']}|{j['state']}|{t(j['submit'])}|{t(j['start'])}|{t(j['end'])}|"
-                 f"{int(_hours(j['start'], j['end']) * 3600)}|1|billing={BILLING:g},cpu=4,node=1" for j in self.jobs]
-        listed = [f"HPCB_LISTED {j['native']} {j['listed']}" for j in self.jobs if j["listed"]]
+                 f"{int(_hours(j['start'], j['end']) * 3600)}|{j['nodes']}|2G|billing={BILLING:g},cpu=4,{self.gave}"
+                 f"node={j['nodes']}" for j in self.jobs]
+        listed = [f"HPCB_LISTED {j['native']} {j['listed']} {j['name']}" for j in self.jobs if j["listed"]]
         return "\n".join(["HPCB_SCHED slurm", *lines, "HPCB_RC=0", *listed, "HPCB_SQUEUE_RC=0", ""])
 
     def _pbs(self) -> str:
@@ -131,8 +141,8 @@ class _Run:
             return time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(x))
         jobs = {}
         for j in self.jobs:
-            d = {"Job_Name": j["name"], "ctime": t(j["submit"]), "Resource_List": {"ncpus": 4, "nodect": 1,
-                                                                                    "walltime": "00:10:00"},
+            d = {"Job_Name": j["name"], "ctime": t(j["submit"]), "Resource_List": {"ncpus": 4, "nodect": j["nodes"],
+                                                                                    "mem": "2gb", "walltime": "00:10:00"},
                  "job_state": {"RUNNING": "R", "PENDING": "Q", "COMPLETING": "E"}.get(j["listed"] or "", "F")}
             if j["start"] is not None:
                 d["stime"] = t(j["start"])
@@ -367,7 +377,7 @@ def test_a_block_over_but_never_read_still_holds_its_worst_case(run):
 def test_the_words_shared_with_the_ledger_are_the_ledgers():
     from hpc_bridge import ledger, resources
 
-    assert cb.LIVE == ledger.JOB_LIVE and cb.NODE_HOURS == resources.NODE_HOURS
+    assert cb.LIVE == ledger.JOB_LIVE and own_jobs.NODE_HOURS == resources.NODE_HOURS
 
 
 def test_the_link_column_is_the_ledgers(tmp_path):
@@ -449,7 +459,7 @@ def test_one_command_reads_either_scheduler(tmp_path):
     for d in (slurm, pbs, none, empty):
         d.mkdir()
     _tool(slurm, "sacct", '[ "$SLURM_TIME_FORMAT" = %s ] || exit 3\n'
-                          "echo '101|hpcb-job-000000000001|RUNNING|1000|1010|Unknown|50|1|billing=4,cpu=4'")
+                          "echo '101|hpcb-job-000000000001|RUNNING|1000|1010|Unknown|50|1|2G|billing=4,cpu=4'")
     _tool(slurm, "squeue", "echo 'HPCB_LISTED 101 RUNNING'")
     jobs, why = cb.jobs_of(out(slurm))
     assert not why and [(j.native, j.name, j.listed) for j in jobs] == [("101", "hpcb-job-000000000001", "RUNNING")]

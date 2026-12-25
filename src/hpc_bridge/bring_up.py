@@ -13,6 +13,7 @@ from typing import Any, Literal, NamedTuple
 from . import (
     calls,
     connect,
+    counterpart_driver,
     display,
     earlier,
     envs,
@@ -28,6 +29,7 @@ from . import (
 )
 from . import sizing as sz
 from .agents import IMPLICIT, Agent
+from .block_runner import BlockDriver
 from .config import (
     PROVISION_GRACE_S,
     TRANSIENT_CONFLICT_LIMIT,
@@ -436,6 +438,12 @@ async def _ensure_up_pass(
     """One pass of `_ensure_up_once`: its four steps, or `_NeedsLogin` when the block step would reach Globus with no
     login stored — or the size or walltime it names needs a facility template unread for want of one
     (`_template_refusal`)."""
+    drivers: counterpart_driver.Drivers | None = None   # whether a block this call asks for is a node job, read once
+    if shape == DEFAULT_SHAPE and warmth.WATCH.get() is None:
+        drivers = counterpart_driver.Drivers(app)
+        up = app.shapes.get(shape)
+        if (up is None or not up.spend_confirmed) and (why := await counterpart_driver.consent_missing(app)):
+            return calls._set_nothing(_nothing_there(app, why))
     try:
         asked = await _checked_args(app, shape, partition, account, cores, memory_gb, gpus, nodes, whole_node,
                                     confirm_spend=confirm_spend, workers=workers, yes=yes, walltime=walltime,
@@ -450,9 +458,10 @@ async def _ensure_up_pass(
         # the steward of a block this yes may ask for is placed BEFORE the locked step that draws its block request —
         # the exchange and the login shape are never called under app.lock — and one no block took has its mailbox
         # terminated (hpc_bridge.stewards; stewards off: nothing, and no await)
-        prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
+        if drivers is None or not drivers.wanted:   # (a node job is its own steward)
+            prep = await _prepare_steward(app, shape, asked, confirm_spend=confirm_spend)
         return await _ensure_up_steps(app, shape, asked, reserved, confirm_spend=confirm_spend, recheck=recheck,
-                                      prep=prep, agent=agent, yes=yes)
+                                      prep=prep, agent=agent, yes=yes, drivers=drivers)
     finally:
         app.block_confirming.discard(reserved)   # first, whatever the rest does: held on, every later yes would wait
         if reserved is not None and reserved not in app.block_clocks:
@@ -490,11 +499,11 @@ async def _prepare_steward(app: AppCtx, shape: str, asked: _Asked, *,
 
 
 async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any, *, confirm_spend: bool,
-                           recheck: bool, prep: stewards.Prepared | None, agent: Agent,
-                           yes: _Yes) -> EndpointStatus | _NeedsLogin:
+                           recheck: bool, prep: stewards.Prepared | None, agent: Agent, yes: _Yes,
+                           drivers: counterpart_driver.Drivers | None) -> EndpointStatus | _NeedsLogin:
     """`_ensure_up_pass` once its arguments are checked: the earlier blocks read, the terms applied, the block
     provisioned under the lock (`prep`, the call's prepared steward placement, rides that locked step:
-    stewards.PREPARED), and the answer shaped."""
+    stewards.PREPARED; `drivers`, who drives a block it asks for, too: warmth.DRIVERS), and the answer shaped."""
     if (shape == DEFAULT_SHAPE and not getattr(app.shapes.get(shape), "spend_confirmed", False)
             and warmth.WATCH.get() is None):
         # a spend question or a new block may follow: what an EARLIER server left billing on this endpoint, read from
@@ -502,6 +511,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         # yet, its facility's records are only named — warmth._provision reads them once the bring-up knows the id
         await earlier.refresh(app, earlier.bound_eid(app),
                               app.login_channel.runner(app) if facility_caps(app).has_login_channel else None)
+    if warmth.WATCH.get() is None and not _replaces_unsent(app, shape, asked):
+        await warmth.advance(app, shape, force=recheck)
     async with app.lock:  # serialize provisioning/state mutation across concurrent tool calls
         if (watch := warmth.WATCH.get()) is not None and not watch.holds(app, shape):
             # a wait's look, after a stop, a teardown, a connect or a rebuild: nothing is created, bootstrapped or sent
@@ -515,6 +526,7 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         if isinstance(applied, EndpointStatus):
             return applied
         placed = stewards.PREPARED.set(prep)   # warmth._fresh_block takes it if it draws a block request
+        driving = warmth.DRIVERS.set(drivers)
         try:
             # force_canary: a status probe must re-verify the worker (and kick a cold block),
             # never trust the TTL — that's exactly the cold-start gap callers are asking about. Not run_batch's: a
@@ -533,12 +545,14 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         finally:
             stewards.PREPARED.reset(placed)
+            warmth.DRIVERS.reset(driving)
             if not rt.spend_confirmed:   # what the yes confirmed is not what the block would be: asked again
                 unstart_clock(rt, app, reserved or rt.block.reservation)
         answer = _block_answer(app, shape, rt, state, applied, confirm_spend=confirm_spend, agent=agent)
         # the block's config and a read bound to this endpoint, as they stand under the lock (a re-bind after it
         # cannot redirect the read)
         uec, read_login = dict(rt.user_endpoint_config), app.login_channel.reader(app)
+    ended = await counterpart_driver.end_switched(app) if warmth.WATCH.get() is None else ""
     if isinstance(answer, EndpointStatus):
         # the spend question, off the lock: when Slurm estimates a block on these terms would start (free, capped,
         # never failing the answer; only over a login shape that is up and idle, never provisioning, never by SSH) —
@@ -547,8 +561,22 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
                 and warmth.WATCH.get() is None
                 and (estimate := await queues.before_submit(app, uec, read_login))):
             answer.notice = f"{answer.notice or ''} {estimate}".strip()
+        answer.notice = f"{ended}{answer.notice or ''}" or None
         return answer
-    return await _finish_answer(app, shape, rt, applied, answer)
+    st = await _finish_answer(app, shape, rt, applied, answer, agent=agent)
+    st.notice = f"{ended}{st.notice or ''}" or None
+    return st
+
+
+def _replaces_unsent(app: AppCtx, shape: str, asked: _Asked) -> bool:
+    """Whether this call's terms make another block of one whose job is not known to be submitted: that job is not
+    submitted now, on terms the call is about to leave (`warmth.advance` would)."""
+    rt = app.shapes.get(shape)
+    if rt is None or rt.block.driver is None or rt.block.driver.native is not None:
+        return False
+    now = rt.user_endpoint_config
+    return terms_key(app, now) != terms_key(app, with_terms(
+        app, now, partition=asked.partition, account=asked.account, walltime=asked.walltime, sizing=asked.sizing))
 
 
 class _Asked(NamedTuple):
@@ -888,7 +916,10 @@ def _block_answer(app: AppCtx, shape: str, rt: ShapeRuntime, state: ProvisionRes
                 "by the facility (not hpc-bridge), so nothing here restarts it: contact the facility / "
                 "check its status page, then try again."
             )
-        notice = repaired + notice + ("" if held_off else _dispatch_error_suffix(rt.last_canary))
+        if rt.block.driver is not None:   # it says so itself, once it was taken as far as it goes (_finish_driven)
+            notice = ""
+        quiet = held_off or rt.block.driver is not None
+        notice = repaired + notice + ("" if quiet else _dispatch_error_suffix(rt.last_canary))
     if receipt_terms is not None:   # the earlier server's block it reused, or those still billing beside it
         notice = earlier.receipt(app, rt) + (notice or "")
     if applied.ignored_partition is not None:
@@ -964,8 +995,46 @@ def _cold_verdict(app: AppCtx, rt: ShapeRuntime, state: BlockState, applied: _Ap
     return None
 
 
+async def _finish_driven(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Applied, pending: _Pending,
+                         driver: BlockDriver, agent: Agent) -> EndpointStatus:
+    """`_finish_answer` for a block with a driver of its own (`Block.driver`), still coming up: taken as far as it goes
+    now — a first yes's job is submitted here, off the lock — then, where that settled it (the scheduler refused it, it
+    is over, its node answered), one look reads the check, as a wait's does; else the driver says where it stands, with
+    the scheduler's estimate of its start while it is queued."""
+    st, watching = pending.status, warmth.WATCH.get() is not None
+    if not watching:
+        await driver.advance()
+    if not watching and driver.landed() and _still_watchable(app, shape, pending.watch):
+        marker = warmth.WATCH.set(pending.watch)
+        try:
+            last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
+                                          timeout=_WAIT_MARGIN_S)
+        except (warmth.WatchMoved, TimeoutError):   # another call has it: the next one says where it stands
+            pass
+        else:
+            if last.status in ("up", "provisioning"):
+                last.block = last.block or st.block
+                last.notice = f"{st.notice or ''} {last.notice or ''}".strip()
+            last.notice = _answer_notice(app, rt, applied, last.notice)
+            return last
+        finally:
+            warmth.WATCH.reset(marker)
+    cold = driver.cold()
+    notice = f"{st.notice or ''} {cold.words}".strip()
+    if not watching and cold.queued and cold.job is not None and (estimate := await queues.while_queued(
+            app, cold.job, app.login_channel.reader(app, st.endpoint_id), what=f"job {cold.job}")):
+        notice = f"{notice} {estimate}"
+    st.block_job_id = cold.job
+    st._waits = pending.watch is not None and not cold.stuck
+    st._watch = pending.watch if st._waits else None
+    if st._waits and _still_watchable(app, shape, pending.watch):
+        notice = f"{notice}{_wait_advice(shape)}"
+    st.notice = _answer_notice(app, rt, applied, notice)
+    return st
+
+
 async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Applied,
-                         pending: _Pending) -> EndpointStatus:
+                         pending: _Pending, *, agent: Agent = IMPLICIT) -> EndpointStatus:
     """The answer, finished OUTSIDE the lock (dispatch takes it): for a still-cold BILLED block, ask the scheduler
     whether the pilot actually submitted. A rejected/held qsub is otherwise indistinguishable from a normal queue wait,
     leaving the caller stuck on "allocating nodes…" forever ([#32]). The grace clock keeps a not-yet-visible pilot
@@ -976,6 +1045,8 @@ async def _finish_answer(app: AppCtx, shape: str, rt: ShapeRuntime, applied: _Ap
     instead be a final `down`: the void of `_void_logged_refusal` (#212). A wait's look (warmth.WATCH) adds none of it:
     the probe and the estimate are the call's own first answer's, said once (`_wait_for_block`)."""
     st = pending.status
+    if st.status == "provisioning" and pending.billable and (driver := rt.block.driver) is not None:
+        return await _finish_driven(app, shape, rt, applied, pending, driver, agent)
     notice, eid = st.notice, st.endpoint_id
     probe: scheduler_ops.PilotProbe | None = None
     if (st.status == "provisioning" and pending.billable and eid and facility_caps(app).can_meter_scheduler
@@ -1314,8 +1385,10 @@ async def _wait_for_block(app: AppCtx, shape: str, first: EndpointStatus, *, sta
                                     _dispatch_error_suffix(rt.last_canary))
         return _stopped_waiting(first, time.monotonic() - started, shape, "moved")
     if not landed(watch.check):
+        driver = watch.rt.block.driver
         return _still_coming_up(first, time.monotonic() - started, shape,
-                                out=watch.runner.pending_check() is watch.check)
+                                out=watch.runner.pending_check() is watch.check,
+                                now=driver.cold().words if driver is not None else None)
     token = warmth.WATCH.set(watch)
     try:
         last = await asyncio.wait_for(_ensure_endpoint_up(app, shape, agent=agent, say_env=False),
@@ -1353,13 +1426,14 @@ def _restated(first: EndpointStatus) -> EndpointStatus:
         exclude={"session_spend", "session_spend_unit", "session_spend_basis", "session_spend_other"}))
 
 
-def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool) -> EndpointStatus:
+def _still_coming_up(first: EndpointStatus, waited_s: float, shape: str, *, out: bool,
+                     now: str | None = None) -> EndpointStatus:
     """A wait that ended with the block still coming up: the call's first answer, saying so — and offering the wait
     again only while the check it watched is still out (`out`; past its time the next call sends it again)."""
     st = _restated(first)
     again = _wait_advice(shape) if out else " The next ensure_endpoint_up looks again."
-    st.notice = (f"Still coming up after waiting {display.ago(waited_s)}: the check sent to the block has not been "
-                 f"answered yet.{again}" + _began(first, shape))
+    said = now or "the check sent to the block has not been answered yet."
+    st.notice = f"Still coming up after waiting {display.ago(waited_s)}: {said}{again}" + _began(first, shape)
     return st
 
 

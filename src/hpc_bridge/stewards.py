@@ -479,6 +479,14 @@ async def make_ready(app: AppCtx, *, walltime_s: float) -> Ready:
             return Ready("failed", why=f"{words}: {said}" if said else words)
 
 
+async def consent(app: AppCtx) -> Ready | None:
+    """What stands between the user and a node job for want of an exchange token, asked before a job is offered:
+    no_consent, or failed (Globus Auth gave none just now). None: there is a token, or none is needed. Bounded at
+    CALL_TIMEOUT_S twice; never call it under app.lock."""
+    _token_now, why = await _token(app, 0.0, wait_s=CALL_TIMEOUT_S)
+    return await _no_consent(app) if why == NO_CONSENT else None
+
+
 async def _no_consent(app: AppCtx) -> Ready:
     """There is no exchange token: for want of the user's consent, or because Globus Auth gave none just now."""
     from . import login_gate
@@ -705,15 +713,17 @@ def _swarm_up(led: Any, eid: str) -> bool:
                for r in led.swarms(states=("open", "closing")))
 
 
-# The ledger's jobs that run the node program with neither a steward nor a swarm's record to say so (job.source)
-NODE_JOB_SOURCES = ("campaign_block",)
+# The ledger's jobs that may run the node program with neither a steward nor a swarm's record to say so (job.source)
+NODE_JOB_SOURCES = ("campaign_block", "pool_block")
 
 
 def _node_job_up(led: Any, facility: str) -> bool:
     """A node job (NODE_JOB_SOURCES) at `facility` may run, or start yet, whichever endpoint it was submitted beside:
-    such a job outlives its endpoint, and reads the facility home's one credential."""
+    such a job outlives its endpoint, and reads the facility home's one credential. A session's block is one where its
+    row has a mailbox; without, it is a pilot of its endpoint's."""
     return any((led.envelope(j["envelope_id"]) or {}).get("facility") == facility
-               for j in led.jobs(states=JOB_LIVE) if j["source"] in NODE_JOB_SOURCES)
+               for j in led.jobs(states=JOB_LIVE)
+               if j["source"] in NODE_JOB_SOURCES and (j["source"] != "pool_block" or j.get("mailbox")))
 
 
 def _credential_in_use(app: AppCtx) -> bool:

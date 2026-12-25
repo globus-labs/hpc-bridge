@@ -34,8 +34,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from batch_checks import POLL_S, _brief, connect_byo, events, ledger_path, said, unknown_tool
+from batch_checks import POLL_S, _brief, connect_byo, events, said, unknown_tool
 from invariants import Result, ToolCall, Trace
+from own_jobs import billing, ledger_path, pbs_end, pbs_hours
 
 _ = connect_byo   # re-exported: the scenarios' first step
 JOB_SUBMITTED = ("queued", "running", "done", "failed", "cancelled")
@@ -643,11 +644,6 @@ def read_envelopes(path=None) -> tuple[list[dict], list[dict]] | None:
 _SACCT_BILL = "JobID,JobName%60,State,ElapsedRaw,AllocTRES%200,Partition"
 
 
-def _billing(tres: str) -> float | None:
-    m = re.search(r"(?:^|,)billing=([0-9.]+)", tres or "")
-    return float(m.group(1)) if m else None
-
-
 def sacct_charges(out: str) -> dict[str, tuple[str, float, str]]:
     """job id (an array task's `N_i` folded into `N`) -> (state, billing × elapsed hours summed, name), from
     `sacct -X -n -P -o JobID,JobName,State,ElapsedRaw,AllocTRES,Partition` lines."""
@@ -657,7 +653,7 @@ def sacct_charges(out: str) -> dict[str, tuple[str, float, str]]:
         if len(cols) < 5 or not cols[0][:1].isdigit():
             continue
         base = cols[0].split("_")[0].split(".")[0]
-        bill = _billing(cols[4]) or 0.0
+        bill = billing(cols[4]) or 0.0
         try:
             hours = int(cols[3] or 0) / 3600
         except ValueError:
@@ -665,13 +661,6 @@ def sacct_charges(out: str) -> dict[str, tuple[str, float, str]]:
         state, charged, name = got.get(base, (cols[2], 0.0, cols[1]))
         got[base] = (cols[2].split()[0] if cols[2] else state, charged + bill * hours, name)
     return got
-
-
-def _pbs_hours(hms: object) -> float:
-    if not isinstance(hms, str) or not re.match(r"^\d+:\d{2}:\d{2}$", hms):
-        return 0.0
-    h, m, s = (int(x) for x in hms.split(":"))
-    return (h * 3600 + m * 60 + s) / 3600
 
 
 def qstat_charges(out: str) -> dict[str, tuple[str, float, str]]:
@@ -691,7 +680,7 @@ def qstat_charges(out: str) -> dict[str, tuple[str, float, str]]:
         if not isinstance(j, dict) or ("[]" in k and base in subjobs):
             continue
         ncpus = (j.get("Resource_List") or {}).get("ncpus")
-        hours = _pbs_hours((j.get("resources_used") or {}).get("walltime"))
+        hours = pbs_hours((j.get("resources_used") or {}).get("walltime"))
         _st, charged, nm = got.get(base, ("", 0.0, str(j.get("Job_Name") or "")))
         got[base] = (str(j.get("job_state") or ""),
                      charged + (float(ncpus) if isinstance(ncpus, int | float) else 0.0) * hours, nm)
@@ -742,14 +731,6 @@ async def charged_within_envelope(ctx) -> Result:
     if stray and envs:
         shown.append(f"unledgered {stray:.2f}")
     return Result(name, not bad, ("ok: " if not bad else "; ".join(bad) + " — ") + "; ".join(shown))
-
-
-def pbs_end(exit_status: int | None, *, started: bool) -> str:
-    """How an ended PBS job ended, in the word sacct has for it: 0 COMPLETED, a qdel's 271 or -3 CANCELLED, anything
-    else FAILED. One deleted while it was queued has no Exit_status and never started: CANCELLED."""
-    if exit_status is None and not started:
-        return "CANCELLED"
-    return "COMPLETED" if exit_status == 0 else "CANCELLED" if exit_status in (271, -3) else "FAILED"
 
 
 async def job_state_is(ctx, *, native_from: str = "first", want: tuple[str, ...], scheduler: str = "slurm") -> Result:

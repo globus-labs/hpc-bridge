@@ -233,9 +233,10 @@ def test_f1_a_windows_path_and_an_escape_outside_a_word_are_kept(text):
 # what the report reads (`_LEDGER_PRIVATE`, `_LEDGER_FACILITIES`, `block.entry`) fails the test below.
 _NOT_PRIVATE: dict[str, str] = {
     "hpc-bridge's own ids, handles, sessions and tokens (random; nothing of the facility's or the user's)": (
-        "batch.id batch.session_id batch.campaign_id block.request block.session campaign.id campaign.session "
+        "batch.id batch.session_id batch.campaign_id block.request block.session block.row campaign.id campaign.session "
         "campaign.envelope_id campaign.job_id envelope.id envelope.approved_by event.batch_id hand.token "
-        "hand.envelope_id hand.session hand.handle itask.session_id itask.result_key itask.handle job.id "
+        "hand.envelope_id hand.session hand.handle itask.session_id itask.result_key itask.handle itask.block_row "
+        "itask.ticket job.id "
         "job.envelope_id job.session_id job.approved_by job.hand job.depends_on job.campaign_job meter_reading.envelope_id "
         "slot_token.token swarm.id "
         "swarm.job_id swarm.envelope_id swarm.submit_task swarm_confirm.swarm_id swarm_handle.handle "
@@ -258,7 +259,7 @@ _NOT_PRIVATE: dict[str, str] = {
     "hpc-bridge's own words: states, kinds, shapes, units, reasons, the scheduler's name (a scheduler message one "
     "quotes is read by the patterns)": (
         "batch.shape batch.state batch.pause_reason batch.cancel_requested batch.sizing_defaulted batch.pilot_saved "
-        "batch.needs_yes block.scheduler block.ended_how block.held campaign.scheduler campaign.at_deadline "
+        "batch.needs_yes batch.backend block.scheduler block.ended_how block.held campaign.scheduler campaign.at_deadline "
         "campaign.backend "
         "campaign.state campaign.pause_reason campaign.close_reason envelope.unit envelope.at_deadline envelope.opened_for "
         "job.own_unit "

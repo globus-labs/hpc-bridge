@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import secrets
 import time
 from collections.abc import Callable
@@ -12,6 +13,7 @@ from typing import Any, Literal, NamedTuple, TypeVar, cast
 from . import (
     bring_up,
     calls,
+    counterpart_driver,
     dispatch,
     earlier,
     envs,
@@ -28,8 +30,10 @@ from . import (
     warmth,
 )
 from .agents import IMPLICIT, Agent
+from .block_runner import BlockRunner
 from .config import (
     PROVISION_GRACE_S,
+    _task_ceiling_s,
 )
 from .context import (
     DEFAULT_SHAPE,
@@ -64,6 +68,7 @@ from .notices.connect import _no_facility_notice
 from .notices.outcomes import (
     _busy_session_outcome,
     _cold_outcome,
+    _looking_for_result_outcome,
     _needs_account_outcome,
     _needs_confirmation_outcome,
     _never_sent_outcome,
@@ -81,7 +86,6 @@ from .notices.phrases import (
     personal_route_pointer,
 )
 from .runner import (
-    GlobusRunner,
     stream_broke,
     wait_result,
 )
@@ -214,7 +218,7 @@ async def _login_shell(app: AppCtx, command: str, agent: Agent = IMPLICIT) -> Lo
 async def _ready_session(
     app: AppCtx, shape: str, session_id: str, agent: Agent = IMPLICIT, *, agent_call: bool = False,
     read: _Read | None = None,
-) -> tuple[GlobusRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
+) -> tuple[BlockRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
     """The shared preamble of run_shell and reset_session: reject an unsupported shape, validate the
     session id, provision + bind the runner atomically under app.lock, and refuse to dispatch when
     the block is cold, the spend is unconfirmed, or a live task owns the session. Returns the runner,
@@ -237,6 +241,8 @@ async def _ready_session(
     session = Session(session_id, app.scratch_root)  # validates session_id before provisioning
     for again in (False, True):
         try:
+            if read is None:
+                await warmth.advance(app, shape)
             return await _ready_locked(app, shape, session, session_id, agent, agent_call=agent_call, read=read)
         except LoginNeededError:
             # no Globus login stored, met at warmth._provision's boundary: nothing reached Globus, nothing was counted.
@@ -253,7 +259,7 @@ async def _ready_session(
 async def _ready_locked(
     app: AppCtx, shape: str, session: Session, session_id: str, agent: Agent, *, agent_call: bool,
     read: _Read | None = None,
-) -> tuple[GlobusRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
+) -> tuple[BlockRunner, Session, ShapeRuntime, session_shell.Guard | None] | ShellOutcome:
     """`_ready_session`'s locked step and its answer: provision + bind the runner, count the dispatch, or say why not.
     Raises LoginNeededError (from `warmth._provision`) before anything is counted. `read` (an internal read,
     `_login_reader`): nothing is provisioned — the command goes out only on the warm runner already bound, in the same
@@ -291,6 +297,7 @@ async def _ready_locked(
                 # (`Block.waiting`: a reap during the wait starts another, which this call is no news about)
                 rt.inflight += 1
                 rt.block.waiting += 1
+                rt.driven += rt.block.driver is not None
                 # The confirmed block's job: the command runs only there. Within CANARY_TTL_S no check ran first, so
                 # this guard is what keeps it off a replacement the user never confirmed (session_shell).
                 guard = warmth._new_guard(rt)
@@ -336,6 +343,9 @@ async def _cold_answer(app: AppCtx, shape: str, rt: ShapeRuntime, block: BlockSt
     then: the probe took up to `_COLD_PROBE_WAIT_S`), and stays owed for the next poll. The grace clock starts here too,
     as on ensure_endpoint_up's first cold poll."""
     out = _cold_outcome(block, rt.last_canary, app=app, rt=rt)
+    if out.phase == "cold_start" and (driver := rt.block.driver) is not None:   # it knows: nothing more to read
+        out.notice = driver.cold().words
+        return out
     if out.phase == "cold_start" and shape == "login" and (words := _login_check_notice(rt.last_canary)):
         out.notice = words   # no allocation on a login node: what the service says of its check, once looked up
     eid = app.state.endpoint_id
@@ -389,7 +399,7 @@ async def _detect_submission(command: str, shape: str) -> Submission | None:
 
 
 async def _dispatch_counted(
-    app: AppCtx, rt: ShapeRuntime, runner: GlobusRunner, shape: str, session_id: str, command: str,
+    app: AppCtx, rt: ShapeRuntime, runner: BlockRunner, shape: str, session_id: str, command: str,
     payload: Callable[[], str], *, agent_call: bool, reset: bool = False, submission: Submission | None = None,
     guard: session_shell.Guard | None = None, result_key: str | None = None, env: Any = None,
     stop_key: str | None = None, sync_wait: float | None = None,
@@ -436,16 +446,24 @@ async def _dispatch_counted(
     # the block it goes out on: its answer is proof of life for that block only — a reap or a rejection during the
     # sync-wait starts another, which it is no news about (warmth._same_block)
     sent_block = rt.block
+    driver = sent_block.driver
 
-    def tracked() -> bool:
-        return rt.runner is runner and runner.endpoint_id == app.state.endpoint_id
+    def tracked() -> bool:   # (a block with a driver of its own answers whatever became of the runner)
+        return (rt.runner is runner or driver is not None) and runner.endpoint_id == app.state.endpoint_id
 
     try:
         try:
-            fut = runner.submit(payload())  # submit; wait a bounded time OFF the lock, else hand back a handle
+            # submit; wait a bounded time OFF the lock, else hand back a handle
+            fut = (runner.submit(payload()) if driver is None else
+                   driver.send(payload(), session=session_id, key=result_key, ceiling=runner.walltime))
             # on the record while it runs (#24): a server that restarts mid-command must still see it
             warmth._note_command_sent(app, shape, rt, fut, getattr(runner, "task_client", lambda: None)(),
                                       runner.walltime)
+            if driver is not None:   # (and for a later server, whose stop asks the node what it runs)
+                fut.record = functools.partial(
+                    task_polls.record_interactive, app, fut.task_id, shape=shape, session_id=session_id,
+                    result_key=result_key, handle=None, block_row=driver.row)
+                fut.record()
             res = await wait_result(fut, runner.timeout if sync_wait is None else min(runner.timeout, sync_wait))
         except concurrent.futures.CancelledError:
             # NOT this call (the client's cancel is asyncio's, handled below): the SDK cancelled the task before
@@ -459,11 +477,11 @@ async def _dispatch_counted(
                     _hand_back(rt, sent_block)  # the handle takes over as the liveness signal, in the same locked step
                     counted = None
                     if not tracked():
-                        return _released_under_outcome(app, None, runner.walltime)
+                        return _released_under_outcome(app, None, runner.walltime, own_job=driver is not None)
                     task_id = _register_task(app, shape, session_id, command, fut, runner.walltime, runtime=rt,
                                              reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
                     released = app.shapes.get(shape) is not rt
-                    ended = released or not warmth._same_block(rt, sent_block)   # (ended while it waited)
+                    ended = released or not warmth._on_live_block(rt, sent_block)   # (ended while it waited)
                     out = _with_submission_notice(
                         _running_outcome(app, task_id, runner.walltime, reset=reset,
                                          block_state="cold" if ended else "warm",
@@ -474,9 +492,11 @@ async def _dispatch_counted(
                     if isinstance(gid, str) and ledger_session.is_task_uuid(gid):
                         out.globus_task_id = gid
                         task_polls.record_interactive(app, gid, shape=shape, session_id=session_id,
-                                                      result_key=result_key, handle=task_id)
+                                                      result_key=result_key, handle=task_id,
+                                                      block_row=driver.row if driver is not None else None,
+                                                      ticket=getattr(fut, "ticket", None))
                     if released:  # released under the call: tracked, but don't revive the shape
-                        return _released_under_outcome(app, out, runner.walltime)
+                        return _released_under_outcome(app, out, runner.walltime, own_job=driver is not None)
                     if not ended:
                         _note_dispatch(rt, out)  # the worker took our task -> it's alive
                     return out
@@ -486,6 +506,8 @@ async def _dispatch_counted(
             out = dispatch.failure_outcome(exc, "warm")
         else:
             out = dispatch.complete_outcome(res, "warm")
+            if driver is not None:
+                task_polls.forget_interactive(app, fut.task_id)
         async with app.lock:
             _hand_back(rt, sent_block)
             counted = None
@@ -499,8 +521,9 @@ async def _dispatch_counted(
             out = _with_submission_notice(out, sub, shape)  # the command ran (or may have): its job is spend
             if app.shapes.get(shape) is not rt:  # released under the call: say so, and don't revive the shape
                 sent = fut is not None and not fut.cancelled()
-                return _released_under_outcome(app, out, runner.walltime) if sent else out
-            if warmth._same_block(rt, sent_block):
+                return (_released_under_outcome(app, out, runner.walltime, own_job=driver is not None) if sent
+                        else out)
+            if warmth._on_live_block(rt, sent_block):
                 _note_dispatch(rt, out)
                 # a facility block with a steward, its credential due: a rotation rides right behind this answer
                 # (stewards.rotate_soon: scheduled, sent only if the block is idle within seconds; else nothing)
@@ -517,6 +540,9 @@ async def _dispatch_counted(
                                      runtime=rt, reset=reset, submission=sub, guard=guard, env=env, block=sent_block)
                 if stop_key is not None:
                     _start_stop(app, tid, session_id, stop_key)   # no await: the cancellation propagates at once
+                if driver is not None:
+                    driver.cancel(fut)   # (nor here)
+                    app.tasks[tid].stop = "block"
         raise
     finally:
         if counted is not None:  # an exception escaped before the count was handed back
@@ -539,6 +565,7 @@ def _uncount(app: AppCtx, rt: ShapeRuntime, session_id: str, *, agent_call: bool
 def _hand_back(rt: ShapeRuntime, block: Block) -> None:
     """Hand back one dispatch's count (`_ready_session`): the runtime's, and the block's it went out on."""
     rt.inflight -= 1
+    rt.driven -= block.driver is not None
     block.waiting = max(0, block.waiting - 1)
 # A stop's bound, from its send to its verdict: the stop itself takes session_shell.STOP_GRACE_S and a few seconds; the
 # rest is for the login shape's free worker to take it (shapes.LOGIN_WORKERS: one more than an agent command needs).
@@ -892,6 +919,12 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
         # a Globus task id: the live handle that carries it, else a batch row or an interactive task in the ledger —
         # which a new server answers too (batch phase 1)
         handle_id = next((tid for tid, h in app.tasks.items() if getattr(h.future, "task_id", None) == task_id), None)
+        if handle_id is None:
+            async with app.lock:
+                found = _earlier_command(app, task_id)
+            if isinstance(found, ShellOutcome):
+                return found
+            handle_id = found
         if handle_id is not None:
             task_id = handle_id
         elif (by_uuid := await task_polls.poll_uuid(app, task_id, collect)) is not None:
@@ -931,7 +964,8 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
     if (looked := await _look_up_task(app, task_id)) is not None:
         return looked
     # Still pending: can anything resolve it? (web call — off the lock; then claim under the lock)
-    if await _endpoint_gone(app):
+    # (a block with a driver of its own answers without the endpoint, and says itself when a command is lost)
+    if (handle.block is None or handle.block.driver is None) and await _endpoint_gone(app):
         async with app.lock:
             resolved = _resolve_task(app, task_id)  # it may have raced to done in the meantime
             if resolved is not None:
@@ -948,16 +982,35 @@ async def _poll_task(app: AppCtx, task_id: str, wait: float = 0.0,
     # its block was released under it (its runtime is no longer the shape's) or ended since it was sent (a reap, a
     # rejection, a switch: another `Block`): what it runs on reads cold, as in the call's own result
     current = app.shapes.get(handle.shape)
+    if handle.block is not None and (over := handle.block.over()) is not None:
+        return _looking_for_result_outcome(task_id, over.why)
     block: Literal["warm", "cold"] = "warm" if warmth._same_block(current, handle.block) else "cold"
     if still is not None and warmth._past_ceiling(still):
         return _past_ceiling_outcome(app, task_id, ceiling_s, shape=still.shape, session_id=still.session_id,
                                      facility_mep=facility_caps(app).facility_endpoint, block_state=block,
                                      lost_in=still.ceiling_s + warmth._LOST_TASK_GRACE_S
-                                     - (time.monotonic() - still.submitted_at))
+                                     - (time.monotonic() - still.submitted_at),
+                                     own_job=handle.block is not None and handle.block.driver is not None)
     return _running_outcome(app, task_id, ceiling_s, client_cancelled=cancelled, reset=reset, block_state=block,
                             block_left_s=_block_left_s(current) if block == "warm" else None,
                             from_start=current is not None and current.block.scheduler_start is not None,
                             kills=handle.shape != "login", stop=handle.stop if still is None else still.stop)
+
+
+def _earlier_command(app: AppCtx, task_id: str) -> str | ShellOutcome | None:
+    """A poll handle for a command an earlier server sent to a block with a driver of its own, by the task id its answer
+    carried: looked for again where it ran (`counterpart_driver.earlier_command`). An answer, where this session has to
+    connect first. None: it is not one. Under the caller's app.lock."""
+    found = counterpart_driver.earlier_command(app, task_id)
+    if found is None:
+        return None
+    if isinstance(found, str):
+        return ShellOutcome(phase="running", block_state="cold", task_id=task_id, notice=found)
+    t, driver, sent = found
+    rt = app.shapes.get(str(t["shape"]))
+    block = rt.block if rt is not None and rt.block.driver is driver else Block(driver=driver)
+    return _register_task(app, str(t["shape"]), str(t["session_id"]), "", sent,
+                          _task_ceiling_s(rt.user_endpoint_config if rt is not None else {}), runtime=rt, block=block)
 
 
 async def _look_up_task(app: AppCtx, task_id: str) -> ShellOutcome | None:

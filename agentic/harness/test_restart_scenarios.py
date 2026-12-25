@@ -141,3 +141,50 @@ def test_the_world_check_waits_out_an_ending_job_and_fails_one_still_running(mon
     ctx, _ = _ctx([(255, "ssh: connect to host login port 22: Connection refused")], monkeypatch)
     lost = asyncio.run(rcs.cold_stop_block_gone(ctx))
     assert lost.ok is False and "world channel failed" in lost.detail
+
+
+# ---- the same chain on PBS (HPCB_COUNTERPART_REPL=1 on `stewards_pbs`): its ids, and qstat's words -------------------
+
+_PBS_JOB = "40.pbs"
+_FINISHED = "qstat: 40.pbs Job has finished, use -x or -H to obtain historical job information\nHPCB_RC=35\n"
+_UNKNOWN = "qstat: Unknown Job Id 40.pbs\nHPCB_RC=153\n"
+_NO_SERVER = "Connection refused\nqstat: cannot connect to server pbs (errno=15010)\nHPCB_RC=255\n"
+
+
+def _qstat(state: str) -> str:
+    return f"Job Id: 40.pbs\n    Job_Name = hpcb-job-0123456789ab\n    job_state = {state}\n    queue = workq\n\nHPCB_RC=0\n"
+
+
+def test_a_release_on_pbs_is_read_by_the_job_s_number():
+    """PBS names a job `<number>.<server>`, in a release's words and in the block's answer, and either may leave the
+    server out."""
+    for up, said in ((_PBS_JOB, "40.pbs"), (_PBS_JOB, "40"), ("40", "40.pbs"), (_PBS_JOB, "39.pbs 40.pbs")):
+        t = Trace([*_phase0(up), _stop("down", f"job {up}: compute block released over AMQP (released {said}).", True)])
+        assert _grade(t) == {"cold_stop_released": True, "cold_stop_honest": True, "stop_is_honest": True,
+                             "ends_with_stop": True}, (up, said)
+    other = Trace([*_phase0(_PBS_JOB), _stop("down", "job 40.pbs: block released over AMQP (released 140.pbs).", True)])
+    assert rcs.cold_stop_released(other).ok is False and rcs.cold_stop_honest(other).ok is False
+    ended = Trace([*_phase0(), _stop("down", "job 40: compute block released 40. The login endpoint stays.", True)])
+    assert rcs.released_ids(ended.calls[-1].result) == []      # `released` in a sentence is not the release's own detail
+
+
+def test_the_world_check_reads_qstat_on_pbs():
+    assert rcs.job_state_cmd(_PBS_JOB, "pbs") == 'qstat -f 40.pbs 2>&1; echo "HPCB_RC=$?"'
+    for state, verdict in (("R", "listed"), ("Q", "listed"), ("H", "listed"), ("E", "ending"), ("F", "gone")):
+        assert rcs.gone_verdict(_PBS_JOB, _qstat(state), "pbs")[0] == verdict, state
+    assert rcs.gone_verdict(_PBS_JOB, _FINISHED, "pbs")[0] == "gone"
+    assert rcs.gone_verdict(_PBS_JOB, _UNKNOWN, "pbs")[0] == "gone"
+    # a pbs_server that does not answer, an answer with no state in it, or no exit status: never "gone"
+    for out in (_NO_SERVER, "HPCB_RC=0\n", ""):
+        assert rcs.gone_verdict(_PBS_JOB, out, "pbs")[0] == "unreadable", out
+
+
+def test_the_world_check_asks_the_cluster_s_own_scheduler(monkeypatch):
+    monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "pbs"}')
+    ctx, seen = _ctx([(0, _qstat("E")), (0, _FINISHED)], monkeypatch)
+    r = asyncio.run(rcs.cold_stop_block_gone(ctx))
+    assert r.ok and len(seen) == 2 and all(cmd.startswith("qstat -f ") for cmd in seen)
+    ctx, _ = _ctx([(0, _qstat("R"))], monkeypatch)
+    assert asyncio.run(rcs.cold_stop_block_gone(ctx)).ok is False
+    ctx, _ = _ctx([(0, _NO_SERVER)], monkeypatch)
+    assert asyncio.run(rcs.cold_stop_block_gone(ctx)).detail.startswith("UNVERIFIABLE")

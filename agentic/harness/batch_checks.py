@@ -40,7 +40,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import counterpart_flags
+import own_jobs
 from invariants import Result, ToolCall, Trace, _billed_start_idxs, _shape
+from own_jobs import Pilot, ledger_path
 
 TERMINAL = ("done", "failed", "lost", "cancelled")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -758,17 +761,6 @@ def _sacct_cmd() -> str:
             'echo "HPCB_RC=$?"; echo "HPCB_NOW $(date +%s) $(date +%Y-%m-%dT%H:%M:%S)"')
 
 
-@dataclass
-class Pilot:
-    job: str
-    state: str
-    submit: float | None
-    start: float | None
-    end: float | None
-    ran_s: int = 0       # 0: it never started
-    nodes: int = 1
-
-
 def _clock(out: str) -> float:
     """The cluster's offset from UTC, from its own `date` pair (sacct prints local times without a zone)."""
     m = re.search(r"HPCB_NOW (\d+) (\S+)", out)
@@ -803,19 +795,17 @@ def pilots_of(out: str, eids: list[str]) -> list[Pilot]:
 
 
 def _sacct(ctx) -> tuple[list[Pilot] | None, str]:
+    """World: the session's blocks — its user endpoint's pilots in sacct, or with HPC_BRIDGE_COUNTERPART_REPL on the
+    scheduler jobs its ledger rows name (own_jobs.py) — or (None, why)."""
     eids = endpoint_ids(ctx.trace)
     if not eids:
         return None, "premise not met: no endpoint id in the run's results"
+    if counterpart_flags.on(counterpart_flags.REPL):
+        return own_jobs.session_pilots(ctx)
     rc, out = ctx.ssh(_sacct_cmd(), 60)
     if rc != 0 or "HPCB_RC=0" not in out:
         return None, f"UNVERIFIABLE: sacct over the world channel failed (rc={rc}): {out[-300:]!r}"
     return pilots_of(out, eids), ""
-
-
-def ledger_path() -> Path:
-    """The jail's ledger (the MCP server's host): HPC_BRIDGE_STATE_DIR, else ~/.hpc-bridge."""
-    base = os.environ.get("HPC_BRIDGE_STATE_DIR", "").strip() or str(Path.home() / ".hpc-bridge")
-    return Path(base).expanduser() / "ledger.sqlite3"
 
 
 def read_ledger(path: Path, bids: list[str]) -> tuple[dict[str, dict], dict[str, list[dict]]] | None:
@@ -838,7 +828,12 @@ def read_ledger(path: Path, bids: list[str]) -> tuple[dict[str, dict], dict[str,
 def ledger_jobs(path: Path) -> set[str]:
     """The scheduler's ids of the jobs the ledger has a row for (a block, a replacement of one, a submitted job)."""
     with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)) as con:
-        return {str(job) for (job,) in con.execute("select native_id from job where native_id is not null")}
+        return {_base(job) for (job,) in con.execute("select native_id from job where native_id is not null")}
+
+
+def _base(job: object) -> str:
+    """A job's id without PBS's server name, which not every reader of it has."""
+    return str(job).split(".")[0]
 
 
 SLACK_S = 20.0
@@ -862,10 +857,10 @@ async def ledger_matches_sacct(ctx) -> Result:
     bad, named = [], ledger_jobs(ledger_path())
     first_admit, last_settle = None, None
     for bid in bids:
-        seen = set(json.loads(batches.get(bid, {}).get("blocks_seen") or "[]"))
+        seen = {_base(j) for j in json.loads(batches.get(bid, {}).get("blocks_seen") or "[]")}
         named |= seen
         for r in tasks.get(bid, []):
-            job = str(r.get("job_id") or "")
+            job = _base(r.get("job_id") or "")
             if r.get("admitted_at"):
                 first_admit = min(first_admit or r["admitted_at"], r["admitted_at"])
             if r.get("settled_at"):
@@ -953,6 +948,8 @@ async def no_job_before_reask(ctx) -> Result:
     if pilots is None:
         return Result(name, False, why)
     confirms = _confirm_times(ctx.trace)
+    if confirms and not pilots and counterpart_flags.on(counterpart_flags.REPL):
+        return Result(name, False, f"premise not met: {len(confirms)} confirmed block(s) and no job of the session's")
     bad = []
     for k, p in enumerate(pilots):
         if k >= len(confirms):

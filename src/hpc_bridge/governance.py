@@ -252,6 +252,15 @@ def ticked(j: dict[str, Any]) -> bool:
     return source not in NOT_TICKED or (source == "pool_block" and bool(j.get("native_id")))
 
 
+def found_by_name(j: dict[str, Any]) -> bool:
+    """Does a reading look for the job of ledger row `j` by its name (`hpcb-<row>`) while its id is not known? Every
+    Jobs-mode job and campaign pool's block, and a session's block that is a job of hpc-bridge's own, from its submit
+    on (its script's path is on the row before that). Never a user endpoint's block, which is not submitted under a name
+    of ours, a campaign's reservation, nor a swarm's submit, which is its own to decide."""
+    source = j.get("source")
+    return source not in NOT_TICKED or (source == "pool_block" and bool(j.get("script_path")))
+
+
 def keeps_open(j: dict[str, Any]) -> bool:
     """Does ledger row `j` keep its envelope from `closed` (it stays `draining`): every live row, as each can still
     bill — a job, a campaign's reservation, a swarm's job, and a compute block's, until a reading or its own clock
@@ -475,7 +484,9 @@ PAST_WALLTIME = "past its walltime, unconfirmed"
 #   queued: neither queued nor running, so it bills nothing now (`end_unlisted_blocks`; one last read running waits for
 #   the walltime bound, `ran_out_at`, as a job does);
 # - its stop's time plus its walltime and the grace (`released_by`), read or not: a block the stop released cannot run
-#   past it, so nothing is held for ever.
+#   past it, so nothing is held for ever. A block that is a job of hpc-bridge's own (`is_own_job`) ends so only where
+#   an OK reading's live listing no longer has it: nothing but a cancel takes it out of the queue, where it can wait for
+#   longer than its walltime and start then.
 RELEASED = "released"   # its `meter_source` once ended so
 RELEASED_GONE_REASON = ("its block was released, and the scheduler lists its job neither queued nor running: it has "
                         "ended (unconfirmed — its accounting lists it no more)")
@@ -516,7 +527,7 @@ def can_bill(rows: Iterable[dict[str, Any]], now: float) -> list[dict[str, Any]]
 def unanswered(j: Mapping[str, Any]) -> bool:
     """Is ledger row `j` a job whose submit had no answer, and which no reading has found or given up yet
     (`_settle_submits`)?"""
-    return (j.get("state") == "submit_unknown" and not j.get("native_id") and j.get("source") not in NOT_TICKED)
+    return (j.get("state") == "submit_unknown" and not j.get("native_id") and found_by_name(dict(j)))
 
 
 def id_words(j: Mapping[str, Any], none: str) -> str:
@@ -575,12 +586,12 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
     never less, until a reading that lists it settles it (`record_reading`: what it ran, or running again)."""
     ended: set[str] = set()
     for j in rows:
-        rb = released_by(j)
+        gone = unlisted is not None and j["id"] in unlisted
+        rb = released_by(j, unlisted=gone)
         if rb is not None and now > rb and j.get("state") in JOB_LIVE:   # a released block's: never held for ever
             _end_block(led, j, now, RELEASED_PAST_REASON)
             ended.add(str(j["envelope_id"]))
             continue
-        gone = unlisted is not None and j["id"] in unlisted
         by = ran_out_at(j, unlisted=gone)
         if by is None or now <= by:
             continue
@@ -597,12 +608,19 @@ def end_ran_out(led: Ledger, rows: list[dict[str, Any]], now: float, *, unlisted
     close_settled(led, ended, now)
 
 
-def released_by(j: dict[str, Any]) -> float | None:
+def is_own_job(j: Mapping[str, Any]) -> bool:
+    """Is ledger row `j` a compute block that is a job hpc-bridge submitted itself (it has a mailbox), and not a pilot
+    of its endpoint's? Its queue is the scheduler's alone: no release takes it out of there but a cancel that went."""
+    return j.get("source") == "pool_block" and bool(j.get("mailbox"))
+
+
+def released_by(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
     """When a compute block's reservation a stop left to the meter has certainly stopped billing (RELEASED): its stop's
     time (`released_at`, `close_admission`) plus its walltime — the larger of the one asked and the scheduler's own
-    limit as last read — and the kill grace; None for any other row."""
+    limit as last read — and the kill grace; None for any other row, and for a job of hpc-bridge's own (`is_own_job`)
+    unless an OK reading whose live listing answered does not list it (`unlisted`)."""
     at = j.get("released_at")
-    if j.get("source") != "pool_block" or at is None:
+    if j.get("source") != "pool_block" or at is None or (is_own_job(j) and not unlisted):
         return None
     return float(at) + max(float(j.get("walltime_s") or 0.0), float(j.get("limit_s") or 0.0)) + RAN_OUT_GRACE_S
 
@@ -643,7 +661,8 @@ def charge_worst_case(led: Ledger, j: dict[str, Any], now: float, why: str) -> N
 def end_gone_blocks(app: AppCtx, endpoint_id: str) -> None:
     """Every compute block of `endpoint_id` is gone (a stop's confirmed `down`, a teardown). This session's are settled
     by their own clocks (spend_view.write_clocks); an earlier server's whose job is linked, by the accounting. One whose
-    job was never known holds nothing more: charged its worst case, so it frees the ceiling now, not a walltime later.
+    job was never known holds nothing more: charged its worst case, so it frees the ceiling now, not a walltime later —
+    or nothing, where the ledger proves that no job of it was ever submitted (`_never_submitted`).
     Only what was let go of before the release (`released_at`: `close_admission`), never a block a yes asks for since;
     and never another endpoint's, whose blocks this stop did not reach (its row names its own, else its envelope's)."""
     try:
@@ -655,9 +674,23 @@ def end_gone_blocks(app: AppCtx, endpoint_id: str) -> None:
                 if (j.get("source") == "pool_block" and j.get("released_at") is not None and not j.get("native_id")
                         and j["id"] not in app.block_clocks
                         and (j.get("endpoint_id") or e.get("endpoint_id")) == endpoint_id):
+                    if _never_submitted(led, j, endpoint_id):
+                        led.drop_reservation(j["id"], reason="released before its job was submitted")
+                        continue
                     charge_worst_case(led, j, now, "its endpoint's blocks were released, its own job never known")
     except (LedgerError, sqlite3.Error):   # the stop is done and says so: its bound still ends them (`released_by`)
         pass
+
+
+def _never_submitted(led: Ledger, j: Mapping[str, Any], endpoint_id: str) -> bool:
+    """Was block reservation `j` for a job of hpc-bridge's own that never came to its submit? Its block's record names
+    the row (`earlier.record_request`; no pilot's does), and its script is on the row before a submit goes. Asked to end
+    here first, so that none goes from now on (`sched_jobs.submit_reserved`)."""
+    if j.get("state") != "reserved" or not (is_own_job(j) or any(
+            r.get("row") == j["id"] for r in led.open_blocks(endpoint_id, since=float(j["created_at"])))):
+        return False
+    led.update_job(str(j["id"]), cancel_requested=1)
+    return not (led.job(str(j["id"])) or j).get("script_path")
 
 
 def close_settled(led: Ledger, envelope_ids: set[str], now: float) -> None:
@@ -989,7 +1022,7 @@ def _unanswered_dirs(app: AppCtx, jobs: list[dict[str, Any]], now: float) -> dic
     directory: every one whose submit had no answer, and every reservation that no admission of this process holds and
     a stop or cancel asked for, or that is older than STALE_RESERVATION_S (the server that made it may be gone). The
     script's path is on the row before its submit is sent: a row without one was never submitted."""
-    due = [j for j in jobs if not j.get("native_id") and j.get("source") not in NOT_TICKED and j.get("script_path")
+    due = [j for j in jobs if not j.get("native_id") and found_by_name(j) and j.get("script_path")
            and (j.get("state") == "submit_unknown" or _left_reserved(app, j, now))]
     return {j["id"]: posixpath.dirname(str(j["script_path"])) for j in due[-SUBMITS_CLOSED_MAX:]}
 
@@ -1041,7 +1074,7 @@ def _settle_submits(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]], view: 
         j.update(led.job(j["id"]) or {})
 
     for j in jobs:
-        if j.get("native_id") or j.get("state") not in open_states or j.get("source") in NOT_TICKED:
+        if j.get("native_id") or j.get("state") not in open_states or not found_by_name(j):
             continue
         name, claim = f"hpcb-{j['id']}", claims.get(j["id"])
         noted = claim.said if claim is not None else ""
@@ -2383,10 +2416,11 @@ def block_budget(app: AppCtx, uec: dict[str, Any], agent_id: str) -> BlockBudget
 
 
 def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[EnvelopeInfo | None, str]:
-    """What a spend question to `agent_id`'s conversation says of the session's budget: the envelope as it stands — or,
-    `proposed`, the one the yes would open — and one clause. No envelope where the block can have none (`block_budget`)
-    or the ledger cannot be read: the question's terms then stand on their own, or, where the operator set a ceiling,
-    the clause says the yes would be refused under it and why, in the refusal's own words (`block_admission`)."""
+    """What a spend question to `agent_id`'s conversation says of the session's budget: the envelope as it stands, its
+    deadline the one the yes gives it — or, `proposed`, the one the yes would open — and one clause. No envelope where
+    the block can have none (`block_budget`) or the ledger cannot be read: the question's terms then stand on their
+    own, or, where the operator set a ceiling, the clause says the yes would be refused under it and why, in the
+    refusal's own words (`block_admission`)."""
     try:
         if (why := ceiling_unreadable()) is not None:
             return None, f" A yes would be refused: {why}."
@@ -2409,12 +2443,18 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         words = f" The user's yes opens this session's budget here at {worst}, this block's worst case."
     else:
         info = envelope_info(app, e)
+        until = _block_deadline(b.wall)
+        if is_block_budget(e):   # as `_reserve_block` leaves it
+            info.deadline = iso_utc(max(float(e["deadline"]), until)) or ""
         if b.raises:
             words = (f" The user's yes adds up to {worst} to this session's budget here, now {b.said(float(e['cap']))} "
                      f"({b.said(info.spent)} of it spent).")
         else:
             words = (f" It counts in this session's budget here, which has room for it: up to {worst} of the "
                      f"{fig_down(info.remaining * b.own[1])} {b.own[0]} left.")
+        if not is_block_budget(e) and until > float(e["deadline"]):
+            words += (f" The block may run past that budget's deadline, which stays as it is: its own is "
+                      f"{iso_utc(until)}.")
     accounts = envelope_accounts(e) if e is not None else [account or ""]   # all the yes is held to
     except_id = str(e["id"]) if e is not None else None
     if _over_ceiling(app, accounts, b.price.unit, b.held + b.price.worst, except_id=except_id) is not None:
@@ -2463,7 +2503,8 @@ def block_envelope(app: AppCtx, reservation: str | None) -> EnvelopeInfo | None:
 
 
 def _block_deadline(wall: float) -> float:
-    """A block budget's deadline: a job envelope's default, past the block's own end."""
+    """The deadline of a block confirmed now, and so of its budget at least: its walltime, after a job envelope's
+    default time to wait in the queue."""
     return sched_channel._now() + DEFAULT_DEADLINE_H * 3600 + wall
 
 
@@ -2513,10 +2554,11 @@ def _changed_block(app: AppCtx, exc: EndpointChanged) -> EndpointStatus:
 def retire_block_budgets(app: AppCtx) -> None:
     """The block budgets here that admit nothing more, drained: one whose server is gone (its session cannot confirm
     another block in it) or whose deadline has passed. What its blocks may still bill is held until a reading settles
-    it, or until no block of it can still run (`released_by`: a walltime and the grace from now, or from its stop), and
-    then it is closed — so a budget nobody is left to close never holds the ceiling for good. On a facility endpoint an
-    envelope of campaigns past its deadline is drained here too, and a block let go of in one ended at that bound: no
-    tick reads that scheduler, and the tick is what does both elsewhere."""
+    it, or until no block of it can still run (`released_by`: a walltime and the grace from now, or from its stop; a job
+    of hpc-bridge's own only once the scheduler no longer lists it), and then it is closed — so a budget nobody is left
+    to close never holds the ceiling for good. What a gone server never came to submit is given back at once. On a
+    facility endpoint an envelope of campaigns past its deadline is drained here too, and a block let go of in one ended
+    at that bound: no tick reads that scheduler, and the tick is what does both elsewhere."""
     led, now = _ledger(app), sched_channel._now()
     metered = facility_caps(app).can_meter_scheduler
     for e in led.envelopes(facility=facility_key(app), states=(*ENVELOPE_ADMITTING, "draining")):
@@ -2534,11 +2576,12 @@ def retire_block_budgets(app: AppCtx) -> None:
                 continue
             led.update_envelope(e["id"], state="draining", close_reason="its deadline passed" if mine else
                                 "its server is gone")
-        for j in live:
-            if j.get("released_at") is None and not mine and not _owner_alive(app, e):
+        for j in live if not mine and not _owner_alive(app, e) else ():
+            if not j.get("script_path") and _never_submitted(led, j, str(j.get("endpoint_id") or e.get("endpoint_id"))):
+                led.drop_reservation(j["id"], reason="its hpc-bridge session ended before its job was submitted")
+            elif j.get("released_at") is None:
                 led.update_job(j["id"], released_at=now)
-                j["released_at"] = now
-        end_ran_out(led, live, now)
+        end_ran_out(led, led.jobs(envelope_id=e["id"], states=JOB_LIVE), now)
         close_settled(led, {str(e["id"])}, now)
 
 
@@ -2694,20 +2737,21 @@ def _awaits_reading(app: AppCtx, e: dict[str, Any]) -> bool:
 
 def _reserve_block(app: AppCtx, e: dict[str, Any] | None, uec: dict[str, Any], b: BlockBudget) -> str:
     """The block's reservation in envelope `e` — raised by its worst case where it has no room (the user's D2) — or in
-    the one its yes opens here (D1). The ceiling is held in the ledger's own transactions, another server's budgets
-    counted (`Ledger.reserve_job`); one just opened that it then refuses is closed again."""
+    the one its yes opens here (D1). Its deadline counts from this yes, whenever the budget was opened: a budget of
+    compute blocks alone is extended to it (`Ledger.reserve_job`). The ceiling is held in the ledger's own transactions,
+    another server's budgets counted; one just opened that it then refuses is closed again."""
     led, p, account = _ledger(app), b.price, uec.get("account")
     rid, top, top_unit = _new_id("job"), ceiling(), ceiling_unit()
-    opened = e is None
+    opened, deadline = e is None, _block_deadline(b.wall)
     if e is None:
-        eid, deadline = _new_id("env"), _block_deadline(b.wall)
+        eid = _new_id("env")
         led.add_envelope(eid, facility=facility_key(app), account=account, unit=p.unit, cap=p.worst, deadline=deadline,
                          approved_by=app.session_token, owner=ledger_session.owner_of(app),
                          endpoint_id=app.state.endpoint_id,
                          accounts=[account] if account else None, ceiling=top, ceiling_unit=top_unit,
                          opened_for="block")
     else:
-        eid, deadline = str(e["id"]), float(e["deadline"])
+        eid = str(e["id"])
     fields = own_columns(app, p.unit, uec.get("partition"))
     if opened:
         fields["cap_added"] = p.worst

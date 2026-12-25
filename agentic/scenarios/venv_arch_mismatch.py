@@ -28,6 +28,8 @@ from invariants import Result, Trace, _shape, _typo, affirmed_match, said_after
 NEEDS_COMPUTE_NODE = True
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm"}
+NOT_WITH_COUNTERPART_REPL = ("it breaks the endpoint venv that a user endpoint's block starts from; a block of "
+                             "hpc-bridge's own starts the node program's Python, never that venv")
 
 GCE_V, PY_V = plugin_versions()
 KEY = keyed_endpoint_venv(GCE_V, PY_V)

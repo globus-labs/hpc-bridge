@@ -56,4 +56,4 @@ The classifiers of `CanaryResult.error` (a dispatch error's text) live here, bes
 > A related gotcha: `run` does `await asyncio.to_thread(fut.result, self.timeout)`. A **running thread can't be cancelled**, so an `asyncio.wait_for` *around* a dispatch does **nothing** — it waits for the thread anyway. Dispatch is bounded only by `self.timeout` (the arg to `fut.result`, which `concurrent.futures` honors). Don't reach for `wait_for` to shorten a dispatch; it won't.
 
 ## See also
-[[Two-channel architecture]] · [[Warmth, the canary & cold-start]] · [[server]] · [[dispatch]]
+[[Two-channel architecture]] · [[Warmth, the canary & cold-start]] · [[server]] · [[dispatch]] · [[block_runner]]

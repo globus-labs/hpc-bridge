@@ -33,11 +33,12 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, overload
 
 from globus_compute_sdk.errors import SerdeError, TaskExecutionFailed
 
 from . import dispatch, display, earlier, envs, live_work, resources, session_shell
+from .block_runner import BlockDrivers, BlockRunner, CommandLost, NotTakenOver
 from .config import (
     CANARY_TTL_S,
     SYNC_WAIT_S,
@@ -201,8 +202,10 @@ def _overdue(h: TaskHandle, now: float | None = None) -> bool:
 
 def _live_task_handles(app: AppCtx, shape: str) -> list[tuple[str, TaskHandle]]:
     """(task_id, handle) for this shape whose task is still RUNNING (future not yet done) — i.e. still
-    holding the block. The warmth signal and the stop/swap/session-busy guards all key off this."""
-    return [(tid, h) for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()]
+    holding the block. The warmth signal and the stop/swap/session-busy guards all key off this. A command whose
+    block's job is known to have ended holds nothing, though its result is still looked for (`Block.over`)."""
+    return [(tid, h) for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()
+            and (h.block is None or h.block.over() is None)]
 
 def _same_block(rt: ShapeRuntime | None, block: Block | None) -> TypeGuard[ShapeRuntime]:
     """Is evidence gathered on `block` (a task's result, a batch row's, a pilot probe's reading) about `rt`'s block? The
@@ -210,6 +213,11 @@ def _same_block(rt: ShapeRuntime | None, block: Block | None) -> TypeGuard[Shape
     each start a fresh `Block`, so a task of the block before them never vouches for the one after — nor does a task of
     a runtime a release dropped (its record is that runtime's)."""
     return rt is not None and block is not None and rt.block is block
+
+def _on_live_block(rt: ShapeRuntime | None, block: Block | None) -> TypeGuard[ShapeRuntime]:
+    """`_same_block`, and that block's job is not known to have ended: only then is a command's answer proof of life
+    (what a node wrote down before its job ended is read afterwards)."""
+    return _same_block(rt, block) and rt.block.over() is None
 
 def _let_go_ended(app: AppCtx, r: LetGoRow) -> bool:
     """A let-go row has ended, on evidence: its own future resolved, or the ledger's row for its attempt was settled by
@@ -240,7 +248,7 @@ def _lives_on(fut: Any) -> bool:
     if not fut.done() or fut.cancelled() or getattr(fut, "task_id", None) is None:
         return False
     exc = fut.exception()
-    return exc is not None and not isinstance(exc, TaskExecutionFailed)
+    return exc is not None and not isinstance(exc, TaskExecutionFailed | CommandLost)
 
 EarlierWork = TaskHandle | LetGoRow | ShapeRuntime
 
@@ -306,7 +314,7 @@ def _billed_behind(app: AppCtx, shape: str, rt: ShapeRuntime, *, checked: bool, 
     truly lost task) holds it until one of those."""
     blk = rt.block
     if (answered or not _billable(rt) or not rt.spend_confirmed or blk.since is not None
-            or rt.confirmed_at is None or blk.own_endpoint or _terminal_failure(rt)):
+            or rt.confirmed_at is None or blk.own_endpoint or blk.driver is not None or _terminal_failure(rt)):
         return False
     if not checked and blk.behind_from is None:
         return False
@@ -468,13 +476,15 @@ def _behind_note(app: AppCtx, *, stop_refused: Callable[[], bool]) -> str | None
                      f"queue behind it; {way}.")
     return " ".join(parts) or None
 
-def _drain_shape_tasks(app: AppCtx, shape: str) -> None:
+def _drain_shape_tasks(app: AppCtx, shape: str, *, driven: bool = True) -> None:
     """Drop a shape's still-RUNNING task handles — its block is going away (endpoint swap/stop/
     connect/teardown), so those futures are moot; poll_task on a drained id reports it ended rather
     than polling a dead future. A FINISHED task's handle is kept: its result is already delivered and
     stays retrievable via poll_task whatever happens to the Executor — dropping it would lose a
-    completed result the agent simply hadn't polled yet."""
-    for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()]:
+    completed result the agent simply hadn't polled yet. `driven` False: a command on a block with a driver of its own
+    stays too (only the runner goes, not the block)."""
+    for tid in [tid for tid, h in app.tasks.items() if h.shape == shape and not h.future.done()
+                and (driven or h.block is None or h.block.driver is None)]:
         app.tasks.pop(tid, None)
 
 # ---- a wait's look (ensure_endpoint_up's `wait_s`: bring_up._wait_for_block)
@@ -499,6 +509,18 @@ class Watch:
 
 
 WATCH: contextvars.ContextVar[Watch | None] = contextvars.ContextVar("hpcb_watch", default=None)
+
+# Who makes the driver of a block whose request is made in this call (`_fresh_block`, `earlier.adopt`), set around
+# `_provision` by the one caller that carries a yes (bring_up._ensure_up_steps). None: every block is Parsl's.
+DRIVERS: contextvars.ContextVar[BlockDrivers | None] = contextvars.ContextVar("hpcb_drivers", default=None)
+
+
+async def advance(app: AppCtx, shape: str, *, force: bool = False) -> None:
+    """Take a block with a driver of its own (`Block.driver`) as far as it goes now, and read how it stands, before a
+    check of it: nothing for any other block. Never under app.lock (block_runner)."""
+    rt = app.shapes.get(shape)
+    if rt is not None and rt.spend_confirmed and rt.block.driver is not None:
+        await rt.block.driver.advance(force=force)
 
 
 class WatchMoved(Exception):   # a wait's own signal, not an error
@@ -635,6 +657,8 @@ async def _prove_handles(app: AppCtx, shape: str, runner: Any) -> bool:
     then the caller sends NO check — it would queue behind our command and read as the block gone — and says the state
     is not known (review round 3, T1)."""
     for _tid, h in _live_task_handles(app, shape):
+        if h.block is not None and h.block.driver is not None:
+            continue   # its block's driver goes on asking for it: no result stream to have died
         look_up = getattr(getattr(h.runtime, "runner", None) or runner, "look_up", None)
         if not callable(look_up):
             return False
@@ -672,13 +696,26 @@ def take_wake_note(app: AppCtx) -> str | None:
     return note
 
 
-def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
-    """Reuse the shape's runner if it's bound to the current endpoint, else (re)create it. A
-    new endpoint voids the prior worker confirmation and banks the old endpoint's spend."""
+def _on_runner(app: AppCtx, shape: str, rt: ShapeRuntime) -> bool:
+    """Work of ours is out through the shape's runner object itself, so closing that runner would lose its result: a
+    call inside its sync-wait or a command still running, on a block without a driver of its own (`Block.driver`: a
+    command there is found again through its block, whatever becomes of the runner)."""
+    return rt.inflight > rt.driven or any(h.block is None or h.block.driver is None
+                                          for _, h in _live_task_handles(app, shape))
+
+
+@overload
+def _runner_for(app: AppCtx, shape: Literal["login"]) -> GlobusRunner: ...
+@overload
+def _runner_for(app: AppCtx, shape: str) -> BlockRunner: ...
+def _runner_for(app: AppCtx, shape: str) -> BlockRunner:
+    """Reuse the shape's runner if it's bound to the current endpoint, else (re)create it: the block's own driver's
+    (`Block.driver`), else Globus Compute's. A new endpoint voids the prior worker confirmation and banks the old
+    endpoint's spend."""
     rt = _shape_runtime(app, shape)
     eid = app.state.endpoint_id
     if rt.runner is None or rt.runner.endpoint_id != eid or rt.runner_stale:
-        if rt.runner is not None and rt.runner.endpoint_id == eid and (_live_task_handles(app, shape) or rt.inflight):
+        if rt.runner is not None and rt.runner.endpoint_id == eid and _on_runner(app, shape, rt):
             # A credential/config-only swap (runner_stale, e.g. a new Globus login) must WAIT: closing
             # this Executor would drop the live task's future and poll_task would report "no task"
             # (found in review). The rebuild happens once the task has been polled — or, for a call still
@@ -688,31 +725,37 @@ def _runner_for(app: AppCtx, shape: str) -> GlobusRunner:
             # A config-only swap (runner_stale) is barred while a task runs (see _apply_partition/
             # _apply_account), so reaching here with a live task means the ENDPOINT changed — that
             # block (and its tasks) is gone; drop the handles before closing so no dead future is polled.
-            _drain_shape_tasks(app, shape)
+            _drain_shape_tasks(app, shape, driven=rt.runner.endpoint_id != eid)
             _retire_runner(app, rt)
             _bank_unless_behind(app, shape, rt)   # (a rebuild checks no block: D9's clock runs on)
         ceiling_s = _task_ceiling_s(rt.user_endpoint_config)
         sync_wait_s = max(min(SYNC_WAIT_S, ceiling_s - TASK_CEILING_MARGIN_S), 5.0)
-        rt.runner = app.runner_factory(
+        if rt.block.driver is not None and eid is not None:
+            rt.runner = rt.block.driver.runner(eid, walltime=ceiling_s, timeout=sync_wait_s)
+            rt.runner_stale = False
+            _void_warm(rt)
+            return rt.runner
+        runner: Any = app.runner_factory(
             eid, user_endpoint_config=facility_uep(app).dispatch_uec(rt.user_endpoint_config),
             walltime=ceiling_s, timeout=sync_wait_s
         )
+        rt.runner = runner
         # the block's idle window: a check sent within it of the worker's last answer measures the node, not a start
         # (runner.GlobusRunner._learn_from; review round 2, R1)
         idle = _idle_release_s(app) or getattr(app.profile, "max_idletime_s", None)
         if idle:
             with contextlib.suppress(Exception):   # (a test's stand-in runner may refuse the attribute)
-                rt.runner.idle_window_s = float(idle)
+                runner.idle_window_s = float(idle)
         # what the login runner this one replaces on the same endpoint learnt of its login node (`_retire_runner`),
         # #379: the wait always (it is the node's); the worker's proof of life only for the same worker — the same
         # config (user endpoint), answered since the endpoint's workers last started (review round 1 of #391)
         if (eid is not None and (taught := app.check_learning.get(eid)) is not None
-                and getattr(rt.runner, "learns_wait", False) is True and callable(getattr(rt.runner, "carry", None))):
+                and getattr(runner, "learns_wait", False) is True and callable(getattr(runner, "carry", None))):
             proof = taught.proof
-            if proof is not None and (taught.key != _login_key(rt.runner)
+            if proof is not None and (taught.key != _login_key(runner)
                                       or proof <= app.worker_since.get(eid, -math.inf)):
                 proof = None
-            rt.runner.carry(taught.wait, proof)
+            runner.carry(taught.wait, proof)
         rt.runner_stale = False
         _void_warm(rt)
     return rt.runner
@@ -919,9 +962,12 @@ def _drop_all_shapes(app: AppCtx, *, bank: bool) -> float:
         if bank:
             _bank_warm_interval(rt, app, until=untils.get(name))
         end_block(rt, app, "left", queued=_check_queued(rt))   # (one a stop released or a leave let go of says so)
+        if rt.block.driver is not None:
+            rt.block.driver.let_go()
         _retire_runner(app, rt)  # its checks stay with the endpoint: a re-bind to it keeps them
         app.released_spend += rt.spend_accrued   # still the session's: _total_session_spend counts it
     app.shapes.clear()
+    app.leaving.clear()   # the ledger's rows still name their jobs, for a stop or the next binding (`earlier`)
     app.compute_choice.clear()  # chosen for this binding: a stop keeps them, a new binding or a teardown does not
     app.batch_quoted.clear()  # so are the derived blocks its answers quoted (review round 3: a yes after a re-bind)
     key = facility_key(app)   # and a fresh proposal owed here (bring_up._ensure_endpoint_up): this binding's
@@ -1032,7 +1078,10 @@ def _presumed_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> tuple[str, fl
     """(why, billed_until) when the shape's last confirmed block has, by the clock alone, been released by the
     facility: idle-released (_presumed_idle_released) or past its walltime. Decided WITHOUT submitting anything — the
     only way to look (a canary) is itself a task, and a task on a released block starts a new billed one. None when
-    there is no such block, or while work may be on it."""
+    there is no such block, or while work may be on it. A block with a driver: what its scheduler said of its end."""
+    if rt.block.driver is not None:
+        ended = rt.block.driver.gone()
+        return (ended.why, ended.at if ended.at is not None else time.monotonic()) if ended is not None else None
     return _presumed_idle_released(app, shape, rt) or _presumed_past_walltime(app, shape, rt)
 
 def _release_bound(app: AppCtx, shape: str, rt: ShapeRuntime) -> float | None:
@@ -1081,8 +1130,8 @@ def _mark_reaped(app: AppCtx, rt: ShapeRuntime, why: str, released_at: float | N
 def _guard_job(rt: ShapeRuntime) -> str | None:
     """The scheduler job a command sent now must run in, or None for no guard: only on a billed shape with one block at
     most (a different job is then a replacement, not a sibling), spend confirmed for a block whose job is known."""
-    if _billable(rt) and _single_block(rt) and rt.spend_confirmed:
-        return rt.block.job
+    if _billable(rt) and _single_block(rt) and rt.spend_confirmed and rt.block.driver is None:
+        return rt.block.job   # (a block with a driver: its commands go to its own node, and to no other)
     return None
 
 def _new_guard(rt: ShapeRuntime) -> session_shell.Guard | None:
@@ -1161,6 +1210,10 @@ def _check_reaped(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     and only a stop or a switch ends the hold."""
     if (_billable(rt) and rt.spend_confirmed and rt.reap.why is None and not rt.no_account
             and rt.block.may_be_queued is None):
+        if rt.block.driver is not None:   # its job's end is read, never presumed
+            if (ended := rt.block.driver.gone()) is not None:
+                _mark_reaped(app, rt, ended.why, ended.at)
+            return
         idle_gone = _presumed_idle_released(app, shape, rt)
         gone = idle_gone or _presumed_past_walltime(app, shape, rt)
         if gone is not None:
@@ -1364,7 +1417,7 @@ async def _provision(
         rt.spend_confirmed = True  # ack persists for this block (cleared when it is reaped, rejected or switched)
         start_clock(rt, app, reservation)
         rt.reap, rt.switch = Reap(), Switch()
-        rt.resized = None
+        rt.unstarted = None
         new_request = not kicked_up  # this confirmation asks for a block (not one already answering)
         if new_request:  # its cold-start grace (#32) starts now, never on an earlier request's clock
             rt.block.cold_since = None
@@ -1431,8 +1484,8 @@ async def _provision(
             # the block would hold now is not what the user confirmed — never start it (review round 1: an
             # Expanse-shaped `shared` said "one core" at the question and the wire sent the proposed 8). Ask again.
             rt.spend_confirmed = False
-            rt.resized = (f"the block's size was read again once this endpoint's template was known: the question "
-                          f"named {_key_phrase(asked_size)}, and the block would hold {_size_phrase(held)}")
+            rt.unstarted = (f"the block's size was read again once this endpoint's template was known: the question "
+                            f"named {_key_phrase(asked_size)}, and the block would hold {_size_phrase(held)}")
             rt.question_size = held.key()   # the re-ask names this size: a yes to it confirms it
             _bank_warm_interval(rt, app)
             return "needs_confirmation"
@@ -1441,10 +1494,24 @@ async def _provision(
         if new_request:
             # a block an earlier server left running on exactly these terms is taken over (its block request: the check
             # lands on it), else a fresh one — after adopt: whether this endpoint's template allows it is known now
-            reuse = (earlier.reuse_for(app, rt) if rt.block.since is None and not rt.inflight
-                     and not _live_task_handles(app, shape) else None)
+            reuse = (earlier.reuse_for(app, rt) if rt.block.since is None and not _on_runner(app, shape, rt)
+                     else None)
+            driver, drivers = None, DRIVERS.get()
+            if reuse is not None and reuse.block.row is not None:   # a node job: it keeps its kind, whatever the flag
+                try:
+                    if drivers is None or rt.block.reservation is None:
+                        raise NotTakenOver("this confirmation has no row of the ledger to count it on")
+                    driver = drivers.adopt(rt.user_endpoint_config, rt.block.reservation, reuse.block.row)
+                except NotTakenOver as exc:
+                    # it goes on, counted as it was: no block is started beside it, and this yes stands for none
+                    rt.spend_confirmed = False
+                    earlier.not_taken_over(app, rt, reuse, str(exc))
+                    _bank_warm_interval(rt, app)
+                    return "needs_confirmation"
+                reuse = reuse if driver is not None else None   # (over since it was read: a block of its own)
             if reuse is not None:
                 earlier.adopt(app, rt, reuse)
+                rt.block.driver = driver
             else:
                 _fresh_block(app, shape, rt)
             earlier.record_request(app, rt)  # on the record before its check is sent: a later server finds the block
@@ -1943,6 +2010,10 @@ def _ssh_left(rt: ShapeRuntime | None) -> SshLeft | None:
     if rt is None or not _billable(rt):
         return None
     up = rt.spend_confirmed and _came_up(rt)
+    if (driver := rt.block.driver) is not None:
+        if driver.gone() is not None or not driver.asked:
+            return None
+        return SshLeft(up=up, job=driver.native, name=driver.name)
     seen = rt.pilots.without({rt.block.job} if up else set()) if rt.pilots is not None else None
     held = queued_cause(rt.block.may_be_queued) if rt.block.may_be_queued is not None else None
     if not up and seen is None and held is None:
@@ -1995,7 +2066,7 @@ def _retire_runner(app: AppCtx, rt: ShapeRuntime) -> None:
     the endpoint (`AppCtx.sent_checks`), with the terms they asked for and the pilot that died there: closing it drops
     only tasks never handed to the web service, so one still queued on a user endpoint can start a block there after
     this runtime is gone, and a stop must still see it. Callers hold app.lock."""
-    runner = rt.runner
+    runner: Any = rt.runner
     if runner is None:
         return
     eid = getattr(runner, "endpoint_id", None)
@@ -2257,9 +2328,10 @@ def _note_checks_sent(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
 def _note_command_sent(app: AppCtx, shape: str, rt: ShapeRuntime, fut: Any, client: Any, ceiling_s: float) -> None:
     """A command went to the compute block: on the record until it finishes, so a server that restarts while it runs
     still sees it (its stop then asks the service, and refuses while it is running). Only for a billed shape on an SSH
-    endpoint."""
+    endpoint; not on a block with a driver, whose job no command of ours starts."""
     eid = app.state.endpoint_id
-    if eid is None or shape != DEFAULT_SHAPE or not _billable(rt) or not facility_caps(app).can_cancel_blocks:
+    if (rt.block.driver is not None or eid is None or shape != DEFAULT_SHAPE or not _billable(rt)
+            or not facility_caps(app).can_cancel_blocks):
         return
     at = time.time()
     app.commands_sent.setdefault(eid, []).append(
@@ -2629,9 +2701,10 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
     lets an idle compute user endpoint exit (`fresh_ueps`; a facility's own endpoint keeps its template, and one of an
     earlier plugin would keep every such endpoint running), a billed shape, and no block of ours up on it — a
     confirmation over a block already answering, or with our work on it, must not move to a new user endpoint and
-    abandon that block. The runner is rebuilt for the new config. Its steward (hpc_bridge.stewards): the placement the
-    call prepared before its lock (`stewards.PREPARED`) is taken here, in the same config — its key set, or none; with
-    stewards off nothing changes. Callers hold app.lock.
+    abandon that block. The runner is rebuilt for the new config. Which kind of block it is — Parsl's, or a scheduler
+    job hpc-bridge submits itself (`Block.driver`) — is decided here, once per yes (`DRIVERS`). Its steward
+    (hpc_bridge.stewards): the placement the call prepared before its lock (`stewards.PREPARED`) is taken here, in the
+    same config — its key set, or none; with stewards off nothing changes. Callers hold app.lock.
 
     A facility endpoint keeps its template, so no block request is drawn there: the config is the user endpoint. Its
     steward key (stewards.use_facility_block) is one per session and terms — a record of this session on the same terms
@@ -2647,15 +2720,21 @@ def _fresh_block(app: AppCtx, shape: str, rt: ShapeRuntime) -> None:
             if rt.user_endpoint_config.get(stewards.KEY) != before:
                 rt.runner_stale = True
         return
-    if not (facility_uep(app).fresh_ueps and _billable(rt)):
+    if not _billable(rt) or rt.block.since is not None or _on_runner(app, shape, rt):
         return
-    if rt.block.since is not None or rt.inflight or _live_task_handles(app, shape):
+    drivers = DRIVERS.get()
+    if drivers is not None and rt.block.reservation is not None:
+        rt.block.driver = drivers.fresh(rt.user_endpoint_config, rt.block.reservation)
+    if rt.block.driver is None and not facility_uep(app).fresh_ueps:
         return
 
     # a whole number (digits only once the template renders it `| int`, whatever a config carries): the user endpoint's
     # own log names it from its start (the template's endpoint_setup line), which is how a stop finds that endpoint
     rt.user_endpoint_config["hpcb_block"] = n = secrets.randbelow(_BLOCK_MAX - 1) + 1
-    stewards.use_block(app, rt.user_endpoint_config, n)   # its steward rides this config for the block's whole life
+    if rt.block.driver is not None:
+        stewards.set_key(rt.user_endpoint_config, None)   # none: the job runs the node program itself
+    else:
+        stewards.use_block(app, rt.user_endpoint_config, n)   # its steward rides this config for the block's whole life
     rt.runner_stale = True
     rt.block.own_endpoint = True   # its check queues behind no earlier block's work (_billed_behind)
 
@@ -2812,7 +2891,9 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     (`rt.switch`; notices.spend._reask_prefix). Nothing here cancels that block: on an SSH endpoint
     it idle-releases on its own (min_blocks=0) and stop_endpoint cancels it; on a facility endpoint it is left billing
     and remembered for naming (_leave_switched, #178). Either way whatever block of ours is known up there is billed
-    once, to the latest it can bill (_leave_block). A finished command the wrong-block guard refused is taken in first
+    once, to the latest it can bill (_leave_block). A block with a driver of its own is ended by the call that switches,
+    off this lock, once its node says that nothing runs there (`FacilityContext.leaving`): the next command goes to the
+    new block, so the old one would bill for nothing. A finished command the wrong-block guard refused is taken in first
     (`_settle_refusals`): the replacement it found is such a block. If the old job is met again later, it keeps its age
     (dated by its job) and bills afresh from that confirmation: switching back and forth over-counts, never under.
     Task handles from before the switch stop vouching for this shape's block (a fresh `Block`; `block_epoch` names the
@@ -2821,7 +2902,7 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     _check_reaped(app, shape, rt)  # a reap that already happened must not hide behind the switch
     # a re-ask's "the size was read again … the block would hold X" names a block this change replaces: the terms
     # after it are the new ones, said as such (review round 2: it was still said after cores=4)
-    rt.resized = None
+    rt.unstarted = None
     # every derived block a batch's answer quoted was quoted on the terms this change replaces: a yes to one is asked
     # again (review round 3: 65 CPUs quoted on one partition started on another after ensure_endpoint_up moved it)
     app.batch_quoted.clear()
@@ -2868,6 +2949,10 @@ def _repoint(app: AppCtx, shape: str, rt: ShapeRuntime, updates: dict[str, Any])
     if uec.get("compute"):   # the route's default GPUs follow the partition, unless the session chose its own
         with_default_gpus(app, uec, asked=resources.GPUS in app.compute_choice)
     rt.runner_stale = True
+    if (driver := rt.block.driver) is not None:
+        rt.switch.ends = True
+        if driver.gone() is None:
+            app.leaving.append(driver)
     # a different partition or account is a different block: not the old one's age, nor its cold-start clock (its grace
     # starts with its own request, #32), and the old one's tasks are no news about it
     rt.block = Block()
@@ -3151,7 +3236,8 @@ def _drop_compute_shape_locked(app: AppCtx, *, released: bool = True) -> float:
             app.ssh_left[app.state.endpoint_id] = left
         _leave_block(app, DEFAULT_SHAPE, compute, how="stop", remember=False)
     until = _presumed_release_at(app, DEFAULT_SHAPE, compute) if compute is not None else None
-    _drain_shape_tasks(app, DEFAULT_SHAPE)  # the released block's poll handles are now dead
+    # the released block's poll handles are now dead (not one whose driver still looks for what its command left)
+    _drain_shape_tasks(app, DEFAULT_SHAPE, driven=False)
     compute = app.shapes.pop(DEFAULT_SHAPE, None)
     _retain_inflight(app, compute)
     if compute is None:
@@ -3284,11 +3370,11 @@ def _resolve_task(app: AppCtx, task_id: str) -> ShellOutcome | None:
     current = app.shapes.get(handle.shape)
     # proof of life for the block it ran on — not a reason to rebuild a released shape, nor news about a newer block
     # (a released runtime, or a switch, a reap or a rejection since it was sent: another `Block`)
-    if _same_block(current, handle.block):
+    if _on_live_block(current, handle.block):
         _note_dispatch(current, out, at=handle.done_at)
     else:
         out.block_state = "cold"  # its block was released, switched away from, or ended while it ran
-    if handle.client_cancelled and handle.stop is not None:   # a login-node command stopped with its call: said so
+    if handle.client_cancelled and handle.stop is not None:   # a command stopped with its call: said so
         note = f"This is {cancelled_words(handle.stop)}."
         out.notice = f"{out.notice} {note}" if out.notice else note
     return _with_submission_notice(out, handle.submission, handle.shape)

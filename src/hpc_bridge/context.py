@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from . import config as _config
+from .block_runner import BlockDriver, BlockRunner, Gone
 from .catalog.entry import CatalogEntry
 from .facility.base import (
     Facility,
@@ -110,6 +111,25 @@ class Block:
     behind_from: float | None = None
     behind_until: float | None = None
     behind_held: list[Any] = field(default_factory=list, repr=False, compare=False)
+    # What runs this block: None for Parsl's (a pilot job the user endpoint submits), else the driver of the scheduler
+    # job hpc-bridge submits for it (block_runner). Decided once, where the block's request is made
+    # (warmth._fresh_block), so a block keeps its kind while it lives, and the next yes decides again.
+    driver: BlockDriver | None = field(default=None, repr=False, compare=False)
+
+    def over(self) -> Gone | None:
+        """Its job has ended, as its own driver knows. None for a Parsl block: only a check tells there."""
+        return self.driver.gone() if self.driver is not None else None
+
+
+def block_now(rt: ShapeRuntime | None) -> tuple[Literal["warm", "cold", "provisioning"], str | None]:
+    """The state and the scheduler job an answer gives for a shape's block when it names the block without a check. A
+    Parsl block is said warm for as long as its runtime exists; one with a driver is queued until its node answered,
+    and gone once its job ended."""
+    if rt is None or rt.block.over() is not None:
+        return "cold", None
+    if rt.block.driver is None or rt.block.job is not None:
+        return "warm", rt.block.job
+    return "provisioning", rt.block.driver.native
 
 
 @dataclass
@@ -215,6 +235,9 @@ class Switch:
     # A switch while spend was asked anyway (a reap): the terms the reap was on. The re-ask says the terms changed since
     # while they differ from these — back on them, the block the reap found is that confirmation's again.
     reap_terms: tuple[Any, ...] | None = None
+    # The old terms' block had a driver of its own (`Block.driver`): hpc-bridge ends it (`FacilityContext.leaving`),
+    # and the call that switched says what became of it.
+    ends: bool = False
     # The switches moved the block's size: the re-ask says "partition, account or size" even when the terms are back to
     # the confirmed ones.
     size_moved: bool = False
@@ -256,7 +279,7 @@ class ShapeRuntime:
     """Warm/canary/spend state for ONE resource shape (its own Executor + AMQP sub)."""
 
     user_endpoint_config: dict
-    runner: GlobusRunner | None = None
+    runner: BlockRunner | None = None
     # The spend clock: when the block's current warm interval began (None: not billing now; cost._bank_warm_interval).
     warm_since: float | None = None
     # Node-hours this shape's blocks were held on the spend clock (banked warm intervals); the charge factor prices
@@ -309,15 +332,19 @@ class ShapeRuntime:
     # Synchronous dispatches in flight on this shape (run_shell / reset_session inside their sync-wait). They hold
     # no poll handle, yet they ARE the worker's work: a canary queued behind one is not evidence the block is gone.
     inflight: int = 0
+    # …of which on blocks with a driver of their own (`Block.driver`): a command there belongs to its block's job, not
+    # to this runtime's runner object, so it never holds back a new runner or a new block request (warmth._on_runner).
+    driven: int = 0
     # Batch tasks of ours on this shape's block, admitted and not settled (batch phase 1, work_queue): work on the block
     # like a running task — warmth, the idle presumption and the stop's busy refusal count it.
     batch_inflight: int = 0
     # This shape's block submission failed (one block), and on what (`Rejection`). Set with the confirmation it voids
     # (warmth._void_rejected), cleared by the next confirmation.
     rejection: Rejection | None = None
-    # Why the confirmation was dropped before anything started: the block's size read again once the endpoint's
-    # template was known differs from what the spend question named (warmth._provision). Cleared by a confirmation.
-    resized: str | None = None
+    # Why the confirmation was dropped before anything started (warmth._provision): the block's size read again once the
+    # endpoint's template was known differs from what the spend question named, or the block it was to go on with could
+    # not be taken over. Cleared by a confirmation.
+    unstarted: str | None = None
     # What the block held (resources.Size.key) as the user last saw it — the last spend question's terms, or the terms a
     # confirming call named itself (bring_up._ensure_endpoint_up): the confirmation covers that size and no other.
     question_size: tuple[Any, ...] | None = None
@@ -385,6 +412,11 @@ class EarlierBlock:
     # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a held
     # request is named, never reused — a check to it would start its user endpoint again and submit another job.
     held: str | None = None
+    # The ledger row of its job, for a block that is a node job (hpc_bridge.counterpart_driver): then `jobs` is that
+    # one job as the scheduler lists it, found by the row, and a session that takes the block over submits nothing.
+    row: str | None = None
+    deadline: float | None = None   # …and when (wall clock) it ends whatever it runs, or leaves the queue, on its row
+    ours: bool = False   # …and one this very session asked for: a stop that could not end it, or a re-connect, left it
 
     @property
     def job_ids(self) -> tuple[str, ...]:
@@ -463,12 +495,14 @@ class SeenPilots:
 class SshLeft:
     """What a re-bind leaves of an SSH endpoint's compute shape (warmth._ssh_left), to say: nothing cancels a block on
     a re-bind. `up`: its block came up (a worker answered), so it idle-releases after its last task; `job`: that block's
-    scheduler job, when known; `pilots`: other pilots the last probe saw live (queued, held or starting)."""
+    scheduler job, when known; `pilots`: other pilots the last probe saw live (queued, held or starting). `name`: the
+    block is a node job (`block_runner.BlockDriver`), up or asked for and not up yet, and this its scheduler name."""
 
     up: bool
     job: str | None = None
     pilots: SeenPilots | None = None
     held: str | None = None      # a held block's cause (#212: runner.queued_cause): a job of it may be queued
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -507,7 +541,8 @@ class TaskHandle:
     # asked (any other task); "sending" — on its way; else what the stop said: "stopped", "queued" (it had not
     # started: it ends, having run nothing, when it does), "ended" (it had ended by itself), "gone", or "failed:
     # <why>" — and "unsent: <why>" when the stop could not be sent, "unknown: <why>" when it went and no verdict came
-    # back. The command's own result still comes back through the task as any does.
+    # back. "block": a command on a block with a driver of its own, which ends it on its node (`BlockDriver.cancel`).
+    # The command's own result still comes back through the task as any does.
     stop: str | None = None
     # That stop, while on its way (commands._start_stop): the answer that claims the command's result waits for its
     # verdict first (commands._stop_verdict_first — the stop KILLs the wrapper last, so the result can come back first).
@@ -770,7 +805,7 @@ class SessionState:
     # (connect._probe_through_endpoint; SlurmFacility.find_online_endpoint skips them: `ghosts`). A check that passes on
     # one clears it (warmth._confirm_worker): a slow cold start, or a manager the bring-up started again under that id.
     ghost_endpoints: set[str] = field(default_factory=set)
-    runner_factory: Callable[..., GlobusRunner] = GlobusRunner
+    runner_factory: Callable[..., BlockRunner] = GlobusRunner
     # hpc-bridge's own commands on the login shape (LoginChannel)
     login_channel: LoginChannel = field(default_factory=_login_worker, repr=False, compare=False)
     # The in-terminal Globus login (login.py). None ⇒ no login gating (hermetic tests / unbound dev);

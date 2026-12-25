@@ -10,6 +10,7 @@ here knows how a batch runs."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import shlex
 import sys
@@ -131,13 +132,24 @@ async def _session_result(app: AppCtx, it: dict[str, Any]) -> _Kept | None:
 
 
 def record_interactive(app: AppCtx, task_id: str | None, *, shape: str, session_id: str, result_key: str | None,
-                       handle: str | None) -> None:
-    """An interactive task the agent may poll by its Globus id after a restart."""
+                       handle: str | None, block_row: str | None = None, ticket: str | None = None) -> bool:
+    """An interactive task the agent may poll by its Globus id after a restart. `block_row`, `ticket`: the ledger's row
+    of the block it went to, where that is a node job, and the node's own name for it, once it has one. A command on
+    such a block is on the record from its send on, so that a later server's stop can name it
+    (`counterpart_driver.still_running`); one whose own call answers for it goes off again (`forget_interactive`).
+    False: it is not on the record."""
     if not task_id:
-        return
+        return False
     try:
         ledger_session.ledger_of(app).record_itask(str(task_id), endpoint_id=app.state.endpoint_id, shape=shape,
                                                    session_id=session_id, result_key=result_key,
-                                                   state_dir=app.scratch_root, handle=handle)
+                                                   state_dir=app.scratch_root, handle=handle, block_row=block_row,
+                                                   ticket=ticket)
     except LedgerError:
-        pass
+        return False
+    return True
+
+
+def forget_interactive(app: AppCtx, task_id: str) -> None:
+    with contextlib.suppress(LedgerError):   # (one left on the record names nothing once its node is done with it)
+        ledger_session.ledger_of(app).drop_itask(task_id)
