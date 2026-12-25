@@ -32,9 +32,10 @@
 # on `lmod` (a failed details= → the proposal) — paths a model may never take. The summary header names the model each
 # operator drives: --models for the Claude ones, HPCB_ALCF_MODEL for the free ones.
 # `returning` is a SWEEP profile, not a cluster one: it boots the `nersc` cluster and runs returning_user once per cell of
-# agentic/harness/returning_cells.tsv (the pairwise returning-user cells: HPCB_RETURNING_CELL), under the script
-# operator; `nersc` itself runs the three returning-user AGENT cells in its agent wave (any operator: each chain opens
-# with a scripted session), then the Perlmutter report's scripted proofs.
+# agentic/harness/returning_cells.tsv (the pairwise returning-user cells: HPCB_RETURNING_CELL), then the endpoint an
+# older version configured (endpoint_upgrade_reuse), under the script operator; `nersc` itself runs the three
+# returning-user AGENT cells in its agent wave (any operator: each chain opens with a scripted session), then the
+# Perlmutter report's scripted proofs.
 # `topology` is a SWEEP profile too: one cluster boot per NETWORK TOPOLOGY (topology_cells: where the jail sits relative
 # to the cluster — agentic/harness/topology.py), each running topology_roundtrip once under the script operator, then
 # wiped (`bin/up.sh --profile <its cluster> --topology <name>`).
@@ -63,7 +64,7 @@ echo "# profile sweep $STAMP — target fake, $MODEL_WORDS" > "$SUMMARY"
 
 cells() {  # cells <profile> -> the scenario list (and concurrency) for that profile
   case "$1" in
-    default)  echo "happy_path,gated_provision,long_task_via_handle,endpoint_reuse,endpoint_reuse_chain,session_persistence,byo_teardown_clean,spend_refusal,unknown_host_key,zero_config_list,orphaned_task,draining_restop,stop_while_running,spend_revoked,block_reaped_resume,long_output,no_facility_first,venv_broken_repair,endpoint_upgrade_reuse,esc_mid_call,teardown_slow_fs,batch_fanout_collect,job_promote_track_cancel,envelope_exhausted 2" ;;
+    default)  echo "happy_path,gated_provision,long_task_via_handle,endpoint_reuse,endpoint_reuse_chain,session_persistence,byo_teardown_clean,spend_refusal,unknown_host_key,zero_config_list,orphaned_task,draining_restop,stop_while_running,spend_revoked,block_reaped_resume,long_output,no_facility_first,venv_broken_repair,esc_mid_call,teardown_slow_fs,batch_fanout_collect,job_promote_track_cancel,envelope_exhausted 2" ;;
     site)     echo "rich_gate,partition_choice,gpu_rule,submit_policy_rejected,login_pin_teardown,slurm_worker_died,gated_provision,happy_path,hand_batch_job,ssh_account_floor 3" ;;
     totp)     echo "otp_preauth,password_pusher 1" ;;
     pbs)      echo "happy_path,gated_provision 2" ;;
@@ -122,6 +123,7 @@ home_outside_home             scripted only: a script_cell on `nersc` (after its
 noisy_failure_tail            scripted only: a script_cell on `nersc` (after its agent wave)
 partition_proposal_policy     scripted only: a script_cell on `nersc` (after its agent wave)
 returning_user                scripted only: one script_cell per returning-user cell on `returning` (the nersc cluster)
+endpoint_upgrade_reuse        scripted only: a script_cell on `returning` (the nersc cluster)
 repl_core_scripted            the REPL without a model (built, not yet run live): joins the default script cells after its live proof
 repl_two_nodes_scripted       the REPL on 2 nodes, no model (built, not yet run live): joins the default script cells after its live proof
 restart_cold_stop             a scripted chain (built, not yet run live): joins the default script cells after its live proof
@@ -263,7 +265,8 @@ batch_cells() {  # batch_cells <profile>: the batch phases' scripted cells (1, 2
 script_only() {  # script_only <profile>: the scripted cells of a profile no agent wave runs on, or nothing
   case "$1" in
     slices) echo "slice_request multinode_allocation" ;;   # resource requests (2026-10-24)
-    returning) echo "returning_user" ;;   # once per returning-user cell (returning_cells), on the nersc cluster
+    returning) echo "returning_user endpoint_upgrade_reuse" ;;   # on the nersc cluster: once per returning-user cell
+                                                                 # (returning_cells), then the old endpoint's
     topology) echo "topology_roundtrip" ;;   # once per network topology (topology_cells), a cluster boot each
     aurora) echo "swarm_open_out_of_band swarm_shared_assign_release swarm_guard_rails swarm_abort_scoped swarm_stop_asks swarm_bound_facility swarm_one_meter swarm_started_after_restart swarm_stop_scoped swarm_reach_off" ;;   # swarm phase 4
     stewards) echo "steward_job_exit steward_job_cancel steward_job_walltime steward_no_exchange steward_node_lost steward_rotation steward_shared_node" ;;   # stewards (Planned/Stewards.md §11, §15)

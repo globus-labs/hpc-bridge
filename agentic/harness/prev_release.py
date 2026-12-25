@@ -11,7 +11,8 @@ Which releases (image SLOTS, each its own tree and venv):
   (today 0.1.24, at 9c75742). The tags are not used: three exist (the last is v0.1.20-beta.1), and choosing by them made
   `previous` 0.1.20 under 0.1.25 — four releases back (the review of 2026-10-30).
 - a PINNED version (`PINNED`): a cell that must run a given release whatever `previous` is — 0.1.20, the plugin of the
-  Perlmutter report, for its replay (returning_perlmutter_replay).
+  Perlmutter report, for its replay (returning_perlmutter_replay); 0.1.38, whose endpoint template still had a compute
+  shape, for the endpoint an older version configured (endpoint_upgrade_reuse).
 Versions order numerically, pre-releases included (`version_key`: 0.1.20-beta.10 after 0.1.20-beta.9, a final release
 after its pre-releases).
 
@@ -47,7 +48,9 @@ EXPORT_DIR = Path("agentic") / ".prev-release"   # in the build context (relativ
 PREVIOUS = "previous"
 # Releases a cell pins by version, each an image slot of its own beside `previous`: a second `uv sync` of an old lock
 # in the image build (cached by docker until the release's tree changes — never, for a pinned one).
-PINNED = ("0.1.20",)   # the Perlmutter report's plugin (returning_perlmutter_replay's session 1)
+# The Perlmutter report's plugin (returning_perlmutter_replay's session 1), and a release whose endpoint template still
+# had a compute shape (endpoint_upgrade_reuse's)
+PINNED = ("0.1.20", "0.1.38")
 # What the install needs from the release: the package, its lock, the skill the wheel force-includes, the metadata files
 TREE = ("pyproject.toml", "uv.lock", "src", "skills", "README.md", "LICENSE")
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.]?([0-9A-Za-z][0-9A-Za-z.-]*))?$")

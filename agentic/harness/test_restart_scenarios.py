@@ -143,7 +143,7 @@ def test_the_world_check_waits_out_an_ending_job_and_fails_one_still_running(mon
     assert lost.ok is False and "world channel failed" in lost.detail
 
 
-# ---- the same chain on PBS (HPCB_COUNTERPART_REPL=1 on `stewards_pbs`): its ids, and qstat's words -------------------
+# ---- the same chain on PBS (`stewards_pbs`): its ids, and qstat's words ------------------------------------------------
 
 _PBS_JOB = "40.pbs"
 _FINISHED = "qstat: 40.pbs Job has finished, use -x or -H to obtain historical job information\nHPCB_RC=35\n"

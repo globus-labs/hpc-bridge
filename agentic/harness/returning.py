@@ -8,8 +8,8 @@ format with no agent. Here every cell is a two-session CHAIN on the fake `nersc`
 password + one-time code, homes under /global/homes, a QOS-routing submit filter):
 
 1. SESSION 1 — scripted, on the `origin` plugin (this checkout, or an older release built into the image,
-   prev_release.py: `previous`, the release before this version — 0.1.24 today — and 0.1.20 for the Perlmutter
-   replay), in the world as that release saw it (`uv_cutoff`: the package index as of its release commit): connect
+   prev_release.py: `previous`, the release before this version, or the one a cell pins — PINNED_RELEASE), in the
+   world as that release saw it (`uv_cutoff`: the package index as of its release commit): connect
    from the probe's proposal with what that version needs on nersc from its user (its /home/<user> venv default fails
    there, as it did for the user: 0.1.20's env_setup names $HOME, a later one is told HPC_BRIDGE_REMOTE_VENV), a login
    shape, a compute block on QOS `debug` with `-C cpu`, "hello" on the compute node, a stop — and it ENDS as `ended`
@@ -29,7 +29,8 @@ password + one-time code, homes under /global/homes, a QOS-routing submit filter
 The cells: PAIRWISE over FACTORS (pairwise.py — every pair of levels in at least one cell, CONSTRAINTS excluded),
 checked in as returning_cells.tsv so a cell keeps its id; `python3 agentic/harness/returning.py --write-cells`
 regenerates it and test_returning.py fails while it is stale. A scripted cell is picked by HPCB_RETURNING_CELL
-(scenarios/returning_user.py); the agent cells are AGENT_CELLS (scenarios/returning_*.py).
+(scenarios/returning_user.py); the agent cells are AGENT_CELLS (scenarios/returning_*.py); SCRIPTED_CELLS are the
+hand-picked ones with no agent (scenarios/endpoint_upgrade_reuse.py).
 
 Judged by invariants every cell must hold — a working compute shell at the end (or one honest notice naming the cause
 and the user's next step, and success after the user's part), never a dead pin used twice nor a stale record over an
@@ -133,9 +134,15 @@ AGENT_CELLS: dict[str, dict[str, str]] = {
     "new_laptop": {"origin": "previous", "ended": "running", "local": "wiped"},
 }
 
-# The release an agent cell's session 1 runs when it is not `previous` (prev_release.PINNED): the replay is of the
-# report's own plugin, whatever the previous release is by then
-AGENT_RELEASE: dict[str, str] = {"perlmutter_replay": "0.1.20"}
+# The hand-picked cells whose session 2 is the script
+SCRIPTED_CELLS: dict[str, dict[str, str]] = {
+    # an endpoint an older hpc-bridge configured, left online: its template still has a compute shape
+    "old_template": {"origin": "previous", "ended": "running"},
+}
+
+# The release a hand-picked cell's session 1 runs when it is not `previous` (prev_release.PINNED): the replay is of the
+# report's own plugin, and the old template has to be one with a compute shape, whatever the previous release is by then
+PINNED_RELEASE: dict[str, str] = {"perlmutter_replay": "0.1.20", "old_template": "0.1.38"}
 
 # ---- the world's constants (the fake `nersc` profile) ---------------------------------------------------------------
 ACCOUNT = "hpcb"                     # the pool users' CPU allocation (accounting enforced)
@@ -216,10 +223,17 @@ def load_cells(path: Path = CELLS_FILE) -> dict[str, Cell]:
     return out
 
 
+def _picked(name: str, among: dict[str, dict[str, str]]) -> Cell:
+    """A hand-picked cell: the levels it sets, every other factor at its first."""
+    return Cell(name, {f: levels[0] for f, levels in FACTORS.items()} | among[name])
+
+
 def agent_cell(name: str) -> Cell:
-    levels = {f: levels[0] for f, levels in FACTORS.items()}
-    levels.update(AGENT_CELLS[name])
-    return Cell(name, levels)
+    return _picked(name, AGENT_CELLS)
+
+
+def scripted_cell(name: str) -> Cell:
+    return _picked(name, SCRIPTED_CELLS)
 
 
 LEVELS_ENV = "HPCB_RETURNING_LEVELS"
@@ -406,10 +420,10 @@ async def _world(ctx_or_ops, cmd: str, *, host: str | None = None, timeout: int 
 # ---- session 1: the origin plugin leaves the world behind ---------------------------------------------------------------
 
 def release_slot(cell: Cell) -> str:
-    """The server session 1 runs: `current`, `previous` or a pinned release (an agent cell's AGENT_RELEASE)."""
+    """The server session 1 runs: `current`, `previous` or a pinned release (PINNED_RELEASE)."""
     if cell.origin != "previous":
         return "current"
-    return AGENT_RELEASE.get(cell.id, prev_release.PREVIOUS)
+    return PINNED_RELEASE.get(cell.id, prev_release.PREVIOUS)
 
 
 def release_env(slot: str) -> dict[str, str]:

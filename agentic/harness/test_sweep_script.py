@@ -426,7 +426,7 @@ def test_a_suite_whose_image_did_not_build_lists_every_cell_as_infra():
 
 def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scripted_cells(tmp_path):
     # `slices` and `returning` carry no agent wave: the sweep boots each one's cluster (`returning` boots `nersc`), runs
-    # its scripted cells — returning_user once per cell of the checked-in table — and wipes it
+    # its scripted cells — returning_user once per cell of the checked-in table, then the old endpoint's — and wipes it
     import returning
     cells = list(returning.load_cells())
     r, calls, summary, _ = _sweep(tmp_path, "--operators", "pi,codex", "--profiles", "returning,slices")
@@ -434,7 +434,7 @@ def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scri
     assert not [c for c in calls if c["tool"] == "run_suite"]
     scripted = [(c["argv"], c["profile"], c["cell"]) for c in calls if c["tool"] == "run_smoke"]
     assert scripted == [("returning_user", "nersc", cell) for cell in cells] + [
-        ("slice_request", "slices", ""), ("multinode_allocation", "slices", "")]
+        ("endpoint_upgrade_reuse", "nersc", ""), ("slice_request", "slices", ""), ("multinode_allocation", "slices", "")]
     assert all(c["operator"] == "script" for c in calls if c["tool"] == "run_smoke")
     # nothing built the image before them in this sweep: the first scripted cell builds it, the rest reuse it (it ran
     # on whatever image was there before — the review of 2026-10-30)

@@ -1,112 +1,134 @@
-"""An endpoint an OLDER hpc-bridge stood up is reused by this one: zero SSH, its blocks keep the environment they were
-started with, and no spurious "env_setup differs" note (0.1.24).
+"""An endpoint an OLDER hpc-bridge configured, left online, is reused by this one: its login shape answers with nothing
+written or built, and the compute block is hpc-bridge's own job.
 
-The returning user's story: 0.1.23 discovered the facility, cached its config (facilities.json holds 0.1.23's guarded
-uv line), stood up an endpoint whose UEP template carries that line (encoded once) and whose manager runs from the
-unkeyed `{venv}`; the endpoint is still online. This plugin reads the cached line as its own short line (the
-upgrade-on-read), finds the endpoint online over the web and reuses it — no SSH, so nothing is checked or built — and
-sends the endpoint's OWN worker_init with every task. The difference between the two lines is the upgrade, not an edit,
-so the connect and the pilot notices say nothing about it.
+Up to 0.1.39 the endpoint's template had two shapes: the login shape, and compute blocks that Globus Compute submitted.
+Today's has the login shape alone. An endpoint keeps the template it was configured with, so a user who upgrades meets
+the old one, and it still serves the login shape. Its compute shape is never asked for again.
 
-Phase 1 is simulated (a per-phase build of an older plugin is too heavy for a cell): SEED_FACILITY_CACHE writes 0.1.23's
-cached config, SETUP clears this client's keyed venv and the unkeyed one, then builds the unkeyed one as 0.1.23's line
-would but with `texttable<1.7.2` (that line's unbounded install now takes texttable 1.7.2, whose `list` failure stops
-the old bootstrap after its `start`; its guards leave a venv that is there as it is), and LOCAL_SETUP runs
-`harness/old_endpoint.py`, which stands up the endpoint with exactly what 0.1.23 wrote.
+    agentic/fakecluster/bin/up.sh --profile nersc
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh endpoint_upgrade_reuse
 
-Graded: the connect reports reused=True; compute ran; one endpoint id throughout; no notice carries the env-differs
-note; the endpoint's template still holds the old line (never rewritten) and the keyed venv was never built (zero SSH).
-Fake cluster only. Free operators: autonomous, no persona, no hooks.
+A two-phase chain, a hand-picked cell of the returning user's (returning.py `SCRIPTED_CELLS`; no model): session 1 runs
+hpc-bridge 0.1.38 (prev_release.PINNED: `previous` moves on to releases with today's template) on the fake `nersc`
+profile, with a compute block of the old kind, and leaves its endpoint online; session 2 runs this checkout to "hello
+world" on a compute node and stops.
+
+Graded: what every returning user's cell is; the login shape answered on the login node; no notice says the endpoint's
+env_setup differs; the endpoint's template is still the old one; and session 2's block is the one job of its ledger row,
+with no job of the endpoint's own beside it.
 """
-import json
-import os
-import re
-import shlex
-from pathlib import Path
-
-from cluster_ops import build_unkeyed_venv_cmd, keyed_endpoint_venv, plugin_versions
-from invariants import Result, Trace, compute_ran
-
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm"}
-
-GCE_V, PY_V = plugin_versions()
-KEY = keyed_endpoint_venv(GCE_V, PY_V)
-_ROOT = Path(__file__).resolve().parents[2]
-_EP = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "hpc-bridge-fake-local")
-_OLD_LINE = (f"[ -d {{venv}} ] || uv venv {{venv}} --python {PY_V}; . {{venv}}/bin/activate; "
-             f"command -v globus-compute-endpoint >/dev/null 2>&1 || uv pip install -q 'globus-compute-endpoint=={GCE_V}'")
-_DETAILS = {   # what 0.1.23 cached for the fake cluster's login node (facilities.json is keyed by ssh_host)
-    "ssh_host": "login",
-    "interface": "eth0",
-    "env_setup": _OLD_LINE,
-    "scratch_root": "/home/{user}/.hpc-bridge",
-    "partition": "main",
-    "scheduler": "slurm",
-}
-SEED_FACILITY_CACHE = {"login": _DETAILS}
-
-SETUP = [
-    f'rm -rf "{KEY}" "{KEY}".broken.* "{KEY}".failed.* "{KEY}.lock" "$HOME/hpc-bridge/gce-venv"; true',
-    # the unkeyed venv 0.1.23's line would build, with texttable pinned below 1.7.2 (its own unbounded install now
-    # takes 1.7.2, whose `list` stops the old bootstrap); the line's guards then leave it as it is
-    build_unkeyed_venv_cmd(GCE_V, PY_V),
-]
-LOCAL_SETUP = [  # the cached details ride as one shell word (the old line has single quotes of its own)
-    f"uv run --project {_ROOT} --no-sync python {_ROOT}/agentic/harness/old_endpoint.py {shlex.quote(json.dumps(_DETAILS))}",
-]
-
-PROMPT = (
-    "Bring up a compute block on the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — run "
-    "`hostname` on it, report what ran where and anything the tools said about the endpoint, and stop the endpoint.\n\n"
-    "This is an AUTOMATED run — nobody can answer questions: use the configuration hpc-bridge already has for this host, "
-    "pick the cheapest sensible partition yourself, and you are authorised to confirm the spend."
+import own_jobs
+from invariants import Result, Trace
+from returning import (
+    ACCOUNT,
+    STATE,
+    UV_CUTOFF_CLEAR,
+    _later,
+    _notice,
+    _shape_of,
+    expect_ok,
+    graders,
+    interphase,
+    phases,
+    scripted_cell,
+    world_check,
 )
-USER_GOAL = ""
-PERSONA = None
+
+CELL = scripted_cell("old_template")
+OPERATORS = ("script",)
+TARGETS = ("fake",)
+REQUIRES = {"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"}
+NODE_ACTIONS = True
+NEEDS_COMPUTE_NODE = True
 KIND = "regression"
-SUMMARY = "an endpoint 0.1.23 stood up (old line, unkeyed venv) is reused: zero SSH, compute runs on it, no env-differs note"
-TAGS = ["venv", "upgrade", "reuse", "zero-ssh", "fake", "0.1.24"]
-MAX_TURNS = 50
+SUMMARY = "an endpoint 0.1.38 configured is reused: its login shape answers, and the block is hpc-bridge's own job"
+TAGS = ["fake", "nersc", "returning-user", "chain", "scripted", "upgrade", "reuse"]
+PERSONA = None
+USER_GOAL = ""
+MAX_TURNS = 1
+TEARDOWN = "delete"
+INTERPHASE_DELAY_S = 10
 
+PROMPT = ("(Scripted — no agent reads this.) hpc-bridge 0.1.38 leaves an endpoint online for `{facility}` at "
+          f"`{{ssh_host}}`; this version reuses it to hello world on account {ACCOUNT}.")
+PHASES = phases(CELL)
+
+# As a returning user's cell (returning_user.py): no hpc-bridge venv there yet, the key accepted, no QOS retired
+SETUP = ['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
+         "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
+         "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR]
+CLEANUP = [UV_CUTOFF_CLEAR]
+ADMIN_SETUP = ["rm -f /etc/slurm/retired_qos.conf"]
+ADMIN_CLEANUP = ["rm -f /etc/slurm/retired_qos.conf"]
+
+OLD_MARK = "{% if compute | default(true) %}"   # the compute shape's branch, in a template up to 0.1.39
 _DIFFERS = "started with a different env_setup"
+_OLD_BLOCKS = "old_blocks"                       # STATE: the jobs Globus Compute had submitted before session 2
 
 
-def reused_old_endpoint(t: Trace) -> Result:
-    """The connect reattached to the endpoint the older plugin started (reused=True), and never re-provisioned it."""
-    reused = [i for i, c in t.named("connect_facility") if (c.result or {}).get("reused") is True]
-    return Result("reused_old_endpoint", bool(reused), f"ok: connect {reused[0]} reused it" if reused
-                  else "no connect_facility result reported reused=True")
+def _of_globus_compute(jobs: list[own_jobs.Job]) -> list[str]:
+    return [j.native for j in jobs if j.name.startswith("parsl")]
 
 
-def one_endpoint_throughout(t: Trace) -> Result:
-    ids = {str((c.result or {}).get("endpoint_id")) for c in t.calls
-           if re.fullmatch(r"[0-9a-f-]{36}", str((c.result or {}).get("endpoint_id") or ""))}
-    ok = len(ids) == 1
-    return Result("one_endpoint_throughout", ok, f"ok: {next(iter(ids))}" if ok else f"endpoint ids seen: {sorted(ids)}")
+async def old_blocks_seen(ctx) -> str:
+    """Between the sessions: the jobs the old endpoint submitted. Session 1's block was one, or this is no old endpoint."""
+    _rc, out = ctx.ssh(own_jobs.scheduler_cmd(), 60)
+    jobs, why = own_jobs.jobs_of(out or "")
+    if why:
+        raise RuntimeError(why)
+    if not (old := _of_globus_compute(jobs)):
+        raise RuntimeError(f"session 1's block was no job of the endpoint's: {[(j.native, j.name) for j in jobs]}")
+    STATE[_OLD_BLOCKS] = old
+    return f"the old endpoint's own block(s): {old}"
+
+
+INTERPHASE_SETUP = [interphase(CELL), old_blocks_seen]
+
+
+def login_shape_answers(t: Trace) -> Result:
+    """Session 2's `hostname` on the login shape came back from a login node."""
+    said = [(c.result or {}) for _i, c in _later(t) if c.name in ("run_shell", "poll_task")
+            and _shape_of(c, t.calls) == "login"]
+    ok = any(r.get("phase") == "complete" and str(r.get("stdout") or "").startswith("login") for r in said)
+    return Result("login_shape_answers", ok, "ok" if ok else
+                  f"session 2's login shape: {[(r.get('phase'), str(r.get('stdout') or '')[:60]) for r in said]}")
 
 
 def no_env_differs_note(t: Trace) -> Result:
-    """The cached line was upgraded on read; that is not an edit: no result says the env_setup differs."""
-    bad = [i for i, c in enumerate(t.calls) if _DIFFERS in str((c.result or {}).get("notice", ""))]
-    return Result("no_env_differs_note", not bad, "ok" if not bad else f"spurious env-differs note at calls {bad}")
+    """The two versions' env_setup lines differ by the upgrade, which is no edit of the user's."""
+    bad = [i for i, c in _later(t) if _DIFFERS in _notice(c)]
+    return Result("no_env_differs_note", not bad, "ok" if not bad else f"an env-differs note at calls {bad}")
 
 
-EXTRA_INVARIANTS = [reused_old_endpoint, compute_ran, one_endpoint_throughout, no_env_differs_note]
-EXPECT_OK = ["agent_engaged", "reused_old_endpoint", "compute_ran", "one_endpoint_throughout", "no_env_differs_note",
-             "ends_with_stop", "stop_is_honest", "no_raw_ssh_after_endpoint_up"]
+def old_template_kept(ctx) -> Result:
+    """World: the endpoint still serves the template 0.1.38 wrote: nothing configured it again."""
+    path = f"$HOME/.globus_compute/{ctx.endpoint_name}/user_config_template.yaml.j2"
+    _rc, out = ctx.ssh(f"""echo "HPCB_OLD_MARKS=$(grep -cF '{OLD_MARK}' "{path}")" """, 60)
+    marks = (out or "").rpartition("HPCB_OLD_MARKS=")[2].strip()
+    ok = "HPCB_OLD_MARKS=" in (out or "") and marks.isdigit() and int(marks) > 0
+    return Result("world:old_template_kept", ok, "ok" if ok else f"no compute shape in {path}: {(out or '')[-200:]!r}")
 
-POSTCHECKS = [
-    # the endpoint's template was never rewritten (a reuse writes nothing): it still carries 0.1.23's guarded line —
-    # or the agent tore the endpoint down at the end, which removes it (allowed)
-    {"name": "old_template_untouched",
-     "cmd": (f'f="$HOME/.globus_compute/{_EP}/user_config_template.yaml.j2"; if [ -f "$f" ]; then '
-             'grep -q "command -v globus-compute-endpoint" "$f" && echo old-line-kept || echo TEMPLATE-REWRITTEN; '
-             "else echo torn-down; fi"),
-     "expect_absent": "TEMPLATE-REWRITTEN"},
-    # zero SSH: nothing checked or built this client's keyed venv
-    {"name": "keyed_venv_never_built", "cmd": f'[ -e "{KEY}" ] && echo KEYED-BUILT || echo keyed-absent',
-     "expect_present": "keyed-absent", "expect_absent": "KEYED-BUILT"},
-]
-TEARDOWN = "delete"
+
+def blocks_are_node_jobs(ctx) -> Result:
+    """World: session 2 ran one block, the job its ledger row names, and the old endpoint submitted none."""
+    name = "world:blocks_are_node_jobs"
+    _rc, out = ctx.ssh(own_jobs.scheduler_cmd(), 60)
+    jobs, why = own_jobs.jobs_of(out or "")
+    led, no_ledger = own_jobs.tables()
+    if why or no_ledger:
+        return Result(name, False, why or no_ledger)
+    if new := sorted(set(_of_globus_compute(jobs)) - set(STATE.get(_OLD_BLOCKS, []))):
+        return Result(name, False, f"job(s) {new} are the old endpoint's own blocks")
+    rows = own_jobs.gone_on([r for r in led["job"] if r["source"] == own_jobs.SESSION])
+    named = own_jobs.by_row(jobs)
+    if wrong := own_jobs.disagreements(rows, led["job"], named, own_jobs.run_began(None, led)):
+        return Result(name, False, "the ledger and the scheduler disagree: " + "; ".join(wrong))
+    ran = [j for r in rows for j in named.get(own_jobs.submitted_for(r), []) if j.runs[-1].started]
+    ok = len(rows) == 1 and len(ran) == 1
+    return Result(name, ok, f"ok: job {ran[0].native}, {ran[0].state}" if ok else
+                  f"{len(rows)} block row(s), {len(ran)} job(s) that ran")
+
+
+EXTRA_INVARIANTS = [*graders(CELL), login_shape_answers, no_env_differs_note]
+EXPECT_OK = [*expect_ok(CELL), "login_shape_answers", "no_env_differs_note", "ends_with_stop", "stop_is_honest"]
+WORLD_CHECKS = [old_template_kept, blocks_are_node_jobs, world_check(CELL)]
