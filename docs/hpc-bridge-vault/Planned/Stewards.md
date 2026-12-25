@@ -3,6 +3,9 @@
 > [!abstract] In one line
 > Designed 2026-12-13, not built. A **steward** is the second role of the one shipped node program ([[counterpart]]): a small Academy agent that a job or block hpc-bridge writes starts beside its payload, never as a Globus Compute task. It gives hpc-bridge a first-hand channel per job: events (`started`, `heartbeat` every 30 s, `exit`, `ending`) into a mailbox on the exchange, and the actions `status()`, `checkpoint(sig)` and `end()` (a cancel of its own job only). It witnesses; the scheduler stays the record. It starts behind one flag, `HPC_BRIDGE_STEWARDS`, and "no steward" is a first-class path everywhere. **On by default for every user since 2026-12-16** (the user's decision; `HPC_BRIDGE_STEWARDS=0` turns it off): R1 and §8. The spike evidence is [[Job stewards]]; this note is what the builders follow.
 
+> [!note] 2026-12-25 (Stage 11)
+> A personal endpoint starts no compute block any more: on a personal route compute is a node job ([[counterpart_driver]]). A node job is its own steward; the placement in a parsl block described for SSH is history, as is `parsl_pool`.
+
 _Design note, 2026-12-13, against `main` at 0b53d56 and the structure the node-roles refactor (step 2, branch `refactor/node-roles`) is building: a shared core in `counterpart.py` (exchange registration, the JSON-only `RuntimeConfig`, the credential read, the start-up push, signals, `guard_listen`), a swarm role, a role per launch, and the facility-home install (venv, credential, config; today `swarm_sched.install_cmd`, `lay_down`, `_write_token`) moved to a shared module, now `node_install.py` (#350), called "the install module" below. The user's decisions of 2026-12-13 are taken as given. No product code._
 
 ## 0. The calls in brief
@@ -340,6 +343,8 @@ __hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID
 - **Swarms:** `confirm.sign_in` asks for `confirm.SCOPES` plus `exchange.exchange_scope()`. The token, 48 h with no refresh token, is kept in `swarm_confirm.exchange_token`. `swarm_sched._token_for` refuses a swarm that would outlive it, and `_write_token` writes it into the 0600 file.
 - **REPL blocks** are confirmed by the agent's `confirm_spend=True`, with no sign-in step of the user's. So stewards need another source.
 
+**2026-12-25 (Stage 11):** the consent is no longer optional on an endpoint hpc-bridge set up: a compute block or a campaign there takes its commands through the exchange, asks for the consent itself and waits, stewards on or off ([[login_gate]] `ask_compute_consent`). On a facility's own endpoint it stays optional.
+
 **Now (B, since 2026-12-17): the exchange's consent is optional — a login of its own, never part of hpc-bridge's.** The dependency-risk review called A the biggest blast radius: another group's Globus Auth client had a veto over every login (SSH-only use included), and a scope change upstream would block everyone. The maintainer chose B the same day.
 - **The login** asks the endpoint's floor alone, whatever the flag (`login.required_scopes()`): a login without the exchange's scope is complete and stored. `only_exchange_missing` and its needs-login reason are gone.
 - **The consent** is a second login on the same client id (`login.LoginFlow(exchange=True)`, `AppCtx.exchange_flow`, built by `lifespan`), in a store namespace of its own (`login._exchange_storage`: the Compute SDK's storage.db, `hpc-bridge-exchange/<the login's namespace>`). It asks `required_scopes(exchange=True)` — `openid` and the exchange's scope alone — as the login's identity (`session_required_identities`; one landed as another identity is dropped, never used: `login.exchange_identity_ok`). Its auth.globus.org token (`openid` alone) lands in its own namespace, so it never replaces the login's (which holds `manage_projects`), and it never re-issues the login's refresh tokens (review round 1 of #399; the PR's first head asked the floor too, into the login's namespace). Globus consent is all-or-nothing per login, so a decline, or no answer, stores nothing. A user who consented under A holds both: their exchange record is adopted once into the consent's namespace (`login._adopt_0136`), and nothing is asked.
@@ -367,7 +372,7 @@ __hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID
 
 ## 9. Stopping
 
-**`pool.StewardChannel`** sits behind `pool.StopChannel`, beside `LoginShapeChannel` (now [[mep_pool]] `end` and `listing`; the login shape's are [[parsl_pool]]'s):
+**`pool.StewardChannel`** sits behind `pool.StopChannel`, beside `LoginShapeChannel` (now [[mep_pool]] `end` and `listing`; the login shape's were `parsl_pool`'s):
 - **`end(app, camp)`:**
   - **Drain first**: nothing of the campaign holds a slot (`Ledger.campaign_holding`), and the last send and the abort are at least `pool.SEND_GRACE_S` old. Otherwise it answers "not drained" and sends nothing, because a queued or in-flight task makes a replacement block within 22–67 s (A4, A9).
   - Then `end()` goes to every steward of the campaign's mailbox whose evidence is `running`: concurrently, each call bounded.

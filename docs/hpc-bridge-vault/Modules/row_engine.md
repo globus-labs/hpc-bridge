@@ -1,7 +1,7 @@
 # row_engine.py
 
 > [!abstract] Role
-> One row of a batch as one task: its template, the wrapper the row runs on its worker, the one result line that wrapper prints, and the reads of results by REST. Shared by batches and campaign pools ([[work_queue]]; a campaign's chunk runs each row's own wrapper; [[pool_tasks]] sends and reads it). Design: [[Batch and swarm execution]] §4, §5.
+> One row of a batch as one task: its template, the wrapper the row runs on its worker, the one result line that wrapper prints, and the reads of results by REST. Shared by batches and campaign pools ([[work_queue]]; a campaign's chunk runs each row's own wrapper; [[session_block]] and [[mep_pool]] send and read it). Design: [[Batch and swarm execution]] §4, §5.
 
 ## What it does
 
@@ -25,4 +25,4 @@
 > Live on Anvil (Slurm 23.11, 2026-11-05; F3). The row's env lets srun run: `SLURM_OVERLAP=1` shares the pool's step; `SLURM_CPUS_PER_TASK` / `SRUN_CPUS_PER_TASK` = the row's cores; `SLURM_TRES_PER_TASK`'s `cpu=` part is made the row's cores (the rest kept; only where the job set it — Slurm before 23.11 sets none, and none is made up), since srun 23.11+ dies when it disagrees with SLURM_CPUS_PER_TASK; and the worker launcher step's `SLURM_CPU_BIND*` (a mask_cpu of the block's CPUs) is unset, since a step bound by it is "outside of job step allocation". The step then runs — but Slurm picks its CPUs: every step landed on the job's first CPUs (29,30 there) whatever the row's own slot, so a row's step may share another row's CPUs. Keeping a step on the row's slot would take a step over all the job's CPUs on the node (`--overlap -c <all>`) with its task pinned to the row's CPUs — srun's own options rewritten (a wrapper function or a PATH shim: only a bash caller or a PATH lookup sees it, `-n` > 1 cannot ask all CPUs per task, a user's own `-c`/`--cpu-bind` wins), or `SLURM_CPUS_PER_TASK` set to all the CPUs, which breaks the row's own thread sizing — none robust, so not done. The step's tasks run under slurmstepd, outside the row's process tree, group and token: the memory watch misses them too. Each result says whether the row ran srun steps (`srun_steps`, the watcher seeing an `srun` of the row's own; a step shorter than a look can go unseen), and status names those rows.
 
 ## See also
-[[work_queue]] · [[session_block]] · [[pool_tasks]] · [[sizing]] · [[envs]] · [[session_shell]] · [[runner]] · [[Batch and swarm execution]]
+[[work_queue]] · [[session_block]] · [[mep_pool]] · [[sizing]] · [[envs]] · [[session_shell]] · [[runner]] · [[Batch and swarm execution]]
