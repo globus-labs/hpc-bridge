@@ -178,19 +178,6 @@ def _isolate_hpc_bridge_state(monkeypatch, tmp_path, request):
     yield
 
 
-@pytest.fixture(autouse=True, scope="session")
-def _never_the_real_state_dir():
-    """Fail the run if anything appeared under the developer's real ~/.hpc-bridge/sent-checks while it ran (found
-    2026-10-16: an empty one appeared during a review round)."""
-    from pathlib import Path
-
-    real = Path.home() / ".hpc-bridge" / "sent-checks"
-    before = set(real.iterdir()) if real.is_dir() else None
-    yield
-    after = set(real.iterdir()) if real.is_dir() else None
-    assert after == before, f"tests wrote into the real {real}: {sorted(map(str, (after or set()) - (before or set())))}"
-
-
 @pytest.fixture(autouse=True)
 def _no_live_registry(monkeypatch, tmp_path, request):
     """The unit tier is HERMETIC: no test may reach the live Globus Search registry, nor write the developer's

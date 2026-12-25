@@ -208,37 +208,30 @@ def _lost_note(app: AppCtx, *, op: str) -> str:
             "only queued counts as a task of ours still queued there. ")
 
 
-def _ending_now(app: AppCtx, rt: ShapeRuntime | None) -> str:
+def _ending_now(rt: ShapeRuntime | None) -> str:
     """What ending the compute block now would do to the work on it, for the refusal to end it."""
     if rt is not None and rt.block.driver is not None:
         return "Ending the block's job now would end that work part of the way"
-    return ("Releasing the block now would not end that work"
-            + ("" if facility_caps(app).facility_endpoint else " — the endpoint would relaunch a block to run it"))
+    return "Letting the block go now would not end that work"
 
 
 def _busy_block_refusal(app: AppCtx, eid: str, *, op: Literal["stop", "detach"] = "stop") -> EndpointStatus | None:
     """`stop_endpoint` (either kind) and a facility-MEP detach REFUSE while our work holds the compute block
-    (`_block_work`). On an SSH endpoint releasing the block does not end that work — the endpoint relaunches a block for
-    it (fake-cluster chaos `stop_while_running`, 2026-09-05); on a MEP nothing here can end it. Either way, dropping the
-    shape would lose the result and leave the block billing behind a 'down'/'draining'. A block that is one job of
-    hpc-bridge's own ends with everything on it, so there the work is what would be lost. Callers hold app.lock, so a
-    dispatch holding it (provisioning, its canary) has been counted before the look. None = nothing holds the block."""
+    (`_block_work`). Behind Globus Compute nothing here can end that work: dropping the shape would lose its result and
+    leave the block billing behind a 'draining'. A block that is one job of hpc-bridge's own ends with everything on it,
+    so there the work is what would be lost. Callers hold app.lock, so a dispatch holding it (provisioning, its canary)
+    has been counted before the look. None = nothing holds the block."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     state, job = block_now(rt)
     if (held := live_work.in_flight_note(app)) is not None:
         return EndpointStatus(
             status="up", block_state=state, endpoint_id=eid, block_job_id=job, spend_stopped=False,
-            notice=f"can't {op} yet: {held}. {_ending_now(app, rt)}.")
+            notice=f"can't {op} yet: {held}. {_ending_now(rt)}.")
     work = _block_work(app, then="stop_endpoint" if op == "stop" else "teardown_endpoint")
     if work is None:
         return None
     what, action = work
-    if facility_caps(app).facility_endpoint:
-        why = ""
-    elif rt is not None and rt.block.driver is not None:
-        why = f". {_ending_now(app, rt)}"
-    else:
-        why = f". {_ending_now(app, rt)} and spend would continue after a false 'down'"
+    why = f". {_ending_now(rt)}" if rt is not None and rt.block.driver is not None else ""
     return EndpointStatus(  # "cold" when the shape holding the work was already released under it
         status="up", block_state=state, endpoint_id=eid, block_job_id=job,
         spend_stopped=False,  # refused: the block runs on with our work on it
