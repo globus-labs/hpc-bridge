@@ -121,9 +121,9 @@ def test_a_slurm_facility_is_pointed_at_the_gpus_argument_not_select_options(opt
 def test_a_cached_error_file_line_names_its_own_reason():
     d, dropped = binding._accepted_details(FacilityDetails(**_SLURM, scheduler_options="#SBATCH -e /scratch/x.err"))
     assert d.scheduler_options is None and len(dropped) == 1
-    assert "it sets the pilot's error file: hpc-bridge reads why a pilot died from its own error file" in dropped[0]
+    assert "it sets the job's error file: a job's errors go into its one output file" in dropped[0]
     d, dropped = binding._accepted_details(FacilityDetails(**_SLURM, scheduler_options="#SBATCH -o /scratch/x.out"))
-    assert "it sets the pilot's output file: hpc-bridge finds and cancels its pilots by their own output file" in dropped[0]
+    assert "it sets the job's output file: hpc-bridge gives sbatch the output file of each job it submits" in dropped[0]
 
 
 # --- 7-9. nits ----------------------------------------------------------------------------------------------------------

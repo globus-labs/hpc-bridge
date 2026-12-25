@@ -481,11 +481,6 @@ SYNC_WAIT_S = _env_float("HPC_BRIDGE_SYNC_WAIT_S", 120.0)
 # 124). See _task_ceiling_s.
 TASK_CEILING_MARGIN_S = 20.0
 
-# A just-submitted pilot takes a beat to appear in squeue/qstat, so "no pilot" during the first ~45s
-# of a block's cold-start is NORMAL, not a rejection. Only past this grace do we surface the rejection
-# hint — else every healthy warm-up cries wolf (caught live on globus1, [#32]).
-PROVISION_GRACE_S = 45.0
-
 
 def _parse_hhmmss(s: str | None) -> int:
     """HH:MM:SS (also H:MM:SS / MM:SS / SS) -> seconds. Deterministic and total: returns 0 on anything

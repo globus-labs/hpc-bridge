@@ -453,7 +453,7 @@ def _select_words(line: str, scheduler: str | None) -> str:
 
 
 def _terms_refusal(line: str, was: str | None, scheduler: str | None = None) -> str:
-    """Why a written scheduler_options line that sets one of the block's terms (or hpc-bridge's own hold on its pilot)
+    """Why a written scheduler_options line that sets one of the block's terms (or a file of the job's)
     is refused, and where it goes instead (`scheduler`: the facility's, for where a select's resources go). Each echoed
     line is cut to 120 characters."""
     kind = scheduler_terms_kind(line) or "account"
@@ -470,14 +470,13 @@ def _terms_refusal(line: str, was: str | None, scheduler: str | None = None) -> 
         return (head + "): parsl writes the block's own select=<nodes>:ncpus=… before scheduler_options, and a second "
                 f"select would replace it — {_select_words(line, scheduler)}")
     if kind == "output":
-        return (head + "; #SBATCH -o/--output): take it out — parsl writes the pilot's output in its user endpoint's "
-                "directory, the path squeue's StdOut shows and hpc-bridge finds and cancels the pilot by: with "
-                "another, stop_endpoint could not cancel the pilot, and the probe would read it as missing")
+        return (head + "; #SBATCH -o/--output): take it out — hpc-bridge gives sbatch the output file of each job it "
+                "submits (slurm-<job id>.out, in the job's own directory), and what sbatch is given stands over a "
+                "directive in the script: nothing would be written at this path")
     if kind == "error":
-        return (head + "; #SBATCH -e/--error): take it out — parsl writes the pilot's error file beside its script in "
-                "its user endpoint's directory, where hpc-bridge reads why a pilot that died exited (its own "
-                "`hpc-bridge: …` line): with another, such a pilot is reported without that reason. (hpc-bridge has "
-                "no setting that moves that directory.)")
+        return (head + "; #SBATCH -e/--error): take it out — a job's errors go into its one output file "
+                "(slurm-<job id>.out, in the job's own directory), where a job that failed says why: with an error "
+                "file of its own, that file would not have them")
     if kind == "array":
         return (head + "; #SBATCH -a/--array, #PBS -J): take it out — an array starts several blocks behind one spend "
                 "question")
@@ -498,7 +497,7 @@ def _directive_details(details: FacilityDetails) -> tuple[FacilityDetails, list[
     blank lines dropped), and each rewrite made as (given, written) for the connect to report. Idempotent: written
     details give no rewrite. A line that is not this scheduler's directive or a plain comment is refused
     (`SchedulerOptionsError`), as is one that sets one of the block's terms — the account, the partition/queue, the
-    walltime, the node count (a select of its own: its resources go in `select_options`), the pilot's files, an array
+    walltime, the node count (a select of its own: its resources go in `select_options`), the job's files, an array
     — read AFTER the prefix, so "-A x" is the directive it becomes (`TermsDirectiveError`). `select_options` (PBS) must
     be chunk resources only (`select_options_problem`)."""
     if details.select_options is not None:
@@ -563,9 +562,9 @@ def _accepted_details(details: FacilityDetails) -> tuple[FacilityDetails, list[s
             elif kind == "size":
                 where = "ask for the size with ensure_endpoint_up(cores=, memory_gb=, gpus=, whole_node=)"
             elif kind == "output":
-                where = "hpc-bridge finds and cancels its pilots by their own output file"
+                where = "hpc-bridge gives sbatch the output file of each job it submits"
             elif kind == "error":
-                where = "hpc-bridge reads why a pilot died from its own error file"
+                where = "a job's errors go into its one output file"
             else:
                 where = "it would start several blocks"
             dropped.append(f"{line[:120]!r} (it sets {TERMS_WORDS[kind]}: {where})")
