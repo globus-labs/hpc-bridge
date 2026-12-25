@@ -148,6 +148,10 @@ class BlockDriver(Protocol):
     def cancel(self, fut: Any) -> None:
         """End the command of `fut` on the node. The block, and every other command on it, stays."""
 
+    @property
+    def releasing(self) -> bool:
+        """The block is being ended (`counterpart_driver.release`): its job's cancel goes, or has gone."""
+
     def let_go(self) -> None:
         """The session is done with this block: no job is submitted for it from here on, and the reservation of one
         never submitted is given back. A job that was submitted is left as it is."""

@@ -958,6 +958,43 @@ async def test_a_block_that_comes_up_while_a_stops_own_release_is_out_is_not_cov
     assert (st.status, st.spend_stopped, world.sched.job(second)["state"]) == ("down", True, "CANCELLED"), st
 
 
+@pytest.mark.parametrize("yes", [True, False])
+async def test_a_block_whose_cancel_has_gone_is_never_said_to_be_up(yes, world, monkeypatch):  # noqa: F811
+    """A stop has cancelled the block's job and has not answered yet; the session still holds the block. A call for the
+    same block starts nothing and is not told `up`: it is to be made again once the stop has answered, and the same yes
+    then starts the next block."""
+    app = world.app
+    first = (await _block(app)).block_job_id
+    released, go = _held_release(monkeypatch)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(released.wait(), 20)
+    assert app.shapes["compute"].spend_confirmed and world.sched.job(first)["state"] == "CANCELLED"
+    out = await asyncio.wait_for(_block(app, yes=yes, up=False), 20)
+    assert (out.status, out.reason, out.block_job_id) == ("busy", "call_in_flight", None), out
+    assert len(_rows(app)) == app.blocks_asked == 1, _rows(app)
+    go.set()
+    st = await asyncio.wait_for(stop, 25)
+    assert (st.status, st.spend_stopped) == ("down", True), st
+    up = await asyncio.wait_for(_block(app), 20)
+    assert up.status == "up" and up.block_job_id not in (None, first), up
+
+
+async def test_a_wait_ends_when_a_stop_cancels_the_block_it_waits_for(world, monkeypatch):  # noqa: F811
+    """The block's job is queued and one call waits for it to come up. A stop that has cancelled the job, and has not
+    answered yet, ends that wait: it is told to stop waiting, not that the block is still coming up."""
+    app = world.app
+    asked = await _block(app, up=False)
+    released, go = _held_release(monkeypatch)
+    waits = asyncio.create_task(bring_up._wait_for_block(app, "compute", asked, started=time.monotonic(), wait_s=15))
+    await asyncio.sleep(0.05)
+    stop = asyncio.create_task(server._stop_endpoint(app, jobs="cancel"))
+    await asyncio.wait_for(released.wait(), 20)
+    out = await asyncio.wait_for(waits, 5)
+    assert not stop.done() and "Stopped waiting" in out.notice, out
+    go.set()
+    assert (await asyncio.wait_for(stop, 25)).status == "down"
+
+
 async def test_a_newer_block_whose_submit_had_no_answer_keeps_a_stop_from_down(world, monkeypatch):  # noqa: F811
     """A stop is in its last read; a yes submits its block's job, and the answer is lost. A second stop finds no job of
     that name listed, but one may still come, so it answers `draining`. So does the first."""

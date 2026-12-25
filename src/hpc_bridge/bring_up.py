@@ -424,6 +424,20 @@ def _beside_a_teardown(app: AppCtx, shape: str) -> EndpointStatus | None:
                 "now with nothing to release it. Make the same call again once it has ended.")))
 
 
+def _beside_a_stop(app: AppCtx, shape: str, rt: ShapeRuntime) -> EndpointStatus | None:
+    """The answer about a block of hpc-bridge's own (`Block.driver`) while a stop or a teardown ends it: `busy`. The
+    session holds the block until the scheduler lists its job no more, and its node may have answered a moment ago, but
+    it is not up. A call that names other terms has its next block by now, which the stop does not end. Callers hold
+    app.lock."""
+    if rt.block.driver is None or not rt.block.driver.releasing:
+        return None
+    return calls._set_nothing(EndpointStatus(
+        status="busy", reason=sched_channel.CALL_IN_FLIGHT, block_state=calls._standing_block(app, shape),
+        endpoint_id=app.state.endpoint_id,
+        notice=("Nothing was started: a stop or a teardown is ending this block, and has not answered yet. Make the "
+                "same call again once it has.")))
+
+
 async def _ensure_up_pass(
     app: AppCtx, shape: str, *, partition: str | None, confirm_spend: bool, account: str | None, cores: int | None,
     memory_gb: float | None, gpus: int | None, nodes: int | None, whole_node: bool | None, recheck: bool,
@@ -519,6 +533,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
         applied = _apply_terms(app, shape, rt, asked, confirm_spend=confirm_spend)
         if isinstance(applied, EndpointStatus):
             return applied
+        if (wait := _beside_a_stop(app, shape, rt)) is not None:
+            return wait
         placed = stewards.PREPARED.set(prep)   # warmth._fresh_block takes it if it starts a new block
         driving = warmth.DRIVERS.set(drivers)
         try:

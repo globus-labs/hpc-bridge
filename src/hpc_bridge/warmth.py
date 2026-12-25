@@ -471,10 +471,11 @@ class Watch:
     check: Any
 
     def holds(self, app: AppCtx, shape: str) -> bool:
-        """The same endpoint, runtime and runner as when the wait began, the runner not marked for a rebuild."""
+        """The same endpoint, runtime and runner as when the wait began, the runner not marked for a rebuild, and the
+        block not being ended by a stop."""
         rt = app.shapes.get(shape)
         return (app.state.endpoint_id == self.eid and rt is self.rt and rt.runner is self.runner
-                and not rt.runner_stale)
+                and not rt.runner_stale and not (rt.block.driver is not None and rt.block.driver.releasing))
 
 
 WATCH: contextvars.ContextVar[Watch | None] = contextvars.ContextVar("hpcb_watch", default=None)
