@@ -535,6 +535,8 @@ async def _ensure_up_steps(app: AppCtx, shape: str, asked: _Asked, reserved: Any
             raise   # what a wait watched is gone (`_wait_for_block` says so), or the yes is (`_ensure_endpoint_up`)
         except Exception as exc:  # noqa: BLE001 - provisioning unavailable (e.g. non-Linux host)
             # _provision stopped the clock: a down leaves none running
+            if governance.ended_unsent(app, rt):   # a stop came meanwhile: the yes is not there to be tried again
+                governance.withdraw_unasked(app, shape, "a stop ended it before its job was submitted")
             return _down_status(app.state.endpoint_id, applied,
                                 _answer_notice(app, rt, applied, _hpc_bridge_error(exc)))
         finally:

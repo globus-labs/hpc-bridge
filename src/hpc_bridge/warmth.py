@@ -1361,6 +1361,12 @@ async def _provision(
             # a block an EARLIER server left bills on this endpoint, this yes would not reuse it, and no spend question
             # of this process named it: ask first — a second block is never started unasked (hpc_bridge.earlier)
             return "needs_confirmation"
+    # a yes whose bring-up failed before its job was submitted: ensure_endpoint_up asks for that block again, and a
+    # command, which submits none, says that it is not up
+    again = (_billable(rt) and rt.spend_confirmed and serves(app) and rt.block.driver is None
+             and rt.block.reservation is not None and never_asked(rt))
+    if again and DRIVERS.get() is None:
+        return "needs_confirmation"
     # Every answer above only states terms: nothing reached Globus and nothing started, so none needs a login (the
     # price comes first). Below, the call reaches the Globus Compute service — a status read, a bootstrap's reuse
     # check, a check — and records a yes: a login must be stored first, or the SDK runs its own login on stdin.
@@ -1383,7 +1389,7 @@ async def _provision(
         if app.state.endpoint_id is not None:  # the block here is this one from now on: a re-bind reads it there
             app.ssh_left.pop(app.state.endpoint_id, None)
     else:
-        new_request = False
+        new_request = again
     # what the block holds as the user saw it (the spend question's terms, or this call's own), else as it reads now:
     # read again once the endpoint's template is known (below)
     asked_size = rt.question_size or size_key(app, rt.user_endpoint_config) if new_request else None

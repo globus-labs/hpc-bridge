@@ -501,6 +501,24 @@ async def _failed_bring_up(app, monkeypatch, *, rows: bool = True) -> None:
     assert not rows or [r["state"] for r in _rows(app)] == ["reserved"]
 
 
+@pytest.mark.parametrize("by", ["ensure_endpoint_up", "run_shell"])
+async def test_a_bring_up_that_failed_is_tried_again_on_the_same_yes(world, monkeypatch, by):  # noqa: F811
+    """Its endpoint comes up at the next call, which submits the block's job on the yes the user gave."""
+    app = world.app
+    await _failed_bring_up(app, monkeypatch)
+
+    async def bootstrap(*_a, **_k):
+        return EndpointHandle(endpoint_id="fake-eid", name="fake", reused=False)
+
+    monkeypatch.setattr(app.facility, "bootstrap", bootstrap, raising=False)
+    if by == "run_shell":   # (a command submits no block: it says that there is none, and the yes stands)
+        ran = await server._run_shell(app, "true")
+        assert ran.phase == "needs_confirmation" and node_block.submitted(world) == [], ran
+    assert (await _block(app)).status == "up"
+    assert [r["state"] for r in _rows(app)] == ["queued"], _rows(app)
+    assert len(node_block.submitted(world)) == 1 and app.shapes["compute"].spend_confirmed
+
+
 async def test_a_bring_up_that_failed_holds_nothing_once_other_terms_are_chosen(world, monkeypatch):  # noqa: F811
     """Nothing was sent, so the same yes can be tried again, its hold kept — but it is no block for the ceiling to count
     beside the one the user chose in its place."""
@@ -584,8 +602,9 @@ async def test_a_stop_that_ends_something_else_ends_an_unused_yes_too(kind, how,
 
 
 @pytest.mark.parametrize("how", ["stop", "teardown"])
-async def test_a_stop_beside_a_first_bring_up_is_never_down(world, monkeypatch, how):  # noqa: F811
-    """No endpoint is up yet, but the block the user confirmed is on its way: `down` would say nothing can bill."""
+async def test_a_stop_beside_a_first_bring_up_ends_that_yes_and_says_so(world, monkeypatch, how):  # noqa: F811
+    """No endpoint is up yet, and the block the user confirmed is on its way: the stop closed its budget, so its job is
+    never submitted. (The stop had said that it leaves that block as it is.)"""
     app, started, go = world.app, asyncio.Event(), asyncio.Event()
     app.state.endpoint_id = None
 
@@ -607,8 +626,13 @@ async def test_a_stop_beside_a_first_bring_up_is_never_down(world, monkeypatch, 
     if how == "teardown":
         assert out.status == "down" and not app.shapes["compute"].spend_confirmed, out
         return
-    assert (out.status, out.spend_stopped) == ("draining", False), out
-    assert (await server._stop_endpoint(app)).status == "down" and not app.shapes["compute"].spend_confirmed
+    assert (out.status, out.block_state, out.block_job_id) == ("down", "cold", None), out
+    assert "ended that yes as well" in out.notice and "leaves that block" not in out.notice, out.notice
+    assert not app.shapes["compute"].spend_confirmed and [r["state"] for r in _rows(app)] == ["refused"], _rows(app)
+    app.state.endpoint_id = "fake-eid"   # (stood up since)
+    assert (await server._run_shell(app, "true")).phase == "needs_confirmation"
+    assert node_block.submitted(world) == []
+    assert (await _block(app)).status == "up"
 
 
 @pytest.mark.parametrize("how", ["stop", "teardown"])
@@ -676,6 +700,8 @@ async def test_no_block_is_up_after_a_stop_that_answered_down(world, monkeypatch
     ended, out = await asyncio.wait_for(end, 20), await asyncio.wait_for(yes, 20)
     up = "compute" in app.shapes and app.shapes["compute"].spend_confirmed
     assert ended.status == ("draining" if up else "down"), (ended, out)
+    if ended.status == "down" and ended.notice:
+        assert "leaves that block as it is" not in ended.notice, ended.notice
     if at in ("warm_template_reads", "_require_login"):
         assert out.status == "needs_confirmation" and [r["state"] for r in _rows(app)] == ["refused"], (out, _rows(app))
 

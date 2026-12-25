@@ -63,6 +63,7 @@ from .notices.stop import (
     _ledger_unread_notice,
     _newer_block_notice,
     _no_cancel_notice,
+    _yes_ended_notice,
 )
 from .sched_adapter import adapter_for
 from .warmth import (
@@ -574,10 +575,13 @@ def _beside_a_newer_block(app: AppCtx, st: EndpointStatus, stops: int, asked: in
         return st   # nothing was let go of: it speaks of the block as it stands
     rt = app.shapes.get(DEFAULT_SHAPE)
     newer = rt is not None and rt.spend_confirmed
-    under_way = newer or app.compute_stops in app.block_yeses
-    if not under_way and (st.status != "down" or all(n <= asked for n in app.blocks_open)):
+    ended = rt.block.number if rt is not None and newer and governance.ended_unsent(app, rt) else None
+    under_way = (newer and ended is None) or app.compute_stops in app.block_yeses
+    if ended is not None:
+        st.notice = f"{st.notice or ''} {_yes_ended_notice(op)}".strip()
+    if not under_way and (st.status != "down" or all(n <= asked or n == ended for n in app.blocks_open)):
         return st
-    job = calls._standing_job(rt) if newer else None
+    job = calls._standing_job(rt) if newer and ended is None else None
     if st.block_state == "cold" and st.block_job_id is None:   # else they are of the block this call left running
         st.block_state, st.block_job_id = calls._standing_block(app, DEFAULT_SHAPE), job
     st.status, st.spend_stopped = "draining", False

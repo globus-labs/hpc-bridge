@@ -42,7 +42,7 @@ from typing import Any, Literal
 from . import config, earlier, ledger_session, meter, resources, sched_channel, shapes
 from . import envs as env_mod
 from .agents import yes_covers
-from .context import AppCtx, facility_caps, facility_key, facility_meta, scheduler_of, serves
+from .context import AppCtx, ShapeRuntime, facility_caps, facility_key, facility_meta, scheduler_of, serves
 from .ledger import (
     ENVELOPE_ADMITTING,
     JOB_LIVE,
@@ -2801,3 +2801,21 @@ def close_admission(app: AppCtx, *, newer: str | None = None) -> None:
         raise   # never a skipped close: a stop that did not close admission is not done, and says so (PR #416 R1)
     except LedgerError:
         pass
+
+
+def ended_unsent(app: AppCtx, rt: ShapeRuntime) -> bool:
+    """Did a stop end the yes to this block before its job was submitted? The block's budget admits nothing more then,
+    and the submit, which asks the ledger the same (`Ledger.move_job`, `while_admitting`), is refused. Asked only of a
+    node job: a closed budget does not hold back a block behind Globus Compute. False where the ledger cannot say."""
+    rid = rt.block.reservation
+    if rid is None or not serves(app):
+        return False
+    try:
+        led = _ledger(app)
+        j = led.job(rid)
+        if j is None or j.get("state") != "reserved" or j.get("script_path"):   # (its script on it: the submit went)
+            return False
+        e = led.envelope(str(j["envelope_id"]))
+    except (LedgerError, sqlite3.Error):
+        return False
+    return e is not None and e["state"] not in ENVELOPE_ADMITTING

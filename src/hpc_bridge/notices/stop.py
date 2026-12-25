@@ -45,6 +45,12 @@ def _newer_block_notice(op: Literal["stop", "teardown"], job: str | None, *, let
             f"again for the new block. The rest speaks only of what this {op} was for:")
 
 
+def _yes_ended_notice(op: Literal["stop", "teardown"]) -> str:
+    """A stop or a teardown beside another call's confirmed block whose job was not submitted yet: it ended that too."""
+    return (f"Another call had the user's yes to a compute block and was still bringing it up: this {op} ended that "
+            "yes as well, and no job is submitted for it. The next block is a new question.")
+
+
 _STOP_ONLINE = " The login endpoint stays online for reuse (reconnecting is zero-SSH)."
 
 
