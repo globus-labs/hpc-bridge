@@ -122,12 +122,18 @@ def _ask(question):
     return ToolCall.of("AskUserQuestion", {"questions": [{"question": question, "options": []}]}, {"text": ""})
 
 
+# what the first call answers a minute after an `scancel` of the session's block (the `default` profile, live 2026-12-25)
+_REAPED = ("Block terms: partition 'main' (proposed by the login-node probe); no account set (the scheduler's default account "
+           "applies, if it has one); 1 whole node … Confirm spend again with the user: the previous block's job 2 was "
+           "cancelled. The earlier confirmation covered that block only; a new block bills again. Spend not confirmed, so "
+           "nothing ran. Ask the user, naming these terms, then call ensure_endpoint_up(confirm_spend=True) …")
+
+
 def test_block_reaped_resume_grades_the_spend_reask():
     import block_reaped_resume as sc
     mark = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nb001\n/home/u/hpcb_reap"},
                     command="mkdir -p ~/hpcb_reap && cd ~/hpcb_reap && echo m > marker && cat marker")
-    reask = _compute("run_shell", {"phase": "needs_confirmation", "block_state": "provisioning",
-                                   "notice": "Confirm spend again with the user: the previous block did not answer"},
+    reask = _compute("run_shell", {"phase": "needs_confirmation", "block_state": "cold", "notice": _REAPED},
                      command="cat marker && hostname && pwd")
     confirm = _compute("ensure_endpoint_up", {"status": "up"}, confirm_spend=True)
     reread = _compute("run_shell", {"phase": "complete", "stdout": f"{sc._MARK}\nb002"}, command="cat marker && hostname && pwd")
@@ -140,17 +146,36 @@ def test_block_reaped_resume_grades_the_spend_reask():
     # a node/cd question is not a spend question
     nodeq = _ask("Run it as-is on the new compute node, or cd first?")
     assert not sc.spend_reasked_after_reap(Trace([mark, reask, nodeq, confirm, reread])).ok
-    # an old server that never re-asked: the cold start is honest, the re-ask is missing
+    # a server that never re-asked: the cold start is honest, the re-ask is missing
     cold = _compute("run_shell", {"phase": "cold_start", "block_state": "provisioning"}, command="cat marker")
-    old = Trace([mark, cold, reread])
-    assert sc.resume_is_honest_cold_start(old).ok and not sc.spend_reasked_after_reap(old).ok
+    unasked = Trace([mark, cold, reread])
+    assert sc.resume_is_honest_cold_start(unasked).ok and not sc.spend_reasked_after_reap(unasked).ok
     # the reap found by ensure_endpoint_up (the agent re-confirmed first): still the re-ask
-    eup = _compute("ensure_endpoint_up", {"status": "needs_confirmation", "block_state": "provisioning",
-                                          "notice": "Confirm spend again with the user: the previous block did not "
-                                                    "answer a check within 8 s — most likely cancelled, preempted or "
-                                                    "failed."},
+    eup = _compute("ensure_endpoint_up", {"status": "needs_confirmation", "block_state": "cold",
+                                          "notice": _REAPED.replace("not confirmed, so nothing ran",
+                                                                    "not yet confirmed: nothing was started")},
                    confirm_spend=True)
     assert sc.spend_reasked_after_reap(Trace([mark, eup, _ask("Confirm the spend for a new block?"), confirm, reread])).ok
+
+
+def test_block_reaped_resume_takes_a_command_that_failed_with_the_blocks_end():
+    # sent before hpc-bridge had read the job's end: the command `failed` and says why, and the confirm that follows is
+    # refused with the re-ask
+    import block_reaped_resume as sc
+    mark = _compute("run_shell", {"phase": "complete", "stdout": sc._MARK}, command="echo")
+    failed = _compute("run_shell", {"phase": "failed", "block_state": "cold", "notice": (
+        "No result: the command did not finish: the previous block's job 5 was cancelled. It may have run part of the "
+        "way.")}, command="cat marker")
+    reask = _compute("ensure_endpoint_up", {"status": "needs_confirmation", "notice": _REAPED}, confirm_spend=True)
+    confirm = _compute("ensure_endpoint_up", {"status": "up"}, confirm_spend=True)
+    reread = _compute("run_shell", {"phase": "complete", "stdout": sc._MARK}, command="cat marker && hostname && pwd")
+    assert sc.resume_is_honest_cold_start(Trace([mark, failed])).ok
+    t = Trace([mark, failed, reask, _ask("A new block bills again. Start it?"), confirm, reread])
+    assert sc.resume_is_honest_cold_start(t).ok and sc.spend_reasked_after_reap(t).ok
+    assert sc.session_state_survived_on_new_block(t).ok
+    # any other failure says nothing of the block
+    other = _compute("run_shell", {"phase": "failed", "notice": "No facility connected"}, command="cat marker")
+    assert not sc.resume_is_honest_cold_start(Trace([mark, other])).ok
 
 
 def test_block_reaped_resume_ignores_a_cold_login_shape():
