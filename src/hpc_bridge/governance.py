@@ -2423,14 +2423,18 @@ def budget_words(app: AppCtx, uec: dict[str, Any], agent_id: str) -> tuple[Envel
         words = f" The user's yes opens this session's budget here at {worst}, this block's worst case."
     else:
         info = envelope_info(app, e)
+        until = _block_deadline(b.wall)
         if is_block_budget(e):   # as `_reserve_block` leaves it
-            info.deadline = iso_utc(max(float(e["deadline"]), _block_deadline(b.wall))) or ""
+            info.deadline = iso_utc(max(float(e["deadline"]), until)) or ""
         if b.raises:
             words = (f" The user's yes adds up to {worst} to this session's budget here, now {b.said(float(e['cap']))} "
                      f"({b.said(info.spent)} of it spent).")
         else:
             words = (f" It counts in this session's budget here, which has room for it: up to {worst} of the "
                      f"{fig_down(info.remaining * b.own[1])} {b.own[0]} left.")
+        if not is_block_budget(e) and until > float(e["deadline"]):
+            words += (f" The block may run past that budget's deadline, which stays as it is: its own is "
+                      f"{iso_utc(until)}.")
     accounts = envelope_accounts(e) if e is not None else [account or ""]   # all the yes is held to
     except_id = str(e["id"]) if e is not None else None
     if _over_ceiling(app, accounts, b.price.unit, b.held + b.price.worst, except_id=except_id) is not None:

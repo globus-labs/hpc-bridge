@@ -91,7 +91,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **Every compute block is in the session's budget** (consolidation Stage 8, PR 1d: step 4 of vault `Planned/One spend
   system.md`; the user's D1–D4). A block's `confirm_spend=True` opens the session's envelope on that facility and
   account at that block's worst case, when none is open; a later block that does not fit adds its own worst case to it.
-  The spend question says which, before the yes ("opens this session's budget here at X", "adds up to X …"), and
+  The spend question says which, before the yes ("opens this session's budget here at X", "adds up to X …"), and that a
+  budget of jobs or campaigns keeps its deadline where the block may run past it.
   `EndpointStatus.envelope` carries the budget: the one the yes would open (`proposed`), then as it stands. The same on
   an SSH endpoint and on a facility endpoint, with `HPC_BRIDGE_REACH` on or off. Consent stays per block. What a block's
   yes opens admits blocks alone: a job or a campaign still asks for its own, and a campaign still raises no cap. A

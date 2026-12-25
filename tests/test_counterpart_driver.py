@@ -2058,13 +2058,16 @@ async def test_a_shorter_block_leaves_the_budget_its_later_deadline(w):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("in_h", [0.5, 3])
+@pytest.mark.parametrize("in_h", [0.5, 3, 48])
 async def test_a_block_in_a_budget_of_the_session_s_jobs_leaves_that_budget_its_deadline(w, in_h):
     """What the user approved the jobs' budget until stands (`at_deadline` acts then); the block has its own yes."""
     led, until = ledger_of(w.app), time.time() + in_h * HOUR
     e = governance.block_budget(w.app, {"partition": "capacity", "walltime": "01:00:00"}, "a")
     led.add_envelope("env-00000000feed", facility=governance.facility_key(w.app), account=None, unit=e.price.unit,
                      cap=1000.0, deadline=until, approved_by=w.app.session_token, owner=Owner.here())
+    st = await bring_up._ensure_endpoint_up(w.app, partition="capacity", walltime="01:00:00")
+    assert (st.status, st.envelope.deadline) == ("needs_confirmation", governance.iso_utc(until)), st
+    assert ("past that budget's deadline" in st.notice) == (in_h < 25), st.notice   # …and the question says so
     st = await _yes(w)
     row = _row(w)
     assert (st.status, row["envelope_id"], len(_submits(w))) == ("provisioning", "env-00000000feed", 1), st
@@ -3912,9 +3915,6 @@ async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first
     assert w2.app.shapes["compute"].batch_inflight == 0
 
 
-@pytest.mark.slow
-@rowed
-async def test_a_row_presumed_lost_is_settled_by_its_block_s_end(w, tmp_path, monkeypatch):
 @pytest.mark.parametrize("read", ["whole", "one still runs", "not read"])
 async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node_s_rows(pbs, read):
     """One row out has the name the node program knows it by, and another has none: it may be a task of the batch's
@@ -3937,6 +3937,9 @@ async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node
         ["0.0"], theirs.strays, theirs.pending, theirs.complete, False), got
 
 
+@pytest.mark.slow
+@rowed
+async def test_a_row_presumed_lost_is_settled_by_its_block_s_end(w, tmp_path, monkeypatch):
     """Its clock ran out in a server that could not reach the node. It is not sent again on that; what it left counts
     once the block's job is over."""
     got, _ = await _held(w, tmp_path, 2, more=1, idempotent=True)
