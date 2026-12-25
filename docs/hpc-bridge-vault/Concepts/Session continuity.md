@@ -7,7 +7,7 @@
 
 `wrap()` ([[session_shell]]) rewrites a command so that, under `/bin/bash`:
 
-0. on a confirmed billed block, **refuse on the wrong block first**: if the worker's scheduler job (`${SLURM_JOB_ID:-${PBS_JOBID:-}}`) is set and is not the block's, print `HPCB_WRONG_BLOCK <nonce> <job>` to stderr and exit 86. Nothing below runs and the session state is untouched ([[Cost control]]: the wrong-block guard);
+0. on a confirmed billed block behind Globus Compute, **refuse on the wrong block first**: if the worker's scheduler job (`${SLURM_JOB_ID:-${PBS_JOBID:-}}`) is set and is not the block's, print `HPCB_WRONG_BLOCK <nonce> <job>` to stderr and exit 86. Nothing below runs and the session state is untouched ([[Cost control]]: the wrong-block guard);
 1. `cd` into the session's saved `.cwd` (or the session dir on first call);
 2. source the saved `.env`;
 3. run the user's command — **base64-carried and `eval`'d in the current shell**, so arbitrary shell (braces, quotes, `${VAR}`) can't textually break out of the wrapper;
