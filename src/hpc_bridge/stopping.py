@@ -11,10 +11,9 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any, Literal, NamedTuple, assert_never
+from typing import Any, Literal, assert_never
 
 from . import (
-    bring_up,
     calls,
     commands,
     config,
@@ -25,10 +24,8 @@ from . import (
     governance,
     ledger_session,
     live_work,
-    resources,
     sched_channel,
     sched_jobs,
-    scheduler_ops,
     spend_view,
     stewards,
     swarm_sched,
@@ -41,15 +38,11 @@ from .context import (
     DEFAULT_SHAPE,
     AppCtx,
     LeftBlock,
-    SentCheck,
-    ShapeRuntime,
     ask_preauth,
     call_words,
-    facility_caps,
     facility_key,
     facility_meta,
     facility_ssh,
-    facility_uep,
     scheduler_of,
 )
 from .facility.base import meta_of, ssh_of
@@ -64,25 +57,15 @@ from .models import (
 from .notices.connect import _explain_provision_error, _needs_preauth_result
 from .notices.earlier import _earlier_teardown_unbound, _earlier_unread_stop
 from .notices.phrases import (
-    _idle_window_text,
     _scheduler_cmds,
-    _skipped_end,
-    _wall_clock,
 )
 from .notices.stop import (
     _STOP_ONLINE,
-    _check_pending_notice,
-    _check_words,
-    _failed_release_notice,
     _ledger_unread_notice,
     _newer_block_notice,
     _no_cancel_notice,
-    _stop_down_notice,
 )
 from .sched_adapter import adapter_for
-from .terms import (
-    queue_word,
-)
 from .warmth import (
     _drop_all_shapes,
     _endpoint_gone,
@@ -93,7 +76,8 @@ from .warmth import (
 
 
 async def _stop_mep(app: AppCtx, eid: str | None) -> EndpointStatus:
-    """Stop on a facility-run multi-user endpoint: **draining-only, never 'down' — and NO cancel is issued**.
+    """Stop of a block behind Globus Compute (a facility's multi-user endpoint, or one the user runs):
+    **draining-only, never 'down' — and NO cancel is issued**.
 
     We own neither the manager nor a login channel, and the Globus SDK offers no foreign-endpoint
     cancel (ComputeFuture.cancel is pre-run only; stop/delete_endpoint act on OUR registration). A block cancelling
@@ -518,7 +502,7 @@ def _with_block(app: AppCtx, op: Literal["stop", "teardown"], q: EndpointStatus)
     if state == "cold":
         return q
     q.block_state, q.block_job_id = state, calls._standing_job(app.shapes.get(DEFAULT_SHAPE))
-    if facility_caps(app).can_cancel_blocks:
+    if counterpart_driver.serves(app):   # (else nothing here ends it: the stop's own answer says so)
         job = f" (job {q.block_job_id})" if q.block_job_id else ""
         does = "the stop releases it" if op == "stop" else "it ends with the endpoint"
         q.notice = f"{q.notice or ''} The session's own compute block{job} can bill too: {does}, whatever the answers."
@@ -650,14 +634,12 @@ def _ledger_unread(app: AppCtx, op: Literal["stop", "teardown"], exc: LedgerErro
 
 
 async def _stop_without_login(app: AppCtx, eid: str | None) -> EndpointStatus:
-    """A stop of an endpoint whose blocks it releases over Globus Compute (the login shape's scheduler commands: an SSH
-    endpoint, local dev), with no Globus login stored. What needs no Globus is done as ever — admission stops first,
-    under the lock (batch phase 1, design §5), our own work on the block still refuses the stop, the batches' block
-    config is retired — and the answer says what could not be done, in structure: `draining`, with the block as this
-    process last knew it and its job, never `cold` while it may bill (review rounds 1 and 2 of the login gate,
-    2026-12-09: a local-dev stop raised the Client builder's LoginNeededError out of the tool; then a stop returned
-    before pausing).
-    A facility endpoint's stop needs none of this: it is local (`_stop_mep`), and runs as ever."""
+    """A stop on a personal route, whose cancel is a scheduler command sent over Globus Compute (the login shape), with
+    no Globus login stored. What needs no Globus is done as ever — admission stops first, under the lock (batch phase 1,
+    design §5), our own work on the block still refuses the stop, the batches' block config is retired — and the answer
+    says what could not be done, in structure: `draining`, with the block as this process last knew it and its job,
+    never `cold` while it may bill (review rounds 1 and 2 of the login gate, 2026-12-09).
+    Any other endpoint's stop needs none of this: it is local (`_stop_mep`), and runs as ever."""
     async with app.lock:
         work_queue.pause_all(app, "stop_endpoint was called: admission stops before anything is released")
         if eid is not None and (busy := calls._busy_block_refusal(app, eid)):
@@ -694,10 +676,10 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
     given = {"jobs": jobs, "campaigns": campaigns, "swarms": swarms}
     if (bad := _bad_answer(app, "stop", given)) is not None:
         return bad
-    if (app.state.endpoint_id is not None and facility_caps(app).can_cancel_blocks and app.login_flow is not None
+    if (app.state.endpoint_id is not None and counterpart_driver.serves(app) and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
-        # its release rides Globus Compute: done what needs none, said the rest (a facility endpoint's stop is local
-        # and runs as ever; nothing bound: the cold stop names it per record)
+        # its cancel rides Globus Compute: done what needs none, said the rest (nothing bound: the cold stop names it
+        # per record)
         return await _stop_without_login(app, app.state.endpoint_id)
     t0 = time.monotonic()   # ONE budget for the whole stop, its ask's read included (review r3)
     if app.state.endpoint_id is None:
@@ -731,7 +713,7 @@ async def _stop_once(app: AppCtx, jobs: str | None = None, campaigns: str | None
                 cold = _after_waiting(cold, swarm_sched.close_waiting(app, stops, "stop"), agent, "stop")
             # the session's own detached blocks, too — but never while the answer only ASKS: that stop pauses batches
             # (review round 2: a question had changed state)
-            if (cold.status != "needs_confirmation" and facility_caps(app).facility_endpoint
+            if (cold.status != "needs_confirmation" and not counterpart_driver.serves(app)
                     and warmth._prune_left(app)):
                 cold = earlier.combined([cold, await _stop_mep(app, None)])
             # (its session_spend is the session's: the boundary fills it, `_fills_spend`, not a scratch's)
@@ -803,9 +785,9 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
     """stop_endpoint, an endpoint's campaigns first (batch phase 3a), then Jobs mode (`_stop_endpoint_jobs`).
 
     A campaign of this endpoint that can still bill (hpc_bridge.work_queue) makes a stop ASK and change nothing:
-    `campaigns="cancel"` aborts each (its pool's user endpoint and blocks, only its own) before the usual stop;
-    `campaigns="keep"` pauses each (nothing more is admitted after a stop) and the release spares its pool's blocks, so
-    what it has out runs on (`draining`, naming it). A separate argument from `jobs`: one may be kept while the other
+    `campaigns="cancel"` aborts each (its pool's blocks, only its own) before the usual stop; `campaigns="keep"` pauses
+    each (nothing more is admitted after a stop) and what it has out runs on (`draining`, naming it): the stop ends the
+    session's block by its own job, never another's. A separate argument from `jobs`: one may be kept while the other
     ends.
 
     The stop asks all of these first, in one question (`_stop_question`), and acts only on the call that carries every
@@ -814,8 +796,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
     asked after the stop has acted said "Nothing was changed" of a stop that had aborted a campaign (the branch's
     review round 1, D7 again). `t0`: when the stop started (one budget, its ask's read included). The campaigns' aborts
     take from the share before the Jobs-mode step (`_stop_by`): one not aborted in it is paused and named as not ended
-    (`work_queue.stop_cancel`; the branch's review round 3). What a kept one spares costs no read here
-    (`work_queue.keep_scope`; round 4)."""
+    (`work_queue.stop_cancel`; the branch's review round 3)."""
     t0 = time.monotonic() if t0 is None else t0   # ONE budget for the whole stop (review round 1, item 7)
     camps, fac_camps = work_queue.split_ends(app, work_queue.live_campaigns(app))   # a facility's: drained, no question
     work_queue.stop_keep(app, fac_camps)
@@ -825,14 +806,7 @@ async def _stop_endpoint_rest(app: AppCtx, jobs: str | None = None, campaigns: s
         aborted = await work_queue.stop_cancel(app, camps, deadline=_stop_by(t0, "ends"))
     elif camps:
         work_queue.stop_keep(app, camps)
-    # the scope rides THIS call's context (a concurrent stop has its own): never shared state (review round 1, item 2);
-    # a campaign with no user endpoint yet spares nothing (scheduler_ops: review round 1)
-    keep = work_queue.keep_scope(app, camps) if camps and camps_as != "cancel" else None
-    scope_set = scheduler_ops.RELEASE_KEEP.set(keep)
-    try:
-        st = await _stop_endpoint_jobs(app, jobs, t0=t0)
-    finally:
-        scheduler_ops.RELEASE_KEEP.reset(scope_set)
+    st = await _stop_endpoint_jobs(app, jobs, t0=t0)
     if camps:
         st = work_queue.after_stop(st, camps, camps_as, aborted)
     if fac_camps:
@@ -939,14 +913,13 @@ async def _stop_jobs(app: AppCtx, jobs: str | None = None, *, t0: float | None =
 
 
 async def _stop_endpoint_blocks(app: AppCtx, *, deadline: float | None = None) -> EndpointStatus:
-    """Release the compute block over the **login endpoint (AMQP)** and LEAVE the manager online for
-    reuse. "Stop" means *stop spending*, not destroy the endpoint: the login-node manager is the
-    whole point — it persists so the next session reuses it with **zero SSH** ([[Standing up the
-    endpoint|SSH-once]], #12). Fully pulling the endpoint down (`gce stop`, the facility's
-    `teardown()`) is a separate, rarer operation, not done here. `deadline`: the stop's, for its release (`_stop_by`):
-    it takes at most config.STOP_CALL_BUDGET_S, and never past it. The answer carries the release's own `released …`
-    line when the scheduler confirmed it (`_released`), whatever else it says — what a kept pool's words rest on (the
-    branch's review round 4)."""
+    """End the session's compute block and LEAVE the login node's manager online for reuse. "Stop" means *stop
+    spending*, not destroy the endpoint: the login-node manager is the whole point — it persists so the next session
+    reuses it with **zero SSH** ([[Standing up the endpoint|SSH-once]], #12). Fully pulling the endpoint down (`gce
+    stop`, the facility's `teardown()`) is a separate, rarer operation, not done here. `deadline`: the stop's, for its
+    release (`_stop_by`): it takes at most config.STOP_CALL_BUDGET_S, and never past it. The answer carries the
+    release's own `released …` line when the scheduler confirmed it (`_released`), whatever else it says — what a kept
+    pool's words rest on (the branch's review round 4)."""
     said: list[str] = []
     st = await _release_blocks(app, said, deadline=deadline)
     st._released = said[0] if said else None
@@ -969,44 +942,20 @@ def _seeded_store_kept(app: AppCtx) -> str:
             "connect_facility; teardown_endpoint removes it")
 
 
-def _drained(app: AppCtx, checks: list[SentCheck], problem: str | None) -> bool:
-    """Nothing of ours may still be queued on the endpoint, by what this process knows without asking the service:
-    every task of ours there known resolved (its own future, or a lookup of this session), the record of them trusted,
-    no batch submit of unknown fate. (Our own work on the block refused the stop before this.) The drain a steward's
-    `end()` waits for: a queued task makes a replacement block within a minute (A4)."""
-    return (problem is None and live_work.unknown_note(app) is None
-            and all(warmth._locally_resolved(c) or warmth._check_key(c) in app.resolved_checks for c in checks))
-
-
-def _kept_requests() -> tuple[int, ...]:
-    """The block requests this stop's release keeps (scheduler_ops.RELEASE_KEEP: a kept campaign's), whose stewards
-    are never sent `end()` either."""
-    keep = scheduler_ops.RELEASE_KEEP.get()
-    return tuple(keep[1]) if keep is not None else ()
-
-
-def _steward_share(deadline: float) -> float:
-    """What a stop's `end()` to its block stewards may spend (stewards.STOP_READ_S + STOP_END_S at most): never the
-    time its release keeps (STOP_RELEASE_SHARE_S before the call's deadline)."""
-    return max(0.0, min(stewards.STOP_READ_S + stewards.STOP_END_S,
-                        deadline - time.monotonic() - STOP_RELEASE_SHARE_S))
-
-
 async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | None) -> EndpointStatus:
     """`_stop_endpoint_blocks`: `said` gets the release's line when the scheduler confirmed it."""
     eid = app.state.endpoint_id
-    if eid is None and facility_caps(app).facility_endpoint and warmth._prune_left(app):
+    if eid is None and not counterpart_driver.serves(app) and warmth._prune_left(app):
         return await _stop_mep(app, None)  # detached, but a block it left may still bill: name it again (#178)
     if eid is None:
         return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up" + _seeded_store_kept(app))
-    if not facility_caps(app).can_cancel_blocks:  # a facility MEP: no release channel exists — drain honestly
+    if not counterpart_driver.serves(app):   # a block behind Globus Compute has no cancel channel: drain honestly
         return await _stop_mep(app, eid)
     # The whole call is bounded (config.STOP_CALL_BUDGET_S): under the tool timeouts of the clients that drive it —
-    # the waits for the lock, the releases, the lookups and the liveness check included.
+    # the waits for the lock, the cancel and its listing, and the liveness check included.
     call_deadline = time.monotonic() + config.STOP_CALL_BUDGET_S
     call_deadline = call_deadline if deadline is None else min(call_deadline, deadline)
-    # Our own work on the block refuses the stop at once — before any wait on the record below (a slow home directory
-    # must not let a command still in its sync-wait turn into a handle first, nor delay the answer that names it).
+    # Our own work on the block refuses the stop at once: the job's end would end it part of the way.
     if not await _acquire_within(app, call_deadline):
         return _lock_busy_status(app, eid, released=None)
     try:
@@ -1018,16 +967,38 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     finally:
         app.lock.release()
     ended = await _end_node_jobs(app, eid, call_deadline)
-    if ended is not None:
-        said += [ended._released] if ended._released else []
-        if ended.status != "down" or not await _pilots_left(app, eid, call_deadline):
-            if ended.status == "down":   # a server that ended may have left a reservation beside them, never submitted
-                governance.end_gone_blocks(app, eid)
-            return _beside_others(app, eid, ended)
-    st = await _release_pilots(app, eid, said, call_deadline)
-    if ended is not None:
-        st.notice = f"{ended._released}. {st.notice}"
-    return _beside_others(app, eid, st)
+    said += [ended._released] if ended._released else []
+    if ended.status == "down":   # a server that ended may have left a reservation beside them, never submitted
+        governance.end_gone_blocks(app, eid)
+        ended = _beside_older(app, eid, ended)
+    return _beside_others(app, eid, ended)
+
+
+def _beside_older(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
+    """A stop's `down`, unless a block that an older hpc-bridge started through this endpoint is still on record: this
+    version does not end such a block (its endpoint started it, and would start another for a task still queued there),
+    so the answer is `draining`, with the job, the user's own commands, and what does end it. A record that cannot be
+    read ends the stop where it is (`_ledger_unread`)."""
+    rows, problem = earlier.left_by_older(app, eid)
+    if problem is not None:
+        raise LedgerError(problem)
+    if not rows:
+        return st
+    jobs = [str(r["job"]) for r in rows if r.get("job")]
+    if jobs:
+        named = f"a block that an older hpc-bridge started through this endpoint (scheduler job {', '.join(jobs)})"
+        check, cancel = sched_jobs.by_hand(jobs[0], scheduler_of(app))
+    else:
+        named = "a block that an older hpc-bridge asked for through this endpoint (its job id is not on record)"
+        cancel, _check, by_user = _scheduler_cmds(facility_meta(app).scheduler)
+        check, cancel = by_user.format(user="$USER"), cancel.format(job="<job>")
+    st.status, st.spend_stopped = "draining", False
+    st.block_job_id = jobs[0] if jobs else None
+    st.notice = (f"Spend is NOT confirmed stopped: {named} may still run and bill, and this version cannot end it. The "
+                 f"user checks it with `{check}` and ends it with `{cancel}` in their own terminal on the facility; "
+                 "teardown_endpoint ends the endpoint and that block with it (the user's call). The rest is done: "
+                 + (st.notice or ""))
+    return st
 
 
 def _beside_others(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
@@ -1045,16 +1016,16 @@ def _beside_others(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
     return st
 
 
-async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> EndpointStatus | None:
-    """The stop of a session's block that is a node job (`counterpart_driver`): one cancel, and the scheduler's listing
-    says it is gone. Nothing starts another for a command that was on it, so nothing else is waited for. The answer is
-    of these jobs alone: `down` once the scheduler lists none of them. None: there is none on this endpoint."""
+async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> EndpointStatus:
+    """The stop of a session's block, one job of hpc-bridge's own (`counterpart_driver`): one cancel, and the
+    scheduler's listing says it is gone. Nothing starts another for a command that was on it, so nothing else is waited
+    for. `down` once the scheduler lists none of them, and where there was none on this endpoint."""
     rt = app.shapes.get(DEFAULT_SHAPE)
     driver = rt.block.driver if rt is not None else None
     drivers = [driver, *app.leaving]   # (one let go of may still be on its way to its job)
     rows = counterpart_driver.standing(app, eid, drivers).ours
     if driver is None and not rows:
-        return None
+        return await _nothing_there(app, eid, call_deadline)
     if out := await counterpart_driver.still_running(app, rows):   # (this server's own refused the stop before this)
         tasks, jobs = (", ".join(dict.fromkeys(words)) for words in zip(*out, strict=True))
         return EndpointStatus(
@@ -1102,6 +1073,25 @@ async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> Endpoin
     return st
 
 
+async def _nothing_there(app: AppCtx, eid: str, call_deadline: float) -> EndpointStatus:
+    """The stop of an endpoint with no block of the session's on it, nor one a server that ended left: `down`."""
+    if not await _acquire_within(app, call_deadline):
+        return _lock_busy_status(app, eid, released=None)
+    asked = app.blocks_asked
+    try:
+        later = _let_node_block_go(app, eid, None, Released())
+    finally:
+        app.lock.release()
+    if later:
+        return _draining(app, eid, _unconfirmed_notice("asked_since", detail="nothing of this session's was running"))
+    cost.all_gone(app, eid, asked=asked)
+    st = EndpointStatus(
+        status="down", block_state="cold", endpoint_id=eid, spend_stopped=True,
+        notice=f"nothing of this session's was running there: there was nothing to cancel.{_STOP_ONLINE}")
+    st._released = "released none"
+    return st
+
+
 def _native_ids(app: AppCtx, freed: Released) -> list[str]:
     """The scheduler's ids of the jobs a release ended (one never submitted has none)."""
     led = ledger_session.ledger_of(app)
@@ -1115,21 +1105,21 @@ def _let_node_block_go(app: AppCtx, eid: str, driver: BlockDriver | None, freed:
     now = app.shapes.get(DEFAULT_SHAPE)
     held = now.block.driver if now is not None else None
     later = held is not None and held is not driver
-    if held is not None and not later:
+    if now is not None and not later:
         warmth._drop_compute_shape_locked(app, released=not freed.left)
     app.compute_stops += 1
     if freed.left:
         app.earlier.pop(eid, None)
-    if not freed.left and (left := app.ssh_left.get(eid)) is not None and left.name is not None:
-        del app.ssh_left[eid]
+    else:
+        app.ssh_left.pop(eid, None)
     return later
 
 
 async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str) -> EndpointStatus | None:
-    """A teardown's first step where a session's block is a node job (`counterpart_driver`): each one on the endpoint
-    is ended over the login channel, another session's too, for the endpoint's deletion takes away the one channel
-    hpc-bridge could end them by. None: there was none, or the scheduler lists none of them any more. Else the
-    teardown's answer: nothing was deleted, and what to do."""
+    """A teardown's first step: each session's block on the endpoint (one job each, `counterpart_driver`) is ended over
+    the login channel, another session's too, for the endpoint's deletion takes away the one channel hpc-bridge could
+    end them by. A campaign's blocks are none of them: the question was about those. None: there was none, or the
+    scheduler lists none of them any more. Else the teardown's answer: nothing was deleted, and what to do."""
     with sched_channel.bound_call(app, facility=fac, endpoint=eid, given=True):
         rt = app.shapes.get(DEFAULT_SHAPE)
         driver = rt.block.driver if rt is not None else None
@@ -1153,268 +1143,32 @@ async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str) -> EndpointStatus
     return None
 
 
-async def _pilots_left(app: AppCtx, eid: str, call_deadline: float) -> bool:
-    """Whether a user endpoint of this endpoint may hold a block of ours, or a task that starts one, beside the node
-    jobs a stop just ended: what this process knows, and what is on record. Not known: it may."""
-    if app.shapes.get(DEFAULT_SHAPE) is not None or app.ssh_left.get(eid) is not None:
-        return True
-    try:
-        led = ledger_session.ledger_of(app)
-        if any(c["state"] != "closed" for c in led.campaigns(endpoint_id=eid)) or any(
-                not b.get("row") for b in led.open_blocks(eid)):
-            return True
-    except (LedgerError, sqlite3.Error):
-        return True
-    disk = await warmth._read_checks(eid, min(5.0, call_deadline - time.monotonic()))
-    return not _drained(app, *warmth._our_checks(app, eid, None, disk))
-
-
-async def _release_pilots(app: AppCtx, eid: str, said: list[str], call_deadline: float) -> EndpointStatus:
-    """The stop of the blocks the endpoint's own user endpoints started: released over the login shape, and `down` only
-    once no task of ours can start another."""
-    # the record of our tasks on disk, read off the loop (a hung home directory must not freeze the server) — after this
-    # process's own pending writes, so it reads what this process knows
-    await warmth._flush_all(app, timeout=min(5.0, call_deadline - time.monotonic()))
-    disk = await warmth._read_checks(eid, min(5.0, call_deadline - time.monotonic()))
-    if not await _acquire_within(app, call_deadline):
-        return _lock_busy_status(app, eid, released=None)
-    try:  # under the lock: a run_shell provisioning right now has counted its dispatch before we look
-        # releasing would not end our work: the endpoint relaunches for it
-        if busy := calls._busy_block_refusal(app, eid):
-            return busy
-        rt_pre = app.shapes.get(DEFAULT_SHAPE)
-        rejected = rt_pre.rejection if rt_pre is not None else None  # its cause, and whether the scheduler refused
-        # The evidence (#24): every task of ours sent to a compute user endpoint that has not been seen to finish — the
-        # current runner's checks, the ones the endpoint kept from runners a stop, switch, rebuild or re-bind retired, a
-        # command whose result the client lost, and those a restarted server reads back from disk. While one is queued
-        # the endpoint can start a block to run it: after a cancel parsl submits another block for a task still
-        # outstanding (live 2026-10-16, `queued_check_relaunch`: "released 4", `down`, job 5 submitted 53 s later). So
-        # `down` needs the release confirmed AND every one resolved (or never sent), whatever the shape's own state
-        # says. (Our own commands with a live handle are the busy refusal's: a stop never releases under them.)
-        checks, store_problem = warmth._our_checks(app, eid, rt_pre, disk)
-        asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
-        # On a fresh compute user endpoint (warmth._fresh_block) a cancelled or dead first pilot makes parsl give our
-        # check up (bad state) within one scheduler status poll: worth waiting for, so one call usually ends `down`. An
-        # endpoint of an earlier plugin keeps one user endpoint, where a cancel is followed by another block instead.
-        fresh = facility_uep(app).fresh_ueps
-        # A batch row whose block ended is given up on either (parsl gives the block's manager up, S8).
-        wait = config.stop_check_wait_s() if fresh or any(c.what == "row" for c in checks) else 0.0
-        # an earlier scheduler command of ours already occupying the internal login session (the cancel would wait)
-        internal_before = app.login_channel.busy(app)
-    finally:
-        app.lock.release()
-    # A command whose result the client lost (its handle is gone) that may still be running: like a live task, a stop
-    # refuses — releasing the block would not end it (the endpoint starts another block to run it).
-    if refusal := await _lost_command_refusal(app, eid, checks, fresh, call_deadline):
-        return refusal
-    # A steward in the session's block cancels its own job first (stewards.end_blocks; design §9) — only once nothing
-    # of ours can still be queued there (a queued task makes a replacement block: A4), within its own share of the
-    # call's budget. The release below runs as ever: its listing alone says `down`, and the answer is the one a stop
-    # with no steward gives for that listing.
-    if app.stewards and _drained(app, checks, store_problem):
-        await stewards.end_blocks(app, eid, keep=_kept_requests(), budget_s=_steward_share(call_deadline))
-    # Cancel the scheduler block over the login shape (AMQP) — no SSH. OFF the lock: the release rides run_shell.
-    started = time.monotonic()
-    settled = await _release_until_settled(app, eid, checks, wait, call_deadline, fresh=fresh)
-    confirmed, detail, states, ran = settled.confirmed, settled.detail, settled.states, settled.ran
-    if confirmed:
-        said.append(detail)
-    waited = time.monotonic() - started
-    # A check the service still lists as queued after that wait may be one whose failure its own user endpoint never
-    # reported (the globus-compute-endpoint race, scheduler_ops): read that user endpoint's fate on the login node —
-    # once, only where its log names the check's block request, and only for a confirmed release that a `down` could
-    # follow. `looked`: why the evidence did not settle it, for the `draining`.
-    # The endpoint's template is known by now even after a restart: the release rode the login shape, whose provision
-    # read it (warmth._provision -> adopt_endpoint).
-    fresh = fresh or facility_uep(app).fresh_ueps
-    evidence: dict[str, scheduler_ops.UepEvidence] = {}
-    looked: str | None = None
-    # Only where a new life of a user endpoint starts no block by itself (`init_blocks` 0: batch mode, the default):
-    # with 1 (interactive) any restart bills, task or not, and that the Globus Compute service never restarts a user
-    # endpoint it thinks still holds a pending task cannot be shown from here. Unknown: not either.
-    if (confirmed and fresh and not store_problem and facility_uep(app).logs_block_requests
-            and facility_uep(app).compute_init_blocks == 0):
-        states, evidence, looked = await _settle_by_evidence(app, eid, checks, states, call_deadline)
-    if not await _acquire_within(app, call_deadline):
-        return _lock_busy_status(app, eid, released=detail if confirmed else None)
-    try:  # look again and drop in ONE step: a dispatch may have reached the block during the release
-        if work := calls._block_work(app, then="stop_endpoint again"):
-            # Its command was sent to a block being cancelled: the endpoint may relaunch one to run it. Keep the shape
-            # (its handle or returning call stays tracked there, and the next stop refuses or releases honestly).
-            what, action = work
-            return _draining(app, eid, _unconfirmed_notice("reached_block", detail=detail, what=what, action=action))
-        # A worker answered a check of another call AFTER this stop's last cancel began: that block is up now.
-        up_late = _answered_since(app.shapes.get(DEFAULT_SHAPE), settled.released_at)
-        # the block's scheduler job, read before its shape goes: an offline endpoint's answer names it
-        rt_now = app.shapes.get(DEFAULT_SHAPE)
-        job_before = rt_now.block.job if rt_now is not None else None
-        # its spend stays in the session total (to its latest end where the block may still be up, which is then kept
-        # to be named), its checks with the endpoint
-        ended = confirmed and not up_late
-        warmth._drop_compute_shape_locked(app, released=ended)
-        app.compute_stops += 1
-        if ended:   # the release cancelled every pilot of this endpoint: nothing left there to name, and a block left
-            app.ssh_left.pop(eid, None)         # there behind earlier work ended with them (never on an unconfirmed
-            warmth._end_left_behind(app, eid)   # one, nor while a block that came up since runs)
-        warmth._settle_checks(app, eid, checks, states)
-        # a check sent while the release ran (a concurrent ensure_endpoint_up), or a command on the record that no live
-        # handle holds since (`warmth._unheld_commands`: its result lost, never polled), was not looked at: what its
-        # own future says, else queued
-        seen = {warmth._check_key(c) for c in checks}
-        late = [c for c in [*app.sent_checks.get(eid, []), *warmth._unheld_commands(app, eid)]
-                if warmth._check_key(c) not in seen
-                and warmth._local_state(c, time.time(), drop_no_id=fresh) not in ("ok", "failed", "unsent")]
-    finally:
-        app.lock.release()
-    if up_late and confirmed:
-        return _draining(app, eid, _unconfirmed_notice("came_up", detail=detail))
-    pending = [c for c, st in zip(checks, states, strict=True) if st in ("pending", "unknown")] + late
-    unknown = "unknown" in states
-    gave_up = [c for c, st in zip(checks, states, strict=True) if st == "failed" and c.what != "row"]
-    lost = [(c, ev.uep or "", ev.bad_at or "") for c, st in zip(checks, states, strict=True)
-            if st == "lost" and (ev := evidence.get(warmth._check_key(c))) is not None]
-    if confirmed and not pending and store_problem:  # fail closed: a task we cannot see may still be queued
-        return _draining(app, eid, _unconfirmed_notice("record_unread", detail=detail, problem=store_problem))
-    if confirmed and not pending and (unknown_batch := live_work.unknown_note(app)) is not None:
-        # a batch submit of unknown fate may be queued at the service: the endpoint can start a block for it
-        return _draining(app, eid, _unconfirmed_notice("batch_unknown", detail=detail, batch=unknown_batch))
-    if confirmed and not pending:
-        # every block of this endpoint is gone (the release read them all by its marker): their records close — an
-        # earlier server's included, which the answer names
-        theirs = earlier.released_note(app, eid, detail)
-        cost.all_gone(app, eid, asked=asked)
-        governance.end_gone_blocks(app, eid)
-        earlier.end_endpoint(app, eid, "stop")
-        return EndpointStatus(
-            status="down",  # the cancel CONFIRMED, and no task of ours is left that could start a block
-            block_state="cold",
-            endpoint_id=eid,
-            spend_stopped=True,  # the one result that may say so
-            notice=_stop_down_notice(app, detail, rejected=rejected, gave_up=gave_up, ran=ran, lost=lost) + theirs,
-        )
-    if confirmed:  # the scheduler holds nothing of ours now, but a task still queued can start a block
-        released = detail if detail != "released none" else None
-        return _draining(app, eid, _check_pending_notice(app, pending, released=released, unknown=unknown,
-                                                         waited_s=waited, fresh=fresh, looked=looked)
-                         + _store_problem_note(store_problem))
-    if await _gone_within(app, call_deadline):   # never `down` while a task of ours may be queued there
-        return _orphaned_stop(app, eid, pending, unknown=unknown, store_problem=store_problem, job=job_before)
-    # HONEST unconfirmed release (#24): NEVER "down" here — the agent must know spend may still be running.
-    backstop = _backstop(app, pending, store_problem)
-    internal = app.login_channel.busy(app)
-    held = app.tasks.get(internal) if internal is not None else None
-    if held is not None and internal != internal_before and held.command == scheduler_ops._release_cmd_for(app, eid):
-        notice = _unconfirmed_notice("cancel_running", task=internal, backstop=backstop)
-    elif internal is not None:
-        notice = _unconfirmed_notice("channel_busy", task=internal, backstop=backstop)
-    elif detail == _OUT_OF_TIME:
-        notice = _unconfirmed_notice("out_of_time", backstop=backstop)
-    elif scheduler_ops.SCOPE_UNTOLD in detail:   # not a scheduler that failed (the branch's review round 4)
-        notice = _unconfirmed_notice("scope_untold", backstop=backstop)
-    elif (failure := scheduler_ops._release_failure(detail)) is not None:
-        # a scheduler command itself failed (unreachable, or a cancel refused): not a cold channel, quoted as it is
-        notice = _failed_release_notice(failure, queued=bool(pending))
-    elif pending:  # the release could not look (a cold channel), and a task of ours is still queued
-        notice = _check_pending_notice(app, pending, released=None, unknown=unknown, waited_s=0.0, fresh=fresh,
-                                       reason="the login release channel was cold, and ") + _store_problem_note(
-                                           store_problem)
-    else:
-        notice = _unconfirmed_notice("channel_cold", detail=detail, backstop=backstop)
-    return _draining(app, eid, notice)
-
-
 # Why a stop could not confirm that spend stopped, by cause: the text of its `draining` answers (`_unconfirmed_notice`,
-# `_draining`). Those after a release open with the release's own words (`detail`); `backstop` is what may still end
-# the block (`_backstop`).
+# `_draining`). `detail`: the release's own words.
 _UNCONFIRMED: dict[str, str] = {
     # another hpc-bridge operation holds the endpoint past the stop's budget (`head`: what this stop's cancel did first)
     "lock_busy": ("{head}Spend is NOT confirmed stopped: another hpc-bridge operation holds this endpoint (for example "
                   "a bring-up over SSH, or a long provisioning call), and this stop could not finish within its time. "
                   "Call stop_endpoint again in a little while. The login endpoint stays online for reuse."),
-    # a command of ours was sent to the block while it was being released: the endpoint may relaunch a block for it
-    "reached_block": ("{detail}. Spend is NOT confirmed stopped: {what} — it reached the block while it was being "
-                      "released, so the endpoint may relaunch a block to run it. {action}"),
-    # a worker answered a check of another call after this stop's last cancel began: that block is up now
-    "came_up": ("{detail}. Spend is NOT confirmed stopped: a block came up and answered a check of hpc-bridge's after "
-                "this stop's last cancel began — it is up now. Call stop_endpoint again to cancel it. The login "
-                "endpoint stays online for reuse."),
-    # a confirmed release and no task of ours seen queued — but the record on disk could not be read: fail closed
-    "record_unread": ("compute block released over AMQP ({detail}). Spend is NOT confirmed stopped: hpc-bridge's "
-                      "record of the checks it sent to this endpoint cannot be trusted — {problem} — so a check of an "
-                      "earlier session may still be queued there, which can start a block to run it. teardown_endpoint "
-                      "ends every one of them (the user's call). The login endpoint stays online for reuse."),
-    # a batch submit of unknown fate may be queued at the service: the endpoint can start a block for it
-    "batch_unknown": ("{detail}. Spend is NOT confirmed stopped: {batch}. Call stop_endpoint again once they are "
-                      "settled. The login endpoint stays online for reuse."),
-    # this stop's own cancel went out but outlived its sync-wait: queued behind other login-node work, or a slow
-    # scheduler — sent, not confirmed
-    "cancel_running": ("Spend is NOT confirmed stopped: the cancel was sent (task_id={task!r}) but has not finished — "
-                       "it is queued behind other work on the login node, or the scheduler is slow. Call stop_endpoint "
-                       "again in a little while to confirm.{backstop} The login endpoint stays online for reuse."),
-    # the cancel never left: another scheduler command of ours (an earlier one, or one started meanwhile) occupies the
-    # internal login session
-    "channel_busy": ("Spend is NOT confirmed stopped: the cancel could not be sent — the login release channel is "
-                     "busy, not cold, with another scheduler command of hpc-bridge's own (task_id={task!r}) that is "
-                     "still running. Call stop_endpoint again in a little while.{backstop} The login endpoint stays "
-                     "online for reuse."),
-    # this call's time ran out before the scheduler answered (the login node or the scheduler is slow)
-    "out_of_time": ("Spend is NOT confirmed stopped: the cancel did not finish within this call — the login node or "
-                    "the scheduler is slow. Call stop_endpoint again in a little while to confirm.{backstop} The login "
-                    "endpoint stays online for reuse."),
-    # the stop keeps a campaign's pool that nothing it knows can find on this endpoint (no user endpoint id recorded,
-    # and a block request it cannot look up here: scheduler_ops.SCOPE_UNTOLD): nothing was released
-    "scope_untold": ("Spend is NOT confirmed stopped: nothing was released — this stop keeps a campaign's pool "
-                     "running, and nothing it knows of that pool (no user endpoint id recorded, and a block request it "
-                     "cannot look up on this endpoint) tells the pool's blocks from the session's own, so a release "
-                     "could cancel the very pool it keeps. stop_endpoint(campaigns=\"cancel\") releases them all."
-                     "{backstop} The login endpoint stays online for reuse."),
-    # a command of ours still out on an endpoint that reads offline: nothing was released (`_offline_with_commands`)
-    "offline_commands": ("Spend is NOT confirmed stopped, and nothing was released: the login endpoint reads OFFLINE, "
-                         "so no cancel can be dispatched through it, and {what} may still be running on a block "
-                         "already submitted, which bills until {it} {ends} — at the latest at the block's walltime "
-                         "and the " + resources.ALLOWANCE_WORDS + "."
-                         "{cancel} Do not call stop_endpoint again while it is offline: once it is back online, a stop "
-                         "asks the service about {them} again. connect_facility stands the endpoint up afresh."),
-    # the release could not be sent (the endpoint reads offline: ORPHANED), and a task of ours may still be queued there
-    # (`_orphaned_stop`): it starts no block while the endpoint is offline, and can once this same endpoint runs again.
-    # What to do NOW (teardown_endpoint, over SSH), what would let it bill (a restart), then what to do after a restart
-    "offline_queued": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
-                       "dispatched through it (ORPHANED), and {what}. While the endpoint is offline nothing starts a "
-                       "block for {it}, so the scheduler's queue holds none for {it} yet; once this same endpoint runs "
-                       "again it can start a billed block to run {it}, and connect_facility to this facility restarts "
-                       "it.{job} To end {it} now, teardown_endpoint works over SSH while the endpoint is offline: it "
-                       "deletes the endpoint, which ends {it} (the user's call). Do not call stop_endpoint again while "
-                       "it is offline. If the endpoint comes back first, a stop cancels what it finds and looks "
-                       "again, and the user can find such a block with `{listing}` and end it by its job id with "
-                       "`{cancel}`, in their own terminal on the facility."),
-    # the same, and only batch rows whose block ended are left: they end by themselves, so no teardown is advised
-    "offline_rows": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
-                     "dispatched through it (ORPHANED), and {what} may still count there, which can start a block to "
-                     "run {it} until {until} at the latest.{job} Call stop_endpoint again after {until}; "
-                     "connect_facility stands the endpoint up afresh."),
-    # a block that is a node job: its cancel, or the listing after it, did not say that the job is gone
+    # the block's cancel, or the listing after it, did not say that its job is gone
     "node_job": ("Spend is NOT confirmed stopped: {why}. The block's job {jobs} may still bill, until it idle-releases "
                  "or reaches its walltime. Call stop_endpoint again in a few seconds. The login endpoint stays online "
                  "for reuse."),
-    # the same on a login endpoint that reads offline: a node job does not end with the endpoint's manager
+    # the same on a login endpoint that reads offline: the job does not end with the endpoint's manager
     "node_job_offline": ("Spend is NOT confirmed stopped: the login endpoint reads OFFLINE, so the cancel cannot be "
                          "dispatched through it. The block's job {jobs} runs without that endpoint and may still bill, "
                          "until it idle-releases or reaches its walltime. The user checks it with `{check}` and ends "
                          "it with `{cancel}` in their own terminal on the facility. Do not call stop_endpoint again "
                          "while the endpoint is offline: connect_facility stands it up afresh, and a stop then ends "
                          "the job."),
-    # the node job was ended, and a later yes asked for another block meanwhile
-    "asked_since": ("{detail}. Spend is NOT confirmed stopped: another block was asked for while this one was being "
-                    "ended, and it runs on. Call stop_endpoint again to end it too. The login endpoint stays online "
+    # the job was ended, and a later yes asked for another block meanwhile
+    "asked_since": ("{detail}. Spend is NOT confirmed stopped: another block was asked for meanwhile, and it runs "
+                    "on. Call stop_endpoint again to end it too. The login endpoint stays online "
                     "for reuse."),
-    # the release could not look: the login release channel was cold (it is warming)
-    "channel_cold": ("{detail}. Spend is NOT confirmed stopped — the login release channel was cold. Call "
-                     "stop_endpoint again in a few seconds (the channel is warming) to confirm the cancel.{backstop} "
-                     "The login endpoint stays online for reuse."),
 }
 
 
-# a teardown that could not end the job of a block that is a node job
+# a teardown that could not end a block's job
 _TEARDOWN_KEPT = (
     "NOTHING WAS TORN DOWN: the block's job {jobs} may still be running and billing ({why}), and the login endpoint is "
     "the channel it is ended by, so the endpoint was kept. Call teardown_endpoint again in a few seconds. If the login "
@@ -1432,53 +1186,8 @@ def _draining(app: AppCtx, eid: str, notice: str) -> EndpointStatus:
     return EndpointStatus(status="draining", block_state="cold", endpoint_id=eid, notice=notice)
 
 
-def _backstop(app: AppCtx, pending: list[SentCheck], store_problem: str | None) -> str:
-    """What may still end the block after a release that was not confirmed. Idle-release (min_blocks=0) ends a block
-    after its idle window — or, if that is skipped (S6: after an external cancel), at its user endpoint's exit, at the
-    latest its walltime — ONLY while no task of ours is outstanding there: never offered as the backstop while one may
-    be queued (it is named instead), nor while the record of our tasks cannot be trusted."""
-    if pending:
-        what, plural = _check_words(pending, queue_word(app))
-        return (f" {what} {'are' if plural else 'is'} also not seen to finish, and the endpoint can start a block "
-                "to run " + ("them" if plural else "it") + ": idle-release does not end that.")
-    if store_problem:
-        return _store_problem_note(store_problem)
-    return (" No task of hpc-bridge's is queued there, so idle-release (min_blocks=0) ends the block "
-            f"{_idle_window_text(app)} after its last task{_skipped_end(app)}.")
-
-
-def _answered_since(rt: ShapeRuntime | None, since: float | None) -> bool:
-    """A worker answered a check on this shape at or after `since` (monotonic; None: no confirmed release): the block it
-    ran on came up after that cancel began, so it may still be up. Read from the shape's last confirmation, and from a
-    check that answered after its caller stopped waiting (`canary_answer`, not read yet)."""
-    if rt is None or since is None:
-        return False
-    if rt.block.warm_confirmed_at is not None and rt.block.warm_confirmed_at >= since:
-        return True
-    late = getattr(rt.runner, "canary_answer", lambda: None)() if rt.runner is not None else None
-    return late is not None and late.answered_at is not None and late.answered_at >= since
-
-
-# Kept back from the call's budget by a node job's stop: its bill read, and the answer.
+# Kept back from the call's budget by the stop of the block's job: its bill read, and the answer.
 _NODE_JOB_RESERVE_S = 10.0
-# How often a stop that waits for our checks looks again: each look is a release (cancelling whatever pilot landed) and
-# a lookup of each check.
-_SETTLE_STEP_S = 10.0
-# Kept back from the call's budget while waiting: one more release and one more round of lookups.
-_SETTLE_RESERVE_S = 40.0
-_sleep = asyncio.sleep  # indirection so tests can run the settle loop without waiting
-# The detail of a release that this call's budget cut short.
-_OUT_OF_TIME = "cancel not confirmed (this call ran out of time before the scheduler answered)"
-
-
-class _Settled(NamedTuple):
-    confirmed: bool               # the last release was confirmed
-    detail: str                   # every job cancelled on the way, or the last attempt's words
-    states: list[warmth.CheckState]
-    ran: bool                     # a check ran during the stop (a block came up for it): it was cancelled after
-    released_at: float | None     # when the last confirmed release began (monotonic)
-
-
 async def _acquire_within(app: AppCtx, deadline: float) -> bool:
     """Take app.lock, waiting no later than `deadline` (monotonic): another operation can hold it for long (a bring-up
     over SSH, a provisioning call), and the stop must answer within its budget. A free lock is taken at once, even
@@ -1496,7 +1205,7 @@ async def _acquire_within(app: AppCtx, deadline: float) -> bool:
 def _lock_busy_status(app: AppCtx, eid: str, *, released: str | None) -> EndpointStatus:
     """The stop could not take the endpoint within its budget: another hpc-bridge operation holds it. Nothing is
     confirmed — `released`: what this stop's cancel did before that."""
-    head = f"compute block released over AMQP ({released}), but " if released else ""
+    head = f"The block's job is gone ({released}). " if released else ""
     return _draining(app, eid, _unconfirmed_notice("lock_busy", head=head))
 
 
@@ -1506,252 +1215,6 @@ async def _gone_within(app: AppCtx, deadline: float) -> bool:
         return await asyncio.wait_for(_endpoint_gone(app), timeout=max(0.01, deadline - time.monotonic()))
     except TimeoutError:
         return False
-
-
-async def _lost_command_refusal(app: AppCtx, eid: str, checks: list[SentCheck], fresh: bool,
-                                deadline: float) -> EndpointStatus | None:
-    """A command of ours whose result the client lost (its future failed on the client's side alone) that the SERVICE
-    says is still queued or running: like a live task, releasing the block would not end it — the endpoint starts
-    another block to run it, and spend continues after a false `down` — so the stop refuses, naming it. Only on that
-    answer: one whose state cannot be read (no client yet after a restart — the release builds the login runner that
-    looks it up —, or a record the service no longer returns) never blocks a stop: the stop releases, and names it in
-    its `draining` while it cannot be read. Nor does one past its ceiling (`SentCheck.ceiling_at`: killed at its
-    walltime once running, plus the grace a queued one gets). The ones that hold it (`warmth._lost_commands`) are the
-    ones the D9 note and the block's clock read too (`warmth._lost_commands_on`), with the record's rows another
-    process left. None: nothing holds the stop.
-
-    With any command of ours still out — not seen ended, inside its ceiling or past it — on an endpoint whose manager
-    reads offline (`_gone_within`; a status that cannot be read is not offline), nothing is released either: no cancel
-    can be dispatched through it (a release queued there runs once it is back, maybe under the command), and refusing
-    until the ceiling only loops. It answers `draining`, spend NOT stopped, naming the command and what ends it
-    (`_offline_with_commands`), the shape and its clock left as a refusal leaves them (review round 1 of the
-    lost-command follow-up: one offline read had let the stop release under a running command and bank the block to
-    now; offline throughout, it answered `down` with spend not stopped)."""
-    cmds = [c for c in checks if c.what == "command" and warmth._check_key(c) not in app.resolved_checks]
-    if not cmds:
-        return None
-    states = await warmth._check_states(cmds, _lookup_client(app),
-                                        min(warmth._LOOKUP_TIMEOUT_S, deadline - time.monotonic()),
-                                        known=app.resolved_checks, drop_no_id=fresh)
-    out = [c for c, st in zip(cmds, states, strict=True) if st not in ("ok", "failed", "unsent")]
-    if out and await _gone_within(app, deadline):
-        return _offline_with_commands(app, eid, out)
-    holding = {id(c) for c in warmth._lost_commands(app, out)}       # inside their ceiling
-    live = [c for c, st in zip(cmds, states, strict=True) if st == "pending" and id(c) in holding]
-    if not live:
-        return None
-    what, plural = _check_words(live, queue_word(app))
-    it = "them" if plural else "it"
-    rt = app.shapes.get(DEFAULT_SHAPE)
-    return EndpointStatus(
-        status="up", block_state="warm" if rt is not None else "cold", endpoint_id=eid,
-        block_job_id=rt.block.job if rt is not None else None, spend_stopped=False,
-        notice=(f"can't stop yet: {what} may still be running on the block. Releasing the block now would not end "
-                f"{it} — the endpoint would start another block to run {it} and spend would continue after a false "
-                f"'down'. {'Their results' if plural else 'Its result'} cannot be fetched (poll_task cannot return "
-                f"{it}): call stop_endpoint again once {'they have' if plural else 'it has'} had time to finish, or "
-                f"teardown_endpoint ends {it} now (the user's call)."),
-    )
-
-
-def _offline_with_commands(app: AppCtx, eid: str, cmds: list[SentCheck]) -> EndpointStatus:
-    """The stop's answer with commands of ours still out on an endpoint that reads offline (`_lost_command_refusal`):
-    `draining`, spend NOT stopped, nothing released. What ends it is the commands' own end, or the user's cancel of the
-    block's job where the record names one; the block stays as it was (its shape, and its clock running)."""
-    rt = app.shapes.get(DEFAULT_SHAPE)
-    job = rt.block.job if rt is not None else None
-    what, plural = _check_words(cmds, queue_word(app))
-    cancel = (f" The user can end that block now with {warmth._cancel_words(job, scheduler_of(app))}."
-              if job else "")
-    st = _draining(app, eid, _unconfirmed_notice(
-        "offline_commands", what=what, it="they" if plural else "it", ends="end" if plural else "ends",
-        them="them" if plural else "it", cancel=cancel))
-    st.block_state = "warm" if rt is not None else "cold"
-    st.block_job_id, st.spend_stopped = job, False
-    return st
-
-
-def _store_problem_note(problem: str | None) -> str:
-    """The sentence a stop adds when the record of our checks on disk cannot be trusted (state.SentCheckStore)."""
-    if not problem:
-        return ""
-    return (f" hpc-bridge's record of the checks it sent to this endpoint cannot be trusted — {problem} — so a check "
-            "still queued there may go unseen; teardown_endpoint ends every one of them (the user's call).")
-
-
-def _lookup_client(app: AppCtx) -> Any:
-    """An SDK Client to look up a task read back from disk (it has none of its own): any runner of this binding's —
-    the login shape's first, which the release itself just used."""
-    for name in ("login", DEFAULT_SHAPE):
-        runner = getattr(app.shapes.get(name), "runner", None)
-        client = getattr(runner, "task_client", lambda: None)() if runner is not None else None
-        if client is not None:
-            return client
-    return None
-
-
-async def _bounded_release(app: AppCtx, eid: str, run_login: Any, deadline: float) -> tuple[bool, str]:
-    """One release, within what is left of the call's budget."""
-    left = deadline - time.monotonic()
-    if left <= 0:
-        return False, _OUT_OF_TIME
-    try:
-        return await asyncio.wait_for(scheduler_ops._release_blocks_over_login(app, eid, run_login), timeout=left)
-    except TimeoutError:
-        return False, _OUT_OF_TIME
-
-
-async def _release_until_settled(app: AppCtx, eid: str, checks: list[SentCheck], wait_s: float,
-                                 deadline: float, *, fresh: bool = False) -> _Settled:
-    """Release this endpoint's blocks, and — for up to `wait_s` while a task of ours is still queued — release again
-    and look again every `_SETTLE_STEP_S`: a pilot that lands is cancelled, and a fresh user endpoint whose first pilot
-    was cancelled (or died) gives our check up. A check that RAN meanwhile ran on a block that came up for it, and a
-    batch row whose block had ended may have had one started just before it was given up: one more release cancels that
-    block. Everything — releases and lookups — within the call's `deadline`."""
-    run_login = commands._login_runner(app)
-    wait_until = min(time.monotonic() + wait_s, deadline - _SETTLE_RESERVE_S)
-    cancelled: list[str] = []
-    ran = False
-    released_at: float | None = None
-    rows = {warmth._check_key(c) for c in checks if c.what == "row" and not warmth._locally_resolved(c)
-            and warmth._check_key(c) not in app.resolved_checks}   # still counted when the first release begins
-    while True:
-        began = time.monotonic()
-        confirmed, detail = await _bounded_release(app, eid, run_login, deadline)
-        if confirmed:
-            released_at = began
-        cancelled += [j for j in scheduler_ops._released_jobs(detail) if j not in cancelled]
-        states = await warmth._check_states(checks, _lookup_client(app),
-                                            min(warmth._LOOKUP_TIMEOUT_S, deadline - time.monotonic()),
-                                            known=app.resolved_checks, drop_no_id=fresh)
-        ran = ran or any(st == "ok" and c.what != "row" for c, st in zip(checks, states, strict=True))
-        if not confirmed or not any(st in ("pending", "unknown") for st in states) or time.monotonic() >= wait_until:
-            break
-        await _sleep(min(_SETTLE_STEP_S, max(0.0, wait_until - time.monotonic())))
-    given_up = any(st not in ("pending", "unknown") and warmth._check_key(c) in rows
-                   for c, st in zip(checks, states, strict=True))
-    if (ran or given_up) and confirmed:  # a block came up for a check during the stop, or may have for a row
-        began = time.monotonic()
-        confirmed, detail = await _bounded_release(app, eid, run_login, deadline)
-        if confirmed:
-            released_at = began
-        cancelled += [j for j in scheduler_ops._released_jobs(detail) if j not in cancelled]
-    if confirmed:
-        detail = f"released {' '.join(cancelled)}" if cancelled else "released none"
-    return _Settled(confirmed, detail, states, ran, released_at)
-_EVIDENCE_RESERVE_S = 10.0
-
-
-async def _settle_by_evidence(app: AppCtx, eid: str, checks: list[SentCheck], states: list[warmth.CheckState],
-                              deadline: float) -> tuple[list[warmth.CheckState], dict[str, scheduler_ops.UepEvidence],
-                                                        str | None]:
-    """The checks a stop's wait left `pending` (or `unknown`), read on the login node: a check is `lost` when its own
-    compute user endpoint received it and failed it with bad state, and that user endpoint has stopped for good —
-    gone, and its manager neither reviving nor restarting it (scheduler_ops: what the evidence rules out, and how). The
-    service lists such a check as queued only because that endpoint's report of its failure never left
-    (globus-compute-endpoint 4.18 stops its result publisher without blocking, right after bad state). Nothing else
-    changes a state.
-
-    Only when EVERY task still waiting is a check the service registered (a task id first seen here at a known time)
-    that names its block request. Otherwise nothing can make this stop `down`, so nothing is run: a command whose result
-    the client lost runs the user's work — whatever its user endpoint's fate, a stop must not say it ended (the stop
-    names it, and teardown_endpoint ends it); a check with no block request (an endpoint configured before this change,
-    an older record) has no user endpoint to find; and one with no task id may still be on its way to the service,
-    where it would have the manager start that user endpoint again. The checks are dated by when their task id was
-    first seen (`SentCheck.taken_at`), never by the submit, which only queues them in the SDK. One command for all of
-    them over the free login shape (AMQP, no SSH), bounded by what is left of the call's budget; a stop's wait need not
-    have run first — the command itself asks that each check be old enough (`scheduler_ops._EVIDENCE_SETTLED_S`), so a
-    short `HPC_BRIDGE_STOP_CHECK_WAIT_S` does not loosen it. An age is measured on this process's monotonic clock from
-    when the task id was seen here (`SentCheck.taken_mono`), else — read back from disk — on the wall clock.
-
-    What it still takes on trust, from the Globus Compute service: a wrong `down` would need BOTH the service
-    delivering the task to that user endpoint's queue more than about a second after returning its task id (so it could
-    arrive while that endpoint quiesced, and not be acked) AND its start request reaching the manager more than 35 s
-    late (so the restart it causes comes after this look). The caller looks only where a new life starts no block by
-    itself (`init_blocks` 0), so a restart without our task bills nothing. Returns the states, each check's evidence by
-    its key, and why the evidence settled nothing (None: not looked, or all settled)."""
-    waiting = [c for c, st in zip(checks, states, strict=True) if st in ("pending", "unknown")]
-    if not waiting or any(c.what != "check" or c.block is None or c.tid is None or c.taken_at is None
-                          for c in waiting):
-        return states, {}, None
-    budget = min(bring_up._EVIDENCE_TIMEOUT_S, deadline - time.monotonic() - _EVIDENCE_RESERVE_S)
-    if budget < bring_up._EVIDENCE_MIN_S:
-        return states, {}, "this stop had no time left to look"
-    # each check's age, read BEFORE the command is sent: the login node's clock is read after it, so the check is
-    # never placed earlier on it than the service took it
-    now, mono = time.time(), time.monotonic()
-    wanted = [(warmth._check_key(c), c.block, (mono - c.taken_mono) if c.taken_mono is not None else (now - c.taken_at))
-              for c in waiting if c.block is not None and c.taken_at is not None]
-    try:
-        cmd = scheduler_ops._uep_evidence_cmd(eid, [b for _, b, _ in wanted])
-    except ValueError:  # an endpoint id that is not a UUID: no command is built from it
-        return states, {}, None
-    try:
-        out = await asyncio.wait_for(commands._login_runner(app)(cmd), timeout=budget)
-    except TimeoutError:
-        return states, {}, "the login node did not answer in time"
-    if out.phase != "complete" or out.exit_code != 0:
-        return states, {}, "the login channel was cold or busy"
-    found = scheduler_ops._read_uep_evidence(out.stdout or "", eid, wanted)
-    new = [("lost" if st in ("pending", "unknown") and (ev := found.get(warmth._check_key(c))) is not None and ev.lost
-            else st) for c, st in zip(checks, states, strict=True)]
-    why = next((ev.why for ev in found.values() if not ev.lost), None)
-    return new, found, why
-
-
-def _orphaned_stop(app: AppCtx, eid: str, pending: list[SentCheck], *, unknown: bool = False,
-                   store_problem: str | None = None, job: str | None = None) -> EndpointStatus:
-    """The login endpoint is OFFLINE/gone (the #44 liveness check poll_task got, applied here — found in review): "call
-    again in a few seconds" would loop forever. A block whose manager is gone exits on its own (workers lose their
-    manager). Our tasks are KEPT (in memory and on disk): an OFFLINE status can be transient, and a task of ours still
-    queued there can start a block once the endpoint is back — a later stop sees it.
-
-    So `down` only as a confirmed release's is: no task of ours `pending` (not known resolved; `unknown`: one's state
-    could not be read), the record of them trusted (`store_problem`) and no batch submit of unknown fate
-    (`live_work.unknown_note`). Otherwise `draining` (`offline_queued`): what may still start a block, that nothing
-    starts one while the endpoint is offline and a restart of it (connect_facility) is what would, that
-    teardown_endpoint ends it now (over SSH), and how the user finds such a block and ends it by its job id once the
-    endpoint is back. `job`: the bound block's scheduler job, read before the release dropped its shape — named once,
-    with the user's own check and cancel of it, as `_offline_with_commands` names it. `spend_stopped` false while a
-    task of ours is pending there (its state unread included: the side that errs high), else None (the record or a
-    batch submit leaves it unknown).
-    Follow-ups 2026-12-06: it answered `down` with a check of ours queued on the offline endpoint."""
-    queued: list[str] = []
-    plural = False
-    if pending:
-        what, plural = _check_words(pending, queue_word(app))
-        where = "queued or running" if any(c.what == "command" for c in pending) else "queued"
-        is_ = "may still be" if unknown else ("are still" if plural else "is still")
-        read = f" ({'their' if plural else 'its'} state could not be read from the service)" if unknown else ""
-        queued.append(f"{what} {is_} {where} there{read}")
-    if store_problem:
-        queued.append(f"hpc-bridge's record of the checks it sent to this endpoint cannot be trusted — {store_problem} "
-                      "— so a check of an earlier session may still be queued there")
-    if (unknown_batch := live_work.unknown_note(app)) is not None:
-        queued.append(unknown_batch)
-    rows_only = len(queued) == 1 and bool(pending) and all(c.what == "row" for c in pending)
-    if not queued:
-        return EndpointStatus(
-            status="down", block_state="cold", endpoint_id=eid,
-            notice=("the login endpoint is OFFLINE — the cancel cannot be dispatched through it (ORPHANED). "
-                    "A block without its manager exits on its own; nothing is spending through hpc-bridge, and no "
-                    "task of ours is queued there. Do not call stop_endpoint again while it is offline; "
-                    "connect_facility stands the endpoint up afresh."),
-        )
-    cancel, check, by_user = _scheduler_cmds(scheduler_of(app))
-    on_record = (f" The block hpc-bridge started there before, job {job}, may still be listed: the user checks it with "
-                 f"`{check.format(job=job)}` and ends it with `{cancel.format(job=job)}` in their own terminal on the "
-                 "facility." if job else "")
-    until = max((c.ceiling_at or 0.0 for c in pending), default=0.0)
-    st = _draining(app, eid, _unconfirmed_notice(
-        "offline_rows", what=what, it="them" if plural else "it", until=_wall_clock(until), job=on_record)
-        if rows_only and until else _unconfirmed_notice(
-        "offline_queued", what="; and ".join(queued),
-        it="them" if plural or len(queued) > 1 or unknown_batch is not None else "it", job=on_record,
-        listing=by_user.format(user="$USER"), cancel=cancel.format(job="<job>")))
-    st.block_job_id = job
-    st.spend_stopped = False if pending else None
-    return st
 
 
 @calls._fills_spend
@@ -1783,8 +1246,14 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
     return work_queue.beside_untied(app, _beside_a_newer_block(app, st, stops, asked, "teardown"), "teardown", about)
 
 
+def _deletes_endpoint(app: AppCtx) -> bool:
+    """Whether a teardown can delete the bound endpoint: hpc-bridge stood it up over SSH (the facility's `teardown()`).
+    One a facility runs, or the user does, is not ours to delete: a teardown lets go of it (`op="detach"`)."""
+    return facility_ssh(app).teardown is not None
+
+
 def _torn_down(app: AppCtx) -> None:
-    """A teardown's (or a facility endpoint's detach's) state clear: every shape dropped, its spend banked
+    """A teardown's (or a detach's, `_deletes_endpoint`) state clear: every shape dropped, its spend banked
     (`_drop_all_shapes`). Callers hold app.lock."""
     _drop_all_shapes(app, bank=True)
 
@@ -1817,11 +1286,11 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
         st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
         return _unused_yes_ended(app, await _teardown_seeded_store(app, st), "teardown")
-    if (facility_caps(app).teardown_deletes_endpoint and app.login_flow is not None
+    if (_deletes_endpoint(app) and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
-        # no Globus login stored: its release and its reads ride Globus Compute — so admission stops, and nothing else
-        # is done (never a manager stopped and deleted behind a block release that could not be sent). A facility
-        # endpoint's teardown is local (a detach), and runs as ever
+        # no Globus login stored: its cancel and its reads ride Globus Compute — so admission stops, and nothing else
+        # is done (never a manager stopped and deleted behind a block that could not be ended). A detach is local, and
+        # runs as ever
         async with app.lock:
             work_queue.pause_all(app, "teardown_endpoint was called: admission stops before anything is released")
             state = calls._standing_block(app, DEFAULT_SHAPE)
@@ -1888,7 +1357,7 @@ class _Act:
 
 # What a teardown may claim (`_teardown_endpoint_blocks` checks it inside its lock): the endpoint of the act that asked
 # about it (`_Act`), or nothing new (`_AWAIT_ONLY`: a call that asked nothing awaits a teardown under way, and starts
-# none) — this call's context alone, as the release's keep scope rides its stop's (scheduler_ops.RELEASE_KEEP)
+# none) — this call's context alone
 _AWAIT_ONLY = "await"
 _TEARDOWN_OF: ContextVar[_Act | str | None] = ContextVar("hpc_bridge_teardown_of", default=None)
 
@@ -2319,7 +1788,7 @@ async def _teardown_jobs(app: AppCtx, ledger_: tuple[bool, str | None]) -> tuple
 
 
 async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
-    """FULLY tear the endpoint down: release the billed block, then `gce stop` + delete the login
+    """FULLY tear the endpoint down: end the billed block's job, then `gce stop` + delete the login
     manager over SSH (the facility's `teardown()`), and clear ALL shape/state so nothing lingers.
     The rare, explicit 'destroy it' op — normally the login endpoint STAYS ONLINE for zero-SSH reuse
     and costs nothing; a later run_shell would re-bootstrap a fresh endpoint from scratch.
@@ -2329,8 +1798,9 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
 
     Everything that decides WHAT is torn down happens in ONE locked section with no await before it: the SSH
     teardown is claimed and snapshotted there (the task then runs on that facility and endpoint, whatever a
-    parallel connect_facility binds), and a facility MEP is detached there outright. A teardown awaiting
-    anything before claiming could be retargeted at the facility a parallel connect binds (review 2026-09-05 #3)."""
+    parallel connect_facility binds), and an endpoint that is not ours to delete is detached there outright. A teardown
+    awaiting anything before claiming could be retargeted at the facility a parallel connect binds (review 2026-09-05
+    #3)."""
     async with app.lock:
         task = app.teardown_task
         eid = app.state.endpoint_id
@@ -2342,14 +1812,14 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             # re-bound meanwhile (review round 1), or a call that asked nothing and found the teardown it would await
             # finished (review round 2): claimed by nothing, its answer saying what it did (`_teardown_rebound`)
             raise _Rebound
-        if task is None and eid is None and facility_caps(app).facility_endpoint and warmth._prune_left(app):
+        if task is None and eid is None and not counterpart_driver.serves(app) and warmth._prune_left(app):
             # already detached, but a block it left may still bill: say so again, never a bare 'down' (#178)
             return _left_blocks_status(app, None, None, "", op="detach")
         if task is None and eid is None:
             return EndpointStatus(status="down", block_state="cold", notice="no endpoint was up")
-        if task is None and not facility_caps(app).teardown_deletes_endpoint:
-            # A facility MEP is NOT ours to destroy (and there's no release channel): detach — drop our
-            # shapes/state so nothing of ours lingers — and say exactly that. The facility's endpoint
+        if task is None and not _deletes_endpoint(app):
+            # Not ours to destroy (a facility's endpoint, or one the user runs), and there's no release channel:
+            # detach — drop our shapes/state so nothing of ours lingers — and say exactly that. The endpoint
             # stays online; a block we left is reclaimed by its idle-release (see _stop_mep).
             assert eid is not None  # the no-endpoint case returned above
             if busy := calls._busy_block_refusal(app, eid, op="detach"):  # detaching would lose results, not idle it
@@ -2360,11 +1830,11 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
             current = warmth._leave_block(app, DEFAULT_SHAPE, rt, how="detach") if rt is not None else None
             # banks the compute shape too (its hours stay in the session's spend: the boundary says it); tasks cleared
             _torn_down(app)
-            # `down`: OUR state is fully cleared; the facility's endpoint is untouched — and so is its block
+            # `down`: OUR state is fully cleared; the endpoint is untouched — and so is its block
             return _left_blocks_status(app, eid, current, lost, op="detach")
         if task is None:
             assert eid is not None  # the no-endpoint case returned above
-            app.teardown_eid, app.teardown_release, app.teardown_asked_code = eid, None, False
+            app.teardown_eid, app.teardown_release, app.teardown_asked_code = eid, False, False
             # a repair a cancelled call left running is cancelled here (no await: the claim stays one step) and the
             # teardown task waits for it to unwind before the login-node ops (review round 2, 2026-10-31)
             warmth._abandon_env_repairs(app)
@@ -2402,32 +1872,24 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
 
 async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
     """The SSH teardown, start to finish, as ONE task on the facility/endpoint snapshotted when it was claimed:
-    release the block, stop its spend clock, gate on a one-time code if needed, then the login-node ops. Never
+    end the block's job, stop its spend clock, gate on a one-time code if needed, then the login-node ops. Never
     raises — _await_teardown returns its result to whichever call is waiting."""
     try:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
         if (kept := await _teardown_node_jobs(app, fac, eid)) is not None:
             return kept
-        await _teardown_steward_end(app, eid)   # a steward cancels its block's own job first, once drained
-        # halt spend first (a confirmed stop is stop_endpoint's job); what the release achieved is reported
-        asked = app.blocks_asked   # the blocks the release below speaks of: a later yes's is none of them
-        confirmed, _detail = await scheduler_ops._release_blocks_over_login(app, eid, commands._login_runner(app))
-        app.teardown_release = bool(confirmed)
-        # The block is being released: stop its spend clock NOW, as stop_endpoint does — not after the login-node
-        # ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The spend
-        # stays in the session total (app.released_spend) — to the block's latest end when the release is not
-        # confirmed: it may run on to its idle-release or its walltime (review round 6), and is named as the stop's is
-        await warmth._drop_compute_shape(app, released=bool(confirmed))
-        # (until the endpoint is deleted, a check of ours still queued there may start one more block)
-        queued = warmth._unresolved_count(app, eid, ([], None)) > 0
-        if confirmed and spend_view.settle_released(app, eid, asked=asked, queued=queued):
+        # nothing of the endpoint's blocks is left: stop the spend clock NOW, as stop_endpoint does — not after the
+        # login-node ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The
+        # spend stays in the session total (app.released_spend)
+        asked = app.blocks_asked   # the blocks that end speaks of: a later yes's is none of them
+        app.teardown_release = True
+        await warmth._drop_compute_shape(app)
+        if spend_view.settle_released(app, eid, asked=asked):
             # a block no worker answered on: what its job billed is read now, while the login node still answers
             with contextlib.suppress(Exception):   # (unread: its row says at most what it was confirmed for)
                 await asyncio.wait_for(governance.tick(app), TEARDOWN_READ_S)
-        if confirmed:
-            async with app.lock:
-                app.ssh_left.pop(eid, None)
-                warmth._end_left_behind(app, eid)
+        async with app.lock:
+            app.ssh_left.pop(eid, None)
         gate = await _teardown_preauth_gate(app, eid, fac=fac)
         if gate is not None:
             return gate
@@ -2436,37 +1898,10 @@ async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
         return _teardown_failed(app, eid, _raised("teardown", exc), fac=fac)
 
 
-async def _teardown_steward_end(app: AppCtx, eid: str) -> None:
-    """The teardown's `end()` to the stewards of the session's block records (stewards.end_blocks), before its
-    release, only after a drain as the stop's (`_drained`): every task of ours on the endpoint known resolved — this
-    process's, and the record's on disk (read off the loop, at most 5 s) — no batch submit of unknown fate, nothing of
-    ours on the block. Bounded (stewards.STOP_READ_S + STOP_END_S); the release runs as ever and its answer is
-    unchanged. Stewards off: nothing. Never raises: the teardown goes on whatever this did."""
-    if not app.stewards:
-        return
-    try:
-        await warmth._flush_all(app, timeout=5.0)
-        disk = await warmth._read_checks(eid, 5.0)
-        async with app.lock:
-            rt = app.shapes.get(DEFAULT_SHAPE)
-            drained = (warmth._unresolved_count(app, eid, disk) == 0 and live_work.in_flight_note(app) is None
-                       and calls._block_work(app, then="teardown_endpoint") is None
-                       and _drained(app, warmth._current_checks(app, rt), None))
-        if drained:
-            await stewards.end_blocks(app, eid, keep=_kept_requests())
-    except Exception as exc:  # noqa: BLE001 - a witness's step: the release decides what is torn down
-        print(f"hpc-bridge: the teardown's steward step failed ({type(exc).__name__}: {exc})", file=sys.stderr)
-
-
 def _release_words(app: AppCtx, *, sentence: bool = False) -> str:
     """What is TRUE of this teardown's block release, for the agent to relay (`sentence`: capitalised to open one)."""
-    if app.teardown_release is None:
-        words = "the block release is still in progress (the login channel may be warming)"
-    elif app.teardown_release:
-        words = "the block release went through"
-    else:
-        words = ("the block release was dispatched but NOT confirmed — the login channel stayed cold, so the block may "
-                 "run until the facility's idle-release or its walltime")
+    words = ("the block release went through" if app.teardown_release else
+             "the block release is still in progress (the login channel may be warming)")
     return words[:1].upper() + words[1:] if sentence else words
 
 
@@ -2495,9 +1930,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
     the facility snapshotted when the teardown was claimed, never whatever is bound by the time this runs. `asked`: the
     blocks asked for before its release began (`cost.all_gone`); None: every one."""
     fac = fac if fac is not None else app.facility
-    released = ("block released" if app.teardown_release is not False else
-                "block release dispatched but NOT confirmed — the facility's idle-release is the backstop")
-    notice = f"endpoint fully torn down ({released}; manager gce-stopped + deleted)"
+    notice = "endpoint fully torn down (block released; manager gce-stopped + deleted)"
     teardown = ssh_of(fac).teardown
     report: Any = None
     if teardown is not None:
@@ -2561,7 +1994,7 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
                        f"another session) — never close it yourself; if the user wants it closed now, they run "
                        f"`{report['ssh_kept']}` in their own terminal"
                        if report.get("ssh_kept") else "")
-                notice = f"endpoint fully torn down ({released}; {deleted}; {creds}{ssh})"
+                notice = f"endpoint fully torn down (block released; {deleted}; {creds}{ssh})"
                 if report.get("record_error"):   # the login node's work is done; only the local record is stale
                     notice += f". But {report['record_error']}"
                 # what of it is left on that login node, read there after the teardown (the value-study pilot)
@@ -2572,19 +2005,11 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
         # — unless a connect meanwhile bound a NEW endpoint: that state is its, not this teardown's to clear
         if app.state.endpoint_id in (eid, None):   # its blocks' hours stay in the session's spend (the boundary's)
             _torn_down(app)
-        warmth._forget_checks(app, eid)  # the endpoint is deleted, and its user endpoints with our checks with it
         app.ssh_left.pop(eid, None)
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
-        if app.teardown_release is not False:   # its blocks were released with it: a block left behind earlier work too
-            warmth._end_left_behind(app, eid)
-            cost.all_gone(app, eid, asked=asked)
-            governance.end_gone_blocks(app, eid)
-        else:   # a block left there behind earlier work runs on, and no stop of ours reaches it now: the user's cancel
-            for b in app.left_behind:
-                if b.endpoint_id == eid:
-                    b.no_stop = True
-        earlier.end_endpoint(app, eid, "teardown")   # its blocks were released with it: their records close
-    await warmth._flush_all(app, timeout=5.0)  # its record goes before the answer says it is gone
+        cost.all_gone(app, eid, asked=asked)
+        governance.end_gone_blocks(app, eid)
+        earlier.end_endpoint(app, eid, "teardown")   # their records close
     gone = report.get("footprint") if isinstance(report, dict) else None
     return EndpointStatus(
         status="down",
@@ -2651,8 +2076,8 @@ async def _teardown_preauth_gate(app: AppCtx, eid: str, *, fac: Any = None) -> E
     """Teardown is the one post-bootstrap op that MUST SSH the login node (`gce stop` + delete run there).
     On a one-time-code facility with no shared connection open, ask for the code BEFORE any SSH — the same
     handoff connect_facility uses — instead of letting `stop`/`delete` fail their BatchMode logins and then
-    reporting "DELETE FAILED" about an endpoint that is in fact still running. The block release above has
-    already gone over AMQP, so spend is halted before the user is asked for anything. None = proceed."""
+    reporting "DELETE FAILED" about an endpoint that is in fact still running. The block's job has already been
+    ended, so spend is halted before the user is asked for anything. None = proceed."""
     fac = fac if fac is not None else app.facility
     gate = await _login_gate(app, fac)
     if gate is None:

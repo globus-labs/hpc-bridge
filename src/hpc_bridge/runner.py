@@ -89,8 +89,6 @@ class CanaryResult:
     # ...and the exception parsl's block error names (`block_error`), read from the same full text: what made a block's
     # submission fail when the scheduler never answered (a full home, a submit command that timed out). None: none.
     block_error: str | None = None
-    # `submit` is the scheduler's answer to hpc-bridge's own submit (a node job's): no user endpoint's log holds more.
-    direct: bool = False
     # When the worker's answer actually arrived (time.monotonic) — it can predate this call when the answer came in
     # while nobody was waiting; warmth is dated from it, not from when it was read.
     answered_at: float | None = None
@@ -733,12 +731,6 @@ def never_sent(fut) -> bool:
     return isinstance(status, int) and 400 <= status < 500
 
 
-def _may_be_queued(fut) -> bool:
-    """A canary future that may still be a task queued on the endpoint: no worker answered it, and the web service
-    may have taken it (`never_sent` says when it certainly did not)."""
-    return not _answered(fut) and not never_sent(fut)
-
-
 def _task_client(executor) -> Any:
     """The SDK Client behind an Executor (`get_task`, `get_batch_result`), or None."""
     return getattr(executor, "client", None) if executor is not None else None
@@ -765,11 +757,6 @@ def _canary_result(res: object, answered_at: float) -> CanaryResult:
                         worker_remaining_s=_float_or_none(_parse_canary_tagged(stdout, _CANARY_REMAINING)),
                         worker_count=_int_or_none(_parse_canary_tagged(stdout, _CANARY_WORKERS)),
                         block_measure=parse_measure(stdout))
-
-
-def answered_job(res: object) -> str | None:
-    """The scheduler job the worker that answered a canary runs in, or None when its answer does not say."""
-    return _parse_canary_tagged(getattr(res, "stdout", "") or "", _CANARY_JOB)
 
 
 def _float_or_none(v: str | None) -> float | None:
@@ -846,21 +833,7 @@ class GlobusRunner:
         self._last_proof: float | None = None       # when one of this runner's tasks last answered (monotonic)
         self._proof_at_send: float | None = None    # …as it stood when the current check was sent
         self._skip_gen: int | None = None           # an Executor generation whose first answer is not learnt
-        # Every canary this runner SENT that may still be queued, with when (wall clock), and the SDK Client that
-        # looks a task up (`sent_checks`): a stop answers `down` only once each has resolved, since a check still
-        # queued can make the endpoint start a block for it.
-        self._sent: list[tuple[Any, float]] = []
-        # The block request each of those was sent for (the `hpcb_block` of this runner's config AT ITS SEND, by future
-        # id): a stop matches a check to its own compute user endpoint by it (stopping._settle_by_evidence). Read at the
-        # send, never later — the shape's config can be the same dict and gets a new request's number after it.
-        self._sent_blocks: dict[int, Any] = {}
-        # When this process first SAW each one's task id (wall clock and monotonic, by future id): the service took the
-        # task before that — an upper bound on when it did. `Executor.submit` only queues a task; the SDK sends it later
-        # (batched, rate-limited, retried), so the submit's time says nothing of when the service had it.
-        self._taken: dict[int, tuple[float, float]] = {}
-        self._client: Any = None
-        # Called right after a canary is submitted, before its wait (warmth._confirm_worker records it on disk).
-        self.on_sent: Any = None
+        self._client: Any = None   # the SDK Client of the last send: it looks a task up after a `close` too
         # The function id each function task's source was registered as (`submit_function`): the SDK's Executor
         # refuses the same source twice, and the id is the service's, good on any Executor of this runner's.
         self._source_ids: dict[str, str] = {}
@@ -1389,17 +1362,7 @@ class GlobusRunner:
             self._canary_sent_wall, self._canary_sent_mono = time.time(), time.monotonic()
             with self._learn_lock:   # the worker's last proof of life as this check went out (`_learn_from`)
                 self._proof_at_send = self._last_proof
-            self._sent = [(f, at) for f, at in self._sent if _may_be_queued(f) and not self._read(f)] + [
-                (fut, self._canary_sent_wall)]
-            self._sent_blocks = {id(f): self._sent_blocks.get(id(f)) for f, _ in self._sent[:-1]}
-            self._taken = {id(f): self._taken[id(f)] for f, _ in self._sent[:-1] if id(f) in self._taken}
-            self._sent_blocks[id(fut)] = (self.user_endpoint_config or {}).get("hpcb_block")
             self._client = _task_client(self._ex) or self._client
-            if self.on_sent is not None:  # the caller records it NOW, before the wait (a restart must still see it)
-                try:
-                    self.on_sent()
-                except Exception:  # noqa: BLE001 - a record that cannot be written never fails the check
-                    pass
 
             def _stamp(f, runner=self):  # runs on the SDK's thread; only for the canary still current
                 if runner._canary_fut is f and id(f) not in runner._rest_ok:
@@ -1503,48 +1466,6 @@ class GlobusRunner:
         """The SDK Client that looks this runner's tasks up by id (`get_task`, `get_batch_result`) — kept from the last
         send, so it works after `close()` — or None before anything was sent."""
         return _task_client(self._ex) or self._client
-
-    def sent_checks(self) -> list[tuple[Any, Any, float]]:
-        """(future, client, sent_at) for each canary this runner sent that may still be queued (no worker answered it):
-        its SDK future — `task_id` once the web service registered it —, the SDK Client that looks it up (kept from the
-        send, so it works after this runner's close) and when it was sent (wall clock). `close()` cancels only tasks
-        never handed to the web service; one it took stays queued on the endpoint whatever happens here, and its
-        future can also fail on the client's side alone (the result watcher quitting), so the caller asks the service
-        by task id (warmth._check_states)."""
-        client = self.task_client()
-        return [(f, client, at) for f, at in self._sent if _may_be_queued(f) and not self._read(f)]
-
-    def _read(self, fut: Any) -> bool:
-        """A look by task id read `fut`'s verdict at the service: it is not queued any more, whatever its SDK future
-        (left pending: never written from here) says — so it leaves `sent_checks`, the record on disk and a stop's
-        evidence (review round 4, U2)."""
-        tid = getattr(fut, "task_id", None)
-        return isinstance(tid, str) and tid in self._settled
-
-    def _seen(self, fut: Any) -> tuple[float, float] | None:
-        key = id(fut)
-        if key not in self._taken and getattr(fut, "task_id", None) and any(f is fut for f, _ in self._sent):
-            self._taken[key] = (time.time(), time.monotonic())
-        return self._taken.get(key)
-
-    def taken_at(self, fut: Any) -> float | None:
-        """When this process first saw the task id of a canary in `sent_checks` (wall clock, for the record): the
-        service had taken it by then. Stamped by the first caller that sees the id — the server's id watcher looks every
-        50 ms to 2 s after a send (warmth._watch_ids) —, so it is never earlier than the service took it. None while it
-        has no id."""
-        seen = self._seen(fut)
-        return seen[0] if seen is not None else None
-
-    def taken_mono(self, fut: Any) -> float | None:
-        """`taken_at` on this process's monotonic clock: what an age is measured from here, so a step of the wall clock
-        cannot make a check look older than it is."""
-        seen = self._seen(fut)
-        return seen[1] if seen is not None else None
-
-    def sent_block(self, fut: Any) -> Any:
-        """The block request (`hpcb_block`) a canary in `sent_checks` was sent for, as this runner's config read at its
-        send; None when it had none (the login shape, a facility endpoint, an endpoint of an earlier plugin)."""
-        return self._sent_blocks.get(id(fut))
 
     @property
     def canary_pending(self) -> bool:
