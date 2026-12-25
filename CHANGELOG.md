@@ -323,7 +323,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   answered so too: its check could start one more. Make the same call again once it has ended.
 - **A batch whose rows were presumed lost ends once their block has** (SSH route). After a server restart such rows
   were left out of the look at the scheduler, so they were never settled and their batch never finished. They are now
-  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`.
+  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`. A paused or cancelled
+  batch looks for it in the background too, for up to a day past their walltime.
 - **A row whose result can only be read at the service is not lost to the end of its block before that read** (SSH
   route): a row a gone server sent, one presumed lost, or one whose result channel failed. It was settled `lost`, or
   run again, as soon as the scheduler said its block had ended, also where its task had finished and the last read of it

@@ -1883,6 +1883,39 @@ async def test_ssh_rows_presumed_lost_are_settled_when_their_block_ends(monkeypa
     assert work_queue._rest_s(app, bid) is None
 
 
+async def test_the_loop_of_a_cancelled_batch_goes_on_until_its_presumed_lost_rows_are_settled(monkeypatch):
+    """An aborted batch admits nothing, and two rows of it are presumed lost: its loop asks the scheduler about their
+    block with no tool call, and ends once they are settled."""
+    from hpc_bridge import server, work_queue
+
+    app, bid, _runner, _tids, later = await _presumed_lost_then_ended(monkeypatch)
+    _login_through(monkeypatch, _login_fake([], sacct="RUNNING"))
+    await server._cancel(app, bid, "abort")
+    assert app.ledger.counts(bid)["presumed_lost"] == 2 and app.ledger.batch(bid)["state"] == "cancelled"
+    assert work_queue._rest_s(app, bid) is not None
+    _login_through(monkeypatch, _login_fake([], sacct="CANCELLED"))
+    await later(30)
+    await later(15)
+    assert app.ledger.counts(bid)["lost"] == 2
+    await later(15)
+    assert work_queue._rest_s(app, bid) is None
+
+
+async def test_the_loop_asks_about_presumed_lost_rows_for_a_day_at_most(monkeypatch):
+    """The scheduler never says what became of their block's job: the loop of a batch that admits nothing ends a day
+    after their walltime."""
+    from hpc_bridge import server, work_queue
+
+    app, bid, _runner, _tids, later = await _presumed_lost_then_ended(monkeypatch)
+    _login_through(monkeypatch, _login_fake([], sacct=""))
+    await server._cancel(app, bid, "abort")
+    await later(20 * 3600)
+    assert work_queue._rest_s(app, bid) is not None
+    await later(4 * 3600)
+    assert app.ledger.counts(bid)["presumed_lost"] == 2
+    assert work_queue._rest_s(app, bid) is None
+
+
 async def test_ssh_idempotent_rows_presumed_lost_are_sent_again_once_their_block_ended(monkeypatch):
     """Of an idempotent batch they go back to the backlog on that evidence, as rows in flight do."""
     app, bid, _runner, _tids, later = await _presumed_lost_then_ended(monkeypatch, idempotent=True)
@@ -2281,6 +2314,30 @@ async def test_ssh_rows_of_an_aborted_batch_are_not_put_back_when_their_block_en
     counts = app.ledger.counts(bid)
     assert (counts["presumed_lost"], counts["backlog"], counts["lost"]) == (0, 0, 2), counts
     assert app.ledger.batch(bid)["state"] == "cancelled"
+
+
+async def test_a_batch_with_a_row_on_a_live_block_does_not_only_wait_for_reads(monkeypatch):
+    """One row of a block that ended waits for a read of its result, and the other was sent again on the next block:
+    the batch is not said to wait for that read alone."""
+    from hpc_bridge import server, warmth, work_queue
+
+    clock = [time.time()]
+    batch_clock(monkeypatch, lambda: clock[0])
+    _login_through(monkeypatch, _login_fake([]))
+    app, _rt, runner = await _batch_app(workers=3)
+    bid = (await _start(app, n=2, idempotent=True)).batch_id
+    runner.futures[0].fail(RuntimeError("SDK thread quit unexpectedly."))
+    _reads_fail(monkeypatch, runner)
+    clock[0] += 60
+    await work_queue.tick(app, bid)
+    assert [r["state"] for r in app.ledger.tasks(bid)] == ["in_flight", "backlog"]
+    async with app.lock:
+        warmth._drop_compute_shape_locked(app)                          # (as a stop does)
+    await server._run_batch(app, batch_id=bid, confirm_spend=True)
+    assert [r["state"] for r in app.ledger.tasks(bid)] == ["in_flight", "in_flight"]
+    assert [r.idx for r in app.batches[bid].backend.facts().unread] == [0]
+    st = work_queue._status_of(app, bid)
+    assert st.phase == "admitting" and st.reason is None, st
 
 
 @pytest.mark.parametrize("answer, state", [("its worker died", "lost"), ("it ran nothing", "cancelled")])
