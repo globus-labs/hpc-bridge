@@ -255,19 +255,6 @@ def stop_check_wait_s() -> float:
     return min(max(0.0, _env_float("HPC_BRIDGE_STOP_CHECK_WAIT_S", STOP_CHECK_WAIT_S)), _STOP_CHECK_WAIT_MAX_S)
 
 
-# Heartbeats (30 s each) an idle COMPUTE user endpoint stays up before it exits (Profile.uep_idle_heartbeats), written
-# into the UEP template when hpc-bridge configures an endpoint — so a change applies to endpoints configured after it.
-UEP_IDLE_HEARTBEATS = 20
-
-
-def uep_idle_heartbeats() -> int:
-    """HPC_BRIDGE_UEP_IDLE_HEARTBEATS, else UEP_IDLE_HEARTBEATS: a whole number >= 0, written into the template of an
-    endpoint hpc-bridge configures from now on. 0 there keeps every compute user endpoint running once started, so such
-    an endpoint gets no fresh one per block request. An endpoint configured earlier keeps what its own template says."""
-    raw = _env_float("HPC_BRIDGE_UEP_IDLE_HEARTBEATS", UEP_IDLE_HEARTBEATS)
-    return int(raw) if math.isfinite(raw) and raw >= 0 else UEP_IDLE_HEARTBEATS
-
-
 def charge_factor() -> float | None:
     """HPC_BRIDGE_CHARGE_FACTOR: what one node-hour of a billed block costs, in the allocation's units — or None when
     it is not set (or not a number of 0 or more): the rate is then not known, and `session_spend` counts node-hours

@@ -1,7 +1,9 @@
 import asyncio
 import base64
+from pathlib import Path
 
 import jinja2
+import jinja2.sandbox
 import pytest
 import yaml as _yaml
 
@@ -15,7 +17,7 @@ from hpc_bridge.facility.remote import (
     is_interactive_auth_failure,
 )
 from hpc_bridge.profile import Profile
-from hpc_bridge.shapes import shape_config
+from hpc_bridge.shapes import BUILD_UEC_KEY, LOGIN_WORKERS, plain_login_config, shape_config
 
 
 def _profile():
@@ -99,142 +101,107 @@ def _sanitize_user_json(opts):
 def _render(template_str, user_opts):
     # Faithfully mirror render_config_user_template: sanitize user_opts (json.dumps strings)
     # THEN render with StrictUndefined, exactly as the endpoint manager does.
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env = jinja2.sandbox.SandboxedEnvironment(undefined=jinja2.StrictUndefined)
     return _yaml.safe_load(env.from_string(template_str).render(**_sanitize_user_json(user_opts)))
 
 
-def test_template_renders_localprovider_for_login_shape():
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, _defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, shape_config("login"))
-    assert cfg["engine"]["provider"]["type"] == "LocalProvider"
+# ---- the endpoint's template: the login shape, on the login node, and nothing else ----------------------------------
+
+def test_the_module_holds_one_template_and_names_no_compute_block():
+    # hpc-bridge submits a personal endpoint's compute itself (counterpart_driver, counterpart_pool): a second template,
+    # or a scheduler's provider in this one, would be a second way to spend
+    import ast
+
+    tree = ast.parse(Path(remote.__file__).read_text())
+    texts = [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    banned = ("SlurmProvider", "PBSProProvider", "SrunLauncher", "SimpleLauncher", "SingleNodeLauncher",
+              "nodes_per_block:", "walltime:")
+    said = [f"line {n.lineno}: {word}" for n in texts for word in banned if word in n.value]
+    assert said == []
+    templates = [n.lineno for n in texts if "\nengine:\n" in "\n" + n.value]
+    assert len(templates) == 1, templates
 
 
-def test_template_renders_slurmprovider_for_slurm_shape():
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, _defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, shape_config("compute", partition="debug", account="ACC"))
-    prov = cfg["engine"]["provider"]
-    assert prov["type"] == "SlurmProvider"
-    assert prov["partition"] == "debug" and prov["account"] == "ACC"
-    assert prov["min_blocks"] == 0 and prov["max_blocks"] == 1
-
-
-def test_template_defaults_to_slurm_account_from_profile():
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, {**defaults, **shape_config("compute")})
-    assert cfg["engine"]["provider"]["account"] == "ACC"
-
-
-def test_slurm_provider_params_survive_the_manager_sanitizer():
-    # Regression: the manager json.dumps's string user_opts, so a template `{% if
-    # provider_type == 'SlurmProvider' %}` saw '"SlurmProvider"' and fell through to the
-    # else branch, dropping partition/account/walltime entirely (the job then ran on the
-    # facility default partition with no account). The bool `compute` guard fixes it.
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    assert prov["partition"] == "debug" and prov["account"] == "ACC"
-    assert prov["walltime"] and "launcher" in prov  # full slurm block, not the else branch
-
-
-def test_pbs_template_renders_pbsproprovider_compute_shape():
-    f = SlurmFacility(_pbs_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    assert prov["type"] == "PBSProProvider"
-    assert prov["queue"] == "debug"           # partition slot renders under the queue key
-    assert prov["account"] == "ACC"
-    assert prov["cpus_per_node"] == 32
-    assert prov["min_blocks"] == 0
-    # SingleNodeLauncher, not MpiExecLauncher: live Polaris validation showed MpiExecLauncher's
-    # generated mpiexec command is incompatible with Polaris's PALS mpiexec under the pinned Parsl
-    # (it printed usage and the worker pool never launched). A single-node block (nodes_per_block=1,
-    # hpc-bridge's model) doesn't need mpiexec; SingleNodeLauncher runs the pool directly.
-    assert prov["launcher"]["type"] == "SingleNodeLauncher"
-    assert "partition" not in prov            # PBS uses queue, not partition
-    assert prov["scheduler_options"] == "#PBS -l filesystems=home:eagle"
-
-
-def test_pbs_template_login_shape_is_localprovider():
-    f = SlurmFacility(_pbs_profile(), cli=None)
-    tmpl, _defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, shape_config("login"))
-    assert cfg["engine"]["provider"]["type"] == "LocalProvider"
-
-
-def test_pbs_provider_params_survive_the_manager_sanitizer():
-    f = SlurmFacility(_pbs_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    assert prov["queue"] == "debug" and prov["account"] == "ACC"  # full block, not else branch
-
-
-def test_slurm_template_still_selected_for_slurm_profile():
-    f = SlurmFacility(_profile(), cli=None)  # _profile() defaults scheduler="slurm"
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    assert prov["type"] == "SlurmProvider" and prov["partition"] == "debug"
-
-
-def test_worker_init_not_double_encoded_through_sanitizer():
-    # Regression: the sanitizer already quotes strings, so an extra `| tojson` on worker_init
-    # double-encoded it ('"module load ..."' with literal quotes), and the worker tried to run
-    # the whole quoted string as one command. worker_init must be the bare command.
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    wi = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]["worker_init"]
-    assert wi == _profile().worker_init  # exact command, no wrapping quotes
-    assert not wi.startswith('"')
-
-
-def test_template_max_blocks_and_nodes_per_block_default_and_override():
+@pytest.mark.parametrize("mode", ["batch", "interactive"])
+def test_slurm_and_pbs_endpoints_get_the_same_template(mode):
+    # the site's own values aside (its interface, its env_setup), which are not the scheduler's
     from dataclasses import replace as _dc_replace
 
-    # profile defaults flow into the rendered slurm provider
-    prof = _dc_replace(_profile(), max_blocks=4, nodes_per_block=3)
-    f = SlurmFacility(prof, cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    assert prov["max_blocks"] == 4 and prov["nodes_per_block"] == 3
-    assert prov["min_blocks"] == 0  # idle-release cost net unchanged
-
-    # a per-task user_endpoint_config overrides the profile default
-    over = _render(tmpl, shape_config("compute", max_blocks=9, nodes_per_block=2))
-    assert over["engine"]["provider"]["max_blocks"] == 9
-    assert over["engine"]["provider"]["nodes_per_block"] == 2
+    slurm = _profile()
+    pbs = _dc_replace(slurm, scheduler="pbs", cpus_per_node=32, scheduler_options="#PBS -l filesystems=home",
+                      partition="other", account="", walltime="02:00:00", max_blocks=4, nodes_per_block=3,
+                      available_accelerators=4, max_workers_per_node=9)
+    one, two = (SlurmFacility(p, cli=None).config_template(Profile(mode=mode))[0] for p in (slurm, pbs))
+    assert one == two and "@@" not in one
 
 
-def test_template_max_blocks_configurable_for_local_shape():
+def _login_configs(defaults):
+    """What each runner of the login shape sends: the session's, an env build's, and the bare one (`plain_login_config`)."""
+    return {"session": ({**defaults, **shape_config("login")}, LOGIN_WORKERS),
+            "build": ({**defaults, **shape_config("login"), BUILD_UEC_KEY: True, "max_workers_per_node": 1}, 1),
+            "plain": (plain_login_config(), 1)}
+
+
+@pytest.mark.parametrize("profile", [_profile, _pbs_profile], ids=["slurm", "pbs"])
+@pytest.mark.parametrize("runner", ["session", "build", "plain"])
+def test_the_template_renders_the_login_shape_for_every_runner(profile, runner):
+    prof = profile()
+    fac = SlurmFacility(prof, cli=None)
+    tmpl, defaults = fac.config_template(Profile(mode="batch", max_idletime_s=300))
+    uec, workers = _login_configs(defaults)[runner]
+    assert _render(tmpl, fac.dispatch_uec(uec)) == {"engine": {
+        "type": "GlobusComputeEngine", "run_in_sandbox": True, "max_workers_per_node": workers,
+        "address": {"type": "address_by_interface", "ifname": prof.interface},
+        "job_status_kwargs": {"max_idletime": 300.0, "strategy_period": 5},
+        "provider": {"type": "LocalProvider", "init_blocks": 1, "min_blocks": 0, "max_blocks": 1}}}
+
+
+def test_a_config_that_says_no_worker_count_gets_the_login_shapes():
+    tmpl, _ = SlurmFacility(_profile(), cli=None).config_template(Profile())
+    engine = _render(tmpl, {})["engine"]
+    assert engine["max_workers_per_node"] == LOGIN_WORKERS and engine["address"]["ifname"] == "ib0"
+    assert isinstance(engine["job_status_kwargs"]["max_idletime"], float)
+
+
+OLDER = Path(__file__).parent / "pool_fixtures"   # what hpc-bridge 0.1.27 wrote: a compute branch for each scheduler
+
+
+@pytest.mark.parametrize("profile,older", [(_profile, "slurm-template-0.1.27.yaml.j2"),
+                                           (_pbs_profile, "pbs-template-0.1.27.yaml.j2")], ids=["slurm", "pbs"])
+@pytest.mark.parametrize("runner", ["session", "build", "plain"])
+def test_an_endpoint_an_older_hpc_bridge_configured_still_serves_the_login_shape(profile, older, runner):
+    # its template asks for a scheduler's block unless the config says `compute: False` and names the LocalProvider
+    fac = SlurmFacility(profile(), cli=None)
+    _tmpl, defaults = fac.config_template(Profile())
+    uec, workers = _login_configs(defaults)[runner]
+    engine = _render((OLDER / older).read_text(), fac.dispatch_uec(uec))["engine"]
+    assert engine["provider"] == {"type": "LocalProvider", "init_blocks": 1, "min_blocks": 0, "max_blocks": 1}
+    assert engine["max_workers_per_node"] == workers
+
+
+def test_the_real_endpoint_builds_the_login_shape_from_the_template(tmp_path):
+    # globus-compute-endpoint itself (Linux CI): its renderer, then its loader, which builds the engine and provider
     from dataclasses import replace as _dc_replace
+    from types import SimpleNamespace
 
-    f = SlurmFacility(_dc_replace(_profile(), max_blocks=5), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("login")})["engine"]["provider"]
-    assert prov["type"] == "LocalProvider" and prov["max_blocks"] == 5
-
-
-def test_template_emits_available_accelerators_only_when_set():
-    from dataclasses import replace as _dc_replace
-
-    # unset -> the key is omitted entirely
-    f0 = SlurmFacility(_profile(), cli=None)
-    t0, d0 = f0.config_template(Profile(mode="interactive"))
-    assert "available_accelerators" not in _render(t0, {**d0, **shape_config("compute")})["engine"]
-
-    # int count
-    f1 = SlurmFacility(_dc_replace(_profile(), available_accelerators=4), cli=None)
-    t1, d1 = f1.config_template(Profile(mode="interactive"))
-    assert _render(t1, {**d1, **shape_config("compute")})["engine"]["available_accelerators"] == 4
-
-    # explicit device list
-    f2 = SlurmFacility(
-        _dc_replace(_profile(), available_accelerators=["gpu0", "gpu1"]), cli=None
-    )
-    t2, d2 = f2.config_template(Profile(mode="interactive"))
-    eng = _render(t2, {**d2, **shape_config("compute")})["engine"]
-    assert eng["available_accelerators"] == ["gpu0", "gpu1"]
+    utils = pytest.importorskip("globus_compute_endpoint.endpoint.config.utils")
+    me = SimpleNamespace(pw_name="u", pw_uid=1, pw_gid=1, pw_gecos="", pw_dir="/home/u", pw_shell="/bin/bash")
+    who = SimpleNamespace(local_user_record=me, matched_identity="", globus_identity_candidates=[])
+    prof = _dc_replace(_profile(), interface="lo", worker_init="module load x # {{ 7*7 }} {% raw %}")
+    fac = SlurmFacility(prof, cli=None)
+    tmpl, defaults = fac.config_template(Profile())
+    for uec, workers in _login_configs(defaults).values():
+        if "interface" not in uec:
+            uec = {**uec, "interface": "lo"}
+        text = utils.render_config_user_template(None, tmpl, tmp_path / "t.yaml.j2", who,
+                                                 user_opts=fac.dispatch_uec(uec))
+        config = utils.load_config_yaml(text)
+        try:
+            executor = config.engine.executor
+            assert type(executor.provider).__name__ == "LocalProvider" and executor.provider.max_blocks == 1
+            assert executor.max_workers_per_node == workers
+        finally:
+            config.engine.shutdown()
 
 
 def test_slurm_facility_satisfies_protocol():
@@ -285,10 +252,6 @@ class _FakeRemoteCLI:
 
     async def remove_uep_dirs(self, endpoint_id, name=None):
         self.calls.append(("remove_uep_dirs", endpoint_id))
-
-    async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
-        self.calls.append(("cancel_blocks", endpoint_id, scheduler))
-        return []
 
     def rebind(self, host):
         self.calls.append(("rebind", host))
@@ -437,25 +400,8 @@ async def test_provision_fresh_configures_writes_and_starts():
     assert ("start", "hpc-bridge") in cli.calls
     assert "amqp_port: 443" in cli.written["manager"]  # firewall-friendly AMQP in manager cfg
     assert "HPC-Bridge Test" in cli.written["manager"]  # human display_name, not the dir name
-    assert "provider_type" in cli.written["uep"]  # template references the var, not a literal
+    assert "type: LocalProvider" in cli.written["uep"]  # the login shape: compute runs as jobs of hpc-bridge's own
     assert "run_in_sandbox: true" in cli.written["uep"]  # ShellFunctions expect a sandbox (per-task dir)
-
-
-async def test_provision_knows_its_endpoint_gives_fresh_compute_user_endpoints():
-    # it just wrote this plugin's template: no read needed (the web service may still serve the old one for seconds)
-    cli = _FakeRemoteCLI(status=None)
-    fac = SlurmFacility(_profile(), cli=cli)
-    assert fac.fresh_ueps is False and fac.logs_block_requests is False
-    await fac.provision(Profile(mode="interactive"))
-    assert fac.fresh_ueps is True and "idle_heartbeats_soft: 20" in cli.written["uep"]
-    assert fac.logs_block_requests is True and remote.logs_block_requests(cli.written["uep"])
-    never = SlurmFacility(_profile(), cli=_FakeRemoteCLI(status=None))
-    await never.provision(Profile(mode="interactive", uep_idle_heartbeats=0))
-    assert never.fresh_ueps is False                                    # its user endpoints would never exit
-    reused = SlurmFacility(_profile(), cli=_FakeRemoteCLI(status="running"))
-    await reused.provision(Profile(mode="interactive"))
-    assert reused.fresh_ueps is False                                   # not written here: known once its template is read
-    assert reused.logs_block_requests is False
 
 
 async def test_provision_skips_configure_when_already_configured():
@@ -586,23 +532,6 @@ async def test_teardown_stops_endpoint():
     assert ("stop", "hpc-bridge") in cli.calls
 
 
-async def test_teardown_cancels_blocks_as_backstop():
-    # an ungraceful stop can orphan the running block until walltime -> teardown must scancel
-    cli = _FakeRemoteCLI()
-    await SlurmFacility(_profile(), cli=cli).teardown("eid-123")
-    assert ("stop", "hpc-bridge") in cli.calls
-    assert ("cancel_blocks", "eid-123", "slurm") in cli.calls  # cancel this endpoint's blocks
-    assert _kinds(cli).index("cancel_blocks") > _kinds(cli).index("stop")  # after stop
-
-
-async def test_teardown_cancels_blocks_with_pbs_scheduler():
-    # the facility's scheduler must ride along to cancel_blocks so a PBS profile's teardown
-    # qdels instead of scancels.
-    cli = _FakeRemoteCLI()
-    await SlurmFacility(_pbs_profile(), cli=cli).teardown("eid-123")
-    assert ("cancel_blocks", "eid-123", "pbs") in cli.calls
-
-
 async def test_clean_uep_pidfiles_scopes_to_uuid_and_refuses_non_uuid(monkeypatch):
     # The cleanup globs a remote path built from endpoint_id, so only run it for a real UUID — never
     # build a shell command from arbitrary text.
@@ -619,95 +548,6 @@ async def test_clean_uep_pidfiles_scopes_to_uuid_and_refuses_non_uuid(monkeypatc
     calls.clear()
     await cli.clean_uep_pidfiles("; rm -rf ~ #")  # not a UUID -> refused, no SSH built from it
     assert calls == []
-
-
-async def test_cancel_blocks_targets_only_this_endpoints_jobs(monkeypatch):
-    # precision: match blocks by StdOut path under uep.<endpoint_id>, never another
-    # GlobusComputeEngine endpoint's jobs sharing the parsl job-name prefix.
-    eid = "8791269d-47f4-47f7-91a6-3485b4289269"
-    other = "c5fd7ad7-0b92-4b50-83e1-56f7b9c1f91d"
-    seen = []
-
-    async def fake_ssh(target, cmd, **kw):
-        seen.append(cmd)
-        if "squeue" in cmd:
-            return (
-                0,
-                f"111   /home/u/.globus_compute/uep.{eid}.aaa/submit_scripts/x.stdout\n"
-                f"222   /home/u/.globus_compute/uep.{other}.bbb/submit_scripts/y.stdout\n"
-                f"333   /home/u/.globus_compute/uep.{eid}.ccc/submit_scripts/z.stdout\n",
-                "",
-            )
-        return (0, "", "")
-
-    monkeypatch.setattr(remote, "ssh_exec", fake_ssh)
-    cli = remote.RemoteEndpointCLI(SshTarget("h", "u", "k"), "env")
-    cancelled = await cli.cancel_blocks(eid)
-    assert cancelled == ["111", "333"]  # ours only; 222 (other endpoint) untouched
-    scancel = [c for c in seen if "scancel" in c]
-    assert len(scancel) == 1
-    assert "111" in scancel[0] and "333" in scancel[0] and "222" not in scancel[0]
-
-
-async def test_cancel_blocks_no_jobs_is_noop(monkeypatch):
-    async def fake_ssh(target, cmd, **kw):
-        return (0, "", "") if "squeue" in cmd else (0, "", "")  # noqa: RUF034
-
-    monkeypatch.setattr(remote, "ssh_exec", fake_ssh)
-    cli = remote.RemoteEndpointCLI(SshTarget("h", "u", "k"), "env")
-    assert await cli.cancel_blocks("any-eid") == []  # nothing matched -> no scancel
-
-
-def test_pbs_jobid_regex_matches_dotted_ids():
-    from hpc_bridge.facility.remote import _JOBID_PBS
-
-    assert _JOBID_PBS.match("1234567.polaris-pbs-01")
-    assert _JOBID_PBS.match("1234567")
-    assert not _JOBID_PBS.match("garbage")
-
-
-async def test_cancel_blocks_pbs_targets_only_this_endpoints_jobs(monkeypatch):
-    # PBS variant: qstat -f (continuation-unwrapped) -> match the uep.<eid> marker -> qdel.
-    eid = "8791269d-47f4-47f7-91a6-3485b4289269"
-    other = "c5fd7ad7-0b92-4b50-83e1-56f7b9c1f91d"
-    seen = []
-
-    async def fake_ssh(target, cmd, **kw):
-        seen.append(cmd)
-        if "qstat -f" in cmd:
-            return (
-                0,
-                "Job Id: 111.polaris-pbs-01\n"
-                "    Job_Name = uep\n"
-                f"    Output_Path = polaris-pbs-01:/home/u/.globus_compute/uep.{eid}.aaa/submit_scripts/x.stdout\n"
-                "Job Id: 222.polaris-pbs-01\n"
-                f"    Output_Path = polaris-pbs-01:/home/u/.globus_compute/uep.{other}.bbb/submit_scripts/y.stdout\n"
-                "Job Id: 333.polaris-pbs-01\n"
-                f"    Output_Path = polaris-pbs-01:/home/u/.globus_compute/uep.{eid}.ccc/submit_scripts/z.stdout\n",
-                "",
-            )
-        return (0, "", "")
-
-    monkeypatch.setattr(remote, "ssh_exec", fake_ssh)
-    cli = remote.RemoteEndpointCLI(SshTarget("h", "u", "k"), "env")
-    cancelled = await cli.cancel_blocks(eid, "pbs")
-    assert cancelled == ["111.polaris-pbs-01", "333.polaris-pbs-01"]  # ours only
-    qdel = [c for c in seen if "qdel" in c]
-    assert len(qdel) == 1
-    # qstat must NOT be -u filtered: PBS Pro emits empty full-format output with -u (live bug).
-    assert "-u" not in next(c for c in seen if "qstat -f" in c)
-    assert "111.polaris-pbs-01" in qdel[0] and "333.polaris-pbs-01" in qdel[0]
-    assert "222.polaris-pbs-01" not in qdel[0]
-    assert "squeue" not in seen[0] and "scancel" not in " ".join(seen)
-
-
-async def test_cancel_blocks_pbs_no_jobs_is_noop(monkeypatch):
-    async def fake_ssh(target, cmd, **kw):
-        return (0, "", "")
-
-    monkeypatch.setattr(remote, "ssh_exec", fake_ssh)
-    cli = remote.RemoteEndpointCLI(SshTarget("h", "u", "k"), "env")
-    assert await cli.cancel_blocks("any-eid", "pbs") == []
 
 
 async def test_manager_online_uses_injected_client():
@@ -911,104 +751,6 @@ def test_rebind_points_cli_at_a_specific_host():
     assert cli.target.host == "login03.anvil.rcac.purdue.edu"
     assert cli.target.user == "u"
     assert cli.target.key_path == "k"  # other fields preserved
-
-
-def test_template_max_idletime_is_float():
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, {**defaults, **shape_config("compute")})
-    jsk = cfg["engine"]["job_status_kwargs"]
-    assert isinstance(jsk["max_idletime"], float) and jsk["max_idletime"] == 600.0
-
-
-@pytest.mark.parametrize("profile", [_profile, _pbs_profile], ids=["slurm", "pbs"])
-@pytest.mark.parametrize("shape", ["login", "compute"])
-def test_template_scaling_pass_is_5s_for_first_result_latency(profile, shape):
-    # the first scale-out waits one pass, paid twice per first SSH result (30 s → ~31 s each, measured 2026-10)
-    f = SlurmFacility(profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="batch"))
-    cfg = _render(tmpl, {**defaults, **shape_config(shape)})
-    assert cfg["engine"]["job_status_kwargs"]["strategy_period"] == 5
-
-
-def _render_text(template_str, user_opts):
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    return env.from_string(template_str).render(**_sanitize_user_json(user_opts))
-
-
-@pytest.mark.parametrize("profile", [_profile, _pbs_profile], ids=["slurm", "pbs"])
-def test_the_compute_user_endpoint_exits_when_idle_and_carries_its_block_request(profile):
-    # a fresh compute user endpoint per block request (warmth._fresh_block): the web service keys it on the config, so
-    # the block number makes a new one; it must exit once idle, or each would stay on the login node for good
-    f = SlurmFacility(profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="batch"))
-    uec = {**defaults, **shape_config("compute"), "hpcb_block": 207612534}
-    assert _render(tmpl, uec)["idle_heartbeats_soft"] == 20           # 10 min of 30 s heartbeats: the block's idle
-    assert "# hpc-bridge block request 207612534" in _render_text(tmpl, uec)
-    # the number reaches the user endpoint's OWN log at its start (globus-compute-endpoint logs its endpoint_setup
-    # command): a no-op, `true` with the number, which is how a stop finds the user endpoint a check went to
-    assert _render(tmpl, uec)["endpoint_setup"] == "true hpcb_block=207612534"
-    assert _render(tmpl, {**defaults, **shape_config("compute")})["idle_heartbeats_soft"] == 20   # no number: renders
-    assert _render(tmpl, {**defaults, **shape_config("compute")})["endpoint_setup"] == "true hpcb_block=0"
-    # only digits ever reach that shell, whatever a config carries (`| int`): an earlier plugin's hex string, an injection
-    for odd in ("3f9a0c1e", 'x"; rm -rf ~; echo "', "1; touch /tmp/pwned", "$(id)"):
-        assert _render(tmpl, {**uec, "hpcb_block": odd})["endpoint_setup"] == "true hpcb_block=0"
-    # the login user endpoint is unchanged: it never exits on idle, and has no block number
-    login = {**defaults, **shape_config("login")}
-    assert "idle_heartbeats_soft" not in _render(tmpl, login) and "block request" not in _render_text(tmpl, login)
-    assert "endpoint_setup" not in _render(tmpl, login)
-    # what adopt_endpoint reads from a published template: ours names each block request in its user endpoint's log; one
-    # written before this change (fresh user endpoints, but no endpoint_setup line), or earlier, does not
-    assert remote.logs_block_requests(tmpl)
-    no_line = "\n".join(line for line in tmpl.splitlines() if "endpoint_setup" not in line)
-    assert remote.gives_fresh_ueps(no_line) and not remote.logs_block_requests(no_line)
-    assert not remote.logs_block_requests(None)
-    tmpl40, _ = f.config_template(Profile(mode="batch", uep_idle_heartbeats=40))
-    assert _render(tmpl40, uec)["idle_heartbeats_soft"] == 40
-    # what the stop's upgrade check reads from a published template: ours does; an earlier plugin's, or 0, does not
-    assert remote.gives_fresh_ueps(tmpl) and remote.gives_fresh_ueps(tmpl40)
-    older = "\n".join(line for line in tmpl.splitlines() if "idle_heartbeats_soft" not in line)
-    assert not remote.gives_fresh_ueps(older) and not remote.gives_fresh_ueps(None)
-    assert not remote.gives_fresh_ueps(f.config_template(Profile(uep_idle_heartbeats=0))[0])
-
-
-def test_template_idle_timeout_follows_profile():
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive", max_idletime_s=300))
-    cfg = _render(tmpl, {**defaults, **shape_config("compute")})
-    assert cfg["engine"]["job_status_kwargs"]["max_idletime"] == 300.0
-
-
-def test_template_batch_mode_init_blocks_zero_interactive_one():
-    f = SlurmFacility(_profile(), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="batch"))
-    cfg = _render(tmpl, {**defaults, **shape_config("compute")})
-    assert cfg["engine"]["provider"]["init_blocks"] == 0
-    tmpl2, defaults2 = f.config_template(Profile(mode="interactive"))
-    cfg2 = _render(tmpl2, {**defaults2, **shape_config("compute")})
-    assert cfg2["engine"]["provider"]["init_blocks"] == 1
-
-
-def test_template_emits_scheduler_options_when_profile_sets_it():
-    from dataclasses import replace as _dc_replace
-    base = _profile()
-    prof = _dc_replace(base, scheduler_options="#SBATCH --constraint=A100")
-    f = SlurmFacility(prof, cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, {**defaults, **shape_config("compute")})
-    assert cfg["engine"]["provider"]["scheduler_options"] == "#SBATCH --constraint=A100"
-
-
-def test_template_survives_special_chars_in_profile():
-    from dataclasses import replace as _dc_replace
-    base = _profile()
-    # apostrophe, percent, and braces in worker_init must NOT break Jinja compile
-    prof = _dc_replace(base, worker_init="source it's/venv && export P=50% {ok}")
-    f = SlurmFacility(prof, cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    cfg = _render(tmpl, {**defaults, **shape_config("compute")})
-    expected = "source it's/venv && export P=50% {ok}"
-    assert cfg["engine"]["provider"]["worker_init"] == expected
 
 
 async def test_wipe_storage_db_removes_remote_credential(monkeypatch):
@@ -1461,7 +1203,7 @@ async def test_an_unconfirmed_stop_removes_nothing_only_a_read_that_says_stopped
     fac = SlurmFacility(_profile(), cli=cli)
     fac._seeded_credentials = True
     report = await fac.teardown("eid-1", wipe_credentials=True)
-    assert report["stopped"] is None and _kinds(cli) == ["stop", "status", "cancel_blocks"], _kinds(cli)
+    assert report["stopped"] is None and _kinds(cli) == ["stop", "status"], _kinds(cli)
     assert not report["deleted"] and not report["credentials_wiped"]
 
 
@@ -1559,51 +1301,26 @@ async def test_teardown_credentials_wiped_is_measured():
     assert report["credentials_wiped"] is False  # rm failed: never claim the token copy is gone
 
 
-def _render_pbs(account_default: str, **uec):
-    """The PBS template as the endpoint's manager renders it (Jinja over the client's user_endpoint_config), with the
-    plugin's json.dumps'd defaults substituted."""
-    import jinja2
-    import yaml
-
-    from hpc_bridge.facility import remote as rm
-    tpl = rm._PBS_TEMPLATE
-    for k, v in {"@@MAXW@@": "1", "@@IFACE@@": '"eth0"', "@@IDLE@@": "60.0", "@@PARTITION@@": '"debug"',
-                 "@@ACCOUNT@@": account_default, "@@WALLTIME@@": '"00:30:00"', "@@WORKER_INIT@@": '"true"',
-                 "@@EAGER@@": "0", "@@NODES@@": "1", "@@MAXBLK@@": "1", "@@IDLEHB@@": "20"}.items():
-        tpl = tpl.replace(k, v)
-    return yaml.safe_load(jinja2.Template(tpl).render(uec))["engine"]["provider"]
-
-
-def test_pbs_template_omits_an_empty_account():
-    """parsl's PBSProProvider emits `-A <account>` for any non-None account; an empty string made qsub swallow the
-    script path as the account name (an empty STDIN job, exit 127 — fake OpenPBS 2026-09-06). No account ⇒ no key."""
-    assert "account" not in _render_pbs('""')                                   # no facility account
-    assert "account" not in _render_pbs('""', account='""')                     # the manager's sanitizer quotes "" as '""'
-    assert _render_pbs('"abc123456"')["account"] == "abc123456"                # the facility default
-    assert _render_pbs('""', account='"proj"')["account"] == "proj"             # the agent's choice
-    assert _render_pbs('"abc123456"')["queue"] == "debug"
-
-
-def test_a_shared_partition_entry_can_ask_for_a_non_exclusive_block():
-    # Parsl's SlurmProvider defaults exclusive=True (`#SBATCH --exclusive`, a whole node): on Expanse `shared` (QOS
-    # max 127 CPUs/job, 128-core nodes) the block pended forever as QOSMaxCpuPerJobLimit (2026-10-06)
+def test_the_facilitys_defaults_say_what_a_block_asks_for():
+    # `config_template`'s second half: what a new runtime's config starts with, which hpc-bridge's own job reads
     import dataclasses
 
-    f = SlurmFacility(dataclasses.replace(_profile(), exclusive=False), cli=None)
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    prov = _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    assert prov["exclusive"] is False
-    # unset: no key, so Parsl's own default stands (no change for every other facility)
-    tmpl, defaults = SlurmFacility(_profile(), cli=None).config_template(Profile(mode="interactive"))
-    assert "exclusive" not in _render(tmpl, {**defaults, **shape_config("compute")})["engine"]["provider"]
-    # a PBS facility has no such knob: it is never passed
-    pbs = dataclasses.replace(_profile(), exclusive=False, scheduler="pbs")
-    assert "exclusive" not in SlurmFacility(pbs, cli=None).config_template(Profile(mode="interactive"))[1]
+    slurm = dataclasses.replace(_profile(), exclusive=False, max_blocks=4, nodes_per_block=3,
+                                scheduler_options="#SBATCH --constraint=A100", available_accelerators=4)
+    d = SlurmFacility(slurm, cli=None).config_template(Profile())[1]
+    assert (d["partition"], d["account"], d["walltime"]) == ("debug", "ACC", slurm.walltime)
+    assert (d["nodes_per_block"], d["max_blocks"], d["exclusive"]) == (3, 4, False)
+    assert (d["scheduler_options"], d["available_accelerators"]) == ("#SBATCH --constraint=A100", 4)
+    # unset: no key, so a slice or a whole node is decided by the partition (Expanse `shared`: 2026-10-06)
+    plain = SlurmFacility(_profile(), cli=None).config_template(Profile())[1]
+    assert not {"exclusive", "scheduler_options", "available_accelerators", "cpus_per_node"} & set(plain)
+    # PBS has cores of its own to ask for, and no `exclusive`
+    pbs = dataclasses.replace(_pbs_profile(), exclusive=False, select_options="system=polaris")
+    d = SlurmFacility(pbs, cli=None).config_template(Profile())[1]
+    assert (d["cpus_per_node"], d["select_options"]) == (32, "system=polaris") and "exclusive" not in d
 
 
 def test_the_expanse_entry_asks_for_a_non_exclusive_block():
-    from pathlib import Path
-
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.facility.remote import profile_from_catalog_entry
 

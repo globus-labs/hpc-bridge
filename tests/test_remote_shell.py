@@ -103,31 +103,6 @@ async def test_a_script_that_never_reached_bash_is_a_failure_with_its_cause(shel
     assert rc != 0 and "invalid option" in err, (rc, err)
 
 
-EID = "6f1f8a1e-1111-4222-8333-944455556666"
-# `qstat -f` wraps a long value onto lines that start with a tab — here in the middle of the endpoint's marker
-_QSTAT_F = ("Job Id: 4711.pbs01\n"
-            "    Job_Name = parsl.htex.block-0\n"
-            f"    Output_Path = login:/home/u/.globus_compute/uep.{EID[:20]}\n"
-            f"\t{EID[20:]}.0/submit_scripts/parsl.htex.block-0.stdout\n"
-            "\n"
-            "Job Id: 4712.pbs01\n"
-            "    Output_Path = login:/home/u/other.stdout\n")
-
-
-@pytest.mark.parametrize("shell", ["tcsh", "csh", "bsd-csh", "sh"])
-async def test_a_pbs_teardown_cancels_its_blocks_through_any_login_shell(shell, tmp_path, monkeypatch):
-    # the cancel is the teardown's "blocks released" backstop: under tcsh its `sed '$!ba'` never ran qstat
-    bin_ = tmp_path / "bin"
-    bin_.mkdir()
-    (bin_ / "qstat.out").write_text(_QSTAT_F)
-    _tool(bin_, "qstat", f'cat "{bin_}/qstat.out"')
-    _tool(bin_, "qdel", f'echo "$@" >> "{bin_}/qdel.log"')
-    _login(tmp_path, monkeypatch, shell, path=f"{bin_}:/usr/bin:/bin")
-    cli = RemoteEndpointCLI(SshTarget("login"), "true")
-    assert await cli.cancel_blocks(EID, "pbs") == ["4711.pbs01"]
-    assert (bin_ / "qdel.log").read_text().split() == ["4711.pbs01"]
-
-
 @pytest.mark.parametrize("shell", ["tcsh", "csh", "bsd-csh", "sh"])
 async def test_the_discovery_probe_runs_through_any_login_shell(shell, tmp_path, monkeypatch):
     # the real probe, on this machine (read-only: it finds no scheduler here): a BYO user on tcsh got no proposal.

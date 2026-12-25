@@ -1026,42 +1026,6 @@ async def test_an_endpoint_whose_new_user_endpoints_start_a_block_by_themselves_
     assert res.status == "draining" and "evidence" not in _kinds(log) and "looked on the login node" not in res.notice
 
 
-def test_the_templates_compute_init_blocks_is_read_from_it():
-    from hpc_bridge.facility import remote
-    from tests.test_remote_facility import _pbs_profile, _profile
-
-    for prof in (_profile, _pbs_profile):
-        f = remote.SlurmFacility(prof(), cli=None)
-        assert remote.compute_init_blocks(f.config_template(Profile(mode="batch"))[0]) == 0
-        assert remote.compute_init_blocks(f.config_template(Profile(mode="interactive"))[0]) == 1
-    tmpl = remote.SlurmFacility(_profile(), cli=None).config_template(Profile())[0]
-    assert remote.compute_init_blocks("\n".join(ln for ln in tmpl.splitlines() if "init_blocks |" not in ln)) is None
-    assert remote.compute_init_blocks(tmpl + "\n" + tmpl) is None and remote.compute_init_blocks(None) is None
-
-
-async def test_provision_and_adopt_know_the_compute_init_blocks():
-    from hpc_bridge.facility import remote
-    from tests.test_env_setup import _Client, _facility
-    from tests.test_remote_facility import _FakeRemoteCLI, _profile
-
-    for mode, want in (("batch", 0), ("interactive", 1)):
-        fac = remote.SlurmFacility(_profile(), cli=_FakeRemoteCLI(status=None))
-        assert fac.compute_init_blocks is None
-        await fac.provision(Profile(mode=mode))
-        assert fac.compute_init_blocks == want
-    import hpc_bridge.facility.endpoint_venv as ev
-
-    wi = ev.short_env_setup("/home/u/hpc-bridge/gce-venv")
-    for mode, want in (("batch", 0), ("interactive", 1)):
-        ours = _facility(wi).config_template(Profile(mode=mode))[0]
-        fac = _facility(wi, client=lambda t=ours: _Client(t))
-        await fac.adopt_endpoint("eid-1")
-        assert fac.compute_init_blocks == want
-    fac = _facility(wi, client=lambda: _Client(exc=RuntimeError("503")))
-    await fac.adopt_endpoint("eid-1")
-    assert fac.compute_init_blocks is None
-
-
 @pytest.mark.slow
 @needs_posix_shell
 def test_a_rotated_manager_log_is_read_through_its_rotation(tmp_path):

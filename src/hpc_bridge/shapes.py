@@ -1,10 +1,10 @@
 # src/hpc_bridge/shapes.py
 """Resource shapes -> user_endpoint_config payloads.
 
-One templatable endpoint serves many resource shapes: the manager renders the UEP
-config template per task from the dict we pass as user_endpoint_config. A "shape" is
-just a named base of template variables. ``login`` runs on the login node (LocalProvider);
-``compute`` requests a scheduler block.
+An endpoint's manager renders its config template per task from the dict we pass as user_endpoint_config; a "shape" is
+a named base of that dict. ``login`` runs on the login node (LocalProvider), through the endpoint's own template
+(facility/remote.py). ``compute`` asks for a scheduler block: on a personal endpoint a job of hpc-bridge's own, sized
+from this dict (counterpart_driver) and never sent to the endpoint; on a facility's endpoint a block of its template's.
 """
 from __future__ import annotations
 
@@ -23,16 +23,13 @@ FACILITY_ENDPOINT_SHAPES = ("compute",)
 def shape_config(shape: str, **overrides: Any) -> dict[str, Any]:
     """Return the user_endpoint_config dict for `shape`, merging caller overrides.
 
-    The keys here MUST match the Jinja variables in the UEP template (see
-    SlurmFacility.config_template). Raises ValueError for an unknown shape.
+    The names are the endpoint templates' (SlurmFacility.config_template, a facility's own). Raises ValueError for an
+    unknown shape.
 
-    `compute` is a BOOLEAN discriminator the template branches on (scheduler block vs
-    login node). It must be a bool, not a string compared in-template: the endpoint
-    manager runs user_opts through `_sanitize_user_json`, which json.dumps's every
-    string (so "PBSProProvider" becomes '"PBSProProvider"') — a template
-    `{% if provider_type == 'PBSProProvider' %}` then silently drops the provider block.
-    Bools pass through the sanitizer unchanged. The `compute` shape does NOT pin a
-    provider_type: the per-scheduler template supplies it (SlurmProvider / PBSProProvider).
+    `compute` says which of the two it is. The template hpc-bridge writes today does not read it; one an older
+    hpc-bridge wrote branches on it, with no default, so the login shape still sends False. It is a bool because the
+    endpoint manager json.dumps's every string before it renders (`_sanitize_user_json`): a string compared in a
+    template never matches.
 
     The login shape runs LOGIN_WORKERS workers: one more than a command needs, so hpc-bridge's own short commands (a
     cancel's scancel/qdel, the stop's release, the meter's read, the stop of a command whose call was cancelled) do
