@@ -76,8 +76,8 @@ def _lock_dir_result(cmd: str, err: str) -> _Res:
 
 async def test_r2b_a_reap_of_a_needs_sizing_batch_does_not_let_the_yes_skip_the_size():
     """A row was killed at the DEFAULT memory: the batch is needs_sizing (the size is the user's to give), its other
-    rows still out. The block is then reaped; the fix round added needs_sizing to PAUSABLE_STATES, so the reap's pause
-    overwrites needs_sizing with needs_confirmation. The user's yes (confirm_spend=True, no size) then resumes
+    rows still out. The block is then reaped; the fix round let the reap's pause overwrite needs_sizing with
+    needs_confirmation. The user's yes (confirm_spend=True, no size) then resumes
     admission AT THE SAME DEFAULT MEMORY that killed the row — rows run and are killed again (non-idempotent: failed for
     good), the 'never killing row after row on a default' ruling broken."""
     from hpc_bridge import server, work_queue
@@ -465,7 +465,7 @@ async def test_r2i_an_adopted_needs_sizing_batch_resumes_only_on_the_users_yes()
     """`_adopt` pauses only an `admitting` batch ("its spend confirmation lived in that process, so admission resumes
     only on the user's yes"). A batch adopted at needs_sizing is left there, and a resize alone then resumes it on
     whatever block this new process has confirmed for other work — no yes for the batch (rule 4). The fix round taught
-    stop/reap/listing about needs_sizing (ACTIVE_STATES/PAUSABLE_STATES) but not the adoption."""
+    stop/reap/listing about needs_sizing (ACTIVE_STATES) but not the adoption."""
     from hpc_bridge import server, work_queue
     from hpc_bridge.ledger import Ledger, Owner
 

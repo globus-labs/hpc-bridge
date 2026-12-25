@@ -476,7 +476,7 @@ async def test_f3_stop_endpoint_is_refused_while_a_needs_sizing_batch_has_rows_i
     assert app.ledger.counts(out.batch_id)["in_flight"] == 3
     app.batches.pop(out.batch_id)                          # a later server: the batch is the ledger's
     assert live_work.in_flight_note(app) is not None, "stop_endpoint would release the block under 3 rows in flight"
-    assert "needs_sizing" in live_work.ACTIVE_STATES and "needs_sizing" in work_queue.PAUSABLE_STATES
+    assert "needs_sizing" in live_work.ACTIVE_STATES
 
 
 async def test_f4_a_resize_after_the_pilot_keeps_the_rows_gpus_and_names_them():

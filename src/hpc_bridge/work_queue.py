@@ -430,10 +430,6 @@ def _names_of(led: Any, q: Queue, bid: str) -> set[str]:
 
 # ---- a batch's states: pausing ---------------------------------------------------------------------------------------
 
-# The states a batch is in when a reap of its block pauses it at needs_confirmation, naming the reap
-PAUSABLE_STATES = ("admitting", "needs_confirmation", "needs_sizing")
-
-
 def _yes_too(reason: str) -> str:
     """What a batch waiting for its size says when the user's yes is owed as well (`needs_yes`)."""
     return f" — and it waits for the user's yes too: {reason}"
