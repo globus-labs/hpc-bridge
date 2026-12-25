@@ -95,13 +95,17 @@ def load_profile(name: str) -> dict:
     # registry's entries (globus-labs, anvil, …) declares REQUIRES = {"catalog": "registry"} and is skipped there.
     caps = man.setdefault("capabilities", {})
     caps.setdefault("catalog", "local" if (man.get("catalog") or {}).get("cmd") else "registry")
+    # DERIVED capability `exchange`: compute on a personal route is a job of hpc-bridge's own, reached over an Academy
+    # exchange, so run_smoke.sh starts Academy's own exchange server beside every cell on the fake cluster. (globus1 has
+    # none: personal compute there takes the hosted exchange and its Globus consent.)
+    caps.setdefault("exchange", "academy")
     return man
 
 
 def meets(requires: dict | None, caps: dict) -> tuple[bool, str]:
     """Does a cluster with `caps` satisfy a scenario's REQUIRES? Keys: scheduler (==), min_nodes (<= nodes),
     login_nodes (<= login_nodes), accounting (==), balance_tool (==), gres (==), module_system (==), mfa (==),
-    catalog (==), min_partitions (<= len(partitions)), min_nics (<= nics). A LIST-valued capability (partitions,
+    catalog (==), exchange (==), stewards (==), min_partitions (<= len(partitions)), min_nics (<= nics). A LIST-valued capability (partitions,
     accounts, qos, modules, …) is a membership test: `{"partitions": ["debug"], "accounts": "hpcb"}` needs each named
     one to be on offer. Returns (ok, the first unmet requirement)."""
     for k, want in (requires or {}).items():

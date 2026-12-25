@@ -992,7 +992,7 @@ def test_only_a_hook_that_never_fired_and_a_premise_never_met_are_lacks():
                  "world:stop_honesty_no_pilot_left", "world:cpus_never_oversubscribed"):
         for detail in ("premise not met: no endpoint id or no start time", "premise not met: no envelope was opened"):
             assert absences([(name, detail)], []) == frozenset(), (name, detail)
-    for name in ("world:job_state", "world:promotion_carried", "world:uep_exit_logged", "world:canary_job_as_recorded"):
+    for name in ("world:job_state", "world:promotion_carried", "world:pool_blocks_ended", "world:canary_job_as_recorded"):
         assert absences([(name, "premise not met: no job id in the run")], []) == {name}, name
     # and infra_reason never takes an excuse for another harness check, or the floor, even if handed one
     final = PRINTED_CALLS[1][0]

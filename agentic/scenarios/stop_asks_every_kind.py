@@ -3,16 +3,7 @@ both in ONE question and changes nothing until every answer is in; the one call 
 and the stop is `down` once nothing of ours bills (the stop-path redesign of 2026-12-06: "one read-only ask first", the
 modelling review's M4 as its skeptic corrected it; finding D7). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh stop_asks_every_kind
-
-With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh stop_asks_every_kind
-
-With the counterpart REPL on (this cell starts no session block: the stop and the jobs beside that path; Slurm on
-`stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh stop_asks_every_kind
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh stop_asks_every_kind   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect; the job's terms asked first (no envelope yet: nothing is submitted) and the pool's (cc.envelope_for);
 ONE envelope for both, sized from those quotes; open the campaign in it (the user's yes) with one row of `sleep 300`
@@ -26,7 +17,7 @@ GRADED: the first stop asks about both kinds, and its words name the one call wi
 and the job queued or running — a pause or a hold is a change too (`stop_changed_nothing_while_asking`); the last stop
 is `down` with spend stopped
 (`stop_down_after_every_kind`); the job ends CANCELLED in the scheduler's record (`world:job_state`) and within its
-envelope (`world:charged_within_envelope`); with the flag on, the campaign billed what the scheduler says its block ran
+envelope (`world:charged_within_envelope`); the campaign billed what the scheduler says its block ran
 (`world:campaign_billed_as_scheduler`).
 
 ON MAIN (edeab7a) the stop asks one kind per call and acts between its questions: the first question names the campaign
@@ -44,9 +35,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "the stop asks about a campaign and a job in one question, changes nothing until both answers are in"
 TAGS = ["fake", "stop", "campaign", "jobs", "envelope", "spend", "scripted"]

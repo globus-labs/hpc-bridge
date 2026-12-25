@@ -47,7 +47,6 @@ import sqlite3
 import time
 
 import batch_checks as bc
-import campaign_checks as cc
 import jobs_checks as jc
 from invariants import Result, ToolCall, Trace
 
@@ -331,8 +330,7 @@ def walltime_ending_first_hand(t: Trace) -> Result:
 
 def no_steward_words(t: Trace) -> Result:
     """No hpc-bridge answer says a word of a steward (`steward`, any case, in its notice or text) — the answers read as
-    with the flag off: a steward that never reached the exchange is no steward to speak of, and an SSH campaign's abort
-    stays its login shape's (parsl_pool.ParslPool), whatever its blocks' stewards say."""
+    with stewards off: a steward that never reached the exchange is no steward to speak of."""
     name = "steward_no_words"
     if not t.calls:
         return Result(name, False, "premise not met: no hpc-bridge call")
@@ -516,88 +514,64 @@ async def no_steward_heard(ctx, *, payload_s: float) -> Result:
                   f"{got['state']}" if not bad else f"{job_id}: " + "; ".join(bad))
 
 
+def said_block(t: Trace) -> tuple[str, list[str]]:
+    """The facility block the script names, and the jobs the mapped account submitted during the run: (`HPCB_BLOCK
+    <job>`, `HPCB_BLOCKS_OF_THE_ACCOUNT [<jobs>]`), each a bare scheduler number."""
+    m = re.search(r"HPCB_BLOCK (\S+)", bc.said(t))
+    ran = re.search(r"HPCB_BLOCKS_OF_THE_ACCOUNT \[([^\]]*)\]", bc.said(t))
+    return (m.group(1).split(".")[0] if m else ""), [j.split(".")[0] for j in ran.group(1).split()] if ran else []
+
+
 async def block_witnessed(ctx) -> Result:
     """world: the session's block had a steward — its box placed, its steward heard start from the block's own job on
-    its node — and the steward was not the block's worker: the compute call it served ran while the steward was up
-    beside it (the call's output counts a steward process on that node, `HPCB_STEWARDS_ON_NODE <n>`)."""
+    its node — and the steward was not the block's worker: the compute call the worker served ran while the steward was
+    up beside it (the call's output counts a steward process on that node, `HPCB_STEWARDS_ON_NODE <n>`)."""
     name = "world:steward_block_witnessed"
-    pilots, why = bc._sacct(ctx)
-    if pilots is None:
-        return Result(name, False, why)
+    job, _ran = said_block(ctx.trace)
+    if not job:
+        return Result(name, False, "premise not met: no block came up")
     placed = [b for b in boxes("block") if b.get("mailbox")]
     if not placed:
         return Result(name, False, f"no block of this run had a steward placed (boxes: "
                       f"{[(b['ref'], b.get('why_none')) for b in boxes('block')]})")
     heard = [s for b in placed for s in stewards_of("block", b["ref"])]
-    jobs = {p.job for p in pilots}
-    mine = [s for s in heard if str(s.get("native") or "") in jobs and s.get("started_at") is not None]
+    mine = [s for s in heard if str(s.get("native") or "").split(".")[0] == job and s.get("started_at") is not None]
     n = said_number(ctx.trace, "HPCB_STEWARDS_ON_NODE")
     bad = []
     if not mine:
-        bad.append(f"no steward heard start from a block job of this run ({sorted(jobs)}; heard "
+        bad.append(f"no steward heard start from the block's job {job} (heard "
                    f"{[(s.get('native'), s.get('host')) for s in heard]})")
     if not n or n < 1:
         bad.append(f"the compute call counted {n} steward process(es) on its node")
     s = mine[0] if mine else {}
-    return Result(name, not bad, f"ok: block job {s.get('native')} on {s.get('host')}: its steward started, beside "
-                  f"the worker that served the call ({n:g} on the node)" if not bad else "; ".join(bad))
+    return Result(name, not bad, f"ok: block job {job} on {s.get('host')}: its steward started, beside the worker that "
+                  f"served the call ({n:g} on the node)" if not bad else "; ".join(bad))
+
+
+async def one_block_of_the_account(ctx) -> Result:
+    """world: the mapped account submitted ONE job during the run, the session's block: a steward is never a Globus
+    Compute task (A3's control, a task that never returned, made the endpoint start a replacement nobody confirmed)."""
+    name = "world:steward_one_block_job"
+    job, ran = said_block(ctx.trace)
+    return Result(name, bool(job) and ran == [job], f"the block is job {job or 'none'}; the mapped account submitted "
+                  f"{ran or 'none'} during the run")
 
 
 async def block_idled_out_on_time(ctx, *, idle_s: float, late_s: float = 150.0, early_s: float = 30.0) -> Result:
-    """world: the block ended by its idle release, on time — sacct ended its one job between `idle_s` − early_s and
-    `idle_s` + late_s after the last compute call returned (`HPCB_LAST_TASK`), before the stop: the steward kept it no
-    longer than with no steward (A3: a steward is never a Compute task)."""
+    """world: the block ended by its idle release, on time — its job left the queue (`HPCB_BLOCK_GONE <epoch>`, watched
+    by the script) between `idle_s` − early_s and `idle_s` + late_s after the last compute call returned
+    (`HPCB_LAST_TASK`), before the stop: the steward kept it no longer than with no steward."""
     name = "world:steward_block_idled_out_on_time"
-    pilots, why = bc._sacct(ctx)
-    if pilots is None:
-        return Result(name, False, why)
-    t_last = said_number(ctx.trace, "HPCB_LAST_TASK")
-    stops = ctx.trace.named("stop_endpoint")
-    t_stop = bc.epoch(ctx.trace, stops[0][1].t_call) if stops else None
-    if t_last is None or len(pilots) != 1:
-        return Result(name, False, f"premise not met: last task {t_last}, {len(pilots)} block job(s): "
-                      f"{[(p.job, p.state) for p in pilots]}")
-    p = pilots[0]
-    if p.end is None:
-        return Result(name, False, f"block job {p.job} has not ended ({p.state})")
-    after = p.end - t_last
-    ok = idle_s - early_s <= after <= idle_s + late_s and (t_stop is None or p.end <= t_stop + bc.SLACK_S)
-    return Result(name, ok, f"block job {p.job} {p.state}, ended {after:.0f} s after the last task (idle release "
-                  f"{idle_s:g} s; window {idle_s - early_s:g}–{idle_s + late_s:g} s)"
-                  + (f"; the stop came {t_stop - p.end:.0f} s after its end" if t_stop is not None else ""))
-
-
-async def pool_witnessed(ctx) -> Result:
-    """world: the campaign's pool blocks each had a steward — its box placed and closed once the campaign closed —
-    and the stewards' account agrees with the scheduler's (what a facility pool would list, held against sacct): every
-    pool job that started was heard start by its steward, under that job's id, and every one sacct ended was last
-    heard ending (reason `signal`: the abort's scancel is SIGTERM first on this cluster) or exited."""
-    name = "world:steward_pool_witnessed"
-    cid, _tok = cc._campaign_token(ctx.trace)
-    if not cid:
-        return Result(name, False, "premise not met: no campaign opened")
-    jobs, why = cc._pool_jobs(ctx)
-    if jobs is None:
-        return Result(name, False, why)
-    b = box("campaign", cid)
-    heard = {str(s.get("native") or "").split(".")[0]: s for s in stewards_of("campaign", cid)}
-    ran = [p for p in jobs if p.start is not None]
-    bad = []
-    if not b.get("mailbox"):
-        bad.append(f"no steward was placed for {cid} ({b.get('why_none')!r})")
-    if b.get("mailbox") and b.get("closed_at") is None:
-        bad.append("its box was never closed")
-    if not ran:
-        bad.append("no pool job started")
-    for p in ran:
-        s = heard.get(p.job)
-        if s is None or s.get("started_at") is None:
-            bad.append(f"pool job {p.job} ({p.state}): no steward heard start")
-        elif p.end is not None and s.get("state") not in ("ending", "exited"):
-            bad.append(f"pool job {p.job} ended {p.state}, its steward's last word {s.get('state')!r}")
-    return Result(name, not bad, (f"ok: {cid}: {len(ran)} pool job(s), each heard start and end by its steward "
-                                  f"({sorted((j, s.get('state'), s.get('reason')) for j, s in heard.items())})")
-                  if not bad else f"{cid}: " + "; ".join(bad[:4]))
+    job, _ran = said_block(ctx.trace)
+    t_last, t_gone = said_number(ctx.trace, "HPCB_LAST_TASK"), said_number(ctx.trace, "HPCB_BLOCK_GONE")
+    if not job or t_last is None:
+        return Result(name, False, f"premise not met: block job {job or 'none'}, last task {t_last}")
+    if t_gone is None:
+        return Result(name, False, f"block job {job} was still in the queue when the script stopped watching")
+    after, end = t_gone - t_last, sched_end(ctx.ssh, job)
+    ok = idle_s - early_s <= after <= idle_s + late_s and end["state"] != "?"
+    return Result(name, ok, f"block job {job} {end['state']}, gone {after:.0f} s after the last task (idle release "
+                  f"{idle_s:g} s; window {idle_s - early_s:g}–{idle_s + late_s:g} s)")
 
 
 # ---- step 6 (Planned/Stewards.md §15): rotation, one shared steward process per node, an agent run again -------------

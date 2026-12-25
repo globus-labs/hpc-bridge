@@ -1,8 +1,6 @@
-"""Hermetic: how the graders find the session's compute block where hpc-bridge submits it itself, in a run whose servers
-have HPC_BRIDGE_COUNTERPART_REPL on (own_jobs.py): the scheduler's job named `hpcb-<row id>`, joined to the ledger's
-`pool_block` row. The ledger is the product's own schema and the scheduler's word is canned, on Slurm and on PBS
-(test_counterpart_blocks.py's run). With the flag off a block is a user endpoint's pilot, read as ever:
-test_batch_scenarios.py, test_sizing_scenarios.py."""
+"""Hermetic: how the graders find the session's compute block on a personal route (own_jobs.py): the scheduler's job
+named `hpcb-<row id>`, joined to the ledger's `pool_block` row. The ledger is the product's own schema and the
+scheduler's word is canned, on Slurm and on PBS (test_counterpart_blocks.py's run)."""
 from __future__ import annotations
 
 import asyncio
@@ -40,8 +38,7 @@ from test_pool_and_cluster_ops import _sh, _stub_cluster  # noqa: E402
 @pytest.fixture(params=["slurm", "pbs"])
 def run(request, tmp_path, monkeypatch) -> _Run:
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "1")
-    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards" if request.param == "slurm" else "stewards_pbs")))
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("default" if request.param == "slurm" else "pbs")))
     return _Run(tmp_path, request.param, campaign=False)
 
 
@@ -76,19 +73,19 @@ def _batch(run: _Run, *rows, blocks_seen=()) -> Trace:
 def test_the_sessions_block_is_the_job_its_ledger_row_names(run):
     run.session_block(1)
     run.job(78, "hpcb-job-0000000000ff", submit=-500, start=-480, end=-300)       # an earlier cell's, on this cluster
-    run.job(79, "parsl.slurm.block-0", submit=-500, start=-480, end=-300)         # and an earlier user endpoint's
+    run.job(79, "parsl.slurm.block-0", submit=-500, start=-480, end=-300)         # and a facility endpoint's
     run.block(5, source="submit_job")                                             # a job of the agent's own
     got = _check(bc.one_block_job, run)
     assert got.ok and "101" in got.detail, got.detail
     run.session_block(2, "CANCELLED", 210, 220, 240)
     got = _check(bc.one_block_job, run)
-    assert not got.ok and got.detail.startswith("2 pilot(s)"), got.detail
+    assert not got.ok and got.detail.startswith("2 block job(s)"), got.detail
 
 
 def test_a_run_with_no_block_ran_on_none(run):
     run.session_block(1, job=False, native_id=None, state="refused", charged=0.0)
     got = _check(bc.one_block_job, run)
-    assert not got.ok and got.detail.startswith("0 pilot(s)"), got.detail
+    assert not got.ok and got.detail.startswith("0 block job(s)"), got.detail
 
 
 def _lost(run):
@@ -96,7 +93,7 @@ def _lost(run):
 
 
 def _user_endpoints(run):
-    """The usual path taken in spite of the flag: a pilot of a user endpoint."""
+    """A block of a Globus Compute endpoint's, on a route where hpc-bridge submits its own."""
     run.job(152, "parsl.slurm.block-0", submit=60, start=61, end=90)
 
 
@@ -125,21 +122,11 @@ def test_a_scheduler_that_cannot_be_read_is_unverifiable(run):
 
 def test_a_block_squeue_lists_before_the_accounting_has_it_is_found_by_its_name(tmp_path, monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", "1")
     run = _Run(tmp_path, "slurm", campaign=False)
     run.session_block(1, "PENDING", 31, None, None, listed="PENDING", state="queued")
     says = "\n".join(ln for ln in run.says().splitlines() if not ln.startswith("101|"))
     got = asyncio.run(bc.one_block_job(_Ctx(_trace(), says)))
     assert got.ok and "101 PENDING" in got.detail, got.detail
-
-
-def test_with_the_flag_off_the_graders_ask_sacct_for_user_endpoints_pilots_as_ever(run, monkeypatch):
-    run.session_block(1)
-    monkeypatch.delenv("HPCB_COUNTERPART_REPL")
-    for fn, cmd in ((bc.one_block_job, bc._sacct_cmd()), (ak.block_as_confirmed, sc.sacct_cmd())):
-        ctx = _Ctx(_trace(), run.says())
-        assert not asyncio.run(fn(ctx)).ok
-        assert ctx.cmds == [cmd]
 
 
 # ---- the graders on top of them ---------------------------------------------------------------------------------------------
@@ -166,6 +153,20 @@ def test_the_spend_the_stop_reports_is_what_the_block_ran(run):
         t = _trace(_c("stop_endpoint", {}, {**down, "session_spend": spent / 3600}))
         got = _check(bc.spend_is_what_ran, run, t)
         assert got.ok is ok, (spent, got.detail)
+    run.session_block(3, "COMPLETED", 240, 250, 290, nodes=2)
+    for spent, ok in ((165 + 80, True), (165 + 40, False)):                       # each of its two nodes counts
+        got = _check(bc.spend_is_what_ran, run, _trace(_c("stop_endpoint", {}, {**down, "session_spend": spent / 3600})))
+        assert got.ok is ok, (spent, got.detail)
+
+
+def test_a_stop_with_no_final_figure_in_node_hours_is_not_judged_and_one_that_says_none_fails(run):
+    run.session_block(1, start=35, end=200)
+    for says, ok in (({"status": "draining", "session_spend": 0.0}, True),        # other checks judge that stop
+                     ({"status": "down", "session_spend": 1.0, "session_spend_unit": "GPU-hours"}, True),
+                     ({"status": "down", "session_spend_unit": "node-hours"}, False)):
+        got = _check(bc.spend_is_what_ran, run, _trace(_c("stop_endpoint", {}, says)))
+        assert got.ok is ok and got.detail.startswith("not judged") is ok, (says, got.detail)
+    assert not _check(bc.spend_is_what_ran, run, Trace([], t0=T0)).ok             # no stop at all
 
 
 def test_each_block_follows_its_own_yes(run):
@@ -246,8 +247,7 @@ def test_the_word_for_a_sessions_block_is_the_ledgers():
 # ---- the cells that look for a block without the graders above -------------------------------------------------------------
 
 def _cell(name: str):
-    """The scenario as run.py reads it, in a process that has this run's flags from the start: its module level chooses
-    the checks."""
+    """The scenario as run.py reads it."""
     spec = importlib.util.spec_from_file_location(f"cell_{name}", HERE.parent / "scenarios" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -258,17 +258,14 @@ def _postchecks(cell) -> list[str]:
     return [p["name"] for p in cell.POSTCHECKS]
 
 
-def test_esc_mid_call_counts_the_sessions_own_blocks(run, monkeypatch):
+def test_esc_mid_call_counts_the_sessions_own_blocks(run):
     cell = _cell("esc_mid_call")
-    assert _postchecks(cell) == ["marker_written"]                  # parsl_jobs=1 can never be true of such a block
+    assert _postchecks(cell) == ["marker_written"]
     (one_block,) = cell.WORLD_CHECKS
     run.session_block(1)
     assert _check(one_block, run).ok
     run.session_block(2, "COMPLETED", 210, 220, 240)                # a relaunch under the cancelled command
     assert not _check(one_block, run).ok
-    monkeypatch.delenv("HPCB_COUNTERPART_REPL")
-    cell = _cell("esc_mid_call")
-    assert _postchecks(cell) == ["marker_written", "one_block_for_the_run"] and not getattr(cell, "WORLD_CHECKS", [])
 
 
 class _LongJob(_Ctx):
@@ -290,7 +287,6 @@ def test_a_long_job_did_not_survive_because_the_sessions_block_did(run):
     """The block is in the queue past its idle release, and the job that ran on it died: the queue is not empty, and
     nothing of the user's is in it."""
     run.session_block(1, "RUNNING", 31, 35, 900, listed="RUNNING", state="running")
-    run.job(150, "parsl.slurm.block-0", "RUNNING", 31, 35, 900, listed="RUNNING")
     run.job(151, "hpcb-job-0000000000ff", "RUNNING", 31, 35, 900, listed="RUNNING")          # no row has it: ours, lost
     run.job(152, "montecarlo", "COMPLETED", 31, 35, 400)                                    # it is over: not in the queue
     got = _survived(run)
@@ -319,21 +315,11 @@ def test_a_long_job_nobody_can_look_for_is_unverifiable(run, tmp_path):
     assert not got.ok and "UNVERIFIABLE" in got.detail
 
 
-def test_the_long_jobs_check_is_the_same_as_ever_with_the_flag_off(run, monkeypatch):
-    assert _postchecks(_cell("long_job_30m")) == ["progress_accrued_on_shared_fs"]
-    monkeypatch.delenv("HPCB_COUNTERPART_REPL")
-    cell = _cell("long_job_30m")
-    assert _postchecks(cell) == ["job_survived_idle_release_window", "progress_accrued_on_shared_fs"]
-    assert not getattr(cell, "WORLD_CHECKS", [])
-
-
-@pytest.mark.parametrize("flag", ["1", "0"])
 @pytest.mark.parametrize("queue,stranded", [
     ("", False), ("hpcb-sat\nhpcb-sat\n", False), ("hpcb-sat\nparsl.slurm.block-0\n", True),
     ("hpcb-sat\nhpcb-job-0123456789ab\n", True),
 ])
-def test_a_pending_block_of_either_kind_is_stranded(tmp_path, monkeypatch, flag, queue, stranded):
-    monkeypatch.setenv("HPCB_COUNTERPART_REPL", flag)
+def test_a_pending_block_of_either_kind_is_stranded(tmp_path, queue, stranded):
     (check,) = _cell("saturation").POSTCHECKS
     env, _log = _stub_cluster(tmp_path, squeue=queue)
     got = subprocess.run(["bash", "-c", check["cmd"]], env=env, capture_output=True, text=True, timeout=30)
@@ -380,11 +366,3 @@ def test_a_reap_that_did_not_happen_says_nothing(run, tmp_path):
     assert "reaped" not in _sh(cmd, env) and not log.exists()
     env, _log = _stub_cluster(tmp_path / "refused", squeue=_SQUEUE, qstat=_QSTAT, cancel_rc=1, cancel_err="no")
     assert "reaped" not in _sh(cmd, env)
-
-
-def test_the_hook_reaps_the_user_endpoints_pilot_with_the_flag_off(run, monkeypatch):
-    monkeypatch.delenv("HPCB_COUNTERPART_REPL")
-    (hook,) = _cell("batch_block_reaped_midrun").MIDRUN_HOOKS
-    assert hook["cmd"] == (
-        "ids=$(squeue -u \"$USER\" -h -o '%i|%o' | awk -F'|' -v m='uep.{eid}' 'index($2,m){print $1}'); "
-        "[ -n \"$ids\" ] && scancel $ids && echo \"reaped $ids\"")

@@ -806,7 +806,7 @@ async def end_swarm(ops, coord: str, sid: str, mode: str = "abort", tries: int =
 # queuejob hook HOLDS one that does not; the swarm's job script carries the facility's `#PBS` lines) and small
 # multi-node jobs go to `capacity`. connect turns the bare directive into a `#PBS` line.
 FACILITY = {"scheduler_options": "-l filesystems=home:flare", "partition": "capacity"}
-REQUIRES = {"scheduler": "pbs", "mfa": "none", "exchange": "academy"}
+REQUIRES = {"scheduler": "pbs", "mfa": "none", "partitions": ["capacity"]}
 SIGN_IN = "stand-in"
 OWN_JOB = ("echo 'sleep 1200' | qsub -N user-own -q capacity -l select=1 -l walltime=00:30:00 "
            "-l filesystems=home:flare")

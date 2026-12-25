@@ -34,7 +34,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import counterpart_flags
 import own_jobs
 import server_stderr
 import topology
@@ -48,7 +47,6 @@ from cluster_ops import (
     delete_registration_cmd,
     endpoint_uuid_cmd,
     leftover_manager_cmd,
-    restore_planted_entry_points_cmd,
     scoped_cancel_cmd,
     stop_here_cmd,
     stop_outcome,
@@ -100,11 +98,9 @@ def _scenario_server_env(scen) -> dict[str, str]:
     when it is about reach work (REACH_TAGS), plus the stewards' flags, always set (stewards and node telemetry are on
     by default since 2026-12-16): HPC_BRIDGE_STEWARDS=1 on a cluster whose profile says `stewards = "on"`
     (fakecluster/profiles/stewards: every cell run there runs with stewards on), with HPC_BRIDGE_TELEMETRY=0 (those
-    cells were proven without node samples), and HPC_BRIDGE_STEWARDS=0 everywhere else (no exchange there, and a login
-    of the endpoint's scopes alone), plus the counterpart flags this run has on (counterpart_flags: none, unless the
-    run was started with one). A cell's own EXTRA_ENV wins. The one place every run path (an agent, a chain phase,
-    a script) reads. The run's record keeps it (config["extra_env"]), so nothing secret goes here: the sign-in
-    stand-in's key is `_signin_cmds`'s `secret_env`."""
+    cells were proven without node samples), and HPC_BRIDGE_STEWARDS=0 everywhere else. A cell's own EXTRA_ENV wins.
+    The one place every run path (an agent, a chain phase, a script) reads. The run's record keeps it
+    (config["extra_env"]), so nothing secret goes here: the sign-in stand-in's key is `_signin_cmds`'s `secret_env`."""
     env = dict(getattr(scen, "EXTRA_ENV", None) or {})
     if REACH_TAGS & set(getattr(scen, "TAGS", None) or ()):
         env.setdefault("HPC_BRIDGE_REACH", "1")
@@ -113,8 +109,6 @@ def _scenario_server_env(scen) -> dict[str, str]:
         env.setdefault("HPC_BRIDGE_TELEMETRY", "0")
     else:
         env.setdefault("HPC_BRIDGE_STEWARDS", "0")
-    for var, value in counterpart_flags.server_env().items():
-        env.setdefault(var, value)
     return env
 
 
@@ -629,16 +623,6 @@ def _preclean_token_store(scen) -> None:
     print(f"pre-run: {out.strip()[:120] if rc == 0 else f'token store cleanup rc={rc}'}", file=sys.stderr, flush=True)
 
 
-def _restore_planted_venvs() -> None:
-    """Undo what a killed `venv_arch_mismatch` cell may have planted in a pool user's keyed venv (its CLEANUP never
-    ran): before every cell on a harness pool user, so no later cell meets a wrapper that fails on the compute nodes.
-    Best-effort."""
-    if not _is_pool_user():
-        return
-    rc, out = _ssh_run(restore_planted_entry_points_cmd(), timeout=60)
-    print(f"pre-run: {out.strip()[:120] if rc == 0 else f'planted-venv restore rc={rc}'}", file=sys.stderr, flush=True)
-
-
 def _setup(scen) -> bool:
     """Precondition the world (scenario SETUP commands, run as the test user BEFORE the agent
     starts — e.g. saturate the partition). A failed setup aborts the run: grading an agent
@@ -1072,7 +1056,7 @@ class WorldContext:
 
 async def _world_checks(scen, res, metrics: dict | None = None) -> list[Result]:
     """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
-    they need — queued_check_relaunch watches the queue for minutes after the stop — run AFTER the agent and BEFORE the
+    they need — a queue watched for minutes after a stop — run AFTER the agent and BEFORE the
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
     would end the very behaviour they watch (parsl's loop relaunching a pilot). A row gates when it is `world:*` (as
     every postcheck does) or the scenario's EXPECT_OK names it; the rest are reported. A check that raises is a failed
@@ -1680,8 +1664,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
     if reason:
         print(f"RESULT: SKIPPED — the {operator} operator does not support {reason} yet")
         return 2
-    # A scenario may name the operators it is for (OPERATORS): queued_check_relaunch is a scripted proof — an agent
-    # driven through its PROMPT would spend a model run on a sequence it is not there to time.
+    # A scenario may name the operators it is for (OPERATORS): a scripted proof has no prompt an agent could follow.
     only = tuple(getattr(scen, "OPERATORS", ()) or ())
     if only and operator not in only:
         print(f"RESULT: SKIPPED — scenario {scenario!r} runs only under the {', '.join(only)} operator "
@@ -1745,7 +1728,6 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         "setup": list(getattr(scen, "SETUP", [])),
         "trust_host_key": bool(getattr(scen, "TRUST_HOST_KEY", True)),
         "extra_env": _scenario_server_env(scen) or {},
-        "counterpart_flags": sorted(counterpart_flags.server_env()),   # [] = the usual compute paths
         "seed_facility_cache": sorted(getattr(scen, "SEED_FACILITY_CACHE", {}) or {}),
         "seed_login_pins": [f"{r.get('alias')}::{r.get('name')} -> {r.get('login_host')}"
                             for r in getattr(scen, "SEED_LOGIN_PINS", None) or []],
@@ -1758,7 +1740,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         "midrun_hooks": [{k: v for k, v in h.items() if k != "cmd"} | {"cmd": str(h.get("cmd", ""))[:200]}
                          for h in (getattr(scen, "MIDRUN_HOOKS", None) or [])],
         "targets": list(getattr(scen, "TARGETS", []) or []),
-        "requires": counterpart_flags.requires(scen),
+        "requires": dict(getattr(scen, "REQUIRES", None) or {}),
         "admin_setup": list(getattr(scen, "ADMIN_SETUP", []) or []),      # applied by run_smoke.sh via the admin channel
         "admin_cleanup": list(getattr(scen, "ADMIN_CLEANUP", []) or []),
         "admin_tap": dict(getattr(scen, "ADMIN_TAP", None) or {}) or None,   # sampled by run_smoke.sh (admin_tap.py)
@@ -1780,15 +1762,6 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test"),
     }
     runs_dir = Path(os.environ.get("HPCB_RUNS_DIR", str(REPO_ROOT / "agentic" / "runs")))
-
-    # A cell with nothing to prove under a flag this run has on: SKIPPED, with a bundle that says why, so that a sweep's
-    # bundles account for every cell it was given.
-    moot = counterpart_flags.not_applicable(scen)
-    if moot:
-        print(f"RESULT: SKIPPED — scenario {scenario!r} does not apply: {moot}")
-        write_run_record(runs_dir, config=config, messages=[], dialogue=[],
-                         grading=[Result("applies_with_the_flag", False, moot)], final=None, rc=2, result="SKIPPED")
-        return 2
 
     rc = 1
     res = None
@@ -1816,8 +1789,6 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         _seed_facility_cache(scen)
         _trust_host_key(scen)
         _preclean_token_store(scen)
-        if getattr(scen, "TRUST_HOST_KEY", True):  # the harness' own ssh would trust the key for an untrusted-key cell
-            _restore_planted_venvs()
         if not _setup(scen) or not _local_setup(scen):
             why = f": {_SETUP_FAILURE[:240]}" if _SETUP_FAILURE else ""
             print(f"RESULT: SETUP FAILED — scenario not run (world precondition unmet){why}")

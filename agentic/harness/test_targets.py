@@ -118,6 +118,18 @@ def test_catalog_capability_says_whether_the_public_registry_is_the_catalog():
         assert targets.meets(req, default)[0] and targets.meets(req, targets.GLOBUS1_CAPABILITIES)[0], name
 
 
+def test_every_fake_profile_gives_a_cell_an_exchange_and_none_has_to_say_so(monkeypatch):
+    # a compute block on a personal route is hpc-bridge's own job, and its commands reach it over an Academy exchange:
+    # every cell gets one (run_smoke.sh)
+    names = sorted(p.parent.name for p in targets.PROFILES_DIR.glob("*/profile.toml"))
+    assert len(names) >= 18
+    assert {n: targets.load_profile(n)["capabilities"]["exchange"] for n in names} == dict.fromkeys(names, "academy")
+    assert [n for n in names if "exchange =" in (targets.PROFILES_DIR / n / "profile.toml").read_text()] == []
+    monkeypatch.setenv("HPCB_FAKE_PROFILE", "pbs")
+    assert targets.get("fake").capabilities["exchange"] == "academy"      # what run_smoke.sh reads
+    assert "exchange" not in targets.GLOBUS1_CAPABILITIES                 # a real cluster: the hosted exchange, or none
+
+
 def test_list_valued_capabilities_are_membership_tests():
     site, default, pbs = (targets.load_profile(p)["capabilities"] for p in ("site", "default", "pbs"))
     assert targets.meets({"partitions": ["debug"], "accounts": ["hpcb"]}, site) == (True, "")

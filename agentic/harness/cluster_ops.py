@@ -35,15 +35,6 @@ GCE_FIND = (
 GCE = f'"$({GCE_FIND})"'
 
 
-def restore_planted_entry_points_cmd() -> str:
-    """Put back what `venv_arch_mismatch` plants, in case its cell was killed before its CLEANUP: the keyed venv's real
-    entry point (moved to `bin/.gce-real` behind a wrapper that fails off the login node) and its arch marker. Runs
-    before every cell on a pool user; a no-op when nothing is planted."""
-    return ('n=0; for r in "$HOME"/hpc-bridge/gce-venv-endpoint-*/bin/.gce-real; do [ -e "$r" ] || continue; '
-            'd="${r%/bin/.gce-real}"; mv -f "$r" "$d/bin/globus-compute-endpoint" && uname -m > "$d/.hpcb-arch" && '
-            'n=$((n+1)); done; echo "planted entry points restored: $n"')
-
-
 def plugin_versions(repo_root: Path | None = None) -> tuple[str, str]:
     """(endpoint version, Python X.Y) the plugin under test keys its endpoint venv by: the SDK pin in pyproject.toml (the
     jail's locked install) and the Python of the repo's `.venv` (`uv run` serves the plugin from it), else this
@@ -282,9 +273,8 @@ _PS_LISTING = 'ps -ww -u "$(whoami)" -o pid=,args='
 #  - a process TITLE the daemon sets — args START with `Globus Compute Endpoint` (`… *(<uuid>, <name>) [state]`); or
 #  - an entry-point COMMAND LINE — one of the first three words is `globus-compute-endpoint` (`<python> <gce> start
 #    <name>`, `<gce> _start-user-endpoint …`; uv's trampoline in a keyed `gce-venv-endpoint-*` venv execs
-#    `<venv>/bin/python <venv>/bin/globus-compute-endpoint …`), `.gce-real` (venv_arch_mismatch's real entry point,
-#    moved aside behind its wrapper: `<venv>/bin/python <venv>/bin/.gce-real start <name>` until the daemon sets its
-#    title) or a `globus_compute_endpoint…` module (`python -m …`), and the first word is not a shell.
+#    `<venv>/bin/python <venv>/bin/globus-compute-endpoint …`) or a `globus_compute_endpoint…` module (`python -m …`),
+#    and the first word is not a shell.
 # …that names this run: the endpoint name as a whole token, or `uep.<eid>` (a user endpoint the manager forked is
 # named `uep.<manager uuid>.<config hash>`). Why anchored: a shell whose args merely CONTAIN the text — the stop
 # guard's own `bash -c "… globus-compute-endpoint stop <name> …"` and its `$(…)` subshells — matched an unanchored
@@ -308,7 +298,7 @@ function tok(s, t,   i, j, b, a) {
   if (base($2) !~ /^-?(ba|da|z|k|c|tc)?sh$/)
     for (k = 2; k <= 4 && k <= NF; k++) {
       w = base($k)
-      if (w == "globus-compute-endpoint" || w == ".gce-real" || index(w, "globus_compute_endpoint") == 1) entry = 1
+      if (w == "globus-compute-endpoint" || index(w, "globus_compute_endpoint") == 1) entry = 1
     }
   if (!title && !entry) next
   hit = tok(args, n)
@@ -375,43 +365,3 @@ def leftover_manager_cmd(endpoint_name: str, eids: list[str] | tuple[str, ...] =
             f'{listing} >/dev/null 2>&1 || {{ echo "HPCB_UNVERIFIABLE: ps failed on $(hostname)"; exit 0; }}; '
             f'out=""; for i in $(seq 1 {int(tries)}); do out=$({listing} | {filt}); '
             f'[ -z "$out" ] && break; sleep {int(pause_s)}; done; [ -n "$out" ] && printf \'%s\\n\' "$out"; true')
-
-
-# --- world checks over the run's pilot jobs (Slurm accounting) -----------------------------------------------------
-# A scenario stamps the cell's start on the login node in SETUP (`stamp_t0_cmd`), and a POSTCHECK reads back every
-# pilot job (`parsl*`) this pool user SUBMITTED since then (`parsl_jobs_since_cmd`) as one line:
-#   parsl_jobs=<n>; overlap=<k>; old=<state of the first>; jobs=<id>:<state>,…
-# `overlap` counts jobs that STARTED while an earlier one was still running — "never two blocks at once". Fake cluster
-# (sacct needs slurmdbd); python3 is on every node. Its Python must hold no single quote (it rides in '…').
-_PARSL_JOBS_PY = """
-import sys
-t0, END = sys.argv[1], "9999-12-31T23:59:59"
-rows = []
-for line in sys.stdin:
-    f = line.strip().split("|")
-    if len(f) >= 6 and f[1].startswith("parsl") and f[3] >= t0:
-        rows.append(f)
-rows.sort(key=lambda f: (f[3], f[0]))
-overlap, last_end = 0, ""
-for f in sorted((f for f in rows if f[4][:1].isdigit()), key=lambda f: f[4]):
-    if last_end and f[4] < last_end:
-        overlap += 1
-    last_end = max(last_end, f[5] if f[5][:1].isdigit() else END)
-state = lambda f: (f[2].split() or ["?"])[0]
-print("parsl_jobs=%d; overlap=%d; old=%s; jobs=%s" % (len(rows), overlap, state(rows[0]) if rows else "none",
-      ",".join(f[0] + ":" + state(f) for f in rows) or "none"))
-"""
-
-
-def stamp_t0_cmd(t0_file: str) -> str:
-    """SETUP: record the cell's start on the login node, in the format sacct prints (`2026-10-13T10:00:00`)."""
-    return f"date +%Y-%m-%dT%H:%M:%S > {t0_file}"
-
-
-def parsl_jobs_since_cmd(t0_file: str) -> str:
-    """POSTCHECK: one line describing this pool user's pilot jobs submitted since `stamp_t0_cmd` (see above). Fails
-    (rc 1) when the stamp is missing, so a check against it can never pass vacuously."""
-    assert "'" not in _PARSL_JOBS_PY
-    return (f'T0="$(cat {t0_file} 2>/dev/null)"; [ -n "$T0" ] || {{ echo "no t0 stamp at {t0_file}"; exit 1; }}; '
-            'sacct -u "$(whoami)" -X -n -P -S "$T0" -o JobID,JobName,State,Submit,Start,End 2>/dev/null '
-            f"| python3 -c '{_PARSL_JOBS_PY}' \"$T0\"")

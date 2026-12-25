@@ -2,11 +2,7 @@
 execution.md`, "Batch row sizing"). Fake cluster, `default` profile (two 4-CPU nodes, task/none: Slurm confines
 nothing, so the pin is hpc-bridge's own); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_rows_overlap
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_rows_overlap
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_rows_overlap   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 The demo of 2026-11-03: every SSH batch ran ONE row at a time (the template's 2 workers less one kept back). Now the
 block's workers follow its cores and each row holds one CPU: on a 4-CPU block at least 3 rows run at once.
@@ -30,8 +26,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "batch row sizing: 8 one-CPU rows on a 4-CPU block — at least 3 really run at once, each pinned to its own CPU"
 TAGS = ["fake", "batch", "sizing", "scripted"]

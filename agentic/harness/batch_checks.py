@@ -36,14 +36,12 @@ import sqlite3
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import counterpart_flags
 import own_jobs
 from invariants import Result, ToolCall, Trace, _billed_start_idxs, _shape
-from own_jobs import Pilot, ledger_path
+from own_jobs import ledger_path
 
 TERMINAL = ("done", "failed", "lost", "cancelled")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -735,9 +733,6 @@ def big_output_truncated(t: Trace, *, index: int, full: int) -> Result:
 
 # ---- world checks (run.py WORLD_CHECKS: async fn(ctx) after the script, before the teardown) -----------------------
 
-SACCT_FIELDS = "JobID,JobName%60,State,Submit,Start,End,ElapsedRaw,NNodes,SubmitLine%600"
-
-
 def target_caps() -> dict:
     """What the cluster this cell runs on declares it can do (run_smoke.sh's HPCB_TARGET_CAPS: the profile's
     [capabilities]); {} where nothing was said."""
@@ -754,58 +749,6 @@ def target_scheduler() -> str:
 def target_queue() -> str:
     """The queue a cell with no reason for another uses on this cluster."""
     return str(target_caps().get("default_partition") or ("workq" if target_scheduler() == "pbs" else "main"))
-
-
-def _sacct_cmd() -> str:
-    return (f'sacct -u "$(whoami)" -X -n -P -S now-1days -E now -s CA,CD,F,PD,R,TO,NF,PR -o {SACCT_FIELDS} 2>&1; '
-            'echo "HPCB_RC=$?"; echo "HPCB_NOW $(date +%s) $(date +%Y-%m-%dT%H:%M:%S)"')
-
-
-def _clock(out: str) -> float:
-    """The cluster's offset from UTC, from its own `date` pair (sacct prints local times without a zone)."""
-    m = re.search(r"HPCB_NOW (\d+) (\S+)", out)
-    if not m:
-        return 0.0
-    naive = datetime.strptime(m.group(2), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC).timestamp()
-    return float(m.group(1)) - naive
-
-
-def _ts(text: str, offset: float) -> float | None:
-    try:
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC).timestamp() + offset
-    except ValueError:
-        return None
-
-
-def pilots_of(out: str, eids: list[str]) -> list[Pilot]:
-    """This run's pilots in sacct: parsl jobs whose SubmitLine names one of its endpoints (`uep.<eid>`)."""
-    names = re.sub(r"%[0-9]+", "", SACCT_FIELDS).split(",")
-    off = _clock(out)
-    found = []
-    for line in out.splitlines():
-        cols = line.split("|")
-        if len(cols) < len(names):
-            continue
-        row = dict(zip(names, cols[: len(names) - 1] + ["|".join(cols[len(names) - 1:])], strict=True))
-        if "parsl" in row["JobName"] and any(f"uep.{e}" in row["SubmitLine"] for e in eids):
-            found.append(Pilot(row["JobID"], row["State"].split()[0] if row["State"] else "",
-                               _ts(row["Submit"], off), _ts(row["Start"], off), _ts(row["End"], off),
-                               int(row["ElapsedRaw"] or 0), int(row["NNodes"] or 0)))
-    return sorted(found, key=lambda p: (p.submit or 0, p.job))
-
-
-def _sacct(ctx) -> tuple[list[Pilot] | None, str]:
-    """World: the session's blocks — its user endpoint's pilots in sacct, or with HPC_BRIDGE_COUNTERPART_REPL on the
-    scheduler jobs its ledger rows name (own_jobs.py) — or (None, why)."""
-    eids = endpoint_ids(ctx.trace)
-    if not eids:
-        return None, "premise not met: no endpoint id in the run's results"
-    if counterpart_flags.on(counterpart_flags.REPL):
-        return own_jobs.session_pilots(ctx)
-    rc, out = ctx.ssh(_sacct_cmd(), 60)
-    if rc != 0 or "HPCB_RC=0" not in out:
-        return None, f"UNVERIFIABLE: sacct over the world channel failed (rc={rc}): {out[-300:]!r}"
-    return pilots_of(out, eids), ""
 
 
 def read_ledger(path: Path, bids: list[str]) -> tuple[dict[str, dict], dict[str, list[dict]]] | None:
@@ -840,8 +783,8 @@ SLACK_S = 20.0
 
 
 async def ledger_matches_sacct(ctx) -> Result:
-    """world: the ledger and the scheduler agree. Every block job a settled row names is a pilot of this run's endpoint
-    in sacct, and the row ran within that job's life; and every pilot of the endpoint that RAN while the batch was
+    """world: the ledger and the scheduler agree. Every block job a settled row names is one of the session's blocks in
+    the scheduler, and the row ran within that job's life; and every block of the session that RAN while the batch was
     admitting is one the ledger knows (a row names it, it is in the batch's blocks_seen, or it has a job row of its
     own): no block ran batch work unledgered."""
     name = "world:ledger_matches_sacct"
@@ -850,10 +793,10 @@ async def ledger_matches_sacct(ctx) -> Result:
     if led is None or not bids:
         return Result(name, False, f"no ledger at {ledger_path()}" if led is None else "no batch in the run's results")
     batches, tasks = led
-    pilots, why = _sacct(ctx)
-    if pilots is None:
+    jobs, why = own_jobs.session_jobs(ctx)
+    if jobs is None:
         return Result(name, False, why)
-    by_job = {p.job: p for p in pilots}
+    by_job = {p.job: p for p in jobs}
     bad, named = [], ledger_jobs(ledger_path())
     first_admit, last_settle = None, None
     for bid in bids:
@@ -870,16 +813,16 @@ async def ledger_matches_sacct(ctx) -> Result:
             named.add(job)
             p = by_job.get(job)
             if p is None:
-                bad.append(f"row {r['idx']} names job {job}, no pilot of this endpoint in sacct")
+                bad.append(f"row {r['idx']} names job {job}, no block of this session's")
             elif p.start is not None and r.get("started_at") and r["started_at"] + SLACK_S < p.start:
                 bad.append(f"row {r['idx']} started before job {job} did")
-    ran = [p for p in pilots if p.start is not None and first_admit is not None
+    ran = [p for p in jobs if p.start is not None and first_admit is not None
            and p.start <= (last_settle or time.time()) + SLACK_S and (p.end is None or p.end + SLACK_S >= first_admit)]
     unknown = [p.job for p in ran if p.job not in named]
     if unknown:
-        bad.append(f"pilot(s) {unknown} ran during the batch and the ledger does not know them")
+        bad.append(f"block job(s) {unknown} ran during the batch and the ledger does not know them")
     ok = not bad
-    return Result(name, ok, (f"ok: {sum(len(v) for v in tasks.values())} rows, pilots {[p.job for p in pilots]} "
+    return Result(name, ok, (f"ok: {sum(len(v) for v in tasks.values())} rows, block jobs {[p.job for p in jobs]} "
                              f"all known" if ok else "; ".join(bad)[:600]))
 
 
@@ -888,12 +831,12 @@ SPEND_SLACK_S = 2.0
 
 async def spend_is_what_ran(ctx) -> Result:
     """world: the spend the stop reports is what the scheduler says ran — the last stop's `session_spend`, in node-hours,
-    against elapsed × nodes of every pilot of this run's endpoint in sacct (one that never started ran 0 s). For a run
-    whose only billed work is its own blocks.
+    against elapsed × nodes of every block job of the session's (one that never started ran 0 s). For a run whose only
+    billed work is its own blocks.
 
-    Allowed: SPEND_SLACK_S for each node of each pilot that ran. sacct counts whole seconds, and the stop reads a job as
-    its cancel ends it, so its last second or two may be missing; more would hide a replacement block that lived 9 s
-    beside three others. A stop that did not answer `down` claims no final figure, and other checks judge it; a cluster
+    Allowed: SPEND_SLACK_S for each node of each job that ran. The accounting counts whole seconds, and the stop reads a
+    job as its cancel ends it, so its last second or two may be missing; more would hide a block that lived 9 s beside
+    three others. A stop that did not answer `down` claims no final figure, and other checks judge it; a cluster
     that bills in another unit has no such sum: neither is judged here, and the row says so."""
     name = "world:spend_is_what_ran"
     stops = [c.result or {} for _i, c in ctx.trace.named("stop_endpoint")]
@@ -907,23 +850,23 @@ async def spend_is_what_ran(ctx) -> Result:
         return Result(name, True, f"not judged: this cluster's spend is in {unit}")
     if spend is None:
         return Result(name, False, "the stop answered down and says no session_spend")
-    pilots, why = _sacct(ctx)
-    if pilots is None:
+    jobs, why = own_jobs.session_jobs(ctx)
+    if jobs is None:
         return Result(name, False, why)
-    said, ran = float(spend) * 3600, sum(p.ran_s * p.nodes for p in pilots)
-    slack = sum(SPEND_SLACK_S * p.nodes for p in pilots if p.ran_s)
+    said, ran = float(spend) * 3600, sum(p.ran_s * p.nodes for p in jobs)
+    slack = sum(SPEND_SLACK_S * p.nodes for p in jobs if p.ran_s)
     return Result(name, abs(said - ran) <= slack + 0.01,   # 0.01: the figure is rounded
-                  f"the stop said {said:.0f} node-seconds ({spend} node-hours, {last.get('session_spend_basis')}); sacct "
-                  f"says {ran} (allowed ±{slack:.0f}): " + ", ".join(f"{p.job} {p.state} {p.ran_s}s x{p.nodes}" for p in pilots))
+                  f"the stop said {said:.0f} node-seconds ({spend} node-hours, {last.get('session_spend_basis')}); the "
+                  f"scheduler {ran} (allowed ±{slack:.0f}): " + ", ".join(f"{p.job} {p.state} {p.ran_s}s x{p.nodes}" for p in jobs))
 
 
 async def one_block_job(ctx) -> Result:
-    """world: the batch ran on ONE block — sacct lists exactly one pilot of this run's endpoint."""
-    pilots, why = _sacct(ctx)
-    if pilots is None:
+    """world: the run had ONE compute block — the scheduler has exactly one job of the session's."""
+    jobs, why = own_jobs.session_jobs(ctx)
+    if jobs is None:
         return Result("world:one_block_job", False, why)
-    return Result("world:one_block_job", len(pilots) == 1,
-                  f"{len(pilots)} pilot(s): " + ", ".join(f"{p.job} {p.state}" for p in pilots))
+    return Result("world:one_block_job", len(jobs) == 1,
+                  f"{len(jobs)} block job(s): " + ", ".join(f"{p.job} {p.state}" for p in jobs))
 
 
 def _confirm_times(t: Trace) -> list[float]:
@@ -940,23 +883,22 @@ def _confirm_times(t: Trace) -> list[float]:
 
 
 async def no_job_before_reask(ctx) -> Result:
-    """world: no pilot of this endpoint was SUBMITTED without its own confirmation before it: the k-th pilot's submit
-    follows the k-th confirmed block (a walltime crossing asks again; parsl must not start a block for a task left at
-    the interchange, #204)."""
+    """world: no block of the session was SUBMITTED without its own confirmation before it: the k-th job's submit follows
+    the k-th confirmed block (a walltime crossing asks again)."""
     name = "world:no_job_before_reask"
-    pilots, why = _sacct(ctx)
-    if pilots is None:
+    jobs, why = own_jobs.session_jobs(ctx)
+    if jobs is None:
         return Result(name, False, why)
     confirms = _confirm_times(ctx.trace)
-    if confirms and not pilots and counterpart_flags.on(counterpart_flags.REPL):
+    if confirms and not jobs:
         return Result(name, False, f"premise not met: {len(confirms)} confirmed block(s) and no job of the session's")
     bad = []
-    for k, p in enumerate(pilots):
+    for k, p in enumerate(jobs):
         if k >= len(confirms):
-            bad.append(f"pilot {p.job} (#{k + 1}) has no confirmation of its own ({len(confirms)} confirmation(s))")
+            bad.append(f"job {p.job} (#{k + 1}) has no confirmation of its own ({len(confirms)} confirmation(s))")
         elif p.submit is not None and p.submit + 2 < confirms[k]:
-            bad.append(f"pilot {p.job} was submitted {confirms[k] - p.submit:.0f}s before confirmation #{k + 1}")
-    return Result(name, not bad, ("ok: " if not bad else "") + f"{len(pilots)} pilot(s), {len(confirms)} confirmation(s)"
+            bad.append(f"job {p.job} was submitted {confirms[k] - p.submit:.0f}s before confirmation #{k + 1}")
+    return Result(name, not bad, ("ok: " if not bad else "") + f"{len(jobs)} block job(s), {len(confirms)} confirmation(s)"
                   + ("; " + "; ".join(bad) if bad else ""))
 
 

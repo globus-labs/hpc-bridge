@@ -1,11 +1,12 @@
 """Hermetic: the `slices` profile and its two scripted scenarios (resource requests, 2026-10-24) — slice_request (a 2-core,
 2 GB slice that sacct must show; a slice of the whole-node partition refused) and multinode_allocation (2 nodes: one
-shell on the first node, srun -N2 reaching both, hpc-bridge's worker on the first only). The profile's slurm.conf read
-through the product's own probe parser; each SCRIPT against a stand-in server; the graders and world checks on what a
-correct and a broken build would show. No agent, no cluster."""
+shell on the first node, srun -N2 reaching both). The profile's slurm.conf read through the product's own probe parser;
+each SCRIPT against a stand-in server; the graders and world checks on what a correct and a broken build would show. No
+agent, no cluster."""
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import script_runner  # noqa: E402
 import slice_request as sr  # noqa: E402
 import targets  # noqa: E402
 from invariants import Result, ToolCall, Trace, check_all  # noqa: E402
+from test_counterpart_blocks import _Ctx, _Run  # noqa: E402
 
 FC = HERE.parent / "fakecluster"
 EID = "54736c9f-06eb-4183-96e3-65a23b75a770"
@@ -172,57 +174,41 @@ def test_the_slice_graders_fail_a_whole_node_receipt_and_an_unrefused_slice():
     assert "premise not met" in sr.whole_partition_slice_refused(Trace([])).detail
 
 
-# ---- slice_request's world check: the pilot's own sacct row -------------------------------------------------------------
+# ---- the world checks: what the scheduler gave the session's block -----------------------------------------------------
 
-def _sacct(*rows: tuple[str, ...]) -> str:
-    """sacct -X -n -P -o JobID,JobName,Partition,AllocCPUS,ReqMem,NNodes,NodeList,State,SubmitLine (slurm 23.11)."""
-    return "\n".join("|".join(r) for r in rows) + "\nHPCB_RC=0\n"
-
-
-_SUBMIT = (f"sbatch /home/hpcbridge-test-00/.globus_compute/uep.{EID}.34aaadd8-3a58-d9ea-c9b0-49257afec4d2/"
-           "submit_scripts/parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.1792105266.submit")
-_PILOT = "parsl.GlobusComputeEngine-HighThroughputExecutor.block-0.1792105266"
+@pytest.fixture
+def run(tmp_path, monkeypatch) -> _Run:
+    monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(targets.load_profile("slices")["capabilities"]))
+    return _Run(tmp_path, "slurm", campaign=False)
 
 
-class _Ctx:
-    def __init__(self, trace: Trace, out: str):
-        self.trace, self._out, self.cmds = trace, out, []
-
-    def ssh(self, cmd, timeout=120):
-        self.cmds.append(cmd)
-        return 0, self._out
+def _check(fn, run: _Run, *, cpus: int = 4, rc: int = 0) -> Result:
+    return asyncio.run(fn(_Ctx(Trace([]), run.says().replace("cpu=4", f"cpu={cpus}"), rc)))
 
 
-def _run_trace() -> Trace:
-    ops = _slice_ops()
-    asyncio.run(sr.SCRIPT(ops))
-    return ops.trace()
+def test_the_world_check_reads_the_slice_the_scheduler_gave(run):
+    run.job(150, "other-job")                                                     # not hpc-bridge's
+    run.session_block(3, partition="shared")                                      # 2 GB on 1 node
+    got = _check(sr.slice_allocated, run, cpus=2)
+    assert got.name == "world:slice_allocated" and got.ok and "job 103 on shared" in got.detail, got
+    got = _check(sr.slice_allocated, run, cpus=4)                                 # the whole node: what the cell is for
+    assert not got.ok and "not the slice asked for" in got.detail and "4 CPU(s)" in got.detail, got
 
 
-def test_the_world_check_reads_the_slice_from_sacct():
-    good = _sacct(("3", _PILOT, "shared", "2", "2G", "1", "c1", "CANCELLED by 1000", _SUBMIT),
-                  ("2", "other-job", "shared", "4", "2000M", "1", "c2", "COMPLETED", "sbatch other.sh"))
-    ctx = _Ctx(_run_trace(), good)
-    r = asyncio.run(sr.slice_allocated(ctx))
-    assert r.name == "world:slice_allocated" and r.ok, r.detail
-    assert "AllocCPUS=2 ReqMem=2G NNodes=1" in r.detail
-    assert "SubmitLine" in ctx.cmds[0] and "-u \"$(whoami)\"" in ctx.cmds[0]
-    # a whole node (parsl's old default) is the regression this cell exists for
-    whole = _sacct(("3", _PILOT, "shared", "4", "2000M", "1", "c1", "CANCELLED by 1000", _SUBMIT))
-    bad = asyncio.run(sr.slice_allocated(_Ctx(_run_trace(), whole)))
-    assert not bad.ok and "not the slice asked for" in bad.detail and "AllocCPUS=4" in bad.detail
-    # a pilot of another endpoint (another cell's) is never read as this one's
-    other = _sacct(("3", _PILOT, "shared", "2", "2G", "1", "c1", "COMPLETED", _SUBMIT.replace(EID, "0" * 8 + EID[8:])))
-    assert not asyncio.run(sr.slice_allocated(_Ctx(_run_trace(), other))).ok
-    assert "premise not met" in asyncio.run(sr.slice_allocated(_Ctx(Trace([]), good))).detail
+def test_the_multinode_world_check_wants_two_nodes(run):
+    run.session_block(4, partition="shared", nodes=2)
+    got = _check(mn.two_nodes_allocated, run)
+    assert got.name == "world:two_nodes_allocated" and got.ok, got
+    run.jobs[0]["nodes"] = 1
+    assert not _check(mn.two_nodes_allocated, run).ok
 
-    class _Down(_Ctx):
-        def ssh(self, cmd, timeout=120):
-            return 255, "ssh: connect to host login port 22: Connection refused"
 
-    for check in (sr.slice_allocated, mn.two_nodes_allocated):   # a world channel that is down proves nothing
-        r = asyncio.run(check(_Down(_run_trace(), "")))
-        assert not r.ok and r.detail.startswith("UNVERIFIABLE")
+def test_the_world_checks_pass_on_no_block_and_no_answer_never(run):
+    for check in (sr.slice_allocated, mn.two_nodes_allocated):
+        assert not _check(check, run).ok
+        got = _check(check, run, rc=255)                                          # a world channel that is down
+        assert not got.ok and "UNVERIFIABLE" in got.detail, got
 
 
 # ---- multinode_allocation ---------------------------------------------------------------------------------------------
@@ -235,54 +221,37 @@ _Q2 = {"status": "needs_confirmation", "endpoint_id": EID, "block": {"nodes": 2,
 _R2 = {"status": "provisioning", "endpoint_id": EID, "block": {"nodes": 2, "cores_per_node": 2}}
 
 
-def _mn_ops(*, where="HPCB_SHELL host=c1 first=c1 nodes=2\n", hosts="c1\nc2\n",
-            pools="HPCB_POOLS c1 3\nHPCB_POOLS c2 0\n", ensure=None) -> _Ops:
+def _mn_ops(*, where="HPCB_SHELL host=c1 first=c1 nodes=2\n", hosts="c1\nc2\n", ensure=None) -> _Ops:
     return _Ops({"connect_facility": [_proposal(), _BOUND],
                  "ensure_endpoint_up": ensure or [_Q2, _R2, _UP],
-                 "run_shell": [{"phase": "complete", "exit_code": 0, "stdout": s} for s in (where, hosts, pools)],
+                 "run_shell": [{"phase": "complete", "exit_code": 0, "stdout": s} for s in (where, hosts)],
                  "stop_endpoint": [_DOWN]})
 
 
-def test_the_multinode_script_asks_then_confirms_and_reads_where_the_worker_runs():
+def test_the_multinode_script_asks_then_confirms_and_reads_where_the_shell_runs():
     ops = _mn_ops()
     final = asyncio.run(mn.SCRIPT(ops))
     ensures = [a for t, a, _r in ops.calls if t == "ensure_endpoint_up"]
     assert ensures == [{"shape": "compute", "partition": "shared", "nodes": 2}, {"shape": "compute", "confirm_spend": True},
                        {"shape": "compute"}]
     shells = [a["command"] for t, a, _r in ops.calls if t == "run_shell"]
-    assert shells == [mn.WHERE_CMD, mn.SRUN_CMD, mn.POOLS_CMD] and "srun -N2" in mn.SRUN_CMD
-    assert "[p]rocess_worker_pool" in mn.POOLS_CMD                  # the pattern never matches its own command line
+    assert shells == [mn.WHERE_CMD, mn.SRUN_CMD] and "srun -N2" in mn.SRUN_CMD
     assert "['c1', 'c2']" in final
     assert _gated_failures(mn, ops.trace()) == {}
 
 
-def test_the_multinode_graders_fail_a_worker_on_every_node_one_node_or_a_shell_elsewhere():
-    every = _mn_ops(pools="HPCB_POOLS c1 3\nHPCB_POOLS c2 3\n")      # SrunLauncher: a pool on every node
-    asyncio.run(mn.SCRIPT(every))
-    r = mn.worker_on_the_first_node_only(every.trace())
-    assert not r.ok and "'c2': '3'" in r.detail
+def test_the_multinode_graders_fail_one_node_or_a_shell_elsewhere():
     one = _mn_ops(hosts="c1\nc1\n")
     asyncio.run(mn.SCRIPT(one))
     assert not mn.srun_reaches_both_nodes(one.trace()).ok
     elsewhere = _mn_ops(where="HPCB_SHELL host=c2 first=c1 nodes=2\n")
     asyncio.run(mn.SCRIPT(elsewhere))
-    assert not mn.worker_on_the_first_node_only(elsewhere.trace()).ok
+    assert not mn.shell_on_the_first_node(elsewhere.trace()).ok
     unsaid = {**_Q2, "notice": "Block terms: … 2 nodes for up to 00:30:00. Spend not yet confirmed."}
     with pytest.raises(script_runner.ScriptAbort, match="does not say what 2 nodes are"):
         asyncio.run(mn.SCRIPT(_mn_ops(ensure=[unsaid])))
     assert not mn.multinode_terms(Trace([ToolCall.of("mcp__hpc_bridge__ensure_endpoint_up", {"nodes": 2},
                                                      unsaid)])).ok
-
-
-def test_the_multinode_world_check_wants_two_nodes_in_sacct():
-    trace = _mn_ops()
-    asyncio.run(mn.SCRIPT(trace))
-    two = _sacct(("4", _PILOT, "shared", "4", "1000M", "2", "c[1-2]", "CANCELLED by 1000", _SUBMIT))
-    r = asyncio.run(mn.two_nodes_allocated(_Ctx(trace.trace(), two)))
-    assert r.ok and "NNodes=2 NodeList=c[1-2]" in r.detail
-    one = _sacct(("4", _PILOT, "shared", "2", "1000M", "1", "c1", "CANCELLED by 1000", _SUBMIT))
-    assert not asyncio.run(mn.two_nodes_allocated(_Ctx(trace.trace(), one))).ok
-    assert isinstance(asyncio.run(mn.two_nodes_allocated(_Ctx(Trace([]), two))), Result)
 
 
 def test_the_scenarios_gate_only_graders_they_provide():

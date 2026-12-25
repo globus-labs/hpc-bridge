@@ -60,11 +60,10 @@ def test_the_steward_profiles_are_default_and_pbs_with_an_exchange_and_stewards_
         assert man["layers"][-2:] == [base, name], man["layers"]
         caps = man["capabilities"]
         assert caps["scheduler"] == sched and caps["exchange"] == "academy" and caps["stewards"] == "on"
-        assert {k: v for k, v in caps.items() if k not in ("exchange", "stewards")} == _caps(base)   # nothing else
+        assert {k: v for k, v in caps.items() if k != "stewards"} == _caps(base)   # nothing else
     others = [p.name for p in targets.PROFILES_DIR.iterdir() if (p / "profile.toml").is_file()
               and p.name not in ("stewards", "stewards_pbs", "stewards_pbs_mep")]
     assert not [p for p in others if _caps(p).get("stewards")]          # no other profile turns stewards on
-    assert [p for p in others if _caps(p).get("exchange")] == ["aurora"]
 
 
 def test_the_facility_steward_cell_is_scripted_on_its_profile_alone():

@@ -1,21 +1,14 @@
 """Hermetic: batch phase 3a's harness work (design §10 "Phase 3": `campaign_pool_scale_out`,
-`campaign_abort_with_backlog`, `campaign_scoped_abort`, `campaign_no_block_before_admission`,
-`campaign_stale_template_refused`) — the graders and world checks (agentic/harness/campaign_checks.py) on synthetic
-traces and canned world readings (and the login-node commands under real bash), and each scenario's SCRIPT driven
-against a stand-in server answering as main does (no such tool: every gated grader fails, naming it) and as the build
-should (every gated grader passes). No server, no cluster."""
+`campaign_abort_with_backlog`, `campaign_scoped_abort`, `campaign_no_block_before_admission`) — the graders
+(agentic/harness/campaign_checks.py) on synthetic traces, and each scenario's SCRIPT driven against a stand-in server
+answering as main does (no such tool: every gated grader fails, naming it) and as the build should (every gated grader
+passes). The world checks, over a ledger and a scheduler's listing: test_counterpart_blocks.py. No server, no
+cluster."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import importlib
-import json
-import re
-import shutil
-import subprocess
 import sys
-import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -26,19 +19,17 @@ sys.path.insert(0, str(HERE.parent / "scenarios"))
 
 import batch_checks as bc  # noqa: E402
 import campaign_checks as cc  # noqa: E402
+import counterpart_blocks as cb  # noqa: E402
 import midrun_hooks as hooks  # noqa: E402
 import targets  # noqa: E402
 from invariants import ToolCall, Trace, check_all  # noqa: E402
 from test_batch_scenarios import _connect_answers, _drive, _Server, _stub_sdk  # noqa: E402
 
 SCENARIOS = ["campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
-             "campaign_no_block_before_admission", "campaign_stale_template_refused"]
+             "campaign_no_block_before_admission"]
 EID = "7e0f6c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b"
-UEP_A = "4b1c0a52-8d3e-4f6a-9b7c-2e5d8f0a1c33"
-UEP_B = "9029e911-c772-3b1b-4c48-b2cb8747596e"
 MAIN = {"text": "Unknown tool: open_campaign"}   # FastMCP 1.30's answer to an unknown tool: plain text
 T0 = 1_999_999_000.0
-_BASH = shutil.which("bash")
 
 
 def _c(name, inp=None, res=None, *, t=None):
@@ -210,160 +201,19 @@ def test_scoped_abort_fails_what_it_guards():
         assert not cc.scoped_abort(t).ok
 
 
-def test_stale_refused_fails_what_it_guards():
-    refused = {"phase": "refused", "reason": "stale_template",
-               "notice": "configured before …: teardown_endpoint, then connect_facility, to configure it again"}
-    good = Trace([_c("connect_facility", {}, {"phase": "needs_account", "endpoint_id": EID}),
-                  _c("open_campaign", {}, refused), _c("open_campaign", {"confirm_spend": True}, refused),
-                  _c("status", {}, {"kind": "list", "phase": "listed", "entries": []})])
-    assert cc.stale_refused(good).ok, cc.stale_refused(good).detail
-    for bad in ({**refused, "reason": "invalid"}, {**refused, "notice": "no."}, _ask(),
-                {"phase": "open", "campaign": _camp()}):
-        t = Trace([good.calls[0], good.calls[1], _c("open_campaign", {"confirm_spend": True}, bad), good.calls[3]])
-        assert not cc.stale_refused(t).ok, bad
-    listed = copy.deepcopy(good)
-    listed.calls[3].result = {"kind": "list", "phase": "listed", "entries": [{"id": "env-0123456789ab"}]}
-    assert not cc.stale_refused(listed).ok
-    assert not cc.stale_refused(Trace(good.calls[:2])).ok            # the yes was never tried
-
-
-# ---- the world checks -------------------------------------------------------------------------------------------------
-
-def _iso(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%S")
-
-
-def _sacct(*jobs, now=T0 + 1000):
-    """sacct rows (bc.SACCT_FIELDS) of pool jobs: (job, uep, state, submit, start, end) with times as epochs or None."""
-    lines = []
-    for job, uep, state, submit, start, end in jobs:
-        sub = f"sbatch /h/.globus_compute/uep.{EID}.{uep}/submit_scripts/parsl.slurm.1.submit"
-        lines.append("|".join([job, "parsl.SlurmProvider.block-0", state, _iso(submit),
-                               _iso(start) if start else "Unknown", _iso(end) if end else "Unknown",
-                               str(int((end or now) - start) if start else 0), "1", sub]))
-    return "\n".join(lines) + f"\nHPCB_RC=0\nHPCB_NOW {int(now)} {_iso(now)}\n"
-
-
-class _Ctx:
-    """The world channel, answering by what each command looks for."""
-
-    def __init__(self, trace, *, uep=UEP_A, sacct="", squeue="", exit_line=""):
-        self.trace, self.cmds = trace, []
-        self._uep, self._sacct, self._squeue, self._exit = uep, sacct, squeue, exit_line
-
-    def ssh(self, cmd, timeout=60, host=None):
-        self.cmds.append(cmd)
-        if "HPCB_POOL_UEP" in cmd:
-            return 0, f"HPCB_POOL_UEP {self._uep or '-'}\n"
-        if cmd.startswith("sacct"):
-            return 0, self._sacct
-        if cmd.startswith("squeue"):
-            return 0, self._squeue + "HPCB_RC=0\n"
-        if "HPCB_UEP_EXIT" in cmd:
-            return 0, self._exit
-        return 1, ""
-
-
 def _world_trace(*, abort_at=60.0):
+    """A run the world checks read (test_counterpart_blocks.py): a campaign opened, a batch admitted at 30, aborted."""
     cid = "camp-0123456789ab"
     calls = [*_open_calls(), _c("run_batch", {"campaign_id": cid}, _bstatus([], "admitting", 2), t=(30.0, 31.0)),
              _c("cancel", {"id": cid, "mode": "abort"}, {"id": cid, "status": "draining"}, t=(abort_at, abort_at + 1))]
     return Trace(calls, ["HPCB_WATCHED 181"], t0=T0)
 
 
-def test_pool_jobs_bounded_counts_what_ran_at_once():
-    t = _world_trace()
-    two = _sacct(("101", UEP_A, "COMPLETED", T0 + 31, T0 + 35, T0 + 200), ("102", UEP_A, "COMPLETED", T0 + 40,
-                                                                           T0 + 45, T0 + 210),
-                 ("103", UEP_B, "RUNNING", T0 + 40, T0 + 45, None))                    # another pool's: not counted
-    got = asyncio.run(cc.pool_jobs_bounded(_Ctx(t, sacct=two), max_blocks=2, at_least=2))
-    assert got.ok, got.detail
-    three = _sacct(("101", UEP_A, "COMPLETED", T0 + 31, T0 + 35, T0 + 200),
-                   ("102", UEP_A, "COMPLETED", T0 + 40, T0 + 45, T0 + 210),
-                   ("104", UEP_A, "COMPLETED", T0 + 50, T0 + 55, T0 + 220))
-    assert not asyncio.run(cc.pool_jobs_bounded(_Ctx(t, sacct=three), max_blocks=2)).ok
-    one = _sacct(("101", UEP_A, "COMPLETED", T0 + 31, T0 + 35, T0 + 200))
-    assert not asyncio.run(cc.pool_jobs_bounded(_Ctx(t, sacct=one), max_blocks=2, at_least=2)).ok
-    assert not asyncio.run(cc.pool_jobs_bounded(_Ctx(t, uep=None, sacct=two), max_blocks=2)).ok   # no such UEP
-
-
-def test_nothing_of_the_pool_left_reads_the_queue_by_its_user_endpoint():
-    t = _world_trace()
-    other = f"77 /h/.globus_compute/uep.{EID}.{UEP_B}/submit_scripts/x.stdout\n"
-    assert asyncio.run(cc.nothing_of_the_pool_left(_Ctx(t, squeue=other))).ok
-    mine = f"78 /h/.globus_compute/uep.{EID}.{UEP_A}/submit_scripts/x.stdout\n"
-    got = asyncio.run(cc.nothing_of_the_pool_left(_Ctx(t, squeue=other + mine)))
-    assert not got.ok and "78" in got.detail
-
-
-def test_no_pool_job_after_the_abort():
-    t = _world_trace(abort_at=60.0)
-    ok = _sacct(("101", UEP_A, "CANCELLED", T0 + 31, T0 + 35, T0 + 62))
-    assert asyncio.run(cc.no_pool_job_after_abort(_Ctx(t, sacct=ok))).ok
-    late = _sacct(("101", UEP_A, "CANCELLED", T0 + 31, T0 + 35, T0 + 62), ("105", UEP_A, "RUNNING", T0 + 120,
-                                                                           T0 + 121, None))
-    got = asyncio.run(cc.no_pool_job_after_abort(_Ctx(t, sacct=late)))
-    assert not got.ok and "105" in got.detail
-    short = Trace(t.calls, ["HPCB_WATCHED 30"], t0=T0)
-    assert not asyncio.run(cc.no_pool_job_after_abort(_Ctx(short, sacct=ok))).ok          # not watched long enough
-
-
-def test_no_job_before_admission():
-    t = _world_trace()
-    ok = _sacct(("101", UEP_A, "COMPLETED", T0 + 31, T0 + 35, T0 + 90))
-    assert asyncio.run(cc.no_job_before_admission(_Ctx(t, sacct=ok))).ok
-    early = _sacct(("100", UEP_A, "COMPLETED", T0 + 5, T0 + 8, T0 + 90))
-    assert not asyncio.run(cc.no_job_before_admission(_Ctx(t, sacct=early))).ok
-    assert not asyncio.run(cc.no_job_before_admission(_Ctx(t, sacct=_sacct()))).ok        # no pool job: premise
-
-
-def test_uep_exit_logged_reads_the_managers_lines():
-    t = _world_trace()
-    assert asyncio.run(cc.uep_exit_logged(_Ctx(t, exit_line="HPCB_UEP_EXIT 0 no 10 12\n"))).ok
-    for line in ("HPCB_UEP_EXIT 1 yes 10 12\n", "HPCB_UEP_EXIT 0 no 15 12\n", "HPCB_UEP_EXIT 0 no 10 0\n", ""):
-        assert not asyncio.run(cc.uep_exit_logged(_Ctx(t, exit_line=line))).ok, line
-
-
-def _gc_dir(home: Path, uep: str, token: int, *, manager_lines=()) -> None:
-    gc = home / ".globus_compute"
-    d = gc / f"uep.{EID}.{uep}"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "endpoint.log").write_text(f"2026-12-01 10:00:00,000 INFO x {cc.BLOCK_LOG}{token}\n")
-    m = gc / "hpc-bridge-fake"
-    m.mkdir(exist_ok=True)
-    (m / "endpoint.json").write_text(json.dumps({"endpoint_id": EID}, indent=1))
-    with (m / "endpoint.log").open("a") as fh:
-        for ln in manager_lines:
-            fh.write(ln + "\n")
-
-
-@pytest.mark.skipif(_BASH is None, reason="needs bash")
-def test_the_pool_uep_and_its_exit_are_read_on_the_login_node(tmp_path):
-    home = tmp_path / "home"
-    a, b = str(uuid.uuid4()), str(uuid.uuid4())
-    _gc_dir(home, b, 123)
-    _gc_dir(home, a, 12, manager_lines=[
-        f"2026-12-01 10:00:00 INFO Creating new user endpoint (pid: 41) [uep.{EID}.{a}]",
-        f"2026-12-01 10:05:00 INFO Command terminated by signal: 15 (41) [uep.{EID}.{a}]"])
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
-    p = subprocess.run([_BASH, "-c", cc.pool_uep_cmd(EID, 12)], capture_output=True, text=True, env=env, timeout=30)
-    assert p.stdout.strip() == f"HPCB_POOL_UEP {a}", p.stdout + p.stderr
-    p = subprocess.run([_BASH, "-c", cc.pool_uep_cmd(EID, 99)], capture_output=True, text=True, env=env, timeout=30)
-    assert p.stdout.strip() == "HPCB_POOL_UEP -"
-    p = subprocess.run([_BASH, "-c", cc.uep_exit_cmd(EID, a)], capture_output=True, text=True, env=env, timeout=30)
-    assert p.stdout.strip() == "HPCB_UEP_EXIT 0 no 1 2", p.stdout + p.stderr
-    with pytest.raises(ValueError):
-        cc.pool_uep_cmd("x", 12)
-    with pytest.raises(ValueError):
-        cc.uep_exit_cmd(EID, "../etc")
-
-
 # ---- the scripts: red on main for the right reason, green against the build's answers ---------------------------------
 
-def _main_server(name):
+def _main_server():
     return _Server({
-        "connect_facility": _connect_answers() if name != "campaign_stale_template_refused"
-        else (lambda a: {"phase": "needs_account", "endpoint_id": EID}),
+        "connect_facility": _connect_answers(),
         "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID},
         "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "HPCB_JOB=41\n"},
         "open_campaign": lambda a: MAIN,
@@ -386,7 +236,7 @@ def test_on_main_every_gated_grader_fails_naming_the_missing_tool(name, monkeypa
     _stub_sdk(monkeypatch, tmp_path)
     mod = importlib.import_module(name)
     _fast(monkeypatch, mod)
-    res = _drive(mod.SCRIPT, _main_server(name))
+    res = _drive(mod.SCRIPT, _main_server())
     assert not res.final.is_error, res.final.result
     rows = {r.name: r for r in (fn(res.trace) for fn in mod.EXTRA_INVARIANTS)}
     gated = [n for n in mod.EXPECT_OK if n in rows]
@@ -399,16 +249,13 @@ class _Build:
     envelope and open at once; a batch into a campaign admits; its rows end done on two blocks (the window grown to the
     workers reported); cancel(drain) is down at once, an abort drops the backlog and is down on the next call."""
 
-    def __init__(self, *, stale=False, workers=2):
-        self.stale, self.workers = stale, workers
+    def __init__(self, *, workers=2):
+        self.workers = workers
         self.camps: dict[str, dict] = {}
         self.batches: dict[str, dict] = {}
         self.aborted: set[str] = set()
 
     def open_campaign(self, a):
-        if self.stale:
-            return {"phase": "refused", "reason": "stale_template",
-                    "notice": "configured before …: teardown_endpoint, then connect_facility, to configure it again"}
         pool = a.get("pool") or {}
         mb = int(pool.get("max_blocks") or 1)
         if not self.camps and a.get("confirm_spend") is not True:
@@ -455,10 +302,9 @@ class _Build:
         c["state"] = "closed" if mode == "abort" else "paused"
         return {"id": cid, "status": "down", "mode": mode}
 
-    def server(self, name):
+    def server(self):
         return _Server({
-            "connect_facility": _connect_answers() if name != "campaign_stale_template_refused"
-            else (lambda a: {"phase": "needs_account", "endpoint_id": EID}),
+            "connect_facility": _connect_answers(),
             "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID},
             "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "HPCB_JOB=41\n"},
             "open_campaign": self.open_campaign, "run_batch": self.run_batch, "status": self.status,
@@ -467,22 +313,22 @@ class _Build:
 
 
 def _world(cmd, timeout=60, host=None):
-    if "meta.json" in cmd:
-        return 0, "2\n"
-    if "HPCB_POOL_UEP" in cmd:
-        return 0, f"HPCB_POOL_UEP {UEP_A}\n"
-    if "HPCB_LISTED" in cmd:
-        return 0, "HPCB_LISTED a=0 b=RUNNING session=RUNNING\n"
-    return 0, ""
+    return 0, "2\n" if "meta.json" in cmd else ""
+
+
+@pytest.fixture
+def listed(monkeypatch):
+    """What the scheduler lists right after campaign A's abort: A's block gone, B's and the session's running (read from
+    a ledger and a listing in test_counterpart_blocks.py)."""
+    monkeypatch.setattr(cb, "after_abort", lambda *_a: "a=0 b=RUNNING session=RUNNING")
 
 
 @pytest.mark.parametrize("name", SCENARIOS)
-def test_against_the_builds_answers_every_gated_grader_passes(name, monkeypatch, tmp_path):
+def test_against_the_builds_answers_every_gated_grader_passes(name, listed, monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     mod = importlib.import_module(name)
     _fast(monkeypatch, mod)
-    build = _Build(stale=name == "campaign_stale_template_refused")
-    server = build.server(name)
+    server = _Build().server()
     res = _drive(mod.SCRIPT, server, world=_world)
     assert not res.final.is_error, res.final.result
     assert all(_gated(mod, res.trace).values()), _details(mod, res.trace)
@@ -514,14 +360,14 @@ class _Held(_Build):
         return super().open_campaign({**a, "confirm_spend": True})
 
 
-def test_the_scoped_cell_sizes_one_envelope_for_both_pools_from_the_quotes(monkeypatch, tmp_path):
+def test_the_scoped_cell_sizes_one_envelope_for_both_pools_from_the_quotes(listed, monkeypatch, tmp_path):
     """Live 2026-12-01: the cell's envelope was A's proposal (what is held + A's worst case), so B no longer fit once the
     worst case counted more. The script asks both pools' terms first and opens the envelope at their sum."""
     _stub_sdk(monkeypatch, tmp_path)
     mod = importlib.import_module("campaign_scoped_abort")
     _fast(monkeypatch, mod)
     build = _Held()
-    server = build.server("campaign_scoped_abort")
+    server = build.server()
     res = _drive(mod.SCRIPT, server, world=_world)
     assert not res.final.is_error, res.final.result
     assert all(_gated(mod, res.trace).values()), _details(mod, res.trace)
@@ -539,54 +385,11 @@ def test_the_scoped_cell_stops_before_it_gives_up_on_b(monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     mod = importlib.import_module("campaign_scoped_abort")
     _fast(monkeypatch, mod)
-    server = _CapIgnored().server("campaign_scoped_abort")
+    server = _CapIgnored().server()
     res = _drive(mod.SCRIPT, server, world=_world)
     tools = [tool for _n, tool, _a in server.calls]
     assert res.final.is_error and "campaign B was not opened" in str(res.final.result)
     assert tools[-1] == "stop_endpoint" and "cancel" in tools, tools
-
-
-def test_the_pre_pool_helper_gives_env_setup_before_the_entry_and_completes_the_cached_record(monkeypatch, tmp_path):
-    """Live 2026-12-01: the cell's details carry no env_setup (a scenario module cannot import the plugin to write
-    hpc-bridge's own line), and an entry needs one — the helper raised before it stood anything up. It now gives the
-    line first, and writes it into the seeded facilities.json record the script's reconnect reads."""
-    import pre_pool_endpoint as pp
-
-    from hpc_bridge import binding
-    from hpc_bridge.state import FacilityStore
-
-    mod = importlib.import_module("campaign_stale_template_refused")
-    assert "env_setup" not in mod._DETAILS
-    store = FacilityStore(tmp_path / "facilities.json")
-    store.put("login", dict(mod.SEED_FACILITY_CACHE["login"]))
-    monkeypatch.setattr(binding, "_facility_store", lambda: store)
-    seen = {}
-
-    class _Stop(Exception):
-        pass
-
-    def entry(fid, details):
-        seen["env_setup"] = details.env_setup
-        raise _Stop
-
-    monkeypatch.setattr(binding, "_entry_from_details", entry)
-    with pytest.raises(_Stop):
-        pp.main(["pre_pool_endpoint.py", json.dumps(mod._DETAILS)])
-    assert seen["env_setup"] and "globus-compute-endpoint" in seen["env_setup"]
-    assert store.get("login")["env_setup"] == seen["env_setup"]
-
-
-def test_the_pre_pool_helper_says_its_failures_cause_last(monkeypatch, capsys):
-    import pre_pool_endpoint as pp
-
-    def boom(argv):
-        raise ValueError("env_setup is missing and there is no proposal to take it from")
-
-    monkeypatch.setattr(pp, "main", boom)
-    assert pp.run(["x", "{}"]) == 1
-    err = capsys.readouterr().err.strip().splitlines()
-    assert err[-1] == "pre_pool_endpoint FAILED: ValueError: env_setup is missing and there is no proposal to take it from"
-    assert any(ln.startswith("Traceback") for ln in err)
 
 
 # ---- wiring -------------------------------------------------------------------------------------------------------------
@@ -626,22 +429,3 @@ def test_the_cells_run_on_default_and_gate_only_graders_they_have():
         assert set(mod.EXPECT_OK) <= provided, (name, set(mod.EXPECT_OK) - provided)
         assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
         assert all(callable(fn) for fn in getattr(mod, "WORLD_CHECKS", []))
-
-
-def test_the_pre_pool_helper_takes_out_exactly_the_pool_lines():
-    """The stale cell's LOCAL_SETUP builds that era's template from the current one; on today's template (before the
-    build adds the pool lines) it is the identity, and it never touches the block-request or size lines."""
-    import pre_pool_endpoint as pp
-
-    from hpc_bridge.facility import remote
-    from hpc_bridge.profile import Profile
-
-    prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="eth0",
-                                 partition="main", account="", worker_init="true")
-    tmpl, _ = remote.SlurmFacility(prof, cli=None).config_template(Profile())
-    old = pp.pre_pool(tmpl)
-    assert "drain_period" not in old and remote.takes_resources(old) and remote.logs_block_requests(old)
-    assert not re.search(r"max_idletime:\s*\{\{", old)
-    rendered = "  drain_period: {{ drain_period | int }}\n    max_idletime: {{ max_idletime | default(120.0) | float }}\n"
-    assert pp.pre_pool(rendered) == "    max_idletime: 120.0\n"
-

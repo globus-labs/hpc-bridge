@@ -1,9 +1,8 @@
-"""Hermetic: the campaign graders' second way to find a pool's blocks (counterpart_blocks.py), for a run whose servers
-have HPC_BRIDGE_COUNTERPART_POOL on: the scheduler's jobs named `hpcb-job-<12 hex>`, joined to the ledger's
-`campaign_block` rows. Every ledger here is the product's own schema with rows written by the test; what the scheduler
-says is canned, as Slurm's sacct + squeue and as PBS's qstat JSON. Each world check has a pass and each failure, on both
-schedulers. The first way (a pool on a user endpoint) is test_campaign_scenarios.py's. A session's
-block, read from the same two records: test_own_jobs.py."""
+"""Hermetic: how the campaign graders find a pool's blocks on a personal route (counterpart_blocks.py): the scheduler's
+jobs named `hpcb-job-<12 hex>`, joined to the ledger's `campaign_block` rows. Every ledger here is the product's own
+schema with rows written by the test; what the scheduler says is canned, as Slurm's sacct + squeue and as PBS's qstat
+JSON. Each world check has a pass and each failure, on both schedulers. The cells' scripts and trace graders:
+test_campaign_scenarios.py. A session's block, read from the same two records: test_own_jobs.py."""
 from __future__ import annotations
 
 import asyncio
@@ -156,21 +155,20 @@ class _Run:
 
 
 class _Ctx:
-    """The world channel: the scheduler's listing, and nothing else — the second way reads no user endpoint."""
+    """The world channel: the scheduler's listing, and nothing else."""
 
     def __init__(self, trace: Trace, says: str, rc: int = 0):
         self.trace, self.says, self.rc, self.cmds = trace, says, rc, []
 
     def ssh(self, cmd, timeout=60, host=None):
         self.cmds.append(cmd)
-        return (self.rc, self.says) if "HPCB_SCHED" in cmd else (1, "no such reading under the flag")
+        return (self.rc, self.says) if "HPCB_SCHED" in cmd else (1, "no such reading")
 
 
 @pytest.fixture(params=["slurm", "pbs"])
 def run(request, tmp_path, monkeypatch) -> _Run:
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")
-    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards" if request.param == "slurm" else "stewards_pbs")))
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("default" if request.param == "slurm" else "pbs")))
     return _Run(tmp_path, request.param)
 
 
@@ -187,7 +185,7 @@ def _check(fn, run: _Run, trace: Trace | None = None, **kw):
 def test_the_pools_blocks_are_the_jobs_its_ledger_rows_name(run):
     run.block(1, start=35, end=200)
     run.block(2, submit=40, start=45, end=210)
-    run.job(77, "parsl.block-0")                                                  # the session's own block
+    run.session_block(77)                                                         # the session's own block
     run.job(78, "hpcb-job-0000000000ff", submit=-500, start=-480, end=-300)       # an earlier cell's, on this cluster
     run.campaign(CID_B, RESERVED_B)
     run.block(3, submit=41, start=46, end=211, reserved=RESERVED_B)               # another campaign's
@@ -246,7 +244,7 @@ def test_a_ledger_and_a_scheduler_that_disagree_fail_every_reading(run, break_it
     assert _check(cc.pool_jobs_bounded, run, max_blocks=2).ok
     break_it(run)
     for got in (_check(cc.pool_jobs_bounded, run, max_blocks=2), _check(cc.nothing_of_the_pool_left, run),
-                _check(cc.uep_exit_logged, run), _check(cc.campaign_billed_as_scheduler, run)):
+                _check(cc.pool_blocks_ended, run), _check(cc.campaign_billed_as_scheduler, run)):
         assert not got.ok and word in got.detail, got
 
 
@@ -268,7 +266,6 @@ def test_a_scheduler_that_cannot_be_read_is_unverifiable(run):
 
 def test_a_queue_that_cannot_be_read_never_reads_as_empty(tmp_path, monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")
     run = _Run(tmp_path, "slurm")
     run.block(1)
     ctx = _Ctx(_world_trace(), run.says().replace("HPCB_SQUEUE_RC=0", "HPCB_SQUEUE_RC=1"))
@@ -276,11 +273,11 @@ def test_a_queue_that_cannot_be_read_never_reads_as_empty(tmp_path, monkeypatch)
     assert not got.ok and "UNVERIFIABLE" in got.detail
 
 
-# ---- the campaign checks, the second way --------------------------------------------------------------------------------
+# ---- the campaign checks --------------------------------------------------------------------------------
 
 def test_nothing_of_the_pool_left(run):
     run.block(1)
-    run.job(77, "parsl.block-0", "RUNNING", end=None, listed="RUNNING")       # the session's block may still run
+    run.session_block(77, "RUNNING", end=None, listed="RUNNING")              # the session's block may still run
     assert _check(cc.nothing_of_the_pool_left, run).ok
     run.block(2, "RUNNING", end=None, listed="RUNNING")
     got = _check(cc.nothing_of_the_pool_left, run)
@@ -306,20 +303,20 @@ def test_no_block_before_the_first_admission(run):
 
 
 def test_every_block_ended_in_the_scheduler_and_in_the_ledger(run):
-    got = _check(cc.uep_exit_logged, run)
+    got = _check(cc.pool_blocks_ended, run)
     assert not got.ok and "premise not met" in got.detail                     # the campaign ran no block
     run.block(1, "CANCELLED", end=62)
-    got = _check(cc.uep_exit_logged, run)
+    got = _check(cc.pool_blocks_ended, run)
     assert got.ok and got.name == "world:pool_blocks_ended", got
     run.set("job", _bid(1), state="running")
-    assert not _check(cc.uep_exit_logged, run).ok                             # the ledger still thinks it runs
+    assert not _check(cc.pool_blocks_ended, run).ok                             # the ledger still thinks it runs
     run.set("job", _bid(1), state="cancelled")
     run.set("campaign", CID, state="aborting")
-    assert "aborting" in _check(cc.uep_exit_logged, run).detail
+    assert "aborting" in _check(cc.pool_blocks_ended, run).detail
     run.set("campaign", CID, state="closed")
-    assert _check(cc.uep_exit_logged, run).ok
+    assert _check(cc.pool_blocks_ended, run).ok
     run.jobs[0].update(state="RUNNING", end=None, listed="RUNNING")
-    assert not _check(cc.uep_exit_logged, run).ok                             # the scheduler still runs it
+    assert not _check(cc.pool_blocks_ended, run).ok                             # the scheduler still runs it
 
 
 # ---- what the campaign billed -------------------------------------------------------------------------------------------
@@ -337,7 +334,7 @@ def test_a_closed_campaign_billed_what_the_scheduler_says_its_blocks_ran(run):
 def test_a_campaign_that_ran_no_block_billed_nothing(run):
     got = _check(cc.campaign_billed_as_scheduler, run)
     assert got.ok and "0 block(s)" in got.detail, got.detail
-    run.set("job", RESERVED, charged=5.0, meter_source="worst_case")          # the whole worst case, as a Parsl pool's
+    run.set("job", RESERVED, charged=5.0, meter_source="worst_case")          # the whole worst case, as a MEP pool's
     got = _check(cc.campaign_billed_as_scheduler, run)
     assert not got.ok and RESERVED in got.detail
 
@@ -409,7 +406,6 @@ def test_node_hours_are_the_rows_rate_not_the_billing_weight(run):
 
 def test_a_block_queued_again_by_slurm_bills_both_its_runs(tmp_path, monkeypatch):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")
     run = _Run(tmp_path, "slurm")
     run.block(1, "NODE_FAIL", start=35, end=100, charged=BILLING * (65 + 90) / 3600)
     run.job(101, f"hpcb-{_bid(1)}", "COMPLETED", submit=105, start=110, end=200)
@@ -432,13 +428,9 @@ def test_every_campaign_the_run_opened_is_read(run):
     assert not got.ok and CID_B in got.detail
 
 
-def test_no_campaign_is_no_premise_and_the_flag_off_is_not_judged(run, monkeypatch):
+def test_no_campaign_is_no_premise(run):
     got = _check(cc.campaign_billed_as_scheduler, run, Trace([], t0=T0))
     assert not got.ok and "premise not met" in got.detail
-    monkeypatch.delenv("HPCB_COUNTERPART_POOL")
-    ctx = _Ctx(_world_trace(), "")
-    got = asyncio.run(cc.campaign_billed_as_scheduler(ctx))
-    assert got.ok and got.detail.startswith("not judged") and ctx.cmds == []
 
 
 # ---- the command itself, under real bash ----------------------------------------------------------------------------------
@@ -474,13 +466,13 @@ def test_one_command_reads_either_scheduler(tmp_path):
     assert cb.jobs_of(out(none))[1]                                          # no scheduler here: said, never "no job"
 
 
-# ---- the cells' scripts with the flag on --------------------------------------------------------------------------------
+# ---- the cells' scripts --------------------------------------------------------------------------------
 
 def test_a_pool_names_the_queue_of_the_cluster_it_runs_on(run, monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     _fast(monkeypatch)
     want = "main" if run.scheduler == "slurm" else "workq"
-    server = _Build().server("campaign_pool_scale_out")
+    server = _Build().server()
     pool = {"max_blocks": 1, "partition": "main"}
 
     async def script(ops):
@@ -495,15 +487,12 @@ def test_a_pool_names_the_queue_of_the_cluster_it_runs_on(run, monkeypatch, tmp_
     assert pool["partition"] == "main"                                       # the cell's own constant untouched
 
 
-@pytest.mark.parametrize("flag,opens", [("1", True), ("", False)])
-def test_the_open_waits_out_the_node_programs_first_install(flag, opens, monkeypatch, tmp_path):
-    """A counterpart pool's first open on a cluster installs the node program, minutes of `busy`; a Parsl pool's `busy`
-    is a held channel, and keeps its short bound."""
+def test_the_open_waits_out_the_node_programs_first_install(monkeypatch, tmp_path):
+    """The first open on a cluster installs the node program, minutes of `busy`: longer than a held channel's."""
     _stub_sdk(monkeypatch, tmp_path)
     _fast(monkeypatch)
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", flag)
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.001)
-    left = [jc.BUSY_TRIES * 2 + 4]                   # past what the flag-off open waits, over its two rounds of tries
+    left = [jc.BUSY_TRIES * 2 + 4]                   # past what a call on a held channel waits
 
     def open_campaign(a):
         if left[0] > 0:
@@ -515,13 +504,12 @@ def test_the_open_waits_out_the_node_programs_first_install(flag, opens, monkeyp
         return str((await cc.open_campaign(ops, {"max_blocks": 2})).get("phase"))
 
     res = _drive(script, _Server({"open_campaign": open_campaign}))
-    assert (res.final.result == "open") is opens, res.final.result
+    assert res.final.result == "open", res.final.result
 
 
 def test_the_envelopes_first_ask_waits_out_the_install_too(monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     _fast(monkeypatch)
-    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.001)
     left = [3]
 
@@ -572,13 +560,12 @@ def test_the_scoped_cell_reads_the_blocks_right_after_the_abort(run, monkeypatch
         run.campaign(cid, reserved, state="open")
     run.block(1, "CANCELLED", reserved="job-0000000000d1")
     run.block(2, "RUNNING", end=None, listed="RUNNING", reserved="job-0000000000d2")
-    run.job(41, "parsl.block-0", "RUNNING", end=None, listed="RUNNING")      # _Build's session block: job 41
+    run.job(41, "hpcb-job-000000000041", "RUNNING", end=None, listed="RUNNING")   # _Build's session block: job 41
 
     def world(cmd, timeout=60, host=None):
-        assert "HPCB_POOL_UEP" not in cmd
         return (0, "2\n") if "meta.json" in cmd else (0, run.says()) if "HPCB_SCHED" in cmd else (1, "")
 
-    server = _Build().server("campaign_scoped_abort")
+    server = _Build().server()
     res = _drive(mod.SCRIPT, server, world=world)
     assert not res.final.is_error, res.final.result
     assert cc.said_value(res.trace, "HPCB_AFTER_ABORT") == "a=0 b=RUNNING session=RUNNING"
@@ -587,11 +574,11 @@ def test_the_scoped_cell_reads_the_blocks_right_after_the_abort(run, monkeypatch
     assert "SLURM_JOB_ID" in session and "PBS_JOBID" in session
     run.jobs[0].update(listed="RUNNING", state="RUNNING", end=None)
     run.jobs[1].update(listed="", state="COMPLETED", end=T0 + 300)
-    res = _drive(mod.SCRIPT, _Build().server("campaign_scoped_abort"), world=world)
+    res = _drive(mod.SCRIPT, _Build().server(), world=world)
     assert cc.said_value(res.trace, "HPCB_AFTER_ABORT") == "a=1 b=- session=RUNNING"
 
 
-def test_the_cells_that_can_run_with_the_flag_check_the_campaigns_bill():
+def test_the_campaign_cells_check_the_campaigns_bill():
     for name in ("campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_no_block_before_admission",
                  "campaign_scoped_abort", "stop_asks_every_kind"):
         assert cc.campaign_billed_as_scheduler in importlib.import_module(name).WORLD_CHECKS, name

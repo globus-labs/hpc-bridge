@@ -1,6 +1,5 @@
-"""A campaign pool's blocks where they are scheduler jobs hpc-bridge submits itself (a run with
-HPC_BRIDGE_COUNTERPART_POOL on: counterpart_flags.py). The graders in campaign_checks.py read them here; with the flag
-off a pool is a user endpoint of its own and they read that.
+"""A campaign pool's blocks on a personal route: scheduler jobs hpc-bridge submits itself. The graders in
+campaign_checks.py read them here.
 
 own_jobs.py reads the ledger's block rows and the scheduler's jobs and joins them. A pool's rows have
 `source = 'campaign_block'`, and their LINK column names the campaign's reservation row (`campaign.job_id`): here a row
@@ -28,8 +27,8 @@ class Pool:
     in_envelope: float                     # what every row of its envelope has charged and still holds, together
     blocks: list[Block]
 
-    def pilots(self) -> list[own_jobs.Pilot]:
-        return own_jobs.pilots(self.blocks)
+    def jobs(self) -> list[own_jobs.BlockJob]:
+        return own_jobs.block_jobs(self.blocks)
 
 
 def pools(jobs: list[Job], *, since: float | None = None) -> tuple[dict[str, Pool], str]:
@@ -119,5 +118,5 @@ def bill(pool: Pool) -> tuple[list[str], str]:
     cap = float(pool.envelope.get("cap") or 0.0)
     if pool.in_envelope > cap + 1e-6:
         wrong.append(f"its envelope's rows come to {pool.in_envelope:.4g}, past the cap {cap:.4g}")
-    ran = sum(1 for p in pool.pilots() if p.start is not None)
+    ran = sum(1 for p in pool.jobs() if p.start is not None)
     return wrong, f"{ran} block(s) ran, {total:.4g} {unit}"

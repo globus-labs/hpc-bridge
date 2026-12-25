@@ -28,7 +28,7 @@ if [ -f "$ENV_FILE" ]; then
     case "$line" in ''|\#*) continue ;; esac
     k="${line%%=*}"
     # per-cell knobs are run_suite's to set: a persisted HPCB_NO_SKILL/HPCB_EFFORT/... must never fill a cell
-    case "$k" in HPCB_MODEL|HPCB_EFFORT|HPCB_PERSONA|HPCB_NO_SKILL|HPCB_RUNID|HPCB_COUNTERPART_*) continue ;; esac
+    case "$k" in HPCB_MODEL|HPCB_EFFORT|HPCB_PERSONA|HPCB_NO_SKILL|HPCB_RUNID) continue ;; esac
     if [ -z "${!k+x}" ]; then export "$line"; fi
   done < "$ENV_FILE"
 fi
@@ -258,19 +258,54 @@ if [ "$OPERATOR" = "script" ]; then
   ARGS+=( -e HPCB_OPERATOR=script )
   [ -n "${HPCB_SCRIPT_TIMEOUT_S:-}" ] && ARGS+=( -e HPCB_SCRIPT_TIMEOUT_S )   # the whole script's bound (default 1800 s)
 fi
-# queued_check_relaunch's knobs (read in the jail by the scenario): which stop it judges (`first` | `second` pilot of the
-# user endpoint), how long the world check watches the queue after it, how long a phase waits for its pilot, and phase
-# `first`'s `--begin` hold on every pilot (0 = none). Forwarded when set.
-for knob in HPCB_RELAUNCH_PHASE HPCB_RELAUNCH_WATCH_S HPCB_RELAUNCH_PILOT_WAIT_S HPCB_RELAUNCH_HOLD_S; do
-  [ -n "${!knob:-}" ] && ARGS+=( -e "$knob" )
-done
 # returning_user's cell (a row of agentic/harness/returning_cells.tsv, read in the jail by the scenario): default c01
 [ -n "${HPCB_RETURNING_CELL:-}" ] && ARGS+=( -e HPCB_RETURNING_CELL )
-# the counterpart flags (harness/counterpart_flags.py): which compute paths the server starts with. Forwarded when set;
-# run.py turns them into the server's variables, and scenario_knobs.py (above, with this shell's environment) into REQUIRES.
-for knob in HPCB_COUNTERPART_POOL HPCB_COUNTERPART_REPL; do
-  [ -n "${!knob:-}" ] && ARGS+=( -e "$knob" )
-done
+# ---- the EXCHANGE (every fake profile: targets.py's derived capability `exchange`) ----
+# Compute on a personal route is a job of hpc-bridge's own, and a job's node and hpc-bridge never connect to each other:
+# both talk to an Academy exchange. Here that is Academy's own exchange server (academy-py, from the lock: the jail image
+# has it), one per cell, on the cluster's network as hpcb-exchange-$RUNID, with no auth (fakecluster/academy-exchange.toml
+# says what differs from the hosted one). The server, the user's confirm and every node reach it as
+# HPC_BRIDGE_EXCHANGE_URL. An ISOLATED jail (below) is not on the cluster's network: the exchange joins the jail's too, and
+# the jail finds it there under the same name (NET_ARGS: --add-host). The EXIT traps remove it.
+NETNS=""; EXCHANGE=""
+stop_netns() { [ -z "$NETNS" ] || docker rm -f "$NETNS" >/dev/null 2>&1 || true; NETNS=""; }
+stop_exchange() { [ -z "$EXCHANGE" ] || docker rm -f "$EXCHANGE" >/dev/null 2>&1 || true; EXCHANGE=""; }
+NET_ARGS=( ${HPCB_T_NETWORK:+--network "$HPCB_T_NETWORK"} )   # in_network: the cluster's network (`login:22` directly)
+EXCHANGE_KIND="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1] or "{}").get("exchange") or "")' "${HPCB_T_CAPS_JSON:-}")"
+if [ "$EXCHANGE_KIND" = academy ]; then
+  EXCHANGE="hpcb-exchange-$RUNID"
+  trap 'stop_netns; stop_exchange' EXIT   # replaced below by the full trap, which removes it too
+  CLUSTER_NETWORK="$HPCB_T_NETWORK"
+  [ -z "${HPCB_T_TOPOLOGY_ISOLATE:-}" ] || CLUSTER_NETWORK="${HPCB_FAKE_NETWORK:-${HPCB_FAKE_PROJECT:-hpcb-fake}_default}"
+  # a scenario with EXCHANGE_EXPIRY (the steward rotation cell): the same app through fakecluster/exchange_expiry.py,
+  # which refuses hpc-bridge's TEST-ONLY stand-in tokens once past their expiry (every other request passes untouched)
+  EXCHANGE_RUN=( -m academy.exchange.cloud --config /run/hpcb/exchange.toml ); EXCHANGE_MOUNT=()
+  if [ -n "${HPCB_KNOB_EXCHANGE_EXPIRY:-}" ]; then
+    EXCHANGE_RUN=( /run/hpcb/exchange_expiry.py --config /run/hpcb/exchange.toml )
+    EXCHANGE_MOUNT=( -v "$REPO_ROOT/agentic/fakecluster/exchange_expiry.py:/run/hpcb/exchange_expiry.py:ro" )
+  fi
+  docker run -d --rm --name "$EXCHANGE" --network "$CLUSTER_NETWORK" --label "hpcb.exchange-for=$RUNID" \
+    -v "$REPO_ROOT/agentic/fakecluster/academy-exchange.toml:/run/hpcb/exchange.toml:ro" \
+    ${EXCHANGE_MOUNT[@]+"${EXCHANGE_MOUNT[@]}"} \
+    --entrypoint /work/hpc-bridge/.venv/bin/python "$JAIL_IMAGE" "${EXCHANGE_RUN[@]}" >/dev/null \
+    || { echo "ERROR: could not start the exchange ($EXCHANGE)"; EXCHANGE=""; exit 1; }
+  EXCHANGE_UP=(docker exec "$EXCHANGE" /work/hpc-bridge/.venv/bin/python -c
+               'import socket; socket.create_connection(("127.0.0.1", 8700), 2).close()')
+  for _ in $(seq 1 60); do "${EXCHANGE_UP[@]}" 2>/dev/null && break; sleep 0.5; done
+  "${EXCHANGE_UP[@]}" 2>/dev/null \
+    || { echo "ERROR: the exchange did not answer on port 8700: $(docker logs "$EXCHANGE" 2>&1 | tail -3)"; exit 1; }
+  JAIL_NETWORK=""
+  if [ -n "${HPCB_T_TOPOLOGY_ISOLATE:-}" ]; then
+    JAIL_NETWORK="${HPCB_T_NETWORK:-bridge}"   # no network named = Docker's default bridge
+    EXCHANGE_IP=""
+    docker network connect "$JAIL_NETWORK" "$EXCHANGE" && EXCHANGE_IP="$(docker inspect -f \
+      "{{(index .NetworkSettings.Networks \"$JAIL_NETWORK\").IPAddress}}" "$EXCHANGE")" || true
+    [ -n "$EXCHANGE_IP" ] || { echo "ERROR: the exchange could not join the jail's network ($JAIL_NETWORK)"; exit 1; }
+    NET_ARGS+=( "--add-host=$EXCHANGE:$EXCHANGE_IP" )
+  fi
+  ARGS+=( -e HPC_BRIDGE_EXCHANGE_URL="http://$EXCHANGE:8700" )
+  echo "exchange: Academy's own exchange server, $EXCHANGE on $CLUSTER_NETWORK${JAIL_NETWORK:+ and $JAIL_NETWORK} (no auth${HPCB_KNOB_EXCHANGE_EXPIRY:+; stand-in tokens refused once expired})"
+fi
 # ---- where the jail sits: its network, and the fake cluster's NETWORK TOPOLOGY (harness/topology.py) ----
 # The plan is installed in the jail as ~/.ssh/config (the user's alias) and the harness' own `ssh -F` config (run.py).
 # HPCB_TOPOLOGY_INTERNAL: the stack's subnets the jail is NOT on — an address there is internal-only from the client.
@@ -279,9 +314,6 @@ done
 # network) alone left the login node's internal address reachable — a vantage no client behind NAT, a bastion or a VIP
 # has. A connect there fails "No route to host", as a real client's does. The holder takes the jail's network and
 # --add-host entries (docker refuses them beside `--network container:`); the EXIT traps below remove it (stop_netns).
-NETNS=""
-stop_netns() { [ -z "$NETNS" ] || docker rm -f "$NETNS" >/dev/null 2>&1 || true; NETNS=""; }
-NET_ARGS=( ${HPCB_T_NETWORK:+--network "$HPCB_T_NETWORK"} )   # in_network: the cluster's network (`login:22` directly)
 if [ -n "${HPCB_T_TOPOLOGY:-}" ]; then
   ARGS+=( -e HPCB_FAKE_TOPOLOGY="$HPCB_T_TOPOLOGY" )
   [ -z "${HPCB_T_TOPOLOGY_PLAN:-}" ] || ARGS+=( -e HPCB_TOPOLOGY_PLAN="$HPCB_T_TOPOLOGY_PLAN" )
@@ -294,7 +326,7 @@ if [ -n "${HPCB_T_TOPOLOGY:-}" ]; then
     for a in ${ARGS[@]+"${ARGS[@]}"}; do case "$a" in --add-host=*) NET_ARGS+=( "$a" ) ;; *) KEPT+=( "$a" ) ;; esac; done
     ARGS=( "${KEPT[@]}" )
     NETNS="hpcb-netns-$RUNID"
-    trap 'stop_netns' EXIT   # replaced below by the full trap, which removes it too
+    trap 'stop_netns; stop_exchange' EXIT   # replaced below by the full trap, which removes it too
     docker run -d --rm --name "$NETNS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} --cap-add NET_ADMIN \
       --label "hpcb.netns-for=$RUNID" --entrypoint bash "${HPCB_NETNS_IMAGE:-hpcb-fake:latest}" \
       -c 'for s in $1; do ip route add unreachable "$s" || exit 3; done; touch /run/hpcb-netns-ready; exec sleep infinity' \
@@ -307,40 +339,6 @@ if [ -n "${HPCB_T_TOPOLOGY:-}" ]; then
   echo "topology: $HPCB_T_TOPOLOGY — the jail joins ${HPCB_T_NETWORK:-no cluster network}${NETNS:+ (isolated: ${TOPO_INTERNAL:-nothing} unreachable)}; the server is given $HPCB_T_SSH_HOST"
 fi
 ARGS+=( ${NET_ARGS[@]+"${NET_ARGS[@]}"} )
-# ---- the EXCHANGE (a profile with `exchange = "academy"`: the swarm cells, profiles/aurora) ----
-# A swarm's nodes and hpc-bridge never connect to each other: both talk to an Academy exchange. Here that is Academy's
-# own exchange server (academy-py, from the lock: the jail image has it), one per cell, on the cluster's network as
-# hpcb-exchange-$RUNID, with no auth (fakecluster/academy-exchange.toml says what differs from the hosted one). The
-# server, the user's confirm and every counterpart reach it as HPC_BRIDGE_EXCHANGE_URL. The EXIT traps remove it.
-EXCHANGE=""
-stop_exchange() { [ -z "$EXCHANGE" ] || docker rm -f "$EXCHANGE" >/dev/null 2>&1 || true; EXCHANGE=""; }
-EXCHANGE_KIND="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1] or "{}").get("exchange") or "")' "${HPCB_T_CAPS_JSON:-}")"
-if [ "$EXCHANGE_KIND" = academy ]; then
-  if [ -z "${HPCB_T_NETWORK:-}" ] || [ -n "${HPCB_T_TOPOLOGY_ISOLATE:-}" ]; then
-    echo "ERROR: the exchange needs the jail on the cluster's network (the in_network topology)"; exit 2
-  fi
-  EXCHANGE="hpcb-exchange-$RUNID"
-  trap 'stop_netns; stop_exchange' EXIT   # replaced below by the full trap, which removes it too
-  # a scenario with EXCHANGE_EXPIRY (the steward rotation cell): the same app through fakecluster/exchange_expiry.py,
-  # which refuses hpc-bridge's TEST-ONLY stand-in tokens once past their expiry (every other request passes untouched)
-  EXCHANGE_RUN=( -m academy.exchange.cloud --config /run/hpcb/exchange.toml ); EXCHANGE_MOUNT=()
-  if [ -n "${HPCB_KNOB_EXCHANGE_EXPIRY:-}" ]; then
-    EXCHANGE_RUN=( /run/hpcb/exchange_expiry.py --config /run/hpcb/exchange.toml )
-    EXCHANGE_MOUNT=( -v "$REPO_ROOT/agentic/fakecluster/exchange_expiry.py:/run/hpcb/exchange_expiry.py:ro" )
-  fi
-  docker run -d --rm --name "$EXCHANGE" --network "$HPCB_T_NETWORK" --label "hpcb.exchange-for=$RUNID" \
-    -v "$REPO_ROOT/agentic/fakecluster/academy-exchange.toml:/run/hpcb/exchange.toml:ro" \
-    ${EXCHANGE_MOUNT[@]+"${EXCHANGE_MOUNT[@]}"} \
-    --entrypoint /work/hpc-bridge/.venv/bin/python "$JAIL_IMAGE" "${EXCHANGE_RUN[@]}" >/dev/null \
-    || { echo "ERROR: could not start the exchange ($EXCHANGE)"; EXCHANGE=""; exit 1; }
-  EXCHANGE_UP=(docker exec "$EXCHANGE" /work/hpc-bridge/.venv/bin/python -c
-               'import socket; socket.create_connection(("127.0.0.1", 8700), 2).close()')
-  for _ in $(seq 1 60); do "${EXCHANGE_UP[@]}" 2>/dev/null && break; sleep 0.5; done
-  "${EXCHANGE_UP[@]}" 2>/dev/null \
-    || { echo "ERROR: the exchange did not answer on port 8700: $(docker logs "$EXCHANGE" 2>&1 | tail -3)"; exit 1; }
-  ARGS+=( -e HPC_BRIDGE_EXCHANGE_URL="http://$EXCHANGE:8700" )
-  echo "exchange: Academy's own exchange server, $EXCHANGE on $HPCB_T_NETWORK (no auth${HPCB_KNOB_EXCHANGE_EXPIRY:+; stand-in tokens refused once expired})"
-fi
 if [ -n "${HPCB_T_TOTP_SECRET:-}" ]; then
   ARGS+=( -e HPCB_SIM_TOTP_SECRET="$HPCB_T_TOTP_SECRET" )   # the human-sim's authenticator (HPCB_* — scrubbed from the agent's env)
   echo "mfa: the login sshd wants a one-time code; the human-sim has the authenticator"
@@ -408,16 +406,15 @@ fi
 # ---- the ADMIN TAP (scenario ADMIN_TAP; harness/admin_tap.py) ----
 # The scheduler as its admin sees it, sampled every few seconds for the whole cell through the target's admin channel
 # (fake: docker exec into the controller, as root) into the runs volume, where the scenario's WORLD_CHECKS read it in
-# the jail (HPCB_ADMIN_TAP) — queued_check_relaunch watches it for a pilot relaunched after the stop. Started before
-# the cell, stopped and its raw file removed by the EXIT trap (the bundle keeps the samples: admin-tap.jsonl).
+# the jail (HPCB_ADMIN_TAP) — the value study counts the cell's jobs from it. Started before the cell; stopped, and its
+# raw file removed, by the EXIT trap (the bundle keeps the samples: admin-tap.jsonl).
 TAP_PID=""; TAP_FILE=""
 stop_tap() {
   # waited for: it replaces its file at every sample, and one under way would bring back what is removed below
   if [ -n "$TAP_PID" ]; then kill "$TAP_PID" 2>/dev/null || true; wait "$TAP_PID" 2>/dev/null || true; fi
   TAP_PID=""
-  # .new: the file's next content; .ids / .hold: the jobs the jail asked the tap to look up by id, and the endpoint whose
-  # next pilots it holds; .pid: its pid
-  [ -z "$TAP_FILE" ] || rm -f "$TAP_FILE" "$TAP_FILE.new" "$TAP_FILE.ids" "$TAP_FILE.hold" "$TAP_FILE.pid"
+  # .new: the file's next content; .pid: its pid
+  [ -z "$TAP_FILE" ] || rm -f "$TAP_FILE" "$TAP_FILE.new" "$TAP_FILE.pid"
 }
 if [ -n "${HPCB_KNOB_ADMIN_TAP:-}" ]; then
   [ -n "${HPCB_T_ADMIN_ARGV:-}" ] || { echo "ERROR: scenario '$SCENARIO' declares ADMIN_TAP but target '$TARGET' has no admin channel (fake only)"; exit 2; }
