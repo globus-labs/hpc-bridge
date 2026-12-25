@@ -66,7 +66,7 @@ def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: S
     # release (and now also feeds the `down` after a rejected submission and a pilot watch's end). One cancel per job:
     # one call for all of them fails as a whole when one is refused — PBS refuses a job already EXITING (`E`, still in
     # `qstat -f`) while it deletes the rest — and its exit code cannot say which. So the line names both: what was
-    # cancelled and what was not (`_released_jobs`, `_release_failure`).
+    # cancelled and what was not (its caller reads both).
     return (f'if q=$({query} 2>/dev/null); then ids=$(printf \'%s\\n\' "$q" | {pick}); {_waiting_sh(scheduler, m)}'
             'if [ -z "$ids" ]; then echo "released none"; else ok=""; bad=""; '
             f'for j in $ids; do if {cancel} "$j"; then ok="$ok $j"; else bad="$bad $j"; fi; done; '
@@ -77,7 +77,7 @@ def _release_cmd(scheduler: str, eid: str, *, keep: Scope | None = None, only: S
 
 def _waiting_sh(scheduler: str, marker: str) -> str:
     """Shell that says which jobs of a release's listing (`$q`) had not started, before any is cancelled:
-    a line `HPCB_WAITING <id>` for each (`_waiting_jobs`). `marker`: the endpoint's, quoted. One of them has billed
+    a line `HPCB_WAITING <id>` for each. `marker`: the endpoint's, quoted. One of them has billed
     nothing, and the accounting may never list it (Slurm's lists no job that was never eligible to start)."""
     pick = adapter_for(scheduler).pick_waiting(marker)
     return f'printf \'%s\\n\' "$q" | {pick} | sed \'s/^/HPCB_WAITING /\'; '
