@@ -115,6 +115,19 @@ def ran(w: Any, native: str, seconds: float, *, billing: float = 1) -> None:
     w.sched.set(native, elapsed=seconds, billing=billing, **end)
 
 
+async def ended(w: Any, state: str = "COMPLETED") -> str:
+    """The session's block is over: the scheduler ended its job (`state`), its nodes answer nothing, and hpc-bridge has
+    looked and said so (the next block needs a new yes). Its job."""
+    block = w.app.shapes["compute"].block.driver
+    native = str(block.native)
+    w.exchange.dead.update(n.id for n in w.exchange.nodes.values() if str(n.native).split(".")[0] == native.split(".")[0])
+    w.sched.set(native, state=state, end_time=w.clock.t)
+    await block.advance(force=True)
+    st = await bring_up._ensure_endpoint_up(w.app)
+    assert st.status == "needs_confirmation" and native in st.notice, st
+    return native
+
+
 async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any:
     """`run_shell`, polled to its end."""
     out = await commands._run_shell(w.app, command, session, agent_call=True, **said)
