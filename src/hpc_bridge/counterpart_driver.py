@@ -207,6 +207,12 @@ def _never_a_job(j: Mapping[str, Any]) -> bool:
     return is_node_job(j) and j.get("state") == "refused" and not j.get("native_id")
 
 
+def _perhaps_a_job(j: Mapping[str, Any]) -> bool:
+    """A row whose submit may have made a job that ran and is gone (`governance.maybe_made`): none is left to read its
+    mailbox."""
+    return is_node_job(j) and not j.get("native_id") and governance.maybe_made(j)
+
+
 async def _end_unused(app: AppCtx, mailbox: str) -> None:
     """A mailbox no job was given: ended, so none is left open on the exchange."""
     try:
@@ -726,6 +732,9 @@ class NodeBlock:
             await self._end_mailbox(str(j["mailbox"]))
             why = j.get("reason") or "its submit made no job"
             return Gone(f"its job was not submitted ({why}); nothing was billed")
+        if self.agent is None and _perhaps_a_job(j):
+            await self._end_mailbox(str(j["mailbox"]))
+            return Gone(f"the previous block is over: {j['reason']}")
         left: node_job.Started | node_job.Refused | None = None
         if self._node_refused is None:
             try:
@@ -735,7 +744,7 @@ class NodeBlock:
             if isinstance(left, node_job.Refused):
                 self._node_refused = f"{left.host} could not run the node program: {left.why}"
         at = _ago(j.get("ended_at"))
-        job = f"job {self.native}" if self.native else "its job"
+        job = f"job {_called(j)}"
         word = str(j.get("sched_state") or j.get("state") or "").upper()
         if self._node_refused is not None:
             return Gone(f"{job} ended: {self._node_refused}", at)
@@ -1487,7 +1496,7 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
                    "be, such a job is not known yet")
     await governance.tick(app, envelope_ids=envs)   # what they came to
     for i in ours:
-        if (row := led.job(i)) is not None and _never_a_job(row):
+        if (row := led.job(i)) is not None and (_never_a_job(row) or _perhaps_a_job(row)):
             await _end_unused(app, str(row["mailbox"]))
     return Released(ended=tuple(sorted(ours - {j["id"] for j in still})),
                     left=tuple(map(_called, still)), why=why)

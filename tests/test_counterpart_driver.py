@@ -314,22 +314,28 @@ async def test_a_submit_that_made_no_job_stands_until_a_reading_settles_it(pbs):
     assert (st.status, len(_submits(pbs))) == ("provisioning", 2) and st.block_job_id, st
 
 
-async def test_a_block_that_may_have_been_a_job_counts_its_worst_case_in_what_was_spent(pbs, monkeypatch):
-    """qsub's answer was lost, and PBS lists no ended job here: whether one ran and is gone will never be known. Its row
-    is over, and the session's spend says what it may have billed, as a campaign block's does; not that nothing was."""
+@pytest.mark.parametrize("call", ["look", "stop"])
+async def test_a_block_that_may_have_been_a_job_is_over_at_its_worst_case(pbs, monkeypatch, call):
+    """qsub's answer was lost, and PBS lists no ended job here: whether one ran and is gone will never be known. The
+    block is over, its mailbox is ended, and the session's spend says what it may have billed, not that nothing was."""
     _both_clocks(monkeypatch)
     date = pbs.stubs / "date"   # the login node's clock is the world's
     date.write_text('#!/bin/sh\n[ "$1" = +%s ] && { echo "${HPCB_TEST_NOW%.*}"; exit 0; }\nexec /bin/date "$@"\n')
     date.chmod(0o755)
     pbs.sched.knob(lost_submit=True)
     await _yes(pbs)
+    [box] = pbs.exchange.boxes
     pbs.clock.advance(sched_channel.SUBMIT_SETTLE_S + 10)
-    led = ledger_of(pbs.app)
-    await governance.tick(pbs.app)
+    st = await (bring_up._ensure_endpoint_up if call == "look" else stopping._stop_endpoint)(pbs.app)
     row = _row(pbs)
+    assert (st.status, len(_submits(pbs))) == ("needs_confirmation" if call == "look" else "down", 1), st
     assert (row["state"], row["native_id"], job_hold(row)) == ("ended", None, 1.05) and governance.maybe_made(row), row
-    billed = governance.row_billed(led, row)
+    billed = governance.row_billed(ledger_of(pbs.app), row)
     assert (billed.amount, billed.basis) == (1.05, meter.WORST_CASE)
+    assert box in pbs.exchange.ended and not pbs.exchange.boxes
+    if call == "look":
+        assert f"the previous block is over: {governance.MAYBE_MADE}" in st.notice, st
+        assert "its worst case stays counted" in st.notice and "what it wrote" not in st.notice, st
 
 
 async def test_a_block_whose_submit_made_no_job_is_over_once_a_reading_says_so(pbs):
