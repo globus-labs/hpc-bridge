@@ -9,12 +9,31 @@
 - **The re-bind guard** (`rebind_guard`, `counts_call`, `counts_in_flight`, `hold_new_calls`, `rebind_lock`, `InFlight`, `CallInFlight`, `in_flight_words`, `in_flight_cancel`): below.
 - **An SSH connection already open** (`SSH_RIDES`, `Ride`, `ViaSsh`, `_over_users_ssh`, `says_ssh_rides`, `ride_words`, `detached_context`, `DETACHED`): below.
 - **The cancel** (`_scancel`, `Cancelled`, `_listed_cmd`, `_said_ids`, `_said_by_id`, `_BENIGN`, `_KILLED`): one scheduler call that cancels per id, records what the scheduler answered for each, and reads which of them it still lists. [[sched_jobs]] words what it did (`cancel`, `cancel_for_stop`, an admission cancelled in flight), and so does an envelope's deadline abort in [[governance]] `tick`.
+- **A job's submit** (`submit_once`, `submit_verdict`, `close_submits`, `read_claims`, `SubmitClaim`, `_UNSURE`): it runs at most once, and one whose answer was lost is settled by evidence. Below.
 - **A job's request, read back** (`_read_requests`, `_req_cmd`, `_slurm_request`, `_pbs_request`, `_request`, `READ_BATCH`, `REQ_BEGIN`): ONE line per job (the SDK's line cut). D2's adoption and `adopt=` ([[sched_jobs]]) read it, and so does the meter's squeue-only fill ([[governance]] `_fill_squeue_only`).
 - **Directives**: `facility_directives`, the facility's own `scheduler_options` lines its scheduler reads (a swarm's script shares them); `local_time_sh`, the cluster's local time for a `--deadline`.
 - **Pricing**: `held_rate`, THE rate of a job hpc-bridge did not cost itself ([[sched_jobs]] "submit_job" has the rule); `_priced`, a compute block's worst case, and `_allowed_blocks`, the partitions and accounts its envelope allows ([[governance]] "The compute block"); `UNIT`, `NODE_HOURS`. **The figures** every answer prints (`fig`, `fig_up`, `fig_down`, `iso_utc`, `_up`, `_down`): needs rounded up, what remains down, caps exact ([[governance]] "Rounding").
 - **Ids** (`JOB_ID`, `ENV_ID`, `_new_id`) and the clock (`_now`).
 
 **Tests patch names here** (`_login` above all; `_now`, `_scancel`, `_read_requests`, `_login_free`, `LOGIN_BUSY_WAIT_S`, `READ_BATCH`, …). [[governance]] and [[sched_jobs]] read those through the module (`sched_channel._login(…)`), never a copy (`from .sched_channel import _login`), so one patch reaches every caller, as it did when the three shared one module. `tests/test_sched_layers.py` holds that, the layering, and that each layer imports alone.
+
+## A job's submit
+
+A submit is a task sent to the login node. Its answer can be lost, and the task itself can still be waiting (the endpoint was offline) and run late, or be delivered twice. So a missing answer never means "no job", and neither does a reading that finds none: the submit may still come. **The rule** (`tests/test_sched_channel.py`):
+
+1. **The submit claims the job's directory before it runs `sbatch` or `qsub`** (`submit_once`): it makes the link `submit.once`, which only one process can make. A submit that finds the link there submits nothing. The link says `ran.<the login node's time>…`.
+2. **A reading closes the submit before it reads the scheduler** (`close_submits`, in the same login command, in front of the meter's): for each job whose submit has no answer it makes the same link, saying `closed`. So either the submit ran before this moment, or it can never run.
+3. **Only then does the scheduler's list count** ([[governance]] `_settle_submits`). A job of the name `hpcb-<job id>` in the queue or the accounting is the job. No such job, with both read well, and the submit closed: the row is `refused`, with the reason, and holds nothing. No such job, and a submit that did run: see below.
+
+No clock of this machine has a part in it. One clock is used, the login node's, for one case: a submit that began and noted no clear end. It runs under a bound (`SUBMIT_BOUND_S`, 180 s), and is over `SUBMIT_SETTLE_S` (300 s) after it began; no earlier reading settles it. Such a submit may have made a job that ran and ended meanwhile, so "none is listed" proves that there was none only where the reading would still show one (`meter.SchedView.shows_ends_of`): Slurm's accounting does; PBS's list (`qstat -x`) does when it still shows a job of the user's that ended before the submit began. Then the row is `refused`. Where the list may have forgotten it, the row is `ended` with no job id, and its worst case stays counted for good (`governance.MAYBE_MADE`): it bills nothing more, holds up no stop or abort, and is never said to have cost nothing.
+
+- **What the scheduler said is kept beside the link** (`submit.said`), so a reading also brings back a job id or a refusal whose answer was lost on its way.
+- **Errors that leave it open** (`_UNSURE`, one short list for each scheduler): the connection to the scheduler timed out or failed, perhaps after the request went. Such a submit is looked for by its name. Any other non-zero exit is a refusal.
+- **When a reading closes a submit:** every `submit_unknown` row at the first reading; a `reserved` row only once a stop or cancel asked for it, or when it is older than `STALE_RESERVATION_S` and no admission of this server holds it. At most `SUBMITS_CLOSED_MAX` a reading, the latest first.
+- **A submit that finds itself closed** (`SubmitClosed`) answers `not_sent`: nothing was submitted.
+- **A directory that cannot be used is not the scheduler's refusal.** Where the login node cannot enter the job's directory, or cannot make the link (a full disk, no right to write), `sbatch` or `qsub` is not run and the submit says `SUBMIT_NOT_RUN`: the answer is `not_sent`, cause `script_refused`, with the shell's words quoted. A link that is there but cannot be read proves nothing (`unknown`).
+- **Who uses it:** `submit_job` and a campaign's own blocks ([[sched_jobs]] `submit_reserved`). A swarm's submit is decided by its own code ([[swarm_sched]]). A facility endpoint's blocks are not submitted this way.
+- **Limits.** The job's directory must be one file system for all login nodes, as its script's is already.
 
 ## The re-bind guard
 

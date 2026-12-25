@@ -91,7 +91,7 @@ flowchart LR
 **Hardening.** Each item below is the spike's behaviour (`spikes/steward/steward.py`), made product code:
 - **`PR_SET_PDEATHSIG`.** It sets the signal to SIGUSR2 first thing, and exits at once if its parent is already init. Without it, a steward stuck connecting outlived its job by 13 s (A2).
   - It must be a **direct child** of the batch shell: one simple command before `&`, no `&&` list, no subshell. `if …; then cmd & fi` is fine.
-  - **Steward role only, never the shared core:** a swarm's ssh-launched counterparts (`swarm_sched.LAUNCHERS`) would die with their ssh.
+  - **Steward role only, never the shared core:** a swarm's ssh-launched counterparts (`node_job.LAUNCHERS`) would die with their ssh.
 - **The `steward.up` marker.** Once registered, it writes `<dir>/steward.up[.<task>]` with its agent id and time. `job.sh` waits for its exit report only if that file exists, and never more than 15 s, so an exchange that is down costs a job nothing (A2 `noexchange`: 3.0 s, not 18).
 - **A credential others can read is refused.** It uses the shared core's `read_credential`: mode 0600 and owned by the user, else no credential. With an authenticated exchange, the registration then fails: silence, the job unharmed.
 - **A rewritten credential is read again.** It checks the file's mtime every 2 s and updates the **same** headers dict that `HttpExchangeFactory` holds, so the transport's next session, opened after a 403, sends the new token (A7: no restart; the new token on every request 1.5–1.7 s after the revoke).

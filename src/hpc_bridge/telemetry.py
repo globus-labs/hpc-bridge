@@ -546,6 +546,8 @@ def _hold_words(j: Mapping[str, Any], unit: str, *, ended: bool, billed: Billed 
         charged = float(j.get("charged") or 0.0)
         if j.get("state") == "refused":   # never submitted (`ledger.job_hold`: it holds nothing)
             return "billed nothing: it was refused"
+        if j.get("state") == "ended" and not j.get("native_id") and charged <= 0 and hold > 0:
+            return f"billed up to {_num(hold)} {unit}: its worst case, for it is not known whether it was ever a job"
         if not metered or (charged <= 0 and hold > 0):
             return f"billed up to {_num(hold)} {unit}: its worst case, until the meter reads the scheduler's accounting"
         more = round(hold - charged, 4)

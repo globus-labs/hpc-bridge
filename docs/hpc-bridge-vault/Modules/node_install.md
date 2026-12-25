@@ -1,7 +1,7 @@
 # node_install.py
 
 > [!abstract] Role
-> The node program's install in the facility home, `~/.hpc-bridge/counterpart/`: what every mode that starts the [[counterpart]] on a facility lays down first. It uploads the files, builds the install's command and writes the exchange credential; where the command runs (which login session, or a facility endpoint's compute node) and how a lost or slow install is retried are the caller's — [[swarm_sched]] `install(app, exchange_url, session)`, in a swarm's own session (`lay_down`) or the stewards' (`_hpc-bridge-steward`, [[stewards]] `place`), and [[stewards]] `_lay_down` on a facility endpoint's block.
+> The node program's install in the facility home, `~/.hpc-bridge/counterpart/`: what every mode that starts the [[counterpart]] on a facility lays down first. It uploads the files, builds the install's command and writes the exchange credential; where the command runs (which login session, or a facility endpoint's compute node) and how a lost or slow install is retried are the caller's — [[swarm_sched]] `install(app, exchange_url, session)`, in a swarm's own session (`lay_down`) or the stewards' (`_hpc-bridge-steward`, [[stewards]] `place`), and [[stewards]] `_lay_down` on a facility endpoint's block. A [[node_job]]'s goes through [[stewards]] `make_ready`.
 
 ## What the facility home holds
 
@@ -11,7 +11,8 @@
     credential.for             whose it is, or `refused` once the exchange refused it
     credential.lock            there while a writer compares and replaces the credential (it stays, empty, where
                                the filesystem takes no locks)
-    node-python                what every launch starts the node program with
+    node-python                what every launch starts the node program with (a bash script: a dash would drop the
+                               functions a job's setup exported)
     <uname -m>/venv            a link to the build in use on nodes of that architecture: `venv-<id>` beside it
     <uname -m>/venv.log        that architecture's last venv build
     staged/<sha256>-<name>     the files an install puts in place, as they were uploaded
@@ -46,4 +47,4 @@
 > Make it on purpose. `tests/test_node_roles.py` runs the upload and the install's shell for real in a home of its own, with a stub `uv`: the answers, the staged files, two versions at once, two architectures on one home, the launcher's refusal, the size. `tests/test_steward_hardening.py` and `_r1`/`_r2` hold the venv's marker, the build beside, the switch and the prune; with `HPCB_TEST_LINUX_IMAGE=hpcb-fake:latest` they run the shell under that Linux image's bash, GNU coreutils and util-linux `flock`, offline — and the fake MEP profile's boot build as root. The helpers are `tests/support/node_home.py`.
 
 ## See also
-[[counterpart]] · [[swarm_sched]] · [[runner]] · [[Agent swarms]] · [[Job stewards]]
+[[counterpart]] · [[swarm_sched]] · [[node_job]] · [[runner]] · [[Agent swarms]] · [[Job stewards]]

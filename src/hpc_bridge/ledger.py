@@ -269,6 +269,19 @@ def _return_unspent(c: sqlite3.Connection, job_id: str) -> None:
     c.execute("update envelope set cap = ? where id = ?", (cap - (added - kept), r["envelope_id"]))
 
 
+def _count_blocks(c: sqlite3.Connection, job_id: str) -> None:
+    """Inside the caller's transaction, after job row `job_id` changed: where that row is a campaign pool's block, its
+    campaign's reservation is told what the blocks hold now (`blocks_held`), so the two together always hold the larger
+    of the campaign's worst case and what its blocks do (`job_hold`). Every write that can change a row's hold calls
+    it; for any other row it does nothing."""
+    r = c.execute("select campaign_job from job where id = ?", (job_id,)).fetchone()
+    if r is None or r["campaign_job"] is None:
+        return
+    blocks = c.execute("select * from job where campaign_job = ?", (r["campaign_job"],))
+    c.execute("update job set blocks_held = ? where id = ?",
+              (sum(job_hold(dict(j)) for j in blocks), r["campaign_job"]))
+
+
 def _whole_cap(c: sqlite3.Connection, envelope_id: str) -> None:
     """Inside the caller's transaction: the user named this envelope's cap itself, so what its blocks' yeses had added
     (`cap_added`) is part of that figure, and no block's end takes it back out."""
@@ -294,27 +307,29 @@ def ceiling_share(c: sqlite3.Connection, e: dict[str, Any]) -> float:
 
 def envelope_hold(c: sqlite3.Connection, envelope_id: str) -> tuple[float, int]:
     """(what the envelope holds now — every job's `job_hold` plus the unledgered jobs the meter counted —, the array
-    tasks admitted), read on connection `c` (inside a transaction, where the caller has one). A hold that is not a
-    finite number (an infinity either way, or the NaN two of them make) fails closed: the envelope holds everything,
-    so nothing more fits — never a -inf or NaN that compares as room."""
+    tasks admitted, a campaign counted once and its blocks not again), read on connection `c` (inside a transaction,
+    where the caller has one). A hold that is not a finite number (an infinity either way, or the NaN two of them make)
+    fails closed: the envelope holds everything, so nothing more fits — never a -inf or NaN that compares as room."""
     e = c.execute("select unledgered_hold from envelope where id = ?", (envelope_id,)).fetchone()
     held = float((e[0] if e else 0.0) or 0.0)
     tasks = 0
     for r in c.execute("select * from job where envelope_id = ?", (envelope_id,)):
         j = dict(r)
         held += job_hold(j)
-        if j.get("state") != "refused":
+        if j.get("state") != "refused" and j.get("source") != "campaign_block":
             tasks += int(j.get("tasks") or 1)
     return (held if math.isfinite(held) else math.inf), tasks
 
 
 def job_hold(j: dict[str, Any]) -> float:
     """What one job holds against its envelope: nothing once refused; its worst case until the meter has read it; then
-    what it charged plus what it can still bill."""
+    what it charged plus what it can still bill. A campaign's reservation holds what its pool's blocks do not hold on
+    rows of their own (`blocks_held`), so a campaign holds the larger of its worst case and what they do."""
     if j.get("state") == "refused":
         return 0.0
     if (j.get("meter_source") or "none") == "none":
-        return float(j.get("worst_case") or 0.0)
+        worst = float(j.get("worst_case") or 0.0)
+        return worst if j.get("source") != "campaign" else max(0.0, worst - float(j.get("blocks_held") or 0.0))
     return float(j.get("charged") or 0.0) + float(j.get("committed") or 0.0)
 
 
@@ -948,7 +963,13 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                                ("opened_for", "text")],
                   # batch phase 3a, review round 1: when its abort began and its last chunk was actually sent (the
                   # abort's grace counts from the later), and the most blocks a campaign's reservation holds
-                  "campaign": [("abort_at", "real"), ("last_send_at", "real")],
+                  "campaign": [("abort_at", "real"), ("last_send_at", "real"),
+                               # the kind of pool it was opened on (`RowBackend.name`; null: read by its block request),
+                               # and 1 where that pool's blocks do not end with its endpoint
+                               # (`PoolBackend.tied_to_endpoint`): what reads the record without the pool goes by it
+                               ("backend", "text"), ("untied", "integer"),
+                               # how many blocks it had when it was last resumed: those say nothing of the ones after
+                               ("blocks_before", "integer")],
                   "job": [("cancel_requested", "integer default 0"), ("unheld", "integer default 0"),
                           ("hand", "text"),
                           ("env", "text"),   # block environments: the env its job.sh activates (as a batch's)
@@ -988,7 +1009,19 @@ _ADDED_COLUMNS = {"batch": [("owner_start", "text"), ("want_at", "real"),
                           # the terms it was approved on said (terms.own_unit; null: the envelope's own unit)
                           ("own_unit", "text"), ("own_rate", "real"),
                           # what its yes added to the envelope's cap (the user's D2): taken back if no block came of it
-                          ("cap_added", "real")],
+                          ("cap_added", "real"),
+                          # a campaign pool's block (`Ledger.reserve_block`): its campaign's reservation row — and, on
+                          # that reservation, what its blocks hold together (`job_hold` counts it out of what the
+                          # reservation holds; `_count_blocks` writes it)
+                          ("campaign_job", "text"), ("blocks_held", "real"),
+                          # …and what a later server needs to go on with the block: its mailbox on the exchange, the
+                          # agent id of the lead that runs it and when that lead said it started
+                          ("mailbox", "text"), ("lead_agent", "text"), ("lead_started_at", "real"),
+                          # …and what became of it (counterpart_pool, "Blocks that come to nothing"): when this side
+                          # first heard its node program, first offered it a chunk, and first knew that it took one;
+                          # and why it came to nothing ('': it did not, though it took none; null: not known yet)
+                          ("heard_at", "real"), ("offered_at", "real"), ("took_at", "real"),
+                          ("came_to_nothing", "text")],
                   # swarm phase 3: its job ('submitting' while a process holds the submit), envelope, its mailbox on
                   # the exchange (each counterpart's one "started" message), the owner's heartbeat, the coordinator's
                   # last call, the job's start (stime), and where a
@@ -1645,9 +1678,13 @@ class Ledger:
 
     # -- tasks -----------------------------------------------------------------------------------------------------
     def set_task_id(self, batch_id: str, index: int, attempt: int, task_id: str) -> None:
-        with self._tx() as c:
-            c.execute("update task set task_id = ? where batch_id = ? and idx = ? and attempt = ?",
-                      (task_id, batch_id, index, attempt))
+        self.set_task_ids([(batch_id, index, attempt)], task_id)
+
+    def set_task_ids(self, rows: Iterable[tuple[str, int, int]], task_id: str) -> None:
+        """The id of one task on each of its rows (batch, index, attempt), on all of them or on none."""
+        with self._tx(immediate=True) as c:
+            c.executemany("update task set task_id = ? where batch_id = ? and idx = ? and attempt = ?",
+                          [(task_id, *row) for row in rows])
 
     def settle(self, batch_id: str, index: int, attempt: int, state: str, *, now: float | None = None,
                only_from: Iterable[str] | None = None, **fields: Any) -> bool:
@@ -2009,6 +2046,85 @@ class Ledger:
                                                                    "held_before": held})))
             return cols
 
+    # what a campaign pool's block has as its campaign's reservation does, unless `reserve_block` is told otherwise
+    _AS_ITS_CAMPAIGN = ("session_id", "partition", "account", "rate", "min_charge_h", "own_unit",
+                        "own_rate", "whole_node", "node_gpus", "cores", "memory_gb", "gpus", "deadline")
+
+    def reserve_block(self, campaign_id: str, job_id: str, *, session: str, worst_case: float,
+                      now: float | None = None, **fields: Any) -> dict[str, Any]:
+        """THE admission point of a campaign pool's block: in one BEGIN IMMEDIATE transaction, check that the campaign
+        is open, this session's and before its deadline (CampaignNotOpen), its config not retired (RetiredConfig), its
+        envelope admitting (CampaignNotOpen) and before its own deadline (EnvelopeClosed), that fewer than the pool's
+        `max_blocks` of its blocks can still bill — a submit of unknown fate can — (EnvelopeLimit), and that what its
+        blocks hold plus this one's worst case stays within the campaign's worst case (EnvelopeExhausted, with those
+        figures). Then the row is inserted, `reserved`, before anything is submitted: source `campaign_block`, its
+        campaign's reservation named (`campaign_job`).
+
+        The envelope holds as much after it as before: the campaign's yes already reserved its worst case, and this
+        block takes its part of it (`job_hold`), so neither the envelope's cap nor its counts of jobs and blocks are
+        asked again. A block no submit came of is `refused` (`drop_reservation`, `move_job`), which gives its part
+        back; any other end keeps what it holds until it is read. `fields`: the row's other columns; those of
+        `_AS_ITS_CAMPAIGN`, its nodes, walltime and endpoint are its campaign's where not given."""
+        need = float(worst_case)
+        if not math.isfinite(need):
+            raise ValueError(f"a block's worst case must be a finite number, not {worst_case!r}: nothing was reserved")
+        at = time.time() if now is None else now
+        with self._tx(immediate=True) as c:
+            camp = c.execute("select * from campaign where id = ?", (campaign_id,)).fetchone()
+            if camp is None or camp["state"] != "open" or camp["session"] != session:
+                raise CampaignNotOpen(str(camp["state"]) if camp is not None else "unknown")
+            if float(camp["deadline"]) <= at:
+                raise CampaignNotOpen("past its deadline")
+            if c.execute("select 1 from retired where endpoint_id = ? and uec_hash = ?",
+                         (camp["endpoint_id"] or "", camp["uec_hash"])).fetchone() is not None:
+                raise RetiredConfig(f"the campaign's config {camp['uec_hash']} was retired")
+            whole = c.execute("select * from job where id = ? and source = 'campaign'", (camp["job_id"],)).fetchone()
+            if whole is None or whole["state"] not in JOB_LIVE:
+                raise CampaignNotOpen("its reservation is settled" if whole is not None else "it has no reservation")
+            env = c.execute("select * from envelope where id = ?", (whole["envelope_id"],)).fetchone()
+            if env is None or env["state"] not in ENVELOPE_ADMITTING:
+                raise CampaignNotOpen(f"its envelope is {env['state'] if env is not None else 'unknown'}")
+            if float(env["deadline"]) <= at:
+                raise EnvelopeClosed(f"envelope {env['id']} is past its deadline")
+            blocks = [dict(r) for r in c.execute("select * from job where campaign_job = ?", (whole["id"],))]
+            live = sum(1 for j in blocks if j["state"] in JOB_LIVE)
+            if live >= int(camp["max_blocks"]):
+                raise EnvelopeLimit(f"{live} of the campaign's blocks can still bill, and its pool may have "
+                                    f"{int(camp['max_blocks'])} at once")
+            held, cap = sum(job_hold(j) for j in blocks), float(whole["worst_case"])
+            if not held + need <= cap + 1e-9:   # fails closed: NaN does not fit
+                raise EnvelopeExhausted(f"the campaign's blocks hold {held:g} of its worst case of {cap:g}; this one "
+                                        f"needs {need:g}", held=held, need=need, cap=cap)
+            cols = {"id": job_id, "envelope_id": whole["envelope_id"], "created_at": at, "source": "campaign_block",
+                    "campaign_job": whole["id"], "approved_by": session, "tasks": 1, "worst_case": need,
+                    "state": "reserved", "nodes": camp["nodes"], "walltime_s": camp["walltime_s"],
+                    "endpoint_id": camp["endpoint_id"], "scheduler": camp["scheduler"],
+                    **{k: whole[k] for k in self._AS_ITS_CAMPAIGN}, **fields}
+            names = ", ".join(cols)
+            c.execute(f"insert into job ({names}) values ({','.join('?' * len(cols))})", tuple(cols.values()))
+            _count_blocks(c, job_id)
+            c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
+                      (at, whole["envelope_id"], "job.reserve", json.dumps({"job": job_id, "worst_case": need,
+                                                                            "held_before": held})))
+            return cols
+
+    def campaign_blocks(self, campaign_id: str, *, states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """The rows of a campaign's own blocks (`reserve_block`), oldest first: every one it ever reserved, or those in
+        `states`. None for a pool whose blocks have no rows (its reservation stands for them all)."""
+        q, args = f"{self._JOB} where campaign_job = (select job_id from campaign where id = ?)", [campaign_id]
+        if states is not None:
+            st = list(states)
+            q += f" and state in ({','.join('?' * len(st))})"
+            args += st
+        return [dict(r) for r in self._con.execute(q + " order by created_at", args)]
+
+    def campaign_of_block(self, job: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The campaign whose pool's block row `job` is; None for any other row."""
+        if job.get("campaign_job") is None:
+            return None
+        r = self._con.execute("select * from campaign where job_id = ?", (job["campaign_job"],)).fetchone()
+        return None if r is None else dict(r)
+
     def drop_reservation(self, job_id: str, *, reason: str) -> None:
         """A compute block's reservation no block came of — its yes was not recorded, or the scheduler refused its
         submission: refused, so it holds nothing, and what its yes added to the cap goes with it (`_return_unspent`).
@@ -2018,6 +2134,7 @@ class Ledger:
             if r is None or r["state"] not in JOB_LIVE:
                 return
             c.execute("update job set state = 'refused', reason = ?, cap_added = null where id = ?", (reason, job_id))
+            _count_blocks(c, job_id)
             e = c.execute("select * from envelope where id = ?", (r["envelope_id"],)).fetchone()
             if e is None:
                 return
@@ -2088,6 +2205,7 @@ class Ledger:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._tx(immediate=True) as c:
             c.execute(f"update job set {cols} where id = ?", (*fields.values(), job_id))
+            _count_blocks(c, job_id)
             if "state" in fields or "charged" in fields:
                 _return_unspent(c, job_id)
 
@@ -2105,7 +2223,9 @@ class Ledger:
             q += (" and exists (select 1 from envelope where envelope.id = job.envelope_id and envelope.state in "
                   f"({','.join(repr(s) for s in ENVELOPE_ADMITTING)}))")
         with self._tx(immediate=True) as c:
-            return c.execute(q, (*fields.values(), job_id, *st)).rowcount == 1
+            moved = c.execute(q, (*fields.values(), job_id, *st)).rowcount == 1
+            _count_blocks(c, job_id)
+            return moved
 
     # -- hand submits in flight (D2): what a reconciliation needs, whatever the command's outcome ----------------
     def add_hand(self, token: str, *, envelope_id: str, facility: str | None, session: str, mark_path: str,
@@ -2147,21 +2267,24 @@ class Ledger:
                      terms: dict[str, Any], task_walltime_s: float, walltime_s: float, max_blocks: int, nodes: int,
                      workers_per_node: int | None, drain_period_s: float, max_idletime_s: float, deadline: float,
                      at_deadline: str, envelope_id: str | None, job_id: str | None, block_request: int,
-                     now: float | None = None) -> str:
+                     backend: str | None = None, untied: bool = False, now: float | None = None) -> str:
         """Record a campaign as its open fixes it: its pool's wire config and the block request that makes its user
-        endpoint its own, its numbers and terms, its envelope and the reservation there; `open`, this session's."""
+        endpoint its own, its numbers and terms, its envelope and the reservation there; `open`, this session's.
+        `backend`: the kind of pool it runs on, by name. `untied`: the pool's blocks go on when the endpoint it was
+        opened on is torn down."""
         at = time.time() if now is None else now
         with self._tx(immediate=True) as c:
             c.execute("insert into campaign (id, created_at, facility, endpoint_id, scheduler, session, envelope_id, "
                       "job_id, token, uec, uec_hash, pool, terms, task_walltime_s, walltime_s, max_blocks, nodes, "
                       "workers_per_node, drain_period_s, max_idletime_s, deadline, at_deadline, state, owner_host, "
-                      "owner_pid, owner_start, heartbeat) values "
-                      "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,?)",
+                      "owner_pid, owner_start, heartbeat, backend, untied) values "
+                      "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
                       (campaign_id, at, facility, endpoint_id, scheduler, session, envelope_id, job_id,
                        int(block_request), json.dumps(uec, sort_keys=True, default=str), uec_hash,
                        json.dumps(pool, default=str), json.dumps(terms, default=str), float(task_walltime_s),
                        float(walltime_s), int(max_blocks), int(nodes), workers_per_node, float(drain_period_s),
-                       float(max_idletime_s), float(deadline), at_deadline, owner.host, owner.pid, owner.started, at))
+                       float(max_idletime_s), float(deadline), at_deadline, owner.host, owner.pid, owner.started, at,
+                       backend, int(untied)))
             c.execute("insert into event (at, batch_id, kind, data) values (?,?,?,?)",
                       (at, campaign_id, "campaign.open", json.dumps({"max_blocks": max_blocks, "uec": uec_hash})))
         return campaign_id
@@ -2968,13 +3091,14 @@ class Ledger:
         return self._con.execute("select 1 from node_sample limit 1").fetchone() is not None
 
     def live_records(self) -> list[tuple[str, str]]:
-        """Every record the ledger says bills now — a job `running` (not a campaign's reservation: its campaign stands
-        for it; nor a compute block's, metered `running` once its job is linked: its block record stands for it), a
-        block record up and not ended, a campaign not closed — whether a steward was placed for it or not: what the
-        node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by its own rate. (kind,
-        ref), as steward_box keys them."""
+        """Every record the ledger says bills now — a job `running` (not a campaign's reservation nor its blocks' rows:
+        their campaign stands for them; nor a compute block's, metered `running` once its job is linked: its block
+        record stands for it), a block record up and not ended, a campaign not closed — whether a steward was placed
+        for it or not: what the node telemetry page counts in what bills now (hpc_bridge.telemetry.timeline), each by
+        its own rate. (kind, ref), as steward_box keys them."""
         return [(str(r[0]), str(r[1])) for r in self._con.execute(
-            "select 'job', id from job where state = 'running' and source not in ('campaign', 'pool_block') union all "
+            "select 'job', id from job where state = 'running' "
+            "and source not in ('campaign', 'campaign_block', 'pool_block') union all "
             "select 'block', endpoint_id || '/' || request from block where up_at is not null and ended_at is null "
             "union all select 'campaign', id from campaign where state != 'closed'")]
 

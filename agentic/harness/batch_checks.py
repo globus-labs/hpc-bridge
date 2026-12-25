@@ -735,6 +735,24 @@ def big_output_truncated(t: Trace, *, index: int, full: int) -> Result:
 SACCT_FIELDS = "JobID,JobName%60,State,Submit,Start,End,ElapsedRaw,NNodes,SubmitLine%600"
 
 
+def target_caps() -> dict:
+    """What the cluster this cell runs on declares it can do (run_smoke.sh's HPCB_TARGET_CAPS: the profile's
+    [capabilities]); {} where nothing was said."""
+    try:
+        return json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def target_scheduler() -> str:
+    return "pbs" if str(target_caps().get("scheduler") or "slurm") == "pbs" else "slurm"
+
+
+def target_queue() -> str:
+    """The queue a cell with no reason for another uses on this cluster."""
+    return str(target_caps().get("default_partition") or ("workq" if target_scheduler() == "pbs" else "main"))
+
+
 def _sacct_cmd() -> str:
     return (f'sacct -u "$(whoami)" -X -n -P -S now-1days -E now -s CA,CD,F,PD,R,TO,NF,PR -o {SACCT_FIELDS} 2>&1; '
             'echo "HPCB_RC=$?"; echo "HPCB_NOW $(date +%s) $(date +%Y-%m-%dT%H:%M:%S)"')

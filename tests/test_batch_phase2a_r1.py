@@ -268,13 +268,16 @@ async def test_A8_a_zero_exit_sbatch_with_no_receipt_is_submit_unknown_and_found
 
 
 async def test_A8_a_stop_cancels_a_submit_of_unknown_fate_by_its_name(world):
-    from hpc_bridge import ledger_session, server
+    from pathlib import Path
+
+    from hpc_bridge import ledger_session, sched_channel, server
 
     await _confirmed(world.app, command="sleep 60", envelope={"cap": 20})
     out = await _submit(world.app, command="sleep 61")
     led = ledger_session.ledger_of(world.app)
     led.update_job(out.job.job_id, native_id=None, state="submit_unknown")          # its answer never came back
-    world.sched.knob(hide_squeue=[], hide_sacct=[out.job.native_id])                # … and sacct cannot name it yet
+    Path(led.job(out.job.job_id)["script_path"]).with_name(sched_channel.SUBMIT_SAID).unlink()   # … nor was it noted
+    world.sched.knob(hide_squeue=[out.job.native_id], hide_sacct=[out.job.native_id])   # … and no listing names it yet
     await server._stop_endpoint(world.app, jobs="cancel")
     assert any(f"--name=hpcb-{out.job.job_id}" in " ".join(c) for c in world.sched.calls("scancel")), \
         world.sched.calls("scancel")

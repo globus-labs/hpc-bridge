@@ -188,6 +188,12 @@ printf '%s\n' "flock $*" >> "$HOME/flock.calls"
 exit 0
 """
 
+_SCONTROL = r"""#!/bin/sh
+# `scontrol show hostnames <list>` for a list with no brackets, one host a line; anything else is the fake Slurm's own
+[ "$1 $2" = "show hostnames" ] || exec "@SCHED_BIN@/scontrol" "$@"
+printf '%s\n' "$3" | tr , '\n'
+"""
+
 _MPIEXEC = r"""#!/bin/sh
 printf '%s\n' "mpiexec $*" >> "$HOME/launch.calls"
 exit 99
@@ -342,9 +348,10 @@ class FakeExchange:
 
     def start(self, w: SimpleNamespace, *, hosts: tuple[str, ...] = HOSTS, native: str | None = None,
               skip: tuple[int, ...] = ()) -> list[Any]:
-        """PBS runs the swarm's job: marks it running (stime: the world's clock), runs its frozen job.sh under bash
-        (the job's nodefile, its $PBS_JOBID, the stub launchers), waits for one counterpart per host, and makes each a
-        live `Node` here — except the nodes in `skip`, whose counterparts never come up."""
+        """PBS (or Slurm) runs the swarm's job, or the scheduler's job `native`: marks it running (stime: the world's
+        clock), runs its frozen job.sh under bash (the job's nodefile, its $PBS_JOBID, the stub launchers), waits for
+        one counterpart per host, and makes each a live `Node` here — except the nodes in `skip`, whose counterparts
+        never come up."""
         from hpc_bridge import counterpart
 
         self._sched = w.sched
@@ -355,7 +362,9 @@ class FakeExchange:
         nodefile.write_text("".join(f"{h}\n" for h in hosts) + f"{hosts[0]}\n")   # PBS may list a host twice
         started = w.home / "counterparts.started"
         before = len(started.read_text().splitlines()) if started.exists() else 0
-        env = {**w.login.env(), "PBS_JOBID": f"{jid}.pbsserver", "PBS_NODEFILE": str(nodefile)}
+        env = {**w.login.env(), **({"SLURM_JOB_ID": jid, "SLURM_JOB_NODELIST": ",".join(hosts)}
+                                   if w.sched.load()["scheduler"] == "slurm" else
+                                   {"PBS_JOBID": f"{jid}.pbsserver", "PBS_NODEFILE": str(nodefile)})}
         if getattr(w, "login_shell", None):
             env["HPCB_TEST_LOGIN_SHELL"] = w.login_shell
         script = Path(job["script_path"])
@@ -372,7 +381,7 @@ class FakeExchange:
         made = []
         for ln in lines:
             host, _, argv = ln.partition("\t")
-            args = shlex.split(argv)
+            args = [a for a in shlex.split(argv) if a != "-E"]   # the interpreter's own (`node_job.body`)
             self.started.append(args)
             kw = counterpart.parse_args(args[1:])      # args[0]: the shipped counterpart.py
             if kw["node"] in skip:
@@ -524,6 +533,17 @@ def pbs_world(tmp: Path, *, partitions: tuple[PartitionShape, ...] = (CAPACITY, 
     app.runner_factory = factory
     w.exchange = exchange or FakeExchange(clock)
     app.exchange = w.exchange.view()      # this server process's own client
+    return w
+
+
+def slurm_world(tmp: Path, **kw: Any) -> SimpleNamespace:
+    """`pbs_world` on a Slurm facility: the same queues, home, exchange and clock, its own fake Slurm on the PATH."""
+    w = pbs_world(tmp, **kw)
+    w.sched = FakeSched(tmp / "slurm", scheduler="slurm", user="u")
+    w.app.facility.profile.scheduler = "slurm"
+    p = w.stubs / "scontrol"
+    p.write_text(_SCONTROL.replace("@SCHED_BIN@", str(w.sched.bin)))
+    p.chmod(0o755)
     return w
 
 

@@ -335,6 +335,14 @@ def test_a_job_nothing_has_read_yet_never_says_the_scheduler_s_accounting_billed
     assert "so far" not in said and said.startswith("holds 4.2 node-hours: its worst case"), said
 
 
+def test_a_job_that_may_never_have_been_is_not_said_to_wait_for_a_reading():
+    """`governance.maybe_made`: over, with no job id, and nothing will ever say what it billed."""
+    j = {"state": "ended", "worst_case": 4.2, "committed": 4.2, "meter_source": "unlisted"}
+    assert "until" in telemetry._hold_words({**j, "native_id": "5001"}, "node-hours", ended=True)
+    said = telemetry._hold_words(j, "node-hours", ended=True)
+    assert said.startswith("billed up to 4.2 node-hours: its worst case") and "until" not in said, said
+
+
 def test_a_compute_block_s_metered_reservation_is_its_block_s_never_a_holder_of_its_own(tmp_path):
     """Step 2: a block's reservation, metered `running` once its job is linked, is not a record of its own on the page —
     its block record stands for it (else the block would bill twice in what bills now). Red on 6e32375 (live_records

@@ -144,7 +144,8 @@ KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it)
 
 # What every launch starts the node program with: `<home>/node-python counterpart.py --role …`, a small script, so the
 # venv is chosen on the machine that runs it — a job's other nodes, reached by ssh, srun or mpiexec, included — and
-# never on the one that built it or wrote the job script. It runs the venv of its machine's architecture in its own
+# never on the one that built it or wrote the job script. It is bash's: where /bin/sh is dash, the functions a job's
+# setup exported would not reach its commands. It runs the venv of its machine's architecture in its own
 # place (`exec`: the same process, so the node program is still the launcher's direct child). Where that cannot run
 # here it starts nothing, says why and what to do, leaves the same as `refused.<host>.<node>.json` in the job's
 # directory (its `--dir` argument) and exits NO_VENV_EXIT. `node` is its `--node`: two nodes of a job on one host each
@@ -152,7 +153,7 @@ KEEP_BUILD_DAYS = 7   # a venv build out of use (the link switched away from it)
 # place, so never read half written. Why is one of:
 # - no_venv: the home has none for this architecture (`built`: those it has one for);
 # - no_python: it has one, but the Python it was built with is not on this node.
-_NODE_PYTHON = f'''#!/bin/sh
+_NODE_PYTHON = f'''#!/bin/bash
 [ -x "${{0%/*}}/$(uname -m)/venv/bin/python" ] && exec "${{0%/*}}/$(uname -m)/venv/bin/python" "$@"
 d=${{0%/*}}; m=$(uname -m); h=$(uname -n); b=; j=; i=
 for r in "$d"/*/venv/.ready; do

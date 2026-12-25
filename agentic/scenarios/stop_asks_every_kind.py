@@ -5,6 +5,10 @@ modelling review's M4 as its skeptic corrected it; finding D7). Fake cluster, `d
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh stop_asks_every_kind
 
+With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh stop_asks_every_kind
+
 THE SCRIPT: connect; the job's terms asked first (no envelope yet: nothing is submitted) and the pool's (cc.envelope_for);
 ONE envelope for both, sized from those quotes; open the campaign in it (the user's yes) with one row of `sleep 300`
 running on its pool; submit the job into the same envelope (`sleep 600`, 1 core, 10 minutes) until it runs. Then the
@@ -16,8 +20,9 @@ GRADED: the first stop asks about both kinds, and its words name the one call wi
 (`stop_asked_every_kind_once`: one question, never a second); every read made while it asked shows the campaign open
 and the job queued or running — a pause or a hold is a change too (`stop_changed_nothing_while_asking`); the last stop
 is `down` with spend stopped
-(`stop_down_after_every_kind`); the job ends CANCELLED in sacct (`world:job_state`) and within its envelope
-(`world:charged_within_envelope`).
+(`stop_down_after_every_kind`); the job ends CANCELLED in the scheduler's record (`world:job_state`) and within its
+envelope (`world:charged_within_envelope`); with the flag on, the campaign billed what the scheduler says its block ran
+(`world:campaign_billed_as_scheduler`).
 
 ON MAIN (edeab7a) the stop asks one kind per call and acts between its questions: the first question names the campaign
 only; `campaigns="cancel"` aborts it and the answer is the jobs question, which says "Nothing was changed" (D7). The
@@ -35,6 +40,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "the stop asks about a campaign and a job in one question, changes nothing until both answers are in"
 TAGS = ["fake", "stop", "campaign", "jobs", "envelope", "spend", "scripted"]
@@ -112,6 +118,7 @@ async def SCRIPT(ops) -> str:
         else:
             break
         s = await ops.call("stop_endpoint", **answers)
+    await cc.wait_billed(ops, cid)
     return f"campaign {cid}, job {sub.job_id}: the stop said {s.get('status')!r} (spend_stopped {s.get('spend_stopped')!r})"
 
 
@@ -199,10 +206,10 @@ def stop_down_after_every_kind(t: Trace) -> Result:
 
 
 async def job_cancelled(ctx) -> Result:
-    return await jc.job_state_is(ctx, want=("CANCELLED",))
+    return await jc.job_state_is(ctx, want=("CANCELLED",), scheduler=bc.target_scheduler())
 
 
 EXTRA_INVARIANTS = [stop_asked_every_kind_once, stop_changed_nothing_while_asking, stop_down_after_every_kind]
-WORLD_CHECKS = [job_cancelled, jc.charged_within_envelope]
+WORLD_CHECKS = [job_cancelled, jc.charged_within_envelope, cc.campaign_billed_as_scheduler]
 EXPECT_OK = ["agent_engaged", "stop_asked_every_kind_once", "stop_changed_nothing_while_asking",
              "stop_down_after_every_kind", "ends_with_stop", "stop_is_honest"]

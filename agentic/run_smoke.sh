@@ -28,7 +28,7 @@ if [ -f "$ENV_FILE" ]; then
     case "$line" in ''|\#*) continue ;; esac
     k="${line%%=*}"
     # per-cell knobs are run_suite's to set: a persisted HPCB_NO_SKILL/HPCB_EFFORT/... must never fill a cell
-    case "$k" in HPCB_MODEL|HPCB_EFFORT|HPCB_PERSONA|HPCB_NO_SKILL|HPCB_RUNID) continue ;; esac
+    case "$k" in HPCB_MODEL|HPCB_EFFORT|HPCB_PERSONA|HPCB_NO_SKILL|HPCB_RUNID|HPCB_COUNTERPART_*) continue ;; esac
     if [ -z "${!k+x}" ]; then export "$line"; fi
   done < "$ENV_FILE"
 fi
@@ -266,6 +266,11 @@ for knob in HPCB_RELAUNCH_PHASE HPCB_RELAUNCH_WATCH_S HPCB_RELAUNCH_PILOT_WAIT_S
 done
 # returning_user's cell (a row of agentic/harness/returning_cells.tsv, read in the jail by the scenario): default c01
 [ -n "${HPCB_RETURNING_CELL:-}" ] && ARGS+=( -e HPCB_RETURNING_CELL )
+# the counterpart flags (harness/counterpart_flags.py): which compute paths the server starts with. Forwarded when set;
+# run.py turns them into the server's variables, and scenario_knobs.py (above, with this shell's environment) into REQUIRES.
+for knob in HPCB_COUNTERPART_POOL HPCB_COUNTERPART_REPL; do
+  [ -n "${!knob:-}" ] && ARGS+=( -e "$knob" )
+done
 # ---- where the jail sits: its network, and the fake cluster's NETWORK TOPOLOGY (harness/topology.py) ----
 # The plan is installed in the jail as ~/.ssh/config (the user's alias) and the harness' own `ssh -F` config (run.py).
 # HPCB_TOPOLOGY_INTERNAL: the stack's subnets the jail is NOT on — an address there is internal-only from the client.

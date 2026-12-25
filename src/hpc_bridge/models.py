@@ -498,11 +498,12 @@ class JobInfo(BaseModel):
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
-    when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
-    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), reservation (a reservation
-    charged its whole worst case at its close, never read), released (a compute block's reservation a stop left to the
-    meter, ended unconfirmed — listed no more while last read queued, or its stop's time plus its walltime passed —
-    held as last read), none (not read yet).
+    when never read; or a submit with no clear answer, of a job the scheduler does not list and whose history is too
+    short to say whether it ran and ended: ENDED, no `native_id`, its worst case counted for good), walltime (a job
+    submitted no-requeue, last seen running, whose time limit has run out since, with no reading to say how it ended:
+    state ENDED, unconfirmed, held as last read — #368), reservation (a reservation charged its whole worst case at its
+    close, never read), released (a compute block's reservation a stop left to the meter, ended unconfirmed — listed no
+    more while last read queued, or its stop's time plus its walltime passed — held as last read), none (not read yet).
 
     `billed`: what it has billed, in `unit` — THE figure its envelope's `spent` counts (meter.billed; vault `Planned/One
     spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case
@@ -653,7 +654,7 @@ class EnvelopeRequest(BaseModel):
 
 
 JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "queued", "running", "done", "failed",
-                   "cancelled", "open", "exhausted", "draining", "closed"]
+                   "cancelled", "ended", "open", "exhausted", "draining", "closed"]
 
 
 class ToolAnswer(BaseModel):
@@ -723,7 +724,7 @@ class JobStatus(_OmitsNullReason):
     run, without confirm_spend first if that changed the route or the details: a yes given before was for the old
     terms) |
     queued | running |
-    done | failed | cancelled (the job, submitted)."""
+    done | failed | cancelled | ended (the job, submitted; one that is over already has one of the last four)."""
 
     phase: JobPhase
     reason: str | None = None   # omitted when None (_OmitsNullReason)
@@ -877,9 +878,9 @@ class SizingProposal(BaseModel):
 
 
 class Elsewhere(BaseModel):
-    """Another facility of this session that still has something of ours up or running, on a stop's or a teardown's
-    answer, which is for its own facility alone (`EndpointStatus.elsewhere`). As this process last knew it: nothing was
-    asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `earlier_blocks`: blocks
+    """Another facility that still has something of ours up or running, on a stop's or a teardown's answer, which is
+    for its own facility alone (`EndpointStatus.elsewhere`). As this process last knew it, or the ledger has it: nothing
+    was asked there. `block_state` and `block_job_id`: its compute block ("cold": none known). `earlier_blocks`: blocks
     another hpc-bridge server left there that may still bill, each by its scheduler job (its block request where no job
     is known). `commands`: commands of ours still running on it. `batches`, `campaigns`, `swarms`: the ids of those
     still at work. `stop`: the call that stops it, or the user's own cancel where none of ours can."""
@@ -894,6 +895,9 @@ class Elsewhere(BaseModel):
     campaigns: list[str] = Field(default_factory=list)
     swarms: list[str] = Field(default_factory=list)
     stop: str
+    # of a campaign (its id) whose blocks are jobs of their own: which can still bill, until when, and what ends them —
+    # for the notice's sentence (hpc_bridge.elsewhere), never serialized
+    _bills: dict[str, str] = PrivateAttr(default_factory=dict)
 
 
 class EndpointStatus(_OmitsNullReason):
@@ -991,8 +995,9 @@ class EndpointStatus(_OmitsNullReason):
     # means nothing of ours bills THERE, never that all spending stopped.
     jobs_elsewhere: list[JobInfo] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint: this session's OTHER connected facilities with a block that may still bill, or
-    # commands, batches or campaigns of ours still at work — each with the call that stops it. Not touched by this call:
-    # `status`, `block_state` and `spend_stopped` speak for its own facility alone. Left out when there is none.
+    # commands, batches or campaigns of ours still at work — and any other facility where a campaign tied to no endpoint
+    # has a block that can still bill — each with the call that stops it. Not touched by this call: `status`,
+    # `block_state` and `spend_stopped` speak for its own facility alone. Left out when there is none.
     elsewhere: list[Elsewhere] = Field(default_factory=list)
     # stop_endpoint / teardown_endpoint while a swarm's job can still bill (swarm phase 3): each swarm.
     # needs_confirmation asks swarms="cancel"|"keep"; a stop that kept one names it (draining, never down).

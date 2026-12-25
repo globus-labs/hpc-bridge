@@ -12,13 +12,15 @@ import time
 from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
-from . import ledger_session, resources, row_engine
-from .context import AppCtx, facility_meta
+from . import governance, ledger_session, resources, row_engine, sched_channel, warmth
+from .context import AppCtx, facility_key, facility_meta, scheduler_of
 from .facility.remote import BLOCK_MAX, block_number
 from .models import CampaignTerms, CancelResult
-from .pool_backend import PoolRefusal, PoolSpec, Record
+from .notices.phrases import _skipped_end
+from .pool_backend import PoolPlan, PoolRefusal, PoolSpec, Record
 from .sched_adapter import adapter_for
-from .terms import queue_word
+from .sched_channel import fig, iso_utc
+from .terms import billing_cost, block_size, cost_line, queue_word, with_default_gpus
 
 POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
 POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
@@ -201,3 +203,84 @@ def abort_refused(cid: str, *, more: str = "") -> CancelResult:
 
 def named(camps: Sequence[dict[str, Any]]) -> str:
     return "; ".join(f"{c['id']} ({c['state']}, up to {c['max_blocks']} block(s))" for c in camps)
+
+
+# ---- a pool on hpc-bridge's own endpoint ----------------------------------------------------------------------------
+
+def pool_config(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float) -> dict[str, Any]:
+    """The pool's runtime config (hpc-bridge's names; `dispatch_uec` maps it to the wire): the facility's compute
+    defaults with the session's partition and account, never the session's block size."""
+    uec = warmth._seed_uec(app, "compute", session_size=False)
+    if spec.partition:
+        uec["partition"] = spec.partition
+    if spec.account:
+        uec["account"] = spec.account
+    for k in (*resources.SIZE_KEYS, resources.WORKERS, "hpcb_block"):
+        uec.pop(k, None)
+    upd, _why = resources.requested(cores=spec.cores, memory_gb=spec.memory_gb, gpus=spec.gpus,
+                                    whole_node=spec.whole_node)
+    for k, v in upd.items():
+        if v is None:
+            uec.pop(k, None)
+        else:
+            uec[k] = v
+    # the route's default GPUs, by the pool's partition, unless the pool asked its own (gpus: 0 included): a pool block
+    # on Delta's personal `gpuA40x4` asked none, which sbatch refuses (review round 2 of the Delta shapes)
+    with_default_gpus(app, uec, asked=spec.gpus is not None)
+    uec.update({"compute": True, "nodes_per_block": 1, "max_blocks": spec.max_blocks, "init_blocks": 0,
+                "walltime": spec.walltime, "drain_period": spec.drain_period_s, "max_idletime": float(idle_s)})
+    if workers:
+        uec[resources.WORKERS] = int(workers)
+    if spec.gpus:   # one worker per GPU, each pinned to its own (parsl sets CUDA_VISIBLE_DEVICES and its kin)
+        uec["available_accelerators"] = int(spec.gpus)
+    return uec
+
+
+def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> PoolPlan:
+    """The pool's config and terms: the block's size and rate as the facility gives them, the idle release raised to a
+    queue's minimum charge, the worst case to `deadline`. What its config is shown as, and what makes the pool its own,
+    are its kind's to say (`shown`, `own`)."""
+    probe = pool_config(app, spec, workers=None, idle_s=POOL_IDLE_S)
+    size_refusal(app, spec, probe, words=("cores", "memory_gb", "whole_node", "gpus"), channel="ssh")
+    size, shape = block_size(app, probe)
+    sched = scheduler_of(app)
+    got = resources.rate_of(size, shape, sched)
+    if got is None or not got[0]:
+        raise PoolRefusal("the pool's cost cannot be bounded: its partition's node size (or billing) is not known "
+                          "— name cores= (or the partition hpc-bridge discovered) so a block's rate can be read",
+                          reason="unbounded")
+    rate, unit, _per = got
+    min_h = shape.min_charge_h if shape is not None else None
+    idle = max(float(spec.max_idletime or POOL_IDLE_S), float(min_h or 0.0) * 3600)
+    workers = spec.workers_per_node or spec.gpus or size.gpus or size.cores or None
+    uec = pool_config(app, spec, workers=workers, idle_s=idle)
+    horizon = max(0.0, deadline - _now())
+    worst = worst_case(max_blocks=spec.max_blocks, rate=float(rate), walltime_s=spec.walltime_s, idle_s=idle,
+                       min_charge_h=min_h, horizon_s=horizon, drain_s=spec.drain_period_s, scheduler=sched)
+    worst = sched_channel._up(worst, 2)
+    after = "one more" if adapter_for(sched).has_deadline else "two more (PBS has no --deadline)"
+    life = shortest_life_s(idle, spec.drain_period_s, spec.walltime_s)
+    charged, last = slot_words(life, min_h, spec.walltime)
+    basis = (f"{spec.max_blocks} block slot(s) × {fig(float(rate))} {unit}/h, each slot's blocks back to back: "
+             f"a block lives at least {life:g} s (the idle release or the drain period) and is charged {charged}, "
+             f"so the {horizon / 3600:.4g} h to the deadline bill at most {slot_factor(life, min_h):.4g}× their "
+             f"hours, plus {after}, each charged {last}")
+    partition = uec.get("partition")
+    account = uec.get("account") or None
+    line = cost_line(app, billing_cost(worst, unit, basis, shape), shape)   # the one writer (terms.cost_line)
+    terms = CampaignTerms(
+        facility=facility_key(app), scheduler=sched, account=account, partition=partition, nodes_per_block=1,
+        max_blocks=spec.max_blocks, init_blocks=0, min_blocks=0, cores_per_node=size.cores,
+        memory_gb=size.memory_gb, gpus_per_node=size.gpus, workers_per_node=workers, walltime=spec.walltime,
+        task_walltime_s=spec.task_walltime_s, drain_period_s=spec.drain_period_s, max_idletime_s=idle,
+        rate=float(rate), unit=unit, min_charge_h=min_h, worst_case=worst, basis=basis,
+        deadline=iso_utc(deadline) or "",
+        binds=governance.BINDS + (" Every pool block carries the deadline (Slurm --deadline)."
+                                  if adapter_for(sched).has_deadline else
+                                  " PBS has no --deadline: a pool block's own walltime is its end."),
+        site_backstop=backstop or "none", max_charge=line.max_charge, charge_unit=line.charge_unit,
+        charge_basis=line.charge_basis)
+    return PoolPlan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, unit,
+                    life=(f"{drain_words(spec.drain_period_s)}; released after {idle:g} s idle"
+                          + _skipped_end(app)),
+                    binds=governance.BINDS)

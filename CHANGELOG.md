@@ -8,6 +8,23 @@ installed plugin only when that version changes); git tags mark releases.
 Breaking change to the tool list: `export_handoff` is gone (20 tools with `HPC_BRIDGE_REACH=1`, was 21; 15 without
 it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs=` answer and `EndpointStatus.handoffs`.
 
+### Added
+
+- **A campaign's blocks as scheduler jobs of hpc-bridge's own, behind `HPC_BRIDGE_COUNTERPART_POOL=1`** (consolidation
+  Stage 10d; vault `Modules/counterpart_pool.md`; off by default). `hpc_bridge.counterpart_pool` submits each block of a
+  campaign on an endpoint of the user's own itself, as one job that runs the node program, and sends it chunks of rows
+  over the Academy exchange. The pool goes from no block to `max_blocks` and back. After three blocks in a row that came
+  to nothing (refused, never heard from, or ended without taking a row though rows waited) no more are submitted: those up or
+  queued have their turn, and with none left the campaign pauses with the reasons. A refusal beside another block does not
+  count (the queue may take no more at once), nor does a submit that never reached the scheduler. A chunk is sent only to a
+  block with the walltime left for it, so a pool's walltime must have room for a task and three minutes for the block's
+  program to come up; each slot of a block has its own share of the node's CPUs and GPUs; a block runs the endpoint's
+  hand-written `env_setup` first; each block's charge is the scheduler's own figure; an abort is a `scancel` or `qdel`
+  of the campaign's jobs. The campaign does not depend on the endpoint: `teardown_endpoint(campaigns="keep")` lets what
+  it has out finish, and cancels its blocks still in the queue. A campaign's record says which kind it is, so the flag
+  can change while it runs. Blocks of more than one node are refused for now. Facility
+  endpoints and the default (`parsl_pool`) are unchanged.
+
 ### Removed
 
 - **`export_handoff`, the endpoint handoff** (consolidation Stage 3, PR 0b; vault `Planned/Consolidation blueprint
@@ -162,6 +179,13 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
     `counterparts/node0.json`, in its directory.
   - A job on a share of a node reports only its own GPUs (`--no-whole-node`).
   - A job of several nodes that one agent holds may have one shell, the lead's (`--lead-only`).
+- **`hpc_bridge.node_job`: one scheduler job that runs the node program** (consolidation Stage 10d; vault
+  `Modules/node_job.md`). Its script, its submit, hearing that it started, and typed calls on it; no tool starts one
+  yet. A Jobs-mode job, a swarm's and a node job share the writer of their directives (`sched_jobs.job_header`); a
+  swarm's job and a node job share the lines below them (`node_job.body`); a Jobs-mode job and a node job share the
+  submit (`sched_jobs.submit_reserved`). Jobs-mode and swarm scripts are byte for byte what they were.
+  `stewards.make_ready` lays down the program, its credential and a mailbox with `app.stewards` off too, and the
+  exchange credential is rewritten while a node job is up.
 - **A session holds several facilities at once** (consolidation Stage 7, PR 1c; vault `Concepts/Several facilities at
   once.md`). Until now a server had one binding, shared by every agent, and `connect_facility` moved it. Now each
   connected facility keeps its own state, and a second connect leaves the first as it is.
@@ -317,6 +341,21 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 
 ### Fixed
 
+- **A job whose submit got no answer is settled.** When the login node did not answer an `sbatch` or `qsub`, the job
+  stayed `submit_unknown` for ever if there was none: its worst case stayed in the envelope, `cancel`, `stop_endpoint`
+  and `teardown_endpoint` answered `draining` without end, and a campaign of one block
+  (`HPC_BRIDGE_COUNTERPART_POOL=1`) stopped. Now the next reading of the scheduler finds the job, or proves that there
+  is none and that the submit can no longer run; the job is then `refused` and holds nothing. Where the scheduler
+  forgets ended jobs (PBS) and the submit did run, it may never be known whether there was one: the job is then `ENDED`
+  and its worst case stays counted. A submit runs at most once, however late it arrives (vault
+  `Modules/sched_channel.md`, "A job's submit"). Also: an error that leaves it open whether the scheduler took the job
+  (a timed-out connection) is no longer read as a refusal; a submit that was certainly not sent releases its
+  reservation at once; an `sbatch` or `qsub` that takes over 3 minutes is ended and its job looked for; and an answer
+  about such a job says that it is looked for by its name, never that it is listed or bills until a time. And a job
+  directory the login node cannot enter or write in (a full disk) is said as that, not as the scheduler's refusal.
+- **A process that is over no longer counts as work on a swarm's node** (`counterpart._Command.live`). One that a
+  finished command left in its process group, on a node where nothing collects orphans (a container whose first process
+  is `slurmd`), kept the node "running" work for as long as its job.
 - **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
   ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is

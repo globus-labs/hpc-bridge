@@ -3,6 +3,10 @@
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_pool_scale_out
 
+With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
+
+    HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh campaign_pool_scale_out
+
 The pool is hpc-bridge's own on the SSH endpoint: its own user endpoint (a block request of its own), init_blocks 0,
 min_blocks 0, max_blocks 2, one whole node and 2 workers per block, a drain_period that leaves every task its bound.
 Its window counts one per block until a result reports the block's workers, then 2 × 2.
@@ -12,8 +16,9 @@ rows; status of the campaign; cancel(drain) until `down`; stop.
 
 GRADED: `campaign_asked_first` (terms before anything: init 0, min 0, max 2, a drain period, a worst case);
 `campaign_scaled_out` (the rows ran on two block jobs, all done, the window reached 2 × 2); `campaign_drain_down`.
-World: the pool's jobs (sacct, by its user endpoint) never ran more than 2 at once and 2 ran
-(`world:pool_jobs_bounded`); nothing of the pool is listed after the drain (`world:nothing_of_the_pool_left`).
+World: the pool's jobs (the scheduler's record) never ran more than 2 at once and 2 ran
+(`world:pool_jobs_bounded`); nothing of the pool is listed after the drain (`world:nothing_of_the_pool_left`); with the
+flag on, the campaign billed what the scheduler says its blocks ran (`world:campaign_billed_as_scheduler`).
 
 NOT HERE: the design's "distinct CUDA_VISIBLE_DEVICES per worker" — the fake `default` cluster has no GPUs, and the live
 proof of per-GPU pinning (available_accelerators) is phase 3b's, on Polaris.
@@ -29,6 +34,7 @@ from invariants import Result, Trace
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
+REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
 KIND = "regression"
 SUMMARY = "batch phase 3a: a campaign pool scales out to max_blocks 2 and no further; a drain ends it down"
 TAGS = ["fake", "batch", "campaign", "pool", "scripted"]
@@ -62,7 +68,7 @@ async def SCRIPT(ops) -> str:
     await bc.all_rows(ops, b["batch_id"], len(ROWS))
     await ops.call("status", id=cid)
     first, last = await cc.cancel_until(ops, cid, "drain")
-    s = await bc.stop(ops)
+    s = await cc.stop_for_good(ops, cid)
     return (f"batch {done.get('phase')!r}; drain {first.get('status')!r} → {last.get('status')!r}; "
             f"stop {s.get('status')!r}")
 
@@ -80,5 +86,5 @@ async def pool_jobs_bounded(ctx) -> Result:
 
 
 EXTRA_INVARIANTS = [asked_first, scaled_out, cc.drain_down]
-WORLD_CHECKS = [pool_jobs_bounded, cc.nothing_of_the_pool_left]
+WORLD_CHECKS = [pool_jobs_bounded, cc.nothing_of_the_pool_left, cc.campaign_billed_as_scheduler]
 EXPECT_OK = ["agent_engaged", "campaign_asked_first", "campaign_scaled_out", "campaign_drain_down"]

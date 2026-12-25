@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -12,8 +14,10 @@ HERE = Path(__file__).resolve().parent
 KNOBS = HERE / "scenario_knobs.py"
 
 
-def _knobs(scenario: str) -> tuple[int, dict[str, str]]:
-    r = subprocess.run([sys.executable, str(KNOBS), scenario], capture_output=True, text=True, timeout=60, check=False)
+def _knobs(scenario: str, **env: str) -> tuple[int, dict[str, str]]:
+    base = {k: v for k, v in os.environ.items() if not k.startswith("HPCB_COUNTERPART_")}
+    r = subprocess.run([sys.executable, str(KNOBS), scenario], capture_output=True, text=True, timeout=60, check=False,
+                       env={**base, **env})
     return r.returncode, dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
 
 
@@ -33,6 +37,29 @@ def test_ssh_failure_scenario_is_serial_not_node_gated():
 def test_unknown_scenario_exits_nonzero():
     rc, _ = _knobs("no_such_scenario")
     assert rc == 2
+
+
+def _requires(scenario: str, **env: str) -> dict:
+    rc, k = _knobs(scenario, **env)
+    assert rc == 0, (scenario, k)
+    return json.loads(shlex.split(k["HPCB_KNOB_REQUIRES"])[0]) if "HPCB_KNOB_REQUIRES" in k else {}
+
+
+def test_a_counterpart_flag_asks_for_a_profile_with_an_exchange():
+    """Without an exchange the server would run the pool the usual way and the cell would prove nothing about the flag:
+    the cell REQUIRES one while the flag is on, and is what it always was while it is off."""
+    off = {"scheduler": "slurm", "mfa": "none"}
+    assert _requires("campaign_pool_scale_out") == off == _requires("campaign_pool_scale_out", HPCB_COUNTERPART_POOL="0")
+    on = _requires("campaign_pool_scale_out", HPCB_COUNTERPART_POOL="1")
+    assert on == {"mfa": "none", "exchange": "academy"}      # Slurm and PBS: these graders read either scheduler
+    # a scenario that declares nothing for the flag keeps its own needs, the exchange added; with both flags on, a need
+    # either one has stands (this cell's graders read a Parsl block's jobs off Slurm in the REPL's half)
+    batch = "batch_fanout_collect"
+    assert _requires(batch) and _requires(batch, HPCB_COUNTERPART_REPL="1") == {**_requires(batch), "exchange": "academy"}
+    both = _requires("campaign_pool_scale_out", HPCB_COUNTERPART_POOL="1", HPCB_COUNTERPART_REPL="1")
+    assert both == {**off, "exchange": "academy"}
+    # not applicable with the flag on: no need is stated, so the cell gets as far as run.py's SKIPPED, with its bundle
+    assert _requires("campaign_stale_template_refused", HPCB_COUNTERPART_POOL="1") == {}
 
 
 def _run_suite():
@@ -237,7 +264,9 @@ def test_cell_env_strips_stray_knobs_but_keeps_credentials(monkeypatch):
     monkeypatch.setenv("HPCB_EFFORT", "max")
     monkeypatch.setenv("HPCB_TEST_GLOBUS_DB", "/x/storage.db")
     monkeypatch.setenv("HPCB_NODE_PARTITION", "main")
+    monkeypatch.setenv("HPCB_COUNTERPART_POOL", "1")  # a whole suite's choice: dropped, the cells would prove Parsl
     env = mod._cell_env("hpcbridge-test-03", "123-4")
+    assert env["HPCB_COUNTERPART_POOL"] == "1"
     assert "HPCB_NO_SKILL" not in env and "HPCB_EFFORT" not in env
     assert env["HPCB_TEST_GLOBUS_DB"] == "/x/storage.db" and env["HPCB_NODE_PARTITION"] == "main"
     assert env["HPCB_TEST_SSH_USER"] == "hpcbridge-test-03" and env["HPCB_RUNID"] == "123-4"

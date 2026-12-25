@@ -801,6 +801,9 @@ def main(argv: list[str]) -> int:
     st, p = _state()
     st["calls"].append({"argv": [name, *args], "tz": os.environ.get("TZ")})
     _save(st, p)
+    if name in (st["knobs"].get("down") or []):   # the commands the scheduler does not answer
+        print(f"{name}: error: Unable to contact the scheduler: Connection refused", file=sys.stderr)
+        return 1
     st, p = _state()
     rc = globals()[name](args, st)
     st["calls"] = _state()[0]["calls"]

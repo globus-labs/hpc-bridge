@@ -27,6 +27,8 @@ lives in `docs/hpc-bridge-vault/`; this file is the live state + how-to-run + go
 
 **Consolidation Stage 10c (PR 2.2c, Gate C; vault `Modules/counterpart.md`, "What a caller may ask for"):** what a personal block and the later pool backend need of the node program, each optional and asked for by no tool yet: a command in run_shell's own session (`run(wrapped=true)`, `node_install.shell_command`), its stderr apart (`separate`), its full output in a file (`result`, read back by `node_install.read_result`), a job that ends once idle (`--idle-s`), slices (`--no-whole-node`), one shell for a job of several nodes (`--lead-only`). `swarm_sched.job_script` takes `idle_s`, `lead_only` and `results_in_scratch`. **Gotchas:** an older node program ignores a new argument, so check that `poll` has the field; it does not start with a new flag, so install first; `poll` says `running` until a command's result file is written.
 
+**Consolidation Stage 10d (PR 2.2d; vault `Modules/counterpart_pool.md`):** with `HPC_BRIDGE_COUNTERPART_POOL=1` a campaign on an endpoint of the user's own runs its blocks as scheduler jobs hpc-bridge submits itself (`counterpart_pool.CounterpartPoolBackend`), reached over the Academy exchange; off by default, and `parsl_pool` stays the default. One-node blocks only. A block runs the endpoint's hand-written `env_setup` first, as Globus Compute's blocks do (`facility_ssh(app).block_setup` → `node_job.NodeJob.setup`). Not tried on a real facility.
+
 **Consolidation Stage 9 (PR 2.1, #435; vault `Modules/work_queue.md`):** `batch.py` and `pool.py` are one queue, `work_queue`, over `pool_backend`'s protocols; the backends are `session_block` (the session's block), `parsl_pool` and `mep_pool` (with `pool_tasks`, `pool_terms`), chosen by `backends`; `block_terms`, `globus_tasks` and `task_polls` hold the rest. A `batch.X` or `pool.X` further down is history. Next: Stage 10d.
 
 **CI (#436):** each setting of the unit tier (defaults, stewards off, telemetry off) is a job of its own, and a new push to a pull request ends the run of the push before it; on `main` every commit's run goes to its end.
@@ -255,7 +257,7 @@ until the scheduler lists it no more), `hpc-bridge close` included; `swarms=` on
 counterpart's one "started" message is kept on its node's row as it is read (`swarm_node.said`) until confirmed, and
 the swarm's mailbox is removed when it closes. One-agent clients are refused at ask (separate mode was never built, and the
 code review's slice 7 removed it); a swarm is submitted only on the facility and endpoint it was asked on, never
-requeued, and metered by Jobs mode's reading; the coordinator's other billed paths are refused while its swarm is open. The per-node launch (O3) is settled live on Aurora (job 9153546):
+requeued, and metered by Jobs mode's reading; the coordinator's other billed paths are refused while its swarm is open. The per-node launch (O3) is settled live on Aurora:
 `ssh <host> 'nohup … &'` from the head node (never `mpiexec`); compute nodes reach the exchange only through ALCF's
 proxy, given to the counterpart alone (A8). Vault: `Planned/Agent swarms.md` §13 "Phase 3, as built"; modules
 `swarm_sched` (the job on the scheduler), `swarm_nodes` (the nodes, over the exchange; the owner's tick),

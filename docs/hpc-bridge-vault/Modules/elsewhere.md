@@ -7,7 +7,9 @@
 - **`name_on(app, status)`** — a stop's or teardown's answer with `EndpointStatus.elsewhere` filled and one sentence in its notice. The field is left out when there is nothing, so a session with one facility sees the answers it always saw.
 - **`kept_words(app, spent)`** — a connect's sentence: which facilities stay connected, how a call names one (`facility=`), what each still has up, and the session's spend so far.
 
-Jobs on other facilities are the ledger's to know, whichever server submitted them: that is `EndpointStatus.jobs_elsewhere` ([[sched_jobs]]).
+A campaign tied to no endpoint ([[work_queue]]) is named with its blocks that can still bill, until when, and what ends them (`_bills`).
+
+What a facility the session is not connected to still bills is the ledger's to know, whichever server started it. Its Jobs-mode jobs are in `EndpointStatus.jobs_elsewhere` ([[sched_jobs]]); its campaigns tied to no endpoint are in `EndpointStatus.elsewhere` too, put there by [[work_queue]] `beside_untied`.
 
 ## See also
 [[Several facilities at once]] · [[live_work]] · [[stopping]] · [[connect]] · [[models]]

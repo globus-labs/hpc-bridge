@@ -6,10 +6,11 @@ ledger's live rows. `read` groups them by who ends them: `jobs` (the answer `job
 `swarms` (`swarms=`) and `blocks` — compute blocks, which a stop releases without a question of its own.
 
 How it works: a live reservation goes to the group its `source` names (`KINDS`). A campaign and a swarm are named by
-their own record, not by their reservation: the record also says what of theirs could still start. A source this table
-does not know is a job's: asked about, never passed over. `read` only reads, for any session and any facility; each
-caller narrows it to what its answer is about (`LiveWork.campaigns_on`, `swarm_sched.for_stop`,
-`sched_jobs.billing_jobs`, which has the meter read this facility's jobs first).
+their own record, not by their reservation: the record also says what of theirs could still start. A block of a
+campaign's pool that has a row of its own is its campaign's, which is live work until that row is over, its own record
+closed or not. A source this table does not know is a job's: asked about, never passed over. `read` only reads, for any
+session and any facility; each caller narrows it to what its answer is about (`LiveWork.campaigns_on`,
+`swarm_sched.for_stop`, `sched_jobs.billing_jobs`, which has the meter read this facility's jobs first).
 
 A batch has no reservation: it rides the session's compute block, and may hold it against a stop. What of the batches
 does is said here too, from `app.batches` and the ledger: `in_flight_note` (rows out), `unknown_note` (submits of
@@ -34,7 +35,7 @@ Row = dict[str, Any]
 
 # A ledger row's `source` (models.JobInfo.source) → the kind of work it is, by the stop's answer that ends it.
 KINDS: Mapping[str, str] = {"submit_job": "jobs", "adopt": "jobs", "campaign": "campaigns", "swarm": "swarms",
-                            "pool_block": "blocks"}
+                            "pool_block": "blocks", "campaign_block": "campaigns"}
 _CAMPAIGN_LIVE = ("open", "paused", "aborting")
 _SWARM_LIVE = ("open", "closing")
 # A batch's states that may still have rows out on a block (a stop, the unknown-submit note and the status of a batch
@@ -51,10 +52,22 @@ class LiveWork:
     campaigns: list[Row] = field(default_factory=list)
     swarms: list[Row] = field(default_factory=list)
     blocks: list[Row] = field(default_factory=list)
+    campaign_blocks: list[Row] = field(default_factory=list)   # of an untied campaign's pool: under it (`blocks_of`)
 
     def campaigns_on(self, endpoint_id: str | None) -> list[Row]:
-        """The campaigns whose pool runs on `endpoint_id`: none for None."""
-        return [c for c in self.campaigns if endpoint_id is not None and c.get("endpoint_id") == endpoint_id]
+        """The campaigns whose pool runs on `endpoint_id`: none for None, and never one tied to no endpoint
+        (`untied_at`), whichever it was opened on."""
+        return [c for c in self.campaigns
+                if endpoint_id is not None and c.get("endpoint_id") == endpoint_id and not c.get("untied")]
+
+    def untied_at(self, facility: str) -> list[Row]:
+        """The campaigns of `facility` whose pool is tied to no endpoint (`PoolBackend.tied_to_endpoint`)."""
+        return [c for c in self.campaigns if c.get("untied") and c.get("facility") == facility]
+
+    def blocks_of(self, camp: Row) -> list[Row]:
+        """The live rows of the blocks of `camp`'s pool, which a row names by its campaign (`campaign_job`): none where
+        its pool's blocks have no rows of their own."""
+        return [j for j in self.campaign_blocks if j.get("campaign_job") == camp.get("job_id")]
 
     def swarms_on(self, endpoint_id: str | None) -> list[Row]:
         """The swarms whose job was submitted through `endpoint_id`: none for None."""
@@ -70,6 +83,10 @@ def read(app: AppCtx) -> LiveWork:
         return LiveWork()
     try:
         jobs, campaigns = led.jobs(states=JOB_LIVE), led.campaigns(states=_CAMPAIGN_LIVE)
+        # …and a closed one a block of whose can still bill (its close did not wait for that block's end)
+        up = {j["campaign_job"] for j in jobs if j.get("source") == "campaign_block"}
+        if up - {c.get("job_id") for c in campaigns}:
+            campaigns = [c for c in led.campaigns() if c["state"] in _CAMPAIGN_LIVE or c.get("job_id") in up]
         swarms = led.swarms(states=_SWARM_LIVE)
     except sqlite3.Error as exc:
         raise _busy(exc) or LedgerError(f"it could not be read: {type(exc).__name__}: {exc}") from exc
@@ -77,6 +94,7 @@ def read(app: AppCtx) -> LiveWork:
     for row in jobs:
         by_kind[KINDS.get(str(row.get("source")), "jobs")].append(row)
     return LiveWork(jobs=by_kind["jobs"], blocks=by_kind["blocks"], campaigns=campaigns,
+                    campaign_blocks=[j for j in by_kind["campaigns"] if j.get("source") == "campaign_block"],
                     swarms=[s for s in swarms if s.get("job_id")])
 
 

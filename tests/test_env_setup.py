@@ -1050,6 +1050,37 @@ def test_the_pilot_probe_reads_the_dead_jobs_own_stderr(tmp_path, scheduler):
     assert cat == "finished" and "these compute nodes (aarch64) cannot run it" in notice
 
 
+# ---- a block's setup: what a job hpc-bridge submits itself runs first -----------------------------------------------
+
+_SHORT = ev.short_env_setup("/home/u/hpc-bridge/gce-venv", python=PY, gce=OLD)
+_HAND = "module load gcc\nexport DATA=/proj/data; source $HOME/conda/bin/activate sim   # my env"
+
+
+@pytest.mark.parametrize("text,want", [
+    (_SHORT, ""), (ev.short_env_setup("$HOME/.hpc-bridge/gce-venv"), ""), (_OLD_LINES["uv, resolved path"], ""),
+    ("", ""), ("  \n", ""), (_HAND, _HAND), (f"{_SHORT}; export X=1", f"{_SHORT}; export X=1"),
+    (_INIT + _SHORT, _INIT + "unset PYTHONHOME"), (_INIT + _OLD_LINES["uv, resolved path"], _INIT + "unset PYTHONHOME"),
+    ("module load x && " + _SHORT, "module load x && unset PYTHONHOME")],
+    ids=["our line", "this version's", "an old one", "none", "blank", "by hand", "by hand, ours in it", "a module first",
+         "a module before an old one", "a module and"])
+def test_a_blocks_setup_is_all_but_hpc_bridges_own_line(text, want):
+    from hpc_bridge.facility.base import ssh_of
+
+    fac = _facility(text)
+    assert ssh_of(fac).block_setup == want                     # not known what the endpoint has: the profile's
+    fac = _facility("module load another")
+    fac.endpoint_worker_init = text                            # what its endpoint was started with, "" too
+    assert ssh_of(fac).block_setup == want
+
+
+def test_a_facility_with_no_endpoint_of_the_users_own_has_no_block_setup():
+    from hpc_bridge.facility.base import ssh_of
+    from hpc_bridge.facility.local import LocalFacility
+    from tests.fakes import FakeFacility
+
+    assert ssh_of(LocalFacility(cli=None)).block_setup == ssh_of(FakeFacility()).block_setup == ""
+
+
 # ---- a REAL install (opt-in: HPCB_TEST_REAL_GCE_VENV=<a venv with globus-compute-endpoint>) ------------------------
 
 _REAL = os.environ.get("HPCB_TEST_REAL_GCE_VENV")

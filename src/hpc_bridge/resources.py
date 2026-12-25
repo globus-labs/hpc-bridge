@@ -742,7 +742,7 @@ def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iter
 
 # ---- the wire: hpc-bridge's own templates ----------------------------------------------------------------------------
 
-def _merge_select(base: str | None, mem: float | None, gpus: int | None) -> str | None:
+def merge_select(base: str | None, mem: float | None, gpus: int | None) -> str | None:
     """A PBS chunk's resources (`select_options`) with the request's memory (GB; a fraction as its MB) and GPUs in
     place of any the profile had."""
     pairs = [p for p in (base or "").split(":") if p]
@@ -790,14 +790,22 @@ def slurm_wire(uec: Mapping[str, Any], size: Size) -> dict[str, Any]:
 WHOLE_NODE_PLACE = "scatter:excl"
 
 
+def slice_place(nodes: int, shape: PartitionShape | None) -> str | None:
+    """The `place` a block's slice asks PBS for, if any: where the default place is exclusive it asks to share
+    (`shape.place`), or it would hold, and may bill, the whole node; several are scattered over distinct nodes, which a
+    free placement may pack onto one. Never place=excl."""
+    share = shape.place if shape is not None and shape.place else None
+    if nodes > 1:
+        return "scatter:shared" if share else "scatter"
+    return share
+
+
 def pbs_wire(uec: Mapping[str, Any], size: Size, shape: PartitionShape | None) -> dict[str, Any]:
     """The PBS config hpc-bridge's template renders for `size`: ncpus (`cpus_per_node`), the chunk's memory and GPUs in
     `select_options`, and a `place` as a `#PBS -l place=` line after scheduler_options' own (parsl's PBSProProvider has
     no placement setting) — whole nodes WHOLE_NODE_PLACE however many, whatever their ncpus (a node's cores as the
-    catalog says them are fewer than PBS counts on an SMT node: they never fill it); a slice where the default place
-    is exclusive asks to share (`shape.place`), several slices are scattered over distinct nodes (parsl's select is N
-    chunks, which a free placement may pack onto one node). Never place=excl for a slice. (What a slice asks is a
-    follow-up of its own: vault `Planned/Resource requests.md`.)"""
+    catalog says them are fewer than PBS counts on an SMT node: they never fill it), a slice `slice_place`. (What a
+    submit_job slice asks is a follow-up of its own: vault `Planned/Resource requests.md`.)"""
     out = {k: v for k, v in uec.items() if k not in (CORES, MEM, GPUS, WHOLE)}
     place = None
     if size.whole_node is True:
@@ -807,14 +815,10 @@ def pbs_wire(uec: Mapping[str, Any], size: Size, shape: PartitionShape | None) -
     elif size.whole_node is False or size.wire_slice:
         if size.cores:
             out["cpus_per_node"] = size.cores
-        share = shape.place if shape is not None and shape.place else None
-        if size.nodes > 1:
-            place = "scatter:shared" if share else "scatter"
-        elif share:
-            place = share
-    select = _merge_select(uec.get("select_options"), size.send_mem if size.whole_node is False or size.wire_slice
-                           else None,
-                           _int(uec.get(GPUS)))
+        place = slice_place(size.nodes, shape)
+    select = merge_select(uec.get("select_options"), size.send_mem if size.whole_node is False or size.wire_slice
+                          else None,
+                          _int(uec.get(GPUS)))
     if select is not None:
         out["select_options"] = select
     if place is not None:

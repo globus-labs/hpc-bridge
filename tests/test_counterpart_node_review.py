@@ -23,11 +23,13 @@ Only the standard library and the node program are imported, so the file also ru
 """
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -351,6 +353,69 @@ def test_what_a_command_detached_keeps_the_node_until_it_ends(tmp_path):
     shutil.rmtree(d)
     assert _later(n, clock, 595, step=5)
     assert not _later(n, clock, cp.IDLE_SCAN_S + 10, step=5)
+
+
+def _left_in_its_group(n: cp.Node, tmp_path: Path) -> tuple[int, int]:
+    """A command that is over and left a process in its own group: (the group, that process)."""
+    pidfile = tmp_path / "left"
+    _run(n, f"sleep 300 >/dev/null 2>&1 & echo $! > {pidfile}")
+    return next(iter(n.commands.values())).proc.pid, int(pidfile.read_text())
+
+
+@pytest.mark.parametrize(("state", "threads", "holds"), [
+    ("S", 1, True),
+    ("Z", 1, False),                            # over: whoever took it over does not collect it
+    ("Z", 3, True)])                            # its first thread is over, two others run
+def test_a_process_left_in_a_commands_group_is_work_only_while_it_runs(tmp_path, monkeypatch, state, threads, holds):
+    """The simulated Slurm node, whose first process collects nothing: a chunk's `sleep` stayed there as a dead entry
+    of its command's group, and the idle block billed on to its walltime."""
+    monkeypatch.setattr(cp, "GROUP_LOOK_S", 0.0)
+    n, clock = _idle_node(tmp_path)
+    group, pid = _left_in_its_group(n, tmp_path)
+    d = Path(n.proc) / str(pid)
+    d.mkdir()
+    (d / "stat").write_text(f"{pid} (sleep) {state} 1 {group} {group} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 1 0 0\n")
+    try:
+        assert _later(n, clock, 3000, step=100) is holds
+        assert n.running() == int(holds and not n.stopped)
+    finally:
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_a_group_whose_processes_cannot_be_read_is_still_work(tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, "GROUP_LOOK_S", 0.0)
+    n, clock = _idle_node(tmp_path)
+    _, pid = _left_in_its_group(n, tmp_path)
+    try:
+        assert n.running() == 1                 # listed nowhere under its /proc: not known to be over
+        (d := Path(n.proc) / str(pid)).mkdir()
+        (d / "stat").write_text("")
+        assert n.running() == 1 and _later(n, clock, 3000, step=100)
+    finally:
+        os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(not LINUX, reason="an orphan's new parent is chosen by prctl (Linux)")
+def test_a_real_orphan_nobody_collects_is_no_work(tmp_path):
+    """This process takes the command's orphan over, as a job's supervisor does, and does not collect it."""
+    n, _ = _idle_node(tmp_path)
+    n.proc = "/proc"
+    libc = ctypes.CDLL(None)
+    assert libc.prctl(36, 1, 0, 0, 0) == 0      # PR_SET_CHILD_SUBREAPER
+    pid = 0
+    try:
+        group, pid = _left_in_its_group(n, tmp_path)
+        assert n.running() == 1
+        os.kill(pid, signal.SIGKILL)
+        until = time.monotonic() + 20
+        while n.running() and time.monotonic() < until:
+            time.sleep(0.05)
+        assert cp._stat("/proc", pid)[:3] == ["Z", str(os.getpid()), str(group)]      # there still, in its group
+        assert n.running() == 0
+    finally:
+        libc.prctl(36, 0, 0, 0, 0)
+        if pid:
+            os.waitpid(pid, 0)
 
 
 def test_a_process_that_cannot_be_read_is_no_sign_of_idleness(tmp_path, monkeypatch):
@@ -858,3 +923,29 @@ def test_a_command_that_asks_for_no_file_has_none_and_todays_fields(tmp_path):
     n = _node(tmp_path)
     assert set(_run(n, "echo one")) == POLL_FIELDS
     assert _left(tmp_path / "job") == ["node1/s1/1.out", "node1/s1/1.sh", "node1/s1/cwd", "node1/s1/env"]
+
+
+# ---- what `status` says of the sessions ------------------------------------------------------------------------------
+
+def test_status_says_every_session_that_runs_and_only_the_last_of_the_others(tmp_path, monkeypatch):
+    """The answer is one message of the exchange, however many sessions a node has had."""
+    monkeypatch.setattr(cp, "SESSIONS_SAID", 2)
+    n = _node(tmp_path)
+    held = _asked(n, f"until [ -e {tmp_path}/go ]; do sleep 0.05; done", None, "held")["ticket"]
+    for s in ("a", "b", "c", "a"):
+        _run(n, "true", s)
+    said = n.act("status", {})
+    assert said["sessions"] == {"held": {"running": [held]}, "c": {"running": []}, "a": {"running": []}}
+    assert said["sessions_left_out"] == 1
+    (tmp_path / "go").touch()
+    _done(n, held)
+    said = n.act("status", {})
+    assert (set(said["sessions"]), said["sessions_left_out"]) == ({"c", "a"}, 2)
+
+
+def test_status_says_all_sessions_of_a_usual_number(tmp_path):
+    n = _node(tmp_path)
+    for i in range(6):
+        _run(n, "true", f"s{i}")
+    said = n.act("status", {})
+    assert said["sessions"] == {f"s{i}": {"running": []} for i in range(6)} and "sessions_left_out" not in said

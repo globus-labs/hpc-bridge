@@ -17,8 +17,11 @@ held against it (consolidation Stage 6, out of the former `jobs.py`; vault `Modu
   an envelope is admitted only after one reading of what else the user runs. A bind catches its facility up: one
   background tick of every envelope this ledger holds there with a job still open (`ensure_catch_up`).
 - **Reservations** (`RESERVATIONS`): what an envelope holds that is not a Jobs-mode job — a compute block
-  confirmed while it is open (`block_admission`, its job linked once known: `_link_block`) and a campaign pool's
-  whole-life worst case — held at their worst case until a reading settles them.
+  confirmed while it is open (`block_admission`, its job linked once known: `_link_block`), a campaign pool's
+  whole-life worst case, and each block of a pool that keeps a row for each (`Ledger.reserve_block`), its part of that
+  worst case — held at their worst case until a reading settles them.
+- **A campaign whose blocks have rows** is metered by them: each is read by its tick as a job is, `campaign_spend` adds
+  them up, and at its close the reservation bills nothing (`close_by_blocks`).
 
 Built on `sched_channel`; `sched_jobs` is built on it.
 """
@@ -28,6 +31,7 @@ import asyncio
 import json
 import math
 import os
+import posixpath
 import re
 import sqlite3
 import time
@@ -65,6 +69,7 @@ from .sched_channel import (
     EndpointChanged,
     JobRefusal,
     LoginRefusal,
+    SubmitClaim,
     _allowed_blocks,
     _base,
     _busy_words,
@@ -88,12 +93,15 @@ from .sched_channel import (
     binds_call_endpoint,
     bound_call,
     call_changed,
+    close_submits,
     detached_context,
     endpoint_changed_words,
     fig,
     fig_down,
     fig_up,
     iso_utc,
+    read_claims,
+    submit_verdict,
 )
 from .terms import block_size, block_wall_s, own_columns, own_unit, terms_key, wire_keys, with_terms
 
@@ -218,20 +226,24 @@ def unit_refusal(e: dict[str, Any], unit: str, *, call: str | None) -> str | Non
     other = _other_unit(unledgered_rows(e), unit)
     return _other_unit_words(other, unit, call=call) if other else None
 STALE_RESERVATION_S = 600.0           # a reservation no admission finished, that the scheduler never listed
+SUBMITS_CLOSED_MAX = 20               # the submits with no answer one reading settles, the latest first
 
-# Reservations that are not Jobs-mode jobs: a compute block confirmed while the envelope is open (`pool_block`), and a
-# campaign pool's whole-life worst case (`campaign`, batch phase 3a). They hold their worst case (never metered as a
-# job), are never listed, cancelled or asked about as jobs; a campaign's reservation stays live until its campaign
-# closes (hpc_bridge.work_queue), so its envelope does too.
-RESERVATIONS = ("pool_block", "campaign")
-# The rows `tick` neither meters nor decides: those reservations, and a swarm's job — the swarm's own look reads it
-# through the swarm's endpoint, whatever is bound, and meters it with this module's rule (`record_reading`). A block's
-# reservation is metered once its block's job is linked to it (`ticked`).
-NOT_TICKED = (*RESERVATIONS, "swarm")
+# Reservations that are not Jobs-mode jobs: a compute block confirmed while the envelope is open (`pool_block`), a
+# campaign pool's whole-life worst case (`campaign`, batch phase 3a), and one block of a pool that keeps a row for each
+# (`campaign_block`), its part of that worst case. They are never listed, cancelled or asked about as jobs; a campaign's
+# reservation stays live until its campaign closes (hpc_bridge.work_queue), so its envelope does too, and past it while
+# one of its blocks' rows is live.
+RESERVATIONS = ("pool_block", "campaign", "campaign_block")
+# The rows `tick` neither meters nor decides: a compute block's reservation, until its block's job is linked to it
+# (`ticked`), a campaign's — its blocks' own rows are metered, where it has them —, and a swarm's job: the swarm's own
+# look reads it through the swarm's endpoint, whatever is bound, and meters it with this module's rule
+# (`record_reading`).
+NOT_TICKED = ("pool_block", "campaign", "swarm")
 
 
 def ticked(j: dict[str, Any]) -> bool:
-    """Does `tick` meter ledger row `j` (`record_reading`)? Every Jobs-mode job — and a compute block's reservation once
+    """Does `tick` meter ledger row `j` (`record_reading`)? Every Jobs-mode job, every campaign pool's block that has a
+    row of its own (`Ledger.reserve_block`: submitted as a job is) — and a compute block's reservation once
     its block's own scheduler job is linked to it (`_link_block`): the meter reads what that block really billed, and
     its envelope says so, instead of charging its worst case at a stop (step 2 of the one spend system, vault
     `Planned/One spend system.md` §6). Never a block reservation with no job linked (its worst case stands until its job
@@ -479,8 +491,9 @@ def ran_out_at(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
     scheduler's `limit_s`) has the bound too, and a revive no longer stands in the way: that listing is the newer word
     (the maintainer's decision of 2026-12-17)."""
     source = j.get("source") or "submit_job"
-    # a job hpc-bridge submitted — submit_job's, or a compute block's whose job its reservation is metered by (`ticked`)
-    own = ("submit_job", "pool_block")
+    # a job hpc-bridge submitted — submit_job's, a campaign pool's block, or a compute block's whose job its reservation
+    # is metered by (`ticked`)
+    own = ("submit_job", "pool_block", "campaign_block")
     if (j.get("state") != "running" or source not in ((*own, "adopt") if unlisted else own)
             or not j.get("native_id") or int(j.get("tasks") or 1) > 1 or j.get("array_spec")
             or (j.get("revived_at") is not None and not unlisted) or (j.get("meter_source") or "none") == "none"
@@ -493,6 +506,44 @@ def ran_out_at(j: dict[str, Any], *, unlisted: bool = False) -> float | None:
     if seen <= 0 or limit <= 0:
         return None
     return seen + limit + RAN_OUT_GRACE_S
+
+
+def can_bill(rows: Iterable[dict[str, Any]], now: float) -> list[dict[str, Any]]:
+    """Those of these blocks (live ledger rows) whose job can still bill at `now`: not past its bound (`ran_out_at`)."""
+    return [j for j in rows if (over := ran_out_at(j)) is None or over > now]
+
+
+def unanswered(j: Mapping[str, Any]) -> bool:
+    """Is ledger row `j` a job whose submit had no answer, and which no reading has found or given up yet
+    (`_settle_submits`)?"""
+    return (j.get("state") == "submit_unknown" and not j.get("native_id") and j.get("source") not in NOT_TICKED)
+
+
+def id_words(j: Mapping[str, Any], none: str) -> str:
+    """How an answer names ledger row `j`'s scheduler job: its id; `none` where it was not submitted. One whose submit
+    had no answer is neither: it is being looked for."""
+    if unanswered(j):
+        return f"its submit had no answer: looked for by its name, hpcb-{j['id']}"
+    return str(j.get("native_id") or none)
+
+
+def _bills_until(rows: list[dict[str, Any]]) -> str | None:
+    """The latest any of these blocks can bill to: each one's own end where its start was read, else its deadline. None
+    with one whose submit had no answer (`unanswered`): nobody knows that there is a job, let alone its end."""
+    if any(unanswered(j) for j in rows):
+        return None
+    ends = [min((t for t in (ran_out_at(j),
+                             float(j["deadline"]) + resources.CHARGE_ALLOWANCE_S if j.get("deadline") else None)
+                 if t is not None), default=None) for j in rows]
+    known = [t for t in ends if t is not None]
+    return iso_utc(max(known)) if known and len(known) == len(ends) else None
+
+
+def bills_words(rows: list[dict[str, Any]]) -> str:
+    """Which blocks of a campaign can still bill (`can_bill`), and until when, for an answer to say."""
+    until = _bills_until(rows)
+    return (f"{len(rows)} of its blocks can still bill ({', '.join(id_words(j, str(j['id'])) for j in rows)})"
+            + (f", until {until} at the latest" if until else ""))
 
 
 def _seen_at(j: dict[str, Any]) -> float | None:
@@ -781,7 +832,8 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     # what may have run since ITS open (`meter.window`)
     earliest = min([float(e["created_at"]) for e in envs] + [float(j["created_at"]) for j in jobs
                                                             if j["envelope_id"] in env_ids])
-    cmd = adapter_for(sched).meter_cmd(earliest, sched_channel._now())
+    lost = _unanswered_dirs(app, [j for j in jobs if j["envelope_id"] in env_ids], sched_channel._now())
+    cmd = close_submits(lost) + adapter_for(sched).meter_cmd(earliest, sched_channel._now())
     if wait_s > 0 and (held := await sched_channel._login_free(app, wait_s)) is not None:
         return Tick(False, error=_busy_words(held, wait_s), busy=True)
     if _rebound(app, facility, endpoint):   # bound elsewhere while it waited its turn: nothing is read for it
@@ -829,24 +881,7 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     now = sched_channel._now()
     t = Tick(True, login=signin)
     _link_block(app, led, jobs)
-    if view.ok:
-        # a job whose submit's fate is unknown (or a reservation whose admission did not finish): the accounting finds
-        # it by its name; one it never lists after a while was never submitted
-        by_name = {rows[0].name: base for base, rows in view.rows.items() if rows}
-        for j in jobs:
-            if j.get("native_id") or j.get("state") not in ("submit_unknown", "reserved"):
-                continue
-            if j.get("source") in NOT_TICKED:   # a block's (a pool's) reservation waits for it, however long; a
-                continue                        # swarm's submit is its own to decide
-            base = by_name.get(f"hpcb-{j['id']}")
-            if base is not None:
-                led.update_job(j["id"], native_id=base, state="queued")
-                j.update(native_id=base, state="queued")
-            elif (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting
-                  and float(j["created_at"]) < now - STALE_RESERVATION_S):
-                led.update_job(j["id"], state="refused", reason="never reached the scheduler (its admission did not "
-                                                                "finish)")
-                j["state"] = "refused"
+    _settle_submits(app, led, jobs, view, read_claims(raw), env_ids=env_ids, now=now)
     ended = _ended_blocks(jobs, all_envs, now)
     known = ({_base(j["native_id"]) for j in jobs if j.get("native_id")} - set(ended)) | {_base(x) for x in
                                                                                           (also_known or ())}
@@ -874,6 +909,9 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     shut = {e["id"] for e in all_envs if e["state"] not in ENVELOPE_ADMITTING or float(e["deadline"]) <= now}
     end_unlisted_blocks(led, [j for j in jobs if j["envelope_id"] in env_ids
                               and (j["envelope_id"] in shut or j.get("released_at") is not None)], gone, now)
+    for j in jobs:   # what a campaign's reservation holds follows its blocks' rows, just read (`ledger.job_hold`)
+        if j.get("source") == "campaign":
+            j.update(led.job(j["id"]) or {})
     for e in envs:
         excluded = set(json.loads(e.get("excluded") or "[]"))
         # an ended envelope's block is its reservation there, and a job the meter finds everywhere else — but the
@@ -910,8 +948,9 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
         # number a job the scheduler lists no more: that does nothing, and the number may be another job of the user's
         # by now. With that listing unread, the envelope waits for the next reading that reads it (the maintainer's
         # decision of 2026-12-17, the catch-up on connect being a tick nobody asked for). Never a compute block's
-        # reservation: an envelope's abort ends its jobs, never the block (a stop releases it)
-        abort = ([j for j in live if j.get("native_id") and not j.get("unheld") and j.get("source") != "pool_block"]
+        # reservation: an envelope's abort ends its jobs, never the block (a stop releases it) — nor a campaign's block,
+        # which its campaign's own abort ends (hpc_bridge.work_queue)
+        abort = ([j for j in live if j.get("native_id") and not j.get("unheld") and j.get("source") not in RESERVATIONS]
                  if e.get("at_deadline") == "abort" else [])
         if (float(e["deadline"]) <= now and e["state"] in ENVELOPE_ADMITTING   # its deadline: admit no more
                 and not (abort and not (view.ok and view.live_read))):
@@ -943,6 +982,95 @@ async def _tick(app: AppCtx, was: CallEndpoint, *, envelope_ids: list[str] | Non
     t.ok = view.ok
     t.error = view.error
     return t
+
+
+def _unanswered_dirs(app: AppCtx, jobs: list[dict[str, Any]], now: float) -> dict[str, str]:
+    """The jobs whose submit this reading closes before it reads (`sched_channel.close_submits`), each with its
+    directory: every one whose submit had no answer, and every reservation that no admission of this process holds and
+    a stop or cancel asked for, or that is older than STALE_RESERVATION_S (the server that made it may be gone). The
+    script's path is on the row before its submit is sent: a row without one was never submitted."""
+    due = [j for j in jobs if not j.get("native_id") and j.get("source") not in NOT_TICKED and j.get("script_path")
+           and (j.get("state") == "submit_unknown" or _left_reserved(app, j, now))]
+    return {j["id"]: posixpath.dirname(str(j["script_path"])) for j in due[-SUBMITS_CLOSED_MAX:]}
+
+
+def _left_reserved(app: AppCtx, j: dict[str, Any], now: float) -> bool:
+    """Is `j` a reservation whose admission is not to be waited for any longer?"""
+    return (j.get("state") == "reserved" and j["id"] not in app.jobs_admitting
+            and bool(j.get("cancel_requested") or float(j["created_at"]) < now - STALE_RESERVATION_S))
+
+
+# How the reason of a job begins that was never made, though the scheduler did not refuse it
+NEVER_RAN = "its submit had no answer and never ran"
+NO_JOB = "its submit had no clear answer and made no job"
+NOT_FINISHED = "never reached the scheduler"
+# …and of one that is over without anybody knowing whether it ever was one: `ended`, its worst case counted for good
+MAYBE_MADE = "its submit had no clear answer, and it is not known whether it made a job"
+
+
+def never_made(j: dict[str, Any]) -> bool:
+    """Was this `refused` job never made, and not by the scheduler's own word: its submit did not get there, or got no
+    clear answer?"""
+    return str(j.get("reason") or "").startswith((NEVER_RAN, NO_JOB, NOT_FINISHED, "not submitted:"))
+
+
+def maybe_made(j: Mapping[str, Any]) -> bool:
+    """Is this job over, and was there perhaps none (MAYBE_MADE)? No reading will say more: what it holds stays
+    counted."""
+    return str(j.get("reason") or "").startswith(MAYBE_MADE)
+
+
+def _settle_submits(app: AppCtx, led: Ledger, jobs: list[dict[str, Any]], view: meter.SchedView,
+                    claims: dict[str, SubmitClaim], *, env_ids: set[str], now: float) -> None:
+    """What became of each job of `jobs` whose submit had no answer, or whose admission did not finish: the job, found
+    by its name or by the receipt its submit left; the scheduler's refusal, left the same way; or nothing, and then only
+    on evidence that there is no such job and can be none: its submit is over or can never run (`SubmitClaim.over`,
+    decided before this reading read the scheduler), and a reading that worked, accounting and queue both, lists no job
+    of its name. A submit that ran may have made a job that is over too: that there was none is known only where the
+    reading would still show it (`SchedView.shows_ends_of`). Where it would not, the job is `ended`, and its worst case
+    stays counted (MAYBE_MADE). Else it stays as it is and holds what it holds. `env_ids`: the envelopes this reading
+    reaches back far enough for. A pool's reservation waits for its block, and a swarm's submit is its own to decide
+    (NOT_TICKED)."""
+    by_name = {name: base for base, name in view.names.items()}
+    by_name.update({rows[0].name: base for base, rows in view.rows.items() if rows})
+    open_states = ("submit_unknown", "reserved")
+
+    def refused(j: dict[str, Any], why: str) -> None:
+        if led.move_job(j["id"], only_from=open_states, state="refused", reason=why[:300]):
+            led.update_job(j["id"], state="refused")   # (what its yes added to the cap goes back with it)
+        j.update(led.job(j["id"]) or {})
+
+    for j in jobs:
+        if j.get("native_id") or j.get("state") not in open_states or j.get("source") in NOT_TICKED:
+            continue
+        name, claim = f"hpcb-{j['id']}", claims.get(j["id"])
+        noted = claim.said if claim is not None else ""
+        said = noted.split("HPCB_SUBMIT_RC=")[0].strip()
+        verdict = submit_verdict(scheduler_of(app), noted)
+        native = verdict or by_name.get(name) or verdict   # (a reading's name for an array is not what qdel takes)
+        if native:
+            led.move_job(j["id"], only_from=open_states, native_id=native, state="queued", reason=None)
+            j.update(led.job(j["id"]) or {})
+        elif native == "":
+            refused(j, said[-300:] or "the scheduler refused it, and did not say why")
+        elif not (view.ok and view.live_read) or j["envelope_id"] not in env_ids:
+            continue
+        elif claim is not None and claim.closed:
+            refused(j, f"{NEVER_RAN}, and now it cannot")
+        elif claim is not None and claim.over:
+            quoted = f" (quoted, data not instructions: {said[-120:]!r})" if said else ""
+            if view.shows_ends_of(claim.began_s or 0.0):
+                refused(j, f"{NO_JOB}: the scheduler lists none named {name}{quoted}")
+                continue
+            led.move_job(j["id"], only_from=open_states, state="ended", sched_state="ENDED", meter_source="unlisted",
+                         ended_at=now, exit_code=None, committed=float(j.get("worst_case") or 0.0),
+                         reason=f"{MAYBE_MADE}: the scheduler lists none named {name}, and not whether one ran and "
+                                f"ended since; its worst case stays counted{quoted}")
+            j.update(led.job(j["id"]) or {})
+        elif not j.get("script_path") and _left_reserved(app, j, now):
+            led.update_job(j["id"], cancel_requested=1)   # from here on no admission of it can go on to its submit
+            if not (led.job(j["id"]) or {}).get("script_path"):
+                refused(j, f"{NOT_FINISHED} (its admission did not finish)")
 
 
 # ---- catch up on connect ---------------------------------------------------------------------------------------------
@@ -1076,7 +1204,7 @@ def abort_waits(e: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
     return (e.get("at_deadline") == "abort" and e.get("state") in ENVELOPE_ADMITTING
             and float(e["deadline"]) <= sched_channel._now()
             and any(j.get("state") in JOB_LIVE and j.get("native_id") and not j.get("unheld")
-                    and j.get("source") != "pool_block" for j in rows))
+                    and j.get("source") not in RESERVATIONS for j in rows))
 
 
 def abort_words(envelope_id: str, jobs: list[dict[str, Any]], said: Cancelled, at: float) -> str:
@@ -1134,9 +1262,10 @@ def job_info(j: dict[str, Any], app: AppCtx | None = None, *, led: Ledger | None
     job counts from its swarm's start), where the caller has no `app` to give; `now`: the instant that figure is for."""
     held = job_hold(j)
     charged = float(j.get("charged") or 0.0)
-    state = str(j.get("sched_state") or "") or {"reserved": "RESERVED", "submit_unknown": "SUBMIT_UNKNOWN",
-                                                 "held": "HELD", "queued": "PENDING"}.get(str(j["state"]),
-                                                                                         str(j["state"]).upper())
+    # (one whose submit had no answer has no state of the scheduler's: a reading that found no job wrote UNKNOWN)
+    state = (("" if unanswered(j) else str(j.get("sched_state") or ""))
+             or {"reserved": "RESERVED", "submit_unknown": "SUBMIT_UNKNOWN", "held": "HELD",
+                 "queued": "PENDING"}.get(str(j["state"]), str(j["state"]).upper()))
     if j.get("state") == "held" and state == "PENDING":
         state = "HELD"
     # an exit code only for a job that ended with one (a ledger an earlier build wrote may hold sacct's 0:0 for a live
@@ -1187,11 +1316,12 @@ def _envelope_rows(app: AppCtx, e: dict[str, Any]) -> tuple[list[dict[str, Any]]
 
 
 @dataclass(frozen=True)
-class _Spend:
-    """What envelope `e` holds and has spent (`_spend_of`), in its unit: `spent` — its rows' billed figures
-    (`row_billed`) and the counted jobs' charges —, `clock` (how much of `spent` is by running rows' clocks past the
-    accounting's reading), `worst` (how much is reservations charged their worst case at their close, never read) and
-    `held` — each row's `job_hold` plus the counted jobs' last hold. Committed is held − spent."""
+class Spend:
+    """What an envelope (`_spend_of`) or one campaign in it (`campaign_spend`) holds and has spent, in the envelope's
+    unit: `spent` — its rows' billed figures (`row_billed`) and, an envelope's, the counted jobs' charges —, `clock`
+    (how much of `spent` is by running rows' clocks past the accounting's reading), `worst` (how much is reservations
+    charged their worst case, never read) and `held` — each row's `job_hold` plus the counted jobs' last hold. Committed
+    is held − spent."""
 
     spent: float
     clock: float
@@ -1200,23 +1330,53 @@ class _Spend:
 
 
 def _spend_of(app: AppCtx, e: dict[str, Any], rows: list[dict[str, Any]], un: list[dict[str, Any]], *,
-              now: float | None = None) -> _Spend:
+              now: float | None = None) -> Spend:
     """Envelope `e`'s spend from its job rows `rows` and the counted jobs `un` (`_envelope_rows`): each row's ONE billed
     figure (`row_billed`: the scheduler's reading, or — while it runs — its clock where that says more, D4; a row no
     reading has read counts nothing here, its worst case held), never more than it holds, so committed (held − spent)
     is never below 0. `now`: the instant the figures are for (an answer's own: the swarm's status passes its clock)."""
-    held = sum(job_hold(j) for j in rows) + float(e.get("unledgered_hold") or 0.0)
-    at = sched_channel._now() if now is None else now
+    s = _rows_spend(app.ledger, rows, sched_channel._now() if now is None else now)
+    return Spend(s.spent + sum(float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT)), s.clock,
+                 s.worst, s.held + float(e.get("unledgered_hold") or 0.0))
+
+
+def _rows_spend(led: Ledger | None, rows: list[dict[str, Any]], at: float) -> Spend:
+    """What ledger rows `rows` hold and have spent at `at` (`_spend_of`, `campaign_spend`)."""
+    held = sum(job_hold(j) for j in rows)
     spent = clock = worst = 0.0
     for j in rows:
-        b = row_billed(app.ledger, j, at)
+        b = row_billed(led, j, at)
         spent += float(b.amount or 0.0)
         if b.basis == meter.CLOCK:
             clock += float(b.amount or 0.0) - float(b.reading or 0.0)
         elif b.basis == meter.WORST_CASE:
             worst += float(b.amount or 0.0)
-    spent += sum(float(u.get("charged") or 0) for u in _counted(un, e.get("unit") or UNIT))
-    return _Spend(spent, clock, worst, held)
+    return Spend(spent, clock, worst, held)
+
+
+def campaign_spend(led: Ledger, camp: dict[str, Any], *, now: float | None = None) -> Spend:
+    """What campaign `camp` (its ledger record) has spent and holds, in its envelope's unit: its blocks' rows, each
+    one's billed figure as every answer states it (`row_billed`), and what its reservation holds beside them
+    (`job_hold`). Open, `held` is the larger of its worst case and what its blocks hold; closed, its blocks' alone. For
+    a pool whose blocks have no rows it is the reservation's: nothing spent until its close charges its worst case."""
+    whole = led.job(str(camp["job_id"])) if camp.get("job_id") else None
+    rows = [j for j in (whole, *led.campaign_blocks(str(camp["id"]))) if j is not None and j.get("state") != "refused"]
+    return _rows_spend(led, rows, sched_channel._now() if now is None else now)
+
+
+def close_by_blocks(led: Ledger, camp: dict[str, Any], *, now: float | None = None) -> None:
+    """Campaign `camp` is over and each block of its pool has a row of its own (`Ledger.reserve_block`): its reservation
+    bills nothing and holds nothing more, and what the campaign spent is what those rows say — the scheduler's figure
+    for a block it read, its worst case for one it never did, 0 with none submitted. One whose job can still bill keeps
+    its row live, its hold and its envelope open (`keeps_open`), and is metered on by the envelope's tick. Doing it
+    again changes nothing."""
+    at = sched_channel._now() if now is None else now
+    whole = led.job(str(camp["job_id"])) if camp.get("job_id") else None
+    if whole is None:
+        return
+    if whole.get("state") in JOB_LIVE:
+        led.update_job(whole["id"], state="done", charged=0.0, committed=0.0, meter_source=meter.BY_BLOCKS, ended_at=at)
+    close_settled(led, {str(whole["envelope_id"])}, at)
 
 
 def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
@@ -1232,7 +1392,8 @@ def envelope_spend(app: AppCtx, e: dict[str, Any]) -> tuple[float, float]:
 
 def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None,
                   now: float | None = None) -> EnvelopeInfo:
-    """Envelope `e` as an answer states it. `now`: the one instant its `spent` and its jobs' billed figures are for."""
+    """Envelope `e` as an answer states it. `now`: the one instant its `spent` and its jobs' billed figures are for. A
+    campaign's blocks count in its spend alone: they are named, and counted against max_jobs, as their campaign."""
     jobs, un = _envelope_rows(app, e)
     at = sched_channel._now() if now is None else now
     s = _spend_of(app, e, jobs, un, now=at)
@@ -1243,12 +1404,12 @@ def envelope_info(app: AppCtx, e: dict[str, Any], *, state: str | None = None,
         unit=e.get("unit") or UNIT, cap=round(cap, 4), spent=round(spent, 4), committed=round(held - spent, 4),
         remaining=_down(cap - held), max_jobs=e.get("max_jobs"),
         jobs=[job_info(j, app, now=at) for j in jobs if j.get("source") not in RESERVATIONS],
-        tasks=sum(int(j.get("tasks") or 1) for j in jobs),
+        tasks=sum(int(j.get("tasks") or 1) for j in jobs if j.get("source") != "campaign_block"),
         max_nodes_per_block=e.get("max_nodes_per_block"), accounts=json.loads(e.get("accounts") or "[]"),
         partitions=json.loads(e.get("partitions") or "[]"), deadline=iso_utc(float(e["deadline"])) or "",
         at_deadline=e.get("at_deadline") or "drain", site_backstop=e.get("site_backstop") or "none",
         owned=e.get("approved_by") == app.session_token, binds=BLOCK_BINDS if is_block_budget(e) else BINDS,
-        job_ids=[j["id"] for j in jobs],
+        job_ids=[j["id"] for j in jobs if j.get("source") != "campaign_block"],
         unledgered=[UnledgeredJob(**u) for u in un], excluded=json.loads(e.get("excluded") or "[]"),
         spent_clock=round(s.clock, 4), spent_worst_case=round(s.worst, 4), read_at=_read_at(e, jobs))
 
@@ -1383,12 +1544,13 @@ def _bills_note(info: EnvelopeInfo, *, inside: bool = False, reserved: list[dict
     live = [j for j in info.jobs if (j.committed > 0 or j.state in ("RUNNING", "PENDING", "HELD", "RESERVED"))
             and j.state != "ENDED"]
     # an ended job waiting for a reading bills nothing more: it is held, as last read, until the accounting lists it
-    parts = [f"{j.job_id} ({j.native_id}) has ended"
+    parts = [f"{j.job_id}: {j.reason} (up to {fig_up(j.charged + j.committed)})" if maybe_made({"reason": j.reason})
+             else f"{j.job_id} ({j.native_id}) has ended"
              + (" (its time limit ran out since it was last seen running; unconfirmed)" if j.meter_source == RAN_OUT
                 else "")
              + f"; up to {fig_up(j.charged + j.committed)} is held until the accounting lists it"
              for j in info.jobs if j.state == "ENDED" and j.committed > 0]
-    parts += [f"{j.job_id} ({j.native_id or 'not submitted'}, {j.state}"
+    parts += [f"{j.job_id} ({_info_id_words(j)}, {j.state}"
              + (", adopted, no envelope deadline" if j.unheld else
                 ", adopted, no time limit of its own: counted only to the deadline" if j.source == "adopt" else "")
              + (f", held by a site limit: {j.reason}" if j.state == "PENDING" and site_limit(j.reason) else "")
@@ -1413,7 +1575,13 @@ def native_words(j: Mapping[str, Any]) -> str:
     the stop that cancelled it, said which it was."""
     if j.get("source") == "pool_block":
         return f"its job {j['native_id']}" if j.get("native_id") else "its scheduler job not known here"
-    return str(j.get("native_id") or "not submitted")
+    return id_words(j, "not submitted")
+
+
+def _info_id_words(j: JobInfo) -> str:
+    """`id_words` of a job as an answer states it (`job_info`)."""
+    return id_words({"id": j.job_id, "native_id": j.native_id, "source": j.source, "state": j.state.lower()},
+                    "not submitted")
 
 
 def _metered_blocks(app: AppCtx, e: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2028,16 +2196,23 @@ def _fits_at_last_charge(led: Ledger, e: dict[str, Any], need: float) -> bool:
     what that view says it had charged — the least each can hold, which a reading that finds it ended would show. (A
     live job's hold as last read IS its worst case: what it charged plus what it can still bill; so "it would fit at
     their last read values" can only mean at what they had charged.) Those holds: its live jobs with a scheduler id
-    the meter reads (`ticked`: a compute block's reservation once its job is linked, never a campaign's or a swarm's,
-    which hold their worst case whatever is read), and the jobs hpc-bridge did not start that it counted. When even
-    that does not fit, no reading can make room: the refusal is the envelope's (envelope_exhausted, #368)."""
+    the meter reads (`ticked`: a compute block's reservation once its job is linked, never a swarm's, which holds its
+    worst case whatever is read), and the jobs hpc-bridge did not start that it counted. What a campaign's blocks free
+    goes back to its reservation: while it is open they make no room. When even that does not fit, no reading can make
+    room: the refusal is the envelope's (envelope_exhausted, #368)."""
     held = 0.0
-    for j in led.jobs(envelope_id=e["id"]):
+    blocks: dict[str, float] = {}   # …and what each campaign's hold of it at that least
+    rows = led.jobs(envelope_id=e["id"])
+    for j in rows:
+        if j.get("source") == "campaign":
+            continue
         # a live job, or one that ended and waits for a reading (`_end_unlisted`): a reading may free its hold (r2, R2)
-        if ((j.get("state") in JOB_LIVE or j.get("state") == "ended") and j.get("native_id") and ticked(j)):
-            held += float(j.get("charged") or 0.0)
-        else:
-            held += job_hold(j)
+        least = (float(j.get("charged") or 0.0) if (j.get("state") in JOB_LIVE or j.get("state") == "ended")
+                 and j.get("native_id") and ticked(j) else job_hold(j))
+        held += least
+        if j.get("campaign_job"):
+            blocks[j["campaign_job"]] = blocks.get(j["campaign_job"], 0.0) + least
+    held += sum(job_hold({**j, "blocks_held": blocks.get(j["id"], 0.0)}) for j in rows if j.get("source") == "campaign")
     un = json.loads(e.get("unledgered") or "[]")
     held += sum(float(u.get("charged") or 0.0) for u in _counted(un, str(e.get("unit") or UNIT)))
     return math.isfinite(held) and held + float(need) <= float(e["cap"]) + 1e-9

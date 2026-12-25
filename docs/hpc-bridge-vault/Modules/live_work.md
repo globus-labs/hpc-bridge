@@ -5,10 +5,10 @@
 
 ## What it does
 
-- **`KINDS`** maps a row's `source` to the kind of work it is, by the stop's answer that ends it: `submit_job` and `adopt` → `jobs`, `campaign` → `campaigns`, `swarm` → `swarms`, `pool_block` → `blocks`. A source the table does not know counts as a job: asked about, never passed over. A test holds every `JobInfo.source` to it.
-- **`read(app)`** → `LiveWork(jobs, campaigns, swarms, blocks)`, from the ledger, for any session and any facility. A campaign and a swarm are given by their own record, which also says what of theirs could still start. No ledger means no work, and none is made to look ([[ledger_session]] `ledger_if_any`). A ledger that is there but cannot be read raises `LedgerError`, whatever SQLite called it, and its subclass `LedgerBusy` while another process holds it: a stop never takes either for "nothing", and says which it was ([[stopping]] `_ledger_unread`).
+- **`KINDS`** maps a row's `source` to the kind of work it is, by the stop's answer that ends it: `submit_job` and `adopt` → `jobs`, `campaign` → `campaigns`, `swarm` → `swarms`, `pool_block` → `blocks`, and `campaign_block` (a block of a campaign's pool with a row of its own) → `campaigns`. A source the table does not know counts as a job: asked about, never passed over. A test holds every `JobInfo.source` to it.
+- **`read(app)`** → `LiveWork(jobs, campaigns, swarms, blocks, campaign_blocks)`, from the ledger, for any session and any facility. A campaign and a swarm are given by their own record, which also says what of theirs could still start; a closed campaign is still given while a block's row of it is live. No ledger means no work, and none is made to look ([[ledger_session]] `ledger_if_any`). A ledger that is there but cannot be read raises `LedgerError`, whatever SQLite called it, and its subclass `LedgerBusy` while another process holds it: a stop never takes either for "nothing", and says which it was ([[stopping]] `_ledger_unread`).
 - **`seen(app)`** is the same for an answer that names work beside its own ([[elsewhere]]): a ledger that cannot be read only leaves it out.
-- **`campaigns_on(eid)`, `swarms_on(eid)`** narrow it to one endpoint.
+- **`campaigns_on(eid)`, `swarms_on(eid)`** narrow it to one endpoint. A campaign tied to none ([[pool_backend]] `tied_to_endpoint`) is on no endpoint: **`untied_at(facility)`** gives those, by the facility they run at, and **`blocks_of(campaign)`** the live rows of its blocks. Such a row is in `campaign_blocks` alone, never in `jobs`: a block is named under its campaign.
 
 ## What of the batches holds the compute block
 

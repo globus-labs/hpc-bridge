@@ -92,6 +92,12 @@ def test_only_a_pool_whose_sends_go_out_later_waits_for_them():
     assert PoolBackend.SEND_GRACE_S == 0.0 and ParslPool.SEND_GRACE_S == MepPool.SEND_GRACE_S == 60.0
 
 
+def test_the_pools_a_user_endpoint_starts_end_with_the_endpoint_and_have_no_rows():
+    """What a backend that says nothing is, too: its campaign is its endpoint's alone, charged its worst case."""
+    for kind in (PoolBackend, ParslPool, MepPool):
+        assert (kind.tied_to_endpoint, kind.meters_blocks) == (True, False), kind
+
+
 def test_what_an_end_did_is_the_pool_s_to_say():
     """RATCHET. The queue asks the pool what its end did (`ended_words`) and what frees a row of unknown fate: it names
     no user endpoint, signal, pid file or log itself, since a pool of another kind has none."""

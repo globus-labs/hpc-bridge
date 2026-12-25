@@ -1,0 +1,47 @@
+# node_job.py
+
+> [!abstract] Role
+> One scheduler job that runs the node program ([[counterpart]]): its script, its submit, hearing that it started, and the calls on it. For a caller that has a ledger row, a holder's name, a size and a mailbox; it knows neither the campaign pool nor the session driver. The lines of the script below the scheduler directives are here too, and [[swarm_sched]] writes a swarm's job with them.
+
+## How it works
+
+- **What it is given** (`NodeJob`): the row `job_id`, reserved in the ledger by the caller; `holder`, whose it is (the program's `--swarm`, repeated in its events and its `status`); a [[sched_jobs]] `Spec` (size, queue, account, walltime); the mailbox; when it ends at the latest; and how it runs: `idle_s`, `lead_only`, `whole_node`, `results_in_scratch`, `setup`. What could not go into a script is refused (ValueError) as it is made.
+- **What must be there first**: the program, its credential and the mailbox — [[stewards]] `make_ready`.
+- **The script** (`script`): the directives of any Jobs-mode job of that size ([[sched_jobs]] `job_header`), then `body`: the job's hosts in order, `job.env` (its scheduler variables for the commands on every node), one node program per other host (`launch_line`), and the lead's in the foreground — when it exits, the job ends.
+  - **Its lease is its walltime** (`--dead-man-s`). Nothing renews it: a job whose server is gone finishes what it runs and writes its results. Idleness (`idle_s`), the deadline and the walltime end it.
+  - **`whole_node`** (`is_whole`): what the caller says, else what the directives ask for (`--exclusive`, `place=excl`). A partition may give whole nodes to a job that asks for less, and no directive says so.
+  - **`idle_s` in a job of several nodes needs `lead_only`** (`check_idle`): the lead sees its own node's commands only.
+  - **`setup`** (the facility's `block_setup`, [[facility-base]]): shell text the job's own shell runs first, with `eval`, so commands inherit what it exports, `export -f` functions too. What fails in it or does not parse is said in the job's log, and the job goes on; an `exit` in it ends the job, as it ends an endpoint's block. A PYTHONHOME or PYTHONPATH it sets is for the commands: the program's interpreter runs with `-E`. An `LD_LIBRARY_PATH` reaches both. The other nodes of a job that are reached over ssh do not have it. With no `setup` the script has no line for one, so a swarm's is unchanged.
+- **The submit** (`submit`): [[sched_jobs]] `submit_reserved`, the path a Jobs-mode job takes, and its answer (`JobSubmit`):
+
+| `fate` | What happened | The row |
+|---|---|---|
+| `submitted` | the scheduler gave a job id (`native`) | `queued`, with its id at once |
+| `refused` | the scheduler said no, in its words (`why`) | `refused`: it holds nothing |
+| `unknown` | no receipt, or an error that leaves it open whether there is a job | `submit_unknown`: it keeps its reservation and is never sent again. The next reading finds the job by its name `hpcb-<job id>`, or proves that there is none, and then the row is `refused`; where the scheduler's history is too short to prove it, the row is `ended` at its worst case ([[sched_channel]] "A job's submit") |
+| `not_sent` | nothing reached the scheduler (`cause`: the login channel busy or silent, the endpoint changed, a stop came first, the script refused) | `refused`: it holds nothing |
+
+- **Hearing that it started**, two ways:
+  - `hear`: the events waiting in the mailbox. Each `started` of this job goes to `keep`, which must have it in the ledger when it returns: a read takes the event off the exchange.
+  - `look`: the job's directory, over the login shape, when the exchange is silent — `counterparts/node0.json` (the same words; with `ended` once the job gave its allocation back for want of work), or a node's `refused.<host>.0.json` ([[node_install]] `refusal`).
+- **The calls** (`run`, `poll`, `status`, `end`): the program's actions with typed answers.
+  - A `run` nobody answered is asked again once with the same `request`: a node that has it answers the ticket it gave. The caller may ask it again later the same way.
+  - `Declined` is the program's own no: nothing was started. The one exception is `maybe_ran`: the first ask was lost and the job is now stopping.
+- **A command's whole output** (`output`): what the answer carries, else the file the `run` had it written to, checked ([[node_install]] `read_result`).
+- **A long command** (`stage`): over `INLINE_BYTES` (256 KiB as the exchange carries it, JSON in JSON in JSON; its server takes 1 MiB) it is first written to `<job directory>/commands/<name>.sh` (named for its content) by a function task on the login node, and the node sources that file, so its session's shell is kept.
+
+> [!warning] Rules a change must keep
+> - **`NoAnswer` proves nothing**: the job may run, and so may the command. Only `Declined`, `Refused`, an `Answer` and the scheduler are verdicts.
+> - **`MailboxGone` is the exchange's own word** that the program closed its mailbox (its commands were stopped first). Whether the job ended is the scheduler's to say.
+> - **A submit is sent once.** An `unknown` one is looked for, never repeated.
+> - **`body` is a swarm's job too.** A new flag is said only where the job is not as every swarm's, so a swarm's script stays what it was.
+> - It never imports [[swarm_sched]].
+
+## What it doesn't do
+- Reserve, price or close a ledger row, or size a job: the caller and [[governance]] do.
+- Write who started to the ledger: `hear` hands each start to its caller, who does.
+- Cancel at the scheduler: [[sched_channel]] `_scancel`.
+- Start the mailbox's listener again: `exchange_of(app).reconnect(now)` ([[exchange]]) is for a caller whose agents are all silent.
+
+## See also
+[[counterpart]] · [[swarm_sched]] · [[sched_jobs]] · [[node_install]] · [[stewards]] · [[exchange]] · [[governance]]

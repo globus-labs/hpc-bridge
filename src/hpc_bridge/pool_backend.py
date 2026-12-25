@@ -8,7 +8,8 @@ one no answer came for, and how the slice ends. There are two sizes of backend:
 - `RowBackend`: runs rows on a slice somebody else opened and ends. The session's own compute block is one
   (`hpc_bridge.session_block`): `stop_endpoint` ends it, never the queue.
 - `PoolBackend`: a `RowBackend` that also plans, opens, reads and ends a pool of blocks of its own, for a campaign:
-  `hpc_bridge.parsl_pool` (an endpoint hpc-bridge stood up over SSH) and `hpc_bridge.mep_pool` (a facility's).
+  `hpc_bridge.parsl_pool` (an endpoint hpc-bridge stood up over SSH), `hpc_bridge.counterpart_pool` (scheduler jobs of
+  hpc-bridge's own) and `hpc_bridge.mep_pool` (a facility's).
 
 How it works:
 
@@ -173,8 +174,9 @@ class Answer:
 
 @dataclass
 class Recovered:
-    """What `recover` found of tasks this process holds no handle for. `answers`: by key. `strays`: answers of tasks the
-    record names nowhere, each with the service's id for it; its rows are the ones its `key` or its reports name.
+    """What `recover` found of tasks this process holds no handle for. `answers`: by key, of those it was asked for and
+    of those it can tell were never sent. `strays`: answers of tasks the record names nowhere, each with the service's
+    id for it; its rows are the ones its `key` or its reports name.
     `failed`: failures of such tasks, which name no row. `pending`: one of them has not answered, so absence proves
     nothing yet. `complete`: every task the service could know of was accounted for, so a row still without one was
     never sent as far as the record can tell. `read_all`: the service answered everything it was asked; after a read
@@ -322,7 +324,7 @@ class Listing:
     """What of the pool can still bill, as the slice reads it. `ok`: it was read. `jobs`: its blocks still listed.
     `quiet`: nothing is left that could start another block (never True where nothing here can tell); `unproven`: why
     not, where its jobs are gone. `busy`: what of it is still there beside its jobs (what starts them).
-    `said`: why it was not read."""
+    `said`: why it was not read. `answers`: what was read on the way of chunks still out, by their keys."""
 
     ok: bool
     jobs: list[str] = field(default_factory=list)
@@ -330,6 +332,7 @@ class Listing:
     unproven: str = ""
     busy: str = ""
     said: str = ""
+    answers: dict[str, Answer] = field(default_factory=dict)
 
 
 # ---- the protocols ---------------------------------------------------------------------------------------------------
@@ -454,6 +457,15 @@ class PoolBackend(RowBackend, Protocol):
     # how long after the last send a task may still be on its way to the slice, and start a block there again: an abort
     # is `down` only past it. 0: a task is there once `send` returned
     SEND_GRACE_S: ClassVar[float] = 0.0
+    # whether its blocks end when the endpoint it was opened on is torn down. False: they are jobs of their own. Its
+    # campaign is then of its facility, not of that endpoint (any endpoint there with a login channel reads and ends
+    # them), and a teardown asks whether to end them or let them finish. Recorded with the campaign as it opens
+    # (`Ledger.add_campaign`'s `untied`)
+    tied_to_endpoint: ClassVar[bool] = True
+    # whether each of its blocks is a ledger row the meter reads (`Ledger.reserve_block`): what the campaign spent is
+    # then the sum of its blocks' (`governance.campaign_spend`), and its close leaves a block still up to its own row
+    # (`governance.close_by_blocks`). False: a campaign is charged its whole worst case when it closes
+    meters_blocks: ClassVar[bool] = False
 
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         """Whether a pool can run here at all (the endpoint's template was read and carries a pool's keys)."""
@@ -478,6 +490,11 @@ class PoolBackend(RowBackend, Protocol):
     async def end(self, app: AppCtx, rec: Record) -> Ended:
         """End the pool's blocks and whatever would start more, its own only."""
         ...
+
+    async def withdraw(self, app: AppCtx, rec: Record) -> None:
+        """The endpoint goes, and the campaign is kept, paused: cancel its blocks that have not started, since nothing
+        would run on them. What cannot be cancelled stays on the record. Nothing, for a pool whose blocks end with its
+        endpoint."""
 
     async def listing(self, app: AppCtx, rec: Record) -> Listing:
         """What of the pool can still bill: the evidence a `down` needs."""
