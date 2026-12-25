@@ -7,7 +7,7 @@
 
 hpc-bridge submits each block itself (`sbatch`, `qsub`) through the login shape and talks to it over the Academy exchange. So a block has a row of its own in the [[ledger]] (`source='campaign_block'`, its job named `hpcb-<job id>`), its charge is the scheduler's own figure, and `scancel` or `qdel` of that job ends it. A campaign of this kind is tied to no endpoint (`own_jobs`): it goes on when the endpoint is torn down, and ends at its own abort or deadline. The plan is [[pool_terms]] `pool_plan`.
 
-On PBS a block's slice asks to share its node where the queue's default place is exclusive (`resources.slice_place`), or it would hold, and could bill, the whole node. A facility entry's `select_options` go on its chunk. `takes_pools` refuses where there is no login channel, or no consent to the exchange (`no_consent`).
+On PBS a block's slice asks to share its node where the queue's default place is exclusive (`resources.slice_place`), or it would hold, and could bill, the whole node. A facility entry's `select_options` go on its chunk. `takes_pools` refuses where there is no login channel, no consent to the exchange (`no_consent`), or the registry says the compute nodes cannot reach it (`node_exchange: none`, `unreachable`).
 
 ## How it works
 
