@@ -6,7 +6,6 @@ from hpc_bridge.binding import _default_local_facility
 from hpc_bridge.context import AppCtx
 from hpc_bridge.core import Core
 from hpc_bridge.facility_manager import FacilityContext
-from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
 from hpc_bridge.runner import CanaryResult
 from hpc_bridge.warmth import _shape_runtime
@@ -109,64 +108,17 @@ def _skew(monkeypatch):
     return skew
 
 
-def _queued_app(monkeypatch, *, pbs=False, fresh=False):
+def _queued_app():
     """An SSH endpoint whose confirmed block never came up: its check (canary) timed out, so it is still queued on the
-    compute user endpoint — task "check-1" (the fake runner's). `fresh`: the endpoint's template gives each block
-    request its own user endpoint (this plugin's), so a stop waits for that check to be given up."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app(pbs)
-    app.facility.fresh_ueps = fresh
+    compute user endpoint — task "check-1" (the fake runner's)."""
+    app = _ssh_app()
     runner = _FakeRunner("fake-eid", _Res(0, "", ""), canary_result=CanaryResult(ok=False, error="timeout"))
     app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
     return app, runner
 
 
-def _settle_clock(monkeypatch, skew):
-    """The stop's settle loop sleeps on this: advance the fake clock instead of waiting."""
-
-    async def sleep(s):
-        skew[0] += s
-
-    monkeypatch.setattr("hpc_bridge.stopping._sleep", sleep, raising=False)
-
-
 async def _none():
     return None
-
-
-def _restarted_app(monkeypatch, eid, client):
-    """A server just restarted onto endpoint `eid` (no runner of its own yet): its login runner's client is `client`."""
-    from hpc_bridge.context import ShapeRuntime
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
-    app = _ssh_app()
-    app.state = EndpointState(endpoint_id=eid)
-    login = _FakeRunner(eid, _Res(0, "", ""))
-    login.task_client = lambda: client
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"}, runner=login)
-    return app
-
-
-def _stub_scheduler(tmp_path, **cmds):
-    """A PATH whose scheduler commands are stand-ins: each name maps to (stdout, exit code); `date` answers `+%s` with
-    1000000 and `-d '<qstat time>' +%s` like GNU date (macOS's cannot). Returns an env for `bash -c`."""
-    import os
-    import sys
-
-    d = tmp_path / "bin"
-    d.mkdir(parents=True, exist_ok=True)
-    for name, (out, rc) in cmds.items():
-        (d / name).write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({out!r})\n"
-                              f"open({str(tmp_path / 'calls')!r}, 'a').write({name!r} + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
-                              f"sys.exit({rc})\n")
-    (d / "date").write_text(f"#!{sys.executable}\nimport sys, datetime\na = sys.argv[1:]\n"
-                            "if '-d' in a:\n"
-                            "    t = datetime.datetime.strptime(a[a.index('-d') + 1], '%a %b %d %H:%M:%S %Y')\n"
-                            "    print(int(t.replace(tzinfo=datetime.timezone.utc).timestamp()))\n"
-                            "else:\n    print(1000000)\n")
-    for f in d.iterdir():
-        f.chmod(0o755)
-    return {**os.environ, "PATH": f"{d}:/usr/bin:/bin", "USER": "u", "HOME": str(tmp_path)}
 
 
 def _bash(cmd, env):

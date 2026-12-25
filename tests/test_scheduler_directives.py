@@ -167,7 +167,6 @@ async def test_a_long_refused_line_keeps_its_remedy_in_the_connect(monkeypatch):
 
 def _connect_app(monkeypatch):
     """An SSH (PBS) facility of the user's own, to connect to: its login shape warms, and no block is asked for."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     f = _PbsFacility()
     f.workers = 1
     app = AppCtx(facility=f, profile=Profile())

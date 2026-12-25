@@ -483,7 +483,7 @@ async def test_a_connect_to_another_facility_keeps_one_with_a_check_queued(monke
     from hpc_bridge.facility.base import EndpointHandle
     from tests.fakes import FakeCatalog, fake_entry
 
-    app, _runner = _queued_app(monkeypatch)
+    app, _runner = _queued_app()
     assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
     first = app.on(app.here)
 

@@ -258,8 +258,7 @@ _TIME_LIMIT = ("sbatch: error: Batch job submission failed: Requested time limit
 TOO_LONG = _task_failure(f"{_SLURM}; recode=1, stdout=, stderr={_TIME_LIMIT}\n")
 
 
-async def test_a_walltime_the_scheduler_refuses_is_named_in_the_rejection_and_its_re_ask(monkeypatch):
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
+async def test_a_walltime_the_scheduler_refuses_is_named_in_the_rejection_and_its_re_ask():
     app = _ssh_app()
     _refusing(app, TOO_LONG)
     res = await _ensure_endpoint_up(app, partition="debug", walltime="48:00:00", confirm_spend=True)
@@ -276,10 +275,9 @@ async def test_a_walltime_the_scheduler_refuses_is_named_in_the_rejection_and_it
     assert "The partition, account or walltime has changed since." in shorter.notice
 
 
-async def test_back_on_a_rejected_walltime_spelled_otherwise_the_re_ask_says_it_repeats_the_refusal(monkeypatch):
+async def test_back_on_a_rejected_walltime_spelled_otherwise_the_re_ask_says_it_repeats_the_refusal():
     """Review of #319, round 2: whether the scheduler would refuse the same request again is a question of length, not
     spelling — a details= default "1:00:00", REJECTED, then 02:00:00 and back as 01:00:00, had said "changed since"."""
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_BACKOFF_S", "0")
     app = _ssh_app()
     _refusing(app, TOO_LONG)
     server._shape_runtime(app, "compute").user_endpoint_config["walltime"] = "1:00:00"   # a details= default's text
