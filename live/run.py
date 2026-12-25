@@ -5,10 +5,11 @@
     python -m live.run --apply <root>/results/<sweep>.json [--push]     # publish a sweep's kept results later
 
 1. The plan, from `live/facilities.yaml` (public) and `live/facilities.local.yaml` (yours, gitignored).
-2. The Globus login, checked once (every worker shares it: live/workers.py); the `facility-status` worktree made
-   ready (a git problem stops here, before any connect); then the sign-in round, on your own open SSH sign-ins
-   (shared: live/signin.py): each MFA facility's connection not yet open is listed with the line to run in your own
-   terminal, and the runner waits for you. One still closed is `skipped`.
+2. The Globus login, checked once (every worker shares it: live/workers.py), and with it the Academy exchange's
+   consent, where the stewards are on or a personal route's runs block is in the plan (`globus_state`); the
+   `facility-status` worktree made ready (a git problem stops here, before any connect); then the sign-in round, on
+   your own open SSH sign-ins (shared: live/signin.py): each MFA facility's connection not yet open is listed with the
+   line to run in your own terminal, and the runner waits for you. One still closed is `skipped`.
 3. One clock reading (UTC): the sweep's id and every result's date.
 4. Each facility in a worker process of its own (live/workers.py), at most `--jobs` at once (default 4), its routes
    one after another. Each route: `connects` through hpc-bridge's own functions (live/connects.py), ending in a
@@ -191,17 +192,18 @@ def _consent_state(flow: Any) -> tuple[str, str | None]:
     return asyncio.run(login_gate.consent_state(flow))
 
 
-def globus_state(*, login_flow: Any = None, consent_flow: Any = None) -> GlobusState:
+def globus_state(*, node_blocks: bool = False, login_flow: Any = None, consent_flow: Any = None) -> GlobusState:
     """What this sweep needs of Globus, each checked CURRENT by a real refresh, never only "a token is stored" (the
-    maintainer's decision, 2026-12-17): `login`, hpc-bridge's own, which every route needs; and with stewards on
-    `consent`, the Academy exchange's — optional in hpc-bridge and asked apart from its login (`LoginFlow(exchange=
-    True)`; vault Planned/Stewards.md §8, B), but without one that works no steward is placed (`no_exchange_consent`),
-    so a sweep with stewards on would hear none. Each: works | missing | expired | other_identity | unchecked, with why.
-    A sweep runs only when every one `works` (`not_current`)."""
+    maintainer's decision, 2026-12-17): `login`, hpc-bridge's own, which every route needs; and `consent`, the Academy
+    exchange's, asked apart from it (`LoginFlow(exchange=True)`), for either of two reasons. `node_blocks`: the plan
+    has a personal route's runs block (`personal_blocks`), whose commands go to its node over the exchange, stewards
+    or not, so hpc-bridge submits none without it. Stewards on: none is placed without it (`no_exchange_consent`), so
+    the sweep would hear none. Each: works | missing | expired | other_identity | unchecked, with why. A sweep runs
+    only when every one `works` (`not_current`)."""
     from hpc_bridge.login import LoginFlow
 
     out: GlobusState = {"login": _login_state(login_flow or LoginFlow())}
-    if stewards_on():
+    if node_blocks or stewards_on():
         out["consent"] = _consent_state(consent_flow or LoginFlow(exchange=True))
     return out
 
@@ -252,7 +254,9 @@ class Progress:
 
 def _ask(f: Facility, r: Route, mine: LocalFacility, entries: dict[str, Any]) -> tuple[runs.Ask | None, str | None]:
     """The runs block the maintainer approved for this route (the local file's account and runs block; the partition
-    and the walltime's default from the registry route's defaults), or why there is none (a public kind)."""
+    and the walltime's default from the registry route's defaults), or why there is none (a public kind). A personal
+    route's block takes its commands over the Academy exchange, so where the registry says the facility's compute nodes
+    cannot reach it (`node_exchange: none`) there is none: it would bill until it is given up, and never answer."""
     account, cfg = mine.accounts.get(r.name), mine.runs.get(r.name)
     if not account:
         return None, public.NO_ACCOUNT
@@ -261,6 +265,8 @@ def _ask(f: Facility, r: Route, mine: LocalFacility, entries: dict[str, Any]) ->
     partition, send_walltime, mep = cfg.partition, True, None
     if f.registry is not None:
         route = entries[f.registry].route(r.name)
+        if r.name == "personal" and route.compute.node_exchange == "none":
+            return None, public.NODE_UNREACHED
         partition = cfg.partition or route.defaults.partition
         send_walltime = runs._secs(cfg.walltime) != runs._secs(route.defaults.walltime)
         mep = route.compute_mep_uuid if r.name == "facility" else None
@@ -310,15 +316,24 @@ def build_plan(facilities: Sequence[Facility], local: Local, *, level: str,
     return plan
 
 
+def personal_blocks(plan: Sequence[Planned]) -> bool:
+    """Whether a runs block of this plan is on a route reached by SSH. hpc-bridge runs that block as a job of its own
+    (counterpart_driver.NodeBlock), whose commands go to its node over the Academy exchange."""
+    return any(p.level == "runs" and not p.skip and p.target.kind != "facility" for p in plan)
+
+
 _SKIP_WORDS = {public.NO_HOST: "no ssh_host for it in live/facilities.local.yaml",
                public.NO_ACCOUNT: "no account for this route in live/facilities.local.yaml",
-               public.NOT_CONFIGURED: "no runs block for this route in live/facilities.local.yaml"}
+               public.NOT_CONFIGURED: "no runs block for this route in live/facilities.local.yaml",
+               public.NODE_UNREACHED: "the registry says its compute nodes cannot reach the Academy exchange, over "
+                                      "which a personal route's block takes its commands"}
 
 
 def describe(p: Planned, *, stewards: bool = False, watch: bool = False) -> str:
-    """One plan line. A runs block with `stewards` on (the product's default) says what its steward should do and what
-    the stewards do to its bill (`steward_checks.bill_words`: nothing but the block memory, at the same rate); `watch`
-    (`--stewards`) adds the SSH route's tiny job."""
+    """One plan line. An SSH route's runs block says whose job it is and how its commands reach it. A runs block with
+    `stewards` on (the product's default) says what its steward should do (an SSH route's: its own node program) and
+    what the stewards do to its bill (`steward_checks.bill_words`: nothing but the block memory, at the same rate);
+    `watch` (`--stewards`) adds the SSH route's tiny job."""
     head = f"  {p.facility.id:<11} {p.route.name:<9} {p.level:<9}"
     if p.skip == public.PAUSED:
         return f"{head} skipped: paused: {p.facility.paused}"
@@ -329,9 +344,11 @@ def describe(p: Planned, *, stewards: bool = False, watch: bool = False) -> str:
         part = a.partition or "the probe's default partition"
         line = (f"{head} {part}, {runs.size_words(a.cfg)}, {a.cfg.walltime}, account {runs.mask(a.account)}, cap "
                 f"{a.cfg.cap}: one small billed block, `{runs.COMMAND}`, released, its cost reconciled")
+        ssh = p.target.kind != "facility"
+        if ssh:
+            line += " (the block is a job of hpc-bridge's own, its commands over the Academy exchange)"
         if not stewards:
             return line
-        ssh = p.target.kind != "facility"
         pad = " " * 34
         if watch and ssh:
             j = a.cfg.the_job()
@@ -595,20 +612,23 @@ _GLOBUS_STATES = {"missing": "not stored", "expired": "not current (Globus refus
 def consent_line(root: Path, state: GlobusState) -> str:
     """What `globus_state` found, in one line: every part current, or each one that is not, why, and the one command
     the maintainer runs in their own terminal (a browser opens Globus's consent page), which asks again only what is
-    not current. The consent is optional in hpc-bridge (vault Planned/Stewards.md §8, B) but what lets a sweep's
-    stewards be heard. The runner never runs the command itself."""
+    not current: the same command whether the consent is needed for the stewards or for a personal route's runs block.
+    The runner never runs the command itself."""
     bad = not_current(state)
     if not bad:
-        both = "consent" in state
-        return ("Globus: hpc-bridge's login" + (" and the Academy exchange's consent are" if both else " is")
-                + " current (each refreshed just now)" + (", so the stewards can be heard." if both else "."))
+        if "consent" not in state:
+            return "Globus: hpc-bridge's login is current (each refreshed just now)."
+        return ("Globus: hpc-bridge's login and the Academy exchange's consent are current (each refreshed just now), "
+                "so " + ("the stewards can be heard and " if stewards_on() else "")
+                + "a personal route's runs block can take its commands.")
     py = shlex.quote(sys.executable)
     cmd = (f"cd {shlex.quote(str(CHECKOUT))} && PYTHONPATH=src:. {py} -m live.run --globus-login "
            f"--root {shlex.quote(str(root))}")
     said = "; ".join(f"{_GLOBUS_PARTS.get(k, k)}: {_GLOBUS_STATES.get(state[k][0], state[k][0])}"
                      + (f" ({state[k][1]})" if state[k][1] else "") for k in bad)
-    consent = (" The consent is optional in hpc-bridge and asked apart from its login, but without one that works no "
-               "steward is placed, so none is heard (in a session, authenticate(stewards=True) asks it)."
+    consent = (" The consent is asked apart from the login. Without one that works a personal route's runs block "
+               "cannot start (its commands go to its node over the exchange), and no steward is placed, so none is "
+               "heard."
                if "consent" in bad else "")
     return (f"Globus: {said}. A sweep runs only once each is current.{consent} Consent once, in your own terminal "
             f"(it asks again only what is not current): " + cmd)
@@ -616,16 +636,16 @@ def consent_line(root: Path, state: GlobusState) -> str:
 
 def globus_sign_in(*, stewards: bool, ask: Callable[[str], str] = input, out: Callable[[str], None] = print,
                    wait_s: float = 600.0, flow: Any = None, consent: Any = None) -> int:
-    """`--globus-login`: hpc-bridge's own Globus login (login.LoginFlow), then, with stewards on, the Academy exchange's
-    consent — a second login of its own (`LoginFlow(exchange=True)`: optional in hpc-bridge, vault Planned/Stewards.md
-    §8, B, but what lets this sweep's stewards be heard) — each asked again only when it is not current, checked as
-    `globus_state` checks it (a real refresh), run in the maintainer's own terminal: a browser opens Globus's consent
-    page (or, with no browser, a link and a code to paste). Nothing else runs. The runner never calls it on its own."""
+    """`--globus-login`: hpc-bridge's own Globus login (login.LoginFlow), then, unless `--no-stewards` is given with it,
+    the Academy exchange's consent — a second login of its own (`LoginFlow(exchange=True)`), which a personal route's
+    runs block needs and the stewards need — each asked again only when it is not current, checked as `globus_state`
+    checks it (a real refresh), run in the maintainer's own terminal: a browser opens Globus's consent page (or, with no
+    browser, a link and a code to paste). Nothing else runs. The runner never calls it on its own."""
     from hpc_bridge.login import LoginFlow, forget_exchange_consent, required_scopes
 
     steps = [(flow or LoginFlow(), "hpc-bridge's own login", required_scopes(), _login_state)]
     if stewards:
-        steps.append((consent or LoginFlow(exchange=True), "the Academy exchange's consent (stewards on)",
+        steps.append((consent or LoginFlow(exchange=True), "the Academy exchange's consent",
                       required_scopes(exchange=True), _consent_state))
     asked = False
     for f, what, scopes, check in steps:
@@ -652,7 +672,11 @@ def globus_sign_in(*, stewards: bool, ask: Callable[[str], str] = input, out: Ca
             err = getattr(f, "error", None)
             out(f"The sign-in did not complete ({state}{': ' + str(err) if err else ''}). Nothing changed for {what}.")
             return EXIT_REFUSED
-    if not asked:
+    if not stewards:   # no plan is read here: which routes the sweep will run is not known
+        out(f"hpc-bridge's own login is current{'' if asked else ': nothing to do'}. With --no-stewards the Academy "
+            "exchange's consent was not asked, and a personal route's runs block needs it: give --globus-login without "
+            "--no-stewards for it.")
+    elif not asked:
         out("Your Globus login and consents are current, everything this sweep needs: nothing to do.")
     else:
         out("Signed in: your Globus login and consents hold everything this sweep needs.")
@@ -701,7 +725,8 @@ def write_log(root: Path, sweep_id: str, done: Sequence[tuple[Planned, Outcome]]
     for p, o in done:
         _write_private(d / f"{p.facility.id}-{p.route.name}-{p.level}.json", json.dumps(scrubber.obj(
             {"result": o.result, "reason": o.reason, "step": o.step, "evidence": o.evidence, "detail": o.detail,
-             "spend": o.spend, "raw": o.raw, "notes": o.notes, "warnings": o.warnings, "stewards": o.stewards}),
+             "spend": o.spend, "raw": o.raw, "notes": o.notes, "warnings": o.warnings, "stewards": o.stewards,
+             "node": o.node}),
             indent=2, default=str))
     if lines:
         text = "\n\n".join(f"== {fid} ==\n" + "\n".join(said) for fid, said in lines.items())
@@ -984,12 +1009,13 @@ def _parser() -> argparse.ArgumentParser:
                          "as hpc-bridge ships them")
     ap.add_argument("--no-stewards", action="store_true",
                     help="hpc-bridge's stewards OFF (HPC_BRIDGE_STEWARDS=0, node telemetry with them), as the runner "
-                         "ran before 0.1.36: no block carries a steward and the Academy exchange's consent is not "
-                         "needed. Default: the product's (on)")
+                         "ran before 0.1.36: no facility route's block and no job carries a steward. A personal "
+                         "route's runs block still needs the Academy exchange's consent: its commands go to its node "
+                         "over the exchange. Default: the product's (on)")
     ap.add_argument("--globus-login", action="store_true",
-                    help="sign in to Globus through hpc-bridge's own login, in your own terminal, and with stewards "
-                         "on (the default) give the Academy exchange's consent, optional in hpc-bridge but what lets "
-                         "the stewards be heard; each only when not stored; nothing else runs")
+                    help="sign in to Globus through hpc-bridge's own login, in your own terminal, and give the Academy "
+                         "exchange's consent, which a personal route's runs block and the stewards need (not asked "
+                         "with --no-stewards); each only when not current; nothing else runs")
     ap.add_argument("--manifest", type=Path, default=manifest.MANIFEST, help=argparse.SUPPRESS)
     ap.add_argument("--local", type=Path, default=manifest.LOCAL, help=argparse.SUPPRESS)
     return ap
@@ -1091,7 +1117,8 @@ def main(argv: list[str] | None = None, *, ask: Callable[[str], str] = input,
               f"leave a route out (--only). {'Nothing would run.' if a.dry_run else 'Nothing was run.'}")
         if not a.dry_run:
             return EXIT_REFUSED
-    gstate = globus_state()   # each part checked current by a real refresh, once: the sweep below refuses on it
+    # each part checked current by a real refresh, once: the sweep below refuses on it
+    gstate = globus_state(node_blocks=personal_blocks(plan))
     if a.dry_run or not not_current(gstate):   # a sweep that cannot run says so once, below
         print(consent_line(root, gstate))
     if a.dry_run:
@@ -1119,9 +1146,10 @@ def _locked_sweep(a: argparse.Namespace, root: Path, plan: list[Planned], facili
                   local: Local, entries: dict[str, Any], hosts: dict[str, list[str]], cd: str,
                   ledger: runs.Ledger | None, lock: int, *, ask: Callable[[str], str],
                   clock: Callable[[], dt.datetime], globus: GlobusState) -> int:
-    """The sweep itself, under the runner's dir's lock (`main`): the Globus login and, with stewards on, the exchange's
-    consent, each current (`globus`, main's one `globus_state`: every worker shares them), the branch's worktree, the
-    sign-in round, the one clock reading, the facilities' workers (live/workers.py), then the results, written once."""
+    """The sweep itself, under the runner's dir's lock (`main`): the Globus login and, where the sweep needs it, the
+    exchange's consent, each current (`globus`, main's one `globus_state`: every worker shares them), the branch's
+    worktree, the sign-in round, the one clock reading, the facilities' workers (live/workers.py), then the results,
+    written once."""
     if not_current(globus):   # the one command, in the maintainer's own terminal
         print(consent_line(root, globus) + " Nothing was run.")
         return EXIT_REFUSED

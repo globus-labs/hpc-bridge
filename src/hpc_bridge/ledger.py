@@ -1812,18 +1812,19 @@ class Ledger:
                      owner_ns: str | None = None, owner_machine: str | None = None, nodes: int | None = None,
                      row: str | None = None, now: float | None = None) -> None:
         """A billed block request, recorded when spend is confirmed for it — before its check is sent: the endpoint,
-        the block request (`hpcb_block`, else the config's hash), how to reach the endpoint again (the facility id and
-        the catalog entry it was bound from), its terms and the server that asked. The same request asked again (a
-        later server reusing the block, a facility endpoint's same config) takes the record over: its job and when it
+        the block request (a node job's own row, else the config's hash), how to reach the endpoint again (the facility
+        id and the catalog entry it was bound from), its terms and the server that asked. The same request asked again
+        (a later server reusing the block, a facility endpoint's same config) takes the record over: its job and when it
         came up stay while the record is OPEN (the block a later server takes over is that block); a record that had
         ended is a new block's — its job and age go (review round 1: a facility endpoint's `cfg:` record re-opened with
-        the ended block's job and its age, and was closed as past its walltime before the new block answered). The
-        owner and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a
-        new confirmation's check is the user's yes for whatever that request starts now (review round 2: a
-        config-keyed row kept a stale mark, and a later server called the legitimate block that came up held).
-        `nodes`: how many nodes the block asks for (its config's nodes_per_block): what it bills an hour while held, in
-        node-hours (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
-        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block of the endpoint's."""
+        the ended block's job and its age, and was closed as past its walltime before the new block answered). The owner
+        and terms are the new confirmation's, and it is open again. A held mark (`held`, #212) goes either way: a new
+        confirmation's check is the user's yes for whatever that request starts now (review round 2: a config-keyed row
+        kept a stale mark, and a later server called the legitimate block that came up held). `nodes`: how many nodes
+        the block asks for (its config's nodes_per_block): what it bills an hour while held, in node-hours
+        (hpc_bridge.telemetry's page); None, not known. `row`: the job row of a block that is a node job
+        (hpc_bridge.counterpart_driver), by which a later server finds its job; None for a block behind Globus
+        Compute."""
         at = time.time() if now is None else now
         with self._tx() as c:
             c.execute(

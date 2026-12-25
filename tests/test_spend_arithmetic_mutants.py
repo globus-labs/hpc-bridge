@@ -179,10 +179,11 @@ def test_memory_a_partition_weighs_itself_is_not_billed_again_as_cores():
     (0.3, "#SBATCH --mem=308M"),         # 307.2 MB asked: never less
     (1 / 1024, "#SBATCH --mem=1M"),      # the least a block may ask, as it is
 ])
-def test_a_fractional_memory_goes_on_the_wire_rounded_up_to_the_megabyte(memory_gb, line):
-    uec = {"partition": "shared", resources.CORES: 2, resources.MEM: memory_gb}
-    size = resources.effective(uec, SHARED, channel="ssh")
-    assert resources.slurm_wire(uec, size)["scheduler_options"] == line
+def test_a_fractional_memory_is_asked_for_rounded_up_to_the_megabyte(memory_gb, line):
+    from tests.test_resource_templates import _asks, _slurm
+
+    asked = _asks(_slurm(partitions=(SHARED,)), **{resources.CORES: 2, resources.MEM: memory_gb})
+    assert [ln for ln in asked if "--mem" in ln] == [line]
 
 
 # ---- the block's terms --------------------------------------------------------------------------------------------------

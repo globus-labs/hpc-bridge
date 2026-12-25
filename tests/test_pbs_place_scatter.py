@@ -5,7 +5,7 @@
    partition="debug-scaling")` wrote `select=10:ncpus=32` with `place=excl` alone and ran on 5 hosts, each listed twice,
    while the meter charged 10 × walltime. A whole-node PBS request now asks `place=scatter:excl` — each chunk on its
    own host, no other job there — on every path that writes one: a job (arrays too), a swarm, a block of hpc-bridge's
-   own template on an SSH route. Nodes asked are then nodes held, and the node-hour terms
+   own on an SSH route. Nodes asked are then nodes held, and the node-hour terms
    stay right. The catalog's cores stay the physical count. A slice asks what it asked before (a follow-up of its
    own).
 2. A transient "no answer" from the login channel while job.sh is written is `busy` (the same call later, no new yes,
@@ -96,24 +96,17 @@ async def test_a_pbs_slice_job_and_block_ask_what_they_asked_before(polaris):
     """Out of this fix (the coordinator's ruling, 2026-12-15): a slice's placement changes how shared nodes are used
     and billed, and needs a live check of its own (vault `Planned/Resource requests.md`). A job's slice asks no place,
     one or several, on a queue whose default place is exclusive or not; a block's slice keeps its own rule (scatter for
-    several, `free:shared` where the default place is exclusive); a block whose size the queue decides asks none."""
-    from hpc_bridge import resources
+    several, `free:shared` where the default place is exclusive)."""
+    from tests.test_resource_templates import _asks, _pbs, _says
 
     for part, nodes in (("workq", 2), ("workq", 1), ("openq", 2), ("openq", 1)):
         out = await _confirmed(polaris.app, command="hostname", partition=part, nodes=nodes, cores=4,
                                envelope={"cap": 1000})
         heads = _pbs_heads(polaris.sched.job(out.job.native_id)["script"])
         assert f"#PBS -l select={nodes}:ncpus=4" in heads and not [h for h in heads if "place=" in h], heads
-    base = {"compute": True, "partition": "workq", "nodes_per_block": 2, "scheduler_options": "#PBS -l x=y"}
-    two = {**base, "cores_per_node": 4}
-    out = resources.pbs_wire(two, resources.effective(two, WORKQ, channel="ssh", scheduler="pbs"), WORKQ)
-    assert out["scheduler_options"] == "#PBS -l x=y\n#PBS -l place=scatter:shared", out          # as on main
-    one = {**two, "nodes_per_block": 1}
-    out = resources.pbs_wire(one, resources.effective(one, WORKQ, channel="ssh", scheduler="pbs"), WORKQ)
-    assert out["scheduler_options"] == "#PBS -l x=y\n#PBS -l place=free:shared", out             # as on main
-    plain = {**base, "partition": "anyq"}
-    out = resources.pbs_wire(plain, resources.effective(plain, None, channel="ssh", scheduler="pbs"), None)
-    assert out["scheduler_options"] == "#PBS -l x=y", out                                        # as on main
+    for nodes, place in ((2, "scatter:shared"), (1, "free:shared")):
+        block = _asks(_pbs(), nodes_per_block=nodes, cores_per_node=4)
+        assert _says(block, "-l place") == {f"-l place={place}"}, block
 
 
 def test_a_swarms_pbs_job_asks_one_whole_host_per_chunk(tmp_path):
@@ -142,51 +135,24 @@ def _polaris_personal():
     from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
 
     entry = asyncio.run(BundledCatalog().get("polaris")).route("personal")
-    fac = SlurmFacility(profile_from_catalog_entry(entry, user="u", account="MyProject"), cli=None)
-    fac.takes_resources = True
-    return fac
-
-
-def _rendered(fac, **request) -> dict:
-    """The block's provider as the endpoint's manager renders it (its sanitizer, then Jinja), from `dispatch_uec`."""
-    import jinja2
-    import yaml
-
-    from hpc_bridge.shapes import shape_config
-    from tests.test_resource_templates import _sanitize
-
-    tmpl, defaults = fac.config_template(Profile(mode="batch"))
-    wire = fac.dispatch_uec({**defaults, **shape_config("compute"), **request})
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    return yaml.safe_load(env.from_string(tmpl).render(**_sanitize(wire)))["engine"]["provider"]
+    return SlurmFacility(profile_from_catalog_entry(entry, user="u", account="MyProject"), cli=None)
 
 
 def test_an_ssh_multi_node_whole_node_block_asks_one_chunk_per_host_and_its_terms_count_its_nodes():
-    """hpc-bridge's own PBS template on an SSH route (Polaris's personal route): parsl writes `select=<nodes>:ncpus=
-    <cpus_per_node>` itself and has no placement setting, so the placement rides scheduler_options, after the
-    facility's own `filesystems=` line. BEFORE: no place at all — the queue's default placement could pack the chunks.
-    AFTER: `place=scatter:excl`; the terms' 10 node-hours an hour are the 10 hosts held."""
+    """hpc-bridge's own block on an SSH route (Polaris's personal route). BEFORE: no place at all — the queue's default
+    placement could pack the chunks. AFTER: `place=scatter:excl`, beside the facility's own `filesystems=` line; the
+    terms' 10 node-hours an hour are the 10 hosts held."""
     from hpc_bridge import resources
+    from tests.test_resource_templates import _asks, _says
 
     fac = _polaris_personal()
-    p = _rendered(fac, partition="debug-scaling", nodes_per_block=10)
-    assert (p["nodes_per_block"], p["cpus_per_node"]) == (10, 32), p                 # select=10:ncpus=32
-    assert p["scheduler_options"] == "#PBS -l filesystems=home\n#PBS -l place=scatter:excl", p
+    lines = _asks(fac, partition="debug-scaling", nodes_per_block=10)
+    assert _says(lines, "-l") == {"-l select=10:ncpus=32", "-l place=scatter:excl", "-l walltime=00:30:00",
+                                  "-l filesystems=home"}, lines
     size = fac.block_size({"compute": True, "partition": "debug-scaling", "nodes_per_block": 10})
     assert resources.rate_of(size, SCALING, "pbs")[:2] == (10.0, "node-hours")
-    one = _rendered(fac, partition="debug")
-    assert one["scheduler_options"] == "#PBS -l filesystems=home\n#PBS -l place=scatter:excl", one   # one host, alone
-
-
-def test_parsl_writes_the_scattered_select_into_the_submit_script(tmp_path, monkeypatch):
-    """Through parsl itself where it is importable (the locked version): its script carries the select, then the
-    placement among the template's lines."""
-    from tests.test_resource_templates import _parsl_script
-
-    _cmd, script, launcher = _parsl_script(_polaris_personal(), tmp_path, monkeypatch, partition="debug-scaling",
-                                           nodes_per_block=10)
-    assert "#PBS -l select=10:ncpus=32" in script and "#PBS -l place=scatter:excl" in script, script
-    assert launcher == "SimpleLauncher"
+    one = _asks(fac, partition="debug")
+    assert _says(one, "-l select", "-l place") == {"-l select=1:ncpus=32", "-l place=scatter:excl"}, one   # one host, alone
 
 
 # ---- 2. a write the login channel did not answer is `busy`; one that failed is a refusal ------------------------------
@@ -437,18 +403,22 @@ async def test_no_login_is_one_refusal_at_the_ask_the_yes_and_a_later_job(polari
 
 @pytest.mark.parametrize("which", ["no login", "expired"])
 async def test_no_login_refuses_open_campaign_too(tmp_path, monkeypatch, which):
-    from tests.test_campaign_phase3a import _open, _opened, _world
+    from tests.support.node_pool import quick
+    from tests.swarm_world import pbs_world
+    from tests.test_campaign_phase3a import _open, _opened
 
+    pool = {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 60, "partition": "capacity"}
     answer, words = _logins()[which]
-    w = _world(tmp_path)
+    w = pbs_world(tmp_path)
+    quick(monkeypatch, w.clock)   # the consent its node program needs is given: it is the Globus login that is gone
+    with monkeypatch.context() as gone:
+        _no_login_anywhere(gone, answer)
+        for confirm in (False, True):
+            out = await _open(w.app, pool, confirm_spend=confirm)
+            assert out.phase == "refused" and out.reason == "no_login" and words in (out.notice or ""), out
+    await _opened(w.app, pool)                  # an envelope open, read once
     _no_login_anywhere(monkeypatch, answer)
-    for confirm in (False, True):
-        out = await _open(w.app, confirm_spend=confirm)
-        assert out.phase == "refused" and out.reason == "no_login" and words in (out.notice or ""), out
-    monkeypatch.undo()
-    await _opened(w.app)                        # an envelope open, read once
-    _no_login_anywhere(monkeypatch, answer)
-    out = await _open(w.app)
+    out = await _open(w.app, pool)
     assert out.phase == "refused" and out.reason == "no_login" and words in (out.notice or ""), out
 
 

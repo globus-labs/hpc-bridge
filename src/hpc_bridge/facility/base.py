@@ -325,12 +325,6 @@ class UepContract(Protocol):
     @property
     def fresh_ueps(self) -> bool: ...
     @property
-    def logs_block_requests(self) -> bool: ...
-    @property
-    def compute_init_blocks(self) -> int | None: ...
-    @property
-    def takes_resources(self) -> bool | None: ...
-    @property
     def takes_pools(self) -> bool | None: ...
     @property
     def asks_block_memory(self) -> bool: ...
@@ -412,19 +406,6 @@ class _UepView:
     def fresh_ueps(self) -> bool:
         """Its template gives each block request its own compute user endpoint, which exits when idle."""
         return self._get("fresh_ueps", False) is True
-
-    @property
-    def logs_block_requests(self) -> bool:
-        """…and names each block request in that user endpoint's own log."""
-        return self._get("logs_block_requests", False) is True
-
-    @property
-    def compute_init_blocks(self) -> int | None:
-        return cast("int | None", self._get("compute_init_blocks"))
-
-    @property
-    def takes_resources(self) -> bool | None:
-        return cast("bool | None", self._get("takes_resources"))
 
     @property
     def takes_pools(self) -> bool | None:
@@ -557,8 +538,6 @@ class SshGateway(Protocol):
     @property
     def worker_init_note(self) -> str: ...
     @property
-    def select_note(self) -> str: ...
-    @property
     def login_exec(self) -> LoginExec | None: ...
     @property
     def bootstrap(self) -> Callable[[Profile], Awaitable[EndpointHandle]] | None: ...
@@ -682,11 +661,6 @@ class _SshView:
     @property
     def worker_init_note(self) -> str:
         note = self._get("worker_init_note", "")
-        return note if isinstance(note, str) else ""
-
-    @property
-    def select_note(self) -> str:
-        note = self._get("select_note", "")
         return note if isinstance(note, str) else ""
 
     @property

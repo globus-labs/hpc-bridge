@@ -30,7 +30,7 @@ from tests.test_scheduler_directives import (
     _uep_app,
     _uep_log,
 )
-from tests.test_scheduler_directives_r3 import _parsl_select_line, _rendered_provider
+from tests.test_scheduler_directives_r3 import _directives
 
 # --- 1. a Slurm pilot left by a reconnect is named in Slurm's words ----------------------------------------------------
 
@@ -167,10 +167,10 @@ def test_the_refusal_keeps_the_lines_other_resources(line, options, rest):
     msg = _refusal(line)
     assert f"write it as select_options={options!r}" in msg
     assert f"keep the line's other resources as {rest!r} in scheduler_options" in msg
-    # …and what it says is accepted, and renders the same chunk with the rest beside it
+    # …and what it says is accepted, and the job asks for the same chunk with the rest beside it
     d = FacilityDetails(**_PBS, scheduler_options=rest, select_options=options)
     assert binding._entry_from_details("mine", d).compute.scheduler_options == rest
-    assert _parsl_select_line(_rendered_provider(d)) == f"#PBS -l select=1:ncpus=1:{options}"
+    assert {rest, f"#PBS -l select=1:ncpus=1:{options}"} <= set(_directives(d))
 
 
 @pytest.mark.parametrize("line", ["#PBS -l select=1:ncpus=64:ngpus=4,walltime=01:00:00",
@@ -282,20 +282,6 @@ def test_a_squeue_without_the_suffix_is_still_read_by_words(tmp_path):
 
 
 # --- 7-9. nits ----------------------------------------------------------------------------------------------------------
-
-
-async def test_metadata_without_a_template_claims_nothing_about_select_options():
-    # review r4 #7: "configured before hpc-bridge wrote select_options" with no template read at all
-    from hpc_bridge.facility.remote import MachineProfile, SlurmFacility
-    from tests.test_env_setup import _Client
-
-    prof = MachineProfile(name="m", endpoint_name="hpc-bridge-m", env_setup="x", interface="ib0", partition="p",
-                          account="", worker_init="x", scheduler="pbs", select_options="ngpus=4")
-    for md in ({}, {"user_config_template": None}, {"user_config_template": "  "}):
-        client = _Client(md=md)
-        fac = SlurmFacility(prof, cli=None, client_factory=lambda c=client: c)
-        await fac.adopt_endpoint("eid-1")
-        assert fac.select_note == "", md
 
 
 @pytest.mark.parametrize("which", ["slurm", "mep"])
