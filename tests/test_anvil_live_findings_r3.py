@@ -12,11 +12,22 @@ from __future__ import annotations
 
 import dataclasses
 
-from hpc_bridge import pool_backend, server
-from hpc_bridge.resources import CORES
-from tests.test_batch_sizing import _canary, _measure, _report, _run, _sized_app, _yes
+import pytest
 
-_CANARY = _canary(_measure(cpus=65, cpu_ids=tuple(range(65)), workers=9, mem_limit_mb=40_000))
+from hpc_bridge import pool_backend, server
+from tests.support.node_block import (  # noqa: F401 - the fixture
+    asks,
+    came_up,
+    node_jobs,
+    on_node,
+    submitted,
+    yes,
+)
+from tests.test_batch_sizing import _measure, _report, _run, _sized_app, _yes
+from tests.test_counterpart_driver import _until, rows_quick  # noqa: F401 - the fixture
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
+
 _EIGHT = dict(n=10, cores=8, memory_gb=4, concurrency=8)        # 8 cores × 8 at once: a 65-CPU, 34 GB block
 
 
@@ -38,120 +49,124 @@ async def _rebind(app, *, account: str = "other-acct", eid: str = "fake-eid-b") 
 # R3-1 — a quote is for its terms: facility, endpoint, partition, account and size
 # =====================================================================================================================
 
-async def test_r3_1_a_quote_does_not_outlive_its_binding():
+async def test_r3_1_a_quote_does_not_outlive_its_binding(tmp_path):
     """Repro A: 65 CPUs quoted on facility A, nothing started; connect_facility re-binds to another facility (account
     other-acct, another endpoint); the same call with the yes started 65 CPUs / 34 GB on other-acct at once."""
-    app = _sized_app(_CANARY)
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     quoted = await _run(app, **_EIGHT)
-    assert quoted.phase == "needs_confirmation" and quoted.block.cores_per_node == 65 and app.built == [], quoted
+    assert quoted.phase == "needs_confirmation" and quoted.block.cores_per_node == 65 and submitted(w) == [], quoted
     await _rebind(app)
-    yes = await _run(app, confirm_spend=True, **_EIGHT)
-    assert app.built == [], f"a block started on terms no answer of this binding showed: {app.built}"
-    assert yes.phase == "needs_confirmation" and yes.block.derived_from, (yes.phase, yes.notice)
-    assert yes.block.account == "other-acct" and yes.block.cores_per_node == 65, yes.block
+    said = await _run(app, confirm_spend=True, **_EIGHT)
+    assert submitted(w) == [], f"a block started on terms no answer of this binding showed: {asks(w)}"
+    assert said.phase == "needs_confirmation" and said.block.derived_from, (said.phase, said.notice)
+    assert said.block.account == "other-acct" and said.block.cores_per_node == 65, said.block
     again = await _run(app, confirm_spend=True, **_EIGHT)                  # the yes to THESE terms
-    assert app.built and app.built[-1][CORES] == 65 and again.batch_id, (again.phase, again.notice)
+    assert len(submitted(w)) == 1 and again.batch_id, (again.phase, again.notice)
+    assert {"--account=other-acct", "--cpus-per-task=65"} <= set(asks(w)), asks(w)
 
 
-async def test_r3_1_a_quote_on_one_partition_starts_nothing_on_another():
+async def test_r3_1_a_quote_on_one_partition_starts_nothing_on_another(tmp_path):
     """Repro B: 65 CPUs quoted on `shared`; ensure_endpoint_up(partition="capped", cores=4) answered 4 cores on capped;
     the yes then started 65 CPUs on capped."""
-    app = _sized_app(_CANARY)
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     quoted = await _run(app, **_EIGHT)
     assert quoted.block.queue == "shared" and quoted.block.cores_per_node == 65, quoted.block
     small = await server._ensure_endpoint_up(app, "compute", partition="capped", cores=4)
     assert small.status == "needs_confirmation" and (small.block.queue, small.block.cores_per_node) == ("capped", 4)
-    yes = await _run(app, confirm_spend=True, **_EIGHT)
-    assert app.built == [], f"a block started on terms no answer showed: {app.built}"
-    assert yes.phase == "needs_confirmation" and (yes.block.queue, yes.block.cores_per_node) == ("capped", 65), (
-        yes.phase, yes.block)
+    said = await _run(app, confirm_spend=True, **_EIGHT)
+    assert submitted(w) == [], f"a block started on terms no answer showed: {asks(w)}"
+    assert said.phase == "needs_confirmation" and (said.block.queue, said.block.cores_per_node) == ("capped", 65), (
+        said.phase, said.block)
     await _run(app, confirm_spend=True, **_EIGHT)
-    assert app.built and (app.built[-1]["partition"], app.built[-1][CORES]) == ("capped", 65), app.built
+    assert len(submitted(w)) == 1 and {"--partition=capped", "--cpus-per-task=65"} <= set(asks(w)), asks(w)
 
 
-async def test_r3_1_a_quote_is_for_its_endpoint():
+async def test_r3_1_a_quote_is_for_its_endpoint(tmp_path):
     """An endpoint registered again (a repair's new id) is another endpoint: its block is quoted again."""
-    app = _sized_app(_CANARY)
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     await _run(app, **_EIGHT)
     app.state = dataclasses.replace(app.state, endpoint_id="fake-eid-repaired")
-    yes = await _run(app, confirm_spend=True, **_EIGHT)
-    assert app.built == [] and yes.phase == "needs_confirmation", (yes.phase, app.built)
+    said = await _run(app, confirm_spend=True, **_EIGHT)
+    assert submitted(w) == [] and said.phase == "needs_confirmation", (said.phase, said.notice)
 
 
-async def test_r3_1_a_quote_on_the_same_terms_still_starts_on_the_first_yes():
+async def test_r3_1_a_quote_on_the_same_terms_still_starts_on_the_first_yes(tmp_path):
     """A status call, or the same partition named again, changes no term: the quote stands — no extra round trip."""
-    app = _sized_app(_CANARY)
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     await _run(app, **_EIGHT)
     await server._ensure_endpoint_up(app, "compute")
     await server._ensure_endpoint_up(app, "compute", partition="shared")
-    yes = await _run(app, confirm_spend=True, **_EIGHT)
-    assert app.built and app.built[-1][CORES] == 65 and yes.batch_id, (yes.phase, yes.notice)
+    said = await _run(app, confirm_spend=True, **_EIGHT)
+    assert len(submitted(w)) == 1 and said.batch_id, (said.phase, said.notice)
+    assert "--cpus-per-task=65" in asks(w), asks(w)
 
 
-async def test_r3_1_a_resumed_batchs_quote_does_not_outlive_its_binding():
+async def test_r3_1_a_resumed_batchs_quote_does_not_outlive_its_binding(tmp_path):
     """The same gap on the resume path (`_resume`): a batch's re-derived block quoted, then a re-bind — its yes started
     the block on the new binding's terms, unquoted there."""
-    from tests.test_anvil_live_findings_r1 import _blocks, _restarted
+    from tests.test_anvil_live_findings_r1 import _restarted
 
-    app, bid = await _restarted(size_owed=False)
-    quoted = await server._run_batch(app, batch_id=bid)
-    assert quoted.phase == "needs_confirmation" and quoted.block.derived_from and _blocks(app) == [], quoted
-    await _rebind(app)
-    yes = await server._run_batch(app, batch_id=bid, confirm_spend=True)
-    assert _blocks(app) == [], f"a block started on terms no answer of this binding showed: {app.built}"
-    assert yes.phase == "needs_confirmation" and yes.block.account == "other-acct", (yes.phase, yes.notice)
+    w, bid = await _restarted(tmp_path, size_owed=False)                   # (its first block was one job)
+    quoted = await server._run_batch(w.app, batch_id=bid)
+    assert quoted.phase == "needs_confirmation" and quoted.block.derived_from and len(submitted(w)) == 1, quoted
+    await _rebind(w.app)
+    said = await server._run_batch(w.app, batch_id=bid, confirm_spend=True)
+    assert len(submitted(w)) == 1, f"a block started on terms no answer of this binding showed: {asks(w)}"
+    assert said.phase == "needs_confirmation" and said.block.account == "other-acct", (said.phase, said.notice)
 
 
 # =====================================================================================================================
 # R3-4 — after a stop: a new batch's yes starts its block and admits it — never a build, then a second question
 # =====================================================================================================================
 
-_NINE = _canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192))
 _TWO = dict(n=2, cores=2, memory_gb=1.5, concurrency=4)                 # 2 CPUs × 4 at once: a 9-CPU block
 
 
-async def _stopped(monkeypatch):
-    """A sized batch quoted, the yes, its rows settled; stop_endpoint: the block released, its config retired."""
-    from hpc_bridge import scheduler_ops, work_queue
-
-    async def released(_app, _eid, _run_login):   # the scheduler's cancel, over the login shape: it went through
-        return True, ""
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", released)
-    monkeypatch.setenv("HPC_BRIDGE_STOP_CHECK_WAIT_S", "0")   # the fake's checks never queue: no wait for them
-    app = _sized_app(_NINE)
+async def _stopped(tmp_path):
+    """A sized batch quoted, the yes, its rows done; stop_endpoint: the block's job cancelled, its config retired."""
+    w = on_node(_sized_app(), tmp_path)
+    app = w.app
     first = await _yes(app, **_TWO)
     assert first.batch_id, (first.phase, first.notice)
-    await work_queue.tick(app, first.batch_id)
+    assert (await came_up(w, await yes(w))).status == "up"
+    await _until(w, first.batch_id)
     h = pool_backend.uec_hash(app.shapes["compute"])
     st = await server._stop_endpoint(app)
-    assert "compute" not in app.shapes, (st.status, st.notice)
+    assert st.status == "down" and "compute" not in app.shapes, (st.status, st.notice)
     assert app.ledger.retired(app.state.endpoint_id, h), "the stop retired no config: the scenario is not set up"
-    return app, h
+    return w, h
 
 
-async def test_r3_4_after_a_stop_a_new_batchs_yes_starts_its_block_and_admits_it(monkeypatch):
+@pytest.mark.usefixtures("rows_quick")
+async def test_r3_4_after_a_stop_a_new_batchs_yes_starts_its_block_and_admits_it(tmp_path):
     """The yes counts for the config, as a resume's does and as ensure_endpoint_up's yes after a stop starts it: the
     config is taken back before anything is recorded, and the batch admits — no block built, then a second yes."""
-    app, h = await _stopped(monkeypatch)
-    built = len(app.built)
+    w, _h = await _stopped(tmp_path)
+    app = w.app
     again = await _run(app, confirm_spend=True, **_TWO)
-    assert again.phase != "needs_confirmation" or len(app.built) == built, (
+    assert again.phase != "needs_confirmation" or len(submitted(w)) == 1, (
         "a block was built, and then the batch asked for the yes again", again.notice)
-    assert again.batch_id and again.phase in ("admitting", "waiting") and (again.admitted or 0) > 0, (
-        again.phase, again.notice)
-    assert app.ledger.retired(app.state.endpoint_id, h) is None
+    assert again.batch_id and again.phase in ("admitting", "waiting"), (again.phase, again.notice)
+    assert app.ledger.retired(app.state.endpoint_id, pool_backend.uec_hash(app.shapes["compute"])) is None
+    assert (await came_up(w, await yes(w))).status == "up" and len(submitted(w)) == 2
+    done = await _until(w, again.batch_id)                             # its rows go out with no other yes
+    assert done.counts.done == 2, (done.counts, done.notice)
 
 
-async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_and_records_nothing(monkeypatch):
+@pytest.mark.usefixtures("rows_quick")
+async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_and_records_nothing(tmp_path):
     """A block a yes brought back after the stop, but a config the stop retired: with no yes on the call, nothing is
     recorded and the one question is asked; the yes then admits."""
-    from hpc_bridge import work_queue
-
-    app, _h = await _stopped(monkeypatch)
+    w, _h = await _stopped(tmp_path)
+    app = w.app
     up = await _run(app, confirm_spend=True, **_TWO)                    # the yes after the stop
     assert up.batch_id, (up.phase, up.notice)
-    await work_queue.tick(app, up.batch_id)
+    assert (await came_up(w, await yes(w))).status == "up"
+    await _until(w, up.batch_id)
     rt = app.shapes["compute"]
     app.ledger.retire(app.state.endpoint_id, pool_backend.uec_hash(rt), why="stop_endpoint released this block")
     rt.spend_confirmed = True                                          # … and the block confirmed once more since
@@ -160,8 +175,10 @@ async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_an
     assert asked.phase == "needs_confirmation" and asked.batch_id is None, (asked.phase, asked.notice)
     assert len(app.ledger.batches()) == n, "a batch was recorded, then paused to ask"
     assert "retired" in (asked.notice or "") and "confirm_spend=True" in (asked.notice or ""), asked.notice
-    yes = await _run(app, confirm_spend=True, **_TWO)
-    assert yes.batch_id and (yes.admitted or 0) > 0, (yes.phase, yes.notice)
+    said = await _run(app, confirm_spend=True, **_TWO)
+    assert said.batch_id, (said.phase, said.notice)
+    done = await _until(w, said.batch_id)
+    assert done.counts.done == 2 and len(submitted(w)) == 2, (done.counts, done.notice)
 
 
 # =====================================================================================================================

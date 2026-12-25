@@ -47,7 +47,7 @@ The surface these tests are written against (the stage-A checkpoint fixes it):
 The world: tests/support/facility_world.py's — a facility endpoint bound through the real connect path, its metadata
 the REAL Polaris template and schema (`tests/mep_fixtures/polaris-2026-11-30.json`, S3b's free read) or the fake
 `pbs_mep` profile's own files (strict schema); a campaign's chunk runs on a "block" that is this machine's bash with a PBS job's
-environment. And test_campaign_phase3a's SSH world for the SSH texts.
+environment.
 """
 from __future__ import annotations
 
@@ -619,15 +619,15 @@ async def test_the_ask_shows_the_template_keys_it_would_send(tmp_path, monkeypat
     assert {k: v for k, v in sent.items() if k != "hpcb_pool"} == shown, (sent, shown)
 
 
-async def test_the_ask_shows_the_keys_on_hpc_bridges_own_ssh_endpoint_too(tmp_path):
+async def test_the_ask_shows_the_job_each_block_is_on_a_personal_route(tmp_path):
     from tests.test_campaign_phase3a import _open as open3a
     from tests.test_campaign_phase3a import _world
 
-    w = _world(tmp_path)
-    ask = await open3a(w.app)
+    ask = await open3a(_world(tmp_path).app)
     shown = ask.user_endpoint_config or {}
-    assert ask.phase == "needs_confirmation" and shown.get("max_blocks") == 2 and shown.get("init_blocks") == 0, ask
-    assert "drain_period" in shown and "hpcb_block" not in shown, shown
+    assert ask.phase == "needs_confirmation" and shown.get("max_blocks") == 2, ask
+    assert (shown.get("partition"), shown.get("walltime"), shown.get("nodes")) == ("main", "01:00:00", 1), shown
+    assert "partition=main" in (ask.notice or "") and not [k for k in shown if k.startswith("hpcb_")], ask
 
 
 # ---- 4. a strict schema: the fake pbs_mep facility (Anvil's contract) ----------------------------------------------------
@@ -718,23 +718,6 @@ def test_an_old_endpoints_relaunched_block_may_bill_to_its_walltime():
     text = _check_pending_notice(app, [check], released=None, unknown=False, waited_s=0.0, fresh=False)
     assert "idles out (~10 min after its last task" in text, text
     _says_walltime_only(text)
-
-
-async def test_an_ssh_campaigns_terms_and_drain_name_the_user_endpoints_exit(tmp_path):
-    """Red on main: 3a's open and drain notices say a pool's blocks are "released after 120 s idle" / "idle-release
-    after 120 s" — a pool's user endpoint is hpc-bridge's own template's (20 heartbeats: about 11 min)."""
-    from hpc_bridge import server
-    from tests.test_campaign_phase3a import _open as open3a
-    from tests.test_campaign_phase3a import _opened as opened3a
-    from tests.test_campaign_phase3a import _world
-
-    w = _world(tmp_path)
-    ask = await open3a(w.app, envelope={"deadline_hours": 24, "cap": 1000})
-    assert ask.phase == "needs_confirmation", ask
-    _says_uep_exit(ask.notice or "", 11)
-    out = await opened3a(w.app)
-    r = await server._cancel(w.app, out.campaign.campaign_id, "drain")
-    _says_uep_exit(r.notice or "", 11)
 
 
 def test_the_open_campaign_tool_doc_says_a_facility_campaign_drains():

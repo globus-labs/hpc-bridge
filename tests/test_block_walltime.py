@@ -9,7 +9,7 @@ ask: every block got the registry's (or the facility details') walltime. Now:
 - It is a term like the partition: the terms show it and where it came from (`walltime_source`), the worst case counts
   it, it persists for the session (a stop included), and a change on a confirmed block is a different block — spend is
   asked again unless the call carries confirm_spend=True; refused while work of ours holds the block.
-- The SSH (personal) route sends it in hpc-bridge's own provider config; a facility endpoint sends it under its
+- The SSH (personal) route asks for it in the block's own job script; a facility endpoint sends it under its
   template's own name for it (`key_map`), and where its template does not take one the request is refused, saying the
   facility's template fixes it — never silently dropped. A walltime the facility's own scheduler_options set stands
   over the config's, so walltime= is refused there too.
@@ -22,51 +22,48 @@ import pytest
 
 from hpc_bridge import connect, server
 from hpc_bridge.config import TASK_CEILING_MARGIN_S
+from hpc_bridge.runner import KILL_GRACE_S
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell, _stop_endpoint
 from tests.fakes import fake_mep_entry
-from tests.support.runners import _FakeRunner, _Res
+from tests.support.node_block import (
+    asked_to_run,
+    asks,
+    came_up,
+    confirm,
+    node_jobs,  # noqa: F401 - the fixture, by name
+    on_node,
+    sh,
+    submitted,
+    yes,
+)
 from tests.test_batch_phase2a import _confirmed, world  # noqa: F401 - the envelope world: a pytest fixture, by name
 from tests.test_batch_phase2a_r1 import _capture_provision
 from tests.test_mep_server import DELTA_SCHEMA, _Meta, _Templated
 from tests.test_rejected_words import _SLURM, _refusing, _ssh_app, _task_failure
-from tests.test_remote_facility import _render
 from tests.test_resource_requests import _app, _compute
 from tests.test_spend_terms import _mep_app
 
-
-def _ceilings(app) -> list:
-    """The task ceiling (`walltime=`) every runner the server builds is given."""
-    seen: list = []
-    build = app.runner_factory
-
-    def factory(eid, user_endpoint_config=None, **kw):
-        seen.append(kw.get("walltime"))
-        return build(eid, user_endpoint_config=user_endpoint_config, **kw)
-
-    app.runner_factory = factory
-    return seen
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 
-# ---- the personal (SSH) route: hpc-bridge's own provider config -------------------------------------------------------
+# ---- the personal (SSH) route: hpc-bridge's own job --------------------------------------------------------------------
 
-async def test_walltime_is_the_ssh_blocks_walltime_in_its_terms_its_provider_config_and_its_task_ceiling():
-    app = _app()
-    ceilings = _ceilings(app)
+async def test_walltime_is_the_ssh_blocks_walltime_in_its_terms_its_job_script_and_its_task_ceiling(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
     ask = await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00")
-    assert ask.status == "needs_confirmation" and app.built == []          # a term: nothing started by naming it
+    assert ask.status == "needs_confirmation" and submitted(w) == []   # a term: nothing started by naming it
     assert (ask.block.walltime, ask.block.walltime_source) == ("02:00:00", "this_call")
     # the worst case counts the walltime and the 3 min a facility may bill past it (the charge allowance)
     assert ("for up to 02:00:00 (set by this call; at most 2.05 node-hours: the walltime and 3 min a facility may bill "
             "past it" in ask.notice)
-    up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert up.status == "up" and (up.block.walltime, up.block.walltime_source) == ("02:00:00", "earlier_call")
-    sent = app.built[-1]
-    assert sent["walltime"] == "02:00:00"
-    # hpc-bridge's own template renders it into the block's provider (the endpoint manager's render, mirrored)
-    template, _defaults = app.facility.config_template(app.profile)
-    assert _render(template, sent)["engine"]["provider"]["walltime"] == "02:00:00"
-    # the runner's per-task ceiling is the new block's walltime less the margin, not the profile's 00:30:00
-    assert ceilings[-1] == 7200 - TASK_CEILING_MARGIN_S
+    answer = await yes(w)
+    assert (answer.block.walltime, answer.block.walltime_source) == ("02:00:00", "earlier_call")
+    assert (await came_up(w, answer)).status == "up"
+    assert "--time=02:00:00" in asks(w)
+    # a command's own ceiling is the new block's walltime less the margin, not the profile's 00:30:00
+    assert (await sh(w, "echo ok")).phase == "complete"
+    assert f"timeout -k {KILL_GRACE_S} {7200 - TASK_CEILING_MARGIN_S:.0f} " in asked_to_run(w)[-1]
 
 
 @pytest.mark.parametrize(("walltime", "node_hours", "charge", "basis"), [
@@ -81,24 +78,29 @@ async def test_the_worst_case_counts_the_chosen_walltime(walltime, node_hours, c
     assert b.walltime_source == ("default" if walltime is None else "this_call")
 
 
-async def test_h_mm_ss_is_taken_as_hh_mm_ss_and_naming_the_same_walltime_again_is_no_switch():
-    app = _app()
-    up = await _ensure_endpoint_up(app, shape="compute", walltime="2:00:00", confirm_spend=True)
-    assert up.status == "up" and up.block.walltime == "02:00:00" and app.built[-1]["walltime"] == "02:00:00"
-    same = await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00")
-    assert same.status == "up" and app.shapes["compute"].spend_confirmed and len(app.built) == 1
+async def test_h_mm_ss_is_taken_as_hh_mm_ss_and_naming_the_same_walltime_again_is_no_switch(tmp_path):
+    w = on_node(_app(), tmp_path)
+    answer = await yes(w, walltime="2:00:00")
+    assert answer.block.walltime == "02:00:00" and "--time=02:00:00" in asks(w)
+    assert (await came_up(w, answer)).status == "up"
+    same = await _ensure_endpoint_up(w.app, shape="compute", walltime="02:00:00")
+    assert same.status == "up" and w.app.shapes["compute"].spend_confirmed and len(submitted(w)) == 1
 
 
-async def test_the_same_walltime_spelled_otherwise_than_the_facilitys_default_is_no_switch():
+async def test_the_same_walltime_spelled_otherwise_than_the_facilitys_default_is_no_switch(tmp_path):
     """Review of #319, item 2: a facility's default walltime is its own text (details=: "1:00:00", Slurm's
     "1-00:00:00"); naming the same length as HH:MM:SS on a confirmed block had dropped the confirmation and asked for
     a new block. The same length is the same block: no switch, and the session keeps the config's own spelling."""
-    for default, named in (("1:00:00", "01:00:00"), ("1-00:00:00", "24:00:00")):
+    for name, default, named, asked in (("a", "1:00:00", "01:00:00", "01:00:00"),
+                                        ("b", "1-00:00:00", "24:00:00", "1-00:00:00")):
         app = _app(walltime=default)
-        up = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
+        w = on_node(app, tmp_path / name)
+        up = await confirm(w)
         assert up.status == "up" and app.shapes["compute"].spend_confirmed, up.notice
+        assert f"--time={asked}" in asks(w)
         same = await _ensure_endpoint_up(app, shape="compute", walltime=named)
-        assert same.status == "up" and app.shapes["compute"].spend_confirmed and len(app.built) == 1, same.notice
+        assert same.status == "up" and app.shapes["compute"].spend_confirmed, same.notice
+        assert len(submitted(w)) == 1
         assert _compute(app)["walltime"] == default and app.compute_choice["walltime"] == default
 
 
@@ -107,14 +109,15 @@ async def test_the_same_walltime_spelled_otherwise_than_the_facilitys_default_is
                                  # review of #319, item 1: parsl writes Slurm's --time in whole minutes, rounded
                                  # down — under a minute is --time=0, which Slurm reads as NO limit; seconds are lost
                                  "00:00:30", "00:00:59", "01:30:45"])
-async def test_a_walltime_not_in_hh_mm_ss_is_refused_with_the_format_and_nothing_set(bad):
-    app = _app()
+async def test_a_walltime_not_in_hh_mm_ss_is_refused_with_the_format_and_nothing_set(tmp_path, bad):
+    w = on_node(_app(), tmp_path)
+    app = w.app
     await _ensure_endpoint_up(app, shape="compute")
     before = (dict(_compute(app)), dict(app.compute_choice))
     res = await _ensure_endpoint_up(app, shape="compute", walltime=bad, confirm_spend=True)
     assert f"invalid walltime {bad!r}" in res.notice and "HH:MM:SS" in res.notice and "48:00:00" in res.notice
     assert res.status == "needs_confirmation"                               # the standing state, never a `down`
-    assert (dict(_compute(app)), dict(app.compute_choice)) == before and app.built == []
+    assert (dict(_compute(app)), dict(app.compute_choice)) == before and submitted(w) == []
 
 
 async def test_the_login_shape_has_no_walltime_and_says_it_ignored_one():
@@ -123,33 +126,35 @@ async def test_the_login_shape_has_no_walltime_and_says_it_ignored_one():
     assert "ignored walltime='02:00:00'" in res.notice and "walltime" not in app.compute_choice
 
 
-async def test_a_walltime_the_facilitys_own_scheduler_options_set_refuses_walltime():
+async def test_a_walltime_the_facilitys_own_scheduler_options_set_refuses_walltime(tmp_path):
     # parsl writes its own --time before the template's scheduler_options lines: the facility's line stands
     app = _app(scheduler_options="#SBATCH --time=00:20:00")
+    w = on_node(app, tmp_path)
     res = await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00", confirm_spend=True)
     assert "this facility's own scheduler_options set the block's walltime (00:20:00)" in res.notice
     assert "Nothing in this call was set or started: leave walltime= out" in res.notice
-    assert "walltime" not in app.compute_choice and app.built == []
+    assert "walltime" not in app.compute_choice and submitted(w) == []
 
 
 # ---- a term switch ----------------------------------------------------------------------------------------------------
 
-async def test_a_walltime_change_on_a_confirmed_block_is_a_new_block_asked_again():
-    app = _app()
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert app.built[-1]["walltime"] == "00:30:00"
+async def test_a_walltime_change_on_a_confirmed_block_is_a_new_block_asked_again(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
+    await confirm(w)
+    assert "--time=00:30:00" in asks(w)
     switched = await _ensure_endpoint_up(app, shape="compute", walltime="01:00:00")
     assert switched.status == "needs_confirmation" and not app.shapes["compute"].spend_confirmed
-    assert switched.block.walltime == "01:00:00" and len(app.built) == 1        # nothing built for it yet
+    assert switched.block.walltime == "01:00:00" and len(submitted(w)) == 1        # nothing started for it yet
     assert "the partition, account or walltime has changed since spend was confirmed" in switched.notice
     assert "(the earlier confirmation covered only the one on partition 'shared', walltime 00:30:00)" in switched.notice
-    yes = await _ensure_endpoint_up(app, shape="compute", walltime="01:00:00", confirm_spend=True)
-    assert yes.status == "up" and app.built[-1]["walltime"] == "01:00:00"
+    up = await confirm(w, walltime="01:00:00")
+    assert up.status == "up" and "--time=01:00:00" in asks(w)
     # changed and confirmed in one call: the receipt says what the confirmation is for
-    again = await _ensure_endpoint_up(app, shape="compute", walltime="03:00:00", confirm_spend=True)
-    assert again.status == "up" and app.built[-1]["walltime"] == "03:00:00"
+    again = await yes(w, walltime="03:00:00")
     assert ("This confirmation is for a new block: the partition, account or walltime changed from partition "
             "'shared', walltime 01:00:00.") in again.notice
+    assert (await came_up(w, again)).status == "up" and "--time=03:00:00" in asks(w)
     # away and back: the terms the confirmation covered, said as such
     await _ensure_endpoint_up(app, shape="compute", walltime="04:00:00")
     back = await _ensure_endpoint_up(app, shape="compute", walltime="03:00:00")
@@ -157,28 +162,30 @@ async def test_a_walltime_change_on_a_confirmed_block_is_a_new_block_asked_again
             "covered (partition 'shared', walltime 03:00:00)") in back.notice
 
 
-async def test_a_walltime_change_is_refused_while_a_task_runs_on_the_block():
-    app = _app()
-    runner = _FakeRunner("fake-eid", _Res(0, "", ""), pending=True)
-    app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert (await _run_shell(app, "sleep 999")).phase == "running"
+async def test_a_walltime_change_is_refused_while_a_task_runs_on_the_block(tmp_path):
+    w = on_node(_app(), tmp_path)
+    app = w.app
+    up = await confirm(w)
+    runner = app.shapes["compute"].runner
+    assert (await _run_shell(app, "sleep 5", agent_call=True, sync_wait=0.1)).phase == "running"
     res = await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00", confirm_spend=True)
     assert "can't change walltime to '02:00:00': a task is still running" in res.notice
     rt = app.shapes["compute"]
     assert rt.user_endpoint_config["walltime"] == "00:30:00" and "walltime" not in app.compute_choice
-    assert rt.runner is runner and not runner.closed and rt.spend_confirmed
+    assert rt.runner is runner and rt.spend_confirmed
+    assert [(j["id"], j["state"]) for j in submitted(w)] == [(up.block_job_id, "RUNNING")]
 
 
-async def test_a_batch_derived_block_keeps_the_sessions_walltime():
-    from tests.test_batch_sizing import _canary, _measure, _run, _sized_app
+async def test_a_batch_derived_block_keeps_the_sessions_walltime(tmp_path):
+    from tests.test_batch_sizing import _run, _sized_app
 
-    app = _sized_app(_canary(_measure(cpus=9, cpu_ids=tuple(range(9)), workers=5, mem_limit_mb=8192)))
+    app = _sized_app()
+    w = on_node(app, tmp_path)
     await _ensure_endpoint_up(app, shape="compute", walltime="02:00:00")
     asked = await _run(app, n=10, cores=2, memory_gb=1.5, concurrency=4)
     assert asked.phase == "needs_confirmation" and asked.block.walltime == "02:00:00", asked
     await _run(app, n=10, cores=2, memory_gb=1.5, concurrency=4, confirm_spend=True)
-    assert app.built and app.built[-1]["walltime"] == "02:00:00" and app.built[-1]["cores_per_node"] == 9
+    assert {"--time=02:00:00", "--cpus-per-task=9"} <= set(asks(w))
 
 
 async def test_a_block_confirmed_inside_an_envelope_is_reserved_for_the_walltime_this_call_names(world, monkeypatch):  # noqa: F811 - the fixture

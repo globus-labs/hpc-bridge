@@ -29,10 +29,13 @@ from hpc_bridge.models import FacilityDetails, PartitionShape
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx, _ensure_endpoint_up
 from tests.fakes import fake_mep_entry
+from tests.support.node_block import asks, node_jobs, on_node, yes  # noqa: F401 - the fixture
 from tests.test_mep_server import ANVIL_TEMPLATE, DELTA_SCHEMA, _Meta, _Templated
 from tests.test_resource_requests import _Sized
-from tests.test_resource_review_r1 import _ssh
-from tests.test_spend_terms import _mep_app, _runners
+from tests.test_resource_review_r1 import _asked_unread, _ssh
+from tests.test_spend_terms import _mep_app
+
+pytestmark = pytest.mark.usefixtures("node_jobs")
 
 SEEDS = Path(remote.__file__).resolve().parents[1] / "catalog" / "seed"
 FIXTURES = Path(__file__).resolve().parent / "resource_fixtures"
@@ -58,11 +61,7 @@ def _anvil(monkeypatch, template: str | None = ANVIL_TEMPLATE):
 
 def _expanse():
     prof = profile_from_catalog_entry(_seed("sdsc-expanse.yaml", "expanse"), user="u", account="abc123")
-    real = SlurmFacility(prof, cli=None)
-    real.takes_resources = True
-    app = AppCtx(facility=_Sized(real), profile=Profile())
-    _runners(app)
-    return app
+    return AppCtx(facility=_Sized(SlurmFacility(prof, cli=None)), profile=Profile())
 
 
 # ---- N1. exclusive: false is a slice only on a per-core partition ------------------------------------------------------
@@ -94,36 +93,34 @@ async def test_n1_a_slice_of_anvils_per_core_partition_is_claimed_where_the_temp
     assert "16 GB needs 9 cores' memory share" in ok.notice
 
 
-async def test_n1_expanses_exclusive_false_is_no_slice_where_the_seed_does_not_describe_the_partition():
-    app = _expanse()
+async def test_n1_expanses_exclusive_false_is_no_slice_where_the_seed_does_not_describe_the_partition(tmp_path):
+    w = on_node(_expanse(), tmp_path)
+    app = w.app
     for part in ("gpu", "debug", "large-shared"):
         r = await _ensure_endpoint_up(app, shape="compute", partition=part)
         assert r.block.whole_node is None, part                          # it read "a slice of the scheduler's default"
         assert "a slice of the scheduler's default size" not in r.notice
         assert ("1 node (not known to share its nodes: the partition decides, and it may hold — and bill — the whole "
                 "node)") in r.notice
-    await _ensure_endpoint_up(app, shape="compute", partition="gpu", confirm_spend=True)
-    assert app.built[-1]["exclusive"] is False      # the registry's default still reaches the template, as before
+    await yes(w, partition="gpu")
+    assert "--partition=gpu" in asks(w) and "--exclusive" not in asks(w)   # the registry's default still reaches the job
     shared = await _ensure_endpoint_up(app, shape="compute", partition="shared")
     assert (shared.block.whole_node, shared.block.size_source) == (False, "proposed")   # per core: the slice stands
 
 
-async def test_n1_a_slice_asked_on_a_partition_not_known_to_share_is_costed_as_the_whole_node():
+async def test_n1_a_slice_asked_on_a_partition_not_known_to_share_is_costed_as_the_whole_node(tmp_path):
     # Anvil's `standard` (bring-your-own, from the live probe): OverSubscribe=NO with no DefMemPerCPU, the QoS of the
     # whole-node `wholenode` — kind not known. cores=8 there bills 128 cores if the site makes it whole: never "8 × 0.5"
     draft, _notes = discovery.parse_probe((FIXTURES / "anvil-probe.txt").read_text(), ssh_host="anvil.example.edu")
     prof = remote.MachineProfile(name="x", endpoint_name="hpc-bridge-x", env_setup="true", interface="ib0",
                                  partition="standard", account="acct", worker_init="true",
                                  partitions=tuple(draft.partitions))
-    real = SlurmFacility(prof, cli=None)
-    real.takes_resources = True
-    app = AppCtx(facility=_Sized(real), profile=Profile())
-    _runners(app)
-    r = await _ensure_endpoint_up(app, shape="compute", cores=8)
+    w = on_node(AppCtx(facility=_Sized(SlurmFacility(prof, cli=None)), profile=Profile()), tmp_path)
+    r = await _ensure_endpoint_up(w.app, shape="compute", cores=8)
     assert (r.block.whole_node, r.block.cores_per_node, r.block.max_charge) == (None, 8, 70.4)   # it said 4.0
     assert "a whole node's worth, the most it can be: 128 cores × 0.55 h" in r.notice
-    await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert (app.built[-1]["cores_per_node"], app.built[-1]["exclusive"]) == (8, False)   # the wire still asks it
+    await yes(w)
+    assert "--cpus-per-task=8" in asks(w) and "--exclusive" not in asks(w)   # the job still asks for it
 
 
 # ---- N2. a facility template's own evidence --------------------------------------------------------------------------
@@ -238,7 +235,7 @@ def test_n4_a_specialisation_holds_the_whole_node(line):
 
 
 async def test_n4_a_facilitys_own_core_spec_is_a_whole_node():
-    app, _real = _ssh(scheduler_options="#SBATCH --core-spec=2")
+    app = _ssh(scheduler_options="#SBATCH --core-spec=2")
     r = await _ensure_endpoint_up(app, shape="compute")
     assert (r.block.whole_node, r.block.cores_per_node) == (True, 128)                # it read "1 node × 8 cores"
     assert "the facility's own scheduler_options ask for it" in r.notice
@@ -268,14 +265,9 @@ def test_n5_no_cost_where_the_node_a_weight_needs_is_not_known():
 
 # ---- N6. the re-ask's note goes with a change ---------------------------------------------------------------------------
 
-async def test_n6_a_change_after_a_re_ask_drops_its_read_again_note():
-    app, real = _ssh(takes=None)
-    await _ensure_endpoint_up(app, shape="compute")
-
-    async def adopt(_eid):
-        real.takes_resources = True
-
-    app.facility.adopt_endpoint = adopt
+async def test_n6_a_change_after_a_re_ask_drops_its_read_again_note(monkeypatch):
+    app, late = await _asked_unread(monkeypatch)
+    late.known = True
     again = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
     assert again.status == "needs_confirmation" and "read again once this endpoint's template" in again.notice
     c = await _ensure_endpoint_up(app, shape="compute", cores=4)
