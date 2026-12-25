@@ -315,8 +315,8 @@ mv -f @@SD@@/.env.hb$$ @@SD@@/.env 2>/dev/null || rm -f @@SD@@/.env.hb$$ 2>/dev/
 if [ "$__hb_sifz" = 1 ]; then IFS=$__hb_sifs; else unset IFS; fi
 [ "$__hb_sncm" = 0 ] || shopt -s nocasematch
 case "$__hb_so" in *a*) set -a;; esac; case "$__hb_so" in *e*) set -e;; esac; case "$__hb_so" in *u*) set -u;; esac
-case "$__hb_so" in *x*) set -x;; esac
-@@EXIT@@exit $__hb_rc
+@@EXIT@@case "$__hb_so" in *x*) set -x;; esac
+exit $__hb_rc
 """
 
 # The session's env (block environments, hpc_bridge.envs), activated AFTER the session's own .env (so it wins over a
@@ -366,7 +366,7 @@ _RESULT_TEE = ' > >(tee >(tail -c 4096 > @@SD@@/results/@@KEY@@/tail 2>/dev/null
 # the status themselves, for a command with an EXIT trap of its own too. bash runs a trap once the child in front has
 # ended; one that ignores the signal is waited for, up to the KILL, which leaves no status. A trap the command sets
 # for itself (`trap - TERM` too) replaces ours, and then the status is what it makes of it. No one is known to send INT:
-# it has none.
+# it has none. (`|| :`: under the command's `set -e` a write that fails would end the shell with its own 1.)
 # From there on they are `:`, not ignored: what an EXIT trap starts would ignore them too, `timeout`'s TERM included.
 _ENDED_BY = {"TERM": 143, "HUP": 129, "PIPE": 141}
 _ENDS = " ".join(_ENDED_BY)
@@ -374,9 +374,9 @@ _ENDS = " ".join(_ENDED_BY)
 # `pipefail`, with nothing wrong and everything saved: whoever words one must allow for that.
 SIGNALLED = (137, *_ENDED_BY.values())
 _RESULT_RC = ("__hb_rcf=@@SD@@/results/@@KEY@@/rc\n"
-              "trap 'printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\" 2>/dev/null' EXIT\n"
-              + "".join(f"trap 'trap : {_ENDS}; printf \"{rc}\\n\" >| \"$__hb_rcf\" 2>/dev/null; exit {rc}' {sig}\n"
-                        for sig, rc in _ENDED_BY.items()))
+              "trap 'printf \"%s\\n\" \"$?\" >| \"$__hb_rcf\" 2>/dev/null || :' EXIT\n"
+              + "".join(f"trap 'trap : {_ENDS}; printf \"{rc}\\n\" >| \"$__hb_rcf\" 2>/dev/null || :; "
+                        f"exit {rc}' {sig}\n" for sig, rc in _ENDED_BY.items()))
 # The command has ended by itself: its status before the persist, which no signal but a KILL cuts short then (nor its
 # children: a `compgen` ended by one would leave an empty .env).
 _RESULT_DONE = (f"trap '' {_ENDS}\n"

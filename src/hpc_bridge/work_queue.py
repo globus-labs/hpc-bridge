@@ -139,8 +139,9 @@ from .terms import (
 BATCH_ID = re.compile(r"^batch-[0-9a-f]{12}$")
 CAMP_ID = re.compile(r"^camp-[0-9a-f]{12}$")
 PRESUME_GRACE_S = 600.0                # a MEP task presumed lost: block evidence + task_walltime_s + this
-MAX_LOST_RETRIES = 3                   # how often a row is sent again after a try that died with no exit code
+MAX_LOST_RETRIES = 3                   # how often a row is sent again after a try that gave no exit code
 MAX_LOST_RETRIES_OUTLIVED = 2          # … where its block ran on after it: nothing but the row is left to blame
+ERROR_BACKOFF_S = 30.0                 # how long a row waits after a try that failed without dying; doubled each time
 
 
 def presumed_lost(*, admitted_at: float, block_seen_at: float | None, task_walltime_s: float, now: float,
@@ -409,7 +410,7 @@ def _walls(camp: dict[str, Any]) -> list[float]:
         return []
 
 
-def _backlog(led: Any, cid: str) -> int:
+def _backlog(led: Ledger, cid: str) -> int:
     """The campaign's rows that may go out now."""
     return sum(led.due(cid).values())
 
@@ -508,7 +509,10 @@ def pause_sizing(app: AppCtx, bid: str, reason: str, *, proposal: sz.Proposal | 
 
 # ---- a campaign's states: its deadline, its envelope -----------------------------------------------------------------
 
-def _set_campaign_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason: str | None = None) -> dict[str, Any]:
+def _set_campaign_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason: str | None = None,
+                        recorded: list[str] | None = None) -> dict[str, Any]:
+    """The campaign after `event`, on the record. `recorded` gets its new state once that is there: a later step may
+    still fail."""
     past = _now() >= float(camp["deadline"])
     new = campaign_step(camp["state"], event, at_deadline=str(camp.get("at_deadline") or "drain"), past_deadline=past)
     fields: dict[str, Any] = {"state": new}
@@ -523,6 +527,8 @@ def _set_campaign_state(app: AppCtx, camp: dict[str, Any], event: str, *, reason
         if not by_blocks:   # before the campaign is `closed`: nothing comes back to it after
             _close_reservation(app, camp)
     _led(app).update_campaign(camp["id"], **fields)
+    if recorded is not None:
+        recorded.append(new)
     if new == "closed":   # what is this process's own, before another write that a busy ledger can cut off
         for view in app.views():   # whichever facility's view of the session holds it
             q = view.campaigns.pop(camp["id"], None)
@@ -1332,6 +1338,7 @@ async def _resume_in_campaign(app: AppCtx, bid: str, *, confirm_spend: bool) -> 
         try:
             async with app.lock:
                 _admit_in(app, cid)
+            return _status_of(app, bid)
         except Exception as exc:  # noqa: BLE001 - it is resumed on the record: said, whatever failed after
             return _recorded(app, bid, "its resume is recorded, and it goes on by itself", exc)
         finally:
@@ -1806,21 +1813,22 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
     own = ledger_session.owner_of(app)
     led.update_campaign(cid, session=app.session_token, owner_host=own.host, owner_pid=own.pid,
                         owner_start=own.started, heartbeat=_now())
+    recorded: list[str] = []
     try:
-        return await _resume_now(app, {**camp, "session": app.session_token}, terms)
+        return await _resume_now(app, {**camp, "session": app.session_token}, terms, recorded)
     except Exception as exc:
-        now = led.campaign(cid)
-        if now is None or now["state"] != "open":
+        if "open" not in recorded:
             raise
         return _campaign_recorded(app, cid, "its resume is recorded", exc, terms)
     finally:   # however this ends: while the campaign is not closed, its rows and its deadline are the loop's
         _start_loop(app, app.campaigns.get(cid))
 
 
-async def _resume_now(app: AppCtx, camp: dict[str, Any], terms: CampaignTerms | None) -> CampaignResult:
-    """`_resume_campaign`'s last step: the campaign, its own by now, open again, and its rows admitted."""
+async def _resume_now(app: AppCtx, camp: dict[str, Any], terms: CampaignTerms | None,
+                      recorded: list[str]) -> CampaignResult:
+    """`_resume_campaign`'s last step: the campaign, its own by now, open again (`recorded`), and its rows admitted."""
     led, cid = _led(app), str(camp["id"])
-    camp = _set_campaign_state(app, camp, "resume", reason=None)
+    camp = _set_campaign_state(app, camp, "resume", reason=None, recorded=recorded)
     q = _live(app, camp)   # the queue the pause left here, if one did: what it has out, its runner, what its pool said
     q.last_recover = q.last_unsent = 0.0   # the service is asked now
     try:
@@ -2241,6 +2249,11 @@ def _why_it_waits(app: AppCtx, camp: dict[str, Any], bid: str, out: int) -> str:
     q = _held_anywhere(app, cid)
     if _mine(app, camp) and (why := _elsewhere(app, camp) or (q.waiting if q is not None else None)):
         return f" Its rows wait: {why.rstrip('.')}."
+    if bid not in led.due(cid):   # none may go out yet: each waits out the time after a failed try
+        for row in led.tasks(bid, states=("backlog",), limit=1):
+            if (left := float(row["not_before"] or 0) - _now()) > 0:
+                return (f" Its rows go out again in {math.ceil(left)} s: their last try failed "
+                        f"({str(row['evidence']).rstrip('.')}).")
     return _slots_note(led, others, "The campaign's")
 
 
@@ -2269,15 +2282,15 @@ def _send(app: AppCtx, q: Queue, b: dict[str, Any], index: int, attempt: int, ro
         return False
     q.sent[sent.key] = sent
     q.unsent.discard(ref)
-    tid = getattr(sent.handle, "task_id", None)
-    known: dict[str, Any] = {"task_id": str(tid)} if tid else {}
-    led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=facts.job,
-               sent_uec=q.backend.config_hash(), **known)
-    try:
+    try:   # before the ledger, which may be busy: its answer wakes the loop all the same
         loop, wake = asyncio.get_running_loop(), q.wake
         sent.handle.add_done_callback(lambda _f: loop.call_soon_threadsafe(wake.set))
     except RuntimeError:
         pass
+    tid = getattr(sent.handle, "task_id", None)
+    known: dict[str, Any] = {"task_id": str(tid)} if tid else {}
+    led.settle(bid, index, attempt, "in_flight", only_from=("in_flight",), sent_job=facts.job,
+               sent_uec=q.backend.config_hash(), **known)
     c = led.counts(bid)
     left, need = facts.left_s, wall + row_engine.MARGIN_S
     ledger_session.journal({"event": "batch.admit", "batch_id": bid, "index": index, "attempt": attempt, "task_id": tid,
@@ -2521,22 +2534,29 @@ def _no_answer(app: AppCtx, bid: str, index: int, attempt: int, why: str, /, *, 
                evidence: str | None = None, event: str = "lost", died: bool = False, outlived: bool = False,
                **about: Any) -> None:
     """A row whose result will never come: sent again, on the evidence `retry`, where that is given (its batch is
-    idempotent), else lost, saying `why`. `died`: a worker had it, and what ran it went away. That counts against the
-    row, which may be what ends its worker or its block each time: after MAX_LOST_RETRIES more tries it is lost too
-    (MAX_LOST_RETRIES_OUTLIVED once its block `outlived` it). The last of them goes out by itself (`Ledger.reserve`,
-    `Ledger.due`), so a row that only stood beside such a one is not lost with it."""
-    led, tries = _led(app), dict[str, int]()
-    if died and retry is not None:
+    idempotent), else lost, saying `why`; and lost too after MAX_LOST_RETRIES more tries.
+    `died`: a worker had it, and what ran it went away. The row may be what ends its worker or its block each time, so
+    the last of its tries (MAX_LOST_RETRIES_OUTLIVED once its block `outlived` it) goes out by itself (`Ledger.reserve`,
+    `Ledger.due`), and a row that only stood beside such a one is not lost with it.
+    Else its task failed as a whole, which is no one row's doing: each try waits longer than the one before
+    (ERROR_BACKOFF_S), so that a short outage does not use them up, and the last goes out with the others."""
+    led, tries = _led(app), dict[str, float]()
+    if retry is not None:
         row = led.task(bid, index) or {}
         n = int(row.get("lost_tries") or 0) + 1
         tries = {"lost_tries": n,
-                 "last_try": int(n >= (MAX_LOST_RETRIES_OUTLIVED if outlived else MAX_LOST_RETRIES))}
-        if row.get("last_try"):
+                 "last_try": int(died and n >= (MAX_LOST_RETRIES_OUTLIVED if outlived else MAX_LOST_RETRIES))}
+        if row.get("last_try") or (n > MAX_LOST_RETRIES and not died):
             files = f"{row_engine.batch_dir(str(led.batch(bid)['results_dir']), bid)}/tasks/{index}/"
             retry, event = None, "lost"
-            why = evidence = (f"it was sent to a worker {n} times and no try left an exit code, so it is not sent "
-                              f"again. Run it by itself, with more memory, and look at its files in {files}. The last "
-                              f"try: {why}")
+            why = evidence = (
+                f"it was sent to a worker {n} times and no try left an exit code, so it is not sent again. Run it by "
+                f"itself, with more memory, and look at its files in {files}. The last try: {why}" if died else
+                f"it was sent {n} times and no try gave a result, so it is not sent again. The last one failed as a "
+                f"whole, which no size of the row changes: fix what its error names, then send the row again. The "
+                f"error: {why}")
+        elif not died:
+            tries["not_before"] = _now() + ERROR_BACKOFF_S * 2 ** (n - 1)
     if retry is not None:
         led.settle(bid, index, attempt, "backlog", only_from=HOLDING, evidence=retry, **tries)
     else:
@@ -2588,7 +2608,7 @@ def _settle_chunk(app: AppCtx, q: Queue, chunk: str, answer: Answer, sent: Sent 
         q.backend.learn(app, q, sent, answer)
         why = answer.error or "its task ended with no result for it"
         again = bool(b.get("idempotent")) and _ended_state(b) == "backlog"
-        died = answer.error is None or answer.lost   # any other error says that the chunk ran nothing
+        died = answer.error is None or answer.lost   # any other error is the whole chunk's
         for idx, attempt in by:
             if (idx, attempt) not in done:
                 _no_answer(app, bid, idx, attempt, why[:390], retry=why if again else None, evidence=why[:400],

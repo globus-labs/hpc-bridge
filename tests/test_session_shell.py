@@ -639,6 +639,22 @@ def test_a_command_whose_output_nobody_reads_any_more_is_no_success(tmp_path):
 
 
 @bash_only
+@pytest.mark.parametrize("sig, rc", _ENDS)
+def test_a_cut_command_under_set_e_exits_with_the_signal_s_status_though_it_cannot_be_written(tmp_path, sig, rc):
+    """Its results directory is gone, so the write fails, and `set -e` would end the shell with that failure's 1."""
+    r = _Running('set -e; rm -r "${__hb_rcf%/rc}"; touch MARK; sleep 0.7; true', tmp_path / "root")
+    r.send(sig)
+    assert r.ended() is None and r.proc.returncode == rc
+
+
+@bash_only
+def test_a_trace_the_command_turned_on_shows_none_of_the_wrapper_s_own_traps(tmp_path):
+    r = subprocess.run(["bash", "-c", wrap("set -x; true", Session("default", str(tmp_path)), result_key="k1")],
+                       capture_output=True, text=True, timeout=30)
+    assert "+ true\n" in r.stderr and "+ exit 0\n" in r.stderr and "+ trap :" not in r.stderr, r.stderr
+
+
+@bash_only
 @pytest.mark.parametrize("to", ["its shell", "its shell, twice", "its whole group"])
 @pytest.mark.parametrize("sig", ["TERM", "HUP"])
 def test_a_command_that_had_ended_keeps_its_own_status_and_all_it_changed(tmp_path, sig, to):
