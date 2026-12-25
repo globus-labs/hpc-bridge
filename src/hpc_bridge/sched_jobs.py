@@ -1746,7 +1746,7 @@ def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None
     job = f" (job {r['native_id']})" if r.get("native_id") else " (its job not known yet)"
     state = ("is still running and billing" if rt.block.since is not None
              else "is still starting, and bills while the scheduler runs it")
-    how = ("stop_endpoint releases it" if facility_caps(app).can_cancel_blocks
+    how = ("stop_endpoint ends it" if rt.block.driver is not None
            else "it ends when it idles out or reaches its walltime (hpc-bridge has no cancel channel there)")
     return f"the session's compute block it admitted{job} {state} — {how}"
 

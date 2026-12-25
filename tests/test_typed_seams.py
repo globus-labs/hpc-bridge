@@ -35,7 +35,6 @@ SEAM = SRC / "facility" / "base.py"
 # on the raw name goes through the adapter (sched_adapter) instead: lower a count here when one goes, never raise it.
 SCHEDULER_COMPARES = {
     "facility/remote.py": 3,
-    "scheduler_ops.py": 5,
     "discovery.py": 3,
     "uep_template.py": 1,
     "resources.py": 1,
@@ -115,13 +114,13 @@ def test_capabilities_follow_the_route():
     personal, facility = capabilities_of(SimpleNamespace()), capabilities_of(SimpleNamespace(supported_shapes=("compute",)))
     assert personal.route == "personal" and personal.personal_route and not personal.facility_endpoint
     assert personal.shapes == ("login", "compute")
-    assert (personal.has_login_channel, personal.can_cancel_blocks, personal.can_meter_scheduler,
-            personal.supports_direct_jobs, personal.owns_template, personal.teardown_deletes_endpoint,
-            personal.whole_gb_memory) == (True, True, True, True, True, True, False)
+    assert (personal.has_login_channel, personal.can_meter_scheduler, personal.supports_direct_jobs,
+            personal.owns_template, personal.teardown_deletes_endpoint, personal.whole_gb_memory) == (
+        True, True, True, True, True, False)
     assert facility.route == "facility" and facility.facility_endpoint and facility.shapes == ("compute",)
-    assert (facility.has_login_channel, facility.can_cancel_blocks, facility.can_meter_scheduler,
-            facility.supports_direct_jobs, facility.owns_template, facility.teardown_deletes_endpoint,
-            facility.whole_gb_memory) == (False, False, False, False, False, False, True)
+    assert (facility.has_login_channel, facility.can_meter_scheduler, facility.supports_direct_jobs,
+            facility.owns_template, facility.teardown_deletes_endpoint, facility.whole_gb_memory) == (
+        False, False, False, False, False, True)
     with pytest.raises(AttributeError):   # frozen
         personal.route = "facility"  # type: ignore[misc]
     assert FacilityCapabilities.of_route("facility", ("compute",)) == facility

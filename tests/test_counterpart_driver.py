@@ -55,7 +55,7 @@ from hpc_bridge import (
     work_queue,
 )
 from hpc_bridge.facility import remote
-from hpc_bridge.ledger import HOLDING, JOB_LIVE, Ledger, LedgerBusy, Owner, job_hold
+from hpc_bridge.ledger import HOLDING, JOB_LIVE, Ledger, LedgerBusy, NetworkFilesystemError, Owner, job_hold
 from hpc_bridge.ledger_session import ledger_of, owner_of
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import EndpointStatus, PartitionShape, ShellOutcome
@@ -207,6 +207,42 @@ async def test_a_refused_submit_gives_the_reservation_back_in_the_scheduler_s_wo
     st = await _yes(w)
     assert (st.status, len(_submits(w))) == ("provisioning", 2), st
     assert [j["state"] in JOB_LIVE for j in _rows(w)] == [False, True]
+
+
+async def test_a_yes_that_no_ledger_can_count_submits_nothing_and_runs_nothing_on_the_login_node(w, monkeypatch):
+    """The state dir can hold no ledger: the question says a yes would start nothing, and a yes given all the same
+    starts nothing, not even a check of the endpoint, whose only workers are on its login node."""
+    def refuses(*_a, **_kw):
+        raise NetworkFilesystemError("the state dir is on a network filesystem")
+
+    monkeypatch.setattr(Ledger, "open", refuses)
+    asked = await bring_up._ensure_endpoint_up(w.app)
+    assert (asked.status, asked.envelope) == ("needs_confirmation", None), asked
+    assert "A yes would start nothing" in asked.notice and "network filesystem" in asked.notice, asked.notice
+    st = await _yes(w)
+    assert (st.status, st.reason, st.block_state, st.block_job_id) == ("down", "ledger_unreadable", "cold", None), st
+    assert "was not submitted" in st.notice and "network filesystem" in st.notice, st.notice
+    rt = w.app.shapes.get("compute")
+    assert rt is None or (rt.spend_confirmed, rt.runner, rt.block.driver) == (False, None, None)
+    out = await _sh(w, "hostname")
+    assert (out.phase, out.exit_code, _submits(w), w.compute) == ("needs_confirmation", None, [], []), out
+
+
+async def test_a_yes_met_by_a_busy_ledger_submits_nothing_and_leaves_the_block_that_is_up(w, monkeypatch):
+    """A yes to another size while another process holds the ledger: the block that is up stays the session's."""
+    st = await _up(w)
+
+    def busy(*_a, **_kw):
+        raise LedgerBusy("another process holds the ledger")
+
+    with monkeypatch.context() as held:
+        held.setattr(Ledger, "reserve_job", busy)
+        other = await _yes(w, nodes=2)
+    assert (other.status, other.reason) == ("refused", "ledger_unreadable"), other
+    assert "was not submitted" in other.notice and "another process holds" in other.notice, other.notice
+    assert (len(_submits(w)), _cancels(w), w.compute) == (1, [], [])
+    now = await bring_up._ensure_endpoint_up(w.app)
+    assert (now.status, now.block_job_id) == ("up", st.block_job_id), now
 
 
 async def test_a_submit_without_a_receipt_is_found_by_its_name(w):
@@ -669,6 +705,7 @@ async def test_a_queued_block_says_its_job_its_state_and_why_from_the_first_answ
                await bring_up._ensure_endpoint_up(w.app)):
         assert (st.status, st.block_state, st.block_job_id) == ("provisioning", "provisioning", native), st
         assert native in st.notice and "queued" in st.notice and reason in st.notice, st.notice
+        assert st._waits and "ensure_endpoint_up(wait_s=60) waits for it in one call." in st.notice, st.notice
 
 
 @pytest.mark.slow
@@ -737,8 +774,9 @@ async def test_a_running_block_that_is_not_heard_of_is_said_and_not_waited_for(w
     native = await _unheard(w)
     st = await bring_up._ensure_endpoint_up(w.app)
     cold = w.app.shapes["compute"].block.driver.cold()
-    assert (st.status, st.block_job_id, cold.stuck) == ("provisioning", native, True), st
+    assert (st.status, st.block_job_id, cold.stuck, st._waits) == ("provisioning", native, True, False), st
     assert counterpart_driver.UNREACHED in st.notice and "stop_endpoint" in st.notice, st
+    assert "waits for it in one call" not in st.notice, st.notice
     w.exchange.start(w, hosts=HOSTS[:1], native=native)          # it was only late
     assert (await bring_up._ensure_endpoint_up(w.app)).status == "up"
 
