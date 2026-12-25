@@ -1,8 +1,8 @@
 """What both kinds of pool bill and say: a campaign pool's worst case, the drain period that fits its rows, the size
 its partition can give, and the words of its terms (vault `Modules/pool_terms.md`).
 
-What it is: the rules the SSH pool and the facility pool share. The two never import each other, so what both need is
-here."""
+What it is: the rules the pool of jobs (`counterpart_pool`) and the facility pool (`mep_pool`) share. The two never
+import each other, so what both need is here."""
 from __future__ import annotations
 
 import json
@@ -14,23 +14,20 @@ from typing import Any, Literal
 
 from . import governance, ledger_session, resources, row_engine, sched_channel, warmth
 from .context import AppCtx, facility_key, facility_meta, scheduler_of
-from .facility.remote import BLOCK_MAX, block_number
 from .models import CampaignTerms, CancelResult
-from .notices.phrases import _skipped_end
 from .pool_backend import PoolPlan, PoolRefusal, PoolSpec, Record
 from .sched_adapter import adapter_for
 from .sched_channel import fig, iso_utc
 from .terms import billing_cost, block_size, cost_line, queue_word, with_default_gpus
 
 POOL_MARGIN_S = 120.0          # drain_period's margin: the admission margin plus a manager's start after its job's
-POOL_IDLE_S = 120.0            # a pool block's idle release on SSH (§7)
+POOL_IDLE_S = 120.0            # the idle release of a block of the pool of jobs (§7)
 MIN_DRAIN_S = 60               # a block that drains sooner than this after it starts carries almost nothing
 ENGINE_IDLE_S = 120.0          # GlobusComputeEngine's job_status_kwargs max_idletime, where a template sets none (S7)
 LATE_IDLE_MARGIN_S = 30.0      # a block's idle release comes up to parsl's strategy period after max_idletime
+TOKEN_MAX = 2 ** 48            # a pool's token is below it: digits only in a template, and exact in JSON
 # the keys of a pool's config that hpc-bridge sets itself, and what is said to a caller that names one
 OWN_KEYS = {
-    "hpcb_block": "the pool's block request is hpc-bridge's own (it makes the pool's user endpoint its own): never "
-                  "the caller's",
     "min_blocks": "a campaign's pool holds no block: it is sent min_blocks 0 on every facility",
     "hpcb_pool": "the pool's own token is hpc-bridge's (it makes the pool's user endpoint its own): never the caller's",
     "init_blocks": "a pool starts with no block (init_blocks 0): its first block starts with its first row",
@@ -177,20 +174,15 @@ def drain_words(drain_s: int) -> str:
 
 
 def taken(app: AppCtx) -> frozenset[int]:
-    """The block requests a new pool must not draw: every campaign's, and the session's own block's."""
-    used = {int(c["token"]) for c in ledger_session.ledger_of(app).campaigns()}
-    rt = app.shapes.get("compute")
-    own = block_number(rt.user_endpoint_config.get("hpcb_block")) if rt is not None else None
-    if own is not None:
-        used.add(own)
-    return frozenset(used)
+    """The tokens a new pool must not draw: every campaign's."""
+    return frozenset(int(c["token"]) for c in ledger_session.ledger_of(app).campaigns())
 
 
 def draw_token(taken: Collection[int]) -> int:
-    """A block request (a pool token) that no other pool, nor the session's own block, has (`taken`)."""
-    token = secrets.randbelow(BLOCK_MAX - 1) + 1
+    """A pool's token, which no other pool has (`taken`)."""
+    token = secrets.randbelow(TOKEN_MAX - 1) + 1
     while token in taken:
-        token = secrets.randbelow(BLOCK_MAX - 1) + 1
+        token = secrets.randbelow(TOKEN_MAX - 1) + 1
     return token
 
 
@@ -205,17 +197,17 @@ def named(camps: Sequence[dict[str, Any]]) -> str:
     return "; ".join(f"{c['id']} ({c['state']}, up to {c['max_blocks']} block(s))" for c in camps)
 
 
-# ---- a pool on hpc-bridge's own endpoint ----------------------------------------------------------------------------
+# ---- a pool of hpc-bridge's own jobs --------------------------------------------------------------------------------
 
 def pool_config(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: float) -> dict[str, Any]:
-    """The pool's runtime config (hpc-bridge's names; `dispatch_uec` maps it to the wire): the facility's compute
-    defaults with the session's partition and account, never the session's block size."""
+    """The pool's config (hpc-bridge's names): the facility's compute defaults with the session's partition and
+    account, never the session's block size."""
     uec = warmth._seed_uec(app, "compute", session_size=False)
     if spec.partition:
         uec["partition"] = spec.partition
     if spec.account:
         uec["account"] = spec.account
-    for k in (*resources.SIZE_KEYS, resources.WORKERS, "hpcb_block"):
+    for k in (*resources.SIZE_KEYS, resources.WORKERS):
         uec.pop(k, None)
     upd, _why = resources.requested(cores=spec.cores, memory_gb=spec.memory_gb, gpus=spec.gpus,
                                     whole_node=spec.whole_node)
@@ -231,15 +223,13 @@ def pool_config(app: AppCtx, spec: PoolSpec, *, workers: int | None, idle_s: flo
                 "walltime": spec.walltime, "drain_period": spec.drain_period_s, "max_idletime": float(idle_s)})
     if workers:
         uec[resources.WORKERS] = int(workers)
-    if spec.gpus:   # one worker per GPU, each pinned to its own (parsl sets CUDA_VISIBLE_DEVICES and its kin)
-        uec["available_accelerators"] = int(spec.gpus)
     return uec
 
 
 def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None) -> PoolPlan:
     """The pool's config and terms: the block's size and rate as the facility gives them, the idle release raised to a
-    queue's minimum charge, the worst case to `deadline`. What its config is shown as, and what makes the pool its own,
-    are its kind's to say (`shown`, `own`)."""
+    queue's minimum charge, the worst case to `deadline`. How its config is shown, how a block lives and what makes the
+    pool its own are its kind's to say (`shown`, `life`, `own`)."""
     probe = pool_config(app, spec, workers=None, idle_s=POOL_IDLE_S)
     size_refusal(app, spec, probe, words=("cores", "memory_gb", "whole_node", "gpus"), channel="ssh")
     size, shape = block_size(app, probe)
@@ -281,6 +271,4 @@ def pool_plan(app: AppCtx, spec: PoolSpec, deadline: float, backstop: str | None
         site_backstop=backstop or "none", max_charge=line.max_charge, charge_unit=line.charge_unit,
         charge_basis=line.charge_basis)
     return PoolPlan(spec, uec, terms, float(rate), min_h, idle, workers, account, partition, deadline, unit,
-                    life=(f"{drain_words(spec.drain_period_s)}; released after {idle:g} s idle"
-                          + _skipped_end(app)),
                     binds=governance.BINDS)

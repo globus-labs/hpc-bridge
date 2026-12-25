@@ -1,7 +1,7 @@
-"""A pool whose blocks are scheduler jobs of their own, for the queue's, the stop's and the teardown's tests: not tied to
-the endpoint its campaign was opened on (`PoolBackend.tied_to_endpoint`), each block a row of the ledger
-(`meters_blocks`). Its jobs are jobs of the fake Slurm (`tests/fake_sched.py`), read and cancelled there directly, and
-its rows' answers are files its nodes wrote. It stands for a pool kind, and implements no more than the queue asks."""
+"""A pool whose blocks are scheduler jobs of their own, each a row of the ledger (`PoolBackend.own_jobs`), for the
+queue's, the stop's and the teardown's tests. Its jobs are jobs of the fake Slurm (`tests/fake_sched.py`), read and
+cancelled there directly, and its rows' answers are files its nodes wrote. It stands for a pool kind, and implements no
+more than the queue asks."""
 
 from __future__ import annotations
 
@@ -50,7 +50,6 @@ class JobSite:
         self.slow = False                 # a cancelled job is still listed
         self.unread = False               # the scheduler gives no answer
         self.lost_submit = False          # the answer to a submit is lost, though the job is there
-        self.tied = False                 # a campaign opened now takes hpc-bridge's own pool, tied to its endpoint
         self.sent: Counter[tuple[str, int]] = Counter()   # how often each row was sent, by its batch and index
 
     # -- the machine --
@@ -71,7 +70,7 @@ class JobSite:
 
     def run(self, n: int | None = None) -> None:
         """The nodes run what waits (`n`: that many of them), and write what each printed."""
-        from tests.test_campaign_phase3a import _BlockRunner
+        from tests.support.facility_pool import _BlockRunner
 
         for key in [k for k in self.given if k not in self.files][:n]:
             out: list[Any] = []
@@ -98,10 +97,8 @@ class _File:
 
 class JobPool(PoolBackend):
     name: ClassVar[str] = "jobs"
-    proves_end: ClassVar[bool] = True
+    own_jobs: ClassVar[bool] = True
     starter: ClassVar[str] = "server"
-    tied_to_endpoint: ClassVar[bool] = False
-    meters_blocks: ClassVar[bool] = True
 
     def __init__(self, site: JobSite, rec: dict[str, Any] | None = None) -> None:
         self.site, self.rec = site, rec
@@ -243,9 +240,6 @@ class JobPool(PoolBackend):
         return [BlockLeft(job_id=j["native_id"], how_to_end=f"cancel('{rec['id']}', 'abort')")
                 for j in ledger_session.ledger_of(app).campaign_blocks(rec["id"], states=JOB_LIVE)]
 
-    def spared(self, rec):
-        return None, None
-
     def over_by_clock(self, app, rec):
         return False
 
@@ -263,11 +257,10 @@ class JobPool(PoolBackend):
 
 
 def job_site(w: Any, monkeypatch: Any) -> JobSite:
-    """World `w`'s campaigns opened from here on run on a `JobPool` (while `tied` is not set); one recorded on a pool of
-    hpc-bridge's own keeps that one."""
+    """World `w`'s campaigns opened from here on run on a `JobPool`; one recorded on another pool keeps that one."""
     site = JobSite(w)
-    opening, theirs = backends.for_opening, backends.for_campaign
-    monkeypatch.setattr(backends, "for_opening", lambda app: opening(app) if site.tied else JobPool(site))
+    theirs = backends.for_campaign
+    monkeypatch.setattr(backends, "for_opening", lambda app: JobPool(site))
     monkeypatch.setattr(backends, "for_campaign", lambda app, rec: (
         JobPool(site, rec) if rec.get("backend") == JobPool.name else theirs(app, rec)))
     return site

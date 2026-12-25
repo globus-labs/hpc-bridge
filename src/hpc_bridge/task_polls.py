@@ -72,9 +72,12 @@ async def poll_uuid(app: AppCtx, task_id: str, collect: Collect | None = None) -
     # delivered) — the session dir the command wrote its rc and tail to may (session_shell.wrap(result_key=…))
     kept = await _session_result(app, it)
     if kept is not None and kept.ended:
+        cut = (f". Exit {kept.rc} is that of a command ended by a signal: its block's end, a stop, or a kill of its "
+               "own. Then its output may end part of the way, and its cwd and env changes may not be saved; "
+               "before running it again, check what it already did." if kept.rc in session_shell.SIGNALLED else "")
         return ShellOutcome(phase="complete", exit_code=kept.rc, stdout=kept.tail, block_state="warm",
                             notice="read from the session dir on the facility (the service had no result for it): the "
-                                   "exit code and the output's last 4 kB")
+                                   f"exit code and the output's last 4 kB{cut}")
     if kept is not None and kept.over:
         return ShellOutcome(phase="failed", exit_code=None, stdout=kept.tail, block_state="warm",
                             notice=("No exit status, and it cannot be running any more: the service has no result for "

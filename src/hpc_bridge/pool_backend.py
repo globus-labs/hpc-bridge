@@ -8,8 +8,8 @@ one no answer came for, and how the slice ends. There are two sizes of backend:
 - `RowBackend`: runs rows on a slice somebody else opened and ends. The session's own compute block is one
   (`hpc_bridge.session_block`): `stop_endpoint` ends it, never the queue.
 - `PoolBackend`: a `RowBackend` that also plans, opens, reads and ends a pool of blocks of its own, for a campaign:
-  `hpc_bridge.parsl_pool` (an endpoint hpc-bridge stood up over SSH), `hpc_bridge.counterpart_pool` (scheduler jobs of
-  hpc-bridge's own) and `hpc_bridge.mep_pool` (a facility's).
+  `hpc_bridge.counterpart_pool` (scheduler jobs of hpc-bridge's own) and `hpc_bridge.mep_pool` (blocks a facility's
+  endpoint starts).
 
 How it works:
 
@@ -43,8 +43,8 @@ Record = dict[str, Any]   # a ledger row: a batch's, or a campaign's
 
 
 def uec_hash(rt: ShapeRuntime | dict[str, Any]) -> str:
-    """The identity of the block request a task goes out on (its user endpoint config: on SSH its `hpcb_block` token
-    makes each confirmation unique) — what a stop or a reap retires."""
+    """The identity of the block request a task goes out on (its user endpoint config) — what a stop or a reap
+    retires."""
     uec = rt if isinstance(rt, dict) else rt.user_endpoint_config
     return hashlib.sha256(json.dumps(uec, sort_keys=True, default=str).encode()).hexdigest()[:24]
 
@@ -90,6 +90,9 @@ class Queue:
     id: str
     backend: RowBackend
     sent: dict[str, Sent] = field(default_factory=dict)
+    # rows in flight on the record that the backend was never given: a pass a busy ledger cut off leaves them here, and
+    # the next one gives them back
+    unsent: set[RowRef] = field(default_factory=set)
     names: dict[str, set[str]] = field(default_factory=dict)   # batch id -> its rows' placeholder names
     groups: set[str] = field(default_factory=set)              # task groups on the record
     waiting: str | None = None                                 # why nothing is admitted now, for the answer
@@ -154,10 +157,10 @@ class Answer:
     `unstarted`: the rows it never started, which go back to the backlog unrun; `near_end`: since their block was too
     near its end for them. `refused`: it reached a block it was not sent to and ran nothing; `refusal_job`: that block's
     job, where it said one; `refusal_why`: why the block it was sent to is gone, where the refusal shows that. `error`:
-    the service's own word that the task failed; `lost`: that word names a worker or manager that died. `shell`: what a
-    task that is one row's command gave, as (exit code, stdout, stderr). `pause`: what the answer means for admission,
-    once its rows are settled. All a backend has to `learn` from it is in it, so an answer read twice, or beside
-    others, says the same."""
+    the service's own word that the task failed; `lost`: that word names a worker or manager that died, so its rows had
+    started; `outlived`: their block ran on after them. `shell`: what a task that is one row's command gave, as (exit
+    code, stdout, stderr). `pause`: what the answer means for admission, once its rows are settled. All a backend has to
+    `learn` from it is in it, so an answer read twice, or beside others, says the same."""
 
     key: str | None = None
     reports: list[TaskReport] = field(default_factory=list)
@@ -168,6 +171,7 @@ class Answer:
     refusal_why: str | None = None
     error: str | None = None
     lost: bool = False
+    outlived: bool = False
     shell: tuple[int | None, str, str] | None = None
     pause: Pause | None = None
 
@@ -305,15 +309,11 @@ class OpenPool:
 
 @dataclass
 class Ended:
-    """What `end` said: its own words, what it found that the campaign's record keeps (`record`), and whether what it
-    was told to end turned out to be something else, left alone (`stale`). `cancelled`: each job a steward's `end()`
-    was accepted for -> (the agent, when it answered). `went`: "sent", "maybe" (no answer came back, so it may have
-    run) or "none" (it was never sent). `changed`: not sent, since the session's endpoint is not the one the call
-    started on: the refusal."""
+    """What `end` said: its own words. `cancelled`: each job a steward's `end()` was accepted for -> (the agent, when it
+    answered). `went`: "sent", "maybe" (no answer came back, so it may have run) or "none" (it was never sent).
+    `changed`: not sent, since the session's endpoint is not the one the call started on: the refusal."""
 
     said: str
-    record: Mapping[str, Any] = field(default_factory=dict)
-    stale: bool = False
     cancelled: dict[str, tuple[str, float]] = field(default_factory=dict)
     changed: Exception | None = None
     went: Literal["sent", "maybe", "none"] = "none"
@@ -323,14 +323,13 @@ class Ended:
 class Listing:
     """What of the pool can still bill, as the slice reads it. `ok`: it was read. `jobs`: its blocks still listed.
     `quiet`: nothing is left that could start another block (never True where nothing here can tell); `unproven`: why
-    not, where its jobs are gone. `busy`: what of it is still there beside its jobs (what starts them).
-    `said`: why it was not read. `answers`: what was read on the way of chunks still out, by their keys."""
+    not, where its jobs are gone. `said`: why it was not read. `answers`: what was read on the way of chunks still out,
+    by their keys."""
 
     ok: bool
     jobs: list[str] = field(default_factory=list)
     quiet: bool = False
     unproven: str = ""
-    busy: str = ""
     said: str = ""
     answers: dict[str, Answer] = field(default_factory=dict)
 
@@ -450,25 +449,21 @@ class RowBackend(Protocol):
 class PoolBackend(RowBackend, Protocol):
     """A slice of blocks of a campaign's own, from its terms to its end."""
 
-    # whether an empty, quiet listing proves the pool is gone. False (a facility endpoint: nothing there reads the
-    # scheduler): the campaign is `draining` until its deadline, never `down`
-    proves_end: ClassVar[bool]
+    # whether its blocks are scheduler jobs of hpc-bridge's own, each a row of the ledger. True: a login channel of the
+    # facility reads, meters and cancels them, so an empty, quiet listing proves the pool is gone; its campaign is of
+    # its facility, not of the endpoint it was opened on (a teardown asks whether to end it or let it finish), and what
+    # it spent is the sum of its blocks' (`governance.campaign_spend`, `close_by_blocks`). False (a facility endpoint
+    # starts them, and nothing here reads its scheduler): the campaign ends with that endpoint, is `draining` until its
+    # deadline, never `down`, and is charged its whole worst case when it closes. Recorded with the campaign as it
+    # opens (`Ledger.add_campaign`'s `untied`)
+    own_jobs: ClassVar[bool]
     starter: ClassVar[str]   # what starts its blocks, as the answers name it
     # how long after the last send a task may still be on its way to the slice, and start a block there again: an abort
     # is `down` only past it. 0: a task is there once `send` returned
     SEND_GRACE_S: ClassVar[float] = 0.0
-    # whether its blocks end when the endpoint it was opened on is torn down. False: they are jobs of their own. Its
-    # campaign is then of its facility, not of that endpoint (any endpoint there with a login channel reads and ends
-    # them), and a teardown asks whether to end them or let them finish. Recorded with the campaign as it opens
-    # (`Ledger.add_campaign`'s `untied`)
-    tied_to_endpoint: ClassVar[bool] = True
-    # whether each of its blocks is a ledger row the meter reads (`Ledger.reserve_block`): what the campaign spent is
-    # then the sum of its blocks' (`governance.campaign_spend`), and its close leaves a block still up to its own row
-    # (`governance.close_by_blocks`). False: a campaign is charged its whole worst case when it closes
-    meters_blocks: ClassVar[bool] = False
 
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
-        """Whether a pool can run here at all (the endpoint's template was read and carries a pool's keys)."""
+        """Whether a pool can run here at all (a login channel to submit through, the user's yes to a steward)."""
         ...
 
     def why_no_abort(self, app: AppCtx) -> str | None:
@@ -500,11 +495,6 @@ class PoolBackend(RowBackend, Protocol):
         """What of the pool can still bill: the evidence a `down` needs."""
         ...
 
-    def spared(self, rec: Record) -> tuple[str | None, int | None]:
-        """What the release of the session's own block must leave alone for this pool: the id of what starts its blocks
-        and its block request. (None, None): that release cannot reach it."""
-        ...
-
     def over_by_clock(self, app: AppCtx, rec: Record) -> bool:
         """Whether a campaign that admits nothing and holds no row is over once its deadline passes, with no listing:
         nothing here could read its blocks."""
@@ -529,5 +519,5 @@ class PoolBackend(RowBackend, Protocol):
     def stop_answer(self, app: AppCtx, st: EndpointStatus, recs: Sequence[Record],
                     choice: str | None) -> EndpointStatus:
         """A stop's answer `st` with the campaigns `recs` in it that the stop only drained, since nothing here proves
-        their end (`proves_end`). `choice`: the user's answer for the campaigns, if the stop had one."""
+        their end (`own_jobs`). `choice`: the user's answer for the campaigns, if the stop had one."""
         ...
