@@ -135,6 +135,15 @@ class SchedulerAdapter(Protocol):
     def user_jobs_listing(self) -> str:
         """The user's own listing, as the user would type it in their terminal (`squeue -u $USER`)."""
         ...
+    @property
+    def comments_on_a_wait(self) -> bool:
+        """Why a job waits is the site's own free text (PBS's `comment`), not one of the scheduler's words for it
+        (Slurm's Reason): quoted, and never acted on."""
+        ...
+
+    def job_details(self, job: str) -> str:
+        """The user's own full read of one job, as the user would type it."""
+        ...
 
     def meter_cmd(self, since: float, now: float) -> str:
         """The meter's accounting read: sacct from `since` (epoch seconds; `now` bounds its window), or qstat's
@@ -184,6 +193,7 @@ class SlurmAdapter:
     route_gpus_per_node: bool = True
     job_id_env: str = "${SLURM_JOB_ID:-}"
     user_jobs_listing: str = "squeue -u $USER"
+    comments_on_a_wait: bool = False
 
     @property
     def meter_mark(self) -> str:
@@ -200,6 +210,9 @@ class SlurmAdapter:
         from . import meter
 
         return meter.parse_slurm(raw)
+
+    def job_details(self, job: str) -> str:
+        return f"scontrol show job {job}"
 
     def list_ids(self, user: str) -> str:
         return f"squeue -h -u {user} -o %i"
@@ -237,6 +250,7 @@ class PbsAdapter:
     route_gpus_per_node: bool = False
     job_id_env: str = "${PBS_JOBID:-}"
     user_jobs_listing: str = "qstat -u $USER"
+    comments_on_a_wait: bool = True
 
     @property
     def meter_mark(self) -> str:
@@ -253,6 +267,9 @@ class PbsAdapter:
         from . import meter
 
         return meter.parse_pbs(raw)
+
+    def job_details(self, job: str) -> str:
+        return f"qstat -f {job}"
 
     def list_ids(self, user: str) -> str:
         return f"qselect -u {user}"

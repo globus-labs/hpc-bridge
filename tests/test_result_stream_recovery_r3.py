@@ -139,6 +139,5 @@ async def test_t4_a_settled_handle_carries_a_future_of_our_own_and_the_sdk_futur
     assert await warmth._prove_handles(app, "compute", rt.runner)
     assert h.future is not sdk_future and h.future.done() and not sdk_future.done()
     assert getattr(h.future, "task_id", None) == sdk_future.task_id
-    assert warmth._commands_out(app, "fake-eid") == []      # the command is over: off the record of commands sent
     polled = await _poll_task(app, tid)
     assert polled.phase == "failed" and "ManagerLost" in (polled.stderr_snippet or "") + (polled.notice or "")

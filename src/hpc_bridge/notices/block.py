@@ -8,7 +8,7 @@ import time
 
 from .. import display
 from ..config import SYNC_WAIT_S, _parse_hhmmss, _task_ceiling_s, canary_timeout_s
-from ..context import AppCtx, ShapeRuntime, facility_caps, scheduler_of
+from ..context import AppCtx, ShapeRuntime, facility_caps, sched_of
 from ..facility.base import _REMOTE_FS_REFUSED
 from ..login import LOGIN_EXPIRED
 from ..runner import (
@@ -52,10 +52,10 @@ def _never_starts_notice(app: AppCtx, job: str, reason: str, *, held: bool, camp
     block = f"The block's job {job}" if campaign is None else f"Block job {job} of the campaign"
     ends = ("stop_endpoint cancels it" if campaign is None else
             f"cancel('{campaign}', 'abort') ends the campaign and cancels it")
-    pbs = scheduler_of(app) == "pbs"
-    comment = re.sub(r"^held(: |$)", "", reason) if pbs else ""
+    ad = sched_of(app)
+    comment = re.sub(r"^held(: |$)", "", reason) if ad.comments_on_a_wait else ""
     said = f"The scheduler's comment, {_QUOTED}: {comment[:300]!r}. " if comment else ""
-    word = "" if pbs else f" ({reason[:60]})"
+    word = "" if ad.comments_on_a_wait else f" ({reason[:60]})"
     if not held:
         ask = _ask_terms("the comment" if comment else None,
                          "ensure_endpoint_up" if campaign is None else "open_campaign")
@@ -65,8 +65,8 @@ def _never_starts_notice(app: AppCtx, job: str, reason: str, *, held: bool, camp
     head = (f"{block} is held{word} and will not start on its own. It bills nothing while it is held, and stays in the "
             f"queue until the hold is released or the job is cancelled: {ends}. ")
     if not comment:
-        more = f"qstat -f {job}" if pbs else f"scontrol show job {job}"
-        return f"{head}Tell the user: they, an administrator or the site placed the hold, and `{more}` says more."
+        return (f"{head}Tell the user: they, an administrator or the site placed the hold, and `{ad.job_details(job)}` "
+                "says more.")
     if app.machine in app.session_facilities:
         fix = ("If it asks for a directive that the job does not give, show the user the line. With their go-ahead, "
                f"{'cancel the job' if campaign is None else 'end the campaign'}, add the line to the facility's "
