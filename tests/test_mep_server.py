@@ -1,7 +1,7 @@
 # tests/test_mep_server.py — the server seams on a facility-run multi-user endpoint (MEP): zero SSH,
 # compute-only, draining-only stop. Drives a REAL MEPFacility through the real _connect_facility /
 # _ensure_endpoint_up / _run_shell / _stop_endpoint / _teardown_endpoint paths.
-from hpc_bridge import binding, scheduler_ops, server
+from hpc_bridge import binding, server
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.profile import Profile
@@ -182,11 +182,10 @@ async def test_stop_is_draining_only_and_never_touches_login(monkeypatch):
     app = _app()
     await _connect(app, monkeypatch)
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    called = []
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", lambda *a, **k: called.append(1))
+    built = len(app.built)
     res = await _stop_endpoint(app)
     assert res.status == "draining"  # NEVER "down": no cancel can be confirmed from here
-    assert called == []  # no scancel-over-login attempt (and so no login-shape submit)
+    assert len(app.built) == built and "login" not in app.shapes  # nothing sent, no login-shape runner
     assert "don't call stop_endpoint again" in res.notice  # draining is terminal here (the re-poll loop must not spin)
     assert "compute" not in app.shapes  # the shape is dropped: nothing further lands on the block
     assert app.state.endpoint_id == MEP_UUID  # the facility's endpoint stays attached/available
@@ -198,11 +197,10 @@ async def test_teardown_is_a_detach_not_a_destroy(monkeypatch):
     app = _app()
     await _connect(app, monkeypatch)
     await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    called = []
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", lambda *a, **k: called.append(1))
+    built = len(app.built)
     res = await _teardown_endpoint(app)
     assert res.status == "down" and "nothing of ours" in res.notice
-    assert called == []
+    assert len(app.built) == built
     assert app.state.endpoint_id is None and app.shapes == {}  # our state fully cleared
 
 

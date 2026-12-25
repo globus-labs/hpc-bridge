@@ -274,15 +274,16 @@ def record_up(app: AppCtx, rt: ShapeRuntime, job: str | None, since: float) -> N
         _warn("updated", exc)
 
 
-def end_endpoint(app: AppCtx, eid: str, how: str) -> None:
-    """The endpoint is torn down: its records close, but those of the node jobs whose ledger row still stands (another
-    session's, which it left alone)."""
+def end_endpoint(app: AppCtx, eid: str, how: str, *, older: bool = True) -> None:
+    """The endpoint's blocks are gone: its records close, but those of the node jobs whose ledger row still stands
+    (another session's, which it left alone). `older`: those of blocks that name no row too, which an older version had
+    the endpoint start (a teardown ends them with it, a stop does not: `left_by_older`)."""
     view = app.earlier.pop(eid, None)
     try:
         led = _ledger(app)
         opened = led.open_blocks(eid)
         kept = {str(r["request"]) for r in opened
-                if r.get("row") and (led.job(str(r["row"])) or {}).get("state") in JOB_LIVE}
+                if ((led.job(str(r["row"])) or {}).get("state") in JOB_LIVE if r.get("row") else not older)}
         led.end_blocks(eid, None if not kept else [r["request"] for r in opened if r["request"] not in kept], how=how)
     except NoLedgerHere:
         return

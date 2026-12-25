@@ -114,9 +114,7 @@ def _sent_earlier(r, seconds):
     """The runner's current check as if sent `seconds` earlier on this machine's wall clock — what time passing since
     its send, or a sleep (the wall clock runs through it, the monotonic one does not), looks like to the runner. An
     answer is never dated before its own check's send (review round 2, S1)."""
-    fut = r._canary_fut
     r._canary_sent_wall -= seconds
-    r._sent = [(f, at - seconds if f is fut else at) for f, at in r._sent]
 
 
 def _runner(service, made: list):
@@ -252,9 +250,6 @@ class _ScriptedRunner:
     def pending_check(self):
         return None
 
-    def sent_checks(self):
-        return []
-
     def task_client(self):
         return None
 
@@ -357,7 +352,7 @@ async def test_poll_task_reads_a_result_the_stream_lost_from_the_service():
     assert sum(len(e.sent) for e in made) == 1         # the command was read, never sent again
 
 
-async def test_poll_task_takes_a_failure_the_service_holds_and_keeps_no_lost_command():
+async def test_poll_task_takes_a_failure_the_service_holds():
     svc, made = _Service(), []
     f = FakeFacility()
     f.workers = 1
@@ -379,7 +374,7 @@ async def test_poll_task_takes_a_failure_the_service_holds_and_keeps_no_lost_com
     polled = await _poll_task(app, out.task_id)
     assert polled.phase == "failed" and "ManagerLost" in ((polled.stderr_snippet or "") + (polled.notice or ""))
     assert not fut.done()   # the handle took a future of our own; the SDK's is never written (review round 3)
-    assert warmth._commands_out(app, app.state.endpoint_id) == []   # the service's verdict: nothing lost
+    assert out.task_id not in app.tasks   # the service's verdict: nothing is still out
 
 
 # ---- a host sleep ----------------------------------------------------------------------------------------------------

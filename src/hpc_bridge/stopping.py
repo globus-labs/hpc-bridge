@@ -970,6 +970,7 @@ async def _release_blocks(app: AppCtx, said: list[str], *, deadline: float | Non
     said += [ended._released] if ended._released else []
     if ended.status == "down":   # a server that ended may have left a reservation beside them, never submitted
         governance.end_gone_blocks(app, eid)
+        earlier.end_endpoint(app, eid, "stop", older=False)
         ended = _beside_older(app, eid, ended)
     return _beside_others(app, eid, ended)
 
@@ -1247,9 +1248,10 @@ async def _teardown_endpoint(app: AppCtx, jobs: str | None = None, campaigns: st
 
 
 def _deletes_endpoint(app: AppCtx) -> bool:
-    """Whether a teardown can delete the bound endpoint: hpc-bridge stood it up over SSH (the facility's `teardown()`).
-    One a facility runs, or the user does, is not ours to delete: a teardown lets go of it (`op="detach"`)."""
-    return facility_ssh(app).teardown is not None
+    """Whether a teardown can delete the bound endpoint: hpc-bridge stood it up over SSH (the facility's `teardown()`),
+    and the session's block is a job it can end. One a facility runs, or the user does, is not ours to delete: a
+    teardown lets go of it (`op="detach"`)."""
+    return counterpart_driver.serves(app) or facility_ssh(app).teardown is not None
 
 
 def _torn_down(app: AppCtx) -> None:

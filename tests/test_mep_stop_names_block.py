@@ -14,10 +14,9 @@ import time
 
 import pytest
 
-from hpc_bridge import binding, scheduler_ops, server, warmth
+from hpc_bridge import binding, server, warmth
 from hpc_bridge.context import Block, LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
-from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.notices import phrases
 from hpc_bridge.notices.block import _allocating_notice
 from hpc_bridge.notices.stop import _CHECKS_NAMED
@@ -408,31 +407,7 @@ async def _no_provision(*_a, **_k):
     return "provisioning"
 
 
-# --- the SSH path: spend_stopped is True only for a confirmed cancel -------------------------------------------------
-
-
-def _ssh_app(*, manager_up=True):
-    f = FakeFacility()
-    f.manager_up = manager_up
-    app = AppCtx(facility=f, profile=Profile(), state=EndpointState(endpoint_id="eid-1"))
-    app.shapes["compute"] = ShapeRuntime(user_endpoint_config={"compute": True}, runner=_FakeRunner("eid-1", _Res(0, "", "")))
-    app.shapes["login"] = ShapeRuntime(user_endpoint_config={"provider_type": "LocalProvider"},
-                                       block=Block(warm_confirmed_at=1.0))
-    return app
-
-
-@pytest.mark.parametrize(("confirmed", "manager_up", "status", "stopped"), [
-    (True, True, "down", True),        # the cancel was confirmed: the one result that may say spend stopped
-    (False, True, "draining", None),   # sent, not confirmed: unknown
-    (False, False, "down", None),      # the manager is offline (ORPHANED): nothing confirmed either way
-])
-async def test_ssh_spend_stopped(monkeypatch, confirmed, manager_up, status, stopped):
-    async def release(a, eid, runner, **kw):
-        return confirmed, "released 1" if confirmed else "released none"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    res = await _stop_endpoint(_ssh_app(manager_up=manager_up))
-    assert res.status == status and res.spend_stopped is stopped
+# --- spend_stopped is said only of an endpoint -----------------------------------------------------------------------
 
 
 async def test_no_endpoint_says_nothing_about_spend():

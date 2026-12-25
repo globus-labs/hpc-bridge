@@ -1,5 +1,4 @@
-"""A session's compute block as one node job (`hpc_bridge.counterpart_driver`, `HPC_BRIDGE_COUNTERPART_REPL=1`), through
-the tools an agent calls.
+"""A session's compute block as one node job (`hpc_bridge.counterpart_driver`), through the tools an agent calls.
 
 The world is the swarm's (tests/swarm_world.py), on a fake PBS and a fake Slurm: the login shape is this machine's bash,
 the block's frozen script runs under it, and the node program it starts is a real `counterpart.Node`, which runs the
@@ -237,7 +236,6 @@ async def test_a_submit_whose_answer_was_lost_is_never_sent_again(w, monkeypatch
         st = await bring_up._ensure_endpoint_up(w.app, **said)
         assert (st.status, len(_submits(w)), _row(w)["state"]) == ("provisioning", 1, "submit_unknown"), st
     monkeypatch.undo()
-    monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
     st = await bring_up._ensure_endpoint_up(w.app)
     row = _row(w)
     assert (st.status, st.block_job_id, row["state"], len(_submits(w))) == (
@@ -415,6 +413,19 @@ async def test_the_hand_cancel_of_a_job_with_no_id_goes_by_its_name(w, monkeypat
     assert st.status == "draining" and all(cmd in st.notice for cmd in by_hand), st
 
 
+async def test_a_stop_with_the_login_endpoint_offline_leaves_the_cancel_to_the_user(w, monkeypatch):
+    """The cancel goes through the login endpoint: with its manager gone the job runs on, and another stop sends
+    nothing either."""
+    await _yes(w)
+    w.app.facility.manager_up = False
+    _kill_logins(monkeypatch, lambda cmd: "unsent")
+    st = await stopping._stop_endpoint(w.app)
+    cancel = {"slurm": "scancel", "pbs": "qdel"}[w.kind]
+    assert (st.status, bool(st.spend_stopped), _row(w)["state"] in JOB_LIVE) == ("draining", False, True), st
+    assert f"`{cancel} {_row(w)['native_id']}`" in st.notice, st
+    assert "OFFLINE" in st.notice and "Call stop_endpoint again in a few" not in st.notice, st
+
+
 @pytest.mark.slow
 async def test_a_cancelled_call_and_two_at_once_make_one_job(w, monkeypatch):
     real, gate, there = node_job.submit, asyncio.Event(), asyncio.Event()
@@ -476,7 +487,7 @@ async def test_without_a_consent_to_the_exchange_no_block_is_offered(w, monkeypa
     for said in ({}, {"confirm_spend": True}):
         st = await bring_up._ensure_endpoint_up(w.app, **said)
         assert st.status not in ("up", "provisioning", "needs_confirmation"), st
-        assert "hpc-bridge login" in st.notice and "HPC_BRIDGE_COUNTERPART_REPL" in st.notice, st
+        assert "hpc-bridge login" in st.notice and "nothing bills" in st.notice, st
     assert not _submits(w) and not ledger_of(w.app).envelopes()
 
 
@@ -717,7 +728,7 @@ async def test_a_block_that_never_reached_the_exchange_is_said_with_the_next(w, 
     _gives_up(w, native)
     st = await bring_up._ensure_endpoint_up(w.app, confirm_spend=yes)
     assert counterpart_driver.UNREACHED in st.notice and native in st.notice, st
-    assert "HPC_BRIDGE_COUNTERPART_REPL" in st.notice and "idle-released" not in st.notice, st
+    assert "node_proxy" in st.notice and "idle-released" not in st.notice, st
     if not yes:
         assert (st.status, len(_submits(w))) == ("needs_confirmation", 1), st
 
@@ -756,7 +767,7 @@ async def test_a_block_of_two_nodes_runs_its_commands_on_the_first(w):
     assert (st.block.nodes, row["nodes"], [(n.node, n.shell) for n in nodes]) == (2, 2, [(0, True), (1, False)]), st
     assert (await _sh(w, "echo here")).stdout.strip() == "here"
     assert {agent for agent, action, _args in w.exchange.calls if action == "run"} == {nodes[0].id}
-    assert row["whole_node"] == 1
+    assert row["whole_node"] == (w.kind == "slurm")   # (nothing is known about the PBS queue)
 
 
 def _shares(kind, tmp_path, queue=SHARED):
@@ -765,7 +776,7 @@ def _shares(kind, tmp_path, queue=SHARED):
         name="aurora-small", endpoint_name="hpc-bridge-aurora-small", env_setup="true", interface="ib0",
         partition="shared", account="", worker_init="true", partitions=(queue,), scheduler=kind), cli=None)
     f = w.app.facility
-    f.takes_resources, f.dispatch_uec, f.block_size = True, real.dispatch_uec, real.block_size
+    f.dispatch_uec, f.block_size = real.dispatch_uec, real.block_size
     f.config_template = lambda profile: ("", {
         "partition": "shared", "walltime": "01:00:00", "nodes_per_block": 1, "max_workers_per_node": 2})
     return w
@@ -924,10 +935,15 @@ async def test_a_block_at_its_walltime_is_said_so(w):
     assert (_row(w)["charged"], len(_submits(w))) == (1.0, 1)
 
 
-# ---- without the flag --------------------------------------------------------------------------------------------
+# ---- where the endpoint starts its own blocks --------------------------------------------------------------------------
 
-async def test_without_the_flag_the_block_is_the_endpoint_s_own(w, monkeypatch):
-    monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
+def _names_none(w) -> None:
+    """The endpoint is one the user runs (HPC_BRIDGE_ENDPOINT_ID): its facility names no scheduler."""
+    w.app.facility.profile.scheduler = None
+
+
+async def test_the_block_of_an_endpoint_the_user_runs_is_the_endpoint_s_own(w):
+    _names_none(w)
     asked = []
     factory = w.app.runner_factory
     w.app.runner_factory = lambda eid, user_endpoint_config=None, **kw: (
@@ -940,12 +956,13 @@ async def test_without_the_flag_the_block_is_the_endpoint_s_own(w, monkeypatch):
     assert j["mailbox"] is None and j["source"] == "pool_block"
     uec, kw = next((u, k) for u, k in asked if u.get("compute"))
     assert not [k for k in uec if "counterpart" in k or "mailbox" in k], uec
-    assert set(kw) <= {"timeout", "walltime", "on_sent", "client", "kills_at_ceiling"}, kw
+    assert set(kw) <= {"timeout", "walltime", "client", "kills_at_ceiling"}, kw
 
 
-async def test_a_facility_endpoint_s_block_is_its_own_whatever_the_flag(w):
+async def test_a_facility_endpoint_s_block_is_its_own(w):
+    assert counterpart_driver.serves(w.app)
     w.app.facility.supported_shapes = ("compute",)
-    assert not counterpart_driver.serves(w.app) and not counterpart_driver.wanted(w.app)
+    assert not counterpart_driver.serves(w.app)
 
 
 # ---- two facilities ----------------------------------------------------------------------------------------------------
@@ -1005,7 +1022,7 @@ async def _reconnect(w) -> str:
         old = await connect._rebind(app, "aurora-small", fake_entry(id="aurora-small", facility_key="aurora-small"),
                                     app.facility)
         app.state.endpoint_id = EID
-    return connect._left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
+    return connect._left_job_note(app, old.endpoint_id, old.ssh_left)
 
 
 @pytest.mark.slow
@@ -1049,7 +1066,6 @@ async def test_a_reconnect_after_a_submit_whose_answer_was_lost_says_a_job_may_b
     row = _row(w)
     assert row["state"] == "submit_unknown" and f"hpcb-{row['id']}" in said and "stop_endpoint" in said, said
     monkeypatch.undo()
-    monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
     st = await stopping._stop_endpoint(w.app)               # found by its name, and cancelled
     assert (st.status, st.spend_stopped, len(_submits(w))) == ("down", True, 1), st
     assert _row(w)["state"] == "cancelled" and next(iter(w.sched.jobs().values()))["state"] == "CANCELLED"
@@ -1260,7 +1276,7 @@ def _later(w, *, first_gone=True):
     """A later server on the same state directory and facility: nothing of the first one's memory."""
     w2 = new_server(w, first_gone=first_gone)
     w2.kind, w2.app.facility.config_template = w.kind, w.app.facility.config_template
-    for name in {"takes_resources", "dispatch_uec", "block_size"} & set(vars(w.app.facility)):   # `_shares`
+    for name in {"dispatch_uec", "block_size"} & set(vars(w.app.facility)):   # `_shares`
         setattr(w2.app.facility, name, getattr(w.app.facility, name))
     if w.kind == "slurm":
         w2.sched = w.sched
@@ -1902,15 +1918,21 @@ async def test_a_block_that_never_came_to_a_submit_costs_nothing_once_its_server
     assert not ledger_of(w2.app).open_blocks(EID)
 
 
-async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged(w, monkeypatch):
-    """A pilot of the endpoint's leaves the same row: its job is not known, and may have billed."""
+async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged_and_named(w, monkeypatch):
+    """A block that an older hpc-bridge had the endpoint start leaves the same row: its job is not known, and may have
+    billed, or still bill."""
     row = await _reserved_only(w, monkeypatch, "mailbox")
     w2 = _later(w)
     with ledger_of(w2.app)._tx() as c:
         c.execute("update block set row = null")
     st = await stopping._stop_endpoint(w2.app)
     row = ledger_of(w2.app).job(row["id"])
-    assert (st.status, row["state"], row["charged"]) == ("down", "done", row["worst_case"]), (st, row)
+    assert (st.status, row["state"], row["charged"]) == ("draining", "done", row["worst_case"]), (st, row)
+    assert st.spend_stopped is False and "a block that an older hpc-bridge asked for" in st.notice
+    assert ledger_of(w2.app).open_blocks(EID)                              # …until a teardown, or its latest end
+    _deletes(w2)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert st.status == "down" and not ledger_of(w2.app).open_blocks(EID), st
 
 
 # ---- a long queue ----------------------------------------------------------------------------------------------------
@@ -3771,8 +3793,8 @@ async def _served(g, i) -> None:
 
 @pytest.mark.slow
 @rowed
-async def test_without_the_flag_a_batch_runs_through_globus_compute(w, tmp_path, monkeypatch):
-    monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
+async def test_a_batch_on_an_endpoint_the_user_runs_goes_through_globus_compute(w, tmp_path):
+    _names_none(w)
     g = _globus(w)
     await _yes(w)
     got = await _until(w, (await _batch(w, "echo out-{x}", 3, cores=1, concurrency=2)).batch_id)
@@ -3796,8 +3818,7 @@ async def _window(w, tmp_path, block, **said):
     got = await _batch(w, command, 8, **said)
     if block == OWN:
         got = await _batch(w, command, 8, confirm_spend=True, **said)
-    if w.app.shapes["compute"].block.driver is not None:
-        w.exchange.start(w, hosts=HOSTS[:1], native=_row(w)["native_id"])
+    w.exchange.start(w, hosts=HOSTS[:1], native=_row(w)["native_id"])
     if block != OWN:
         assert (await _yes(w, **block)).status == "up"
     got = await _until(w, got.batch_id, lambda got: got.counts.in_flight == min(8, got.capacity))
@@ -3809,39 +3830,27 @@ async def _window(w, tmp_path, block, **said):
 
 @pytest.mark.slow
 @rowed
-@pytest.mark.parametrize(("block", "queue", "said"), [
-    (OWN, SHARED, {"cores": 1, "concurrency": 3}),
-    ({"cores": 3}, SHARED, {}), ({"cores": 3}, SHARED, {"cores": 1, "concurrency": 6}),
-    ({"whole_node": True}, SHARED, {}), ({"whole_node": True}, SHARED, {"cores": 1, "concurrency": 3}),
-    ({}, SHARED.model_copy(update={"cores": None}), {}),
-    ({}, SHARED.model_copy(update={"cores": None}), {"cores": 1, "concurrency": 3}),
+@pytest.mark.parametrize(("block", "queue", "said", "asked"), [
+    (OWN, SHARED, {"cores": 1, "concurrency": 3}, 4),
+    ({"cores": 3}, SHARED, {}, 3), ({"cores": 3}, SHARED, {"cores": 1, "concurrency": 6}, 3),
+    ({"whole_node": True}, SHARED, {}, 16), ({"whole_node": True}, SHARED, {"cores": 1, "concurrency": 3}, 16),
+    ({}, SHARED.model_copy(update={"cores": None}), {}, 1024),
+    ({}, SHARED.model_copy(update={"cores": None}), {"cores": 1, "concurrency": 3}, 1024),
 ], ids=["its own", "a slice", "a slice, sized", "a whole node", "a whole node, sized", "of unknown cores",
         "of unknown cores, sized"])
-async def test_a_batch_has_the_window_and_the_size_it_would_have_through_globus_compute(
-        tmp_path, monkeypatch, block, queue, said):
-    """On a block of the same size, which measures the same. A Globus Compute block has as many workers as its config
-    was sent with, and never more than its node has CPUs (parsl's rule). What the node's job inherited from the worker
-    that submitted it, the login shape's, says nothing of its block."""
+async def test_a_batch_s_window_and_size_are_its_block_s(tmp_path, monkeypatch, block, queue, said, asked):
+    """`asked` is the number of workers the block's size gives, and a block never has more than its node has CPUs. One
+    worker stays free for a command. What the node's job inherited from the worker that submitted it, the login
+    shape's, says nothing of its block."""
     monkeypatch.setenv("PARSL_WORKER_COUNT", "2")
     w = _shares("slurm", tmp_path / "node", queue)
-    mine = await _window(w, tmp_path / "rows", block, **said)
-    node = w.app.shapes["compute"].block.driver.measure
-    monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
-    other = _shares("slurm", tmp_path / "globus", queue)
-    g, real, sent = _BashRunner(other.tmp, live=True), other.app.runner_factory, []
-
-    def factory(eid, user_endpoint_config=None, **kw):
-        if not (user_endpoint_config or {}).get("compute"):
-            return real(eid, user_endpoint_config, **kw)
-        sent.append(user_endpoint_config["max_workers_per_node"])
-        g._canary = dataclasses.replace(_canary(), block_measure=node, worker_count=min(sent[-1], node.cpus))
-        return g
-
-    other.app.runner_factory = factory
-    theirs = await _window(other, tmp_path / "their-rows", block, **said)
-    assert sent and other.app.shapes["compute"].block.driver is None
-    assert mine == theirs
-    assert mine[0] > 1 and mine[2].workers == min(sent[-1], node.cpus), (mine, sent)
+    capacity, sizing, measure = await _window(w, tmp_path / "rows", block, **said)
+    workers = min(asked, w.app.shapes["compute"].block.driver.measure.cpus)
+    assert measure.workers == workers > 1
+    most = said.get("concurrency", workers)
+    assert capacity == sizing.slots == min(workers - 1, most)
+    assert sizing.bound_by == ("concurrency" if most < workers else "workers")
+    assert (sizing.cores, sizing.memory_gb, sizing.gpus, sizing.pin) == (1, None, 0, True)
 
 
 @rowed
@@ -3878,12 +3887,13 @@ async def test_a_row_out_is_counted_once_and_shares_no_worker(w, tmp_path):
 @pytest.mark.parametrize("end", ["finish", "abort"])
 @pytest.mark.parametrize(("first", "kind"), [("globus", "pbs"), ("node", "slurm")])
 async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first_one_has_out(
-        first, kind, end, tmp_path, monkeypatch):
-    """A restart with the flag changed, and two rows out: they stay with the kind that sent them, and the third goes to
-    the block that the new yes brought. Each runs once."""
+        first, kind, end, tmp_path):
+    """A restart, and the block of the new yes is of the other kind (an older hpc-bridge sent the rows, or the facility's
+    entry names a scheduler only now, or no more), with two rows out: they stay with the kind that sent them, and the
+    third goes to the block that the new yes brought. Each runs once."""
     w = _world(kind, tmp_path)
     if first == "globus":
-        monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
+        _names_none(w)
         g = _globus(w)
         assert (await _yes(w)).status == "up"
     else:
@@ -3891,11 +3901,8 @@ async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first
     got, go = await _held(w, tmp_path, 2, more=1, up=False)
     bid = got.batch_id
     await w.app.reconciler.close()
-    if first == "globus":
-        monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
-    else:
-        monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
     w2 = _later(w)
+    w2.app.facility.profile.scheduler = kind if first == "globus" else None
     if first == "globus":
         w2.login.task_client = g.task_client
     else:

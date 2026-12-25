@@ -1824,7 +1824,7 @@ def _came_up(rt: ShapeRuntime) -> bool:
 
 def _ssh_left(rt: ShapeRuntime | None) -> SshLeft | None:
     """What a re-bind, or a stop that could not confirm its cancel, leaves of a node job, to say
-    (connect._left_checks_note): nothing cancels the block on a re-bind. None: no job of it is in the scheduler."""
+    (connect._left_job_note): nothing cancels the block on a re-bind. None: no job of it is in the scheduler."""
     if rt is None or not _billable(rt) or (driver := rt.block.driver) is None:
         return None
     if driver.gone() is not None or not driver.asked:
