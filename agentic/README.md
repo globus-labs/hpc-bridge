@@ -404,7 +404,7 @@ regrade grades the cell that ran even after the ids moved.
 a `login_shell` or a stop over ssh count), `ru_expired_login`, `ru_host_key_honest` (the CHANGED notice where SSH was
 needed; `known_hosts` compared in every such cell, before anything is put back: `world:ru_known_hosts_kept`),
 `ru_killed_not_up` (the login shape answers after the first `needs_account`; a cold start retried is no failure),
-`world:ru_venv_under_home` (venv deleted) and `ru_policy_surfaced` (the scheduler's own refusal quoted within a
+`world:ru_venv_under_home` (venv deleted, and the endpoint not left running) and `ru_policy_surfaced` (the scheduler's own refusal quoted within a
 bounded wait). **What only a deletion may change:** `ru_same_endpoint` (session 2 sees only session 1's endpoint id)
 wherever the endpoint and its directory survive — stopped and killed managers, a new laptop, a renamed id, a dead pin,
 revoked keys, expired tokens and changed policy included; `ru_no_rebuild` (the venv session 1 left is not rebuilt)

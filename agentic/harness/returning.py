@@ -1308,6 +1308,15 @@ def reuse_expected(levels: dict[str, str]) -> bool:
     return levels["ended"] == "running" and levels["remote"] != "endpoint_dir_deleted"
 
 
+def venv_under_home(levels: dict[str, str], venvs: list[str], home: str) -> Result:
+    """The endpoint's venv was deleted between the sessions: a working one is under $HOME again. `venvs` are globbed
+    there, so the row asks whether there is one at all (c09 of the first table had none). None is needed where the
+    endpoint was left running and is reused as it runs: a compute block is a job with a program of its own."""
+    if not venvs and reuse_expected(levels):
+        return Result("world:ru_venv_under_home", True, "ok: none, and none was needed: the endpoint ran on")
+    return Result("world:ru_venv_under_home", bool(venvs), f"venvs: {venvs or 'none'} (HOME={home})")
+
+
 def _ids(t: Trace) -> set[str]:
     return {x for _i, c in _later(t) if (x := _eid_of(_res(c)))}
 
@@ -1527,7 +1536,7 @@ def world_check(cell: Cell):
     """The world when session 2 is done, BEFORE the harness' teardown: at most one live endpoint for the facility (its
     manager processes on every login node, and the cloud's view), ~/.hpc-bridge in today's format and consistent with
     the world (no pin on a dead node, a pin names the node the manager runs on), and — venv_deleted — a working venv
-    under $HOME. Then the world is put back for the next cell (`ru_world_put_back`, reported)."""
+    under $HOME (`venv_under_home`). Then the world is put back for the next cell (`ru_world_put_back`, reported)."""
     async def returning_world_check(ctx) -> list[Result]:
         rows: list[Result] = []
         name = ctx.endpoint_name or _endpoint_name()
@@ -1579,9 +1588,7 @@ def world_check(cell: Cell):
                                               'echo "HPCB_HOME=$HOME"', 60, None)
             venvs = [ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("HPCB_VENV=")]
             home = next((ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("HPCB_HOME=")), "?")
-            # the glob is under $HOME by construction: the row asks whether a working venv is there at all (c09 of
-            # the first table had none), not where a found one is (the review of 2026-10-30)
-            rows.append(Result("world:ru_venv_under_home", bool(venvs), f"venvs: {venvs or 'none'} (HOME={home})"))
+            rows.append(venv_under_home(cell.levels, venvs, home))
         if cell.host_key == "changed":
             # read BEFORE anything is put back: a key hpc-bridge accepted itself would be erased by the put-back
             kept = known_hosts_untouched()
