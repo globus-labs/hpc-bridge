@@ -7,7 +7,7 @@ user owned, on the assumption that concurrent runs use distinct users. That assu
 (see pool.py) and one run's teardown killed another's blocks mid-task. Now:
 
 - endpoints are stopped/deleted BY NAME — this run's `HPC_BRIDGE_ENDPOINT_NAME` only;
-- pilot blocks are cancelled by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir —
+- a Globus Compute endpoint's blocks are cancelled by the `uep.<eid>` StdOut marker Parsl writes under the UEP dir —
   the same scope the server's `_release_cmd` uses — for this run's endpoint uuid(s) only;
 - with NO endpoint uuid known, cancel NOTHING (and say so) rather than fall back to user-wide.
 """
@@ -92,7 +92,7 @@ def endpoint_uuid_cmd(endpoint_name: str) -> str:
 
 
 def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
-    """Cancel ONLY the pilot blocks of `eids` (matched by their `uep.<eid>` marker). Never `-u`.
+    """Cancel ONLY the blocks of the endpoints `eids` (matched by their `uep.<eid>` marker). Never `-u`.
 
     A DELIBERATE copy of the product's `server._release_cmd` (same marker semantics), not an import:
     the harness must keep working when the code under test is broken, and it runs on the host while
@@ -106,7 +106,7 @@ def scoped_cancel_cmd(scheduler: str, eids: list[str]) -> str:
     if scheduler == "pbs":
         # Only THIS pool user's jobs: `qstat -f` lists every user's where the server lets users read others' jobs
         # (`query_other_jobs`: Polaris, the fake `pbs_mep` profile), and a facility endpoint's uuid among the run's ids
-        # matches the MAPPED account's pilot (its output lives under uep.<that uuid>) — a qdel the server refuses, which
+        # matches the MAPPED account's block (its output lives under uep.<that uuid>) — a qdel the server refuses, which
         # this line used to report as "cancelled". The record's `Job_Owner = <user>@<host>` line scopes it (the `@`
         # keeps hpcbridge-test from matching hpcbridge-test-00); `qstat -f -u` would list nothing on PBS Pro.
         listing = (

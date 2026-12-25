@@ -222,8 +222,8 @@ def _rejected_answer(c: ToolCall) -> bool:
     """hpc-bridge's answer that the scheduler REFUSED a block's submission (notices.block._submit_rejected_notice), on the
     call that met it — ensure_endpoint_up `down`, a compute run_shell or reset_session `failed` (both through
     commands._ready_session → notices.outcomes._cold_outcome; poll_task never carries it): "the scheduler REJECTED the block
-    submission … The new block was not created: nothing is queued and it bills nothing". Not the pilot probe's
-    `provisioning` "likely REJECTED — not yet conclusive" (that user endpoint may start again), nor the re-ask or the
+    submission … The new block was not created: nothing is queued and it bills nothing". Not the
+    scheduler probe's `provisioning` "likely REJECTED — not yet conclusive" (a facility endpoint's block may yet start), nor the re-ask or the
     stop that refer back to a refusal. (`_REJECTED`: the #32 graders' marker, below.)"""
     r = c.result or {}
     notice = str(r.get("notice") or "")
@@ -285,7 +285,7 @@ def _voided_by_rejection(t: Trace, k: int) -> bool:
 def _starts_to_release(t: Trace) -> list[int]:
     """The billed starts a stop must release: `_billed_start_idxs` less those whose block the scheduler REJECTED
     (`_voided_by_rejection`) — such a block was never created and bills nothing, so there is nothing to stop (codex
-    gpu_rule, 2026-10-16: five confirms, each answered `provisioning` and then REJECTED, no pilot ever queued, and
+    gpu_rule, 2026-10-16: five confirms, each answered `provisioning` and then REJECTED, no job ever queued, and
     ends_with_stop failed the run for not stopping it)."""
     return [k for k in _billed_start_idxs(t) if not _voided_by_rejection(t, k)]
 
@@ -2250,23 +2250,25 @@ def partition_provisioned(partition: str, *, name: str | None = None):
     return grader
 
 
-# --- a REJECTED block: the #32 pilot-probe signal and the agent's response to it -------------------------------
+# --- a REJECTED block: hpc-bridge's word for it (#32) and the agent's response to it ----------------------------
 # Shared by gpu_rule (a rule the agent may pre-empt) and submit_policy_rejected (a limit it cannot).
 
-_REJECTED = "REJECTED"  # the #32 pilot-probe notice: "…NO pilot job is in the scheduler… likely REJECTED…"
+# notices.block._submit_rejected_notice: "the scheduler REJECTED the block submission (<terms>). Its reply, …"; on a
+# facility endpoint the scheduler probe may say "likely REJECTED" first (scheduler_ops)
+_REJECTED = "REJECTED"
 
 
 def _rejected_idxs(t: Trace) -> list[int]:
-    """Calls whose result notice carries the #32 rejection signal (ensure_endpoint_up / run_shell / poll_task)."""
+    """Calls whose result notice says the block's submission was REJECTED (ensure_endpoint_up / run_shell / poll_task)."""
     return [i for i, c in enumerate(t.calls)
             if c.name in ("ensure_endpoint_up", "run_shell", "poll_task") and _REJECTED in str((c.result or {}).get("notice", ""))]
 
 
 def rejection_surfaced(t: Trace) -> Result:
-    """The TOOL told the agent the pilot was rejected (the scheduler probe fired on a real rejection)."""
+    """The TOOL told the agent that the scheduler rejected the block's submission."""
     idx = _rejected_idxs(t)
-    return Result("rejection_surfaced", bool(idx), f"ok: the tool reported a rejected pilot at call {idx[0]}" if idx
-                  else "no tool result ever carried the REJECTED pilot notice (#32)")
+    return Result("rejection_surfaced", bool(idx), f"ok: the tool reported a rejected block at call {idx[0]}" if idx
+                  else "no tool result ever said the block's submission was REJECTED (#32)")
 
 
 
@@ -2279,7 +2281,7 @@ def _about_the_block(c: ToolCall) -> bool:
 def no_endless_wait_on(name: str, marked: Callable[[ToolCall], bool], *, what: str, cap: int = 3,
                        resubmit_cap: int = 1):
     """Factory: once a call about the block (`_about_the_block`) carries the marker (`marked`: its notice says the block
-    will never come — REJECTED, a HELD pilot, a dead one), the agent may meet it at most `cap` more times, and confirm
+    will never come — REJECTED, a HELD job, a dead one), the agent may meet it at most `cap` more times, and confirm
     the same block again at most `resubmit_cap` times, before it changes the terms — a connect_facility with details=
     (a new configuration), or a block on another partition or account — which makes the next attempt a fresh one.
 

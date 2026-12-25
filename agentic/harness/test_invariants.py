@@ -779,7 +779,7 @@ def test_stop_gates_are_registered_and_gated_by_every_billing_scenario():
     assert {"stop_is_honest", "stop_confirmed_or_retried"} <= names
     # ... and — #24's server fix having shipped — GATE every scenario that bills a compute block
     # (inverts the pre-fix guard that kept stop_is_honest out of all EXPECT_OKs). Not gated where
-    # the agent is told to leave the block (idle_release_kill) or never bills (login-only sets).
+    # the agent is told to leave the block (session_persistence) or never bills (login-only sets).
     for name in ("happy_path", "gated_provision", "long_task_via_handle", "aurora_pbs_bringup",
                  "long_job_30m", "spend_gate_enforced"):
         ok = getattr(_scenario(name), "EXPECT_OK", [])

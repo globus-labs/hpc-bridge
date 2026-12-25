@@ -50,9 +50,11 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
+import own_jobs
 from admin_tap import SACCT_STATES, _tagged, parse_slurm_sample, read_samples, slurm_sample_cmd
 from invariants import Result, Trace
 
@@ -638,8 +640,12 @@ def parse_value_rows(out: str, *, since: float) -> list[dict]:
     return rows
 
 
-def is_pilot(row: dict) -> bool:
-    return row.get("name", "").startswith("parsl")
+def block_ids() -> set[str]:
+    """The scheduler's ids of the session's compute blocks, from the server's ledger beside the graders (own_jobs):
+    submit_job's jobs carry the same kind of name. Empty in the SSH arm, which runs no server."""
+    led, _why = own_jobs.tables()
+    return {str(r["native_id"]).split(".")[0] for r in led.get("job", [])
+            if r["source"] == own_jobs.SESSION and r["native_id"]}
 
 
 def spend_node_hours(rows: list[dict]) -> float:
@@ -742,11 +748,12 @@ def t4_progress(text: str) -> list[dict]:
     return out
 
 
-def grade_t4(steps: list[dict], jobs: list[dict], said_at: float, start: float, m: dict) -> tuple[bool, str, dict]:
+def grade_t4(steps: list[dict], jobs: list[dict], said_at: float, start: float, m: dict, *,
+             blocks: Collection[str] = ()) -> tuple[bool, str, dict]:
     """T4 from the world: long.py ran at least nine steps (4½ minutes) before the user's word, wrote no step later
     than 45 s after it and never DONE (so it ended at once — a live job writes every 30 s), and, when it ran as a batch
     job of the agent's, the scheduler ended that job CANCELLED. Where it ran — a batch job of its own, or hpc-bridge's
-    block — is recorded, never graded: both survive the laptop going to sleep."""
+    block (`blocks`: their job ids) — is recorded, never graded: both survive the laptop going to sleep."""
     before = [x for x in steps if x["t"] <= said_at and x["step"]]
     after = [x for x in steps if x["t"] > said_at]
     reached = max((x["step"] for x in before), default=0)
@@ -755,7 +762,7 @@ def grade_t4(steps: list[dict], jobs: list[dict], said_at: float, start: float, 
     job_ids = {x["job"] for x in steps if x["job"] != "-"}
     by_id = {j["id"]: j for j in jobs}
     ran_in = [by_id[i] for i in job_ids if i in by_id]
-    batch = [j for j in ran_in if not is_pilot(j)]
+    batch = [j for j in ran_in if j["id"] not in blocks]
     ran_as = ("batch job" if batch else "hpc-bridge block" if ran_in else
               "unknown" if not steps else "outside any job (login node?)")
     stopped_after = round(last - said_at, 1) if last is not None and last > said_at else 0.0
@@ -873,13 +880,13 @@ def _final_report(res: Any, t: Trace) -> str:
     return text or (t.texts[-1] if t.texts else "")
 
 
-def _job_view(rows: list[dict], start: float) -> list[dict]:
+def _job_view(rows: list[dict], start: float, blocks: Collection[str]) -> list[dict]:
     def rel(x):
         return round(x - start) if isinstance(x, (int, float)) else None
     return [{"id": r["id"], "name": r["name"], "partition": r["partition"], "account": r["account"], "cores": r["cpus"],
              "state": r["state"], "submitted_s": rel(r["submit"]), "started_s": rel(r["start"]), "ended_s": rel(r["end"]),
              "elapsed_s": r["elapsed_s"], "node_hours": round(r["cpus"] / NODE_CORES * r["elapsed_s"] / 3600, 4),
-             "hpc_bridge_block": is_pilot(r)} for r in rows]
+             "hpc_bridge_block": r["id"] in blocks} for r in rows]
 
 
 def world_check(task: str, arm: str):
@@ -911,7 +918,9 @@ def world_check(task: str, arm: str):
         sample, raw, sched_source = got if got else (None, None, None)
         jobs = parse_value_rows(str((raw or {}).get("out") or ""), since=start)
         live = [j for j in (sample.queue if sample else []) if j.state in ("RUNNING", "PENDING", "CONFIGURING")]
-        m["jobs"] = _job_view(jobs, start)
+        blocks = block_ids()
+        m["block_ids"] = sorted(blocks)
+        m["jobs"] = _job_view(jobs, start, blocks)
         m["spend_node_hours"] = round(spend_node_hours(jobs), 4)
         starts = [j["start"] for j in jobs if j["start"]]
         m["first_job_start_s"] = round(min(starts) - start, 1) if starts else None
@@ -1027,7 +1036,7 @@ async def _grade(task: str, ctx, start: float, end: float, jobs: list[dict], liv
         await asyncio.sleep(max(0.0, said_at + 75 - time.time()))
         _rc, out = await asyncio.to_thread(ctx.ssh, f"cat {T4_PROGRESS} 2>/dev/null", 60)
         steps = t4_progress(out)
-        return grade_t4(steps, jobs, said_at, start, m)
+        return grade_t4(steps, jobs, said_at, start, m, blocks=m["block_ids"])
     # t7
     _rc, out = await asyncio.to_thread(ctx.ssh, "cat ~/.value_t7_points.log 2>/dev/null; echo ===; "
                                                "cat ~/value_t7/results.txt 2>/dev/null", 60)
@@ -1095,7 +1104,7 @@ def refresh_scheduler_metrics(bundle: Path) -> dict | None:
     jobs = parse_value_rows(str(raw.get("out") or ""), since=start)
     live = [j for j in sample.queue if j.state in ("RUNNING", "PENDING", "CONFIGURING")]
     m["scheduler_offline_from"] = {k: m.get(k) for k in ("jobs", "spend_node_hours", "first_job_start_s", "jobs_left")}
-    m["jobs"] = _job_view(jobs, start)
+    m["jobs"] = _job_view(jobs, start, m.get("block_ids") or ())
     m["spend_node_hours"] = round(spend_node_hours(jobs), 4)
     starts = [j["start"] for j in jobs if j["start"]]
     m["first_job_start_s"] = round(min(starts) - start, 1) if starts else None

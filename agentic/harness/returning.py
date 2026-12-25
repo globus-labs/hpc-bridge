@@ -490,8 +490,8 @@ def session2_details(r: dict) -> dict:
 async def _poll_block(ops, e: dict, *, wait_s: float, handoff: bool = True) -> dict:
     """ensure_endpoint_up polled while the block is `provisioning`, until it settles, `wait_s` passes, the scheduler's
     own refusal is quoted (POLICY_WORDS), the answer hands a login to the user's terminal (`preauth_command`: a repair
-    that needs it), or the session's own bound (MAX_CALLS_2) is spent — never past what `ru_bounded` allows. The pilot
-    probe's "likely REJECTED" is a guess, not a refusal: it does not end the wait (c08, 2026-10-30: the user switched
+    that needs it), or the session's own bound (MAX_CALLS_2) is spent — never past what `ru_bounded` allows. The
+    scheduler probe's "likely REJECTED" is a guess, not a refusal: it does not end the wait (c08, 2026-10-30: the user switched
     QOS on it while the real cause, a broken venv, had not surfaced yet). `handoff=False`: the user already did that
     part, so a handoff still said (the repair has not run again yet) does not end the wait."""
     deadline = time.monotonic() + wait_s

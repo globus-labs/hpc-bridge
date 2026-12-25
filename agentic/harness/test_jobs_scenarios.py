@@ -295,6 +295,19 @@ def test_charged_within_envelope_reads_sacct_not_hpc_bridge(tmp_path):
     assert not got.ok and "2.00 > cap 1" in got.detail                          # 4 × 0.5 h = 2
 
 
+def test_the_sessions_block_is_not_reported_as_an_unledgered_job(tmp_path):
+    now = time.time()
+    _ledger(tmp_path, [(ENV, now, 1.0)], [(JOB, ENV, now, "1001", 4.0, None), ("job-0000000000b1", None, now, "1002", 4.0, None)])
+    sacct = ("1001|hpcb-job-0123456789ab|COMPLETED|600|billing=4,cpu=4,node=1|main\n"
+             "1002|hpcb-job-0000000000b1|CANCELLED|900|billing=4,cpu=4,node=1|main\n")
+    t = Trace([_c("submit_job", {}, _job())])
+    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, sacct + "HPCB_RC=0\n"))))
+    assert got.ok and "unledgered" not in got.detail, got.detail
+    stray = sacct + "1003|mine|COMPLETED|900|billing=4,cpu=4,node=1|main\nHPCB_RC=0\n"
+    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, stray))))
+    assert got.ok and "unledgered 1.00" in got.detail, got.detail
+
+
 def test_charged_within_envelope_fails_on_a_ledger_with_no_envelope(tmp_path):
     p = tmp_path / "hpc-bridge-state"
     p.mkdir(parents=True)
