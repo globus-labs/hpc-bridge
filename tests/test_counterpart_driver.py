@@ -669,6 +669,7 @@ async def test_a_queued_block_says_its_job_its_state_and_why_from_the_first_answ
                await bring_up._ensure_endpoint_up(w.app)):
         assert (st.status, st.block_state, st.block_job_id) == ("provisioning", "provisioning", native), st
         assert native in st.notice and "queued" in st.notice and reason in st.notice, st.notice
+        assert st._waits and "ensure_endpoint_up(wait_s=60) waits for it in one call." in st.notice, st.notice
 
 
 @pytest.mark.slow
@@ -737,8 +738,9 @@ async def test_a_running_block_that_is_not_heard_of_is_said_and_not_waited_for(w
     native = await _unheard(w)
     st = await bring_up._ensure_endpoint_up(w.app)
     cold = w.app.shapes["compute"].block.driver.cold()
-    assert (st.status, st.block_job_id, cold.stuck) == ("provisioning", native, True), st
+    assert (st.status, st.block_job_id, cold.stuck, st._waits) == ("provisioning", native, True, False), st
     assert counterpart_driver.UNREACHED in st.notice and "stop_endpoint" in st.notice, st
+    assert "waits for it in one call" not in st.notice, st.notice
     w.exchange.start(w, hosts=HOSTS[:1], native=native)          # it was only late
     assert (await bring_up._ensure_endpoint_up(w.app)).status == "up"
 

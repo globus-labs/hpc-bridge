@@ -131,7 +131,7 @@ async def test_a_replacement_inside_the_trust_window_is_refused_and_asked_for(tm
     assert runner.canaries == canaries                   # ...so only the guard could catch it
     assert "!= 112 ]" in runner.commands[-1]
     _assert_refused_and_kicked(out, rt, "112", "113")
-    assert "stop_endpoint releases it if the user declines" in out.notice
+    assert "nothing can cancel it on this endpoint" in out.notice
     assert not _side(tmp_path).exists()                  # the command did NOT run on job 113
 
     # nothing more is sent until the user confirms; the reason stays in front of the agent

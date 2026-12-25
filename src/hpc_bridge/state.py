@@ -37,8 +37,8 @@ def _state_dir() -> Path:
     configured = os.environ.get("HPC_BRIDGE_STATE_DIR")
     if not configured and os.environ.get("HPC_BRIDGE_TEST_GUARD") == "1":
         # hpc-bridge's own unit tier sets the flag (tests/conftest.py) with a tmp state dir: reaching the default here
-        # means a test escaped that isolation (found 2026-10-16: an empty ~/.hpc-bridge/sent-checks/ appeared in the
-        # maintainer's state dir). An explicit flag, never "running under pytest": a third party's pytest-driven agent
+        # means a test escaped that isolation (found 2026-10-16: an empty directory appeared in the maintainer's
+        # state dir). An explicit flag, never "running under pytest": a third party's pytest-driven agent
         # eval launches hpc-bridge too, and must keep its normal state dir.
         raise RuntimeError("hpc-bridge: a test reached the real ~/.hpc-bridge — set HPC_BRIDGE_STATE_DIR "
                            "(tests/conftest.py does, for tests under tests/)")
