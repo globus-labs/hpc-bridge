@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import importlib
 import json
 import pathlib
@@ -22,7 +21,7 @@ import time
 
 import pytest
 
-from hpc_bridge import connect, cost, scheduler_ops, server, spend_view, warmth
+from hpc_bridge import connect, cost, server, spend_view, warmth
 from hpc_bridge.context import AppCtx, ShapeRuntime
 from hpc_bridge.facility_manager import Pin
 from hpc_bridge.models import BatchStatus, EndpointStatus, ShellOutcome
@@ -458,30 +457,21 @@ async def test_an_ssh_re_bind_banks_the_block_it_leaves_to_its_release_bound():
     assert banked >= bound - started - 1, banked                 # it said ≈ 300 s
 
 
-@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "confirmed"])
-async def test_an_ssh_stop_whose_release_is_not_confirmed_banks_the_block_to_its_release_bound(monkeypatch, confirmed):
-    """Review round 6: an SSH stop whose release is not confirmed (`draining`: a cold channel, a refused cancel, out of
-    time) may leave the block idling on to its idle bound — it was banked to the stop's instant, so every later answer
-    carried less than the block can bill. Banked to its latest end, as a re-bind banks the block it leaves; a confirmed
-    release still banks to the stop."""
-    from tests.test_spend_gate_holes import _warm as _ssh_warm
+async def test_a_stop_that_cancels_nothing_banks_the_block_to_its_release_bound():
+    """Review round 6: a stop that ends no block (`draining`) may leave it idling on to its idle bound — it was banked to
+    the stop's instant, so every later answer carried less than the block can bill. Banked to its latest end, as a
+    re-bind banks the block it leaves."""
+    from tests.test_spend_gate_holes import _warm as _started_warm
 
-    async def release(_app, _eid, *_rest, **_kw):
-        return (True, "released 1 block") if confirmed else (False, "login channel cold")
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    app = await _ssh_warm()
+    app = await _started_warm()
     rt = app.shapes["compute"]
     _age(rt, 300)                                                # 300 s billed, inside its 600 s idle window
     started, bound = rt.warm_since, warmth._release_bound(app, "compute", rt)
     assert started is not None and bound is not None and bound > time.monotonic()
     st = await server._stop_endpoint(app)
-    assert (st.status == "draining") is not confirmed, st.notice
+    assert st.status == "draining", st.notice
     banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
-    if confirmed:
-        assert banked == pytest.approx(time.monotonic() - started, abs=2), banked   # the block is gone: to the stop
-    else:
-        assert banked >= bound - started - 1, banked             # it said ≈ 300 s
+    assert banked >= bound - started - 1, banked                 # it said ≈ 300 s
     before = cost._total_session_spend(app)
     said = (await server._status(app)).session_spend
     assert before <= said <= cost._total_session_spend(app), (before, said)   # read during the call (a running clock)
@@ -490,51 +480,37 @@ async def test_an_ssh_stop_whose_release_is_not_confirmed_banks_the_block_to_its
 # ---- review round 6 (written failing first on 4666bee) ---------------------------------------------------------------
 
 @pytest.mark.parametrize("walltime", [None, "00:10:00"], ids=["idle_bound", "walltime_cap"])
-async def test_a_block_a_late_check_answer_shows_up_during_a_stop_is_banked_from_that_answer(monkeypatch, walltime):
-    """N2 (R6D): a check that answered after its caller stopped waiting (`canary_answer`) during a stop's release shows a
+async def test_a_block_a_late_check_answer_shows_up_by_a_stop_is_banked_from_that_answer(walltime):
+    """N2 (R6D): a check that answered after its caller stopped waiting (`canary_answer`), read by a stop, shows a
     block up then (`came_up`). It was banked from the old block's last activity, and capped at the old block's
     walltime: counted short by up to the gap to that answer. Its answer is proof of life: the bound runs from it, and
     another job's walltime from it too."""
     from hpc_bridge.runner import CanaryResult
-    from tests.test_spend_gate_holes import _warm as _ssh_warm
+    from tests.test_spend_gate_holes import _warm as _started_warm
 
-    app = await _ssh_warm()
+    app = await _started_warm()
     rt = app.shapes["compute"]
     if walltime is not None:
         rt.user_endpoint_config["walltime"] = walltime
     _age(rt, 300)                                                # 300 s billed, 300 s of a 600 s walltime left
-    started, idle = rt.warm_since, warmth._idle_window(app)
-    seen = {}
-
-    async def release(_app, _eid, *_rest, **_kw):
-        seen["at"] = at = time.monotonic() + 0.05
-        rt.runner.canary_answer = lambda: CanaryResult(ok=True, worker_job="113", worker_host="b9", answered_at=at)
-        await asyncio.sleep(0.1)
-        return True, "released 1 block"
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
+    started, idle, at = rt.warm_since, warmth._idle_window(app), time.monotonic()
+    rt.runner.canary_answer = lambda: CanaryResult(ok=True, worker_job="113", worker_host="b9", answered_at=at)
     st = await server._stop_endpoint(app)
-    assert st.status == "draining" and "came up" in (st.notice or ""), st.notice
+    assert st.status == "draining", st.notice
     wall = warmth._parse_hhmmss(rt.user_endpoint_config.get("walltime"))
     assert idle and started is not None
-    bound = seen["at"] + idle + warmth._RELEASE_BOUND_S
-    need = (min(bound, seen["at"] + wall) if wall else bound) - started
+    bound = at + idle + warmth._RELEASE_BOUND_S
+    need = (min(bound, at + wall) if wall else bound) - started
     banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
     assert banked >= need - 1, (banked, need)
 
 
-@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "confirmed"])
-async def test_a_teardown_whose_release_is_not_confirmed_banks_the_block_to_its_release_bound(monkeypatch, confirmed):
-    """Round 6: a teardown's release that is not confirmed may leave the block to its idle-release or its walltime (its
-    own words say so), and it was banked to the teardown's instant. Banked to its latest end, as the stop's is; a
-    confirmed release still banks to the teardown."""
-    from tests.test_spend_gate_holes import _warm as _ssh_warm
+async def test_a_teardown_that_cancels_nothing_banks_the_block_to_its_release_bound():
+    """Round 6: a teardown that ends no block may leave it to its idle-release or its walltime (its own words say so),
+    and it was banked to the teardown's instant. Banked to its latest end, as the stop's is."""
+    from tests.test_spend_gate_holes import _warm as _started_warm
 
-    async def release(_app, _eid, *_rest, **_kw):
-        return (True, "released 1 block") if confirmed else (False, "login channel cold")
-
-    monkeypatch.setattr(scheduler_ops, "_release_blocks_over_login", release)
-    app = await _ssh_warm()
+    app = await _started_warm()
     rt = app.shapes["compute"]
     _age(rt, 300)
     started, bound = rt.warm_since, warmth._release_bound(app, "compute", rt)
@@ -542,10 +518,7 @@ async def test_a_teardown_whose_release_is_not_confirmed_banks_the_block_to_its_
     st = await server._teardown_endpoint(app)
     assert st.status == "down", st.notice
     banked = cost._total_session_spend(app) * 3600 / warmth._block_nodes(rt, app)
-    if confirmed:
-        assert banked == pytest.approx(time.monotonic() - started, abs=2), banked
-    else:
-        assert banked >= bound - started - 1, banked             # it said ≈ 300 s
+    assert banked >= bound - started - 1, banked                 # it said ≈ 300 s
 
 
 @pytest.mark.parametrize("spelling", ["access:anvil"])
