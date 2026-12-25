@@ -297,8 +297,8 @@ async def test_one_admission_pass_sends_at_most_its_bytes_and_the_rest_waits(tmp
     pass sends them. Before: the window's two chunks of 16 rows went in one pass, whatever their size. (On a facility's
     endpoint, whose tasks the SDK sends. A pass on hpc-bridge's own jobs keeps the same bound.)"""
     from hpc_bridge import server
+    from tests.support.facility_pool import _BlockRunner, _opened
     from tests.support.facility_world import _mep_app
-    from tests.test_campaign_phase3a import _BlockRunner, _opened
 
     budget = 300_000
     monkeypatch.setattr(work_queue, "PASS_MAX_BYTES", budget, raising=False)

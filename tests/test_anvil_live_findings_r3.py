@@ -141,6 +141,7 @@ async def _stopped(tmp_path):
     return w, h
 
 
+@pytest.mark.slow
 @pytest.mark.usefixtures("rows_quick")
 async def test_r3_4_after_a_stop_a_new_batchs_yes_starts_its_block_and_admits_it(tmp_path):
     """The yes counts for the config, as a resume's does and as ensure_endpoint_up's yes after a stop starts it: the
@@ -157,6 +158,7 @@ async def test_r3_4_after_a_stop_a_new_batchs_yes_starts_its_block_and_admits_it
     assert done.counts.done == 2, (done.counts, done.notice)
 
 
+@pytest.mark.slow
 @pytest.mark.usefixtures("rows_quick")
 async def test_r3_4_a_new_batch_without_the_yes_on_a_retired_config_asks_once_and_records_nothing(tmp_path):
     """A block a yes brought back after the stop, but a config the stop retired: with no yes on the call, nothing is
