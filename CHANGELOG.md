@@ -49,9 +49,12 @@ What you see:
 - Each node of such a block samples itself once a minute for the node-health page (`hpc-bridge dashboard`): a session's
   block and a campaign are each one row there, with all their nodes. A block that released itself reads "ended" once the
   scheduler has been read.
-- Machines that share one home directory (ALCF's Polaris, Crux and Sophia) no longer take each other's proxy setting: a
-  block's or a swarm's job script tells the node program its own facility's way to the exchange. Before, the last
-  machine a block was started on decided it for all, and a block on another could come up, bill and never answer.
+- Machines that share one home directory (ALCF's Polaris, Crux and Sophia) no longer take each other's proxy setting:
+  each job's script tells the node program its own facility's way to the exchange. Before, the last machine a block was
+  started on decided it for all, and a block on another could come up, bill and never answer. The same goes for what
+  watches a job: the stewards and node samples of a `submit_job` job, and of a block on Polaris's or Crux's facility
+  endpoint, could go silent (the work itself was not affected). A block's configuration on those two endpoints changes
+  with this, so one that an earlier version started there is not picked up again.
 - A block or a campaign's block that hpc-bridge stopped reads "cancelled" on PBS Pro too (ALCF's Crux). Its exit code
   there is 143, and it had read "failed".
 - Where the registry says a facility's compute nodes cannot reach the exchange (`node_exchange: none`), no block or

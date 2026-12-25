@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import login, sched_jobs, stewards, telemetry
+from hpc_bridge import login, node_install, sched_jobs, stewards, telemetry
 from hpc_bridge.ledger import Ledger, Owner
 from tests.support import node_home
 from tests.test_exchange_cut import _until
@@ -42,6 +42,7 @@ BASH = shutil.which("bash")
 pytestmark = [pytest.mark.skipif(BASH is None, reason="needs bash")]
 JOB = "job-0123456789ab"
 BOX = str(uuid.uuid4())
+PROXY = "http://proxy.example.invalid:3128"   # the job's own facility's way to the exchange
 
 
 def _spec(app, **kw):
@@ -68,7 +69,7 @@ def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_bef
     text = sched_jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
                                  steward=BOX)
     lines = text.split("\n")
-    added = sched_jobs.sampler_lines(JOB, BOX, spec.walltime_s, sched="slurm", nodes=3, whole_node=True)
+    added = sched_jobs.sampler_lines(JOB, BOX, spec.walltime_s, sched="slurm", nodes=3, whole_node=True, proxy=None)
     start = lines.index(added[0])
     assert lines[start:start + len(added)] == added
     keeper = next(i for i, ln in enumerate(lines) if ln.startswith("__hpcb_keep()"))
@@ -87,6 +88,41 @@ def test_a_multi_node_job_s_script_starts_its_samplers_after_its_steward_and_bef
     assert p.returncode == 0, p.stderr
 
 
+@pytest.mark.parametrize("own,other", [(PROXY, None), (None, PROXY)], ids=["a proxy", "directly"])
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
+def test_a_job_s_monitors_go_out_as_its_own_facility_does_whichever_wrote_the_home_last(on, tmp_path, sched, own,
+                                                                                         other):
+    """Machines that share a home share its counterpart.json, and the last install's proxy is there (Crux and Sophia,
+    live 2026-12-25). The job's own script, run: its steward's attach and its samplers, whichever launcher starts
+    them, are told its own facility's way to the exchange, or that it has none."""
+    on.app.facility.profile.scheduler = sched
+    on.app.facility.profile.node_proxy = other                       # the last install: the other machine's
+    installed = node_install.node_config(on.app, "https://exchange.example.invalid")
+    on.app.facility.profile.node_proxy = own
+    nh = on.home / node_install.COUNTERPART_DIR
+    node_home.program(nh / node_home.ARCH / "venv" / "bin" / "python", "#!/bin/sh\nexit 0\n")
+    (nh / "counterpart.py").write_bytes(node_install.shipped())
+    (nh / "counterpart.json").write_text(json.dumps(installed, sort_keys=True))
+    ways = on.home / "ways"
+    ways.touch()
+    node_home.program(nh / node_install.NODE_PYTHON,                 # notes how each role was told to go out, and ends
+                      f'#!/bin/sh\necho "$3=${{HPCB_COUNTERPART_PROXY-unset}}" >> "{ways}"\n'
+                      f'exit {sched_jobs.ATTACH_STOP}\n')
+    launcher = {"slurm": tmp_path / "bin" / "srun", "pbs": tmp_path / "pals" / "bin" / "mpiexec"}[sched]
+    node_home.program(launcher, '#!/bin/sh\nif [ "$1" = --version ]; then echo "slurm 23.11.4"; exit 0; fi\n'
+                                'while [ "${1#/}" = "$1" ]; do shift; done\nexec "$@"\n')   # its options, then runs it
+    (tmp_path / "nodefile").write_text("c1\nc2\nc3\n")
+    spec = _spec(on.app, command=f'while [ "$(wc -l < "{ways}")" -lt 2 ]; do sleep 0.05; done')
+    text = sched_jobs.job_script(on.app, job_id=JOB, envelope_id="env-0123456789ab", spec=spec, deadline=time.time(),
+                                 steward=BOX)
+    Path(sched_jobs.job_dir(on.app, JOB)).mkdir(parents=True)
+    subprocess.run([BASH], input=text, text=True, check=True, timeout=30, stdout=subprocess.DEVNULL,
+                   env={"PATH": f"{launcher.parent}:{os.environ['PATH']}", "HOME": str(on.home),
+                        "PBS_NODEFILE": str(tmp_path / "nodefile")})
+    assert installed.get("proxy") == other and sorted(ways.read_text().splitlines()) == [
+        f"sampler={own or ''}", f"steward={own or ''}"]
+
+
 @pytest.mark.parametrize("case", ["one_node", "no_steward", "may_not_carry"])
 def test_no_sampler_where_the_job_has_one_node_no_steward_or_may_not_carry_a_node_process(on, case):
     spec = _spec(on.app, nodes=1) if case == "one_node" else _spec(on.app)
@@ -98,7 +134,7 @@ def test_no_sampler_where_the_job_has_one_node_no_steward_or_may_not_carry_a_nod
 
 
 def test_a_gpu_job_s_samplers_share_its_gpus_and_an_array_task_s_carry_its_index():
-    gpu = sched_jobs.sampler_lines(JOB, BOX, 3600, sched="slurm", nodes=2, gpus=4)
+    gpu = sched_jobs.sampler_lines(JOB, BOX, 3600, sched="slurm", nodes=2, gpus=4, proxy=None)
     [line] = [ln for ln in gpu if ln.strip().startswith("srun --overlap")]
     assert " --gres=gpu:4 " in line and "--whole-node" not in line
     assert '${__hpcb_task:+--task "$__hpcb_task"}' in line
@@ -133,7 +169,7 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
                                                             sort_keys=True))
     node_home.program(tmp / "nh" / arch / "venv" / "bin" / "python", "#!/bin/sh\nexit 0\n")
     (tmp / "nodefile").write_text(nodefile)
-    lines = sched_jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3)
+    lines = sched_jobs.sampler_lines(JOB, BOX, 3600, sched=sched, nodes=3, proxy=PROXY)
     script = "\n".join([f'__hpcb_sw={"1" if installed else ""}; __hpcb_nh="{tmp}/nh"; __hpcb_dir="{d}"; '
                         '__hpcb_t0=1700000000.5',
                         f'__hpcb_task="{task}"; __hpcb_s="${{__hpcb_task:+.$__hpcb_task}}"',
@@ -148,7 +184,8 @@ def _launch(tmp: Path, sched: str, path: list[Path], *, task: str = "", nodefile
 
 
 def _cmd(tmp: Path, task: str = "") -> list[str]:
-    return [f"{tmp}/nh/node-python", f"{tmp}/nh/counterpart.py", "--role", "sampler", "--mailbox", BOX,
+    return ["/usr/bin/env", f"HPCB_COUNTERPART_PROXY={PROXY}", f"{tmp}/nh/node-python", f"{tmp}/nh/counterpart.py",
+            "--role", "sampler", "--mailbox", BOX,
             "--record", JOB, "--dir", f"{tmp}/job", "--lead", os.uname().nodename, "--walltime-s", "3600", "--t0",
             "1700000000.5", *(["--task", task] if task else [])]
 

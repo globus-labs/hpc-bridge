@@ -86,16 +86,16 @@ def test_the_ported_checker_still_catches_what_a9_caught():
 def test_the_snippet_survives_its_concatenation_and_parses_under_bash():
     if BASH is None:
         pytest.skip("needs bash")
-    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 7200)
+    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 7200, proxy="http://proxy.example.invalid:3128")
     for own in ("module load x && source /home/u/gce/bin/activate", "true", ""):
         text = f"{s}; {own}" if own else s
         assert subprocess.run([BASH, "-n", "-c", text], capture_output=True).returncode == 0, text
 
 
 @pytest.mark.parametrize("bad", [dict(mailbox="not-a-uuid"), dict(record="blk 7"), dict(record="x;rm -rf ~"),
-                                 dict(record="$(id)"), dict(record=""), dict(walltime_s=0)])
+                                 dict(record="$(id)"), dict(record=""), dict(walltime_s=0), dict(proxy="x y")])
 def test_a_bad_value_never_becomes_text(bad):
-    kw = dict(mailbox=MAILBOX, record="blk-7", walltime_s=60) | bad
+    kw = dict(mailbox=MAILBOX, record="blk-7", walltime_s=60, proxy=None) | bad
     with pytest.raises(ValueError):
         stewards.snippet(**kw)
 
@@ -196,7 +196,7 @@ class _Block:
         worker.write_text(_STUB_WORKER)
         worker.chmod(0o755)
         self.dir = nh / "jobs" / "4242"
-        wi = f"{stewards.snippet(MAILBOX, 'blk-7', 1800)}; {own}"
+        wi = f"{stewards.snippet(MAILBOX, 'blk-7', 1800, proxy=None)}; {own}"
         script = tmp / "parsl.submit"
         script.write_text(_PARSL_SCRIPT.format(worker_init=wi, worker=worker))
         e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "SLURM_JOB_ID": "4242",
@@ -486,7 +486,7 @@ async def test_a_campaigns_pool_blocks_carry_its_steward_and_flag_off_its_config
             assert box is None and "--role steward" not in json.dumps(wires[on]) and hub.box_kinds == {}
             continue
         assert box is not None and box["mailbox"] and hub.box_kinds == {box["mailbox"]: "campaign"}
-        assert wires[on]["worker_init"].startswith(stewards.snippet(box["mailbox"], cid, 3600))
+        assert wires[on]["worker_init"].startswith(stewards.snippet(box["mailbox"], cid, 3600, proxy=None))
         assert hub.ended == []                                        # its placement was used
 
     def strip(d: dict) -> dict:   # (each open's own pool, too)

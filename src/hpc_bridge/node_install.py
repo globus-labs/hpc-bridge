@@ -111,6 +111,16 @@ def node_config(app: AppCtx, exchange_url: str) -> dict[str, Any]:
     return cfg
 
 
+def proxy_word(proxy: str | None) -> str:
+    """The way to the exchange, as an assignment a script puts before the node program's command: the facility's own
+    `node_proxy`, or that it has none. Every start says it, whichever role (a block's node program, a job's steward and
+    samplers, a facility endpoint's block's steward: `stewards.snippet`), because machines that share a home share its
+    counterpart.json too, and the last install's proxy is the one there (Crux and Sophia, live 2026-12-25). It goes
+    before the file's own (counterpart.read_config), and no command a node program runs ever gets it. A variable, never
+    a flag: a node program of an earlier build passes over it."""
+    return f"HPCB_COUNTERPART_PROXY={shlex.quote(proxy or '')}"
+
+
 def _sha(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 

@@ -82,6 +82,7 @@ POLARIS_SCHEMA = json.loads((LIVE / "alcf-polaris.schema.json").read_text())
 REAL = [("anvil", ANVIL_TEMPLATE, ANVIL_SCHEMA, True), ("delta", DELTA_TEMPLATE, DELTA_SCHEMA, True),
         ("polaris", POLARIS_TEMPLATE, POLARIS_SCHEMA, False)]
 LABEL = stewards.facility_label(MAILBOX)
+PROXY = "http://proxy.example.invalid:3128"   # a facility's own way to the exchange
 YOURSELF = "`qdel 41`"   # the user's own cancel of the block's job: Polaris is PBS
 
 
@@ -98,7 +99,7 @@ def no_login(monkeypatch):
 # ---- the facility snippet --------------------------------------------------------------------------------------------
 
 def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_blocks_lay_down():
-    s = stewards.snippet(MAILBOX, LABEL, 300)
+    s = stewards.snippet(MAILBOX, LABEL, 300, proxy=None)
     assert snippet_problems(s) == [] and "\n" not in s and s.endswith(" & :")
     for part in (f"--mailbox {MAILBOX}", f"--record {LABEL}", "--walltime-s 300", "--cred-wait-s 300",
                  "--dir $__hpcb_sd", "--role steward", "__hpcb_nh=$HOME/.hpc-bridge/counterpart;",
@@ -109,7 +110,7 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_b
     assert "rm -f $__hpcb_sd/laid" not in s             # a requeued run keeps its earlier run's (review round 3)
     for never in ("token", "credential", "Bearer", "proxy", "export "):
         assert never not in s                           # ids and paths only: never a value
-    pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300)   # a pool block: no task of its own
+    pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, proxy=None)   # a pool block: no task of its own
     assert "while [ ! -e $__hpcb_nh/laid ] || [ ! -x $__hpcb_nh/node-python ]; do" in pool
     assert "rm -f" not in pool.split("__hpcb_s()")[0].split("steward.up;")[1] and snippet_problems(pool) == []
     assert f"blk-{uuid.UUID(MAILBOX).hex[:12]}" == LABEL
@@ -119,13 +120,25 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_b
             assert subprocess.run([BASH, "-n", "-c", text], capture_output=True).returncode == 0, text
 
 
+def test_a_facility_with_a_proxy_says_it_to_its_steward_alone_and_one_with_none_keeps_its_config():
+    """Machines that share a home share its counterpart.json, and the last install's proxy is there (Crux and Sophia,
+    live 2026-12-25): a Polaris campaign's steward read what a later Sophia setup left, and went silent."""
+    for record in (LABEL, "camp-0123456789ab"):
+        plain, s = (stewards.snippet(MAILBOX, record, 300, proxy=p) for p in (None, PROXY))
+        assert s.count(PROXY) == 1 and snippet_problems(s) == []
+        assert s == plain.replace("exec ", f"exec env HPCB_COUNTERPART_PROXY={PROXY} ") != plain
+    for odd in ("proxy.example.invalid:3128", "http://x:1; rm -rf ~", "http://u:p@x:1", "http://x:1/$(id)"):
+        with pytest.raises(ValueError):
+            stewards.snippet(MAILBOX, LABEL, 300, proxy=odd)
+
+
 def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monkeypatch):
     """Review round 2, fix B: the config SENT is the user endpoint a facility routes to — so the snippet carries no
     build's mark (round 1's `cp.<sha12>` changed it with every counterpart.py)."""
-    s = stewards.snippet(MAILBOX, LABEL, 300)
+    s = stewards.snippet(MAILBOX, LABEL, 300, proxy=None)
     sha = hashlib.sha256(node_install.shipped()).hexdigest()
     monkeypatch.setattr(node_install, "shipped", lambda: b"# another build of counterpart.py\n")
-    assert stewards.snippet(MAILBOX, LABEL, 300) == s              # another build: the same text
+    assert stewards.snippet(MAILBOX, LABEL, 300, proxy=None) == s  # another build: the same text
     assert sha[:12] not in s and "cp." not in s
     assert stewards.shipped_sha() == hashlib.sha256(b"# another build of counterpart.py\n").hexdigest()
 
@@ -134,6 +147,7 @@ def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monk
 # a rename): a test that waits for `ran` to exist then reads all of it — `echo … > ran` made the file before it
 # wrote the line, and a loaded test run read it empty (2026-12-15: "expected at least 2, got 0").
 _RAN_STUB = ('#!/bin/sh\nd="$HOME/.hpc-bridge/counterpart/jobs/$SLURM_JOB_ID"\n'
+             'echo "${HPCB_COUNTERPART_PROXY-unset}" > "$d/way"\n'
              'echo "$PPID $*" > "$d/ran.new" && mv "$d/ran.new" "$d/ran"\nsleep 60\n')
 
 
@@ -155,7 +169,7 @@ def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_
     (nh / "credential.exp").write_text(f"{time.time() + 86400!r}\n")             # an older credential, still good
     (nh / "jobs" / "4241").mkdir(parents=True)
     (nh / "jobs" / "4241" / "laid").touch()                                       # another job's lay-down
-    s = stewards.snippet(MAILBOX, LABEL, 300)
+    s = stewards.snippet(MAILBOX, LABEL, 300, proxy=None)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; echo payload > {tmp_path}/payload; sleep 60"], env=env,
                              start_new_session=True)
@@ -189,7 +203,7 @@ def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_dow
     node_home.program(nh / node_install.NODE_PYTHON, _RAN_STUB)
     (nh / "jobs" / "4242").mkdir(parents=True)
     (nh / "jobs" / "4242" / "laid").touch()             # the earlier run's lay-down marked this job
-    s = stewards.snippet(MAILBOX, LABEL, 300)
+    s = stewards.snippet(MAILBOX, LABEL, 300, proxy=None)
     env = {"HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; sleep 60"], env=env, start_new_session=True)
     ran = nh / "jobs" / "4242" / "ran"
@@ -218,7 +232,7 @@ def test_a_pool_block_waits_for_a_node_program_its_launch_line_can_run_not_an_ol
     looks = tmp_path / "looks"
     looks.write_text("")
     node_home.program(tmp_path / "bin" / "sleep", f'#!/bin/sh\necho >> "{looks}"\nexec /bin/sleep 0.05\n')
-    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 300)
+    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, proxy=PROXY)
     env = {"HOME": str(tmp_path / "home"), "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; /bin/sleep 60"], env=env, start_new_session=True)
     ran = nh / "jobs" / "4242" / "ran"
@@ -236,6 +250,7 @@ def test_a_pool_block_waits_for_a_node_program_its_launch_line_can_run_not_an_ol
         ppid, script, *argv = ran.read_text().split()
         assert int(ppid) == shell.pid and script == str(nh / "counterpart.py")
         assert argv[argv.index("--record") + 1] == "camp-0123456789ab"
+        assert (nh / "jobs" / "4242" / "way").read_text().strip() == PROXY   # as its facility's entry says
     finally:
         os.killpg(shell.pid, signal.SIGKILL)
         shell.wait()
@@ -301,13 +316,16 @@ def _compute(app: AppCtx) -> dict:
     return {**warmth._seed_uec(app, "compute"), "account": ACCOUNT}
 
 
+@pytest.mark.parametrize("proxy", [None, PROXY], ids=["directly", "a proxy"])
 @pytest.mark.parametrize("eid,template,schema,own", REAL, ids=[r[0] for r in REAL])
-def test_the_facility_snippet_renders_through_the_real_templates_before_their_own_init(eid, template, schema, own):
+def test_the_facility_snippet_renders_through_the_real_templates_before_their_own_init(eid, template, schema, own,
+                                                                                       proxy):
     app, fac = _fac(eid, template, schema)
+    fac.node_proxy = proxy   # (its catalog entry's: MEPFacility.from_entry)
     uec = _compute(app)
     key = stewards.key_of(MAILBOX, LABEL)
     bare, keyed = fac.dispatch_uec(dict(uec)), fac.dispatch_uec({**uec, stewards.KEY: key})
-    text = stewards.snippet(MAILBOX, LABEL, _parse_hhmmss(uec["walltime"]))
+    text = stewards.snippet(MAILBOX, LABEL, _parse_hhmmss(uec["walltime"]), proxy=proxy)
     assert stewards.KEY not in keyed and stewards.KEY not in bare
     assert {k: v for k, v in keyed.items() if k != "worker_init"} == {k: v for k, v in bare.items()
                                                                        if k != "worker_init"}
@@ -1238,13 +1256,15 @@ async def test_a_facility_pools_placement_needs_a_landed_lay_down(monkeypatch, h
     assert got is not None and got.placement.why_none == "installing"
 
 
-async def test_a_facility_pools_wire_carries_its_steward_only_as_an_added_line(monkeypatch, hub, no_login):
+@pytest.mark.parametrize("proxy", [None, PROXY], ids=["directly", "a proxy"])
+async def test_a_facility_pools_wire_carries_its_steward_only_as_an_added_line(monkeypatch, hub, no_login, proxy):
     app = await _mep(monkeypatch, hub, on=True)
+    app.facility.node_proxy = proxy
     spec = work_queue.parse_pool({"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "account": ACCOUNT})
     bare = mep_pool.fit_facility_pool(app, spec, pool_token=7)
     key = stewards.key_of(MAILBOX, "camp-0123456789ab")
     keyed = mep_pool.fit_facility_pool(app, spec, pool_token=7, steward=key)
-    text = stewards.snippet(MAILBOX, "camp-0123456789ab", spec.walltime_s)
+    text = stewards.snippet(MAILBOX, "camp-0123456789ab", spec.walltime_s, proxy=proxy)
     assert keyed.wire["worker_init"].startswith(text)
     assert {k: v for k, v in keyed.wire.items() if k != "worker_init"} == {k: v for k, v in bare.wire.items()
                                                                             if k != "worker_init"}

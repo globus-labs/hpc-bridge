@@ -37,7 +37,7 @@
 > - **`MailboxGone` is the exchange's own word** that the program closed its mailbox (its commands were stopped first). Whether the job ended is the scheduler's to say.
 > - **A submit is sent once.** An `unknown` one is looked for, never repeated.
 > - **`body` is a swarm's job too.** A new flag is said only where the job is not as every swarm's, so a swarm's script stays what it was.
-> - **The script says the facility's way to the exchange** (`HPCB_COUNTERPART_PROXY`: its `node_proxy`, or empty for none), and the program takes that over counterpart.json's ([[counterpart]] `read_config`). That file is the home's, and machines that share a home (ALCF's Polaris, Crux and Sophia) have different ways out: the last install's won, so a Crux block came up, billed and never answered (live, 2026-12-25). A variable and not a flag: an earlier build's program passes over it, and would stop at a flag. No command gets it.
+> - **The script says the facility's way to the exchange** (`HPCB_COUNTERPART_PROXY`: its `node_proxy`, or empty for none), and the program takes that over counterpart.json's ([[counterpart]] `read_config`). That file is the home's, and machines that share a home (ALCF's Polaris, Crux and Sophia) have different ways out: the last install's won, so a Crux block came up, billed and never answered (live, 2026-12-25). A variable and not a flag: an earlier build's program passes over it, and would stop at a flag. No command gets it. The word is [[node_install]]'s `proxy_word`, which every other script that starts the node program uses too.
 > - It never imports [[swarm_sched]].
 
 ## What it doesn't do

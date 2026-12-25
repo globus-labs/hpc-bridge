@@ -595,7 +595,7 @@ def _mini_job(tmp_path: Path, home: Path, name: str, box: str, payload: str, env
 
     d = tmp_path / name
     d.mkdir()
-    first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, 600, host_ok=host_ok)
+    first, start, wait = sched_jobs.steward_lines("job-0123456789ab", box, 600, host_ok=host_ok, proxy=None)
     text = "\n".join(["#!/bin/bash", first, f'__hpcb_dir="{d}"', '__hpcb_task="${SLURM_ARRAY_TASK_ID:-}"', *start,
                       f"( {payload} )", "__hpcb_rc=$?",
                       'echo "$__hpcb_rc" > "$__hpcb_dir/exit_code${__hpcb_task:+.$__hpcb_task}"', *wait,

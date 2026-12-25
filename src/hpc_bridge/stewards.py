@@ -80,8 +80,9 @@ from typing import Any, Literal
 from . import exchange, ledger_session, live_work, login, node_install, telemetry
 from .config import _parse_hhmmss
 from .context import AppCtx, facility_caps, facility_key, facility_meta, facility_uep
-from .facility.base import UepContract, uep_of
+from .facility.base import UepContract, meta_of, uep_of
 from .ledger import JOB_LIVE, Ledger
+from .models import validate_node_proxy
 from .sizing import pool_mb
 
 # The footprint rule's floors: the memory a node of the allocation holds, in the scheduler's MB (what --mem asks and
@@ -880,7 +881,7 @@ def shipped_sha() -> str:
     return hashlib.sha256(node_install.shipped()).hexdigest()
 
 
-def snippet(mailbox: str, record: str, walltime_s: float) -> str:
+def snippet(mailbox: str, record: str, walltime_s: float, *, proxy: str | None) -> str:
     """The worker_init text that starts the steward of a facility endpoint's block (design §7): one line, ids and a path
     only — never a value, never the token (that is in the facility home's 0600 file). It runs in parsl's batch shell,
     before the launcher:
@@ -911,11 +912,16 @@ def snippet(mailbox: str, record: str, walltime_s: float) -> str:
     steward reports nothing and nothing here waits: the record of a cancel is the scheduler's, and on a stop the
     steward's `end()` answer, `cancelling <job>`, is the first-hand word.
 
-    No proxy here: counterpart.json gives the steward its own (the workers never get it). The text passes the facility
-    templates' rules (`snippet_problems` in tests/test_stewards_blocks.py): unchanged by JSON escaping, no quote, brace,
-    `#`, `: ` or backslash, no leading YAML indicator — which is why the exit step is a function whose body is an `if`
-    (a brace group is not allowed). Raises ValueError for a mailbox that is not a UUID, a record that is not a plain
-    label, or a walltime under a second.
+    `proxy`: the facility's own `node_proxy`, said to the steward alone (the workers never get it), as every script
+    says it (node_install.proxy_word: machines that share a home share its counterpart.json, where the last install's
+    is — Polaris's and Crux's endpoints beside a Sophia setup). A facility with none (Anvil, Delta) gets no word for it
+    rather than an empty one: its steward reads counterpart.json as before, and its text — so its blocks' config —
+    stays what it was. A home shared by a facility endpoint with no proxy and a machine with one would need the word.
+
+    The text passes the facility templates' rules (`snippet_problems` in tests/test_stewards_blocks.py): unchanged by
+    JSON escaping, no quote, brace, `#`, `: ` or backslash, no leading YAML indicator — which is why the exit step is a
+    function whose body is an `if` (a brace group is not allowed). Raises ValueError for a mailbox that is not a UUID, a
+    record that is not a plain label, a walltime under a second, or a proxy that is not http://host:port.
 
     It waits: the node program's install and the credential arrive by a task on the block itself, after its first worker
     answered (`lay_down_soon`), so the first block on a facility home starts before they land. The steward is started by
@@ -949,7 +955,9 @@ def snippet(mailbox: str, record: str, walltime_s: float) -> str:
             "[ $(date +%s) -lt $__hpcb_e ]; do sleep 0.2; done; fi; trap - TERM; kill -s TERM $$; fi")
     head = (f"__hpcb_nh={nh}; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID; mkdir -p $__hpcb_sd; "
             f"rm -f $__hpcb_sd/steward.up; __hpcb_t=; {then}; trap __hpcb_w EXIT; trap __hpcb_t=1 TERM; ")
-    run = (f"$__hpcb_nh/{node_install.NODE_PYTHON} $__hpcb_nh/counterpart.py --role steward --mailbox {box} "
+    way = validate_node_proxy(proxy)   # its form has nothing a shell or a template reads: the word needs no quote
+    run = ((f"env {node_install.proxy_word(way)} " if way else "")
+           + f"$__hpcb_nh/{node_install.NODE_PYTHON} $__hpcb_nh/counterpart.py --role steward --mailbox {box} "
            f"--record {record} --walltime-s {secs}")
     own = record == facility_label(box)   # a session block: its own lay-down's marker; a pool block: the home's
     unlaid = (f"[ ! -e $__hpcb_sd/{LAID} ]" if own else
@@ -1203,7 +1211,8 @@ def into_facility_wire(fac: Any, wire: dict[str, Any], steward: Any, *, walltime
         return wire
     try:
         text = snippet(steward["mailbox"], steward.get("record", ""),
-                       _parse_hhmmss(walltime if walltime is not None else wire.get("walltime")) or UNKNOWN_WALLTIME_S)
+                       _parse_hhmmss(walltime if walltime is not None else wire.get("walltime")) or UNKNOWN_WALLTIME_S,
+                       proxy=meta_of(fac).node_proxy)
     except (TypeError, ValueError):
         return wire
     own = str(wire.get(key) or "")
@@ -1282,7 +1291,8 @@ def facility_renders(app: AppCtx, uec: Mapping[str, Any]) -> bool:
         return False
     if isinstance(props.get(key), dict) and uep_template._schema_problem(key, w1[key], props[key]) is not None:
         return False
-    return adds_only_the_steward(app, w0, w1, snippet(_PROBE, facility_label(_PROBE), walltime_s))
+    return adds_only_the_steward(app, w0, w1, snippet(_PROBE, facility_label(_PROBE), walltime_s,
+                                                      proxy=facility_meta(app).node_proxy))
 
 
 def facility_reattach(app: AppCtx, eid: str, uec: Mapping[str, Any]) -> tuple[bool, dict[str, str] | None]:

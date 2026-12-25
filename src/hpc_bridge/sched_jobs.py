@@ -490,8 +490,9 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     sched = scheduler_of(app)
     lines = job_header(app, job_id=job_id, spec=spec)
     b64 = shlex.quote(base64.b64encode(spec.command.encode()).decode())
-    sw = (steward_lines(job_id, steward, spec.walltime_s, host_ok=steward_host, whole_node=bool(spec.whole_node))
-          if steward is not None else None)
+    proxy = facility_meta(app).node_proxy   # its monitors' way to the exchange, whatever a shared home's file says
+    sw = (steward_lines(job_id, steward, spec.walltime_s, proxy=proxy, host_ok=steward_host,
+                        whole_node=bool(spec.whole_node)) if steward is not None else None)
     if sw is not None:
         lines.append(sw[0])   # the job script's start, first after the directives
     lines += [
@@ -504,8 +505,8 @@ def job_script(app: AppCtx, *, job_id: str, envelope_id: str, spec: Spec, deadli
     if sw is not None:
         lines += sw[1]   # the steward started, before the scrub, the cwd and the session's env
     if samples_every_node(spec, steward, steward_host):   # a sampler on each of its nodes (#395), beside the steward
-        lines += sampler_lines(job_id, str(steward), spec.walltime_s, sched=sched, nodes=spec.nodes, gpus=spec.gpus,
-                               whole_node=bool(spec.whole_node))
+        lines += sampler_lines(job_id, str(steward), spec.walltime_s, sched=sched, nodes=spec.nodes, proxy=proxy,
+                               gpus=spec.gpus, whole_node=bool(spec.whole_node))
     scrub = session_shell.ENDPOINT_VENV_SCRUB.rstrip("\n").split("\n")
     lines += [
         "# hpc-bridge's own endpoint venv is never the job's (session_shell.ENDPOINT_VENV_SCRUB)",
@@ -540,15 +541,15 @@ ATTACH_STOP = 3       # the attach's exit status for "no node process can run he
 WHOLE_NODE_VAR = "HPCB_WHOLE_NODE"   # the attach's word that its job holds its nodes alone (counterpart.WHOLE_NODE_VAR)
 
 
-def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
+def steward_lines(job_id: str, mailbox: str, walltime_s: float, *, proxy: str | None,
                   host_ok: bool = True, whole_node: bool = False) -> tuple[str, list[str], list[str]]:
     """The job.sh lines of a job's steward (vault `Planned/Stewards.md` §7, §15): (the job script's start, first after
     the directives; its start; and the wait, after the exit code is written, for a steward that registered THIS run
     (`steward.up`) to report it — `steward.done`, which the node's process writes once its report went — never more
-    than STEWARD_WAIT_S by the clock: `date +%s`, so the bound holds whatever the loop's own cost). Ids and paths only,
-    never a value: the token is in the facility home's 0600 file. A steward that fails to start or never registers
-    costs the payload nothing. An earlier run's markers are removed first (a requeued job runs the same script in the
-    same directory).
+    than STEWARD_WAIT_S by the clock: `date +%s`, so the bound holds whatever the loop's own cost). Ids, paths and
+    the facility's own way to the exchange (`proxy`: node_install.proxy_word), never a secret: the token is in the
+    facility home's 0600 file. A steward that fails to start or never registers costs the payload nothing. An earlier
+    run's markers are removed first (a requeued job runs the same script in the same directory).
 
     Its start (step 6): the job's steward is an AGENT of its node's ONE shared steward process, never a process of its
     own. A background subshell of the batch shell — the KEEPER, run only where the node program is installed, its output
@@ -597,6 +598,7 @@ def steward_lines(job_id: str, mailbox: str, walltime_s: float, *,
     # environment word, never a flag: a node program installed by an older hpc-bridge ignores it, where an unknown flag
     # would stop its steward
     attach = (f"{WHOLE_NODE_VAR}=1 " if whole_node else "") + (
+              f'{node_install.proxy_word(proxy)} '
               f'"$__hpcb_nh/{node_install.NODE_PYTHON}" "$__hpcb_nh/counterpart.py" --role steward --attach '
               f'--mailbox {box} --record {job_id} --payload --walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" '
               '--dir "$__hpcb_dir" --batch "$1"' + (" --host-ok" if host_ok else ""))
@@ -647,8 +649,8 @@ def samples_every_node(spec: Spec, steward: str | None, steward_host: bool) -> b
 SAMPLER_ROLE_MARK = '"sampler": run_sampler'
 
 
-def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, nodes: int, gpus: int | None = None,
-                  whole_node: bool = False) -> list[str]:
+def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, nodes: int, proxy: str | None,
+                  gpus: int | None = None, whole_node: bool = False) -> list[str]:
     """The job.sh lines that start a sampler on every node of a multi-node job (#395; vault `Planned/Node telemetry.md`
     §1c): `counterpart.py --role sampler` (its process, its lifetime and what it sends: hpc_bridge.counterpart's sampler
     role), one per node, started INSIDE the job by its scheduler's own launcher — never ssh, never nohup — so the
@@ -680,11 +682,14 @@ def sampler_lines(job_id: str, mailbox: str, walltime_s: float, *, sched: str, n
     launcher runs in the background, never waited on, `disown`ed (no job-status line in the user's stderr), and its
     pid goes beside job.sh (`samplers[.<task>].pid`): a steward's checkpoint signals the payload, never the launcher
     (counterpart.payload_targets). The launcher's own words go to `samplers[.<task>].log`, each sampler's to its own
-    `sampler.<host>[.<task>].log`. Ids and paths only, never a value."""
+    `sampler.<host>[.<task>].log`. Ids, paths and the facility's own way to the exchange, never a secret; that way
+    (`proxy`: node_install.proxy_word) goes through `env` in the launched command itself, so it reaches every node
+    whatever variables a launcher passes on."""
     if not JOB_ID.match(job_id):
         raise JobRefusal(f"invalid job id {job_id!r}")
     box = str(uuid.UUID(mailbox))
-    cmd = (f'"$__hpcb_nh/{node_install.NODE_PYTHON}" "$__hpcb_nh/counterpart.py" --role sampler '
+    cmd = (f'/usr/bin/env {node_install.proxy_word(proxy)} '
+           f'"$__hpcb_nh/{node_install.NODE_PYTHON}" "$__hpcb_nh/counterpart.py" --role sampler '
            f'--mailbox {box} --record {job_id} --dir "$__hpcb_dir" --lead "$(uname -n)" '
            f'--walltime-s {int(walltime_s)} --t0 "$__hpcb_t0" ${{__hpcb_task:+--task "$__hpcb_task"}}'
            + (" --whole-node" if whole_node else ""))
