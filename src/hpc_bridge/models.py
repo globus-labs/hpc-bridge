@@ -100,8 +100,8 @@ SizeSource = Literal["this_call", "earlier_call", "proposed", "partition", "faci
 # Where a block's walltime comes from (BlockTerms): ensure_endpoint_up(walltime=…) this call or an earlier one this
 # binding, or the route's default (the registry entry's, the facility details', or a facility endpoint's own).
 WalltimeSource = Literal["this_call", "earlier_call", "default"]
-# The value checks of what reaches a scheduler's command line or a shell, in one place (jobs, pool and
-# scheduler_ops read them; review 2026-12): none of these lets a value become code.
+# The value checks of what reaches a scheduler's command line or a shell, in one place (review
+# 2026-12): none of these lets a value become code.
 # Each is applied with `fullmatch`: a whole value, never a prefix, and never one with a trailing newline (`$` with
 # `match` let '01:00:00\n' through: review 2026-12, round 1).
 NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")                                     # a partition, account, queue

@@ -12,15 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import ledger, ledger_session, live_work, reach, sched_jobs, server, work_queue
+from hpc_bridge import binding, ledger, ledger_session, live_work, reach, sched_jobs, server, work_queue
 from hpc_bridge.ledger import JOB_LIVE, Ledger, LedgerBusy, LedgerError, Owner
 from hpc_bridge.models import JobInfo
 from tests.fake_sched import FakeSched
-from tests.support.sessions import _scripted_login
-from tests.test_batch_phase2a import WHOLE, _app, _confirmed, world  # noqa: F401 - the fixture
+from tests.support import node_block
+from tests.test_batch_phase2a import WHOLE, _app, _confirmed, _new_session, world  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import pytestmark as _phase2a_marks
 from tests.test_block_budget import REACH_ONLY, _block, _no_ledger, _rows
-from tests.test_restart_block_record import EID, _open, _server, _session_1, _Slurm
+from tests.test_restart_block_record import EID, _connect, _open
 
 pytestmark = _phase2a_marks
 
@@ -64,6 +64,13 @@ def test_no_ledger_is_no_work_and_a_busy_one_is_never_taken_for_none(world, monk
     with pytest.raises(LedgerError):
         live_work.read(world.app)                                       # a stop never says "nothing" on this
     assert live_work.seen(world.app) == live_work.LiveWork()            # an answer naming what is elsewhere goes on
+
+
+async def _up(app):
+    """The session's block as `_block` asks for it, with its node running."""
+    st = await node_block.came_up(app.test_world, await _block(app))
+    assert st.status == "up", st
+    return st
 
 
 # ---- a ledger that is there and will not open: never "nothing recorded" ----------------------------------------------
@@ -151,31 +158,32 @@ async def test_a_stop_names_the_blocks_job_and_tells_a_held_ledger_from_a_damage
         scheduler, cancel, opened, op, why, tmp_path, monkeypatch):
     """The block bills on, so the user gets the command that ends it, with its job. A ledger another process holds is
     free again soon; one that cannot be read is the user's to know of at once."""
+    node_block.quick(monkeypatch, tmp_path)
     sched = FakeSched(tmp_path / "sched", scheduler=scheduler, user="u")
     app = _app(tmp_path, sched, scheduler=scheduler, partitions=[WHOLE])
     end = server._stop_endpoint if op == "stop" else server._teardown_endpoint
-    assert (await _block(app)).status == "up"
-    app.shapes["compute"].block.job = "4242"
+    job = (await _up(app)).block_job_id
+    assert job and app.shapes["compute"].block.job == job
     with _unread(app, monkeypatch, why, opened=opened):
         with pytest.raises(LedgerError) as unread:
             live_work.read(app)
         assert isinstance(unread.value, LedgerBusy) is (why == "locked"), unread.value
         st = await end(app)
         assert sched.calls(cancel) == [] and app.state.endpoint_id is not None
-    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == "4242", st
-    assert f"`{cancel} 4242`" in st.notice and "<job>" not in st.notice, st.notice
+    assert st.status == "draining" and st.spend_stopped is False and st.block_job_id == job, st
+    assert f"`{cancel} {job}`" in st.notice and "<job>" not in st.notice, st.notice
     assert ("another hpc-bridge process holds it" in st.notice) is (why == "locked"), st.notice
     assert (await end(app)).status == "down" and "compute" not in app.shapes
 
 
 @pytest.mark.parametrize("opens", [1, 3, 6, None])
 @pytest.mark.parametrize("op", ["stop", "teardown"])
-async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, opens, tmp_path, monkeypatch):
+async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, opens, world, monkeypatch):  # noqa: F811
     """A campaign is recorded there. The stop cannot know it, so it neither asks nor acts: nothing is released or
     cancelled, and it is never `down`. Once the ledger opens, the same call asks about the campaign."""
-    from tests.test_campaign_phase3a import _opened, _world
+    from tests.test_campaign_phase3a import _opened
 
-    w = _world(tmp_path)
+    w = world
     app, end = w.app, server._stop_endpoint if op == "stop" else server._teardown_endpoint
     cid = (await _opened(app)).campaign.campaign_id
     app.shapes["compute"] = rt = server._shape_runtime(app, "compute")
@@ -200,21 +208,25 @@ async def test_a_stop_that_cannot_open_the_ledger_ends_nothing_and_says_so(op, o
     assert ledger_session.ledger_of(app).campaign(cid)["state"] == "open"
 
 
-async def test_a_stop_with_nothing_bound_that_cannot_open_the_ledger_ends_nothing(monkeypatch):
+async def test_a_stop_with_nothing_bound_that_cannot_open_the_ledger_ends_nothing(world, monkeypatch):  # noqa: F811
     """A fresh server's first call. Only the record knows the block an earlier server left."""
-    fac = _Slurm()
-    await _session_1(monkeypatch, fac)
-    app = _server(monkeypatch, fac, bound=False)
-    log = _scripted_login(monkeypatch, releases=["released 40\n"])
+    first, fac, sched = world.app, world.app.facility, world.sched
+    monkeypatch.setattr(binding, "_facility_from_entry", lambda entry, *, account, **_: fac)
+    await _connect(first)                                                             # its record says how to reach it
+    job = (await _up(first)).block_job_id
+    app = _new_session(world)
+    app.facility, app.machine, app.state.endpoint_id = binding._default_local_facility(unbound=True), None, None
+    sent = app.test_world.login.commands
     with monkeypatch.context() as m:
         _will_not_open(m, app)
         for end in (server._stop_endpoint, server._teardown_endpoint):
             st = await end(app)
             assert st.status == "draining" and st.spend_stopped is not True and "ledger" in st.notice, st
-    assert log == [] and len(_open(EID)) == 1
+    assert sent == [] and sched.calls("scancel") == [] and len(_open(EID)) == 1
     ledger_session.ledger_of(app).pid_alive = lambda pid: False                       # opened afresh: the earlier server is gone
     st = await server._stop_endpoint(app)
-    assert st.status == "down" and log and _open() == [], st
+    assert st.status == "down" and st.spend_stopped is True and _open() == [], st
+    assert [c for c in sched.calls("scancel") if job in str(c)] and sched.job(job)["state"] == "CANCELLED", sched.job(job)
 
 
 @pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_shell", "run_batch", "submit_job", "open_campaign", "open_swarm"])
@@ -258,7 +270,7 @@ async def test_a_stops_question_covers_the_job_and_names_the_block_it_releases(w
     """One question: the job asks for `jobs=`; the session's block is said beside it as it stands, not `cold`."""
     app = world.app
     job = await _confirmed(app, command="sleep 3600", envelope={"cap": 20})
-    assert (await _block(app)).status == "up"
+    await _up(app)
     ask = await server._stop_endpoint(app)
     assert ask.status == "needs_confirmation" and [j.job_id for j in ask.jobs] == [job.job.job_id], ask
     assert ask.block_state == "warm" and "compute block" in ask.notice, ask.notice
@@ -268,11 +280,11 @@ async def test_a_stops_question_covers_the_job_and_names_the_block_it_releases(w
     assert live_work.read(app).blocks == [], live_work.read(app).blocks
 
 
-async def test_an_open_campaign_is_its_own_kind_beside_a_job_and_the_question_asks_each_once(tmp_path):
+async def test_an_open_campaign_is_its_own_kind_beside_a_job_and_the_question_asks_each_once(world):  # noqa: F811
     """A campaign is live by its own record; the reservation that holds its budget is not a job of its own."""
-    from tests.test_campaign_phase3a import _opened, _world
+    from tests.test_campaign_phase3a import _opened
 
-    app = _world(tmp_path).app
+    app = world.app
     cid = (await _opened(app)).campaign.campaign_id
     job = (await _confirmed(app, command="sleep 3600", envelope={"cap": 20})).job.job_id
     assert [r["source"] for r in ledger_session.ledger_of(app).jobs(states=JOB_LIVE)] == ["campaign", "submit_job"]

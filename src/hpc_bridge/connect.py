@@ -14,7 +14,7 @@ bring-up failed on the login node before that, so a connect without details reso
 running it again; `_drop_cached_config` drops a config read from the cache whose bring-up failed or handed off, so the
 next connect reads it afresh; `_drop_dead_pin` forgets a login-node pin whose host is unreachable.
 
-The login-shape channel is INJECTED (`run_login`), as in scheduler_ops: `core._connect_facility` is a
+The login-shape channel is INJECTED (`run_login`): `core._connect_facility` is a
 thin wrapper that supplies `commands._login_runner(app)`, so tests that call `core._connect_facility` and
 patch `commands._run_shell` keep working. Tests that patch the probe patch `connect.discover_facility_details`
 / `connect._propose_or_ask`.
@@ -64,6 +64,7 @@ from .context import (
 from .cost import spend_unit
 from .discovery import discover_facility_details
 from .dispatch import for_agent
+from .earlier import LoginRunner
 from .facility.base import _failure_of_the_config, capabilities_of, meta_of, ssh_of, uep_of
 from .facility.remote import (
     NeedsPreauth,
@@ -97,7 +98,6 @@ from .notices.connect import (
 )
 from .notices.phrases import _hpc_bridge_error, _left_block_clause, own_cluster, personal_route_pointer
 from .notices.spend import _connect_terms_note, _unapplied_presets_note
-from .scheduler_ops import LoginRunner
 from .terms import block_terms
 from .warmth import _drop_all_shapes
 
@@ -180,21 +180,20 @@ def _drop_failed_details(app: AppCtx, facility: str, notice: str, entry: Catalog
     gcc/10.2.0` failed the remote configure; the connect without details that the refusal's advice named re-ran it and
     failed the same way, because the session kept the entry before the bring-up had proven it.
 
-    Dropped, not marked: every reader of `AppCtx.session_facilities` (the no-details rung, `_without_details`,
-    scheduler_ops' pilot probe) then keeps one meaning — a config the session keeps is one still coming up or proven —
-    and none has to learn to skip a mark. Why it failed is kept apart (`AppCtx.failed_details`), for the next answer
-    to say, and the facility this failed connect left BOUND is marked (`AppCtx.dropped_binding`), so ensure_endpoint_up
-    and run_shell do not bring the dropped config up either (warmth._provision refuses). Kept: a PROVEN config (the
-    login shape came up on it, or the local cache had it — never pending), whose later failure is the facility's or the
-    network's — and so one equal to the config the local cache holds as proven for that host (re-sent as it was, or as
-    an older plugin cached it with a bare scheduler option: compared as written, the cache rung would serve it again
-    anyway), and one whose bring-up already got past `start` this session
-    (`AppCtx.details_started`: a later poll re-runs the venv check, whoami and list through env_setup, and a flaky
-    login node must not cost a config that started). Only this connect's OWN config is dropped (`entry`): a details=
-    that replaced it while this bring-up held the lock is another call's, and stays. How its scheduler_options were
-    written (`AppCtx.directive_notes`) is dropped with it: no later answer says it. `notice`: the failure's own.
-    Returns the sentence that ends that answer: what a connect does next, with details= and without. Callers hold
-    app.lock."""
+    Dropped, not marked: every reader of `AppCtx.session_facilities` (the no-details rung, `_without_details`)
+    then keeps one meaning — a config the session keeps is one still coming up or proven — and none has to learn to skip
+    a mark. Why it failed is kept apart (`AppCtx.failed_details`), for the next answer to say, and the facility this
+    failed connect left BOUND is marked (`AppCtx.dropped_binding`), so ensure_endpoint_up and run_shell do not bring the
+    dropped config up either (warmth._provision refuses). Kept: a PROVEN config (the login shape came up on it, or the
+    local cache had it — never pending), whose later failure is the facility's or the network's — and so one equal to
+    the config the local cache holds as proven for that host (re-sent as it was, or as an older plugin cached it with a
+    bare scheduler option: compared as written, the cache rung would serve it again anyway), and one whose bring-up
+    already got past `start` this session (`AppCtx.details_started`: a later poll re-runs the venv check, whoami and
+    list through env_setup, and a flaky login node must not cost a config that started). Only this connect's OWN config
+    is dropped (`entry`): a details= that replaced it while this bring-up held the lock is another call's, and stays.
+    How its scheduler_options were written (`AppCtx.directive_notes`) is dropped with it: no later answer says it.
+    `notice`: the failure's own. Returns the sentence that ends that answer: what a connect does next, with details= and
+    without. Callers hold app.lock."""
     pending = app.pending_facility_cache.get(facility)
     if pending is None or app.session_facilities.get(facility) is not entry or facility in app.details_started:
         return ""
@@ -1175,9 +1174,7 @@ async def _finish(
     login, presets and directive notes, which open the reuse note. Called off the lock."""
     ssh = ssh_of(fac)
     wi_note = ssh.worker_init_note  # an edited env_setup that a reused endpoint does not run
-    sel_note = ssh.select_note  # select_options a reused endpoint's older template does not render
-    reuse_note = (lead + _reuse_note(app, app.state.reused, fac) + wi_note + sel_note
-                  + _venv_note(fac) + _start_note(fac))
+    reuse_note = lead + _reuse_note(app, app.state.reused, fac) + wi_note + _venv_note(fac) + _start_note(fac)
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
     # just-started endpoint re-found online is not a reuse the agent should report as one (by its endpoint id)
     reused = app.state.reused and not _ours(app)

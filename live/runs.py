@@ -16,6 +16,13 @@ Per route, after its `connects` level passed in the same sweep, through hpc-brid
    `hostname; nproc` runs on it (run_shell, the compute shape); stop_endpoint releases it — on a personal route a
    cancel by its job id (hpc-bridge's own release), on a facility route a drain (no cancel exists there: the job id
    and the user's own cancel command are named).
+   Who runs the block depends on the route. A facility route's is Globus Compute's. A personal route's is a job of
+   hpc-bridge's own, whose node program takes the commands over the Academy exchange: it needs the exchange's consent
+   (run.globus_state) and nodes that reach the exchange. What its node did is kept (`NodeRecord`, `Outcome.node`,
+   local): whether it reached the exchange and by which path (a probe on the block, after the command: `probe`), how
+   long after its job's start its first answer came, and whether the stop ended the job. Its job running and its
+   program not on the exchange: stopped as soon as hpc-bridge says so, `runs: its nodes do not reach the exchange`,
+   failed.
 3. **Reconcile, once the job has left the queue.** The scheduler's own accounting for that job id (Slurm `sacct -j`,
    PBS `qstat -x -f`) is read over a login shape — the personal route's own, or, for a facility route (which has none),
    the same facility's personal route afterwards (`reconcile_later`). An SU or GPU-hours bill on Slurm is its billing
@@ -55,7 +62,7 @@ import re
 import secrets
 import shlex
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -74,6 +81,9 @@ STOP_POLL_S = 20
 RECONCILE_WAIT_S = 1200   # how long the job may take to leave the queue before its accounting is given up on
 RECONCILE_POLL_S = 60
 META_CALL_S = 60        # the facility endpoint's published metadata (its verification block)
+NODE_POLL_S = 5         # between two polls of a personal route's block whose job runs: they time its first answer
+NODE_START_S = 600      # how long its node program may take to answer once the job runs, whatever the queue took
+UNSUBMITTED_LOOKS = 3   # polls that find its job not submitted before it is given up (each one tries the submit again)
 COMMAND = "hostname; nproc"
 ROUNDING_S = 5.0        # the bill may pass the worst case by this much of the block's walltime (the scheduler rounds)
 # a terms' charge read as SU where no registry factor applies: Slurm's billing units (Anvil, Midway3: one is an SU), or
@@ -232,6 +242,33 @@ class Billed(HpcBridge):
         shape = resources.shape_of(getattr(app.facility, "partitions", None), queue)
         w = (shape.billing or {}).get("gpu") if shape is not None else None
         return float(w) if w else None
+
+    def node_block(self, app: Any) -> NodeSeen | None:
+        """A look at a personal route's block, as hpc-bridge knows it now (it asks nothing of the node or the
+        scheduler); None for a block that Globus Compute runs."""
+        rt = getattr(app, "shapes", {}).get("compute")
+        driver = getattr(getattr(rt, "block", None), "driver", None)
+        if driver is None:
+            return None
+        from hpc_bridge.ledger_session import ledger_of
+
+        row = ledger_of(app).job(driver.row) or {}
+        cold, up = driver.cold(), driver.up()
+        answer = driver.answer() if up else None
+        return NodeSeen(up=up, running=up or cold.state == "running", stuck=not up and cold.stuck,
+                        submitted=driver.native is not None, words="" if up else cold.words, host=driver.host,
+                        job_began=row.get("run_started_at"), program_began=driver.began,
+                        answered=None if answer is None else _wall() - (time.monotonic() - answer.answered_at))
+
+    def exchange_url(self, app: Any) -> str:
+        from hpc_bridge import exchange
+
+        return str(getattr(exchange.exchange_of(app), "url", None) or exchange.DEFAULT_URL)
+
+    def node_proxy(self, app: Any) -> str | None:
+        """The registry's proxy for the facility's nodes, for the egress probe."""
+        fac = getattr(app, "facility", None)
+        return getattr(getattr(fac, "profile", None), "node_proxy", None) or getattr(fac, "node_proxy", None)
 
     def compute_canary(self, app: Any) -> Any:
         rt = getattr(app, "shapes", {}).get("compute")
@@ -729,6 +766,126 @@ class Block:
     witness: Any = None    # a stewards sweep's (live.steward_checks.Witness): a facility route's End read later
 
 
+def _wall() -> float:
+    return time.time()
+
+
+@dataclass(frozen=True)
+class NodeSeen:
+    """One look at a personal route's block, a job of hpc-bridge's own (`Billed.node_block`; local only)."""
+    up: bool                             # its node answers over the exchange
+    running: bool                        # its job runs (and bills)
+    stuck: bool                          # it does not come up without help: `words` say why
+    submitted: bool                      # the scheduler gave its job an id
+    words: str = ""                      # hpc-bridge's own, on a block that is not up
+    host: str | None = None
+    job_began: float | None = None       # by the scheduler, where hpc-bridge read it
+    program_began: float | None = None   # its node program's start, by the node's own clock
+    answered: float | None = None        # its node's last answer, by our clock
+
+
+# how a node reaches the exchange, in the words of its note
+_PATHS = {"direct": "directly", "node_proxy": "through the registry's node_proxy",
+          "environment": "through the proxy that its job's environment sets", None: "by a path that was not read"}
+
+
+@dataclass
+class NodeRecord:
+    """What a personal route's block showed of its node over the run (the module doc, 2): the last look, the first
+    answer, the probe of the exchange's address, and when its stop was asked. Evidence: a look or a probe that fails
+    is kept in `raw` and never fails the route. Empty (`seen` None) for a block that Globus Compute runs."""
+    raw: dict[str, Any]
+    seen: NodeSeen | None = None
+    began: float | None = None
+    program_began: float | None = None
+    answered: float | None = None     # the first
+    stop_asked: float | None = None
+    egress: dict[str, Any] = field(default_factory=dict)
+
+    def look(self, api: Any, app: Any) -> NodeSeen | None:
+        try:
+            seen: NodeSeen | None = api.node_block(app)
+        except Exception as exc:  # noqa: BLE001 - evidence only: the block is then judged by its status alone
+            self.raw["node_error"] = f"{type(exc).__name__}: {connects._short(exc, 300)}"
+            return None
+        if seen is not None:
+            self.seen = seen
+            self.began = seen.job_began if seen.job_began is not None else self.began
+            self.program_began = seen.program_began if seen.program_began is not None else self.program_began
+            self.answered = seen.answered if self.answered is None else self.answered
+        return seen
+
+    async def probe(self, api: Any, app: Any) -> None:
+        """The exchange's address asked from the node, on the block already up: which path its program takes."""
+        from live import steward_checks  # it imports this module
+
+        try:
+            self.egress, self.raw["egress"] = await steward_checks.ask_egress(api, app)
+        except (NoAnswer, Exception) as exc:  # noqa: BLE001 - evidence only
+            self.raw["egress_error"] = f"{type(exc).__name__}: {connects._short(exc, 300)}"
+
+    def _path(self) -> str | None:
+        """The path its node program takes, as counterpart.connect decides it: a proxy that the job's environment
+        sets, else the registry's, else none. None when the probe was not read."""
+        env = self.egress.get("env_proxy")
+        if env is None:
+            return None
+        return "environment" if env else "node_proxy" if self.egress.get("proxy_named") else "direct"
+
+    def _start(self, acct: Acct | None) -> tuple[float | None, str | None]:
+        """Seconds from its job's start to its first answer, and by what: the scheduler's start; or, where hpc-bridge
+        did not read that (it stops asking once the node answers), at most what the accounting leaves: the job ran
+        `elapsed_s`, and ended no earlier than its stop was asked."""
+        if self.answered is None:
+            return None, None
+        if self.began is not None:
+            return round(max(0.0, self.answered - self.began), 1), "the scheduler's start"
+        if acct is not None and acct.runs and self.stop_asked is not None:
+            left = acct.runs[-1].elapsed_s - (self.stop_asked - self.answered)
+            return round(max(0.0, left), 1), "at most, by the accounting"
+        return None, None
+
+    def result(self, *, stopped: bool, acct: Acct | None, why: str) -> dict[str, Any] | None:
+        """`Outcome.node` (local only). `stopped`: hpc-bridge's stop saw the job leave the queue; `confirmed`: the
+        scheduler's accounting, read after it, has the job's end."""
+        seen = self.seen
+        if seen is None:
+            return None
+        reached = True if self.answered is not None else False if seen.stuck and seen.submitted else None
+        start_s, start_from = self._start(acct)
+        program_s = (round(self.program_began - self.began, 1)
+                     if self.program_began is not None and self.began is not None else None)
+        return {"reached": reached, "path": self._path() if reached else None,
+                "direct_ok": self.egress.get("direct_ok"), "host": seen.host, "start_s": start_s,
+                "start_from": start_from, "program_start_s": program_s, "ran": seen.running,
+                "submitted": seen.submitted, "stopped": stopped, "confirmed": acct is not None,
+                "why": "" if acct is not None else why}
+
+
+def node_note(r: Mapping[str, Any]) -> str:
+    """`NodeRecord.result` in one line for the terminal: no host, no job id."""
+    if r["reached"]:
+        said = f"its node reached the Academy exchange ({_PATHS[r['path']]})"
+        if r["path"] != "direct" and r["direct_ok"] is not None:
+            said += f"; directly it {'does too' if r['direct_ok'] else 'does not'}"
+        said += ("; how long after its job's start is not known" if r["start_s"] is None else
+                 f"; its first answer came {'at most ' if r['start_from'].startswith('at most') else ''}"
+                 f"{r['start_s']:g} s after its job began")
+    elif r["reached"] is False:
+        said = "its node did not reach the Academy exchange, while its job ran and billed"
+    else:
+        said = "not known whether its node reaches the Academy exchange: " + (
+            "its job ran, and its node program gave no answer" if r["ran"] else
+            "its job did not start" if r["submitted"] else "its job was not submitted")
+    if not r["submitted"]:
+        return said
+    if not r["stopped"]:
+        return f"{said}; its stop was not confirmed"
+    return f"{said}; the stop ended the job, and " + (
+        "the scheduler's accounting has its end" if r["confirmed"] else
+        f"the scheduler's accounting of it was not read ({r['why'] or 'no accounting'})")
+
+
 def settle(o: Outcome, acct: Acct | None, why: str, ledger: Ledger) -> Outcome:
     """`o`'s block (`o.later`) settled with the scheduler's record `acct` (None: not read, `why`): the ledger takes the
     scheduler's figure (else the worst case stays; a ledger that cannot be saved is said, never fatal); the result
@@ -842,12 +999,17 @@ def note_job(blk: Block, job: Any, out: Callable[[str], None]) -> None:
         out(f"{blk.facility} ({blk.route}): {JOB_SAID} {job}" + (f" (to end it by hand: `{cancel}`)" if cancel else ""))
 
 
-async def _until_block(api: Any, app: Any, ask: Ask, blk: Block, ev: dict[str, Any], raw: dict[str, Any],
-                       sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float],
+async def _until_block(api: Any, app: Any, ask: Ask, blk: Block, node: NodeRecord, ev: dict[str, Any],
+                       raw: dict[str, Any], sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float],
                        out: Callable[[str], None]) -> Any:
     """ensure_endpoint_up(confirm_spend=True), polled while the block is queued, within its queue budget; every job
-    id hpc-bridge names is kept and said (`note_job`)."""
+    id hpc-bridge names is kept and said (`note_job`). A personal route's block is looked at after each poll (`node`),
+    as its status stays `provisioning` whatever happens to it: one whose node cannot be reached is given up at once,
+    one whose job cannot be submitted after UNSUBMITTED_LOOKS; one whose job runs has left the queue, and has
+    NODE_START_S from then on to answer."""
     t0 = clock()
+    running_from: float | None = None
+    unsubmitted = 0
     polls: list[dict[str, Any]] = []
     while True:
         st = await _within(api.start_block(app, **ask.kwargs()), time.monotonic() + RUNS_CALL_S)
@@ -856,9 +1018,38 @@ async def _until_block(api: Any, app: Any, ask: Ask, blk: Block, ev: dict[str, A
         polls.append({"status": st.status, "job": job, "notice": connects._short(st.notice, 600)})
         raw["block"] = polls[-6:]
         ev["block"] = _status(st.status)
-        if st.status != "provisioning" or clock() - t0 >= ask.cfg.queue_wait_min * 60:
+        seen = node.look(api, app)
+        if st.status != "provisioning":
+            return st
+        if seen is not None and seen.stuck:
+            unsubmitted = 0 if seen.submitted else unsubmitted + 1
+            if seen.submitted or unsubmitted >= UNSUBMITTED_LOOKS:
+                return st
+        else:
+            unsubmitted = 0
+        if seen is not None and seen.running:
+            running_from = clock() if running_from is None else running_from
+            if clock() - running_from >= NODE_START_S:
+                return st
+            await sleep(NODE_POLL_S)
+            continue
+        running_from = None
+        if clock() - t0 >= ask.cfg.queue_wait_min * 60:
             return st
         await sleep(QUEUE_POLL_S)
+
+
+def _never_up(seen: NodeSeen | None, ask: Ask, blk: Block) -> Outcome:
+    """The result of a block given up while hpc-bridge still said `provisioning` (it is stopped next). Queued past
+    its budget is a skip; a personal route's block that would not come up, or that ran and gave no answer, a failure."""
+    if seen is not None and seen.stuck:
+        return Outcome("failed", public.NODE_UNREACHED if seen.submitted else public.runs_answered("provisioning"),
+                       "block", {}, connects._short(seen.words, 600))
+    if seen is not None and seen.running:
+        return Outcome("failed", public.RUNS_NO_ANSWER, "block", {}, "its job runs, and its node program did not "
+                       f"answer within {NODE_START_S // 60} min (job {blk.job or 'not named'}): stopped")
+    return Outcome("skipped", public.QUEUED_TOO_LONG, "block", {}, f"still queued after "
+                   f"{ask.cfg.queue_wait_min} min (job {blk.job or 'not named'}): stopped")
 
 
 async def _command(api: Any, app: Any, sleep: Callable[[float], Awaitable[Any]], clock: Callable[[], float]) -> Any:
@@ -979,7 +1170,8 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
     accounting read (a personal route's; a facility route's later, `reconcile_later`, when `ask.later`), torn down —
     whatever happened, an interruption included. `witness` (a stewards sweep: live.steward_checks.Witness) watches the
     block's steward, the stop's `end()`, the scheduler's End and, on an SSH route, its one job; it never changes the
-    runs level's own result (`Outcome.stewards` holds what it found)."""
+    runs level's own result (`Outcome.stewards` holds what it found). `Outcome.node`: what a personal route's block
+    showed of its node (`NodeRecord`)."""
     app = api.new_app()
     facility = t.kind == "facility"
     ev: dict[str, Any] = {}
@@ -990,7 +1182,8 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
     step = "connect"
     outcome: Outcome = Outcome("failed", public.RUNS_NO_ANSWER, step)
     blk: Block | None = None
-    started = ran = interrupted = False
+    node = NodeRecord(raw)
+    started = ran = interrupted = released = False
     canary: Any = None
     fp0: dict[str, Any] | None = None
     acct: Acct | None = None
@@ -1044,10 +1237,9 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                                     partition=getattr(terms, "queue", None) or ask.partition, witness=witness)
                         approve(app, Approval(t.facility, t.route, price.unit, price.worst, ask.cfg.cap.amount))
                         step, started = "block", True
-                        st = await _until_block(api, app, ask, blk, ev, raw, sleep, clock, out)
+                        st = await _until_block(api, app, ask, blk, node, ev, raw, sleep, clock, out)
                         if st.status == "provisioning":
-                            outcome = Outcome("skipped", public.QUEUED_TOO_LONG, "block", {}, f"still queued after "
-                                              f"{ask.cfg.queue_wait_min} min (job {blk.job or 'not named'}): stopped")
+                            outcome = _never_up(node.seen, ask, blk)
                         elif st.status != "up":
                             outcome = Outcome("failed", public.runs_answered(st.status), "block", {},
                                               connects._short(st.notice, 600))
@@ -1057,6 +1249,7 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                             raw["command"] = connects._said(sh)
                             canary = api.compute_canary(app)   # read now: a facility stop drops the shape
                             blk.meter_from = api.meter_from(app)
+                            node.look(api, app)
                             if not connects._ok(sh):
                                 outcome = Outcome("failed", public.runs_failed(sh.phase, sh.exit_code), "command",
                                                   {}, connects._short(sh.notice or sh.stdout))
@@ -1065,9 +1258,12 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                                 if (cpus := _nproc(sh.stdout)) is not None:
                                     ev["cpus"] = cpus
                                 outcome = Outcome("pass", public.runs_unknown("no accounting"), "accounting")
+                                if node.seen is not None:   # which path its node takes (never fails the route)
+                                    step = "egress"
+                                    await node.probe(api, app)
                                 if witness is not None:   # its steward, while the block is up (never fails the route)
                                     step = "stewards"
-                                    await witness.watch_block(api, app, blk, sleep, clock, out)
+                                    await witness.watch_block(api, app, sleep, clock, out)
             except (asyncio.CancelledError, KeyboardInterrupt) as exc:
                 # Ctrl-C: the sweep's task is cancelled (or a KeyboardInterrupt lands here): the block is stopped
                 # below, then the route torn down, and the sweep stops after it
@@ -1086,6 +1282,7 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
 
             try:
                 if started and blk is not None:   # the release: every block a billed call may have started
+                    node.stop_asked = _wall()
                     with witness.recording(api, app) if witness is not None else contextlib.nullcontext():
                         rel, why_rel, held = await connects.shielded(
                             lambda: _stop(api, app, facility, sleep),
@@ -1121,9 +1318,8 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
                         if not facility and released and not interrupted:
                             step = "accounting"
                             acct, why_acct = await read_accounting(api, app, blk, raw, sleep, clock)
-                            if witness is not None and ran:   # the block's end as the scheduler records it, then
-                                step = "stewards"             # the job (SSH): each over the login node, after the
-                                await witness.read_end(api, app, blk, sleep, clock)   # block's bill is read
+                            if witness is not None and ran:   # its job, over the login node, after the block's
+                                step = "stewards"             # bill (whose record has the block's end) is read
                                 await witness.run_job(api, app, ctx, sleep, clock, out)
                     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
                         interrupted = True
@@ -1153,7 +1349,18 @@ async def run_runs(api: Any, t: Target, ask: Ask, ctx: Ctx, *, sleep: Callable[[
     outcome.raw = {**raw, **outcome.raw}
     outcome.notes += notes
     outcome.warnings += warnings
+    if blk is not None:
+        failed = f"error {type(blk.bill_error).__name__}" if blk.bill_error is not None else ""
+        outcome.node = node.result(stopped=released, acct=acct, why=why_acct or failed or (
+            "interrupted" if interrupted else ""))
+        if outcome.node is not None:
+            outcome.notes.append(f"{t.facility} ({t.route}): {node_note(outcome.node)}.")
+        elif not facility and "node_error" in raw:
+            outcome.notes.append(f"{t.facility} ({t.route}): what its node did could not be read "
+                                 f"({raw['node_error'].split(':')[0]}).")
     if witness is not None:
+        if node.seen is not None:   # its block's node program is its steward: judged by the same evidence
+            witness.node, witness.egress = outcome.node, node.egress
         outcome.stewards = witness.result()
     if blk is None:
         if tail:
