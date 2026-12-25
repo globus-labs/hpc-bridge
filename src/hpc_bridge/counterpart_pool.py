@@ -52,7 +52,7 @@ from . import (
     stewards,
     terms,
 )
-from .context import AppCtx, facility_key, facility_meta, facility_ssh, sched_of
+from .context import AppCtx, facility_key, facility_meta, facility_ssh, sched_of, serves
 from .ledger import (
     JOB_ENDED,
     JOB_LIVE,
@@ -982,6 +982,11 @@ class CounterpartPoolBackend(PoolBackend):
     async def takes_pools(self, app: AppCtx) -> PoolRefusal | None:
         if not sched_jobs.reachable(app):
             return PoolRefusal(pool_terms.NO_CHANNEL)
+        if not serves(app):
+            return PoolRefusal("a campaign's blocks are batch jobs hpc-bridge submits on a facility that names Slurm "
+                               "or PBS, and this endpoint is one the user runs (HPC_BRIDGE_ENDPOINT_ID), which names "
+                               "neither. run_batch with no campaign_id runs the rows on the session's block here; for "
+                               "a campaign, connect the facility itself (connect_facility)")
         if facility_meta(app).node_exchange == "none":
             return PoolRefusal("a campaign's blocks take their work over the Academy exchange, and the registry says "
                                "this facility's compute nodes cannot reach it, so hpc-bridge cannot run campaigns "

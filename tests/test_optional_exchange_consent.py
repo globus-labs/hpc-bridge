@@ -306,6 +306,23 @@ async def test_with_stewards_off_the_consent_can_still_be_given_where_compute_ne
     assert w.app.exchange_flow.status() == "idle"
 
 
+async def test_the_consent_is_said_to_be_for_compute_only_where_compute_uses_the_exchange(tmp_path, monkeypatch, store):
+    """Not on an endpoint the user runs (HPC_BRIDGE_ENDPOINT_ID, its facility names no scheduler): Globus Compute
+    starts its blocks, and only stewards use the exchange. With nothing connected yet, it is said as it is for a
+    facility reached over SSH."""
+    store.hold(core=True)
+    w = _world_with_login(tmp_path, monkeypatch, on=True)
+    fac = w.app.facility
+    assert login_gate._consent_why(w.app) == config.COMPUTE_CONSENT_WHY
+    fac.profile.scheduler = None
+    asked = await login_gate._authenticate(w.app, stewards=True)
+    assert asked.consent == "asked" and "compute block" not in asked.notice, asked.notice
+    assert login_gate._consent_why(w.app) == config.EXCHANGE_CONSENT_WHY
+    assert login_gate._with_it(w.app) == login_gate.CONSENT_ON and login_gate._without_it(w.app) == login_gate.STAY_OFF
+    fac.implicit = True
+    assert login_gate._consent_why(w.app) == config.COMPUTE_CONSENT_WHY
+
+
 # ---- 6. a compute block, or a campaign, cannot go on without it: asked with a link that is good now ------------------
 
 def _block(app, **kw):
@@ -380,11 +397,13 @@ async def test_a_declined_consent_starts_no_block_and_the_next_call_asks_again(t
     async def ended(flow, mode=None, *, rearm=True):
         how = ends.pop(0)
         flow.declined, flow.error = how == "declined", "no browser could be opened" if how == "failed" else "declined"
+        flow.oauth_error = "access_denied" if how == "declined" else None
         return login.LoginStart(login_url="", mode="browser", expires_at=0.0), "failed"
 
     monkeypatch.setattr(login_gate, "_start_login_and_wait", ended)
     out = await _block(w.app, confirm_spend=True)
     assert out.status == "down" and "without a consent" in out.notice and "asks again" in out.notice, out
+    assert "access_denied" in out.notice and "oauth_error" not in out.notice, out   # (this answer has no such field)
     out = await _block(w.app, confirm_spend=True)   # no browser here: the link to open anywhere, and a code to paste
     assert out.status == "down" and _x()[1] in _scopes_of(_url_in(out.notice)), out
     assert "one-time authorization CODE" in out.notice and not w.sched.jobs(), out

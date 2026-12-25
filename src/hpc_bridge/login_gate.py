@@ -25,7 +25,7 @@ import asyncio
 from typing import Literal
 
 from . import config
-from .context import AppCtx, facility_caps
+from .context import AppCtx, facility_meta, serves
 from .login import (
     LOGIN_EXPIRED,
     NO_LOGIN,
@@ -119,9 +119,9 @@ SIGN_IN = "call authenticate(stewards=True) and give the user its link"
 
 
 def _compute_needs_it(app: AppCtx) -> bool:
-    """Compute here takes its commands through the exchange. On a facility's own endpoint they go through Globus
-    Compute, and only the stewards use the exchange."""
-    return facility_caps(app).owns_template
+    """Compute here takes its commands through the exchange. On a facility's own endpoint, or one the user runs, they go
+    through Globus Compute, and only the stewards use the exchange. With nothing connected yet: as over SSH."""
+    return facility_meta(app).implicit or serves(app)
 
 
 def _consent_why(app: AppCtx) -> str:
@@ -244,7 +244,9 @@ async def ask_compute_consent(app: AppCtx, what: str) -> str | None:
             app.call.login_landed += f"{landed.notice} "
             return None
         if status == "failed" and flow.declined:
-            return f"{needs}. {DECLINED_WHY}. This call asks again when it is made again.{nothing}"
+            said = f"the error {flow.oauth_error!r}" if flow.oauth_error else "an error"
+            return (f"{needs}. {NO_CONSENT_CAME} (Globus answered with {said}, most often the user's Deny). This call "
+                    f"asks again when it is made again.{nothing}")
         if status != "waiting":   # no browser could open it here (the next link is to paste a code from), or it lapsed
             start, status = await asyncio.to_thread(flow.start), ""
     except Exception as exc:  # noqa: BLE001 - the page could not be asked for: said, and nothing was started
@@ -266,9 +268,10 @@ CONSENT_LOGIN_FIRST = ("hpc-bridge's own Globus login comes first, and none is s
 # "stewards stay off" while a consent that works is still stored (train C, the maintainer's real login check: a forced
 # re-ask declined left the earlier consent working, and the answer said stewards stay off). Any OAuth error redirect
 # without a code reads as a decline (login_flow_manager), so the words never claim it was one: Globus's own code is in
-# the answer's `oauth_error`.
-DECLINED_WHY = ("The consent page came back without a consent (Globus answered with an error, most often the user's "
-                "Deny; its code is in oauth_error)")
+# the answer's `oauth_error` (a call for a block or a campaign has no such field: `ask_compute_consent` names it).
+NO_CONSENT_CAME = "The consent page came back without a consent"
+DECLINED_WHY = (f"{NO_CONSENT_CAME} (Globus answered with an error, most often the user's Deny; its code is in "
+                "oauth_error)")
 LAPSED_WHY = "The consent link lapsed unanswered"
 ASK_AGAIN = "authenticate(stewards=True) asks again."
 CONSENT_OTHER_IDENTITY = ("That consent was given as another Globus identity than hpc-bridge's login, so it is not "

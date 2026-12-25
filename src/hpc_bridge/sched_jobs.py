@@ -2958,7 +2958,9 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
     unread |= {str(e["id"]) for e in led.envelopes(facility=facility_key(app)) if _ran_out_unread(app, e)}
     if unread:
         st.notice = (f"{st.notice or ''} The scheduler's figure for what the block billed was not read yet: "
-                     f"{' or '.join(f'status({e!r})' for e in sorted(unread))} reads it.").strip()
+                     f"{' or '.join(f'status({e!r})' for e in sorted(unread))} reads it"
+                     + (", unless this PBS server keeps no job history: hpc-bridge's own estimate then stands."
+                        if scheduler_of(app) == "pbs" else ".")).strip()
     if notes:
         st.notice = f"{st.notice or ''} {' '.join(notes)}".strip()
     try:

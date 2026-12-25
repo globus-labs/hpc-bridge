@@ -54,11 +54,13 @@ Also changed:
 
 - A cancelled job that the scheduler's accounting does not list yet holds its worst case until it is listed, and a
   reading made while it was queued is not taken as its bill. A block that ran out with nobody asking is billed to its
-  end, not for what it had run when it was last read, and its figure no longer goes on after the stop.
+  end, not for what it had run when it was last read, and its figure no longer goes on after the stop. So is a job of
+  `submit_job`'s, or an adopted one.
 - A teardown of your own endpoint ends the blocks of your other sessions on it, as it always did, and now says so. A
   stop with nothing connected ends a gone session's block also where a running session has one on the same endpoint.
 - An endpoint you run yourself: a stop answers `draining` where it said `down`, and a teardown disconnects without
-  saying that spend stopped. hpc-bridge cannot cancel a block there.
+  saying that spend stopped. hpc-bridge cannot cancel a block there. `open_campaign` is refused there, for a campaign's
+  blocks are jobs on a facility that names its scheduler; `run_batch` runs rows on the session's block.
 - The ledger's `batch` table has a new column, `backend` (the kind of block the batch runs on).
 
 Removed settings, which now do nothing: `HPC_BRIDGE_COUNTERPART_POOL` and `HPC_BRIDGE_COUNTERPART_REPL` (the trial

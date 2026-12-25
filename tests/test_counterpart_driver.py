@@ -556,6 +556,7 @@ async def test_a_block_that_ran_out_unwatched_is_billed_for_its_walltime(w, monk
     said = (pytest.approx(0.5, abs=0.02), "scheduler" if says == "its figure" else "clock")
     assert (st.session_spend, st.session_spend_basis) == said, st
     assert ("was not read yet" in st.notice) == (says == "nothing"), st.notice
+    assert ("keeps no job history" in st.notice) == (says == "nothing" and w.kind == "pbs"), st.notice
     got = await core._status(w.app)
     assert (got.session_spend, got.session_spend_basis) == said, got
 

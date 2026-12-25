@@ -117,6 +117,19 @@ async def test_where_the_nodes_cannot_reach_the_exchange_no_campaign_is_offered(
     assert not w.sched.jobs() and not work_queue._led(w.app).envelopes()
 
 
+@pytest.mark.parametrize("yes", [False, True])
+async def test_on_an_endpoint_the_user_runs_no_campaign_is_offered(tmp_path, yes):
+    """HPC_BRIDGE_ENDPOINT_ID: its facility names no scheduler, so no job of hpc-bridge's own can be a block there. Said
+    before any question about spending or a consent."""
+    w = WORLDS["slurm"](tmp_path)
+    w.app.facility.profile.scheduler = None
+    out = await _open(w.app, POOL, confirm_spend=yes)
+    assert (out.phase, out.campaign, out.terms, out.envelope) == ("refused", None, None, None), out
+    assert "HPC_BRIDGE_ENDPOINT_ID" in out.notice and "run_batch" in out.notice, out
+    assert "nothing was opened" in out.notice and "authenticate(" not in out.notice, out
+    assert not w.sched.jobs() and not work_queue._led(w.app).envelopes() and not w.exchange.calls
+
+
 # ---- the world -------------------------------------------------------------------------------------------------------
 
 class Site:

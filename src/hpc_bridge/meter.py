@@ -766,7 +766,7 @@ def billed(j: Mapping[str, Any], now: float, *, start: float | None = None, star
     own clock beside those (`block_clock`): the larger of them while it runs, and all there is on a facility endpoint,
     whose scheduler nothing here reads — its row is ended on it (`meter_source` CLOCK). A row that is over, or let go of
     (`released_at`), and was last read before that while its job still waited in the queue (`_read_waiting`), is as one
-    never read (`_unread`); a block's last read while it ran has its clock from there to its end (`_ran_on`)."""
+    never read (`_unread`); one last read while it ran has its clock from there to its end (`_ran_on`)."""
     charged = float(j.get("charged") or 0.0)
     if j.get("state") == "refused":   # it never reached the scheduler, and holds nothing
         return Billed(0.0, WORST_CASE, final=True)
@@ -823,10 +823,10 @@ def _read_waiting(j: Mapping[str, Any]) -> bool:
 
 
 def _ran_on(j: Mapping[str, Any], now: float, read_at: float | None, reading: float | None) -> float | None:
-    """What the block of row `j`, which is over, billed by its clock from the accounting's last reading to its end,
-    where that reading read it running and none has said since what it came to: that reading alone would say what a job
-    of hours billed in its first minutes. None for any other row."""
-    if j.get("source") not in ("pool_block", "campaign_block") or not _read_as(j) & {"RUNNING", "COMPLETING"}:
+    """What the job of row `j`, which is over, billed by its clock from the accounting's last reading to its end, where
+    that reading read it running and none has said since what it came to: that reading alone would say what a job of
+    hours billed in its first minutes. None for any other row."""
+    if not _read_as(j) & {"RUNNING", "COMPLETING"}:
         return None
     return _clock({**j, "state": "running"}, _let_go(j, now), start=None, start_read=False, read_at=read_at,
                   reading=reading)

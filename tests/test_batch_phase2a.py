@@ -1234,6 +1234,13 @@ def test_a_running_pbs_job_s_clock_counts_from_its_stime_not_its_lagging_used_wa
     swarm = meter.billed(j, now + 30, start=now - 22 * 60, start_read=True)   # a swarm's job: the same figure
     assert b.amount == pytest.approx(swarm.amount, abs=0.05), (b, swarm)
     assert meter.billed(j, now + 5 * 3600).amount == pytest.approx(4.0)       # never past its walltime: 4/h × 1 h
+    # its walltime ran out with nobody looking, and no reading has said since what it came to: not its first minutes
+    led.update_job("job-000000000001", state="ended", sched_state="ENDED", meter_source=governance.RAN_OUT,
+                   ended_at=now + 2 * 3600)
+    for source in ("submit_job", "adopt"):
+        led.update_job("job-000000000001", source=source)
+        b = meter.billed(led.job("job-000000000001"), now + 5 * 3600)
+        assert (b.amount, b.basis, b.reading) == (pytest.approx(4.0), "clock", pytest.approx(0.6)), (source, b)
     led.update_job("job-000000000001", state="done", sched_state="COMPLETED", committed=0.0, charged=1.5)
     assert meter.billed(led.job("job-000000000001"), now + 60).amount == pytest.approx(1.5)   # ended: the reading
 
