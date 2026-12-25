@@ -247,6 +247,8 @@ class CounterpartSessionBlock(RowBackend):
         record: Record = {} if rec.get("uec_hash") == uec_hash(rt) else {"uec_hash": uec_hash(rt)}
         if (held := block_terms.env_gate(app, rec, record)) is not None:
             return held
+        if driver.agent is None and (cold := driver.cold()).stuck:   # its job is held, say: no wait brings it up
+            return Wait(cold.words.rstrip("."), record)
         what, left = self._ends() or ("walltime", None)
         if (held := block_terms.time_gate(rec, record, left_s=left, job=driver.native, next_block=q.next_block,
                                           beside=True, until=what)) is not None:

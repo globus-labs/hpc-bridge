@@ -3314,6 +3314,31 @@ def _asked_to_run(w) -> list[str]:
 
 @pytest.mark.slow
 @rowed
+@pytest.mark.parametrize("held", [True, False], ids=["held", "never as submitted"])
+async def test_a_batch_says_that_the_block_s_job_does_not_start_by_itself(w, held):
+    """Its first answer and its status say so in the words `ensure_endpoint_up` has for it: no wait brings the rows on.
+    Once the hold is released they wait for the block as before."""
+    why = {("pbs", True): "HELD by the site: every job must request the filesystems it uses",
+           ("pbs", False): "Can Never Run: walltime over the queue's limit",
+           ("slurm", True): "JobHeldAdmin", ("slurm", False): "PartitionTimeLimit"}[w.kind, held]
+    await _yes(w)
+    native = _row(w)["native_id"]
+    w.sched.set(native, held=held, reason=why)
+    got = await _batch(w)
+    said = (await bring_up._ensure_endpoint_up(w.app)).notice
+    words = said[said.index(f"The block's job {native} "):].split(" Tell the user")[0]
+    assert "will not start" in words and why in words and (" is held" in words) is held, said
+    later = await _until(w, got.batch_id, lambda _got: True)
+    for st in (got, later):
+        assert (st.phase, words in (st.reason or "")) == ("waiting", True), st
+        assert "Tell the user" in st.reason and "stop_endpoint cancels it" in st.reason, st
+    w.sched.set(native, held=False, reason="Priority" if w.kind == "slurm" else "")
+    later = await _until(w, got.batch_id, lambda got: "will not start" not in (got.reason or ""))
+    assert later.phase == "waiting" and _states(later) == ["backlog"] * 2, later
+
+
+@pytest.mark.slow
+@rowed
 async def test_a_batch_s_rows_run_side_by_side_on_the_block_the_session_has(w, tmp_path):
     await _up(w)
     held, go = _gate(tmp_path)
