@@ -1439,16 +1439,16 @@ async def _provision(
         if asked_size is not None:
             rt.question_size = None   # this confirmation covered it; the next question names its own
         if new_request:
-            # a block an earlier server left running on exactly these terms is taken over (its block request: the check
-            # lands on it), else a fresh one — after adopt: whether this endpoint's template allows it is known now
+            # a node job an earlier server left on exactly these terms is taken over, else a fresh block
             reuse = (earlier.reuse_for(app, rt) if rt.block.since is None and not _on_runner(app, shape, rt)
                      else None)
             driver, drivers = None, DRIVERS.get()
-            if reuse is not None and reuse.block.row is not None:   # a node job: this yes goes on with it
+            if reuse is not None:
                 try:
                     if drivers is None or rt.block.reservation is None:
                         raise NotTakenOver("this confirmation has no row of the ledger to count it on")
-                    driver = drivers.adopt(rt.user_endpoint_config, rt.block.reservation, reuse.block.row)
+                    assert reuse.row is not None   # (only a node job is taken over)
+                    driver = drivers.adopt(rt.user_endpoint_config, rt.block.reservation, reuse.row)
                 except NotTakenOver as exc:
                     # it goes on, counted as it was: no block is started beside it, and this yes stands for none
                     rt.spend_confirmed = False
@@ -1802,10 +1802,10 @@ def _void_request(app: AppCtx, rt: ShapeRuntime, cause: str, by_scheduler: bool)
                              size=size_key(app, uec),  # what it held too: the same terms are refused again
                              walltime=uec.get("walltime"))
     rt.spend_confirmed = False
+    earlier.end_request(app, rt, "rejected")  # no job was issued: nothing of it for a later server to name or release
     end_block(rt, app, "refused")
     rt.block = Block()
     _forget_presumed(rt)
-    earlier.end_request(app, rt, "rejected")  # no job was issued: nothing of it for a later server to name or release
 
 def _size_phrase(size: resources.Size) -> str:
     return resources.size_words(nodes=size.nodes, whole_node=size.whole_node, cores=size.cores,

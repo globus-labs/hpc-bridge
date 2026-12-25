@@ -343,11 +343,11 @@ class ShapeRuntime:
 @dataclass(frozen=True)
 class EarlierBlock:
     """A billed block request an EARLIER hpc-bridge server process made (hpc_bridge.earlier: the ledger's `block`
-    record, written when its spend was confirmed), as this process last read it from the scheduler. `jobs`: its pilots
-    the scheduler lists live — (job, state, reason, word) as scheduler_ops._live_pilots — matched by the record's job or
-    by the block request their user endpoint was started for; empty when none is listed yet (a request still young:
-    its check may still be queued). `verified`: the scheduler was read (False: the listing failed, or a facility
-    endpoint, where hpc-bridge has no scheduler channel — named from the record alone). Times: the wall clock."""
+    record, written when its spend was confirmed), as this process last read it from the scheduler. `jobs`: the job of
+    a node job while the scheduler lists it live — (job, state, reason, word), `earlier._state`'s letter —; empty when
+    it is not listed yet (submitted just now). `verified`: the scheduler was read (False: the listing failed, or a
+    block behind Globus Compute, or one an older version had the endpoint start — named from the record alone). Times:
+    the wall clock."""
 
     endpoint_id: str
     request: str
@@ -365,11 +365,11 @@ class EarlierBlock:
     mep: bool = False
     owner: str = ""             # the server that asked, for a notice ("pid N on host")
     owner_host: str = ""        # …and its host alone
-    # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a held
-    # request is named, never reused — a check to it would start its user endpoint again and submit another job.
+    # Why its job may be queued though its check failed (the record's `held`: runner.queued_cause, #212): a check to
+    # it would start its user endpoint again and submit another job.
     held: str | None = None
-    # The ledger row of its job, for a block that is a node job (hpc_bridge.counterpart_driver): then `jobs` is that
-    # one job as the scheduler lists it, found by the row, and a session that takes the block over submits nothing.
+    # The ledger row of its job, for a block that is a node job (hpc_bridge.counterpart_driver): `jobs` is found by it,
+    # and a session that takes the block over submits nothing.
     row: str | None = None
     deadline: float | None = None   # …and when (wall clock) it ends whatever it runs, or leaves the queue, on its row
     ours: bool = False   # …and one this very session asked for: a stop that could not end it, or a re-connect, left it
