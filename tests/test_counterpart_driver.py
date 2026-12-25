@@ -1,5 +1,4 @@
-"""A session's compute block as one node job (`hpc_bridge.counterpart_driver`, `HPC_BRIDGE_COUNTERPART_REPL=1`), through
-the tools an agent calls.
+"""A session's compute block as one node job (`hpc_bridge.counterpart_driver`), through the tools an agent calls.
 
 The world is the swarm's (tests/swarm_world.py), on a fake PBS and a fake Slurm: the login shape is this machine's bash,
 the block's frozen script runs under it, and the node program it starts is a real `counterpart.Node`, which runs the
@@ -56,7 +55,7 @@ from hpc_bridge import (
     work_queue,
 )
 from hpc_bridge.facility import remote
-from hpc_bridge.ledger import HOLDING, JOB_LIVE, Ledger, LedgerBusy, Owner, job_hold
+from hpc_bridge.ledger import HOLDING, JOB_LIVE, Ledger, LedgerBusy, NetworkFilesystemError, Owner, job_hold
 from hpc_bridge.ledger_session import ledger_of, owner_of
 from hpc_bridge.lifecycle import EndpointState
 from hpc_bridge.models import EndpointStatus, PartitionShape, ShellOutcome
@@ -210,6 +209,42 @@ async def test_a_refused_submit_gives_the_reservation_back_in_the_scheduler_s_wo
     assert [j["state"] in JOB_LIVE for j in _rows(w)] == [False, True]
 
 
+async def test_a_yes_that_no_ledger_can_count_submits_nothing_and_runs_nothing_on_the_login_node(w, monkeypatch):
+    """The state dir can hold no ledger: the question says a yes would start nothing, and a yes given all the same
+    starts nothing, not even a check of the endpoint, whose only workers are on its login node."""
+    def refuses(*_a, **_kw):
+        raise NetworkFilesystemError("the state dir is on a network filesystem")
+
+    monkeypatch.setattr(Ledger, "open", refuses)
+    asked = await bring_up._ensure_endpoint_up(w.app)
+    assert (asked.status, asked.envelope) == ("needs_confirmation", None), asked
+    assert "A yes would start nothing" in asked.notice and "network filesystem" in asked.notice, asked.notice
+    st = await _yes(w)
+    assert (st.status, st.reason, st.block_state, st.block_job_id) == ("down", "ledger_unreadable", "cold", None), st
+    assert "was not submitted" in st.notice and "network filesystem" in st.notice, st.notice
+    rt = w.app.shapes.get("compute")
+    assert rt is None or (rt.spend_confirmed, rt.runner, rt.block.driver) == (False, None, None)
+    out = await _sh(w, "hostname")
+    assert (out.phase, out.exit_code, _submits(w), w.compute) == ("needs_confirmation", None, [], []), out
+
+
+async def test_a_yes_met_by_a_busy_ledger_submits_nothing_and_leaves_the_block_that_is_up(w, monkeypatch):
+    """A yes to another size while another process holds the ledger: the block that is up stays the session's."""
+    st = await _up(w)
+
+    def busy(*_a, **_kw):
+        raise LedgerBusy("another process holds the ledger")
+
+    with monkeypatch.context() as held:
+        held.setattr(Ledger, "reserve_job", busy)
+        other = await _yes(w, nodes=2)
+    assert (other.status, other.reason) == ("refused", "ledger_unreadable"), other
+    assert "was not submitted" in other.notice and "another process holds" in other.notice, other.notice
+    assert (len(_submits(w)), _cancels(w), w.compute) == (1, [], [])
+    now = await bring_up._ensure_endpoint_up(w.app)
+    assert (now.status, now.block_job_id) == ("up", st.block_job_id), now
+
+
 async def test_a_submit_without_a_receipt_is_found_by_its_name(w):
     w.sched.knob(no_receipt=True)
     st = await _yes(w)
@@ -237,7 +272,6 @@ async def test_a_submit_whose_answer_was_lost_is_never_sent_again(w, monkeypatch
         st = await bring_up._ensure_endpoint_up(w.app, **said)
         assert (st.status, len(_submits(w)), _row(w)["state"]) == ("provisioning", 1, "submit_unknown"), st
     monkeypatch.undo()
-    monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
     st = await bring_up._ensure_endpoint_up(w.app)
     row = _row(w)
     assert (st.status, st.block_job_id, row["state"], len(_submits(w))) == (
@@ -415,6 +449,19 @@ async def test_the_hand_cancel_of_a_job_with_no_id_goes_by_its_name(w, monkeypat
     assert st.status == "draining" and all(cmd in st.notice for cmd in by_hand), st
 
 
+async def test_a_stop_with_the_login_endpoint_offline_leaves_the_cancel_to_the_user(w, monkeypatch):
+    """The cancel goes through the login endpoint: with its manager gone the job runs on, and another stop sends
+    nothing either."""
+    await _yes(w)
+    w.app.facility.manager_up = False
+    _kill_logins(monkeypatch, lambda cmd: "unsent")
+    st = await stopping._stop_endpoint(w.app)
+    cancel = {"slurm": "scancel", "pbs": "qdel"}[w.kind]
+    assert (st.status, bool(st.spend_stopped), _row(w)["state"] in JOB_LIVE) == ("draining", False, True), st
+    assert f"`{cancel} {_row(w)['native_id']}`" in st.notice, st
+    assert "OFFLINE" in st.notice and "Call stop_endpoint again in a few" not in st.notice, st
+
+
 @pytest.mark.slow
 async def test_a_cancelled_call_and_two_at_once_make_one_job(w, monkeypatch):
     real, gate, there = node_job.submit, asyncio.Event(), asyncio.Event()
@@ -476,7 +523,7 @@ async def test_without_a_consent_to_the_exchange_no_block_is_offered(w, monkeypa
     for said in ({}, {"confirm_spend": True}):
         st = await bring_up._ensure_endpoint_up(w.app, **said)
         assert st.status not in ("up", "provisioning", "needs_confirmation"), st
-        assert "hpc-bridge login" in st.notice and "HPC_BRIDGE_COUNTERPART_REPL" in st.notice, st
+        assert "hpc-bridge login" in st.notice and "nothing bills" in st.notice, st
     assert not _submits(w) and not ledger_of(w.app).envelopes()
 
 
@@ -658,6 +705,7 @@ async def test_a_queued_block_says_its_job_its_state_and_why_from_the_first_answ
                await bring_up._ensure_endpoint_up(w.app)):
         assert (st.status, st.block_state, st.block_job_id) == ("provisioning", "provisioning", native), st
         assert native in st.notice and "queued" in st.notice and reason in st.notice, st.notice
+        assert st._waits and "ensure_endpoint_up(wait_s=60) waits for it in one call." in st.notice, st.notice
 
 
 @pytest.mark.slow
@@ -717,7 +765,7 @@ async def test_a_block_that_never_reached_the_exchange_is_said_with_the_next(w, 
     _gives_up(w, native)
     st = await bring_up._ensure_endpoint_up(w.app, confirm_spend=yes)
     assert counterpart_driver.UNREACHED in st.notice and native in st.notice, st
-    assert "HPC_BRIDGE_COUNTERPART_REPL" in st.notice and "idle-released" not in st.notice, st
+    assert "node_proxy" in st.notice and "idle-released" not in st.notice, st
     if not yes:
         assert (st.status, len(_submits(w))) == ("needs_confirmation", 1), st
 
@@ -726,8 +774,9 @@ async def test_a_running_block_that_is_not_heard_of_is_said_and_not_waited_for(w
     native = await _unheard(w)
     st = await bring_up._ensure_endpoint_up(w.app)
     cold = w.app.shapes["compute"].block.driver.cold()
-    assert (st.status, st.block_job_id, cold.stuck) == ("provisioning", native, True), st
+    assert (st.status, st.block_job_id, cold.stuck, st._waits) == ("provisioning", native, True, False), st
     assert counterpart_driver.UNREACHED in st.notice and "stop_endpoint" in st.notice, st
+    assert "waits for it in one call" not in st.notice, st.notice
     w.exchange.start(w, hosts=HOSTS[:1], native=native)          # it was only late
     assert (await bring_up._ensure_endpoint_up(w.app)).status == "up"
 
@@ -756,7 +805,7 @@ async def test_a_block_of_two_nodes_runs_its_commands_on_the_first(w):
     assert (st.block.nodes, row["nodes"], [(n.node, n.shell) for n in nodes]) == (2, 2, [(0, True), (1, False)]), st
     assert (await _sh(w, "echo here")).stdout.strip() == "here"
     assert {agent for agent, action, _args in w.exchange.calls if action == "run"} == {nodes[0].id}
-    assert row["whole_node"] == 1
+    assert row["whole_node"] == (w.kind == "slurm")   # (nothing is known about the PBS queue)
 
 
 def _shares(kind, tmp_path, queue=SHARED):
@@ -765,7 +814,7 @@ def _shares(kind, tmp_path, queue=SHARED):
         name="aurora-small", endpoint_name="hpc-bridge-aurora-small", env_setup="true", interface="ib0",
         partition="shared", account="", worker_init="true", partitions=(queue,), scheduler=kind), cli=None)
     f = w.app.facility
-    f.takes_resources, f.dispatch_uec, f.block_size = True, real.dispatch_uec, real.block_size
+    f.dispatch_uec, f.block_size = real.dispatch_uec, real.block_size
     f.config_template = lambda profile: ("", {
         "partition": "shared", "walltime": "01:00:00", "nodes_per_block": 1, "max_workers_per_node": 2})
     return w
@@ -793,6 +842,19 @@ async def test_a_slice_of_several_nodes_is_spread_over_them_on_pbs(tmp_path, siz
     await _yes(w, **size)
     script = Path(_row(w)["script_path"]).read_text()
     assert [ln.split("place=")[1] for ln in script.splitlines() if "place=" in ln] == asks
+
+
+@pytest.mark.parametrize("nodes", [1, 2])
+@pytest.mark.parametrize(("kind", "whole", "asks"), [("pbs", None, []), ("slurm", True, ["#SBATCH --exclusive"])])
+async def test_a_job_asks_for_whole_nodes_only_where_its_terms_say_so(kind, tmp_path, whole, asks, nodes):
+    """Nothing was asked and nobody knows the queue: on PBS the queue's own placement decides, and the terms say that
+    the size is not known; on Slurm the terms say exclusive, the default."""
+    w = _shares(kind, tmp_path, SHARED.model_copy(update={"name": "another"}))
+    st = await _yes(w, **({"nodes": nodes} if nodes > 1 else {}))
+    script = Path(_row(w)["script_path"]).read_text()
+    assert (st.block.nodes, st.block.whole_node) == (nodes, whole), st
+    assert [ln for ln in script.splitlines() if "place=" in ln or "--exclusive" in ln] == asks
+    assert ("--no-whole-node" in script) == (whole is None)
 
 
 @pytest.mark.parametrize(("size", "known", "asks"), [
@@ -911,10 +973,15 @@ async def test_a_block_at_its_walltime_is_said_so(w):
     assert (_row(w)["charged"], len(_submits(w))) == (1.0, 1)
 
 
-# ---- without the flag --------------------------------------------------------------------------------------------
+# ---- where the endpoint starts its own blocks --------------------------------------------------------------------------
 
-async def test_without_the_flag_the_block_is_the_endpoint_s_own(w, monkeypatch):
-    monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
+def _names_none(w) -> None:
+    """The endpoint is one the user runs (HPC_BRIDGE_ENDPOINT_ID): its facility names no scheduler."""
+    w.app.facility.profile.scheduler = None
+
+
+async def test_the_block_of_an_endpoint_the_user_runs_is_the_endpoint_s_own(w):
+    _names_none(w)
     asked = []
     factory = w.app.runner_factory
     w.app.runner_factory = lambda eid, user_endpoint_config=None, **kw: (
@@ -927,12 +994,13 @@ async def test_without_the_flag_the_block_is_the_endpoint_s_own(w, monkeypatch):
     assert j["mailbox"] is None and j["source"] == "pool_block"
     uec, kw = next((u, k) for u, k in asked if u.get("compute"))
     assert not [k for k in uec if "counterpart" in k or "mailbox" in k], uec
-    assert set(kw) <= {"timeout", "walltime", "on_sent", "client", "kills_at_ceiling"}, kw
+    assert set(kw) <= {"timeout", "walltime", "client", "kills_at_ceiling"}, kw
 
 
-async def test_a_facility_endpoint_s_block_is_its_own_whatever_the_flag(w):
+async def test_a_facility_endpoint_s_block_is_its_own(w):
+    assert counterpart_driver.serves(w.app)
     w.app.facility.supported_shapes = ("compute",)
-    assert not counterpart_driver.serves(w.app) and not counterpart_driver.wanted(w.app)
+    assert not counterpart_driver.serves(w.app)
 
 
 # ---- two facilities ----------------------------------------------------------------------------------------------------
@@ -992,7 +1060,7 @@ async def _reconnect(w) -> str:
         old = await connect._rebind(app, "aurora-small", fake_entry(id="aurora-small", facility_key="aurora-small"),
                                     app.facility)
         app.state.endpoint_id = EID
-    return connect._left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
+    return connect._left_job_note(app, old.endpoint_id, old.ssh_left)
 
 
 @pytest.mark.slow
@@ -1036,7 +1104,6 @@ async def test_a_reconnect_after_a_submit_whose_answer_was_lost_says_a_job_may_b
     row = _row(w)
     assert row["state"] == "submit_unknown" and f"hpcb-{row['id']}" in said and "stop_endpoint" in said, said
     monkeypatch.undo()
-    monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
     st = await stopping._stop_endpoint(w.app)               # found by its name, and cancelled
     assert (st.status, st.spend_stopped, len(_submits(w))) == ("down", True, 1), st
     assert _row(w)["state"] == "cancelled" and next(iter(w.sched.jobs().values()))["state"] == "CANCELLED"
@@ -1247,7 +1314,7 @@ def _later(w, *, first_gone=True):
     """A later server on the same state directory and facility: nothing of the first one's memory."""
     w2 = new_server(w, first_gone=first_gone)
     w2.kind, w2.app.facility.config_template = w.kind, w.app.facility.config_template
-    for name in {"takes_resources", "dispatch_uec", "block_size"} & set(vars(w.app.facility)):   # `_shares`
+    for name in {"dispatch_uec", "block_size"} & set(vars(w.app.facility)):   # `_shares`
         setattr(w2.app.facility, name, getattr(w.app.facility, name))
     if w.kind == "slurm":
         w2.sched = w.sched
@@ -1392,6 +1459,27 @@ async def test_other_terms_beside_an_earlier_block_ask_first(pbs):
     w2 = _later(pbs)
     st = await _yes(w2, walltime="00:30:00")
     assert (st.status, len(_submits(w2))) == ("needs_confirmation", 1) and native in st.notice, st
+
+
+async def test_a_yes_beside_an_earlier_block_that_no_row_counts_is_asked_again(pbs, monkeypatch):
+    """The user knows of the block an earlier server left and says yes to other terms while the ledger is busy: nothing
+    is submitted, and the answer names the block that runs on, never `down`."""
+    await _up(pbs)
+    native = _row(pbs)["native_id"]
+    w2 = _later(pbs)
+    assert native in (await _yes(w2, walltime="00:30:00")).notice
+
+    def busy(*_a, **_kw):
+        raise LedgerBusy("another process holds the ledger")
+
+    with monkeypatch.context() as held:
+        held.setattr(Ledger, "reserve_job", busy)
+        st = await _yes(w2, walltime="00:30:00")
+    assert (st.status, st.reason, st.block_state) == ("needs_confirmation", "ledger_unreadable", "cold"), st
+    assert native in st.notice and "was not submitted" in st.notice, st.notice
+    assert (len(_submits(w2)), _cancels(w2), w2.compute, _live(w2)) == (1, [], [], [native])
+    st = await _yes(w2, walltime="00:30:00")
+    assert (st.status, len(_submits(w2))) == ("provisioning", 2), st
 
 
 @pytest.mark.slow
@@ -1889,15 +1977,51 @@ async def test_a_block_that_never_came_to_a_submit_costs_nothing_once_its_server
     assert not ledger_of(w2.app).open_blocks(EID)
 
 
-async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged(w, monkeypatch):
-    """A pilot of the endpoint's leaves the same row: its job is not known, and may have billed."""
+async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged_and_named(w, monkeypatch):
+    """A block that an older hpc-bridge had the endpoint start leaves the same row: its job is not known, and may have
+    billed, or still bill."""
     row = await _reserved_only(w, monkeypatch, "mailbox")
     w2 = _later(w)
     with ledger_of(w2.app)._tx() as c:
         c.execute("update block set row = null")
     st = await stopping._stop_endpoint(w2.app)
     row = ledger_of(w2.app).job(row["id"])
-    assert (st.status, row["state"], row["charged"]) == ("down", "done", row["worst_case"]), (st, row)
+    assert (st.status, row["state"], row["charged"]) == ("draining", "done", row["worst_case"]), (st, row)
+    assert st.spend_stopped is False and "a block that an older hpc-bridge asked for" in st.notice
+    assert ledger_of(w2.app).open_blocks(EID)                              # …until a teardown, or its latest end
+    _deletes(w2)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert st.status == "down" and not ledger_of(w2.app).open_blocks(EID), st
+
+
+@pytest.mark.slow
+async def test_an_older_version_s_block_is_named_by_its_job_beside_this_one_and_only_a_teardown_ends_it(w):
+    """Its record has the job, and no row of hpc-bridge's own: the question names it, and a stop ends this session's
+    block alone, sends nothing for the other and is never `down` beside it."""
+    led = ledger_of(w.app)
+    led.record_block(EID, "1", facility="f", entry=None, mep=False, scheduler=w.kind, uec_hash="h", partition="main",
+                     account=None, walltime_s=HOUR, session="older", owner_host=Owner.here().host,
+                     owner_pid=owner_of(w.app).pid + 1, owner_start=None, owner_ns=earlier._me_ns(),
+                     owner_machine=earlier._machine_id())
+    led.block_up(EID, "1", "990")
+    led.pid_alive = lambda p: p == owner_of(w.app).pid   # the server that asked for it has ended
+    asked = await bring_up._ensure_endpoint_up(w.app)
+    assert asked.status == "needs_confirmation" and "An older hpc-bridge's block job 990" in asked.notice, asked
+    mine = (await _yes(w)).block_job_id
+    st = await stopping._stop_endpoint(w.app)
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", False, "990"), st
+    assert w.sched.job(mine)["state"] == "CANCELLED" and f"released {mine}" in st.notice
+    assert _cancels(w) and not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
+    assert [(b["request"], b["job"]) for b in led.open_blocks(EID)] == [("1", "990")]
+    _deletes(w)
+    st = await stopping._teardown_endpoint(w.app)
+    assert st.status == "down" and not led.open_blocks(EID), st
+
+
+async def test_a_stop_with_no_block_on_the_endpoint_is_down_and_sends_no_cancel(w):
+    st = await stopping._stop_endpoint(w.app)
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("down", True, None), st
+    assert not _cancels(w) and not _submits(w)
 
 
 # ---- a long queue ----------------------------------------------------------------------------------------------------
@@ -2429,6 +2553,26 @@ async def test_a_result_the_block_s_end_cut_says_so_after_it(w, tmp_path):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("read", ["while its block goes on", "after its block's end"])
+async def test_a_pipeline_whose_reader_stopped_early_is_not_said_to_be_cut(w, tmp_path, read):
+    """Under `pipefail` it ends with 141, and nothing is wrong. So does a command whose block ended the reader of its
+    output: once the block is over nothing tells the two apart, and both are named."""
+    await _up(w)
+    mark, does = tmp_path / "mark", "set -o pipefail; seq 100000 | head -1"
+    if read == "while its block goes on":
+        out = await _sh(w, does)
+        assert (out.phase, out.exit_code, out.notice) == ("complete", 141, None), out
+        return
+    tid = await _dead_with_a_command(w, f"touch {mark}; sleep 0.3; {does}", until=mark)
+    await asyncio.sleep(0.6)           # (it ended before its block did)
+    w.sched.set(_row(w)["native_id"], state="TIMEOUT")
+    got = await _polled(w, tid)
+    assert (got.phase, got.exit_code) == ("complete", 141), got
+    assert "a pipeline whose reader stopped early" in (got.notice or ""), got
+    assert "was ended by a signal" not in got.notice, got
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize("sig, rc", [("TERM", 143), ("HUP", 129)])
 @pytest.mark.parametrize("does", ["true; sleep 60", "until false; do sleep 0.05; done"])
 async def test_a_command_cut_with_its_node_is_not_said_to_have_ended_by_itself(w, tmp_path, does, sig, rc):
@@ -2890,7 +3034,7 @@ async def test_a_row_that_finds_no_free_cpu_goes_back_and_runs_later(pbs, tmp_pa
     first, go = await _held(pbs, tmp_path, 1, up=False, cores=wide)
     (tmp_path / "second").mkdir()
     led = ledger_of(pbs.app)
-    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}))   # a row this ledger knows nothing of
+    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}, None))   # a row this ledger knows nothing of
     second = await _batch(pbs, f"echo ran >> {tmp_path}/second/mark", 1, cores=1, concurrency=1)
     await _until(pbs, second.batch_id, lambda _got: int(led.task(second.batch_id, 0)["attempt"]) >= 3)
     assert not (tmp_path / "second" / "mark").exists()
@@ -3287,6 +3431,76 @@ async def test_a_batch_that_outlasts_its_block_goes_on_the_next_with_one_yes(kin
     w.exchange.start(w, hosts=HOSTS[:1], native=live["native_id"])
     got = await _until(w, bid)
     assert (got.counts.done, _began(tmp_path), _jobs(w)) == (3, ["0", "1", "2"], 2), got
+
+
+async def _next_promised(w, tmp_path) -> tuple[str, str]:
+    """A batch with a row still out on a block that has too little left for another, and the user's yes for the next
+    block given: its id, and the job of the block in front."""
+    got, _go = await _held(w, tmp_path, 2, more=1, own=True)
+    bid, native = got.batch_id, _row(w)["native_id"]
+    _aged(w, native, HOUR - 40)
+    await governance.tick(w.app)
+    (tmp_path / "go.0").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 1)
+    assert (got.phase, got.counts.backlog, _jobs(w)) == ("needs_confirmation", 1, 1), got
+    await _batch(w, batch_id=bid, confirm_spend=True)
+    assert w.app.batches[bid].next_block and _jobs(w) == 1
+    return bid, native
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("said", ["a drain", "a refused stop"])
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_the_yes_for_the_next_block_is_withdrawn(kind, tmp_path, said):
+    """The user has asked for less since: once the row that is out comes home, no block is submitted for the rest."""
+    w = _shares(kind, tmp_path)
+    bid, native = await _next_promised(w, tmp_path)
+    if said == "a drain":
+        assert (await core._cancel(w.app, bid, "drain")).status == "draining"
+    else:
+        st = await stopping._stop_endpoint(w.app)
+        assert st.status == "up" and bid in (st.notice or ""), st      # the row that is out holds the block
+    assert not w.app.batches[bid].next_block
+    (tmp_path / "go.1").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 2)
+    for _ in range(5):
+        await work_queue.tick(w.app, bid)
+    assert (_jobs(w), _began(tmp_path), w.app.shapes["compute"].block.driver.native) == (1, ["0", "1"], native), got
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_only_the_loop_submits_the_next_block(kind, tmp_path):
+    """A `status` call has a time to answer in, and a submission may take minutes."""
+    w = _shares(kind, tmp_path)
+    bid, _native = await _next_promised(w, tmp_path)
+    (tmp_path / "go.1").touch()
+    await _row_over(w, bid, 1)
+    for _ in range(100):
+        if (got := await core._status(w.app, bid, detail="page")).counts.done == 2:
+            break
+        await asyncio.sleep(0.02)
+    await core._status(w.app, bid, detail="page")
+    assert (got.counts.done, _jobs(w), w.app.batches[bid].next_block) == (2, 1, True), got
+    await work_queue.tick(w.app, bid)
+    assert _jobs(w) == 2
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_a_next_block_over_the_ceiling_pauses_the_batch_naming_it(kind, tmp_path, monkeypatch):
+    """The user said yes, and what the first block holds leaves no room for a second under HPC_BRIDGE_ENVELOPE_MAX."""
+    w = _shares(kind, tmp_path)
+    bid, _native = await _next_promised(w, tmp_path)
+    held = (await bring_up._ensure_endpoint_up(w.app)).envelope
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", f"{held.spent + held.committed} {held.unit}")
+    (tmp_path / "go.1").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 2 and got.phase == "needs_confirmation")
+    assert "HPC_BRIDGE_ENVELOPE_MAX" in str(got) and _jobs(w) == 1, got
+    assert ledger_of(w.app).batch(bid)["state"] == "needs_confirmation"
 
 
 @pytest.mark.slow
@@ -3758,8 +3972,8 @@ async def _served(g, i) -> None:
 
 @pytest.mark.slow
 @rowed
-async def test_without_the_flag_a_batch_runs_through_globus_compute(w, tmp_path, monkeypatch):
-    monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
+async def test_a_batch_on_an_endpoint_the_user_runs_goes_through_globus_compute(w, tmp_path):
+    _names_none(w)
     g = _globus(w)
     await _yes(w)
     got = await _until(w, (await _batch(w, "echo out-{x}", 3, cores=1, concurrency=2)).batch_id)
@@ -3783,8 +3997,7 @@ async def _window(w, tmp_path, block, **said):
     got = await _batch(w, command, 8, **said)
     if block == OWN:
         got = await _batch(w, command, 8, confirm_spend=True, **said)
-    if w.app.shapes["compute"].block.driver is not None:
-        w.exchange.start(w, hosts=HOSTS[:1], native=_row(w)["native_id"])
+    w.exchange.start(w, hosts=HOSTS[:1], native=_row(w)["native_id"])
     if block != OWN:
         assert (await _yes(w, **block)).status == "up"
     got = await _until(w, got.batch_id, lambda got: got.counts.in_flight == min(8, got.capacity))
@@ -3796,39 +4009,27 @@ async def _window(w, tmp_path, block, **said):
 
 @pytest.mark.slow
 @rowed
-@pytest.mark.parametrize(("block", "queue", "said"), [
-    (OWN, SHARED, {"cores": 1, "concurrency": 3}),
-    ({"cores": 3}, SHARED, {}), ({"cores": 3}, SHARED, {"cores": 1, "concurrency": 6}),
-    ({"whole_node": True}, SHARED, {}), ({"whole_node": True}, SHARED, {"cores": 1, "concurrency": 3}),
-    ({}, SHARED.model_copy(update={"cores": None}), {}),
-    ({}, SHARED.model_copy(update={"cores": None}), {"cores": 1, "concurrency": 3}),
+@pytest.mark.parametrize(("block", "queue", "said", "asked"), [
+    (OWN, SHARED, {"cores": 1, "concurrency": 3}, 4),
+    ({"cores": 3}, SHARED, {}, 3), ({"cores": 3}, SHARED, {"cores": 1, "concurrency": 6}, 3),
+    ({"whole_node": True}, SHARED, {}, 16), ({"whole_node": True}, SHARED, {"cores": 1, "concurrency": 3}, 16),
+    ({}, SHARED.model_copy(update={"cores": None}), {}, 1024),
+    ({}, SHARED.model_copy(update={"cores": None}), {"cores": 1, "concurrency": 3}, 1024),
 ], ids=["its own", "a slice", "a slice, sized", "a whole node", "a whole node, sized", "of unknown cores",
         "of unknown cores, sized"])
-async def test_a_batch_has_the_window_and_the_size_it_would_have_through_globus_compute(
-        tmp_path, monkeypatch, block, queue, said):
-    """On a block of the same size, which measures the same. A Globus Compute block has as many workers as its config
-    was sent with, and never more than its node has CPUs (parsl's rule). What the node's job inherited from the worker
-    that submitted it, the login shape's, says nothing of its block."""
+async def test_a_batch_s_window_and_size_are_its_block_s(tmp_path, monkeypatch, block, queue, said, asked):
+    """`asked` is the number of workers the block's size gives, and a block never has more than its node has CPUs. One
+    worker stays free for a command. What the node's job inherited from the worker that submitted it, the login
+    shape's, says nothing of its block."""
     monkeypatch.setenv("PARSL_WORKER_COUNT", "2")
     w = _shares("slurm", tmp_path / "node", queue)
-    mine = await _window(w, tmp_path / "rows", block, **said)
-    node = w.app.shapes["compute"].block.driver.measure
-    monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
-    other = _shares("slurm", tmp_path / "globus", queue)
-    g, real, sent = _BashRunner(other.tmp, live=True), other.app.runner_factory, []
-
-    def factory(eid, user_endpoint_config=None, **kw):
-        if not (user_endpoint_config or {}).get("compute"):
-            return real(eid, user_endpoint_config, **kw)
-        sent.append(user_endpoint_config["max_workers_per_node"])
-        g._canary = dataclasses.replace(_canary(), block_measure=node, worker_count=min(sent[-1], node.cpus))
-        return g
-
-    other.app.runner_factory = factory
-    theirs = await _window(other, tmp_path / "their-rows", block, **said)
-    assert sent and other.app.shapes["compute"].block.driver is None
-    assert mine == theirs
-    assert mine[0] > 1 and mine[2].workers == min(sent[-1], node.cpus), (mine, sent)
+    capacity, sizing, measure = await _window(w, tmp_path / "rows", block, **said)
+    workers = min(asked, w.app.shapes["compute"].block.driver.measure.cpus)
+    assert measure.workers == workers > 1
+    most = said.get("concurrency", workers)
+    assert capacity == sizing.slots == min(workers - 1, most)
+    assert sizing.bound_by == ("concurrency" if most < workers else "workers")
+    assert (sizing.cores, sizing.memory_gb, sizing.gpus, sizing.pin) == (1, None, 0, True)
 
 
 @rowed
@@ -3865,12 +4066,13 @@ async def test_a_row_out_is_counted_once_and_shares_no_worker(w, tmp_path):
 @pytest.mark.parametrize("end", ["finish", "abort"])
 @pytest.mark.parametrize(("first", "kind"), [("globus", "pbs"), ("node", "slurm")])
 async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first_one_has_out(
-        first, kind, end, tmp_path, monkeypatch):
-    """A restart with the flag changed, and two rows out: they stay with the kind that sent them, and the third goes to
-    the block that the new yes brought. Each runs once."""
+        first, kind, end, tmp_path):
+    """A restart, and the block of the new yes is of the other kind (an older hpc-bridge sent the rows, or the facility's
+    entry names a scheduler only now, or no more), with two rows out: they stay with the kind that sent them, and the
+    third goes to the block that the new yes brought. Each runs once."""
     w = _world(kind, tmp_path)
     if first == "globus":
-        monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
+        _names_none(w)
         g = _globus(w)
         assert (await _yes(w)).status == "up"
     else:
@@ -3878,11 +4080,8 @@ async def test_a_batch_resumed_on_the_other_kind_of_block_settles_what_the_first
     got, go = await _held(w, tmp_path, 2, more=1, up=False)
     bid = got.batch_id
     await w.app.reconciler.close()
-    if first == "globus":
-        monkeypatch.setenv("HPC_BRIDGE_COUNTERPART_REPL", "1")
-    else:
-        monkeypatch.delenv("HPC_BRIDGE_COUNTERPART_REPL")
     w2 = _later(w)
+    w2.app.facility.profile.scheduler = kind if first == "globus" else None
     if first == "globus":
         w2.login.task_client = g.task_client
     else:
@@ -3920,7 +4119,7 @@ async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node
     group. The service is asked for the group, and only its answer says that every task was accounted for."""
     asked, theirs = [], pool_backend.Recovered(
         strays=[("task-1", pool_backend.Answer())] if read == "whole" else [], pending=read == "one still runs",
-        complete=read == "whole", read_all=read != "not read")
+        complete=read == "whole")
 
     async def service(app, q, known, groups, recorded):
         asked.append((dict(known), list(groups)))
@@ -3932,8 +4131,8 @@ async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node
     both = counterpart_block.Handover(now=node, before=types.SimpleNamespace(recover=service))
     got = await both.recover(pbs.app, pool_backend.Queue("batch-1", both), {"job-1:0.0": "0.0"}, ["group-1"], frozenset)
     assert asked == [({}, ["group-1"])], asked
-    assert (list(got.answers), got.strays, got.pending, got.complete, got.read_all) == (
-        ["0.0"], theirs.strays, theirs.pending, theirs.complete, False), got
+    assert (list(got.answers), got.strays, got.pending, got.complete) == (
+        ["0.0"], theirs.strays, theirs.pending, theirs.complete), got
 
 
 @pytest.mark.slow
@@ -3956,6 +4155,26 @@ async def test_a_row_presumed_lost_is_settled_by_its_block_s_end(w, tmp_path, mo
     _block_over(w)
     got = await _until(w2, bid, lambda got: not got.counts.presumed_lost)
     assert _states(got) == ["done", "backlog", "backlog"] and got.phase == "needs_confirmation", got
+
+
+@pytest.mark.slow
+@rowed
+async def test_rows_presumed_lost_keep_the_loop_for_a_day_at_most(w, tmp_path, monkeypatch):
+    """The scheduler tells the end of the job they ran on, so the loop of a batch that admits nothing more goes on for
+    them. It may never say: PRESUMED_WATCH_S past their walltime the loop ends."""
+    got, _ = await _held(w, tmp_path, 2, more=1)
+    bid = got.batch_id
+    await w.app.reconciler.close()
+    w.exchange.dead.update(w.exchange.nodes)
+    w2 = _later(w)
+    monkeypatch.setattr(work_queue, "presumed_lost", functools.partial(work_queue.presumed_lost, grace_s=-HOUR))
+    await _until(w2, bid, lambda got: got.counts.presumed_lost == 2)
+    await core._cancel(w2.app, bid, "drain")
+    led = ledger_of(w2.app)
+    assert led.batch(bid)["state"] != "admitting" and work_queue._rest_s(w2.app, bid) is not None
+    now = time.time()
+    monkeypatch.setattr(work_queue, "_now", lambda: now + work_queue.PRESUMED_WATCH_S + 60)
+    assert work_queue._rest_s(w2.app, bid) is None
 
 
 @pytest.mark.slow

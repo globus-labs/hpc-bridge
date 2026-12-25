@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pwd
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,12 @@ from typing import Any
 
 import pytest
 
-from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job
+from hpc_bridge import bring_up, commands, counterpart_driver, login, node_job, sched_channel
+from hpc_bridge.context import facility_meta
+from hpc_bridge.ledger import Ledger, Owner
+from hpc_bridge.ledger_session import owner_of
+from tests.fake_sched import FakeSched
+from tests.support import node_home
 from tests.swarm_world import HOSTS, FakeClock, FakeExchange, LoginRunner, _stubs, slurm_stub
 
 HOUR = 3600.0
@@ -74,12 +80,50 @@ def equip(app: Any, tmp: Path, sched: Any, *, clock: FakeClock | None = None,
     return w
 
 
+def on_node(app: Any, tmp: Path) -> SimpleNamespace:
+    """`equip` on a fake scheduler of the kind the app's facility names, for a file whose app is its own helper's."""
+    return equip(app, tmp, FakeSched(tmp / "sched", user="u", scheduler=facility_meta(app).scheduler))
+
+
+def later(w: Any, app: Any) -> SimpleNamespace:
+    """A later server on the facility and the state directory of `w`, whose own server is gone: `app`, new from the
+    file's helper, with nothing of the first one's memory."""
+    if w.app.ledger is not None:
+        w.app.ledger.close()
+        w.app.ledger = None
+    w2 = equip(app, w.tmp, w.sched, clock=w.clock, exchange=w.exchange)
+    pid = owner_of(w.app).pid + 100_000   # each server has a process of its own, and only the last one's is alive
+    app.batch_owner = Owner(host=Owner.here().host, pid=pid)
+    app.ledger = Ledger.open()
+    app.ledger.pid_alive = lambda p: p == pid
+    app.ledger.lease_stale_s = 0.0
+    return w2
+
+
+def installed(w: Any) -> None:
+    """The node program's venv whole in `w`'s home, as an earlier install left it, its Python the stub that records each
+    start: for a world whose login node has another `uv` than the stub one."""
+    build = node_home.whole_venv(w.home).resolve()
+    subprocess.run([str(w.stubs / "uv"), "venv", str(build)], env=w.login.env(), check=True, capture_output=True)
+
+
+def asked_to_run(w: Any) -> list[str]:
+    """Every command the nodes of `w` were asked to run, in order, hpc-bridge's own checks aside."""
+    return [str(args["command"]) for _node, action, args in w.exchange.calls
+            if action == "run" and args.get("session") != counterpart_driver.CHECK_SESSION]
+
+
 def own_home() -> None:
     assert Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir), "a node's commands would write in the real ~/.hpc-bridge"
 
 
 async def yes(w: Any, **said: Any) -> Any:
     return await bring_up._ensure_endpoint_up(w.app, confirm_spend=True, **said)
+
+
+async def confirm(w: Any, **said: Any) -> Any:
+    """The user's yes to `said`, and the answer once the job it submitted runs and its node said so."""
+    return await came_up(w, await yes(w, **said))
 
 
 async def came_up(w: Any, st: Any, *, hosts: tuple[str, ...] = HOSTS[:1]) -> Any:
@@ -108,11 +152,37 @@ async def up(w: Any, *, hosts: tuple[str, ...] = HOSTS[:1], **said: Any) -> Any:
     return st
 
 
+def submitted(w: Any) -> list[dict[str, Any]]:
+    """The jobs submitted, in order. (`sbatch --test-only`, which asks for an estimated start and submits nothing, is one
+    more job to the fake scheduler.)"""
+    return [j for j in w.sched.submitted() if "--test-only" not in j["argv"]]
+
+
+def asks(w: Any, native: str | None = None) -> list[str]:
+    """What a node job asked the scheduler for: its script's own #SBATCH (or #PBS) lines, without that word. The last job
+    submitted, unless told which."""
+    script = (w.sched.job(native) if native else submitted(w)[-1])["script"]
+    return [line.split(" ", 1)[1] for line in script.splitlines() if line.startswith(("#SBATCH ", "#PBS "))]
+
+
 def ran(w: Any, native: str, seconds: float, *, billing: float = 1) -> None:
     """The scheduler's figure for `native`: `seconds` of the job, at `billing` units an hour."""
     began = w.sched.job(native)["start_time"]
     end = {"end_time": began + seconds} if w.sched.job(native).get("end_time") else {}
     w.sched.set(native, elapsed=seconds, billing=billing, **end)
+
+
+async def ended(w: Any, state: str = "COMPLETED") -> str:
+    """The session's block is over: the scheduler ended its job (`state`), its nodes answer nothing, and hpc-bridge has
+    looked and said so (the next block needs a new yes). Its job."""
+    block = w.app.shapes["compute"].block.driver
+    native = str(block.native)
+    w.exchange.dead.update(n.id for n in w.exchange.nodes.values() if str(n.native).split(".")[0] == native.split(".")[0])
+    w.sched.set(native, state=state, end_time=w.clock.t)
+    await block.advance(force=True)
+    st = await bring_up._ensure_endpoint_up(w.app)
+    assert st.status == "needs_confirmation" and native in st.notice, st
+    return native
 
 
 async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any:
@@ -123,3 +193,16 @@ async def sh(w: Any, command: str, session: str = "default", **said: Any) -> Any
             return out
         out = await commands._poll_task(w.app, out.task_id, wait=0.5)
     raise AssertionError(out)
+
+
+def login_down(monkeypatch) -> list[bool]:
+    """The login shape answers no command (what was sent is not known to have run) until the list's item is False."""
+    real, down = sched_channel._login, [True]
+
+    async def login(app, cmd, *a, **kw):
+        if down[0]:
+            raise ConnectionError("the login shape did not answer")
+        return await real(app, cmd, *a, **kw)
+
+    monkeypatch.setattr(sched_channel, "_login", login)
+    return down

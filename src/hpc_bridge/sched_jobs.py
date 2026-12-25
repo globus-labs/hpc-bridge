@@ -1746,7 +1746,7 @@ def _admitted_block_words(app: AppCtx, rows: list[dict[str, Any]]) -> str | None
     job = f" (job {r['native_id']})" if r.get("native_id") else " (its job not known yet)"
     state = ("is still running and billing" if rt.block.since is not None
              else "is still starting, and bills while the scheduler runs it")
-    how = ("stop_endpoint releases it" if facility_caps(app).can_cancel_blocks
+    how = ("stop_endpoint ends it" if rt.block.driver is not None
            else "it ends when it idles out or reaches its walltime (hpc-bridge has no cancel channel there)")
     return f"the session's compute block it admitted{job} {state} — {how}"
 
@@ -1965,11 +1965,12 @@ async def cancel(app: AppCtx, ident: str, mode: str = "drain", *,
 
         tail += (" Its campaign(s) can still bill: " + "; ".join(_one(r) for r in camp_left)
                  + f" — call cancel('{ident}', '{mode}') again until it says down.")
-    if fac_left:   # drain-only there: final, never "call again"
-        cannot = "an abort cannot be done there, so " if mode == "abort" and any(r.mode != "abort" for r in fac_left) \
+    if drained := [r for r in fac_left if r.status != "refused"]:   # drain-only there: final, never "call again"
+        cannot = "an abort cannot be done there, so " if mode == "abort" and any(r.mode != "abort" for r in drained) \
             else ""
         tail += (f" Its campaign(s) on a facility endpoint are drained — {cannot}`draining` is final there (hpc-bridge "
-                 "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in fac_left))
+                 "has no channel to that scheduler): " + " ".join(r.notice or r.id for r in drained))
+    tail += "".join(f" {r.notice or r.id}" for r in fac_left if r.status == "refused")   # an earlier hpc-bridge's
     block = _admitted_block_words(app, rows) if ident.startswith("env-") else None
     rt = app.shapes.get("compute")
     current = rt.block.reservation if rt is not None and block is not None else None

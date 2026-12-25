@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from hpc_bridge import server, template_render, uep_template
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry
@@ -32,6 +34,7 @@ from hpc_bridge.server import _ensure_endpoint_up
 from tests.fakes import MEP_UUID
 from tests.support.facility_world import _Block
 from tests.support.facility_world import _mep_app as _world
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_mep_server import _Templated
 from tests.test_spend_terms import _mep_app
 
@@ -307,7 +310,7 @@ def test_the_skill_and_the_tool_say_what_a_rows_processes_can_use():
 #     facility templates that render a core count.
 
 def _ssh(tmp_path, partitions=None):
-    """hpc-bridge's own endpoint over SSH (tests/test_campaign_phase3a's world: a 4-core, 16 GB whole-node `main`)."""
+    """A personal route over SSH, its pools hpc-bridge's own jobs (tests/test_campaign_phase3a's world: a 4-core, 16 GB whole-node `main`)."""
     from tests.test_campaign_phase3a import _world as _ssh_world
 
     return _ssh_world(tmp_path) if partitions is None else _ssh_world(tmp_path, partitions=partitions)
@@ -322,6 +325,7 @@ async def _ssh_ask(app, pool):
 SSH_POOL = {"max_blocks": 1, "walltime": "01:00:00", "task_walltime_s": 300, "partition": "main"}
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_r2_an_ssh_pool_slice_of_a_whole_node_partition_is_refused(tmp_path):
     """Red on 440fcd6: `cores: 2` on the whole-node `main` was accepted (the whole node ran, the 2 unsaid)."""
     out = await _ssh_ask(_ssh(tmp_path).app, {**SSH_POOL, "cores": 2})
@@ -329,12 +333,14 @@ async def test_r2_an_ssh_pool_slice_of_a_whole_node_partition_is_refused(tmp_pat
     assert "cores=2" in (out.notice or "") and "chosen earlier" not in (out.notice or "")
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_r2_an_ssh_pool_memory_above_a_node_is_refused(tmp_path):
     """Red on 440fcd6: `memory_gb: 32` on 16 GB nodes was accepted."""
     out = await _ssh_ask(_ssh(tmp_path).app, {**SSH_POOL, "whole_node": True, "memory_gb": 32})
     assert out.phase == "refused" and "more than a node of partition 'main' has (16 GB)" in (out.notice or ""), out
 
 
+@pytest.mark.usefixtures("node_jobs")
 async def test_r1_an_ssh_pools_gpus_are_checked_and_named_as_its_own(tmp_path):
     """Red on 6f41d67: beside cores, gpus=8 on 4-GPU nodes was refused as "(chosen earlier this session)"; alone, it
     was accepted and would have sent `--gpus-per-node=8` (red on 440fcd6 too: both accepted)."""

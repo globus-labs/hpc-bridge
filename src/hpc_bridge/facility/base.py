@@ -189,8 +189,6 @@ class FacilityCapabilities:
     this one place, not a hundred readers:
     - `has_login_channel`: a free shell on the login node, through the endpoint (run_shell shape="login", login_shell,
       the allocation listing, the scheduler queries a status or a stop makes there);
-    - `can_cancel_blocks`: a stop releases hpc-bridge's own blocks (scancel / qdel) — without it, a stop drains and the
-      facility's idle-release ends the block;
     - `can_meter_scheduler`: the scheduler's own accounting is read through that channel (the meter, the pilot query,
       what an earlier server left);
     - `supports_direct_jobs`: submit_job, campaigns and swarms submit to the scheduler themselves, through it;
@@ -203,7 +201,6 @@ class FacilityCapabilities:
     route: Route
     shapes: tuple[str, ...]
     has_login_channel: bool
-    can_cancel_blocks: bool
     can_meter_scheduler: bool
     supports_direct_jobs: bool
     owns_template: bool
@@ -224,13 +221,13 @@ class FacilityCapabilities:
     def of_route(cls, route: Route, shapes: tuple[str, ...]) -> FacilityCapabilities:
         match route:
             case "personal":
-                return cls(route, shapes, has_login_channel=True, can_cancel_blocks=True, can_meter_scheduler=True,
+                return cls(route, shapes, has_login_channel=True, can_meter_scheduler=True,
                            supports_direct_jobs=True, owns_template=True, teardown_deletes_endpoint=True,
                            whole_gb_memory=False)
             case "facility":
-                return cls(route, shapes, has_login_channel=False, can_cancel_blocks=False,
-                           can_meter_scheduler=False, supports_direct_jobs=False, owns_template=False,
-                           teardown_deletes_endpoint=False, whole_gb_memory=True)
+                return cls(route, shapes, has_login_channel=False, can_meter_scheduler=False,
+                           supports_direct_jobs=False, owns_template=False, teardown_deletes_endpoint=False,
+                           whole_gb_memory=True)
             case _:
                 assert_never(route)
 
@@ -323,16 +320,6 @@ class UepContract(Protocol):
     @property
     def template_notes(self) -> tuple[str, ...]: ...
     @property
-    def fresh_ueps(self) -> bool: ...
-    @property
-    def logs_block_requests(self) -> bool: ...
-    @property
-    def compute_init_blocks(self) -> int | None: ...
-    @property
-    def takes_resources(self) -> bool | None: ...
-    @property
-    def takes_pools(self) -> bool | None: ...
-    @property
     def asks_block_memory(self) -> bool: ...
     @property
     def unread_for_login(self) -> bool: ...
@@ -407,28 +394,6 @@ class _UepView:
     @property
     def template_notes(self) -> tuple[str, ...]:
         return tuple(self._get("template_notes") or ())
-
-    @property
-    def fresh_ueps(self) -> bool:
-        """Its template gives each block request its own compute user endpoint, which exits when idle."""
-        return self._get("fresh_ueps", False) is True
-
-    @property
-    def logs_block_requests(self) -> bool:
-        """…and names each block request in that user endpoint's own log."""
-        return self._get("logs_block_requests", False) is True
-
-    @property
-    def compute_init_blocks(self) -> int | None:
-        return cast("int | None", self._get("compute_init_blocks"))
-
-    @property
-    def takes_resources(self) -> bool | None:
-        return cast("bool | None", self._get("takes_resources"))
-
-    @property
-    def takes_pools(self) -> bool | None:
-        return cast("bool | None", self._get("takes_pools"))
 
     @property
     def asks_block_memory(self) -> bool:
@@ -557,8 +522,6 @@ class SshGateway(Protocol):
     @property
     def worker_init_note(self) -> str: ...
     @property
-    def select_note(self) -> str: ...
-    @property
     def login_exec(self) -> LoginExec | None: ...
     @property
     def bootstrap(self) -> Callable[[Profile], Awaitable[EndpointHandle]] | None: ...
@@ -682,11 +645,6 @@ class _SshView:
     @property
     def worker_init_note(self) -> str:
         note = self._get("worker_init_note", "")
-        return note if isinstance(note, str) else ""
-
-    @property
-    def select_note(self) -> str:
-        note = self._get("select_note", "")
         return note if isinstance(note, str) else ""
 
     @property

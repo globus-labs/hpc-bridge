@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge import core, warmth
+from hpc_bridge import core
 from hpc_bridge.agents import IMPLICIT, Agent
 from hpc_bridge.context import TaskHandle, connected
 from hpc_bridge.core import Core
@@ -30,9 +30,8 @@ SRC = ROOT / "src" / "hpc_bridge"
 # bottom to top; server.py is above them all
 LAYERS = ("tool_titles", "block_runner", "facility_manager", "reconciler", "ledger_session", "ledger_listing", "calls",
           "elsewhere", "pool_backend", "pool_terms", "block_terms", "globus_tasks", "task_polls", "node_job",
-          "counterpart_driver", "session_block", "bring_up", "commands", "swarm_sched", "pool_tasks", "parsl_pool",
-          "mep_pool", "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping",
-          "core")
+          "counterpart_driver", "session_block", "bring_up", "commands", "swarm_sched", "mep_pool", "chunk_evidence",
+          "counterpart_pool", "counterpart_block", "backends", "work_queue", "stopping", "core")
 
 
 def _tree(name: str) -> ast.Module:
@@ -74,14 +73,11 @@ def test_no_tool_module_imports_one_above_it():
 
 # bottom to top: each of these imports only those before it
 QUEUE = ("ledger_session", "ledger_listing", "row_engine", "pool_backend", "globus_tasks", "block_terms", "pool_terms",
-         "pool_tasks", "session_block", "parsl_pool", "mep_pool", "chunk_evidence", "counterpart_pool",
-         "counterpart_block", "backends", "work_queue")
+         "session_block", "mep_pool", "chunk_evidence", "counterpart_pool", "counterpart_block", "backends", "work_queue")
 # who may import the ones a facility's compute is behind; `block_terms` and `pool_terms` are words anyone may use
 IMPORTED_ONLY_BY = {
-    "globus_tasks": {"pool_tasks", "session_block", "task_polls"},
-    "pool_tasks": {"parsl_pool", "mep_pool"},
+    "globus_tasks": {"mep_pool", "session_block", "task_polls"},
     "session_block": {"backends"},
-    "parsl_pool": {"backends"},
     "mep_pool": {"backends"},
     "chunk_evidence": {"counterpart_pool", "counterpart_block"},
     "counterpart_pool": {"backends", "counterpart_block"},
@@ -156,12 +152,13 @@ def test_no_import_leads_back_to(name):
 
 def test_the_queue_knows_no_kind_of_pool_and_no_pool_knows_the_queue_or_another_kind():
     graph = _graph()
-    kinds = {"session_block", "parsl_pool", "mep_pool"}
-    assert not graph["work_queue"] & {*kinds, "pool_tasks", "globus_tasks"}
-    for name in ("pool_tasks", *kinds):
-        assert not graph[name] & {"work_queue", "backends"}, name
+    kinds = {"session_block", "counterpart_block", "mep_pool", "counterpart_pool"}
+    assert not graph["work_queue"] & {*kinds, "globus_tasks"}
     for name in kinds:
-        assert not graph[name] & (kinds - {name}), name
+        assert not graph[name] & {"work_queue", "backends"}, name
+    for block, pool in (("session_block", "mep_pool"), ("counterpart_block", "mep_pool"),
+                        ("session_block", "counterpart_pool")):
+        assert pool not in graph[block] and block not in graph[pool], (block, pool)
 
 
 def _names(name: str) -> tuple[set[str], set[str]]:
@@ -333,9 +330,9 @@ def test_two_calls_have_their_own_notes_and_agent():
     assert two.app.call.login_landed != "signed in" and (one.agent.id, two.agent.id) == ("a1", "a2")
 
 
-async def test_close_ends_every_facility_s_work(monkeypatch):
+async def test_close_ends_every_facility_s_work():
     session, bound = _facilities("anvil", "delta")
-    closed, written = [], []
+    closed = []
 
     class Runner:
         def __init__(self, name: str) -> None:
@@ -344,7 +341,6 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
         def close(self) -> None:
             closed.append(self.name)
 
-    monkeypatch.setattr(warmth, "_persist_checks", lambda app, eid: written.append(eid))
     for name, context in bound.items():
         context.state.endpoint_id = f"ep-{name}"
         _shape_runtime(session.app.on(context), "compute").runner = Runner(name)
@@ -355,7 +351,6 @@ async def test_close_ends_every_facility_s_work(monkeypatch):
     ran = session.app.reconciler.start("batch", asyncio.sleep(3600))
     await session.close()
     assert sorted(closed) == ["a swarm's", "anvil", "anvil's builds", "delta", "delta's builds"]
-    assert sorted(written) == ["ep-anvil", "ep-delta"]
     assert ran.cancelled() and not any(c.tasks for c in bound.values())
 
 

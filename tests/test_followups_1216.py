@@ -26,6 +26,8 @@ from hpc_bridge import governance, meter, sched_channel, sched_jobs, swarm_sched
 from hpc_bridge.ledger import job_hold
 from hpc_bridge.models import ShellOutcome
 from tests.fake_sched import FakeSched
+from tests.support import node_block
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import _confirmed, _ShellRunner, _submit
 from tests.test_loaded_login_node import (  # noqa: F401 - fixtures
     _fake_cmd,
@@ -240,6 +242,18 @@ def _facility_b(world):
         app.runner_factory = lambda eid, user_endpoint_config=None, **_kw: runner_b
 
     return sched_b, theirs, rebind
+
+
+async def _campaign_queued(tmp_path):
+    """An open campaign on a personal route, one block of it in the queue: an abort of it has a cancel to send."""
+    from tests.support.facility_pool import _rows
+    from tests.test_campaign_phase3a import _blocks_asked, _opened, _world
+
+    w = _world(tmp_path)
+    first = await _opened(w.app)
+    await _rows(w.app, first.campaign.campaign_id, 1)
+    [native] = await _blocks_asked(w)
+    return w, first, native
 
 
 def _untouched(world, sched_b, theirs, eid, before):
@@ -699,7 +713,8 @@ async def test_r2_2_a_write_or_a_qsub_after_a_rebind_never_reaches_b_and_the_res
 
 @_NEEDS_BASH
 async def test_r2_2_an_open_campaign_whose_deadline_read_met_a_rebind_opens_nothing(tmp_path, monkeypatch):
-    """Item 2 for open_campaign: after its first reading, the deadline's read, the steward and the record."""
+    """Item 2 for open_campaign: after its first reading, the node program made ready and the record."""
+    from hpc_bridge import counterpart_pool
     from tests.test_campaign_phase3a import _open, _opened, _world
 
     w = _world(tmp_path)
@@ -708,14 +723,17 @@ async def test_r2_2_an_open_campaign_whose_deadline_read_met_a_rebind_opens_noth
     led = governance._ledger(w.app)
     rows, camps = len(led.jobs(envelope_id=eid)), len(led.campaigns())
 
-    def rebind():
-        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
-        w.app.state.endpoint_id = "other-eid"
-        w.app.shapes.clear()
+    real, met = counterpart_pool.CounterpartPoolBackend.prepare, []
 
-    _rebind_on(monkeypatch, "HPCB_DEADLINE", rebind)
+    async def prepare(self, *args, **kw):   # connect_facility(B) lands as the program is ready on A
+        ready = await real(self, *args, **kw)
+        met.append(1)
+        _rebind_of(w.app)()
+        return ready
+
+    monkeypatch.setattr(counterpart_pool.CounterpartPoolBackend, "prepare", prepare)
     out = await _open(w.app, confirm_spend=True, envelope={"deadline_hours": 24, "cap": 1000})
-    assert out.phase == "busy" and out.reason == "endpoint_changed", out
+    assert met and out.phase == "busy" and out.reason == "endpoint_changed", out
     assert len(led.jobs(envelope_id=eid)) == rows and len(led.campaigns()) == camps
 
 
@@ -849,6 +867,7 @@ async def test_r2_4_an_adoption_on_another_facility_is_never_offered_again_there
 # ---- item 5: a block's yes for A never starts B's block ------------------------------------------------------------------
 
 @_NEEDS_BASH
+@pytest.mark.usefixtures("node_jobs")
 async def test_r2_5_a_blocks_yes_given_for_a_asks_bs_terms_before_any_block_on_b(slurm, monkeypatch):  # noqa: F811
     from hpc_bridge import server
 
@@ -909,6 +928,7 @@ def test_r2_7_the_cancels_cold_and_timeout_words_name_the_channel_once():
 # ==== review round 3 of the follow-up PR ====================================================================================
 
 @_NEEDS_BASH
+@pytest.mark.usefixtures("node_jobs")
 async def test_r3_3_the_fresh_proposal_after_a_rebind_is_asked_once_then_the_users_yes_starts_the_block(slurm,  # noqa: F811
                                                                                                          monkeypatch):
     """The real flow: the refusal; the agent asks without a yes and gets B's terms; the user's yes to them starts the
@@ -943,47 +963,30 @@ def test_r3_3_a_rebind_or_a_teardown_drops_an_owed_proposal(tmp_path):
 
 @_NEEDS_BASH
 async def test_r3_4_a_campaign_abort_not_sent_says_nothing_was_ended(tmp_path, monkeypatch):
-    """Round 2's channel swallowed EndpointChanged: the answer said "its user endpoint sent SIGTERM and its jobs
-    cancelled" beside "do not repeat it on B"."""
+    """Round 2's channel swallowed EndpointChanged: the answer said its jobs were cancelled beside "do not repeat it
+    on B"."""
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
+    w, first, native = await _campaign_queued(tmp_path)
     cid = first.campaign.campaign_id
-
-    def rebind():
-        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
-        w.app.state.endpoint_id = "other-eid"
-        w.app.shapes.clear()
-
-    before = len(w.login.commands)
-    fired = _rebind_on(monkeypatch, "HPCB_POOL_UEP", rebind)
+    fired = _rebind_on(monkeypatch, sched_channel.CANCEL_BEGIN, _rebind_of(w.app))
     res = await server._cancel(w.app, cid, "abort")
     words = res.notice or ""
-    assert fired and len(w.login.commands) == before   # nothing reached the login shell (round 4: a marker check
-    #                                                    had matched nothing the fake runner records)
-    assert "sent SIGTERM" not in words and f"Certainly not sent: {cid}'s abort" in words, words   # (round 6)
+    assert fired and w.sched.calls("scancel") == [] and w.sched.job(native)["state"] == "PENDING"
+    assert "jobs cancelled" not in words and f"Certainly not sent: {cid}'s abort" in words, words   # (round 6)
     assert res.status == "draining" and "Call cancel" not in words and "connect_facility to fakehpc first" in words
 
 
 @_NEEDS_BASH
 async def test_r3_4_an_envelopes_cancel_whose_campaign_abort_was_not_sent_says_so(tmp_path, monkeypatch):
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
-
-    def rebind():
-        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
-        w.app.state.endpoint_id = "other-eid"
-        w.app.shapes.clear()
-
-    _rebind_on(monkeypatch, "HPCB_POOL_UEP", rebind)
+    w, first, _native = await _campaign_queued(tmp_path)
+    _rebind_on(monkeypatch, sched_channel.CANCEL_BEGIN, _rebind_of(w.app))
     res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
     words = res.notice or ""
-    assert res.status == "draining" and "Certainly not sent" in words and "sent SIGTERM" not in words, words
+    assert w.sched.calls("scancel") == [] and "jobs cancelled" not in words, words
+    assert res.status == "draining" and "Certainly not sent" in words, words
 
 
 @_NEEDS_BASH
@@ -1057,6 +1060,7 @@ def test_r3_a_nested_entry_keeps_the_outer_calls_endpoint(tmp_path):
 # ==== review round 4 of the follow-up PR =====================================================================================
 
 @_NEEDS_BASH
+@pytest.mark.usefixtures("node_jobs")
 async def test_r4_1_an_owed_proposal_is_made_when_another_agents_yes_covers_the_block(slurm, monkeypatch):  # noqa: F811
     """X's admission met a re-bind to B; Y then confirmed B's block. X's terms call came back through the other agent's
     yes answer — an early return before the clearing — so X's yes was never taken (stuck until a re-bind)."""
@@ -1086,7 +1090,7 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
         slurm, monkeypatch):  # noqa: F811
     """The Jobs-mode scancel went to A and landed; the re-bind came during the envelope's campaign step. Round 3 had
     answered "nothing was cancelled … nothing was sent" and skipped `_end_unlisted`, so A's ledger kept the job live."""
-    from hpc_bridge import backends, parsl_pool, server, work_queue
+    from hpc_bridge import server, work_queue
     from hpc_bridge.models import CancelResult
 
     app = slurm.app
@@ -1106,7 +1110,6 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
         return CancelResult(id=cid, status="draining", mode=mode, notice=f"{cid}: (its answer)")
 
     monkeypatch.setattr(type(led), "campaigns", campaigns)
-    monkeypatch.setattr(backends, "for_campaign", lambda app_, cp: parsl_pool.ParslPool(cp))
     monkeypatch.setattr(work_queue, "cancel_campaign", cancel_campaign)
     res = await server._cancel(app, env_id, "abort")
     words = res.notice or ""
@@ -1119,23 +1122,23 @@ async def test_r4_2_an_envelopes_cancel_whose_scancel_landed_before_a_rebind_nev
 @_NEEDS_BASH
 async def test_r4_2_an_envelopes_cancel_whose_campaign_abort_landed_never_says_nothing_was_cancelled(tmp_path,
                                                                                                     monkeypatch):
-    """The campaign's end IS sent on A; the re-bind lands on its listing: never "nothing was cancelled" beside it."""
+    """The campaign's cancel IS sent on A; the re-bind lands on the reading after it: never "nothing was cancelled"
+    beside it."""
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
+    w, first, native = await _campaign_queued(tmp_path)
+    real, rebind, fired = sched_channel._login, _rebind_of(w.app), []
 
-    def rebind():
-        w.app.facility, w.app.machine = copy.copy(w.app.facility), "otherhpc"
-        w.app.state.endpoint_id = "other-eid"
-        w.app.shapes.clear()
+    async def login(app, cmd):
+        if w.sched.calls("scancel") and not fired:   # the first command after the cancel went
+            fired.append(1)
+            rebind()
+        return await real(app, cmd)
 
-    before = len(w.login.commands)
-    fired = _rebind_on(monkeypatch, "HPCB_POOL_PROCS", rebind)
+    monkeypatch.setattr(sched_channel, "_login", login)
     res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
     words = res.notice or ""
-    assert fired and len(w.login.commands) > before                                   # its abort went, on A
+    assert fired and w.sched.job(native)["state"] == "CANCELLED"                        # its abort went, on A
     assert "nothing was cancelled" not in words and "Sent: camp-" in words and "'s abort" in words, words
 
 
@@ -1202,16 +1205,15 @@ def _rebind_of(app):
 
 @_NEEDS_BASH
 async def test_r5_f1_a_campaign_cancel_that_sent_nothing_is_never_said_sent(tmp_path):
-    """No re-bind: the campaign's own cancel is refused (drain-only here), nothing sent — round 4 had counted "not
-    marked unsent" as sent and said its campaign "were sent their abort"."""
+    """No re-bind during the call: the campaign's own cancel is refused (its facility is not the one bound), nothing
+    sent — round 4 had counted "not marked unsent" as sent and said its campaign "were sent their abort"."""
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
-    w.app.state.endpoint_id = "rebuilt-eid"   # an endpoint id the campaign was not opened on (no channel to it here)
+    w, first, native = await _campaign_queued(tmp_path)
+    _rebind_of(w.app)()
     res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
     words = res.notice or ""
+    assert w.sched.calls("scancel") == [] and w.sched.job(native)["state"] == "PENDING"
     assert "were sent their abort" not in words and "nothing was cancelled" in words, words
 
 
@@ -1219,10 +1221,8 @@ async def test_r5_f1_a_campaign_cancel_that_sent_nothing_is_never_said_sent(tmp_
 async def test_r5_f2_after_a_rebind_an_envelope_cancel_that_sent_nothing_says_so_with_each_campaigns_words(tmp_path,
                                                                                                          monkeypatch):
     from hpc_bridge import server, work_queue
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
+    w, first, _native = await _campaign_queued(tmp_path)
     cid = first.campaign.campaign_id
     rebind = _rebind_of(w.app)
     real = work_queue._begin_abort
@@ -1233,31 +1233,25 @@ async def test_r5_f2_after_a_rebind_an_envelope_cancel_that_sent_nothing_says_so
         return n
 
     monkeypatch.setattr(work_queue, "_begin_abort", begin)
-    before = len(w.login.commands)
     res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
     words = res.notice or ""
-    assert len(w.login.commands) == before                                              # nothing sent anywhere
+    assert w.sched.calls("scancel") == []                                               # nothing sent anywhere
     assert "were sent their abort" not in words and f"Certainly not sent: {cid}'s abort" in words, words
-    assert "sent SIGTERM" not in words, words
+    assert "jobs cancelled" not in words, words
 
 
 @_NEEDS_BASH
+@pytest.mark.usefixtures("node_jobs")
 async def test_r5_f3_after_a_move_the_admitted_block_is_said_to_bill_on(tmp_path, monkeypatch):
     """The scancel went; the re-bind landed in its sync-wait. A's admitted compute block runs on (a re-bind drops the
     shapes, not the block): round 4 said "Nothing of it can bill now"."""
-    from types import SimpleNamespace
-
-    from hpc_bridge import server, warmth
+    from hpc_bridge import server
     from tests.test_batch_phase2a import _app
-    from tests.test_sweep_20261206 import _PILOT, _confirmed_in_envelope
 
     sched = FakeSched(tmp_path / "sched", user="u")   # test_batch_phase2a's `world`
-    world = SimpleNamespace(tmp=tmp_path, sched=sched, app=_app(tmp_path, sched))
-    e1, rt = await _confirmed_in_envelope(world, monkeypatch)
-    j = world.sched.add_job(name=_PILOT, state="RUNNING", elapsed=60, timelimit_min=60, billing=4)
-    rt.block.since, rt.block.job, rt.block.warm_confirmed_at = time.monotonic(), j, time.monotonic()
-    warmth._saw_job(world.app, j, time.monotonic())
-    await server._status(world.app, e1)
+    world = _app(tmp_path, sched).test_world
+    e1 = (await _confirmed(world.app, command="sleep 3600", envelope={"cap": 400})).envelope.envelope_id
+    j = (await node_block.up(world, partition="main", walltime="01:00:00")).block_job_id
     rebind = _rebind_of(world.app)
     real = sched_channel._login
 
@@ -1309,12 +1303,10 @@ async def test_r6_p1_an_abort_whose_runner_closed_before_it_was_sent_is_certainl
     """`_never_sent_outcome` (the SDK cancelled the task before sending it) had counted as sent."""
     from hpc_bridge import server
     from hpc_bridge.notices.outcomes import _never_sent_outcome
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
+    w, first, _native = await _campaign_queued(tmp_path)
     cid = first.campaign.campaign_id
-    _rebind_on(monkeypatch, "HPCB_POOL_UEP", _rebind_of(w.app), answer=_never_sent_outcome(w.app))
+    _rebind_on(monkeypatch, sched_channel.CANCEL_BEGIN, _rebind_of(w.app), answer=_never_sent_outcome(w.app))
     res = await server._cancel(w.app, first.envelope.envelope_id, "abort")
     assert f"Certainly not sent: {cid}'s abort" in (res.notice or ""), res.notice
 
@@ -1324,12 +1316,10 @@ async def test_r6_p2_an_abort_past_its_sync_wait_may_have_run_and_one_instructio
     """It was handed on and outlived its sync-wait; the session moved to another facility then: it may have run —
     never "NOT ended — nothing was sent", and never a "call again" that would send a second abort there."""
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
+    w, first, _native = await _campaign_queued(tmp_path)
     cid = first.campaign.campaign_id
-    _rebind_on(monkeypatch, "HPCB_POOL_UEP", _rebind_of(w.app), answer=_RUNNING)
+    _rebind_on(monkeypatch, sched_channel.CANCEL_BEGIN, _rebind_of(w.app), answer=_RUNNING)
     res = await server._cancel(w.app, cid, "abort")
     words = res.notice or ""
     assert f"May have run (no answer came back): {cid}'s abort" in words and "NOT ended" not in words, words
@@ -1339,12 +1329,10 @@ async def test_r6_p2_an_abort_past_its_sync_wait_may_have_run_and_one_instructio
 @_NEEDS_BASH
 async def test_r6_p2b_after_a_repair_an_abort_that_may_have_run_says_call_it_again(tmp_path, monkeypatch):
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
-    w = _world(tmp_path)
-    first = await _opened(w.app)
+    w, first, _native = await _campaign_queued(tmp_path)
     cid = first.campaign.campaign_id
-    _rebind_on(monkeypatch, "HPCB_POOL_UEP", _repair_of(w.app), answer=_RUNNING)
+    _rebind_on(monkeypatch, sched_channel.CANCEL_BEGIN, _repair_of(w.app), answer=_RUNNING)
     res = await server._cancel(w.app, cid, "abort")
     words = res.notice or ""
     assert f"May have run (no answer came back): {cid}'s abort" in words, words
@@ -1390,11 +1378,10 @@ async def test_r6_p4_a_reconnect_to_the_same_endpoint_mid_cancel_is_no_move(slur
 @_NEEDS_BASH
 async def test_r6_the_normal_path_answers_as_before(slurm, tmp_path):  # noqa: F811
     """No re-bind: the answers are ec918788's, but for round 4's "no submitted job of it to cancel; its campaign(s)
-    were sent their abort" — on positive evidence only (the abort's end marker came back)."""
+    were sent their abort" — on positive evidence only (the scheduler took the cancel, or no block of it is left)."""
     import re
 
     from hpc_bridge import server
-    from tests.test_campaign_phase3a import _opened, _world
 
     def norm(s):
         return re.sub(r"(job|env|camp)-[0-9a-f]{12}", r"\1-X", s or "")
@@ -1402,11 +1389,8 @@ async def test_r6_the_normal_path_answers_as_before(slurm, tmp_path):  # noqa: F
     a = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     job = await server._cancel(slurm.app, a.job.job_id, "abort")
     assert norm(job.notice) == "job-X: cancelled: 1001. Nothing of it can bill now.", job.notice
-    w = _world(tmp_path / "w")
-    first = await _opened(w.app)
+    w, first, native = await _campaign_queued(tmp_path / "w")
     env = await server._cancel(w.app, first.envelope.envelope_id, "abort")
-    assert norm(env.notice) in (
-        "env-X: nothing was cancelled. Its campaign(s) can still bill: camp-X (0 row(s) out) — call "
-        "cancel('env-X', 'abort') again until it says down.",
-        "env-X: no submitted job of it to cancel; its campaign(s) were sent their abort. Its campaign(s) can still "
-        "bill: camp-X (0 row(s) out) — call cancel('env-X', 'abort') again until it says down."), env.notice
+    assert w.sched.job(native)["state"] == "CANCELLED"
+    assert norm(env.notice) == ("env-X: no submitted job of it to cancel; its campaign(s) were sent their abort. "
+                                "Nothing of it can bill now."), env.notice

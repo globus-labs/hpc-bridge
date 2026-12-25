@@ -1,12 +1,12 @@
 """A session's compute block on a personal route: one scheduler job that runs the node program.
 
-What it is: with the flag on, on an endpoint hpc-bridge stood up itself, the block a user approves is not a pilot of
-the endpoint's (Parsl's), but one job hpc-bridge submits: `node_job`'s script, which starts the node program
-(`counterpart.py`) on each node. The job's first node, its lead, runs the session's commands, asked over the exchange;
+What it is: on an endpoint hpc-bridge stood up itself, whose facility names Slurm or PBS (`context.serves`), the block a
+user approves is one job hpc-bridge submits: `node_job`'s script, which starts the node program (`counterpart.py`) on
+each node. The job's first node, its lead, runs the session's commands, asked over the exchange;
 the scheduler alone says whether the job is queued, running or over, and what it is billed.
 
 How it fits: `block_runner` names what the session asks of a block, and this module is the node job's side of it.
-`Drivers` says, once per yes, whether the new block is one (`warmth._fresh_block`), and `NodeBlock` is that block:
+`Drivers` makes it, once per yes (`warmth._fresh_block`), and `NodeBlock` is that block:
 
 - its ledger row is the reservation the yes made (`governance.block_admission`), its job's name comes from the row
   (`hpcb-<row>`), and the scheduler's id is on the row from the submit's own answer on;
@@ -59,11 +59,11 @@ from .block_runner import BlockDriver, Cold, CommandLost, Gone, NotTakenOver, Re
 from .context import (
     DEFAULT_SHAPE,
     AppCtx,
-    facility_caps,
     facility_meta,
     facility_ssh,
     scheduler_of,
 )
+from .context import serves as serves
 from .ledger import JOB_LIVE, Ledger, LedgerError
 from .ledger_session import ledger_if_any, ledger_of
 from .runner import (
@@ -78,9 +78,10 @@ from .runner import (
     _parse_canary_user,
     _under_ceiling,
 )
+from .sched_adapter import adapter_for
 from .sizing import MEASURE_SH, BlockMeasure, parse_measure
 
-SOURCE = "pool_block"        # the ledger's source of a session's compute block, Parsl's or a node job
+SOURCE = "pool_block"        # the ledger's source of a session's compute block, a node job or behind Globus Compute
 READ_EVERY_S = 10.0          # the scheduler is asked about the job at most this often, unless a call asks for it now
 HEAR_EVERY_S = 2.0           # the job's mailbox, while no node has started
 HEAR_S = 2.0                 # one reading of it
@@ -108,25 +109,14 @@ LEAVING_EVERY_S = 10.0       # how often that is, while one is left: each look t
 LEAVING_MAX_S = 60.0         # …up to this
 CHECK_SESSION = "hpcb-check"   # the node session hpc-bridge's own questions run in
 _OUR_END = "hpc-bridge was ending the block then"
-_SIGNALLED = (143, 137, 129)   # the exit codes of a command that was told to end, by a TERM, a KILL and a HUP
-# The block's end reaches a command's shell as a TERM, or as a HUP (the kernel's own, to a command left stopped when
-# what started it is gone), and the shell leaves its exit code in its results directory as it goes
-# (`session_shell.wrap`): 143 or 129 then, not the code of whatever it had run last. The signal may come twice, once
-# from `timeout`.
-_ON_END = "".join(f"""trap 'trap "" TERM HUP; exit {rc}' {sig}\n""" for sig, rc in (("TERM", 143), ("HUP", 129)))
+# The exit codes of a command that was told to end. The block's end reaches a command's shell as a TERM or a HUP, and
+# the shell leaves its exit code in its results directory as it goes (`session_shell.wrap`).
+_SIGNALLED = session_shell.SIGNALLED
 _CLOSING = "this server is closing"
 UNREACHED = "never reached the Academy exchange"   # what is said of a node program nobody could give a command
 
 
 # ---- which blocks ----------------------------------------------------------------------------------------------------
-
-def serves(app: AppCtx) -> bool:
-    """The session's block here is a node job: an endpoint hpc-bridge stood up, its login shape, and a batch scheduler
-    the facility names. Not so on a facility's own endpoint, nor on one the user runs themselves
-    (HPC_BRIDGE_ENDPOINT_ID), which names none: Globus Compute starts the blocks there."""
-    caps = facility_caps(app)
-    return caps.personal_route and caps.has_login_channel and facility_meta(app).scheduler in ("slurm", "pbs")
-
 
 async def consent_missing(app: AppCtx) -> str | None:
     """Why no node job can be offered yet, in words for the user: the node program answers over the Academy exchange,
@@ -293,18 +283,26 @@ def command_text(payload: str, ceiling: float) -> str:
 # ---- the block -------------------------------------------------------------------------------------------------------
 
 def _spec(app: AppCtx, uec: Mapping[str, Any], j: Mapping[str, Any]) -> sched_jobs.Spec:
-    """The block's size, as the user approved it: the config's (`terms.block_size`), with the row's own terms."""
+    """The block's size, as the user approved it: the config's (`terms.block_size`), with the row's own terms. Where
+    those could not say whether the block has its nodes to itself (`whole_node` None: a PBS queue nobody described),
+    the job asks for no placement, and the queue's own default decides, as they say; a slice stays a slice. A Slurm
+    job asks for whole nodes unless told otherwise (`--exclusive`)."""
     size, shape = terms.block_size(app, dict(uec))
-    whole = size.whole_node if size.whole_node is not None else not size.wire_slice
+    whole = size.whole_node
+    if whole is None and size.wire_slice:
+        whole = False
+    elif whole is None and not adapter_for(scheduler_of(app)).has_select:
+        whole = True
     nodes = int(j.get("nodes") or size.nodes or 1)
     return sched_jobs.Spec(
         command="", session_id="", account=j.get("account") or uec.get("account"),
         partition=j.get("partition") or uec.get("partition"), nodes=nodes,
         whole_node=whole, cores=size.cores or resources._int(uec.get("cpus_per_node")),
-        memory_gb=None if whole else size.send_mem, gpus=size.gpus,
+        memory_gb=size.send_mem if whole is False else None, gpus=size.gpus,
         walltime_s=int(j["walltime_s"]), tasks=1, throttle=None, array=None, depends=[],
         rate=float(j.get("rate") or 0.0), per_task=float(j["worst_case"]), worst_case=float(j["worst_case"]), basis="",
-        min_charge_h=j.get("min_charge_h"), shape=shape, place=None if whole else resources.slice_place(nodes, shape),
+        min_charge_h=j.get("min_charge_h"), shape=shape,
+        place=resources.slice_place(nodes, shape) if whole is False else None,
         select=uec.get("select_options"))
 
 
@@ -802,7 +800,7 @@ class NodeBlock:
         """The check's answer, from what the last `advance` kept."""
         if self._refused is not None:
             return CanaryResult(ok=False, error=f"batch job submission failed: {self._refused}",
-                                submit=SubmitAnswer(recode="1", printed=True, words=self._refused), direct=True)
+                                submit=SubmitAnswer(recode="1", printed=True, words=self._refused))
         if self.up():
             return CanaryResult(ok=True, worker_host=self.host, worker_job=self.native, worker_user=self.user,
                                 answered_at=self._proof, worker_remaining_s=self.remaining_s(),
@@ -922,7 +920,7 @@ class NodeBlock:
 
     async def _run(self, s: Sent) -> node_job.Answer | Result:
         """The command taken by the node, once, then polled to its end."""
-        text = command_text(f"{_ON_END if s.key else ''}{s.payload}", s.ceiling)
+        text = command_text(s.payload, s.ceiling)
         quiet = QUIET_S
         while s.ticket is None:
             if s.done():
@@ -1089,6 +1087,11 @@ class NodeBlock:
             return got
         if why is None:
             return got
+        if got.returncode == 141:   # an ordinary status under `pipefail` too, and it may have ended long before
+            return replace(got, notice="Exit 141 is a broken pipe. Either a pipeline whose reader stopped early "
+                                       "(`... | head -1`) ended with it, and nothing is wrong, or its block's end "
+                                       f"ended the reader of its output first ({why}), and its output may end part of "
+                                       "the way.")
         return replace(got, notice=f"Its block's end stops every command on it, and {why}. This one was ended by a "
                                    f"signal then (exit {got.returncode}), so its output may end part of the way.")
 
@@ -1317,7 +1320,6 @@ class NodeRunner:
 
     def __init__(self, block: NodeBlock, endpoint_id: str, *, walltime: float, timeout: float) -> None:
         self.block, self.endpoint_id, self.walltime, self.timeout = block, endpoint_id, walltime, timeout
-        self.on_sent: Callable[[], None] | None = None
         self._check: object | None = None
 
     def submit(self, command: str) -> Sent:
@@ -1325,8 +1327,6 @@ class NodeRunner:
         return self.block.send(command, session=f"one-{secrets.token_hex(6)}", key=None, ceiling=self.walltime)
 
     async def canary(self, timeout: float = 0.0) -> CanaryResult:
-        if self.on_sent is not None:
-            self.on_sent()
         got = self.block.answer()
         self._check = object() if got.error == "timeout" else None
         return got

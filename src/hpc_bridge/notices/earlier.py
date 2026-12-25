@@ -6,7 +6,7 @@ from __future__ import annotations
 from ..context import AppCtx, EarlierBlock
 from ..resources import ALLOWANCE_WORDS
 from ..terms import queue_word
-from .phrases import _idle_window_text, _partition_account, _scheduler_cmds, _skipped_end, _wall_clock
+from .phrases import _idle_window_text, _partition_account, _scheduler_cmds, _wall_clock
 
 
 def _earlier_job_words(jobs: tuple[tuple[str, str, str, str], ...]) -> str:
@@ -34,62 +34,59 @@ _STATE_LETTERS = {"Q": "queued", "W": "waiting for its start time", "R": "runnin
 
 
 def _earlier_fate(app: AppCtx, b: EarlierBlock) -> str:
-    """What becomes of an earlier block, by its pilots' states (scheduler_ops._pilot_state's letters)."""
+    """What becomes of an earlier block's job, by its state (hpc_bridge.earlier._state's letters)."""
     states = {s for _j, s, _r, _w in b.jobs}
     if b.jobs and all(w == ENDING for _j, _s, _r, w in b.jobs):
         return "it is ending, and bills until the scheduler lists it no more"
-    end = b.walltime_end
-    wall = f" by {_wall_clock(end)}" if end is not None else ""
-    if b.row and "R" in states:
+    if "R" in states:
+        end = b.walltime_end
+        wall = f" by {_wall_clock(end)}" if end is not None else ""
         return (f"still billing: it ends {_idle_window_text(app)} after its last command, and at its walltime{wall} at "
                 "the latest")
-    if "R" in states:
-        return (f"still billing: it idle-releases {_idle_window_text(app)} after its last task"
-                + _skipped_end(app, end=f"at its walltime{wall}"))
     if states and states <= {"H", "N"}:
         return ("it never starts on its own (held, or not startable as submitted) and stays queued until it is "
                 "cancelled")
-    return "once it starts it bills until it idle-releases after its last task" + ("" if b.row else _skipped_end(app))
+    return "once it starts it bills until it idle-releases after its last task"
+
+
+def _older_block_note(b: EarlierBlock, where: str) -> str:
+    """A block that an older hpc-bridge had this endpoint start (no job of hpc-bridge's own: no row): this version
+    neither reads nor ends it. The words of `stopping._beside_older`, which a stop says of it."""
+    cancel, check, by_user = _scheduler_cmds(b.scheduler)
+    if b.job:
+        what, check, cancel = f"block job {b.job}", check.format(job=b.job), cancel.format(job=b.job)
+    else:
+        what = f"block request (asked for at {_wall_clock(b.confirmed_at)}; its job id is not on record)"
+        check, cancel = by_user.format(user="$USER"), cancel.format(job="<job>")
+    return (f"An older hpc-bridge's {what} is on record for this endpoint, on {where}: it may still run and bill, and "
+            f"this version cannot read it or end it. The user checks it with `{check}` and ends it with `{cancel}` in "
+            "their own terminal on the facility; teardown_endpoint ends the endpoint and that block with it (the "
+            "user's call). A yes to the next block's terms starts a second block beside it, and both bill.")
 
 
 def _earlier_note(app: AppCtx, items: list[tuple[EarlierBlock, str | None]], *, unread: str | None = None) -> str:
-    """What earlier hpc-bridge server processes left billing on the bound SSH endpoint, as this process read it from
-    the scheduler (hpc_bridge.earlier.verify): connect_facility and the spend question say it, so neither says
+    """What earlier hpc-bridge server processes left billing on the bound endpoint, as this process read it from the
+    scheduler (hpc_bridge.earlier.verify): connect_facility and the spend question say it, so neither says
     "Nothing is started or billed yet" while one runs. Each block as (block, why a yes to the next block's terms would
     NOT reuse it — "terms", "late", "held", "unverified" — or None: it would). Empty: nothing."""
     word = queue_word(app)
     out = []
     for b, why_not in items:
         where = _partition_account(b.partition, b.account, word)
-        if b.held:   # its check failed on a submit that may have queued its job (#212): named, never reused
-            if b.jobs:
-                listed = f" The scheduler lists {_earlier_job_words(b.jobs)} of it."
-            elif not b.verified:
-                listed = (" Whether it is queued could not be read from the scheduler"
-                          + (f" ({unread})" if unread else "") + ".")
-            else:
-                listed = " The scheduler lists no job of it yet."
-            out.append(f"An earlier hpc-bridge session's block request on this endpoint (asked for at "
-                       f"{_wall_clock(b.confirmed_at)}, on {where}) may have queued a job: {b.held}, and parsl read no "
-                       f"job id, so a job of it may be queued and billing.{listed} hpc-bridge sends it no check (one "
-                       "would submit another job); stop_endpoint cancels every block of this endpoint and says when "
-                       "none is left.")
-        elif not b.verified:
+        if b.row is None:
+            out.append(_older_block_note(b, where))
+            continue
+        if not b.verified:
             what = f"block job {b.job}" if b.job else f"block request (asked for at {_wall_clock(b.confirmed_at)})"
             why = f" ({unread})" if unread else ""
             out.append(f"{_who(b)}'s {what} is on record for this endpoint, on {where}; whether it "
                        f"still runs could not be read from the scheduler{why}, so it may still bill. stop_endpoint "
                        "cancels every block of this endpoint and says when none is left.")
-        elif not b.jobs and b.row:
+        elif not b.jobs:
             out.append(f"{_who(b)} submitted a block's job on this endpoint at "
                        f"{_wall_clock(b.confirmed_at)}, on {where}, and the scheduler does not list it yet, so it may "
                        "still start and bill. stop_endpoint cancels every block of this endpoint and says when none is "
                        "left.")
-        elif not b.jobs:
-            out.append(f"An earlier hpc-bridge session asked for a block on this endpoint at "
-                       f"{_wall_clock(b.confirmed_at)}, on {where}, and the scheduler lists no pilot of it yet: its "
-                       "check may still be queued, and the endpoint can start a billed block for it. stop_endpoint "
-                       "cancels every block of this endpoint and says when none is left.")
         else:
             out.append(f"{_who(b)} left {_earlier_job_words(b.jobs)} on this endpoint, on {where} "
                        f"— {_earlier_fate(app, b)}. stop_endpoint cancels it (every block of this endpoint) and says "
@@ -155,12 +152,21 @@ def _earlier_reused_note(b: EarlierBlock) -> str:
 def _earlier_beside_note(blocks: list[EarlierBlock], *, pool: bool = False) -> str:
     """Earlier servers' blocks still billing on the endpoint, beside the NEW block a confirming answer started — or,
     `pool`, beside the blocks a campaign's pool starts."""
+    # (no row: a facility endpoint's, or one an older version had this one start)
+    theirs = [b for b in blocks if b.row is None]
+    if theirs and len(theirs) < len(blocks):
+        return (_earlier_beside_note([b for b in blocks if b.row is not None], pool=pool)
+                + _earlier_beside_note(theirs, pool=pool))
     jobs = [j for b in blocks for j in b.job_ids]
     which = f"block job {jobs[0]} still bills" if len(jobs) == 1 else f"block jobs {', '.join(jobs)} still bill"
-    whose = _who(next((b for b in blocks if not b.ours), blocks[0]))
+    whose, it = _who(next((b for b in blocks if not b.ours), blocks[0])), "it" if len(jobs) == 1 else "them"
+    if theirs:
+        started = "the blocks this campaign's pool starts" if pool else "this one"
+        return (f"{whose}'s {which} on this endpoint, beside {started}: the endpoint started {it}, so "
+                f"stop_endpoint cannot end {it} — the user cancels {it} on the facility. ")
     if pool:   # a stop that keeps the campaign (campaigns="keep") spares its pool, never the earlier block
         return (f"{whose}'s {which} on this endpoint, beside the blocks this campaign's pool "
-                f"starts: stop_endpoint cancels {'it' if len(jobs) == 1 else 'them'}, and the pool's blocks too unless "
+                f"starts: stop_endpoint cancels {it}, and the pool's blocks too unless "
                 "it keeps the campaign (campaigns=\"keep\"); say it to the user with these terms. ")
     return (f"{whose}'s {which} beside this one: stop_endpoint cancels every block of this "
             "endpoint, both included. ")

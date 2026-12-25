@@ -223,36 +223,10 @@ def plugin_data_dir() -> Path:
     return Path(env("CLAUDE_PLUGIN_DATA") or str(Path.home() / ".hpc-bridge"))
 
 
-def release_attempts() -> int:
-    return max(1, _env_int("HPC_BRIDGE_RELEASE_ATTEMPTS", 3))
-
-
-def release_backoff_s() -> float:
-    backoff = _env_float("HPC_BRIDGE_RELEASE_BACKOFF_S", 6.0)
-    return max(0.0, backoff) if math.isfinite(backoff) else 6.0
-
-
-# How long a stop waits for our checks still queued on a FRESH compute user endpoint to resolve
-# (stopping._stop_endpoint): once it has cancelled that endpoint's first pilot (or one died before it connected),
-# parsl reads the job as MISSING at its next scheduler status poll (at most every 60 s for Slurm and PBS —
-# `status_polling_interval`, parsl 2026.4.20 to 2026.10.12), on its JobStatusPoller tick (`strategy_period: 5` in
-# hpc-bridge's templates), trips its block-error handler (bad state) and fails every task it holds — our check among
-# them. 60 + 5 s, plus 25 s for the failure to reach the web service and for our task lookups: 90 s, so one stop
-# usually ends `down` instead of a second call. It bounds the call; a check still queued at the end is said as such
-# (`draining`), never presumed gone. Read at each stop; 0 turns the wait off.
-STOP_CHECK_WAIT_S = 90.0
-_STOP_CHECK_WAIT_MAX_S = 120.0
 # The most one stop_endpoint call takes, its releases and task lookups included: under the 300 s a tool call may run in
 # the clients that drive hpc-bridge (Hermes, Pi), with room for the heartbeat and the answer. Past it, a stop says what
 # it could not confirm (`draining`) instead of running on.
 STOP_CALL_BUDGET_S = 180.0
-
-
-def stop_check_wait_s() -> float:
-    """The stop's bounded wait for our queued checks: STOP_CHECK_WAIT_S, unless HPC_BRIDGE_STOP_CHECK_WAIT_S overrides
-    it (within [0, 120] s, so the whole call — a release before it, and one more release and lookups after — fits in
-    STOP_CALL_BUDGET_S)."""
-    return min(max(0.0, _env_float("HPC_BRIDGE_STOP_CHECK_WAIT_S", STOP_CHECK_WAIT_S)), _STOP_CHECK_WAIT_MAX_S)
 
 
 def charge_factor() -> float | None:
@@ -411,17 +385,6 @@ def _env_float(name: str, default: float) -> float:
         print(f"hpc-bridge: ignoring invalid {name}={raw!r}; using {default}", file=sys.stderr)
         return default
 
-def _env_int(name: str, default: int) -> int:
-    """A whole number from the environment: the default when unset or empty, and — said on stderr — when not one."""
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        print(f"hpc-bridge: ignoring invalid {name}={raw!r}; using {default}", file=sys.stderr)
-        return default
-
 def _env_mode(default: str = "batch") -> str:
     mode = os.environ.get("HPC_BRIDGE_PROFILE", default)
     if mode not in ("interactive", "batch"):
@@ -517,11 +480,6 @@ SYNC_WAIT_S = _env_float("HPC_BRIDGE_SYNC_WAIT_S", 120.0)
 # start is cut before the scheduler ends the block; one started later meets the block's end first (a lost worker, not a
 # 124). See _task_ceiling_s.
 TASK_CEILING_MARGIN_S = 20.0
-
-# A just-submitted pilot takes a beat to appear in squeue/qstat, so "no pilot" during the first ~45s
-# of a block's cold-start is NORMAL, not a rejection. Only past this grace do we surface the rejection
-# hint — else every healthy warm-up cries wolf (caught live on globus1, [#32]).
-PROVISION_GRACE_S = 45.0
 
 
 def _parse_hhmmss(s: str | None) -> int:

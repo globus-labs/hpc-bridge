@@ -14,7 +14,7 @@ bring-up failed on the login node before that, so a connect without details reso
 running it again; `_drop_cached_config` drops a config read from the cache whose bring-up failed or handed off, so the
 next connect reads it afresh; `_drop_dead_pin` forgets a login-node pin whose host is unreachable.
 
-The login-shape channel is INJECTED (`run_login`), as in scheduler_ops: `core._connect_facility` is a
+The login-shape channel is INJECTED (`run_login`): `core._connect_facility` is a
 thin wrapper that supplies `commands._login_runner(app)`, so tests that call `core._connect_facility` and
 patch `commands._run_shell` keep working. Tests that patch the probe patch `connect.discover_facility_details`
 / `connect._propose_or_ask`.
@@ -59,10 +59,12 @@ from .context import (
     facility_meta,
     facility_ssh,
     forget_preauth,
+    serves,
 )
 from .cost import spend_unit
 from .discovery import discover_facility_details
 from .dispatch import for_agent
+from .earlier import LoginRunner
 from .facility.base import _failure_of_the_config, capabilities_of, meta_of, ssh_of, uep_of
 from .facility.remote import (
     NeedsPreauth,
@@ -96,7 +98,6 @@ from .notices.connect import (
 )
 from .notices.phrases import _hpc_bridge_error, _left_block_clause, own_cluster, personal_route_pointer
 from .notices.spend import _connect_terms_note, _unapplied_presets_note
-from .scheduler_ops import LoginRunner
 from .terms import block_terms
 from .warmth import _drop_all_shapes
 
@@ -179,21 +180,20 @@ def _drop_failed_details(app: AppCtx, facility: str, notice: str, entry: Catalog
     gcc/10.2.0` failed the remote configure; the connect without details that the refusal's advice named re-ran it and
     failed the same way, because the session kept the entry before the bring-up had proven it.
 
-    Dropped, not marked: every reader of `AppCtx.session_facilities` (the no-details rung, `_without_details`,
-    scheduler_ops' pilot probe) then keeps one meaning — a config the session keeps is one still coming up or proven —
-    and none has to learn to skip a mark. Why it failed is kept apart (`AppCtx.failed_details`), for the next answer
-    to say, and the facility this failed connect left BOUND is marked (`AppCtx.dropped_binding`), so ensure_endpoint_up
-    and run_shell do not bring the dropped config up either (warmth._provision refuses). Kept: a PROVEN config (the
-    login shape came up on it, or the local cache had it — never pending), whose later failure is the facility's or the
-    network's — and so one equal to the config the local cache holds as proven for that host (re-sent as it was, or as
-    an older plugin cached it with a bare scheduler option: compared as written, the cache rung would serve it again
-    anyway), and one whose bring-up already got past `start` this session
-    (`AppCtx.details_started`: a later poll re-runs the venv check, whoami and list through env_setup, and a flaky
-    login node must not cost a config that started). Only this connect's OWN config is dropped (`entry`): a details=
-    that replaced it while this bring-up held the lock is another call's, and stays. How its scheduler_options were
-    written (`AppCtx.directive_notes`) is dropped with it: no later answer says it. `notice`: the failure's own.
-    Returns the sentence that ends that answer: what a connect does next, with details= and without. Callers hold
-    app.lock."""
+    Dropped, not marked: every reader of `AppCtx.session_facilities` (the no-details rung, `_without_details`)
+    then keeps one meaning — a config the session keeps is one still coming up or proven — and none has to learn to skip
+    a mark. Why it failed is kept apart (`AppCtx.failed_details`), for the next answer to say, and the facility this
+    failed connect left BOUND is marked (`AppCtx.dropped_binding`), so ensure_endpoint_up and run_shell do not bring the
+    dropped config up either (warmth._provision refuses). Kept: a PROVEN config (the login shape came up on it, or the
+    local cache had it — never pending), whose later failure is the facility's or the network's — and so one equal to
+    the config the local cache holds as proven for that host (re-sent as it was, or as an older plugin cached it with a
+    bare scheduler option: compared as written, the cache rung would serve it again anyway), and one whose bring-up
+    already got past `start` this session (`AppCtx.details_started`: a later poll re-runs the venv check, whoami and
+    list through env_setup, and a flaky login node must not cost a config that started). Only this connect's OWN config
+    is dropped (`entry`): a details= that replaced it while this bring-up held the lock is another call's, and stays.
+    How its scheduler_options were written (`AppCtx.directive_notes`) is dropped with it: no later answer says it.
+    `notice`: the failure's own. Returns the sentence that ends that answer: what a connect does next, with details= and
+    without. Callers hold app.lock."""
     pending = app.pending_facility_cache.get(facility)
     if pending is None or app.session_facilities.get(facility) is not entry or facility in app.details_started:
         return ""
@@ -728,7 +728,7 @@ async def _bind(
             )
         old = await _rebind(app, facility, entry, fac, offer=offer, new=new)
         if facility_caps(app).facility_endpoint:  # a facility-run multi-user endpoint: attach, don't provision
-            checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
+            checks_note = _left_job_note(app, old.endpoint_id, old.ssh_left)
             # blocks an EARLIER server left on it, from their records (no scheduler channel here): named, never billed
             mep_note = earlier.mep_left(app, old.here)
             res = await _connect_mep(app, facility, fac, left=bool(checks_note or mep_note) or old.left is not None
@@ -993,17 +993,16 @@ async def _ladder_entry(
 class _Rebound:
     """What the re-bind (`_rebind`) let go of, for the answer to name — a re-bind cancels nothing: the session spend so
     far, whether the facility is new to the session (`new`: then nothing was let go of), what the session's other
-    facilities have up (`others`, `others_up`: elsewhere.kept_words), a facility endpoint's block left billing (`left`,
-    #178), the old binding's scheduler, endpoint id and kind, and on an SSH endpoint its block and pilots (`ssh_left`)
-    and our tasks it may still hold (`queued`, #24). `here`: the new binding's endpoint id when it is a facility
-    endpoint (None: an SSH facility, whose id comes with its bring-up)."""
+    facilities have up (`others`, `others_up`: elsewhere.kept_words), a Globus Compute block left billing (`left`,
+    #178), the old binding's scheduler, endpoint id and kind (`gc`: its blocks are behind Globus Compute), and a node
+    job left in its scheduler (`ssh_left`). `here`: the new binding's endpoint id when it is a facility endpoint (None:
+    an SSH facility, whose id comes with its bring-up)."""
 
     spent: str                   # the session's spend so far, as a sentence says it (spend_view.Bill), or "" for none
     left: LeftBlock | None
     scheduler: str | None
     endpoint_id: str | None
-    mep: bool
-    queued: int
+    gc: bool
     ssh_left: SshLeft | None
     here: str | None
     # the session's figure is priced by a charge factor for another facility: a block billed here ends that
@@ -1018,7 +1017,7 @@ class _Rebound:
         the session (`beside` says the spend then)."""
         if self.new or (not self.spent and self.left is None):
             return ""
-        return _prior_note(self.spent or "none", self.left, self.scheduler, same=same, old_mep=self.mep,
+        return _prior_note(self.spent or "none", self.left, self.scheduler, same=same, old_gc=self.gc,
                            factor_ends=self.factor_ends)
 
     def beside(self, res: ConnectFacilityResult) -> ConnectFacilityResult:
@@ -1041,22 +1040,20 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     # this connect got past the one-time login it was asked for, if any, however the facility was spelled then
     forget_preauth(app, facility, entry.id, entry.subject, *entry.facility_names())
     compute, old_eid = app.shapes.get(DEFAULT_SHAPE), app.state.endpoint_id
-    old_mep = facility_caps(app).facility_endpoint
+    old_gc = not serves(app)
     left = None
-    if compute is not None and old_mep:
-        # the old binding is a facility endpoint: nothing cancels its block, which bills on — remember it (#178)
+    if compute is not None and old_gc:
+        # its blocks are behind Globus Compute: nothing cancels this one, which bills on — remember it (#178)
         left = warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect")
     elif compute is not None:
-        # an SSH endpoint: a re-bind cancels nothing either (a stop does), so its block idles on to its latest end —
-        # banked there, as a facility endpoint's is (review round 1: it was banked to now), and never named here:
-        # `ssh_left` says what is left
+        # a node job: a re-bind cancels nothing either (a stop does), so its block idles on to its latest end — banked
+        # there, as a facility endpoint's is (review round 1: it was banked to now), and never named here: `ssh_left`
+        # says what is left
         warmth._leave_block(app, DEFAULT_SHAPE, compute, how="reconnect", remember=False)
     sched = facility_meta(app).scheduler
-    # an SSH endpoint's block and pilots: a re-bind cancels none of them (a stop does) — said, not "nothing billed"
-    ssh_left = None if old_mep else warmth._ssh_left(compute)
-    if ssh_left is None and not old_mep and old_eid is not None:
-        # an earlier re-bind left it and dropped the shape it was read from: name it again (the live polaris run's
-        # follow-up connect fell back to "a check … may still be queued")
+    ssh_left = None if old_gc else warmth._ssh_left(compute)   # said, not "nothing billed"
+    if ssh_left is None and not old_gc and old_eid is not None:
+        # an earlier re-bind left it and dropped the shape it was read from: name it again
         ssh_left = app.ssh_left.get(old_eid)
     if ssh_left is not None and old_eid is not None:  # until a confirmation or a stop there (warmth, server)
         app.ssh_left[old_eid] = ssh_left
@@ -1068,9 +1065,6 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     spent = bill.words() if any(bill.amounts.values()) else ""
     # …and a repair of it, cancelled there: unwound before this binding brings anything up (review round 2)
     await warmth._settle_env_repairs(app)
-    # tasks of ours the old SSH endpoint may still hold (#24): they can start a block there after this connect
-    queued_left = 0 if old_mep or old_eid is None else warmth._unresolved_count(
-        app, old_eid, await warmth._read_checks(old_eid, 2.0))
     # Blocks a facility stop, detach or switch left belong to THAT endpoint: a reconnect to it keeps them (the next
     # stop still names them); a bind to any other endpoint drops them, and the account its identity was mapped to.
     here = meta_of(fac).endpoint_id if capabilities_of(fac).facility_endpoint else None
@@ -1100,7 +1094,7 @@ async def _rebind(app: AppCtx, facility: str, entry: CatalogEntry, fac, *, offer
     others += f" {_FACTOR_ENDS}" if new and factor_ends else ""
     return _Rebound(new=new, others=others if new or others_up else "", others_up=others_up,
                     spent=spent, left=left, scheduler=sched, endpoint_id=old_eid,
-                    mep=old_mep, queued=queued_left, ssh_left=ssh_left, here=here, factor_ends=factor_ends)
+                    gc=old_gc, ssh_left=ssh_left, here=here, factor_ends=factor_ends)
 
 
 async def _bring_up_login(
@@ -1180,14 +1174,12 @@ async def _finish(
     login, presets and directive notes, which open the reuse note. Called off the lock."""
     ssh = ssh_of(fac)
     wi_note = ssh.worker_init_note  # an edited env_setup that a reused endpoint does not run
-    sel_note = ssh.select_note  # select_options a reused endpoint's older template does not render
-    reuse_note = (lead + _reuse_note(app, app.state.reused, fac) + wi_note + sel_note
-                  + _venv_note(fac) + _start_note(fac))
+    reuse_note = lead + _reuse_note(app, app.state.reused, fac) + wi_note + _venv_note(fac) + _start_note(fac)
     # `reused` in the RESULT means "reattached to an endpoint from before this session" — our own
     # just-started endpoint re-found online is not a reuse the agent should report as one (by its endpoint id)
     reused = app.state.reused and not _ours(app)
     reuse_note = old.prior_note(same=False) + reuse_note   # what it cost, and a block left billing: never lost
-    checks_note = _left_checks_note(app, old.endpoint_id, old.queued, old.ssh_left)
+    checks_note = _left_job_note(app, old.endpoint_id, old.ssh_left)
     reuse_note = checks_note + reuse_note
     # something of this session is still up, here or elsewhere: never "nothing billed"
     still = bool(checks_note) or old.left is not None or old.others_up
@@ -1303,14 +1295,13 @@ def _cached_scratch_root_proposal(
                 "started."))
 
 
-def _left_checks_note(app: AppCtx, old_eid: str | None, queued: int, left: SshLeft | None = None) -> str:
-    """A re-bind of an SSH endpoint cancels nothing there (a stop does): what this session's earlier work left in its
-    scheduler — the block that was up, the pilots last seen queued or HELD (`left`, warmth._ssh_left), else tasks of
-    ours not seen to finish (#24: while one is queued, the endpoint can start a block for it) — on this endpoint again,
-    or on the one this connect left (notices.connect._ssh_left_note). Empty when nothing is known left."""
-    if old_eid is None:
+def _left_job_note(app: AppCtx, old_eid: str | None, left: SshLeft | None) -> str:
+    """A re-bind cancels nothing in the scheduler (a stop does): the block of hpc-bridge's own this session's earlier
+    work left there (`left`, warmth._ssh_left) — on this endpoint again, or on the one this connect left
+    (notices.connect._ssh_left_note). Empty when nothing is known left."""
+    if old_eid is None or left is None:
         return ""
-    return _ssh_left_note(app, old_eid, same=app.state.endpoint_id == old_eid, queued=queued, left=left)
+    return _ssh_left_note(app, old_eid, left, same=app.state.endpoint_id == old_eid)
 
 
 _FACTOR_ENDS = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, and this session has billed on another: "
@@ -1318,15 +1309,15 @@ _FACTOR_ENDS = ("HPC_BRIDGE_CHARGE_FACTOR prices a node-hour of one facility, an
 
 
 def _prior_note(spent: str, left: LeftBlock | None, scheduler: str | None, *, same: bool,
-                old_mep: bool, factor_ends: bool = False) -> str:
+                old_gc: bool, factor_ends: bool = False) -> str:
     """What a re-bind did to the facility's previous binding's blocks, with the session spend so far, in words (the
-    re-bind keeps it: the next answers' session_spend says the same figure, or more). An SSH facility's shapes are
-    closed (nothing is cancelled: `_left_checks_note` says what is left); a facility endpoint's block is NOT — nothing
-    here cancels it (#178): it bills until that facility's idle-release, so the note names it (and a stop on the same
-    endpoint names it again). `factor_ends`: the figure is priced by a charge factor of another facility, which never
-    prices this one's node-hours (cost._factor) — said."""
+    re-bind keeps it: the next answers' session_spend says the same figure, or more). Where the compute block is a job
+    of hpc-bridge's own the shapes are closed (nothing is cancelled: `_left_job_note` says what is left); a block
+    behind Globus Compute (`old_gc`) is NOT — nothing here cancels it (#178): it bills until its idle-release, so the
+    note names it (and a stop on the same endpoint names it again). `factor_ends`: the figure is priced by a charge
+    factor of another facility, which never prices this one's node-hours (cost._factor) — said."""
     factor = f"{_FACTOR_ENDS} " if factor_ends else ""
-    if not old_mep:
+    if not old_gc:
         return f"the previous facility's shapes were closed (session spend so far {spent}). {factor}"
     where = "this endpoint" if same else "the previous facility's endpoint"
     note = f"the previous session on {where} was closed (session spend so far {spent})"

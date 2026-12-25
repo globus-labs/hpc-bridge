@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import ledger_session
-from .context import AppCtx, ShapeRuntime, _no_facility_bound, facility_caps, facility_key
+from .context import AppCtx, ShapeRuntime, _no_facility_bound, facility_key
 from .ledger import JOB_LIVE, LedgerBusy, LedgerError, _busy
 from .pool_backend import uec_hash
 
@@ -61,7 +61,7 @@ class LiveWork:
                 if endpoint_id is not None and c.get("endpoint_id") == endpoint_id and not c.get("untied")]
 
     def untied_at(self, facility: str) -> list[Row]:
-        """The campaigns of `facility` whose pool is tied to no endpoint (`PoolBackend.tied_to_endpoint`)."""
+        """The campaigns of `facility` whose pool is tied to no endpoint (`PoolBackend.own_jobs`)."""
         return [c for c in self.campaigns if c.get("untied") and c.get("facility") == facility]
 
     def blocks_of(self, camp: Row) -> list[Row]:
@@ -123,8 +123,7 @@ def in_flight_note(app: AppCtx, *, then: str = "call stop_endpoint again", pause
     refusal, and a block switch's (`then`: what to do once they are done; `paused`: whether the caller paused their
     admission, as a stop does). None when nothing does. The ledger's batches on this endpoint count too, not only this
     process's: tasks a killed server sent run on (status(id) collects them here), and releasing the block under them
-    would have the endpoint relaunch one for them. Rows whose block ended (`_off_block`) hold nothing here: the stop
-    waits for the service's word on their tasks (`AppCtx.sent_checks`, `unknown_note`)."""
+    would have the endpoint relaunch one for them. Rows whose block ended (`_off_block`) hold nothing here."""
     parts = []
     for bid in _ledger_batch_ids(app):
         run = app.batches.get(bid)
@@ -173,27 +172,19 @@ def _ledger_batch_ids(app: AppCtx) -> list[str]:
 def unknown_note(app: AppCtx) -> str | None:
     """The batches with a submit of unknown fate: its POST may have reached the service — in a task group the client
     never learnt — so the task may be queued, and the endpoint can start a block to run it. A row holds the stop from
-    its failure until evidence says where the task could run (`SessionBlock.look`: on SSH, its config retired and
-    its user endpoint gone with nothing queued) or its copy's result came back; absence from the groups we know is no
-    evidence. A row whose block ended and whose task the record does not name (`_off_block`) holds it too until it is
-    settled: nothing can ask the service about that task. A stop is never `down` while one holds it — this names them.
-    None when there is none."""
+    its failure until its result or its copy's came back; absence from the groups we know is no evidence. A stop is
+    never `down` while one holds it — this names them. None when there is none."""
     parts = []
-    ssh = facility_caps(app).can_meter_scheduler
     for bid in _ledger_batch_ids(app):
         try:
             rows = ledger_session.ledger_of(app).unknown_holding(bid)
-            rows += [t for t in _off_block(app, bid) if not t.get("task_id")]
         except LedgerError:
             continue
         if rows:
             idx = ", ".join(str(r["idx"]) for r in rows[:10]) + ("…" if len(rows) > 10 else "")
             parts.append(
                 f"{bid} has {len(rows)} submit(s) of unknown fate (row(s) {idx}): the service may have queued them, "
-                "and the endpoint can start a block to run them. " + (
-                    f"Once this block's config is retired (stop_endpoint does that) and its user endpoint has exited "
-                    f"with nothing queued, they can no longer run: status('{bid}', wait_s=60) looks"
-                    if ssh else "On a facility endpoint nothing here can tell when they can no longer run"))
+                "and the endpoint can start a block to run them. Nothing here can tell when they can no longer run")
     return "; ".join(parts) or None
 
 

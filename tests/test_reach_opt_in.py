@@ -181,14 +181,10 @@ def _stale_pbs_job_elsewhere(app) -> str:
     return "job-0000000000bb"
 
 
-def _released(w) -> bool:
-    return any("-O" in c for c in w.sched.calls("squeue"))
-
-
-async def test_reach_off_stop_keeps_another_facilitys_job_and_releases_this_sessions_block(world):  # noqa: F811
+async def test_reach_off_stop_names_another_facilitys_job_and_is_down(world):  # noqa: F811
     """The review's wedge: a stop with a job it can never end from here. It asks nothing about it — there is nothing to
     choose (the stop-path branch's review round 2: it had offered jobs="cancel", which no call here can send) — and
-    releases this session's block, naming the job and how it ends; jobs="keep" is still taken."""
+    is done with this session's own, naming the job and how it ends; jobs="keep" is still taken."""
     app = world.app
     assert app.reach is False
     jid = _stale_pbs_job_elsewhere(app)
@@ -197,7 +193,7 @@ async def test_reach_off_stop_keeps_another_facilitys_job_and_releases_this_sess
         kept = await client.call_tool("stop_endpoint", {"jobs": "keep"})
     for out in (first, kept):
         st = out.structuredContent
-        assert not out.isError and _released(world), st                  # this session's block: released
+        assert not out.isError, st
         # the job: named apart, still counted (#368: another facility's job no longer holds this stop from `down`)
         assert st["status"] == "down" and st["spend_stopped"] is True and st["jobs"] == [], st
         assert [j["job_id"] for j in st["jobs_elsewhere"]] == [jid] and "still counted" in st["notice"], st

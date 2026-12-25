@@ -1,155 +1,40 @@
-"""Round 4 of the review of the scheduler-directive fix (on 117afe2): Slurm pilots named in PBS words by a reconnect, a
-block request lookup whose output grew with the user endpoint directories until the worker's cut lost the pilot rows
-(a false "likely REJECTED"), a select line's other resources lost by the advice and the cached conversion, PBS-only
-advice on Slurm, the error file's refusal giving the output file's reason, the Slurm reason read by words, and nits.
+"""Round 4 of the review of the scheduler-directive fix (on 117afe2): a select line's other resources lost by the advice
+and the cached conversion, PBS-only advice on Slurm, the error file's refusal giving the output file's reason, and nits;
+and the state of an earlier session's block job, in its scheduler's own words.
 New names are imported inside the tests, so each fails on its own against the round-3 code.
 """
 from __future__ import annotations
 
-import subprocess
-import time
-from pathlib import Path
-
 import pytest
 
-from hpc_bridge import binding, connect, scheduler_ops
-from hpc_bridge.context import AppCtx, SeenPilots, SshLeft
-from hpc_bridge.models import FacilityDetails, ShellOutcome
-from hpc_bridge.notices.connect import _pilots_left_words, _ssh_left_note
-from hpc_bridge.profile import Profile
+from hpc_bridge import binding, connect, earlier
+from hpc_bridge.models import FacilityDetails
+from hpc_bridge.notices.earlier import _earlier_job_words
 from tests.fakes import fake_entry, fake_mep_entry
-from tests.test_scheduler_directives import (
-    _PBS,
-    _SLURM,
-    EID,
-    UEP_A,
-    UEP_B,
-    _no_login,
-    _refusal,
-    _stub,
-    _uep_app,
-    _uep_log,
-)
+from tests.test_scheduler_directives import _PBS, _SLURM, _no_login, _refusal
 from tests.test_scheduler_directives_r3 import _directives
 
-# --- 1. a Slurm pilot left by a reconnect is named in Slurm's words ----------------------------------------------------
+# --- 1. an earlier session's block job is named in its scheduler's words -------------------------------------------------
 
 
-def _slurm_seen() -> SeenPilots:
-    rows = [["PENDING", "57", "-", "Priority"], ["CONFIGURING", "58", "-", "None"], ["SUSPENDED", "59", "-", "None"]]
-    return SeenPilots(jobs=scheduler_ops._live_pilots(rows), at=time.monotonic() - 5)
+@pytest.mark.parametrize(("word", "reason", "state"), [
+    ("RUNNING", "None", "R"), ("RESIZING", "None", "R"), ("PENDING", "Priority", "P"), ("CONFIGURING", "None", "C"),
+    ("SUSPENDED", "None", "S"), ("REQUEUED", "None", "P"), ("PENDING", "JobHeldUser", "H"),
+    ("REQUEUE_HOLD", "None", "H"), ("SPECIAL_EXIT", "None", "H"), ("PENDING", "launch failed requeued held", "H"),
+    ("PENDING", "PartitionTimeLimit", "N"), ("PENDING", "QOSMaxJobsPerUserLimit", "P"),
+    ("Q", "", "Q"), ("W", "", "W"), ("H", "held", "H"), ("Q", "Can Never Run: no such chunk", "N"),
+])
+def test_a_job_s_state_is_running_held_never_as_submitted_or_waiting(word, reason, state):
+    assert earlier._state(word, reason) == state
 
 
-def test_recorded_pilots_keep_the_schedulers_own_state_word():
-    seen = _slurm_seen()
-    assert seen.jobs == (("57", "P", "Priority", "PENDING"), ("58", "C", "None", "CONFIGURING"),
-                         ("59", "S", "None", "SUSPENDED"))
-    assert seen.waiting == ("57", "58", "59") and seen.held == () and seen.reason("57") == "Priority"
-
-
-def test_a_slurm_reconnect_note_names_its_pilots_in_slurm_words():
-    # review r4 #1 (seen_words.py): "pilots 57 (PBS state P: see qstat, …)" on a Slurm site
-    words = " ".join(_pilots_left_words(_slurm_seen()))
-    assert "57 (PENDING, reason 'Priority')" in words and "58 (CONFIGURING)" in words and "59 (SUSPENDED)" in words
-    assert "PBS state" not in words and "qstat" not in words
-    app = AppCtx(facility=_uep_app().facility, profile=Profile())
-    note = _ssh_left_note(app, EID, same=True, queued=0, left=SshLeft(up=False, pilots=_slurm_seen()))
-    assert note.startswith("This connect cancels nothing on this endpoint") and "57 (PENDING, reason 'Priority')" in note
-    assert "PBS state" not in note and "qstat" not in note
-
-
-def test_a_pbs_reconnect_note_still_names_the_pbs_letter():
-    seen = SeenPilots(jobs=scheduler_ops._live_pilots([["Q", "7.pbs", "-", ""], ["W", "8.pbs", "-", ""]]), at=0.0)
-    words = " ".join(_pilots_left_words(seen))
-    assert "7.pbs (PBS state Q: queued)" in words and "8.pbs (PBS state W: waiting for its start time)" in words
-
-
-async def test_the_probe_records_the_word_squeue_listed():
-    async def run_login(cmd):
-        out = f"HPCB_NOW 1\nCONFIGURING 58 - None\nHPCB_DIR 58 {UEP_A}\nHPCB_BREQ {UEP_A} 12\n"
-        return ShellOutcome(phase="complete", exit_code=0, stdout=out, block_state="warm")
-    p = await scheduler_ops._probe_pilots_over_login(_uep_app(), EID, 30.0, run_login, block=12)
-    assert p is not None and p.live == (("58", "C", "None", "CONFIGURING"),) and p.subject == "58"
-
-
-# --- 2. the block request lookup never pushes the pilot rows out of the worker's cut ------------------------------------
-
-
-def _cut_runner(env):
-    """The login channel as the worker returns a task's stdout: its LAST runner.SNIPPET_LINES lines only."""
-    from hpc_bridge.runner import SNIPPET_LINES
-
-    async def run_login(cmd):
-        r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False)
-        lines = r.stdout.splitlines()
-        return ShellOutcome(phase="complete", exit_code=r.returncode, stdout="\n".join(lines[-SNIPPET_LINES:]) + "\n",
-                            block_state="warm")
-    return run_login
-
-
-def _many_ueps(tmp_path: Path, n: int) -> None:
-    gc = tmp_path / ".globus_compute"
-    for i in range(n):  # one directory per block request, until a teardown: none of them has a pilot listed
-        d = gc / f"uep.{EID}.00000000-0000-0000-0000-{i:012d}"
-        d.mkdir(parents=True)
-        (d / "endpoint.log").write_text(f"\nrunning endpoint_setup command: true hpcb_block={1000 + i}\n")
-
-
-@pytest.mark.parametrize("n", [300, 2100])
-async def test_thousands_of_user_endpoint_directories_never_read_as_a_rejection(tmp_path, n):
-    # review r4 #2 (many_ueps.py): 2,100 directories → "rejected | None" through the real command and the cut
-    env = _stub(tmp_path, f"PENDING 57 Priority /h/.globus_compute/uep.{EID}.{UEP_A}/submit_scripts/a.stdout\n")
-    _uep_log(tmp_path, UEP_A, 12)
-    _many_ueps(tmp_path, n)
-    p = await scheduler_ops._probe_pilots_over_login(_uep_app(), EID, 120.0, _cut_runner(env), block=12)
-    assert p is not None and p.category == "queued" and p.subject == "57" and "REJECTED" not in p.suffix
-    cmd = scheduler_ops._pilot_status_cmd("slurm", EID, request=12)
-    out = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False).stdout
-    assert out.count("HPCB_BREQ ") == 1 and len(out.splitlines()) < 10   # one line per listed pilot's user endpoint
-
-
-async def test_a_cut_drops_the_lookup_before_any_pilot_row(tmp_path):
-    # round 5, N2: the lookup is printed FIRST, so a cut that keeps exactly as many lines as the rows hold keeps every
-    # row, and the probe falls back to "cannot tell" (every live pilot may be this block's), never to "no pilot". With
-    # the lookup after the rows (117afe2), that cut took HPCB_NOW and pilot 57's row, and read "likely REJECTED". (The
-    # order itself is also pinned by test_the_lookup_reads_the_rotated_copy_and_only_each_logs_first_lines and
-    # test_the_pbs_lookup_reads_the_pilots_own_user_endpoint.)
-    died = f"FAILED|60|1:0|sbatch /h/.globus_compute/uep.{EID}.{UEP_B}/b.sh|1792538300\n"
-    env = _stub(tmp_path, f"PENDING 57 Priority /h/.globus_compute/uep.{EID}.{UEP_A}/submit_scripts/a.stdout\n", died)
-    _uep_log(tmp_path, UEP_A, 12)
-    _uep_log(tmp_path, UEP_B, 11)
-
-    async def run_login(cmd):
-        r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False)
-        lines = r.stdout.splitlines()
-        rows = [ln for ln in lines if not ln.startswith("HPCB_BREQ ")]
-        assert len(lines) > len(rows) >= 4                 # the cut below takes something, and there are rows to keep
-        return ShellOutcome(phase="complete", exit_code=r.returncode, stdout="\n".join(lines[-len(rows):]) + "\n",
-                            block_state="warm")
-    p = await scheduler_ops._probe_pilots_over_login(_uep_app(), EID, 120.0, run_login, block=12)
-    assert p is not None and p.category == "queued" and p.subject == "57" and "REJECTED" not in p.suffix
-
-
-def test_the_lookup_runs_in_a_subshell_and_never_without_a_block_request():
-    cmd = scheduler_ops._pilot_status_cmd("pbs", EID, request=3)
-    assert cmd.startswith("( o=$(") and "HPCB_GC=" in cmd and "|| true" in cmd    # no variable left in the session
-    assert "HPCB_BREQ" not in scheduler_ops._pilot_status_cmd("pbs", EID)
-
-
-def test_the_pbs_lookup_reads_the_pilots_own_user_endpoint(tmp_path):
-    rec = (f"Job Id: 7.pbsserver\n    job_state = Q\n"
-           f"    Output_Path = login:/home/u/.globus_compute/uep.{EID}.{UEP_A}/submit_scripts/y.stdout\n")
-    bin_ = tmp_path / "bin"
-    bin_.mkdir()
-    (bin_ / "qstat").write_text(f"#!/bin/sh\nprintf '%s' '{rec}'\n")
-    (bin_ / "qstat").chmod(0o755)
-    _uep_log(tmp_path, UEP_A, 4)
-    _many_ueps(tmp_path, 50)
-    out = subprocess.run(["bash", "-c", scheduler_ops._pilot_status_cmd("pbs", EID, request=4)],
-                         env={"HOME": str(tmp_path), "USER": "u", "PATH": f"{bin_}:/usr/bin:/bin"},
-                         capture_output=True, text=True, check=False).stdout
-    assert out.startswith(f"HPCB_BREQ {UEP_A} 4\nHPCB_NOW ") and out.count("HPCB_BREQ") == 1
-    assert "Q 7.pbsserver -" in out and f"HPCB_DIR 7.pbsserver {UEP_A}" in out
+def test_a_job_is_named_with_its_state_and_why_it_waits():
+    # review r4 #1 (seen_words.py): a Slurm job was named "PBS state P: see qstat" on a Slurm site
+    slurm = _earlier_job_words((("57", "P", "Priority", "PENDING"), ("58", "C", "None", "CONFIGURING"),
+                                ("59", "S", "None", "SUSPENDED")))
+    assert slurm == "block jobs 57 (PENDING, reason 'Priority'), 58 (CONFIGURING) and 59 (SUSPENDED)"
+    pbs = _earlier_job_words((("7.pbs", "Q", "", "Q"), ("8.pbs", "W", "", "W")))
+    assert pbs == "block jobs 7.pbs (queued) and 8.pbs (waiting for its start time)"
 
 
 # --- 3. a select line's other resources are kept, and said so -----------------------------------------------------------
@@ -236,49 +121,9 @@ def test_a_slurm_facility_is_pointed_at_the_gpus_argument_not_select_options(opt
 def test_a_cached_error_file_line_names_its_own_reason():
     d, dropped = binding._accepted_details(FacilityDetails(**_SLURM, scheduler_options="#SBATCH -e /scratch/x.err"))
     assert d.scheduler_options is None and len(dropped) == 1
-    assert "it sets the pilot's error file: hpc-bridge reads why a pilot died from its own error file" in dropped[0]
+    assert "it sets the job's error file: a job's errors go into its one output file" in dropped[0]
     d, dropped = binding._accepted_details(FacilityDetails(**_SLURM, scheduler_options="#SBATCH -o /scratch/x.out"))
-    assert "it sets the pilot's output file: hpc-bridge finds and cancels its pilots by their own output file" in dropped[0]
-
-
-# --- 6. the Slurm reason read whole, by squeue's field suffix -----------------------------------------------------------
-
-
-def _suffixed(rows: list[tuple[str, str, str, str]]) -> str:
-    """squeue -h -O "State:20|,JobID:24|,Reason:60|,StdOut:1024": each field padded (and cut) to its size, then `|`."""
-    return "".join(f"{st[:20]:<20}|{j[:24]:<24}|{r[:60]:<60}|{path[:1024]:<1024}\n" for st, j, r, path in rows)
-
-
-def _rows_of(tmp_path: Path, squeue: str) -> str:
-    env = _stub(tmp_path, squeue)
-    return subprocess.run(["bash", "-c", scheduler_ops._pilot_status_cmd("slurm", EID)], env=env, capture_output=True,
-                          text=True, check=False).stdout
-
-
-def test_squeue_is_asked_for_a_delimiter_after_each_field():
-    assert '-O "State:20|,JobID:24|,Reason:60|,StdOut:1024"' in scheduler_ops._pilot_status_cmd("slurm", EID)
-
-
-@pytest.mark.parametrize(("reason", "path", "want"), [
-    # review r4 #6: a StdOut path with a space left its head in the reason ('None   /home/John')
-    ("None", f"/home/John Doe/.globus_compute/uep.{EID}.{UEP_A}/submit_scripts/a.stdout", "None"),
-    # a reason of 60 characters ran into the path and lost its last word
-    ("ReqNodeNotAvail, UnavailableNodes:c[001-099],d[001-099],e[01", f"/h/uep.{EID}.{UEP_A}/a.stdout",
-     "ReqNodeNotAvail, UnavailableNodes:c[001-099],d[001-099],e[01"),
-    ("X" * 60, f"/h/uep.{EID}.{UEP_A}/a.stdout", "X" * 60),
-    ("launch failed requeued held", f"/h/uep.{EID}.{UEP_A}/a.stdout", "launch failed requeued held"),
-])
-def test_the_whole_reason_is_read_by_the_delimiter(tmp_path, reason, path, want):
-    out = _rows_of(tmp_path, _suffixed([("PENDING", "1001", reason, path)]))
-    assert scheduler_ops._pilot_rows(out) == [["PENDING", "1001", "-", want]]
-    assert f"HPCB_DIR 1001 {UEP_A}\n" in out                       # the job id, not "|1001"
-
-
-def test_a_squeue_without_the_suffix_is_still_read_by_words(tmp_path):
-    from tests.test_scheduler_directives_r3 import _fixed_width
-
-    out = _rows_of(tmp_path, _fixed_width([("PENDING", "1001", "ReqNodeNotAvail, UnavailableNodes:c[1-3]")]))
-    assert scheduler_ops._pilot_rows(out) == [["PENDING", "1001", "-", "ReqNodeNotAvail, UnavailableNodes:c[1-3]"]]
+    assert "it sets the job's output file: hpc-bridge gives sbatch the output file of each job it submits" in dropped[0]
 
 
 # --- 7-9. nits ----------------------------------------------------------------------------------------------------------

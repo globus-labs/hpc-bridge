@@ -72,9 +72,19 @@ async def poll_uuid(app: AppCtx, task_id: str, collect: Collect | None = None) -
     # delivered) — the session dir the command wrote its rc and tail to may (session_shell.wrap(result_key=…))
     kept = await _session_result(app, it)
     if kept is not None and kept.ended:
+        cut = ""
+        if kept.rc == 141:   # an ordinary status under `pipefail` too: nothing it left tells the two apart
+            cut = (". Exit 141 is a broken pipe. Either a pipeline whose reader stopped early (`... | head -1`) ended "
+                   "with it, and nothing is wrong, or its block's end ended the reader of its output first. In that "
+                   "case its output may end part of the way, and its cwd and env changes are not saved; before "
+                   "running it again, check what it already did.")
+        elif kept.rc in session_shell.SIGNALLED:
+            cut = (f". Exit {kept.rc} is that of a command ended by a signal: its block's end, a stop, or a kill of "
+                   "its own. Then its output may end part of the way, and its cwd and env changes may not be saved; "
+                   "before running it again, check what it already did.")
         return ShellOutcome(phase="complete", exit_code=kept.rc, stdout=kept.tail, block_state="warm",
                             notice="read from the session dir on the facility (the service had no result for it): the "
-                                   "exit code and the output's last 4 kB")
+                                   f"exit code and the output's last 4 kB{cut}")
     if kept is not None and kept.over:
         return ShellOutcome(phase="failed", exit_code=None, stdout=kept.tail, block_state="warm",
                             notice=("No exit status, and it cannot be running any more: the service has no result for "

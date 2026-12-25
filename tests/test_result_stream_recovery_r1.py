@@ -142,9 +142,6 @@ class _Answers:
     def pending_check(self):
         return None
 
-    def sent_checks(self):
-        return []
-
     def task_client(self):
         return None
 

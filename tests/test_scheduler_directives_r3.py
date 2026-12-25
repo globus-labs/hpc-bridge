@@ -1,27 +1,24 @@
 """Round 3 of the review of the scheduler-directive fix (on d22f2a2): what the `-l select=` ban took from a PBS site (a
 chunk's resources now go in `select_options`, appended to the job's own select so the node count stays hpc-bridge's), a
-Slurm reason read only to its first word and state words read by their first letter, pilot files and arrays that slip
-past the terms, a pilot of another block request taken for this one past the grace, an unconfirmed stop that forgot a
-held pilot, truncated user endpoint ids, the lookup's cost, and some reasons worded wrong.
+Slurm reason read only to its first word and state words read by their first letter, a job's own output files and arrays
+that slip past the terms, and an unconfirmed stop that forgot the block a re-bind left in the scheduler.
 """
 from __future__ import annotations
 
-import subprocess
-import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from hpc_bridge import binding, connect, scheduler_ops
+from hpc_bridge import binding, connect, earlier, stopping
 from hpc_bridge.catalog.entry import CatalogEntry, defaults_extra_raw_problems
-from hpc_bridge.context import AppCtx, SeenPilots, SshLeft
+from hpc_bridge.context import AppCtx, SshLeft
 from hpc_bridge.facility.remote import MachineProfile, SlurmFacility, profile_from_catalog_entry
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
 from tests.fakes import fake_entry
-from tests.support.sessions import _none, _queued_app, _scripted_login
-from tests.test_scheduler_directives import _PBS, _SLURM, EID, UEP_A, UEP_B, _no_login, _probe_of, _refusal, _uep_app
+from tests.support import node_block
+from tests.test_batch_phase2a import pbs, world  # noqa: F401 - the fixtures, by name
+from tests.test_scheduler_directives import _PBS, _SLURM, _no_login, _refusal
 
 
 def _directives(details: FacilityDetails) -> list[str]:
@@ -122,91 +119,34 @@ async def test_a_cached_select_line_is_offered_back_as_select_options(monkeypatc
 # --- 2. a Slurm reason read whole, a state word read whole -------------------------------------------------------------
 
 
-def _fixed_width(rows: list[tuple[str, str, str]], uep: str = UEP_A) -> str:
-    """squeue -h -O "State:20,JobID:24,Reason:60,StdOut:1024", as squeue pads each field to its width."""
-    out = []
-    for st, j, r in rows:
-        path = f"/home/u/.globus_compute/uep.{EID}.{uep}/submit_scripts/parsl.slurm.{j}.submit.stdout"
-        out.append(f"{st:<20}{j:<24}{r[:60]:<60}{path:<1024}")
-    return "\n".join(out) + "\n"
-
-
-def _slurm_rows(tmp_path: Path, squeue: str) -> list[list[str]]:
-    bin_ = tmp_path / "bin"
-    bin_.mkdir(exist_ok=True)
-    (bin_ / "squeue").write_text("#!/bin/sh\ncat <<'EOF'\n" + squeue + "EOF\n")
-    (bin_ / "sacct").write_text("#!/bin/sh\nexit 0\n")
-    for f in bin_.iterdir():
-        f.chmod(0o755)
-    out = subprocess.run(["bash", "-c", scheduler_ops._pilot_status_cmd("slurm", EID)],
-                         env={"HOME": str(tmp_path), "USER": "u", "PATH": f"{bin_}:/usr/bin:/bin"},
-                         capture_output=True, text=True, check=False).stdout
-    return scheduler_ops._pilot_rows(out)
-
-
-@pytest.mark.parametrize(("state", "reason", "want"), [
-    ("PENDING", "launch failed requeued held", "H"), ("PENDING", "job requeued in held state", "H"),
-    ("PENDING", "JobHoldMaxRequeue", "H"), ("REQUEUE_HOLD", "JobHeldUser", "H"), ("RESV_DEL_HOLD", "ReservationDeleted", "H"),
-    ("SPECIAL_EXIT", "None", "H"), ("PENDING", "ReqNodeNotAvail, UnavailableNodes:c[1-3]", "P"),
-    ("PENDING", "AssocGrpBillingMinutes", "P"), ("CONFIGURING", "None", "C"), ("RUNNING", "None", "R"),
-    ("REQUEUED", "None", "P"), ("PENDING", "QOSNotAllowed", "N"),
+@pytest.mark.parametrize(("word", "reason", "state"), [
+    ("PENDING", "job requeued in held state", "H"), ("PENDING", "JobHoldMaxRequeue", "H"),
+    ("REQUEUE_HOLD", "JobHeldUser", "H"), ("RESV_DEL_HOLD", "ReservationDeleted", "H"),
+    ("PENDING", "ReqNodeNotAvail, UnavailableNodes:c[1-3]", "P"), ("PENDING", "AssocGrpBillingMinutes", "P"),
+    ("PENDING", "QOSNotAllowed", "N"),
 ])
-def test_a_slurm_row_is_read_whole_through_the_real_rows_command(tmp_path, state, reason, want):
-    rows = _slurm_rows(tmp_path, _fixed_width([(state, "1001", reason)]))
-    assert rows == [[state, "1001", "-", reason]]                             # the whole reason, not its first word
-    assert scheduler_ops._pilot_state(rows[0]) == want
+def test_a_slurm_reason_and_a_state_word_are_read_whole(word, reason, state):
+    assert earlier._state(word, reason) == state
 
 
-def test_a_requeued_hold_is_never_said_to_be_running():
-    cat, why = scheduler_ops._summarize_pilot("REQUEUE_HOLD 1004 - JobHeldUser\n", 30, scheduler="slurm")
-    assert cat == "held" and why.startswith("— pilot 1004 is HELD (reason 'JobHeldUser')") and "RUNNING" not in why
-    cat, why = scheduler_ops._summarize_pilot("PENDING 1001 - launch failed requeued held\n", 30, scheduler="slurm")
-    assert cat == "held" and "'launch failed requeued held'" in why and "scontrol show job 1001" in why
-    cat, why = scheduler_ops._summarize_pilot("SPECIAL_EXIT 1009 - None\n", 30, scheduler="slurm")
-    assert cat == "held" and "suspended" not in why
-
-
-def test_an_exhausted_allocation_is_named_and_not_promised_soon():
-    for reason in ("AssocGrpBillingMinutes", "QOSGrpBillingMinutes", "AssocGrpGRESMinutes"):
-        cat, why = scheduler_ops._summarize_pilot(f"PENDING 7 - {reason}\n", 30, scheduler="slurm")
-        assert cat == "held" and "the account's allocation" in why and "is used up" in why
-        assert "which may not be soon" in why and "an account with time left" in why
-        fates = " ".join(scheduler_ops._pilot_fates([["PENDING", "8", "-", reason]]))
-        assert "waiting on an allocation that is used up" in fates and "may not be soon" in fates
-    cat, why = scheduler_ops._summarize_pilot("PENDING 7 - QOSMaxJobsPerAccount\n", 30, scheduler="slurm")
-    assert cat == "held" and "it may start later on its own" in why
-
-
-def test_pbs_words_for_pbs_rows():
-    cat, why = scheduler_ops._summarize_pilot("Q 7.pbs - \n", 30, scheduler="pbs")
-    assert cat == "queued" and "(PBS state Q: queued)" in why and "PENDING" not in why
-    cat, why = scheduler_ops._summarize_pilot("Q 7.pbs - Can Never Run: Insufficient amount of resource: ngpus\n", 30,
-                                              scheduler="pbs")
-    assert cat == "held" and "will not start it as submitted" in why
-    assert scheduler_ops._pilot_state(["Q", "7.pbs", "-", "Can Never Run: …"]) == "N"
-    assert scheduler_ops._summarize_pilot("PENDING 13 - None\n", 30) == (
-        "queued", "— pilot 13 is queued (PENDING); waiting on the scheduler.")
-
-
-# --- 3. the pilot's files and arrays -----------------------------------------------------------------------------------
+# --- 3. the job's files and arrays -------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(("base", "opts", "kind"), [
-    (_SLURM, "--output=/scratch/u/%x-%j.out", "the pilot's output file"),
-    (_SLURM, "-o /scratch/u/x.out", "the pilot's output file"),
-    (_SLURM, "--error=/scratch/u/x.err", "the pilot's error file"),
-    (_SLURM, "-e x.err", "the pilot's error file"), (_SLURM, "--out=x", "the pilot's output file"),
-    (_SLURM, "--err=x", "the pilot's error file"), (_SLURM, "-vo x", "the pilot's output file"),
+    (_SLURM, "--output=/scratch/u/%x-%j.out", "the job's output file"),
+    (_SLURM, "-o /scratch/u/x.out", "the job's output file"),
+    (_SLURM, "--error=/scratch/u/x.err", "the job's error file"),
+    (_SLURM, "-e x.err", "the job's error file"), (_SLURM, "--out=x", "the job's output file"),
+    (_SLURM, "--err=x", "the job's error file"), (_SLURM, "-vo x", "the job's output file"),
     (_SLURM, "--array=0-9", "a job array"), (_SLURM, "-a 0-9", "a job array"), (_PBS, "-J 0-9", "a job array"),
 ])
-def test_the_pilots_files_and_an_array_are_refused(base, opts, kind):
+def test_the_jobs_files_and_an_array_are_refused(base, opts, kind):
     msg = _refusal(opts, base)
     assert f"sets {kind}" in msg
-    if "output" in kind:   # the release and the probe find the pilot by its StdOut (squeue), the output file only
-        assert "stop_endpoint could not cancel the pilot" in msg
-    elif "error" in kind:  # round 4 #5: the error file is where a dead pilot's reason is read, nothing more
-        assert "stop_endpoint could not cancel" not in msg and "reported without that reason" in msg
-        assert "no setting that moves that directory" in msg and "GLOBUS_COMPUTE_USER_DIR" not in msg
+    if "output" in kind:   # sched_jobs._submit_words gives sbatch --output, which stands over the script's
+        assert "nothing would be written at this path" in msg
+    elif "error" in kind:  # round 4 #5: its own reason, never the output file's
+        assert "nothing would be written" not in msg and "that file would not have them" in msg
     else:
         assert "several blocks" in msg
 
@@ -218,93 +158,39 @@ def test_options_beside_them_pass(opts):
     assert binding._entry_from_details("mine", FacilityDetails(**base, scheduler_options=opts))
 
 
-def test_a_pbs_pilot_with_its_own_output_file_is_still_found_and_cancelled(tmp_path):
-    # PBS -o/-e stay allowed: the record keeps the marker in Submit_arguments (the script's path) and PBS_O_WORKDIR.
-    # (Unwrapped here: the probe joins qstat's 80-column continuations with GNU sed, as on a login node; the review's
-    # wrapped fixtures checked that part.)
-    script = f"/home/u/.globus_compute/uep.{EID}.{UEP_A}/submit_scripts/parsl.htex.block-0.1792540000.submit"
-    rec = "\n".join([
-        "Job Id: 7.pbsserver", "    job_state = H", "    comment = held by the site",
-        "    Output_Path = login01:/scratch/u/out.log", "    Error_Path = login01:/scratch/u/err.log",
-        f"    Submit_arguments = -q debug {script}",
-        f"    Variable_List = PBS_O_HOME=/home/u,PBS_O_WORKDIR=/home/u/.globus_compute/uep.{EID}.{UEP_A},X=1",
-    ]) + "\n\n"
-    bin_ = tmp_path / "bin"
-    bin_.mkdir()
-    (bin_ / "qstat").write_text("#!/bin/sh\ncat <<'EOF'\n" + rec + "EOF\n")
-    (bin_ / "qdel").write_text("#!/bin/sh\necho \"$1\" >> \"$HOME/qdel.log\"\n")
-    for f in bin_.iterdir():
-        f.chmod(0o755)
-    env = {"HOME": str(tmp_path), "USER": "u", "PATH": f"{bin_}:/usr/bin:/bin"}
-    out = subprocess.run(["bash", "-c", scheduler_ops._pilot_status_cmd("pbs", EID)], env=env, capture_output=True,
-                         text=True, check=False).stdout
-    assert "H 7.pbsserver - held by the site" in out and f"HPCB_DIR 7.pbsserver {UEP_A}" in out
-    rel = subprocess.run(["bash", "-c", scheduler_ops._release_cmd("pbs", EID)], env=env, capture_output=True,
-                         text=True, check=False).stdout
-    assert rel.splitlines() == ["HPCB_WAITING 7.pbsserver", "released 7.pbsserver"] and (tmp_path / "qdel.log").read_text() == "7.pbsserver\n"
-
-
-# --- 4. a pilot of another block request is never this one's, in every branch -------------------------------------------
-
-
-async def test_past_the_grace_another_requests_held_pilot_is_not_this_blocks():
-    # no user endpoint of this request found (not started, or its log unread), but the held pilot's own user endpoint
-    # names ANOTHER block request: never "pilot 2 is HELD" for this block (round 1's misattribution)
-    out = (f"HPCB_NOW 1\nH 2.pbsserver - held by the site\nHPCB_DIR 2.pbsserver {UEP_B}\nHPCB_BREQ {UEP_B} 123\n")
-    p = await _probe_of(out, app=_uep_app(), elapsed=60.0, block=12)
-    assert p is not None and p.subject is None and "is HELD" not in p.suffix
-    assert p.category == "rejected" and "NO pilot job of this block request" in p.suffix and "2.pbsserver, held" in p.suffix
-    # one whose user endpoint names no block request at all stays a candidate (it may be this one's)
-    out = f"HPCB_NOW 1\nH 2.pbsserver - held by the site\nHPCB_DIR 2.pbsserver {UEP_B}\n"
-    p = await _probe_of(out, app=_uep_app(), elapsed=60.0, block=12)
-    assert p is not None and p.subject == "2.pbsserver" and p.category == "held"
-
-
-# --- 6. a user endpoint id that is not whole is unknown, never another's ------------------------------------------------
-
-
-async def test_a_cut_user_endpoint_id_never_makes_this_requests_pilot_another_ones():
-    cut = UEP_A[:20]                                      # a path cut at 1024, a wrapped record not joined
-    out = (f"HPCB_NOW 1\nPENDING 57 - Priority\nHPCB_DIR 57 {cut}\nHPCB_BREQ {UEP_A} 12\n")
-    p = await _probe_of(out, app=_uep_app(), elapsed=60.0, block=12)
-    assert p is not None and p.subject == "57" and p.category == "queued" and "REJECTED" not in p.suffix
-
-
 # --- 5. only a confirmed release forgets what a re-bind left -------------------------------------------------------------
 
 
-def _left() -> SshLeft:
-    return SshLeft(up=False, pilots=SeenPilots(jobs=(("0.pbsserver", "H", "x", "H"),), at=time.monotonic(), subject=None))
+async def _left(w) -> str:
+    """The endpoint a re-bind left a block of the session's running on; the session is bound to it again."""
+    await node_block.up(w, walltime="01:00:00")
+    eid = w.app.state.endpoint_id
+    w.app.ssh_left[eid] = SshLeft(up=True, job=w.app.shapes["compute"].block.driver.native)
+    return eid
 
 
-async def test_an_unconfirmed_stop_keeps_naming_the_held_pilot_and_a_confirmed_one_forgets_it(monkeypatch):
-    from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint
-
-    monkeypatch.setenv("HPC_BRIDGE_RELEASE_ATTEMPTS", "2")
-    app, _runner = _queued_app(monkeypatch, pbs=True)
-    _scripted_login(monkeypatch, probes=[""])
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    app.ssh_left[eid] = _left()
-    _scripted_login(monkeypatch, releases=[None] * 10)                    # a cold channel: nothing confirmed
-    res = await _stop_endpoint(app)
-    assert res.status != "down" and eid in app.ssh_left
-    _scripted_login(monkeypatch, releases=["released 0.pbsserver\n"] * 10)
-    await _stop_endpoint(app)
-    assert eid not in app.ssh_left
+async def test_an_unconfirmed_stop_keeps_naming_the_left_block_and_a_confirmed_one_forgets_it(pbs, monkeypatch):  # noqa: F811
+    eid = await _left(pbs)
+    down = node_block.login_down(monkeypatch)                             # nothing confirmed
+    res = await stopping._stop_endpoint(pbs.app)
+    assert res.status != "down" and eid in pbs.app.ssh_left, res
+    down[0] = False
+    res = await stopping._stop_endpoint(pbs.app)
+    assert res.status == "down" and eid not in pbs.app.ssh_left, res
 
 
-async def test_a_teardown_forgets_what_a_re_bind_left(monkeypatch):
-    from hpc_bridge.server import _ensure_endpoint_up, _teardown_endpoint
+async def test_a_teardown_forgets_what_a_re_bind_left(world, monkeypatch):  # noqa: F811
+    async def ok(*a, **k):
+        return None
 
-    app, _runner = _queued_app(monkeypatch)
-    _scripted_login(monkeypatch, probes=[""])
-    assert (await _ensure_endpoint_up(app, confirm_spend=True)).status == "provisioning"
-    eid = app.state.endpoint_id
-    app.ssh_left[eid] = _left()
-    monkeypatch.setattr("hpc_bridge.stopping._teardown_preauth_gate", lambda *a, **k: _none())
-    _scripted_login(monkeypatch)
-    assert (await _teardown_endpoint(app)).status == "down" and eid not in app.ssh_left
+    async def teardown(eid, *a, **k):
+        return "deleted"
+
+    eid = await _left(world)
+    world.app.facility.teardown = teardown
+    monkeypatch.setattr(stopping, "_teardown_preauth_gate", ok)
+    res = await stopping._teardown_endpoint(world.app)
+    assert res.status == "down" and eid not in world.app.ssh_left, res
 
 
 # --- 9. what an endpoint holds is the endpoint's, not this session's ------------------------------------------------------
@@ -314,8 +200,8 @@ def test_the_reconnect_note_says_this_endpoints():
     from hpc_bridge.notices.connect import _ssh_left_note
 
     app = AppCtx(facility=SimpleNamespace(supported_shapes=("login", "compute")), profile=Profile())
-    note = _ssh_left_note(app, "eid", same=True, queued=0, left=_left())
-    assert "this endpoint still has work in its scheduler" in note
+    note = _ssh_left_note(app, "eid", SshLeft(up=False, job="0.pbsserver"), same=True)
+    assert "this endpoint, which still has work in its scheduler" in note and "0.pbsserver" in note
 
 
 def test_a_slurm_job_never_asks_for_select_options():
