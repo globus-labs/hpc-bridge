@@ -113,7 +113,10 @@ class FakeSched:
         return jid
 
     def calls(self, name: str | None = None) -> list[list[str]]:
-        return [c["argv"] for c in self.load()["calls"] if name is None or c["argv"][0] == name]
+        """The commands run, in order; with `name`, that command's. A `sbatch --test-only` submits nothing, so it is not
+        among `calls("sbatch")`."""
+        return [c["argv"] for c in self.load()["calls"]
+                if name is None or (c["argv"][0] == name and "--test-only" not in c["argv"])]
 
     def submitted(self) -> list[dict[str, Any]]:
         return [j for j in self.jobs().values() if j.get("via") in ("sbatch", "qsub")]
@@ -250,6 +253,8 @@ def _submit_env() -> dict[str, str]:
 
 
 def sbatch(argv: list[str], st: dict[str, Any]) -> int:
+    if "--test-only" in argv:   # weighs the request and submits nothing; this scheduler plans no start
+        return 0
     knobs = st["knobs"]
     cli = _slurm_opts(argv)
     rest = cli.pop("_rest", [])

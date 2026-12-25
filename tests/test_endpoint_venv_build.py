@@ -1162,6 +1162,28 @@ async def test_a_teardown_after_env_setup_was_changed_stops_through_the_venv_it_
     assert "stop hpc-bridge-m" in calls and "delete --yes hpc-bridge-m" in calls
 
 
+async def test_a_teardown_of_the_endpoint_asks_nothing_of_the_scheduler(tmp_path, monkeypatch):
+    """The scheduler's jobs are not the endpoint's: a campaign that the user keeps runs on without it, and the caller
+    ends hpc-bridge's own jobs by their ids. (It cancelled every job whose output path named the endpoint.)"""
+    from hpc_bridge.facility import remote
+
+    home = tmp_path / "home"
+    _logging_gce(home / "hpc-bridge" / "gce-venv" / "bin")
+    line = ev.short_env_setup(f"{home}/hpc-bridge/gce-venv", python="3.12", gce="4.18.0")
+    fac, home = _reconnected(tmp_path, monkeypatch, current=line, started=line)
+    sent, real = [], remote.ssh_exec
+
+    async def heard(target, cmd, *a, **kw):
+        sent.append(cmd)
+        return await real(target, cmd, *a, **kw)
+
+    monkeypatch.setattr(remote, "ssh_exec", heard)
+    res = await fac.teardown("eid-1")
+    assert res["stopped"] is True and res["deleted"] is True, res
+    asked = [c for c in sent if re.search(r"\b(squeue|scancel|qstat|qselect|qdel)\b", c)]
+    assert sent and not asked, asked
+
+
 async def test_a_teardown_that_cannot_read_the_endpoints_template_searches_hpc_bridges_default_venv(
         tmp_path, monkeypatch):
     home = tmp_path / "home"

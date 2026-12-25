@@ -952,19 +952,6 @@ def test_the_width_cap_bounds_one_node_and_the_derived_block():
     assert "32" in str(e.value)
 
 
-def test_a_whole_node_of_unknown_cores_runs_up_to_the_worker_ceiling():
-    """Ruling 2: our template renders a high ceiling there; parsl caps the pool at the node's CPUs, and the idle workers'
-    memory is measured and taken off what rows may use."""
-    from hpc_bridge import sizing
-    from tests.test_resource_requests import _app
-
-    real = _app(partitions=()).facility._real
-    sent = real.dispatch_uec({"compute": True, "partition": "shared", "max_workers_per_node": 2, "nodes_per_block": 1})
-    assert sent["max_workers_per_node"] == sizing.WORKER_CEILING
-    derived = real.dispatch_uec({"compute": True, "partition": "shared", "cores_per_node": 9, "hpcb_workers": 5})
-    assert derived["max_workers_per_node"] == 5 and "hpcb_workers" not in derived
-
-
 @pytest.mark.parametrize(("uec", "cores", "workers"), [
     ({"hpcb_workers": 5}, 9, 5), ({"max_workers_per_node": 2}, 16, 16), ({"max_workers_per_node": 2}, None, 1024),
     ({"hpcb_workers": True}, 16, 16), ({"hpcb_workers": 0}, None, 1024)])
@@ -1006,18 +993,6 @@ async def test_admissions_carry_each_rows_size_in_the_journal(tmp_path, monkeypa
 
 
 # ---- the block: workers follow it, row values never reach its config --------------------------------------------------
-
-def test_our_ssh_template_runs_as_many_workers_as_the_block_has_cores():
-    from hpc_bridge.resources import CORES
-    from tests.test_resource_requests import _app
-
-    real = _app().facility._real
-    uec = {"compute": True, "partition": "shared", CORES: 16, "max_workers_per_node": 2, "nodes_per_block": 1}
-    assert real.dispatch_uec(uec)["max_workers_per_node"] == 16
-    whole = {"compute": True, "partition": "wholenode", "exclusive": True, "max_workers_per_node": 2,
-             "nodes_per_block": 1}
-    assert real.dispatch_uec(whole)["max_workers_per_node"] == 128             # the partition's node
-
 
 async def test_row_values_never_enter_the_user_endpoint_config():
     app, rt, _runner = _app_with(_measure(cpus=8, cpu_ids=tuple(range(8)), workers=9))

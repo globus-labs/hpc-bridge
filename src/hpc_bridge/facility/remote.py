@@ -627,7 +627,9 @@ class MachineProfile:
     # endpoint_name used for registration). Defaults to endpoint_name when unset.
     display_name: str | None = None
     walltime: str = "00:30:00"
-    max_workers_per_node: int = 2     # nothing on this route: the login shape has its own workers (shapes)
+    # not a block's workers here (sizing.block_workers), nor the login shape's (shapes): what a batch counts on until it
+    # has seen its block (block_terms.workers_of)
+    max_workers_per_node: int = 2
     nodes_per_block: int = 1          # nodes a block asks for
     max_blocks: int = 1               # nothing on this route: a block is one job
     available_accelerators: int | list[str] | None = None  # GPU count or device IDs
@@ -1547,8 +1549,7 @@ class RemoteEndpointCLI:
 # Its first line is a YAML comment: the env_setup the endpoint was started with, which `configured_worker_init` reads
 # back from the published template, so that a teardown can still run the CLI there after the entry's env_setup changed.
 # `strategy_period: 5` (parsl's default is 30): a new user endpoint starts its workers only on its first scaling pass,
-# one period after it starts, and the first answer over the login channel waits for it. warmth._IDLE_GRACE_S is two of
-# these passes plus 5 s; a test ties them.
+# one period after it starts, and the first answer over the login channel waits for it.
 _LOGIN_TEMPLATE = """\
 # hpc-bridge env_setup: @@ENV_SETUP@@
 engine:

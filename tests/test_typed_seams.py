@@ -34,7 +34,7 @@ SEAM = SRC / "facility" / "base.py"
 # (resources.effective), and the uploaded node program, which cannot import hpc_bridge (counterpart.py). A new branch
 # on the raw name goes through the adapter (sched_adapter) instead: lower a count here when one goes, never raise it.
 SCHEDULER_COMPARES = {
-    "facility/remote.py": 7,
+    "facility/remote.py": 3,
     "scheduler_ops.py": 5,
     "discovery.py": 3,
     "uep_template.py": 1,
