@@ -1,5 +1,5 @@
 """Round 3 of the review of the scheduler-directive fix (on d22f2a2): what the `-l select=` ban took from a PBS site (a
-chunk's resources now go in `select_options`, appended to parsl's own select so the node count stays hpc-bridge's), a
+chunk's resources now go in `select_options`, appended to the job's own select so the node count stays hpc-bridge's), a
 Slurm reason read only to its first word and state words read by their first letter, pilot files and arrays that slip
 past the terms, a pilot of another block request taken for this one past the grace, an unconfirmed stop that forgot a
 held pilot, truncated user endpoint ids, the lookup's cost, and some reasons worded wrong.
@@ -19,33 +19,17 @@ from hpc_bridge.context import AppCtx, SeenPilots, SshLeft
 from hpc_bridge.facility.remote import MachineProfile, SlurmFacility, profile_from_catalog_entry
 from hpc_bridge.models import FacilityDetails
 from hpc_bridge.profile import Profile
-from hpc_bridge.shapes import shape_config
 from tests.fakes import fake_entry
 from tests.support.sessions import _none, _queued_app, _scripted_login
 from tests.test_scheduler_directives import _PBS, _SLURM, EID, UEP_A, UEP_B, _no_login, _probe_of, _refusal, _uep_app
 
-# parsl 2026.10.19's PBSProProvider, as it writes a block's select (parsl/providers/pbspro/{pbspro,template}.py):
-#   template:  #PBS -l select=${nodes_per_block}:ncpus=${ncpus}${select_options}
-#   submit():  job_config["ncpus"] = self.cpus_per_node
-#              if self.select_options and not self.select_options.startswith(":"): self.select_options = ":" + …
 
-
-def _parsl_select_line(provider: dict) -> str:
-    sel = provider.get("select_options") or ""
-    if sel and not sel.startswith(":"):
-        sel = ":" + sel
-    return f"#PBS -l select={provider.get('nodes_per_block', 1)}:ncpus={provider.get('cpus_per_node', 1)}{sel}"
-
-
-def _rendered_provider(details: FacilityDetails) -> dict:
-    """details= → the session entry → the MachineProfile → hpc-bridge's PBS template, rendered as the endpoint manager
-    renders it (sanitized config, sandboxed Jinja, safe_load): the provider parsl builds."""
-    from tests.test_env_setup import _render
+def _directives(details: FacilityDetails) -> list[str]:
+    """details= → the session entry → the MachineProfile → the directives of the job a compute block is."""
+    from tests.test_resource_templates import _asks
 
     entry = binding._entry_from_details("mine", details)
-    fac = SlurmFacility(profile_from_catalog_entry(entry, user="u", account=""), cli=None)
-    tmpl, defaults = fac.config_template(Profile())
-    return _render(tmpl, {**defaults, **shape_config("compute")})
+    return _asks(SlurmFacility(profile_from_catalog_entry(entry, user="u", account=""), cli=None))
 
 
 # --- 1. a chunk's resources go in select_options -----------------------------------------------------------------------
@@ -57,15 +41,13 @@ def _rendered_provider(details: FacilityDetails) -> dict:
     ("system=polaris", 32, "#PBS -l select=1:ncpus=32:system=polaris"),
     (":system=polaris:ngpus=4", 32, "#PBS -l select=1:ncpus=32:system=polaris:ngpus=4"),
 ])
-def test_select_options_reach_parsls_own_select_line(sel, cpus, line):
-    provider = _rendered_provider(FacilityDetails(**_PBS, select_options=sel, cpus_per_node=cpus))
-    assert provider["type"] == "PBSProProvider" and provider["nodes_per_block"] == 1
-    assert _parsl_select_line(provider) == line                # the node count is the block's, hpc-bridge's
+def test_select_options_reach_the_jobs_select_line(sel, cpus, line):
+    # the node count is the block's, hpc-bridge's
+    assert line in _directives(FacilityDetails(**_PBS, select_options=sel, cpus_per_node=cpus))
 
 
-def test_no_select_options_render_no_key():
-    provider = _rendered_provider(FacilityDetails(**_PBS))
-    assert "select_options" not in provider and _parsl_select_line(provider) == "#PBS -l select=1:ncpus=1"
+def test_no_select_options_add_nothing_to_the_select_line():
+    assert "#PBS -l select=1:ncpus=1" in _directives(FacilityDetails(**_PBS))
 
 
 @pytest.mark.parametrize(("opts", "advice"), [
@@ -135,20 +117,6 @@ async def test_a_cached_select_line_is_offered_back_as_select_options(monkeypatc
     d = res.proposed_details
     assert d.scheduler_options == "#PBS -l filesystems=home" and d.select_options == "ngpus=4" and d.cpus_per_node == 64
     assert "its resources are offered as select_options='ngpus=4' and cpus_per_node=64" in res.notice
-
-
-async def test_a_reused_endpoint_whose_template_predates_select_options_says_so():
-    from tests.test_env_setup import _Client
-
-    prof = MachineProfile(name="m", endpoint_name="hpc-bridge-m", env_setup="x", interface="ib0", partition="p",
-                          account="", worker_init="x", scheduler="pbs", select_options="ngpus=4")
-    tmpl = SlurmFacility(prof, cli=None).config_template(Profile())[0]
-    old = "\n".join(ln for ln in tmpl.splitlines() if "select_options" not in ln)
-    for template, said in ((old, True), (tmpl, False)):
-        client = _Client(template)
-        fac = SlurmFacility(prof, cli=None, client_factory=lambda c=client: c)
-        await fac.adopt_endpoint("eid-1")
-        assert ("configured before hpc-bridge wrote select_options" in fac.select_note) is said, fac.select_note
 
 
 # --- 2. a Slurm reason read whole, a state word read whole -------------------------------------------------------------
@@ -350,8 +318,10 @@ def test_the_reconnect_note_says_this_endpoints():
     assert "this endpoint still has work in its scheduler" in note
 
 
-def test_the_template_renders_select_options_only_for_pbs():
+def test_a_slurm_job_never_asks_for_select_options():
+    from tests.test_resource_templates import _asks
+
     prof = MachineProfile(name="m", endpoint_name="hpc-bridge-m", env_setup="x", interface="ib0", partition="p",
                           account="", worker_init="x", scheduler="slurm", select_options="ngpus=4")
-    tmpl, defaults = SlurmFacility(prof, cli=None).config_template(Profile())
-    assert "select_options" not in defaults and "select_options" not in tmpl     # the Slurm template has no such key
+    lines = _asks(SlurmFacility(prof, cli=None))
+    assert "#SBATCH --partition=p" in lines and not any("ngpus" in ln or "select" in ln for ln in lines), lines

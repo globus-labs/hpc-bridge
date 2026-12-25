@@ -344,33 +344,6 @@ def test_the_worst_case_never_understates():
 
 # ---- 3. the template: what a pool needs rendered, and the marker for it --------------------------------------------------
 
-def test_takes_pools_reads_this_plugins_templates_and_not_an_earlier_one():
-    for sched in ("slurm", "pbs"):
-        prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="eth0",
-                                     partition="main", account="", worker_init="true", scheduler=sched)
-        tmpl, _ = remote.SlurmFacility(prof, cli=None).config_template(Profile())
-        assert remote.takes_pools(tmpl), sched
-        old = (FIX / f"{sched}-template-0.1.27.yaml.j2").read_text()
-        assert not remote.takes_pools(old), sched
-        assert remote.takes_resources(old) and remote.logs_block_requests(old)   # the fixture is that era's template
-    assert not remote.takes_pools(None) and not remote.takes_pools("")
-
-
-async def test_adopt_endpoint_learns_whether_the_template_takes_a_pool(monkeypatch):
-    prof = remote.MachineProfile(name="t", endpoint_name="hpc-bridge-t", env_setup="true", interface="eth0",
-                                 partition="main", account="", worker_init="true")
-    f = remote.SlurmFacility(prof, cli=None)
-    tmpl, _ = f.config_template(Profile())
-    for eid, text, want in (("e1", tmpl, True), ("e2", (FIX / "slurm-template-0.1.27.yaml.j2").read_text(), False),
-                            ("e3", None, None)):
-        async def md(_factory, _eid, text=text):
-            return {"user_config_template": text}
-
-        monkeypatch.setattr(remote, "endpoint_metadata", md)
-        await f.adopt_endpoint(eid)
-        assert f.takes_pools is want, eid
-
-
 def _render(fac, wire: dict) -> dict:
     import jinja2
     import yaml

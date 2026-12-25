@@ -1,7 +1,7 @@
 """What hpc-bridge reads from a facility's user-endpoint template, for the templates the tests use: ALCF's published
 Polaris template (`mep_fixtures/polaris-2026-11-30.json`), the Polaris-shaped one, the fake `pbs_mep` and `mep` facility
-endpoints, an Anvil-shaped one, hpc-bridge's own SSH templates (today's and 0.1.27's) and a template whose block size
-hangs on a boolean default.
+endpoints, an Anvil-shaped one, the two hpc-bridge 0.1.27 wrote for an SSH endpoint (with a compute branch: today's has
+none, tests/test_remote_facility.py) and a template whose block size hangs on a boolean default.
 
 `facts` is what the template readers give a config rendered with no client runtime (`template_render.render`, then
 `uep_template`'s readers: the figures a block's terms are built from — the endpoint handoff's `_facts` read them the
@@ -22,18 +22,9 @@ from typing import Any
 import pytest
 
 from hpc_bridge import template_render, uep_template
-from hpc_bridge.facility import remote
-from hpc_bridge.profile import Profile
 
 HERE = Path(__file__).resolve().parent
 FAKES = HERE.parent / "agentic" / "fakecluster" / "profiles"
-
-
-def _ssh(scheduler: str) -> tuple[str, dict[str, Any]]:
-    prof = remote.MachineProfile(name="fakehpc", endpoint_name="hpc-bridge-fakehpc", env_setup="true",
-                                 interface="eth0", partition="main", account="", worker_init="true",
-                                 scheduler=scheduler)
-    return remote.SlurmFacility(prof, cli=None).config_template(Profile())
 
 
 def _templates() -> dict[str, str]:
@@ -47,8 +38,6 @@ def _templates() -> dict[str, str]:
         "fake_pbs_mep": (FAKES / "pbs_mep" / "mep" / "pbs_user_config_template.yaml.j2").read_text(),
         "fake_mep": (FAKES / "mep" / "mep" / "user_config_template.yaml.j2").read_text().replace("@@VER@@", "4.18.0"),
         "anvil_shaped": ANVIL_TEMPLATE,
-        "ssh_slurm": _ssh("slurm")[0],
-        "ssh_pbs": _ssh("pbs")[0],
         "ssh_slurm_0127": (HERE / "pool_fixtures" / "slurm-template-0.1.27.yaml.j2").read_text(),
         "ssh_pbs_0127": (HERE / "pool_fixtures" / "pbs-template-0.1.27.yaml.j2").read_text(),
         "demo_branch": FACILITY_TEMPLATE,
@@ -67,10 +56,9 @@ LEAST = {"queue": "debug", "account": "hpcb", "init_blocks": 0, "min_blocks": 0}
 POOL = {"queue": "debug", "account": "hpcb", "walltime": "00:20:00", "max_blocks": 2, "init_blocks": 0,
         "min_blocks": 0, "nodes_per_block": 1, "drain_period": 60, "max_idletime": 300, "hpcb_pool": 5}
 HELD = {**LOAM, "min_blocks": 1}
-# what a config for an endpoint hpc-bridge stood up sends: its template's defaults, init_blocks 0, a block request
-SSH = {**_ssh("slurm")[1], "init_blocks": 0, "hpcb_block": 7}
-SSH_PBS = {**_ssh("pbs")[1], "init_blocks": 0, "hpcb_block": 7}
-SSH_POOL = {**SSH, "drain_period": 60, "max_idletime": 300, "max_blocks": 3}
+# what hpc-bridge 0.1.27 sent an endpoint it stood up: its profile's defaults, init_blocks 0, a block request
+SSH = {"interface": "eth0", "partition": "main", "account": "", "walltime": "00:30:00", "worker_init": "true",
+       "max_workers_per_node": 2, "nodes_per_block": 1, "max_blocks": 1, "init_blocks": 0, "hpcb_block": 7}
 
 CASES: dict[str, tuple[str, dict[str, Any], str, str]] = {
     "polaris-loam": ("polaris", LOAM, "pbs", "mep"),
@@ -87,11 +75,8 @@ CASES: dict[str, tuple[str, dict[str, Any], str, str]] = {
     "fake_mep-none": ("fake_mep", {"init_blocks": 0}, "slurm", "mep"),
     "anvil_shaped": ("anvil_shaped", {"partition": "shared", "account": "x", "walltime": "00:15:00",
                                       "init_blocks": 0, "min_blocks": 0}, "slurm", "mep"),
-    "ssh_slurm": ("ssh_slurm", SSH, "slurm", "ssh"),
-    "ssh_slurm-pool": ("ssh_slurm", SSH_POOL, "slurm", "ssh"),
-    "ssh_pbs": ("ssh_pbs", SSH_PBS, "pbs", "ssh"),
     "ssh_slurm_0127": ("ssh_slurm_0127", SSH, "slurm", "ssh"),
-    "ssh_pbs_0127": ("ssh_pbs_0127", SSH_PBS, "pbs", "ssh"),
+    "ssh_pbs_0127": ("ssh_pbs_0127", SSH, "pbs", "ssh"),
     "demo_branch-false": ("demo_branch", {"queue": "debug", "account": "hpcb", "walltime": "01:00:00",
                                           "max_blocks": 1, "full_node": False, "init_blocks": 0, "min_blocks": 0},
                           "pbs", "mep"),
@@ -180,7 +165,7 @@ def _f(mn: Any, mx: Any, init: Any, nodes: Any, wall: Any, idle: Any, drain: Any
 
 
 POLARIS_EXIT = (10, 30.0, 360)   # Polaris's literal idle_heartbeats_soft 10, at the engine's 30 s
-SSH_EXIT = (20, 30.0, 660)       # hpc-bridge's own compute branch: Profile.uep_idle_heartbeats 20
+SSH_EXIT = (20, 30.0, 660)       # hpc-bridge 0.1.27's own compute branch
 FACTS: dict[str, dict[str, Any]] = {
     "polaris-loam": _f(0, 2, 0, 1, "00:15:00", 240, None, 2, POLARIS_EXIT),
     # moved: "1:00:00" -> "01:00:00". The default renders unquoted, YAML reads it as 3600 (base 60) as the endpoint
@@ -199,9 +184,6 @@ FACTS: dict[str, dict[str, Any]] = {
     "fake_mep-pool": _f(0, 2, 0, 1, "00:20:00", 180, None, 2),
     "fake_mep-none": _f(0, 1, 0, 1, "00:30:00", 180, None, 2),
     "anvil_shaped": _f(0, 1, 1, 1, "00:15:00", None, None, None),
-    "ssh_slurm": _f(0, 1, 0, 1, "00:30:00", 600, None, 2, SSH_EXIT),
-    "ssh_slurm-pool": _f(0, 3, 0, 1, "00:30:00", 300, 60, 2, SSH_EXIT),
-    "ssh_pbs": _f(0, 1, 0, 1, "00:30:00", 600, None, 2, SSH_EXIT),
     "ssh_slurm_0127": _f(0, 1, 0, 1, "00:30:00", 600, None, 2, SSH_EXIT),
     "ssh_pbs_0127": _f(0, 1, 0, 1, "00:30:00", 600, None, 2, SSH_EXIT),
     "demo_branch-false": _f(0, 1, 0, 4, "01:00:00", 240, None, 4),
@@ -209,11 +191,11 @@ FACTS: dict[str, dict[str, Any]] = {
 }
 UNSENT_IDLE: dict[str, Any] = {
     "polaris": 240, "polaris_shaped": 240, "fake_pbs_mep": 240, "fake_mep": 180, "anvil_shaped": None,
-    "ssh_slurm": 600, "ssh_pbs": 600, "ssh_slurm_0127": 600, "ssh_pbs_0127": 600, "demo_branch": 240,
+    "ssh_slurm_0127": 600, "ssh_pbs_0127": 600, "demo_branch": 240,
 }
 # moved: hpc-bridge's own templates None -> their exit. With no config, `compute | default(true)` takes the compute
 # branch, which sets idle_heartbeats_soft. A notice's words only, and never asked for these: the notices read it for a
-# facility endpoint alone (notices._uep_exit_s; an SSH endpoint's comes from its Profile).
+# facility endpoint alone (notices._uep_exit_s).
 UEP_EXIT_ANY: dict[str, Any] = {name: POLARIS_EXIT if name == "polaris" else SSH_EXIT if name.startswith("ssh")
                                 else None for name in UNSENT}
 _BLOCKS = ["walltime", "nodes_per_block", "init_blocks", "min_blocks", "max_blocks", "max_workers_per_node"]
@@ -231,8 +213,6 @@ RENDERED: dict[str, list[str]] = {
     "fake_mep": ["partition", "account", "walltime", "nodes_per_block", "init_blocks", "max_blocks",
                  "max_workers_per_node", "worker_init"],
     "anvil_shaped": ["partition", "account", "walltime", "scheduler_options"],
-    "ssh_slurm": [*_SSH_027[:8], "max_idletime", "drain_period", *_SSH_027[8:]],
-    "ssh_pbs": [*_SSH_027[:8], "max_idletime", "drain_period", *_SSH_027[8:]],
     "ssh_slurm_0127": _SSH_027,
     "ssh_pbs_0127": _SSH_027,
     "demo_branch": ["queue", "account", "walltime", "init_blocks", "min_blocks", "max_blocks", "max_workers_per_node",

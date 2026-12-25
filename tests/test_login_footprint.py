@@ -443,9 +443,6 @@ class _TeardownCli:
     async def status(self, name):
         return "running"
 
-    async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
-        return []
-
     async def delete(self, name):
         return True
 

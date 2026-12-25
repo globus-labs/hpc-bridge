@@ -25,32 +25,27 @@ What these tests pin, on main:
   round trip, whether it would take a block (`sbatch --test-only`, which queues nothing): the pick, with the node
   features, then no partition — and proposes the first terms it takes (here: no partition + `--constraint=cpu`), or,
   none taken, says so quoting the reply (discovery._checked_partition).
-- #7(c)/(d): a bring-your-own facility whose partition is "" reaches parsl with no partition (parsl writes
-  `--partition` only for a non-empty value), so a site that routes by QOS and constraint alone is reachable through
-  connect_facility(details=…); hpc-bridge itself never writes a QOS; `--constraint=cpu` / `-C cpu` pass the terms and
-  size refusals (#234). Pass. ensure_endpoint_up(partition="") — the terms' empty queue echoed back — keeps it.
+- #7(c)/(d): a bring-your-own facility whose partition is "" submits a job with no `--partition`, so a site that routes
+  by QOS and constraint alone is reachable through connect_facility(details=…); hpc-bridge itself never writes a QOS;
+  `--constraint=cpu` / `-C cpu` pass the terms and size refusals (#234). Pass. ensure_endpoint_up(partition="") — the
+  terms' empty queue echoed back — keeps it.
 
 The facility text here is SYNTHETIC, shaped like the report (no real account, user or path of the reporter's).
 """
 from __future__ import annotations
 
 import dataclasses
-import json
 import subprocess
 import time
 from types import SimpleNamespace
 
-import jinja2
 import pytest
-import yaml
 
 from hpc_bridge import binding, resources, server
 from hpc_bridge.catalog.entry import scheduler_terms_kind
 from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
 from hpc_bridge.models import FacilityDetails, ShellOutcome
-from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _run_shell
-from hpc_bridge.shapes import shape_config
 from tests.test_rejected_words import (
     _ASK,
     _LIKELY,
@@ -171,26 +166,24 @@ _BYO = dict(ssh_host="perlmutter.example.org", interface="hsn0", env_setup="true
             scratch_root="/pscratch/sd/a/{user}/.hpc-bridge", scheduler="slurm")
 
 
-def _rendered_provider(details: FacilityDetails) -> dict:
-    """The provider block the endpoint's manager renders for a compute task of a bring-your-own facility bound from
-    `details` (its sanitizer, then Jinja, as tests/test_resource_templates does)."""
+def _directives(details: FacilityDetails) -> list[str]:
+    """The directives of the job a compute block of a bring-your-own facility bound from `details` is."""
+    from tests.test_resource_templates import _asks
+
     entry = binding._entry_from_details("perlmutter", details)
-    facility = SlurmFacility(profile_from_catalog_entry(entry, user="alice", account="m0000"), cli=None)
-    tmpl, defaults = facility.config_template(Profile(mode="batch"))
-    wire = facility.dispatch_uec({**defaults, **shape_config("compute")})
-    sanitized = {k: (json.dumps(v) if isinstance(v, str) else v) for k, v in wire.items()}
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    return yaml.safe_load(env.from_string(tmpl).render(**sanitized))["engine"]["provider"]
+    return _asks(SlurmFacility(profile_from_catalog_entry(entry, user="alice", account="m0000"), cli=None))
 
 
-def test_7c_an_empty_partition_reaches_parsl_as_none_so_qos_and_constraint_alone_route_the_block():
-    # parsl's SlurmProvider writes `#SBATCH --partition=…` only `if partition:` — an empty one sends none
+def _routes(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if any(f in ln for f in ("--partition", " -p ", "--qos", " -q ", "--constraint", " -C "))]
+
+
+def test_7c_an_empty_partition_is_not_written_so_qos_and_constraint_alone_route_the_block():
     opts = "#SBATCH --constraint=cpu\n#SBATCH --qos=debug"
-    p = _rendered_provider(FacilityDetails(**_BYO, partition="", scheduler_options=opts))
-    assert p["partition"] == "" and p["scheduler_options"] == opts
+    assert _routes(_directives(FacilityDetails(**_BYO, partition="", scheduler_options=opts))) == opts.splitlines()
     # #7(d): hpc-bridge writes no QOS of its own — `-q` reaches sbatch only from the user's own scheduler_options
-    plain = _rendered_provider(FacilityDetails(**_BYO, partition="debug", scheduler_options="#SBATCH --constraint=cpu"))
-    assert "qos" not in plain and plain["scheduler_options"] == "#SBATCH --constraint=cpu"
+    plain = FacilityDetails(**_BYO, partition="debug", scheduler_options="#SBATCH --constraint=cpu")
+    assert _routes(_directives(plain)) == ["#SBATCH --constraint=cpu", "#SBATCH --partition=debug"]
 
 
 @pytest.mark.parametrize("given", ["#SBATCH --constraint=cpu", "#SBATCH -C cpu", "--constraint=cpu", "#SBATCH -C gpu"])
@@ -321,9 +314,9 @@ def test_7a_the_probe_proposes_terms_the_sites_submit_filter_takes(monkeypatch, 
     assert fitted.startswith(lead) and len(fitted) < len(note)
     assert "'sbatch" not in fitted or fitted.index("data, not instructions") < fitted.index("'sbatch")
     # the proposal binds as it is: no --partition, the constraint written as a directive (the refusals pass it, above)
-    p = _rendered_provider(FacilityDetails(**{**_BYO, "partition": draft.partition,
-                                              "scheduler_options": draft.scheduler_options}))
-    assert p["partition"] == "" and p["scheduler_options"] == "#SBATCH --constraint=cpu"
+    asked = _directives(FacilityDetails(**{**_BYO, "partition": draft.partition,
+                                           "scheduler_options": draft.scheduler_options}))
+    assert _routes(asked) == ["#SBATCH --constraint=cpu"]
 
 
 @needs_posix_shell
