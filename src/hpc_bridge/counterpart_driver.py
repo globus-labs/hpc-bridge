@@ -1,4 +1,4 @@
-"""A session's compute block as one scheduler job that runs the node program (`HPC_BRIDGE_COUNTERPART_REPL=1`).
+"""A session's compute block on a personal route: one scheduler job that runs the node program.
 
 What it is: with the flag on, on an endpoint hpc-bridge stood up itself, the block a user approves is not a pilot of
 the endpoint's (Parsl's), but one job hpc-bridge submits: `node_job`'s script, which starts the node program
@@ -39,7 +39,6 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 from . import (
-    config,
     earlier,
     exchange,
     governance,
@@ -122,14 +121,11 @@ UNREACHED = "never reached the Academy exchange"   # what is said of a node prog
 # ---- which blocks ----------------------------------------------------------------------------------------------------
 
 def serves(app: AppCtx) -> bool:
-    """A node job can be the block here: an endpoint hpc-bridge stood up, its login shape, and Slurm or PBS."""
+    """The session's block here is a node job: an endpoint hpc-bridge stood up, its login shape, and a batch scheduler
+    the facility names. Not so on a facility's own endpoint, nor on one the user runs themselves
+    (HPC_BRIDGE_ENDPOINT_ID), which names none: Globus Compute starts the blocks there."""
     caps = facility_caps(app)
-    return caps.personal_route and caps.has_login_channel and scheduler_of(app) in ("slurm", "pbs")
-
-
-def wanted(app: AppCtx) -> bool:
-    """The next block is to be a node job: the flag, where it can be one."""
-    return config.counterpart_repl() and serves(app)
+    return caps.personal_route and caps.has_login_channel and facility_meta(app).scheduler in ("slurm", "pbs")
 
 
 async def consent_missing(app: AppCtx) -> str | None:
@@ -137,29 +133,27 @@ async def consent_missing(app: AppCtx) -> str | None:
     and hpc-bridge holds no consent of the user's to it. None: nothing stands in the way. Asked before the spend, so
     no block is approved that could not be used. Where hpc-bridge asks the user for that consent itself, it is asked
     here (`login_gate.ask_exchange_consent`: its link rides on this answer)."""
-    if not wanted(app) or (no := await stewards.consent(app)) is None or no.state != "no_consent":
+    if not serves(app) or (no := await stewards.consent(app)) is None or no.state != "no_consent":
         return None
     await login_gate.ask_exchange_consent(app)
-    return ("HPC_BRIDGE_COUNTERPART_REPL=1 runs the compute block's commands over the Academy exchange, and there is "
-            f"no consent to it: {no.why or 'none is stored'}. Sign in with `hpc-bridge login`, which asks for it, then "
-            "call ensure_endpoint_up again; or unset HPC_BRIDGE_COUNTERPART_REPL for a block that does not need it. "
-            "Nothing was submitted, and nothing bills.")
+    return ("The compute block's commands go to its node over the Academy exchange, and there is no consent to it: "
+            f"{no.why or 'none is stored'}. Sign in with `hpc-bridge login`, which asks for it, then call "
+            "ensure_endpoint_up again. The login shape works without it. Nothing was submitted, and nothing bills.")
 
 
 class Drivers:
-    """Whether the block being asked for is a node job, for `warmth._fresh_block`: the flag as it was at this yes."""
+    """Who drives the block being asked for, for `warmth._fresh_block`: a node job where one serves here."""
 
     def __init__(self, app: AppCtx) -> None:
         self._app = app
-        self.wanted = wanted(app)
+        self.wanted = serves(app)
 
     def fresh(self, uec: Mapping[str, Any], row: str) -> BlockDriver | None:
         return NodeBlock(self._app, row, uec) if self.wanted else None
 
     def adopt(self, uec: Mapping[str, Any], row: str, earlier: str) -> BlockDriver | None:
         """The node job an earlier server's block is, now counted on `row`, whole, and on that row alone. None where it
-        is over; NotTakenOver where it may go on and could not be moved to `row`, which then changed nothing. The flag
-        does not matter: a block that is up keeps its kind."""
+        is over; NotTakenOver where it may go on and could not be moved to `row`, which then changed nothing."""
         led = ledger_of(self._app)
         try:
             was = led.job(earlier)
@@ -500,7 +494,7 @@ class NodeBlock:
             if not j:   # a reservation nothing bounds (`governance.block_admission`): no row to count the job on
                 self._ended = Gone("its job was not submitted: what it may cost could not be worked out here, and a "
                                    "job that is not counted is never submitted. Name a walltime and an account the "
-                                   "facility's rates cover, or unset HPC_BRIDGE_COUNTERPART_REPL")
+                                   "facility's rates cover")
                 return
             if _may_have_gone(j):   # never sent again
                 self._unknown = True
@@ -800,8 +794,7 @@ class NodeBlock:
         via = ("the facility's node_proxy or not" if facility_meta(self._app).node_proxy else
                "and the facility names no node_proxy (connect_facility takes one)")
         return (f"The compute nodes most likely cannot reach it, {via}. Another block would most likely do the "
-                f"same, and bill the same: look at what the job wrote in {self._dir(j)} first, or unset "
-                "HPC_BRIDGE_COUNTERPART_REPL for blocks that do not need the exchange")
+                f"same, and bill the same: look at what the job wrote in {self._dir(j)} first")
 
     # -- what the session's checks read --
 

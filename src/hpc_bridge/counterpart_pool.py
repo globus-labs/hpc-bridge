@@ -1276,8 +1276,7 @@ def _stopped_words(failed: Sequence[str]) -> str:
 
 def _consent_words() -> str:
     return ("this pool's blocks take their work over the Academy exchange, and hpc-bridge holds no consent of the "
-            f"user's to it: {SIGN_IN}, then open the campaign again — or unset HPC_BRIDGE_COUNTERPART_POOL for a pool "
-            "that needs none")
+            f"user's to it: {SIGN_IN}, then open the campaign again")
 
 
 def _block(app: AppCtx, uec: Mapping[str, Any]) -> tuple[resources.Size, resources.PartitionShape | None]:

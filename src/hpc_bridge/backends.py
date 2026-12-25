@@ -2,7 +2,7 @@
 the queue and the stop know none."""
 from __future__ import annotations
 
-from . import config, counterpart_block, counterpart_driver, ledger_session, session_block
+from . import counterpart_block, counterpart_driver, ledger_session, session_block
 from .block_terms import EnsureUp
 from .context import AppCtx, ShapeRuntime, facility_caps
 from .counterpart_block import CounterpartSessionBlock, Handover
@@ -43,12 +43,8 @@ def kind_of(backend: RowBackend) -> str:
 
 
 def for_opening(app: AppCtx) -> PoolBackend:
-    """The pool a campaign opened now would run on: the bound endpoint's kind, and on one of the user's own what
-    HPC_BRIDGE_COUNTERPART_POOL says."""
-    caps = facility_caps(app)
-    if caps.facility_endpoint:
-        return MepPool()
-    return CounterpartPoolBackend() if config.counterpart_pool() and caps.has_login_channel else ParslPool()
+    """The pool a campaign opened now would run on, by the bound endpoint's kind."""
+    return MepPool() if facility_caps(app).facility_endpoint else CounterpartPoolBackend()
 
 
 def for_campaign(app: AppCtx, rec: Record) -> PoolBackend:
