@@ -2945,7 +2945,7 @@ async def test_a_row_that_finds_no_free_cpu_goes_back_and_runs_later(pbs, tmp_pa
     first, go = await _held(pbs, tmp_path, 1, up=False, cores=wide)
     (tmp_path / "second").mkdir()
     led = ledger_of(pbs.app)
-    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}))   # a row this ledger knows nothing of
+    monkeypatch.setattr(led, "_on_block_use", lambda *a, **kw: ({}, {}, {}, None))   # a row this ledger knows nothing of
     second = await _batch(pbs, f"echo ran >> {tmp_path}/second/mark", 1, cores=1, concurrency=1)
     await _until(pbs, second.batch_id, lambda _got: int(led.task(second.batch_id, 0)["attempt"]) >= 3)
     assert not (tmp_path / "second" / "mark").exists()
@@ -3342,6 +3342,76 @@ async def test_a_batch_that_outlasts_its_block_goes_on_the_next_with_one_yes(kin
     w.exchange.start(w, hosts=HOSTS[:1], native=live["native_id"])
     got = await _until(w, bid)
     assert (got.counts.done, _began(tmp_path), _jobs(w)) == (3, ["0", "1", "2"], 2), got
+
+
+async def _next_promised(w, tmp_path) -> tuple[str, str]:
+    """A batch with a row still out on a block that has too little left for another, and the user's yes for the next
+    block given: its id, and the job of the block in front."""
+    got, _go = await _held(w, tmp_path, 2, more=1, own=True)
+    bid, native = got.batch_id, _row(w)["native_id"]
+    _aged(w, native, HOUR - 40)
+    await governance.tick(w.app)
+    (tmp_path / "go.0").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 1)
+    assert (got.phase, got.counts.backlog, _jobs(w)) == ("needs_confirmation", 1, 1), got
+    await _batch(w, batch_id=bid, confirm_spend=True)
+    assert w.app.batches[bid].next_block and _jobs(w) == 1
+    return bid, native
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("said", ["a drain", "a refused stop"])
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_the_yes_for_the_next_block_is_withdrawn(kind, tmp_path, said):
+    """The user has asked for less since: once the row that is out comes home, no block is submitted for the rest."""
+    w = _shares(kind, tmp_path)
+    bid, native = await _next_promised(w, tmp_path)
+    if said == "a drain":
+        assert (await core._cancel(w.app, bid, "drain")).status == "draining"
+    else:
+        st = await stopping._stop_endpoint(w.app)
+        assert st.status == "up" and bid in (st.notice or ""), st      # the row that is out holds the block
+    assert not w.app.batches[bid].next_block
+    (tmp_path / "go.1").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 2)
+    for _ in range(5):
+        await work_queue.tick(w.app, bid)
+    assert (_jobs(w), _began(tmp_path), w.app.shapes["compute"].block.driver.native) == (1, ["0", "1"], native), got
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_only_the_loop_submits_the_next_block(kind, tmp_path):
+    """A `status` call has a time to answer in, and a submission may take minutes."""
+    w = _shares(kind, tmp_path)
+    bid, _native = await _next_promised(w, tmp_path)
+    (tmp_path / "go.1").touch()
+    await _row_over(w, bid, 1)
+    for _ in range(100):
+        if (got := await core._status(w.app, bid, detail="page")).counts.done == 2:
+            break
+        await asyncio.sleep(0.02)
+    await core._status(w.app, bid, detail="page")
+    assert (got.counts.done, _jobs(w), w.app.batches[bid].next_block) == (2, 1, True), got
+    await work_queue.tick(w.app, bid)
+    assert _jobs(w) == 2
+
+
+@pytest.mark.slow
+@rowed
+@pytest.mark.parametrize("kind", ["pbs", "slurm"])
+async def test_a_next_block_over_the_ceiling_pauses_the_batch_naming_it(kind, tmp_path, monkeypatch):
+    """The user said yes, and what the first block holds leaves no room for a second under HPC_BRIDGE_ENVELOPE_MAX."""
+    w = _shares(kind, tmp_path)
+    bid, _native = await _next_promised(w, tmp_path)
+    held = (await bring_up._ensure_endpoint_up(w.app)).envelope
+    monkeypatch.setenv("HPC_BRIDGE_ENVELOPE_MAX", f"{held.spent + held.committed} {held.unit}")
+    (tmp_path / "go.1").touch()
+    got = await _until(w, bid, lambda got: got.counts.done == 2 and got.phase == "needs_confirmation")
+    assert "HPC_BRIDGE_ENVELOPE_MAX" in str(got) and _jobs(w) == 1, got
+    assert ledger_of(w.app).batch(bid)["state"] == "needs_confirmation"
 
 
 @pytest.mark.slow
@@ -3960,7 +4030,7 @@ async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node
     group. The service is asked for the group, and only its answer says that every task was accounted for."""
     asked, theirs = [], pool_backend.Recovered(
         strays=[("task-1", pool_backend.Answer())] if read == "whole" else [], pending=read == "one still runs",
-        complete=read == "whole", read_all=read != "not read")
+        complete=read == "whole")
 
     async def service(app, q, known, groups, recorded):
         asked.append((dict(known), list(groups)))
@@ -3972,8 +4042,8 @@ async def test_a_row_with_no_id_is_looked_for_in_the_task_groups_beside_the_node
     both = counterpart_block.Handover(now=node, before=types.SimpleNamespace(recover=service))
     got = await both.recover(pbs.app, pool_backend.Queue("batch-1", both), {"job-1:0.0": "0.0"}, ["group-1"], frozenset)
     assert asked == [({}, ["group-1"])], asked
-    assert (list(got.answers), got.strays, got.pending, got.complete, got.read_all) == (
-        ["0.0"], theirs.strays, theirs.pending, theirs.complete, False), got
+    assert (list(got.answers), got.strays, got.pending, got.complete) == (
+        ["0.0"], theirs.strays, theirs.pending, theirs.complete), got
 
 
 @pytest.mark.slow
@@ -3996,6 +4066,26 @@ async def test_a_row_presumed_lost_is_settled_by_its_block_s_end(w, tmp_path, mo
     _block_over(w)
     got = await _until(w2, bid, lambda got: not got.counts.presumed_lost)
     assert _states(got) == ["done", "backlog", "backlog"] and got.phase == "needs_confirmation", got
+
+
+@pytest.mark.slow
+@rowed
+async def test_rows_presumed_lost_keep_the_loop_for_a_day_at_most(w, tmp_path, monkeypatch):
+    """The scheduler tells the end of the job they ran on, so the loop of a batch that admits nothing more goes on for
+    them. It may never say: PRESUMED_WATCH_S past their walltime the loop ends."""
+    got, _ = await _held(w, tmp_path, 2, more=1)
+    bid = got.batch_id
+    await w.app.reconciler.close()
+    w.exchange.dead.update(w.exchange.nodes)
+    w2 = _later(w)
+    monkeypatch.setattr(work_queue, "presumed_lost", functools.partial(work_queue.presumed_lost, grace_s=-HOUR))
+    await _until(w2, bid, lambda got: got.counts.presumed_lost == 2)
+    await core._cancel(w2.app, bid, "drain")
+    led = ledger_of(w2.app)
+    assert led.batch(bid)["state"] != "admitting" and work_queue._rest_s(w2.app, bid) is not None
+    now = time.time()
+    monkeypatch.setattr(work_queue, "_now", lambda: now + work_queue.PRESUMED_WATCH_S + 60)
+    assert work_queue._rest_s(w2.app, bid) is None
 
 
 @pytest.mark.slow

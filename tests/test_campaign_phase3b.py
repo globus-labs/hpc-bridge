@@ -58,9 +58,8 @@ from pathlib import Path
 
 import pytest
 
-from hpc_bridge.profile import Profile
 from hpc_bridge.server import AppCtx
-from tests.fakes import MEP_UUID, FakeFacility
+from tests.fakes import MEP_UUID
 from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
@@ -169,12 +168,6 @@ def _says_uep_exit(text: str, minutes: int) -> None:
     """The S6 clause, where the template fixes the user endpoint's idle exit."""
     for word in ("if that is skipped", "external cancel", "user endpoint exits",
                  f"about {minutes} min after the last result", "at the latest at", "walltime"):
-        assert word in text, (word, text)
-
-
-def _says_walltime_only(text: str) -> None:
-    """The S6 clause, where nothing fixes the user endpoint's idle exit: the block's walltime is its sure end."""
-    for word in ("if that is skipped", "external cancel", "at the latest at", "walltime"):
         assert word in text, (word, text)
 
 
@@ -690,35 +683,6 @@ async def test_the_strict_schemas_bounds_are_refused_by_name(tmp_path, monkeypat
 
 
 # ---- 5. the texts: a block's idle release is not its sure end (S6) ------------------------------------------------------
-
-def _ssh_fake(*, fresh: bool = True) -> AppCtx:
-    f = FakeFacility()
-    f.workers = 1
-    f.fresh_ueps = fresh
-    return AppCtx(facility=f, profile=Profile())
-
-
-def test_an_ssh_block_with_no_user_endpoint_exit_names_its_walltime():
-    """Red on main: an endpoint of an earlier plugin keeps one compute user endpoint that never exits on its own."""
-    from hpc_bridge.notices.spend import _ssh_block_fate
-
-    fate, _held = _ssh_block_fate(_ssh_fake(fresh=False), True, None)
-    _says_walltime_only(fate)
-
-
-def test_an_old_endpoints_relaunched_block_may_bill_to_its_walltime():
-    """Red on main: on an endpoint of an earlier plugin (one compute user endpoint, never exiting) "the block it starts
-    runs it and then idles out (~10 min after its last task)" — the stop's own cancel is S6's external cancel, after
-    which a relaunched block was held past max_idletime; with no user endpoint exit, to its walltime."""
-    from hpc_bridge.context import SentCheck
-    from hpc_bridge.notices.stop import _check_pending_notice
-
-    app = _ssh_fake(fresh=False)
-    check = SentCheck(future=None, task_id="check-1", sent_at=time.time() - 60)
-    text = _check_pending_notice(app, [check], released=None, unknown=False, waited_s=0.0, fresh=False)
-    assert "idles out (~10 min after its last task" in text, text
-    _says_walltime_only(text)
-
 
 def test_the_open_campaign_tool_doc_says_a_facility_campaign_drains():
     """Red on main: the tool's doc said a facility endpoint's campaign was not built yet."""

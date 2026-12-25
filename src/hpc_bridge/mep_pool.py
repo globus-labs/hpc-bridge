@@ -299,7 +299,7 @@ async def _place_steward(app: AppCtx, plan: PoolPlan, token: int, cid: str,
     if prep is None or not prep.placement.mailbox:
         return fitted.wire, prep
     key = stewards.key_of(prep.placement.mailbox, cid)
-    text = stewards.snippet(prep.placement.mailbox, cid, plan.spec.walltime_s, wait=True)
+    text = stewards.snippet(prep.placement.mailbox, cid, plan.spec.walltime_s)
     try:
         keyed = await asyncio.to_thread(fit_facility_pool, app, plan.spec, pool_token=token, min_charge_h=plan.min_h,
                                         steward=key)
