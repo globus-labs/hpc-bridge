@@ -3,7 +3,7 @@ facility's multi-user endpoint, where hpc-bridge has no login shape, for the ses
 
 What is pinned (the user's decisions of 2026-12-14):
 - the facility form of the worker_init snippet: the templates' rules, a waiter that starts the steward only once the
-  install landed (exec'd: a direct child of the batch shell), `--cred-wait-s`; under bash; the SSH form unchanged;
+  install landed (exec'd: a direct child of the batch shell), `--cred-wait-s`; under bash;
 - through MEPFacility.dispatch_uec for the real templates' shapes — Anvil (strict schema, worker_init allowed, its own
   env_setup), Delta (its own env_setup), Polaris/Crux (no worker_init of ours; the template appends its PATH line) —
   the steward ADDS a line and changes nothing else; a template that would drop its own init, or a strict schema that
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import dataclasses
 import hashlib
 import json
 import os
@@ -44,14 +45,17 @@ from hpc_bridge import (
     counterpart,
     earlier,
     ledger_session,
+    live_work,
     login,
     mep_pool,
     node_install,
     stewards,
+    stopping,
     warmth,
     work_queue,
 )
 from hpc_bridge.config import _parse_hhmmss
+from hpc_bridge.context import LeftBlock
 from hpc_bridge.facility.mep import MEPFacility
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
@@ -93,31 +97,21 @@ def no_login(monkeypatch):
 
 # ---- the facility snippet --------------------------------------------------------------------------------------------
 
-def test_the_ssh_snippet_is_byte_for_byte_what_step_4_wrote():
-    """The facility form is a new text beside it: the SSH form (step 4) is unchanged, to the byte."""
-    assert stewards.snippet(MAILBOX, "blk-7", 3600) == (
-        "__hpcb_nh=$HOME/.hpc-bridge/counterpart; __hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID; mkdir -p "
-        "$__hpcb_sd; rm -f $__hpcb_sd/steward.up; __hpcb_t=; __hpcb_w() if [ x$__hpcb_t = x1 ]; then if [ -e "
-        "$__hpcb_sd/steward.up ]; then __hpcb_e=$(( $(date +%s) + 15 )); while kill -0 $(jobs -p) 2>/dev/null && "
-        "[ $(date +%s) -lt $__hpcb_e ]; do sleep 0.2; done; fi; trap - TERM; kill -s TERM $$; fi; trap __hpcb_w EXIT; "
-        "trap __hpcb_t=1 TERM; $__hpcb_nh/node-python $__hpcb_nh/counterpart.py --role steward --mailbox "
-        f"{MAILBOX} --record blk-7 --walltime-s 3600 --dir $__hpcb_sd </dev/null >>$__hpcb_sd/steward.log 2>&1 & :")
-
-
 def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_blocks_lay_down():
-    s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
+    s = stewards.snippet(MAILBOX, LABEL, 300)
     assert snippet_problems(s) == [] and "\n" not in s and s.endswith(" & :")
     for part in (f"--mailbox {MAILBOX}", f"--record {LABEL}", "--walltime-s 300", "--cred-wait-s 300",
-                 "--dir $__hpcb_sd", "while [ ! -e $__hpcb_sd/laid ]", "exec $__hpcb_nh/node-python "):
+                 "--dir $__hpcb_sd", "--role steward", "__hpcb_nh=$HOME/.hpc-bridge/counterpart;",
+                 "__hpcb_sd=$__hpcb_nh/jobs/$SLURM_JOB_ID$PBS_JOBID;", "while [ ! -e $__hpcb_sd/laid ]",
+                 "exec $__hpcb_nh/node-python $__hpcb_nh/counterpart.py "):
         assert part in s                                # it waits for ITS OWN block's lay-down
+    assert "--payload" not in s and "--t0" not in s     # a block has no payload of its own
     assert "rm -f $__hpcb_sd/laid" not in s             # a requeued run keeps its earlier run's (review round 3)
     for never in ("token", "credential", "Bearer", "proxy", "export "):
         assert never not in s                           # ids and paths only: never a value
-    pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, wait=True)   # a pool block: no task of its own
+    pool = stewards.snippet(MAILBOX, "camp-0123456789ab", 300)   # a pool block: no task of its own
     assert "while [ ! -e $__hpcb_nh/laid ] || [ ! -x $__hpcb_nh/node-python ]; do" in pool
     assert "rm -f" not in pool.split("__hpcb_s()")[0].split("steward.up;")[1] and snippet_problems(pool) == []
-    ssh = stewards.snippet(MAILBOX, LABEL, 300)
-    assert s.startswith(ssh[:ssh.index("$__hpcb_nh/node-python")])   # the same traps and directory as step 4's
     assert f"blk-{uuid.UUID(MAILBOX).hex[:12]}" == LABEL
     if BASH is not None:
         for own in ("export PATH=$HOME/x:$PATH", ""):
@@ -128,10 +122,10 @@ def test_the_facility_snippet_passes_the_templates_rules_and_waits_for_its_own_b
 def test_the_facility_snippet_names_no_version_so_a_build_changes_no_config(monkeypatch):
     """Review round 2, fix B: the config SENT is the user endpoint a facility routes to — so the snippet carries no
     build's mark (round 1's `cp.<sha12>` changed it with every counterpart.py)."""
-    s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
+    s = stewards.snippet(MAILBOX, LABEL, 300)
     sha = hashlib.sha256(node_install.shipped()).hexdigest()
     monkeypatch.setattr(node_install, "shipped", lambda: b"# another build of counterpart.py\n")
-    assert stewards.snippet(MAILBOX, LABEL, 300, wait=True) == s              # another build: the same text
+    assert stewards.snippet(MAILBOX, LABEL, 300) == s              # another build: the same text
     assert sha[:12] not in s and "cp." not in s
     assert stewards.shipped_sha() == hashlib.sha256(b"# another build of counterpart.py\n").hexdigest()
 
@@ -161,7 +155,7 @@ def test_the_facility_snippet_waits_for_its_own_blocks_lay_down_then_starts_the_
     (nh / "credential.exp").write_text(f"{time.time() + 86400!r}\n")             # an older credential, still good
     (nh / "jobs" / "4241").mkdir(parents=True)
     (nh / "jobs" / "4241" / "laid").touch()                                       # another job's lay-down
-    s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
+    s = stewards.snippet(MAILBOX, LABEL, 300)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; echo payload > {tmp_path}/payload; sleep 60"], env=env,
                              start_new_session=True)
@@ -195,7 +189,7 @@ def test_a_requeued_session_block_starts_its_steward_on_its_earlier_runs_lay_dow
     node_home.program(nh / node_install.NODE_PYTHON, _RAN_STUB)
     (nh / "jobs" / "4242").mkdir(parents=True)
     (nh / "jobs" / "4242" / "laid").touch()             # the earlier run's lay-down marked this job
-    s = stewards.snippet(MAILBOX, LABEL, 300, wait=True)
+    s = stewards.snippet(MAILBOX, LABEL, 300)
     env = {"HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"], "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; sleep 60"], env=env, start_new_session=True)
     ran = nh / "jobs" / "4242" / "ran"
@@ -224,7 +218,7 @@ def test_a_pool_block_waits_for_a_node_program_its_launch_line_can_run_not_an_ol
     looks = tmp_path / "looks"
     looks.write_text("")
     node_home.program(tmp_path / "bin" / "sleep", f'#!/bin/sh\necho >> "{looks}"\nexec /bin/sleep 0.05\n')
-    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 300, wait=True)
+    s = stewards.snippet(MAILBOX, "camp-0123456789ab", 300)
     env = {"HOME": str(tmp_path / "home"), "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "SLURM_JOB_ID": "4242"}
     shell = subprocess.Popen([BASH, "-c", f"{s}; /bin/sleep 60"], env=env, start_new_session=True)
     ran = nh / "jobs" / "4242" / "ran"
@@ -313,7 +307,7 @@ def test_the_facility_snippet_renders_through_the_real_templates_before_their_ow
     uec = _compute(app)
     key = stewards.key_of(MAILBOX, LABEL)
     bare, keyed = fac.dispatch_uec(dict(uec)), fac.dispatch_uec({**uec, stewards.KEY: key})
-    text = stewards.snippet(MAILBOX, LABEL, _parse_hhmmss(uec["walltime"]), wait=True)
+    text = stewards.snippet(MAILBOX, LABEL, _parse_hhmmss(uec["walltime"]))
     assert stewards.KEY not in keyed and stewards.KEY not in bare
     assert {k: v for k, v in keyed.items() if k != "worker_init"} == {k: v for k, v in bare.items()
                                                                        if k != "worker_init"}
@@ -454,7 +448,15 @@ async def _out(app: AppCtx) -> None:
 
 async def test_a_facility_blocks_steward_rides_its_config_and_its_record_is_its_config(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
+    locked, made = [], hub.new_mailbox
+
+    def new_mailbox(kind="swarm"):
+        locked.append(app.lock.locked())
+        return made(kind)
+
+    hub.new_mailbox = new_mailbox
     await _yes(app)
+    assert locked == [False]                                                  # the exchange is never asked under it
     uec, box = _uec(app), _box(app)
     assert box["mailbox"] and box["why_none"] is None and hub.box_kinds[box["mailbox"]] == "block"
     assert uec[stewards.KEY] == {"mailbox": box["mailbox"], "record": stewards.facility_label(box["mailbox"])}
@@ -490,6 +492,33 @@ async def test_a_template_that_cannot_carry_it_gets_not_rendered_and_the_flag_of
     await _yes(app)
     assert stewards.KEY not in _uec(app) and _box(app)["why_none"] == "not_rendered"
     assert hub.box_kinds == {}                                                # no mailbox made for it
+
+
+async def test_no_steward_is_first_class_the_config_is_the_flag_off_one(monkeypatch, hub, no_login):
+    app = await _mep(monkeypatch, hub, on=True)
+    stewards.local(app).token = None                                          # the optional consent was not given
+    await _yes(app)
+    uec = _uec(app)
+    assert _box(app)["why_none"] == "no_exchange_consent" and hub.box_kinds == {}
+    assert stewards.KEY not in uec and _sent(app) == MEPFacility._wire(app.facility, dict(uec), cover=True)
+    assert app.lay.functions == []                                            # A3: no task more
+
+
+async def test_a_yes_the_account_floor_stops_places_nothing(monkeypatch, hub, no_login):
+    app = await _mep(monkeypatch, hub, on=True)
+    app.facility.account_required = True
+    st = await _ensure_endpoint_up(app, shape="compute", confirm_spend=True)   # no account named or set
+    assert st.status == "needs_account"
+    assert hub.box_kinds == {} and hub.ended == []                            # read off the lock first: nothing placed
+    assert Ledger.open()._con.execute("select count(*) from steward_box").fetchone()[0] == 0
+
+
+async def test_a_yes_on_a_confirmed_block_prepares_nothing(monkeypatch, hub, no_login):
+    app = await _mep(monkeypatch, hub, on=True)
+    await _yes(app)
+    before = dict(hub.box_kinds)
+    await _yes(app)
+    assert hub.box_kinds == before and hub.ended == []
 
 
 # ---- the key: one per session and terms -------------------------------------------------------------------------------
@@ -572,6 +601,20 @@ async def test_a_restarted_server_of_another_build_takes_its_sessions_key_back(m
     assert len(Ledger.open().open_blocks(eid)) == 1
 
 
+async def test_a_record_whose_key_cannot_be_read_is_asked_about_never_reused(monkeypatch, hub, no_login):
+    s1 = await _mep(monkeypatch, hub, on=True)
+    await _yes(s1)
+
+    def unreadable(led, eid, request):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(stewards, "recorded_key", unreadable)
+    s2 = await _mep(monkeypatch, hub, on=True, dead=True)
+    st = await _ensure_endpoint_up(s2, shape="compute", account=ACCOUNT, confirm_spend=True)
+    assert st.status == "needs_confirmation" and "second block beside it" in st.notice   # asked, nothing started
+    assert s2.built == []
+
+
 async def test_a_record_whose_mailbox_is_closed_is_never_reused_under_that_key(monkeypatch, hub, no_login):
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
@@ -606,6 +649,8 @@ async def test_two_gone_servers_blocks_on_the_same_terms_the_yes_names_the_one_i
     asked = await _ensure_endpoint_up(s3, shape="compute", account=ACCOUNT, confirm_spend=True)
     assert asked.status == "needs_confirmation" and "scheduler job 51" in asked.notice   # never a second block unasked
     assert s3.built == []                                                     # nothing sent on that yes
+    made = [b for b, kind in hub.box_kinds.items() if kind == "block"]
+    assert len(made) == 3 and hub.ended == made[2:]                           # placed, unused: its mailbox terminated
     await _yes(s3)                                                            # named now: the yes goes on
     assert _uec(s3)[stewards.KEY] == k2                                       # the newest gone server's key: its block
 
@@ -677,8 +722,6 @@ async def test_a_pinned_session_before_its_first_bring_up_reaches_the_gone_serve
 async def test_a_left_block_of_another_key_on_the_same_partition_is_not_taken_for_gone(monkeypatch, hub, no_login):
     """Review round 1, fix 1: warmth._take_left is key-aware — on a facility endpoint another steward key is another
     user endpoint, so a block it left is not "gone" because this one started on the same partition and account."""
-    import dataclasses
-
     app = await _mep(monkeypatch, hub, on=True)
     await _yes(app)
     await _landed(app)
@@ -1060,6 +1103,31 @@ async def test_a_refused_end_changes_nothing_in_the_answer(monkeypatch, hub, no_
     assert st.notice.startswith("NO CANCEL WAS ISSUED") and YOURSELF in st.notice
 
 
+def test_a_facility_block_is_drained_only_when_nothing_of_ours_can_still_be_queued(monkeypatch):
+    app = AppCtx(facility=MEPFacility.from_entry(_seed("polaris"), account=ACCOUNT), profile=Profile())
+    monkeypatch.setattr(live_work, "unknown_note", lambda a: None)
+    block = LeftBlock(endpoint_id="e1", job="41", until=None, left_at=0.0, how="stop")
+
+    def drained(current=block, lost: str = "") -> bool:
+        return stopping._facility_drained(app, "e1", current, lost)
+
+    assert drained()
+    assert not drained(None) and not drained(lost="a task presumed lost")
+    for more in ({"kind": "check"}, {"check_queued": True}, {"held": "its submit got no answer"}):
+        assert not drained(dataclasses.replace(block, **more)), more
+        app.left_blocks = [dataclasses.replace(block, job="40", **more)]      # a block left earlier, the same words
+        assert not drained(), more
+        app.left_blocks = [dataclasses.replace(app.left_blocks[0], endpoint_id="e2")]
+        assert drained(), more                                                # another endpoint's: not this one's queue
+    app.left_blocks = []
+    stewards.local(app).sent["e1/41"] = queued = concurrent.futures.Future()
+    assert not drained()                                                      # its lay-down is still out
+    queued.set_result({})
+    assert drained()
+    monkeypatch.setattr(live_work, "unknown_note", lambda a: "a batch submit of unknown fate")
+    assert not drained()
+
+
 # ---- a facility pool: its stewards are its stop ------------------------------------------------------------------------
 
 def _facility_campaign(app: AppCtx, *, abort_at: float = 0.0, state: str = "open", blocks_seen=("501",)) -> dict:
@@ -1176,7 +1244,7 @@ async def test_a_facility_pools_wire_carries_its_steward_only_as_an_added_line(m
     bare = mep_pool.fit_facility_pool(app, spec, pool_token=7)
     key = stewards.key_of(MAILBOX, "camp-0123456789ab")
     keyed = mep_pool.fit_facility_pool(app, spec, pool_token=7, steward=key)
-    text = stewards.snippet(MAILBOX, "camp-0123456789ab", spec.walltime_s, wait=True)
+    text = stewards.snippet(MAILBOX, "camp-0123456789ab", spec.walltime_s)
     assert keyed.wire["worker_init"].startswith(text)
     assert {k: v for k, v in keyed.wire.items() if k != "worker_init"} == {k: v for k, v in bare.wire.items()
                                                                             if k != "worker_init"}

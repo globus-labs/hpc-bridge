@@ -777,12 +777,16 @@ def must_ask(app: AppCtx, rt: ShapeRuntime) -> bool:
 def spend_lead(app: AppCtx, rt: ShapeRuntime, *, yes: bool = False) -> str:
     """What a spend question (needs_confirmation) says first about earlier blocks still billing here, marking them
     named. `yes`: the call carried confirm_spend=True, and a block it did not know of made it ask."""
-    blocks = _billing(app)
-    if not blocks:
+    if not _billing(app):
         return unread_note(app)
-    view = _view(app)
-    asked = yes and must_ask(app, rt)
-    note = _note(app, blocks, rt.user_endpoint_config, unread=view.unread if view is not None else None, ask=asked)
+    return name_blocks(app, rt.user_endpoint_config, ask=yes and must_ask(app, rt))
+
+
+def name_blocks(app: AppCtx, uec: dict, *, ask: bool = False) -> str:
+    """The earlier blocks still billing here and what a yes on `uec` does about each, for a question that names them
+    ("" where there are none); they count as named from now on."""
+    blocks, view = _billing(app), _view(app)
+    note = _note(app, blocks, uec, unread=view.unread if view is not None else None, ask=ask)
     for b in blocks:
         app.earlier_told.update((b.endpoint_id, k) for k in _keys(b))
     return note
