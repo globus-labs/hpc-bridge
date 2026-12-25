@@ -1,7 +1,7 @@
 # pool_terms.py
 
 > [!abstract] Role
-> What the kinds of campaign pool bill and say: the worst case, the drain period, the window, the pool tokens and the shared words. [[parsl_pool]], [[counterpart_pool]] and [[mep_pool]] never import each other, so what they share is here.
+> What the kinds of campaign pool bill and say: the worst case, the drain period, the window, the pool tokens and the shared words. [[counterpart_pool]] and [[mep_pool]] never import each other, so what they share is here.
 
 ## What it does
 
@@ -23,4 +23,4 @@
 - Price a job, a compute block or a swarm: the rate rule is [[resources]] `rate_of`, the cost line [[terms]] `cost_line`.
 
 ## See also
-[[work_queue]] · [[parsl_pool]] · [[mep_pool]] · [[pool_backend]] · [[pool_tasks]] · [[resources]] · [[terms]] · [[governance]] · [[Cost control]]
+[[work_queue]] · [[mep_pool]] · [[pool_backend]] · [[resources]] · [[terms]] · [[governance]] · [[Cost control]]
