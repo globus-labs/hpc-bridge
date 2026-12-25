@@ -1278,14 +1278,171 @@ async def test_a_teardown_ends_the_job_before_it_deletes_the_endpoint(w):
 
 
 @pytest.mark.slow
-async def test_a_teardown_says_that_it_ended_another_session_s_block(w):
-    """It must end it, for nothing could once the endpoint is gone. A stop leaves it alone."""
+@pytest.mark.parametrize("own", [True, False])
+async def test_a_teardown_beside_another_live_session_s_block_is_refused_and_ends_nothing(w, own):
+    """Nothing could end that block once the endpoint is gone, and it is not this session's to end: that session stops
+    it, then the endpoint can go."""
     theirs = (await _yes(w)).block_job_id
     w2 = _later(w, first_gone=False)
     gone = _deletes(w2)
+    mine = (await _yes(w2)).block_job_id if own else None
     st = await stopping._teardown_endpoint(w2.app)
-    assert (st.status, gone) == ("down", [EID]) and w.sched.job(theirs)["state"] == "CANCELLED", st
-    assert "Another hpc-bridge session's block" in st.notice and theirs in st.notice, st.notice
+    assert (st.status, st.endpoint_id, st.spend_stopped, st.block_job_id) == ("up", EID, False, mine), st
+    assert st.block_state == ("provisioning" if own else "cold"), st
+    assert st.notice.startswith("TEARDOWN NOT DONE") and "Nothing was cancelled or changed." in st.notice, st.notice
+    assert theirs in st.notice and "stop_endpoint in that session" in st.notice, st.notice
+    assert f"{'qdel' if w.kind == 'pbs' else 'scancel'} {theirs}" in st.notice, st.notice   # …where it cannot be reached
+    assert (f"Job {mine}" in st.notice) is own, st.notice
+    assert (gone, _cancels(w), w2.app.state.endpoint_id, w2.app.teardown_task) == ([], [], EID, None)
+    assert {w.sched.job(j)["state"] for j in (theirs, mine) if j} == {"PENDING"}
+    st = await stopping._stop_endpoint(w.app)
+    assert w.sched.job(theirs)["state"] == "CANCELLED", st
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone) == ("down", [EID]), st
+    assert mine is None or w.sched.job(mine)["state"] == "CANCELLED"
+
+
+@pytest.mark.slow
+async def test_a_teardown_goes_on_once_the_user_ended_the_other_session_s_job_by_hand(w, monkeypatch):
+    """Its server still runs, and reads nothing any more: this one asks the scheduler, also where the accounting keeps
+    nothing of an ended job."""
+    _both_clocks(monkeypatch)
+    if w.kind == "pbs":
+        w.sched.knob(no_history=True)
+    theirs = (await _yes(w)).block_job_id
+    w2 = _later(w, first_gone=False)
+    gone = _deletes(w2)
+    assert (await stopping._teardown_endpoint(w2.app)).status == "up"
+    w.sched.set(theirs, state="CANCELLED", end_time=w.clock.t)
+    w.clock.advance(120)
+    assert _row(w)["state"] in JOB_LIVE
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone, _cancels(w)) == ("down", [EID], []), st
+    assert _row(w2)["state"] not in JOB_LIVE
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("read", ["not listed yet", "no answer"])
+async def test_a_teardown_takes_no_unread_block_of_another_session_for_ended(pbs, read):
+    """A job submitted a moment ago may not be in the listing yet; and a login node that says nothing says nothing of
+    the job."""
+    theirs = (await _yes(pbs)).block_job_id
+    w2 = _later(pbs, first_gone=False)
+    gone = _deletes(w2)
+    if read == "no answer":
+        pbs.sched.knob(down=list(READS))
+    else:
+        pbs.sched.knob(no_history=True)
+        pbs.sched.set(theirs, state="COMPLETED", end_time=pbs.clock.t)
+        ledger_of(w2.app).update_job(_row(w2)["id"], metered_at=None, live_seen_at=None)   # no reading has shown it
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone, theirs in st.notice) == ("up", [], True), st
+    assert _row(w2)["state"] in JOB_LIVE and not _cancels(pbs)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("state", ["reserved", "submit_unknown"])
+async def test_a_teardown_beside_a_block_with_no_job_id_yet_says_what_is_known(w, monkeypatch, state):
+    await _yes(w)
+    row = _row(w)["id"]
+    w2 = _later(w, first_gone=False)
+    gone = _deletes(w2)
+    ledger_of(w2.app).update_job(row, state=state, native_id=None, **({"script_path": None} if state == "reserved" else {}))
+    _kill_logins(monkeypatch, lambda cmd: "unsent")   # (a read would find the job by its name, and its id with it)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, st.spend_stopped, gone, _cancels(w)) == ("up", False, [], []), st
+    assert "stop_endpoint in that session" in st.notice, st.notice
+    if state == "reserved":
+        assert "being submitted" in st.notice and "qdel" not in st.notice and "scancel" not in st.notice, st.notice
+    else:   # it may be in the queue: the user finds it, and ends it, by its name
+        by_name = f"qselect -N hpcb-{row}" if w.kind == "pbs" else f"scancel --name=hpcb-{row}"
+        assert f"hpcb-{row}" in st.notice and by_name in st.notice, st.notice
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("when", ["before its cancel", "after its cancel"])
+async def test_a_block_another_session_gets_while_a_teardown_is_under_way_is_never_ended(w, monkeypatch, when):
+    """The question came before that session's yes: the endpoint is kept for it, whatever this one has ended by then."""
+    w2 = _later(w, first_gone=False)
+    gone = _deletes(w2)
+    mine = (await _yes(w2)).block_job_id
+    name = "_settle_env_repairs" if when == "before its cancel" else "_drop_compute_shape"
+    real, got = getattr(warmth, name), []
+
+    async def meanwhile(app, *a, **kw):
+        if app.teardown_task is not None and not got:
+            got.append((await _yes(w)).block_job_id)
+        return await real(app, *a, **kw)
+
+    monkeypatch.setattr(warmth, name, meanwhile)
+    st = await stopping._teardown_endpoint(w2.app)
+    [theirs] = got
+    assert (st.status, st.spend_stopped, gone, w2.app.state.endpoint_id) == ("up", False, [], EID), st
+    assert st.notice.startswith("TEARDOWN NOT DONE") and theirs in st.notice, st.notice
+    assert "Nothing was cancelled" not in st.notice, st.notice   # what the call ended before its claim is said beside it
+    assert w.sched.job(theirs)["state"] == "PENDING", st
+    kept = when == "before its cancel"
+    assert w.sched.job(mine)["state"] == ("PENDING" if kept else "CANCELLED"), st
+    assert (st.block_job_id, f"Job {mine}" in st.notice) == (mine if kept else None, kept), st
+    st = await stopping._teardown_endpoint(w2.app)   # asked again, and not answered with that result again
+    assert (st.status, gone, "Nothing was cancelled or changed." in st.notice) == ("up", [], True), st
+
+
+@pytest.mark.slow
+async def test_a_teardown_under_way_still_answers_for_itself_beside_a_new_block(pbs, monkeypatch):
+    """Another session's yes while the endpoint is being deleted: the call that asks again gets that teardown's state,
+    then its end."""
+    w2 = _later(pbs, first_gone=False)
+    gone, slow = _deletes(w2), asyncio.Event()
+    deletes = w2.app.facility.teardown
+
+    async def teardown(eid, **kw):
+        await slow.wait()
+        return await deletes(eid, **kw)
+
+    w2.app.facility.teardown = teardown
+    monkeypatch.setattr(config, "teardown_wait_s", lambda: 0.2)
+    assert (await stopping._teardown_endpoint(w2.app)).status == "tearing_down"
+    await _yes(pbs)
+    assert counterpart_driver.standing(w2.app, EID).others
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone) == ("tearing_down", []), st
+    slow.set()
+    await asyncio.wait_for(asyncio.shield(w2.app.teardown_task), 20)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone) == ("down", [EID]), st
+
+
+@pytest.mark.slow
+async def test_a_teardown_that_cannot_read_the_ledger_deletes_and_ends_nothing(pbs, monkeypatch):
+    """Whether another session has a block here is not known then: never taken for none."""
+    theirs = (await _yes(pbs)).block_job_id
+    w2 = _later(pbs, first_gone=False)
+    gone = _deletes(w2)
+    real, busy = Ledger.jobs, [True]
+
+    def jobs(self, *a, **kw):
+        if busy[0]:
+            raise LedgerBusy("another process holds the ledger")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Ledger, "jobs", jobs)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, st.spend_stopped is True, gone, w2.app.teardown_task) == ("draining", False, [], None), st
+    assert "could not be read" in st.notice and pbs.sched.job(theirs)["state"] == "PENDING", st
+    busy[0] = False
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, gone, theirs in st.notice) == ("up", [], True), st
+
+
+async def test_a_detach_is_not_held_up_by_another_session_s_block(pbs, monkeypatch):
+    """An endpoint that is not hpc-bridge's to delete is let go of here alone: nothing of the other session's ends."""
+    theirs = (await _yes(pbs)).block_job_id
+    w2 = _later(pbs, first_gone=False)
+    monkeypatch.setattr(stopping, "_deletes_endpoint", lambda app: False)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert (st.status, w2.app.state.endpoint_id) == ("down", None), st
+    assert pbs.sched.job(theirs)["state"] == "PENDING" and not _cancels(pbs)
 
 
 @pytest.mark.slow
@@ -2144,27 +2301,20 @@ async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged_and_name
     assert w2.app.state.endpoint_id is None and not ledger_of(w2.app).open_blocks(EID), st
 
 
-@pytest.mark.slow
-async def test_an_older_version_s_block_is_named_by_its_job_and_nothing_says_that_it_ended(w, monkeypatch):
-    """Its record has the job, and no row of hpc-bridge's own: the question names it, and a stop ends this session's
-    block alone, sends nothing for the other and is never `down` beside it. A teardown sends nothing for it either: its
-    answer names the job once more, for the user to look at, also where the call that started it no longer waited."""
+def _older(w):
+    """Job 990 on record: a block that an older version had the endpoint start, for a server that has ended."""
     led = ledger_of(w.app)
     led.record_block(EID, "1", facility="f", entry=None, mep=False, scheduler=w.kind, uec_hash="h", partition="main",
                      account=None, walltime_s=HOUR, session="older", owner_host=Owner.here().host,
                      owner_pid=owner_of(w.app).pid + 1, owner_start=None, owner_ns=earlier._me_ns(),
                      owner_machine=earlier._machine_id())
     led.block_up(EID, "1", "990")
-    led.pid_alive = lambda p: p == owner_of(w.app).pid   # the server that asked for it has ended
-    asked = await bring_up._ensure_endpoint_up(w.app)
-    assert asked.status == "needs_confirmation" and "An older hpc-bridge's block job 990" in asked.notice, asked
-    mine = (await _yes(w)).block_job_id
-    st = await stopping._stop_endpoint(w.app)
-    assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", False, "990"), st
-    assert w.sched.job(mine)["state"] == "CANCELLED" and f"released {mine}" in st.notice
-    assert _cancels(w) and not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
-    assert [(b["request"], b["job"]) for b in led.open_blocks(EID)] == [("1", "990")]
-    _deletes(w)
+    led.pid_alive = lambda p: p == owner_of(w.app).pid
+    return led
+
+
+async def _torn_down_unwatched(w, monkeypatch):
+    """A teardown that ended after its call no longer waited for it."""
     deletes, slow = w.app.facility.teardown, asyncio.Event()
 
     async def teardown(eid, **kw):
@@ -2176,11 +2326,67 @@ async def test_an_older_version_s_block_is_named_by_its_job_and_nothing_says_tha
     assert (await stopping._teardown_endpoint(w.app)).status == "tearing_down"
     slow.set()
     await asyncio.wait_for(asyncio.shield(w.app.teardown_task), 20)
+
+
+@pytest.mark.slow
+async def test_an_older_version_s_block_is_named_by_its_job_and_nothing_says_that_it_ended(w, monkeypatch):
+    """Its record has the job, and no row of hpc-bridge's own: the question names it, and a stop ends this session's
+    block alone, sends nothing for the other and is never `down` beside it. A teardown sends nothing for it either: its
+    answer names the job once more, for the user to look at, also where the call that started it no longer waited."""
+    led = _older(w)
+    asked = await bring_up._ensure_endpoint_up(w.app)
+    assert asked.status == "needs_confirmation" and "An older hpc-bridge's block job 990" in asked.notice, asked
+    mine = (await _yes(w)).block_job_id
+    st = await stopping._stop_endpoint(w.app)
+    assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", False, "990"), st
+    assert w.sched.job(mine)["state"] == "CANCELLED" and f"released {mine}" in st.notice
+    assert _cancels(w) and not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
+    assert [(b["request"], b["job"]) for b in led.open_blocks(EID)] == [("1", "990")]
+    _deletes(w)
+    await _torn_down_unwatched(w, monkeypatch)
     st = await stopping._teardown_endpoint(w.app)
     assert (st.status, st.spend_stopped, st.block_job_id) == ("draining", None, "990"), st
     assert "nothing here confirmed that" in st.notice and "endpoint fully torn down" in st.notice, st.notice
     assert not any("990" in arg for call in _cancels(w) for arg in call), _cancels(w)
     assert w.app.state.endpoint_id is None and not led.open_blocks(EID), st
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("older", [True, False])
+@pytest.mark.parametrize("seen", ["by its call", "by the next call"])
+async def test_a_teardown_that_could_not_read_the_older_blocks_record_never_says_down(w, monkeypatch, older, seen):
+    """Whether an older version's block is still up is not known then: the answer says so, once, and the next call reads
+    the record again, which that teardown left open."""
+    if older:
+        _older(w)
+    gone, busy, real = _deletes(w), [], earlier._records
+    deletes = w.app.facility.teardown
+
+    async def teardown(eid, **kw):
+        busy.append("one read")
+        return await deletes(eid, **kw)
+
+    def records(app, eid=None):
+        if busy:
+            busy.clear()
+            return [], "LedgerBusy: another process holds the ledger"
+        return real(app, eid)
+
+    w.app.facility.teardown = teardown
+    monkeypatch.setattr(earlier, "_records", records)
+    if seen == "by the next call":
+        await _torn_down_unwatched(w, monkeypatch)
+    st = await stopping._teardown_endpoint(w.app)
+    assert (st.status, st.spend_stopped, gone, w.app.state.endpoint_id) == ("draining", None, [EID], None), st
+    lists = "qstat -u $USER" if w.kind == "pbs" else "squeue -u $USER"
+    assert "could not be read (LedgerBusy" in st.notice and f"`{lists}`" in st.notice, st.notice
+    assert "endpoint fully torn down" in st.notice, st.notice
+    st = await stopping._teardown_endpoint(w.app)
+    assert (gone, "could not be read" in st.notice) == ([EID], False), st
+    if older:
+        assert st.status != "down" and st.spend_stopped is not True and "990" in st.notice, st
+    else:
+        assert st.status == "down", st
 
 
 async def test_a_stop_with_no_block_on_the_endpoint_is_down_and_sends_no_cancel(w):

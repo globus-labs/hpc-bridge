@@ -749,7 +749,7 @@ class NodeBlock:
             if isinstance(left, node_job.Refused):
                 self._node_refused = f"{left.host} could not run the node program: {left.why}"
         at = _ago(j.get("ended_at"))
-        job = f"job {_called(j)}"
+        job = f"job {called(j)}"
         word = str(j.get("sched_state") or j.get("state") or "").upper()
         if self._node_refused is not None:
             return Gone(f"{job} ended: {self._node_refused}", at)
@@ -1407,6 +1407,31 @@ def standing(app: AppCtx, eid: str, drivers: Iterable[BlockDriver | None] = ()) 
     return got
 
 
+async def read_others(app: AppCtx, eid: str) -> None:
+    """The scheduler asked, once, about the blocks that other live sessions have on the endpoint: one whose job is over
+    is none of `standing`'s any more. Its own session writes an end down only when it next reads, and the user may have
+    ended the job by hand because that session cannot be reached. What could not be read stands as the ledger has it."""
+    envs = sorted({str(j["envelope_id"]) for j in standing(app, eid).others})
+    if not envs:
+        return
+    got = await governance.tick(app, envelope_ids=envs, within_s=governance.READ_SOON_S)
+
+    def unknown(j: Mapping[str, Any]) -> bool:
+        """The accounting read, and without this job (PBS without job history keeps nothing of an ended one), which the
+        scheduler has shown before: one never seen may only just have been submitted."""
+        r = got.readings.get(j["id"]) if got.ok else None
+        return r is not None and r.source == "missing" and bool(j.get("metered_at") or j.get("live_seen_at"))
+
+    if not (rows := [j for j in standing(app, eid).others if j.get("native_id") and unknown(j)]):
+        return
+    listed = None
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(governance.READ_SOON_S):
+            listed = await sched_jobs.listing(app, [str(j["native_id"]) for j in rows])
+    if (led := ledger_if_any(app)) is not None:
+        governance._end_unlisted(led, rows, listed)
+
+
 async def running_on(app: AppCtx, j: Mapping[str, Any]) -> list[str] | None:
     """What the node of `j`'s job runs now, whoever sent it: the node's own name for each command, hpc-bridge's checks
     aside. None: the node did not say."""
@@ -1538,10 +1563,10 @@ async def release(app: AppCtx, rows: list[dict[str, Any]], drivers: Iterable[Blo
         if (row := led.job(i)) is not None and (_never_a_job(row) or _perhaps_a_job(row)):
             await _end_unused(app, str(row["mailbox"]))
     return Released(ended=tuple(sorted(ours - {j["id"] for j in still})),
-                    left=tuple(map(_called, still)), why=why)
+                    left=tuple(map(called, still)), why=why)
 
 
-def _called(j: Mapping[str, Any]) -> str:
+def called(j: Mapping[str, Any]) -> str:
     """The job as the scheduler knows it: its id, or its name where the submit's answer was lost."""
     return str(j.get("native_id") or f"hpcb-{origin_of(j)}")
 
@@ -1584,7 +1609,7 @@ async def _end_left(app: AppCtx) -> str:
     watch_leaving(app)
 
     def jobs(rows: Iterable[str]) -> str:
-        return ", ".join(_called(j) for i in rows if (j := led.job(i)) is not None)
+        return ", ".join(called(j) for i in rows if (j := led.job(i)) is not None)
 
     said = ""
     if gone := [i for i in freed.ended if asked[i].get("native_id") or (led.job(i) or {}).get("native_id")]:
@@ -1613,7 +1638,7 @@ def leaving_note(app: AppCtx) -> str:
     rows = [j for d in app.leaving if (j := led.job(d.row)) is not None and j["state"] in JOB_LIVE]
     if not rows:
         return ""
-    jobs = ", ".join(map(_called, rows))
+    jobs = ", ".join(map(called, rows))
     return (f" The previous block may still bill, job {jobs}: hpc-bridge ends it once its node says that nothing runs "
             "there.")
 

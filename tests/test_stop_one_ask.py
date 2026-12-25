@@ -12,10 +12,11 @@ kind asks in its own words, word for word)."""
 from __future__ import annotations
 
 import shutil
+import time
 
 import pytest
 
-from hpc_bridge import server, work_queue
+from hpc_bridge import ledger_session, sched_channel, server, stopping, work_queue
 from hpc_bridge.agents import Agent
 from hpc_bridge.ledger import JOB_LIVE, Ledger
 from hpc_bridge.models import EndpointStatus
@@ -186,3 +187,51 @@ async def test_red_a_teardown_with_a_campaign_and_a_job_asks_about_both_at_once(
     sent, last = await _worded(lambda **kw: server._teardown_endpoint(world.app, **kw), "teardown")
     assert sent == [{}, {"jobs": "keep", "campaigns": "keep"}], sent
     assert last.status == "draining" and [j.job_id for j in last.jobs] == [jid] and cid in last.notice, last
+
+
+def _a_block_of_another_session(world) -> str:  # noqa: F811
+    """The running compute block of another session on the bound endpoint, its server alive. Its scheduler id."""
+    led, row = Ledger.open(), "job-abcdef012345"
+    led.add_envelope("env-abcdef012345", facility=sched_channel.facility_key(world.app), account=None,
+                     unit="node-hours", cap=10.0, deadline=time.time() + 86400, approved_by="another-session",
+                     owner=ledger_session.owner_of(world.app), endpoint_id=CAMP_EID, opened_for="block")
+    led.reserve_job("env-abcdef012345", row, session="another-session", worst_case=4.0, partition="main",
+                    source="pool_block", walltime_s=3600.0, rate=4.0, deadline=time.time() + 86400)
+    native = world.sched.add_job(state="RUNNING", name=f"hpcb-{row}")
+    led.update_job(row, native_id=native, state="running", mailbox="7f3e1c52-0000-4000-8000-0123456789ab")
+    return native
+
+
+@pytest.mark.parametrize("answers", [{}, {"jobs": "cancel", "campaigns": "cancel"}, {"jobs": "keep", "campaigns": "keep"}])
+async def test_a_teardown_beside_another_live_session_s_block_asks_nothing_and_changes_nothing(world, site, answers):  # noqa: F811
+    """The refusal comes before the question, and before what its answers would end."""
+    cid, jid, native = await _campaign_and_job(world)
+    theirs = _a_block_of_another_session(world)
+    st = await server._teardown_endpoint(world.app, **answers)
+    assert (st.status, st.spend_stopped, st.endpoint_id) == ("up", False, CAMP_EID), st
+    assert theirs in st.notice and "stop_endpoint in that session" in st.notice, st.notice
+    assert "Nothing was cancelled or changed." in st.notice and not st.jobs, st
+    led = Ledger.open()
+    assert led.campaign(cid)["state"] == "open" and led.job(jid)["state"] in JOB_LIVE
+    assert led.envelope(led.job(jid)["envelope_id"])["state"] == "open"
+    assert _cancels(world) == [] and site.torn == [] and world.app.teardown_task is None
+    assert world.app.state.endpoint_id == CAMP_EID and not _cancelled(world, native)
+
+
+async def test_a_block_another_session_gets_while_a_teardown_cancels_jobs_keeps_the_endpoint(world, site, monkeypatch):  # noqa: F811
+    """Its answers did not ask about that block: the endpoint stays, and what this call had ended by then is said."""
+    app, theirs = world.app, []
+    native = _queued(world, app)
+    real = stopping._teardown_cancel_jobs
+
+    async def cancel(app, act):
+        got = await real(app, act)
+        theirs.append(_a_block_of_another_session(world))
+        return got
+
+    monkeypatch.setattr(stopping, "_teardown_cancel_jobs", cancel)
+    st = await server._teardown_endpoint(app, jobs="cancel")
+    assert (st.status, st.spend_stopped, app.state.endpoint_id, site.torn) == ("up", False, CAMP_EID, []), st
+    assert theirs[0] in st.notice and "This call had already done this" in st.notice and JID in st.notice, st.notice
+    assert "Nothing was cancelled" not in st.notice and _cancelled(world, native), st.notice
+    assert not _cancelled(world, theirs[0]) and app.teardown_task is None

@@ -991,6 +991,38 @@ def _beside_others(app: AppCtx, eid: str, st: EndpointStatus) -> EndpointStatus:
     return st
 
 
+_NOTHING_DONE = " Nothing was cancelled or changed."
+
+
+def _beside_a_live_session(app: AppCtx, eid: str, done: str = "") -> EndpointStatus | None:
+    """A teardown refused because another session that still runs has a block on the endpoint (the user's decision): the
+    deletion takes away the one channel hpc-bridge could end that job by, and it is that session's to end. Its job is
+    named, with the user's own cancel, for a session that cannot be reached. `done`: what this teardown did before it
+    came to this. None: there is no such block."""
+    others = counterpart_driver.standing(app, eid).others
+    if not others:
+        return None
+    # one whose submit has not gone yet has neither an id nor anything to cancel
+    sent = [j for j in others if j.get("native_id") or j.get("script_path") or j.get("state") != "reserved"]
+    named = [f"job {counterpart_driver.called(j)}" + ("" if j.get("native_id") else " (its scheduler id is not known)")
+             for j in sent]
+    if len(sent) < len(others):
+        named.append("a job that is still being submitted (it has no id yet)")
+    hands = [sched_jobs.by_hand(counterpart_driver.called(j), scheduler_of(app)) for j in sent]
+    by_hand = "" if not hands else (
+        " If that session cannot be reached, the user ends its job in their own terminal on the facility: "
+        + ", ".join(f"`{cancel}` (`{check}` shows it)" for check, cancel in hands)
+        + "; then call teardown_endpoint again.")
+    own = sched_jobs.session_block(app, eid)
+    left = "" if own["block_state"] == "cold" else (
+        f" Job {own['block_job_id']}, which this teardown would have ended," if own["block_job_id"] else
+        " This session's own block") + " was left as it is and can still bill."
+    return EndpointStatus(status="up", endpoint_id=eid, spend_stopped=False, **own, notice=(
+        f"TEARDOWN NOT DONE — nothing was torn down: another hpc-bridge session that is still running has a block on "
+        f"this endpoint, {', '.join(named)}, and hpc-bridge could not end that job once the endpoint is gone.{done}"
+        f"{left} Tell the user: call stop_endpoint in that session first, then teardown_endpoint here again.{by_hand}"))
+
+
 async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> EndpointStatus:
     """The stop of a session's block, one job of hpc-bridge's own (`counterpart_driver`): one cancel, and the
     scheduler's listing says it is gone. Nothing starts another for a command that was on it, so nothing else is waited
@@ -1090,24 +1122,24 @@ def _let_node_block_go(app: AppCtx, eid: str, driver: BlockDriver | None, freed:
     return later
 
 
-async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str, theirs: list[str]) -> EndpointStatus | None:
-    """A teardown's first step: each session's block on the endpoint (one job each, `counterpart_driver`) is ended over
-    the login channel, another session's too, for the endpoint's deletion takes away the one channel hpc-bridge could
-    end them by; `theirs` gets the jobs of those. A campaign's blocks are none of them: the question was about those.
-    None: there was none, or the scheduler lists none of them any more. Else the teardown's answer: nothing was deleted,
-    and what to do."""
+async def _teardown_node_jobs(app: AppCtx, fac: Any, eid: str) -> EndpointStatus | None:
+    """A teardown's first step: this session's block on the endpoint, one job, and those of servers that are gone are
+    ended over the login channel, which the endpoint's deletion takes away. Another live session's is never ended here:
+    where one came since the teardown was asked for, nothing is (`_beside_a_live_session`). A campaign's blocks are none
+    of them: the question was about those. None: there was none, or the scheduler lists none of them any more. Else the
+    teardown's answer: nothing was deleted, and what to do."""
     with sched_channel.bound_call(app, facility=fac, endpoint=eid, given=True):
         rt = app.shapes.get(DEFAULT_SHAPE)
         driver = rt.block.driver if rt is not None else None
         drivers = [driver, *app.leaving]
-        rows = [*(at := counterpart_driver.standing(app, eid, drivers)).ours, *at.others]
+        if (no := _beside_a_live_session(app, eid)) is not None:
+            return no
+        rows = counterpart_driver.standing(app, eid, drivers).ours
         if driver is None and not rows:
             return None
         asked = app.blocks_asked
         with counterpart_driver.ending(app, driver):
             freed = await counterpart_driver.release(app, rows, drivers)
-            others = {j["id"] for j in at.others}
-            theirs += _native_ids(app, Released(ended=tuple(i for i in freed.ended if i in others)))
             earlier.end_rows(app, eid, freed.ended, "teardown")
     if freed.left:   # the block stays as it was: the next call asks for its end again
         check, cancel = sched_jobs.by_hand(freed.left[0], scheduler_of(app))
@@ -1265,6 +1297,14 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
     if app.state.endpoint_id is None:   # nothing to tear down: what can still bill, named; a store we seeded, removed
         st = _teardown_unbound(app, await _teardown_endpoint_rest(app, jobs, campaigns), agent)
         return _unused_yes_ended(app, await _teardown_seeded_store(app, st), "teardown")
+    act = _Act(eid=app.state.endpoint_id, facility=app.facility, deadline=0.0, agent=agent)   # what it asks about
+    if _deletes_endpoint(app) and counterpart_driver.standing(app, act.eid).others:
+        with sched_channel.bound_call(app, facility=act.facility, endpoint=act.eid, given=True):
+            await counterpart_driver.read_others(app, act.eid)
+        if act.moved(app):
+            return _teardown_rebound(app, act)
+        if (no := _beside_a_live_session(app, act.eid, _NOTHING_DONE)) is not None:
+            return no
     if (_deletes_endpoint(app) and app.login_flow is not None
             and await asyncio.to_thread(app.login_flow.login_required)):
         # no Globus login stored: its cancel and its reads ride Globus Compute — so admission stops, and nothing else
@@ -1277,11 +1317,12 @@ async def _teardown_once(app: AppCtx, jobs: str | None = None, campaigns: str | 
         st = _teardown_failed(app, app.state.endpoint_id, NO_LOGIN)
         st.block_state, st.block_job_id = state, calls._standing_job(rt)
         return st
-    act = _Act(eid=app.state.endpoint_id, facility=app.facility, deadline=0.0, agent=agent)   # what it asks about
     if (ask := await _stop_question(app, "teardown", given, agent)) is not None:
         return ask   # nothing was changed: the one call that carries every answer tears down
     if act.moved(app):
         return _teardown_rebound(app, act)   # re-bound during the ask's read: nothing done, and nothing asked of it
+    if _deletes_endpoint(app) and (no := _beside_a_live_session(app, act.eid, _NOTHING_DONE)) is not None:
+        return no   # another session's block came during the ask's read
     if (late := _teardown_late(app, campaigns)) is not None:
         return late   # it turned up during the ask's read: nothing has been done yet, so this is a question
     act.deadline = time.monotonic() + TEARDOWN_ACT_S
@@ -1594,16 +1635,18 @@ async def _teardown_keep_untied(app: AppCtx, act: _Act) -> None:
 
 
 def _teardown_not_done(app: AppCtx, act: _Act, campaigns: str | None) -> EndpointStatus | None:
-    """Read again before the claim, with no await after it: work the teardown's answers do not end that turned up
-    while it acted (a swarm not settled, a campaign its answer does not cover), or a session re-bound meanwhile to
-    another endpoint than the one it asked about (`act`: `_teardown_rebound`). Either way NOTHING is torn down — a
-    teardown would end the late work unasked, or the wrong endpoint — and the answer says what this call did
-    (`act.did`) and how to go on: never "Nothing was done" once it has acted (the branch's review round 1: a race guard
-    asked after an abort, and a re-bind during the cancel was claimed). Its block as it is (`sched_jobs.session_block`).
-    None: the claim may go ahead."""
+    """Read again before the claim, with no await after it: work the teardown's answers do not end that turned up while
+    it acted (a swarm not settled, a campaign its answer does not cover), another live session's block that did
+    (`_beside_a_live_session`), or a session re-bound meanwhile to another endpoint than the one it asked about (`act`:
+    `_teardown_rebound`). Either way NOTHING is torn down — a teardown would end the late work unasked, or the wrong
+    endpoint — and the answer says what this call did (`act.did`) and how to go on: never "Nothing was done" once it has
+    acted (the branch's review round 1: a race guard asked after an abort, and a re-bind during the cancel was claimed).
+    Its block as it is (`sched_jobs.session_block`). None: the claim may go ahead."""
     if act.moved(app):
         return _teardown_rebound(app, act)
     done = (" This call had already done this: " + "; ".join(act.did) + "." if act.did else "")
+    if _deletes_endpoint(app) and (no := _beside_a_live_session(app, act.eid, done or _NOTHING_DONE)) is not None:
+        return no
     late = []
     if swarms_late := [r["id"] for r in swarm_sched.for_stop(app, act.agent) if r["id"] not in act.settled]:
         late.append(("swarms", f"swarm(s) {', '.join(swarms_late)}"))
@@ -1808,7 +1851,8 @@ async def _teardown_endpoint_blocks(app: AppCtx) -> EndpointStatus:
 
 def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
     """A FINISHED teardown's result is worth replaying only if it is the end of the endpoint still in question: its
-    'down', or the 'draining' that names an older version's block (`_finish_teardown`).
+    'down', or the 'draining' that names an older version's block or could not read whether there is one
+    (`_finish_teardown`). The call after it finds nothing bound, and reads the record again (`_teardown_unbound`).
     A one-time-code gate or a failure is a request to act and call again — answering the next call with it again
     would loop (the code may have been completed since); a 'down' for an endpoint a later run_shell replaced
     would leave the new one untouched (review 2026-10-05).
@@ -1834,25 +1878,13 @@ def _replayable_teardown(app: AppCtx, task: asyncio.Task) -> bool:
 
 
 async def _run_teardown(app: AppCtx, fac: Any, eid: str) -> EndpointStatus:
-    """The SSH teardown, start to finish, as ONE task on the facility/endpoint snapshotted when it was claimed. Never
-    raises — _await_teardown returns its result to whichever call is waiting. Another session's block it ended is said,
-    however far the teardown got: that session's work ended with it."""
-    theirs: list[str] = []
-    st = await _teardown_steps(app, fac, eid, theirs)
-    if theirs:
-        st.notice = (f"{st.notice or ''} Another hpc-bridge session's block on this endpoint, job "
-                     f"{', '.join(theirs)}, was ended too, with whatever ran on it: once the endpoint is gone, "
-                     "hpc-bridge has no channel to end it by. Tell the user.").strip()
-    return st
-
-
-async def _teardown_steps(app: AppCtx, fac: Any, eid: str, theirs: list[str]) -> EndpointStatus:
-    """`_run_teardown`: end the blocks' jobs, stop the spend clock, gate on a one-time code if needed, then the
-    login-node ops. `theirs`: the jobs of other sessions' blocks that it ended."""
+    """The SSH teardown, start to finish, as ONE task on the facility/endpoint snapshotted when it was claimed: end the
+    blocks' jobs, stop the spend clock, gate on a one-time code if needed, then the login-node ops. Never raises —
+    _await_teardown returns its result to whichever call is waiting."""
     try:
         await warmth._settle_env_repairs(app)   # the repair the claim cancelled: unwound before anything here runs
         asked = app.blocks_asked   # the blocks this teardown ends: a later yes's is none of them
-        if (kept := await _teardown_node_jobs(app, fac, eid, theirs)) is not None:
+        if (kept := await _teardown_node_jobs(app, fac, eid)) is not None:
             return kept
         # nothing of the endpoint's blocks is left: stop the spend clock NOW, as stop_endpoint does — not after the
         # login-node ops (minutes on Expanse), and not never on the one-time-code path (review 2026-09-05 #6c). The
@@ -1865,6 +1897,10 @@ async def _teardown_steps(app: AppCtx, fac: Any, eid: str, theirs: list[str]) ->
         gate = await _teardown_preauth_gate(app, eid, fac=fac)
         if gate is not None:
             return gate
+        # another session may have got its yes during those awaits: the last look before its login channel would go
+        if (no := _beside_a_live_session(app, eid, " Any block of this session's there had been ended by then."
+                                         )) is not None:
+            return no
         return await _finish_teardown(app, eid, asked=asked, fac=fac)
     except Exception as exc:  # noqa: BLE001 - a waiting call must get a structured answer, never an exception
         return _teardown_failed(app, eid, _raised("teardown", exc), fac=fac)
@@ -1981,8 +2017,9 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
         app.check_learning.pop(eid, None)   # and its login node's worker: nothing of it carries to a new one (#379)
         cost.all_gone(app, eid, asked=asked)
         governance.end_gone_blocks(app, eid)
-        older, _unread = earlier.left_by_older(app, eid)   # (unread: `_teardown_jobs` reads it again, and says so)
-        earlier.end_endpoint(app, eid, "teardown")   # their records close
+        older, unread = earlier.left_by_older(app, eid)
+        # their records close; those nobody could read stay, for the next call to name (`_teardown_unbound`)
+        earlier.end_endpoint(app, eid, "teardown", older=unread is None)
     gone = report.get("footprint") if isinstance(report, dict) else None
     st = EndpointStatus(
         status="down",
@@ -1997,6 +2034,13 @@ async def _finish_teardown(app: AppCtx, eid: str, *, asked: int | None = None, f
         st.status, st.spend_stopped, st.block_job_id = "draining", None, job
         st.notice = (f"Spend is NOT confirmed stopped: {named} normally ends with its endpoint, but nothing here "
                      f"confirmed that, and no later call can. {by_user}. The rest is done: {st.notice}")
+    elif unread is not None:
+        by_user = _scheduler_cmds(scheduler_of(app))[2].format(user="$USER")
+        st.status, st.spend_stopped = "draining", None
+        st.notice = ("Spend is NOT confirmed stopped: hpc-bridge's record of the blocks that an older version started "
+                     f"through this endpoint could not be read ({unread}), so whether one is still up is not known. "
+                     f"The user lists their jobs with `{by_user}` in their own terminal on the facility; calling "
+                     f"teardown_endpoint again reads the record once more. The rest is done: {st.notice}")
     return st
 
 
