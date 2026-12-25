@@ -892,6 +892,47 @@ def test_an_abort_that_reads_all_its_rows_left_settles_them_and_is_down_in_that_
 
 @pytest.mark.slow
 @pytest.mark.parametrize("who", ["its own server", "a server beside its own"])
+@pytest.mark.parametrize("read", ["fails once", "is slow", "takes one chunk at a time"])
+def test_an_abort_whose_blocks_went_long_after_it_still_reads_what_they_had_finished(site, read, who):
+    """The job was slow to exit, or nobody looked for a while: the time for the files is not over before they could be
+    read. One row is done, by its files alone."""
+    if read == "takes one chunk at a time":
+        site.mp.setattr(counterpart_pool.chunk_evidence, "CHUNKS_A_READ", 1)
+    bid, node = one_block(site, 2, "[ {x} = 1 ] && exit 0; sleep 60")
+    site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    _wait(lambda: any((a / "rc").exists() for a in site.attempts(bid)))
+    site.ex.dead.add(node.id)
+    cold = {"is": read == "fails once"}
+    _reads(site, cold)
+    site.sched.knob(cancel_lag=1000)   # the scheduler took the cancel, and lists the job as ending
+    assert site.cancel("abort").status == "draining" and site.counts() == {"in_flight": 2}
+    if who == "a server beside its own":
+        _beside_the_owner(site)
+    site.w.clock.advance(counterpart_pool.ABORT_READ_S + 100)
+    kill(node)
+    site.sched.set(node.native, state="CANCELLED", end_time=site.w.clock.t, cancel_reads=0)
+    if read == "is slow":
+        real = counterpart_pool.chunk_evidence.read
+
+        async def slowly(app, asks):
+            await asyncio.sleep(1.0)
+            return await real(app, asks)
+        site.mp.setattr(counterpart_pool.chunk_evidence, "read", slowly)
+        site.mp.setattr(counterpart_pool, "WAIT_S", 0.2)
+        site.mp.setattr(counterpart_pool, "FILES_EVERY_S", 0.0)
+        assert site.cancel("abort").status == "draining"   # (its blocks were only now seen to be gone)
+        site.w.clock.advance(counterpart_pool.ABORT_READ_S + 1)   # …and nobody came back in time
+    for _ in range(3):
+        if (out := site.cancel("abort")).status == "down":
+            break
+        cold["is"] = False
+        site.mp.setattr(counterpart_pool, "FILES_EVERY_S", 0.0)
+    assert (out.status, site.camp()["state"]) == ("down", "closed")
+    assert site.results(bid) == {0: "cancelled", 1: "done"}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("who", ["its own server", "a server beside its own"])
 def test_an_abort_whose_files_cannot_be_read_ends_when_its_time_for_them_is_over(site, who):
     """Counted from the abort, whichever server asks and however often."""
     bid, node = one_block(site, 2, HELD)

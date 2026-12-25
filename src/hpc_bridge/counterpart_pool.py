@@ -91,6 +91,7 @@ SILENT_S = 60.0             # a block that has not answered for this long: its c
 FILES_EVERY_S = 10.0        # between two reads of the same chunk's files
 END_SETTLE_S = 60.0         # after a chunk is over: until then a file that is not there may still be on its way (NFS)
 ABORT_READ_S = 600.0        # an abort waits this long for the results of blocks that are gone, then does without
+LAST_READ_S = 65.0          # ...after one last read: longer than the login node is given for it (chunk_evidence.read)
 HEAR_EVERY_S = 10.0         # between two reads of a starting block's mailbox
 HEAR_SLOWLY_S = 30.0        # ...once it has waited QUEUED_LONG_S in the queue
 QUEUED_LONG_S = 600.0
@@ -1095,8 +1096,8 @@ class CounterpartPoolBackend(PoolBackend):
 
     async def listing(self, app: AppCtx, rec: Record) -> Listing:
         """Its blocks that can still bill, after a reading of the scheduler. An abort's is quiet only once what its
-        blocks had finished is read, or ABORT_READ_S after the abort, whichever server asks: the queue settles what is
-        out then, by what was read (`Listing.answers`) and the rest as cancelled."""
+        blocks had finished is read, or ABORT_READ_S after the last of them was seen to be gone, whichever server asks:
+        the queue settles what is out then, by what was read (`Listing.answers`) and the rest as cancelled."""
         if (no := self.why_no_end(app, rec)) is not None:
             return Listing(False, said=no)
         led, cid = ledger_of(app), str(rec["id"])
@@ -1110,8 +1111,13 @@ class CounterpartPoolBackend(PoolBackend):
             return Listing(True, jobs, quiet=not asked, unproven="a submit of its has no answer yet" if asked else "")
         self._adopt(led, cid)
         if rec["state"] == "aborting" and self.out:
-            await self._join(self._rounds(app, rec), WAIT_S)
-            if self._unread_rows(led, cid) and pool_terms._now() - float(rec["abort_at"] or 0.0) < ABORT_READ_S:
+            gone = max([float(rec["abort_at"] or 0.0)]
+                       + [float(r["ended_at"] or 0.0) for r in led.campaign_blocks(cid)])
+            late, waiting = pool_terms._now() - gone >= ABORT_READ_S, len(self._waiting())
+            # Past the time a read is waited for to its own end, and while one brings rows in the next goes on: nobody
+            # may have looked before
+            await self._join(self._rounds(app, rec), LAST_READ_S if late else WAIT_S)
+            if self._unread_rows(led, cid) and (not late or len(self._waiting()) < waiting):
                 return Listing(True, unproven="its blocks are gone, and what their rows left is being read" + (
                     f" ({unread})" if (unread := self._unread()) else ""), answers=self._answered())
         return Listing(True, quiet=True, answers=self._answered())
