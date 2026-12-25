@@ -12,7 +12,7 @@
   - **`whole_node`** (`is_whole`): what the caller says, else what the directives ask for (`--exclusive`, `place=excl`). A partition may give whole nodes to a job that asks for less, and no directive says so.
   - **`idle_s` in a job of several nodes needs `lead_only`** (`check_idle`): the lead sees its own node's commands only.
   - **`setup`** (the facility's `block_setup`, [[facility-base]]): shell text the job's own shell runs first, with `eval`, so commands inherit what it exports, `export -f` functions too. What fails in it or does not parse is said in the job's log, and the job goes on; an `exit` in it ends the job, as it ends an endpoint's block. A PYTHONHOME or PYTHONPATH it sets is for the commands: the program's interpreter runs with `-E`. An `LD_LIBRARY_PATH` reaches both. The other nodes of a job that are reached over ssh do not have it. With no `setup` the script has no line for one, so a swarm's is unchanged.
-- **The submit** (`submit`): [[sched_jobs]] `submit_reserved`, the path a Jobs-mode job takes, and its answer (`JobSubmit`):
+- **The submit** (`submit`): [[sched_jobs]] `submit_reserved`, the path a Jobs-mode job takes, and its answer (`JobSubmit`). A script that cannot be written gives the whole reservation back (`Ledger.drop_reservation`): what the yes added to the cap too, and a block budget opened for it closes.
 
 | `fate` | What happened | The row |
 |---|---|---|
