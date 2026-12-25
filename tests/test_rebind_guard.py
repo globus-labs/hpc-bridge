@@ -35,11 +35,13 @@ from hpc_bridge import (
 )
 from hpc_bridge.agents import Agent
 from hpc_bridge.models import ConnectFacilityResult, EndpointStatus
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture
 from tests.test_batch_phase2a import _confirmed, _submit
 from tests.test_followups_1216 import _facility_b
 from tests.test_loaded_login_node import slurm  # noqa: F401 - fixture
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+pytestmark = [pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash"),
+              pytest.mark.usefixtures("node_jobs")]
 _real_target_key = connect.target_key   # before any fixture stubs it
 
 
@@ -371,6 +373,7 @@ async def test_a_teardowns_confirmation_awaits_it_and_is_never_busy(slurm, monke
     though it only awaits the teardown under way and starts nothing."""
     first = await _confirmed(slurm.app, command="sleep 3600", envelope={"cap": 20})
     app, go = slurm.app, asyncio.Event()
+    app.facility.teardown = lambda *_a, **_kw: None   # an endpoint hpc-bridge stood up: one it can delete
 
     async def run(ap, fac, eid):   # the SSH teardown's task: its state-clearing re-bind comes last
         await go.wait()

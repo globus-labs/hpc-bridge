@@ -62,6 +62,8 @@ from pathlib import Path
 import pytest
 
 from hpc_bridge import row_engine, server
+from tests.fake_sched import FakeSched
+from tests.support import node_block, node_home
 from tests.support.facility_world import (
     FAKE_SCHEMA,
     FAKE_TEMPLATE,
@@ -71,11 +73,12 @@ from tests.support.facility_world import (
     _Runner,
     _Runners,
 )
-from tests.support.runners import _PendingFuture, _Res
+from tests.support.node_block import node_jobs  # noqa: F401 - the fixture, by name
+from tests.support.runners import _DoneFuture, _PendingFuture, _Res
 
 _BASH = shutil.which("bash")
 _FLOCK = shutil.which("flock")
-pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash")]
+pytestmark = [pytest.mark.skipif(_BASH is None, reason="needs bash"), pytest.mark.usefixtures("node_jobs")]
 
 @pytest.fixture(autouse=True)
 def _quick_gone_recheck(monkeypatch):
@@ -312,7 +315,7 @@ def _is_build(command: str) -> bool:
 
 class _EnvBlock(_Block):
     """The handoff tests' block, with the uv stub first on PATH and its calls logged; `compute_arch` makes the compute
-    shape's nodes another architecture (a fake `uname`, on that shape's PATH only)."""
+    shape's nodes another architecture (a fake `uname`, on that shape's PATH only; `on_node` for a node job's)."""
 
     def __init__(self, tmp: Path, manager: str, **kw) -> None:
         super().__init__(tmp, manager, **kw)
@@ -326,6 +329,20 @@ class _EnvBlock(_Block):
             _fake_arch(self.tmp / "archbin", self.compute_arch)
             e["PATH"] = f"{self.tmp / 'archbin'}:{e['PATH']}"
         return e
+
+    def on_node(self, node) -> None:
+        """The commands of `node` (a node job's `counterpart.Node`) run on this block's nodes."""
+        own = node._env
+
+        def env(session: str) -> dict[str, str]:
+            e = own(session)
+            e.pop("VIRTUAL_ENV", None)                                    # this machine's, not the node's
+            if self.compute_arch:
+                _fake_arch(self.tmp / "archbin", self.compute_arch)
+                e["PATH"] = f"{self.tmp / 'archbin'}:{e['PATH']}"
+            return e
+
+        node._env = env
 
 
 class _EnvRunner(_Runner):
@@ -355,6 +372,10 @@ class _EnvRunner(_Runner):
         p = subprocess.run([_BASH, "-c", script], capture_output=True, text=True, env=b.env(compute=compute), cwd=b.cwd,
                            timeout=60)
         return _Out(p.returncode, p.stdout, p.stderr)
+
+    def submit_function(self, fn, *args, **kwargs):
+        """A Python function task on the login node (the node program's files laid down), its `~` the test's home."""
+        return _DoneFuture(node_home.at_home(self.world.block.home, fn, *args, **kwargs))
 
 
 class _EnvRunners(_Runners):
@@ -387,18 +408,31 @@ class _EnvRunners(_Runners):
                 fut.finish(r.run_here(command))
 
 
-async def _ssh(tmp: Path):
-    """hpc-bridge's own endpoint over SSH (its own template), bound, its compute block confirmed and up."""
+async def _ssh(tmp: Path, *, partitions=(), before=None):
+    """hpc-bridge's own endpoint over SSH, bound, its compute block confirmed and up: a job of hpc-bridge's own
+    (tests/support/node_block.py; `app.world`). `before`: the app of an earlier server on the same facility."""
     from tests.support.facility_world import _ssh_app
 
-    block = _EnvBlock(tmp, SSH_EID, scheduler="slurm", job="4242", pin=None, workers=2)
-    app = _ssh_app(tmp, block=block)
-    app.runners = _EnvRunners(block)
+    sched = FakeSched(tmp / "sched", user="u")
+    block = _EnvBlock(tmp, SSH_EID, scheduler="slurm", job="4242", pin=None, workers=2, sched=sched)
+    app = _ssh_app(tmp, partitions=partitions, block=block)
+    app.world = node_block.equip(app, tmp, sched, exchange=before.world.exchange if before is not None else None)
+    node_block.installed(app.world)
+    app.runners = _EnvRunners(block)                                      # the login node's: its shape's and a build's
     app.runner_factory = app.runners
     app.batch_autoloop = False                                            # a batch's passes are the calls' own
-    st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
-    assert st.status == "up", st
+    await app.facility.adopt_endpoint(SSH_EID)                            # its template read, as the login shape does
+    await _block_up(app)
     return app
+
+
+async def _block_up(app):
+    """The session's compute block approved, its job running, its node up."""
+    st = await node_block.came_up(app.world, await node_block.yes(app.world))
+    assert st.status == "up", st
+    for node in app.world.exchange.nodes.values():
+        app.runners.block.on_node(node)
+    return st
 
 
 async def _mep(tmp: Path, monkeypatch, *, template: str, schema: dict, confirm: bool = True):
@@ -827,7 +861,7 @@ async def test_ssh_the_same_env_again_is_a_cache_hit_even_after_a_restart(tmp_pa
     again = (await server._ensure_endpoint_up(app, "compute", env={"requirements": "six==1.17.0   \n\n"})).env
     assert (again.key, again.cached, again.state, again.path) == (first.key, True, "ready", first.path)
     assert len(_builds(app)) == 1 and _venvs(tmp_path) == 1               # this server knew it: nothing was sent
-    app2 = await _ssh(tmp_path)                                           # a restarted server, the same facility
+    app2 = await _ssh(tmp_path, before=app)                               # a restarted server, the same facility
     st = await server._ensure_endpoint_up(app2, "compute", env={"requirements": REQS})
     assert (st.env.cached, st.env.path, st.env.state) == (True, first.path, "ready")
     assert _venvs(tmp_path) == 1                                          # found by the build's own check
@@ -907,7 +941,7 @@ async def test_ssh_a_build_never_takes_the_login_shapes_worker_and_never_holds_t
     out = await server._run_shell(app, "true", agent_call=True)
     internal = await app.login_channel.runner(app)("true")
     assert out.phase == internal.phase == "complete"
-    assert envs.REFUSED in app.shapes["compute"].runner.commands[-1]          # the agent's command: activated
+    assert envs.REFUSED in node_block.asked_to_run(app.world)[-1]             # the agent's command: activated
     assert envs.REFUSED not in app.shapes["login"].runner.commands[-1]        # hpc-bridge's own: never
 
 
@@ -964,8 +998,8 @@ async def test_ssh_a_block_newly_confirmed_checks_the_sessions_env_again_and_a_c
     victim = next(Path(e.path).glob("lib/python*/site-packages/six/__init__.py"))
     _writable(e.path)
     victim.unlink()
-    app.shapes["compute"].spend_confirmed = False                                  # the block reaped: a new yes
-    st = await server._ensure_endpoint_up(app, "compute", confirm_spend=True)
+    await node_block.ended(app.world)                                              # the block is over: a new yes
+    st = await _block_up(app)
     assert st.status == "up" and len(_builds(app, compute=False)) == 2 and _builds(app, compute=True) == [], st
     assert st.env.state == "ready" and st.env.cached is False and victim.is_file(), st.env
 
@@ -1074,8 +1108,8 @@ async def test_a_jobs_script_activates_its_env_after_the_sessions_and_runs_in_it
     from tests.test_batch_phase2a import _app, _confirmed
 
     sched = FakeSched(tmp_path / "sched", user="u")
-    _install_uv(sched.bin)
     app = _app(tmp_path, sched)
+    _install_uv(app.test_world.stubs)
     out = await _confirmed(app, command="python -c 'import six; print(\"SIX\", six.__version__)'",
                            env={"requirements": REQS})
     key = _key()

@@ -19,6 +19,7 @@ from hpc_bridge import binding, core, login, server, warmth
 from hpc_bridge.context import AppCtx
 from hpc_bridge.profile import Profile
 from tests.fakes import FakeCatalog, fake_entry, fake_mep_entry
+from tests.support import node_block
 from tests.test_batch_phase2a import world  # noqa: F401 - the fixture
 from tests.test_login_expired import _flow, _StoredApp, _ToolCtx
 
@@ -307,8 +308,11 @@ async def test_the_sdk_facing_reads_let_a_missing_login_out():
 @pytest.mark.parametrize("route", ROUTES)
 async def test_a_spend_question_needs_no_login(sdk_login, monkeypatch, route, tool):
     """With no login stored, a billed block's first call without confirm_spend answers needs_confirmation with the
-    block's terms, as it always did: it starts nothing and reaches no Globus, so no login is armed or waited for."""
+    block's terms, as it always did: it starts nothing and reaches no Globus, so no login is armed or waited for. (On a
+    personal route the block's node is asked over the Academy exchange: the user's consent to it is held here.)"""
     _start(monkeypatch, route)
+    if route == "ssh":
+        monkeypatch.setattr(login, "exchange_token", lambda app_factory=None: ("xchg-value-for-tests", 4e9))
     async with server.lifespan(server.mcp) as session:
         app = session.app
         ctx = _ToolCtx(app)
@@ -326,12 +330,29 @@ async def test_a_spend_question_needs_no_login(sdk_login, monkeypatch, route, to
     assert sdk_login == []
 
 
-# ---- stop_endpoint with no login (review round 1, item 3) --------------------------------------------------------
-
-async def test_a_stop_with_no_login_answers_in_structure(sdk_login, monkeypatch):
-    _start(monkeypatch, "local-dev")
+async def test_a_personal_routes_first_block_asks_for_the_sign_in_before_its_price(sdk_login, monkeypatch):
+    """With neither a login nor the consent to the exchange, a personal route's block could not be used once it ran: no
+    price is asked, nothing starts, and the answer names the one sign-in that gives both."""
+    _start(monkeypatch, "ssh")
     async with server.lifespan(server.mcp) as session:
         app = session.app
+        for said in ({}, {"confirm_spend": True}):
+            st = await server.ensure_endpoint_up(_ToolCtx(app), shape="compute", **said)
+            assert (st.status, st.block_state, st.block) == ("down", "cold", None), st
+        assert "hpc-bridge login" in st.notice and "nothing bills" in st.notice, st.notice
+        assert not any(rt.spend_confirmed for rt in app.shapes.values())
+    assert sdk_login == []
+
+
+# ---- stop_endpoint with no login (review round 1, item 3) --------------------------------------------------------
+# On a personal route: its block's cancel is a scheduler command that goes to the login node over Globus Compute. The
+# stop of an endpoint the user runs, as a facility endpoint's, is local and needs no login.
+
+async def test_a_stop_with_no_login_answers_in_structure(sdk_login, monkeypatch):
+    _start(monkeypatch, "ssh")
+    async with server.lifespan(server.mcp) as session:
+        app = session.app
+        app.state.endpoint_id = str(uuid.uuid4())   # connected, and the login left since
         st = await server.stop_endpoint(_ToolCtx(app))
     assert st.status == "draining" and st.spend_stopped is not True, st
     assert st.notice.startswith("The stop could not release anything: no Globus login is stored"), st.notice
@@ -356,9 +377,10 @@ async def test_a_stop_whose_step_meets_no_login_answers_in_structure(sdk_login, 
 # ---- the words (review round 1, item 4) ----------------------------------------------------------------------------
 
 async def test_a_teardown_with_no_login_says_it_once_with_no_double_stop(sdk_login, monkeypatch):
-    _start(monkeypatch, "local-dev")
+    _start(monkeypatch, "ssh")
     async with server.lifespan(server.mcp) as session:
         app = session.app
+        app.state.endpoint_id = str(uuid.uuid4())   # connected, and the login left since
         st = await server.teardown_endpoint(_ToolCtx(app))
     assert st.notice.count("No Globus login is stored") == 1 and ".." not in st.notice, st.notice
     assert "LoginNeededError" not in st.notice and "Then call teardown_endpoint again" in st.notice
@@ -516,9 +538,9 @@ async def test_a_facility_endpoints_stop_and_teardown_with_no_login_run_as_with_
     assert "Globus Compute" not in left.notice and "STILL RUNNING" not in left.notice
 
 
-async def test_an_ssh_stop_with_no_login_stops_admission_first_and_names_the_block(monkeypatch):
-    # (no `sdk_login` trap here: a FakeFacility has no SDK behind it, and recording the block's request reads this
-    # process's start time with `ps` — local, which the trap's subprocess guard would refuse)
+async def test_an_ssh_stop_with_no_login_stops_admission_first_and_names_the_block(world, monkeypatch):  # noqa: F811
+    # (no `sdk_login` trap here: the world's login node is this machine's own bash, which the trap's subprocess guard
+    # would refuse)
     from hpc_bridge import work_queue
 
     paused = []
@@ -526,16 +548,18 @@ async def test_an_ssh_stop_with_no_login_stops_admission_first_and_names_the_blo
     monkeypatch.setattr(work_queue, "pause_all",
                         lambda app_, why: (paused.append((why, app_.lock.locked())), real(app_, why))[1])
     store = _Store()
-    app = _fake_session(_flow(store))
-    up = await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert up.status == "up", up
-    rt = app.shapes["compute"]
-    rt.block.job = "4242"
+    app = world.app
+    app.login_flow = _flow(store)
+    job = (await node_block.up(world, partition="main", walltime="01:00:00")).block_job_id
     store.present = False   # the login leaves
     st = await server._stop_endpoint(app)
     assert paused and all(locked for _, locked in paused), paused   # admission stopped first, under the lock
-    assert st.status == "draining" and st.block_state == "warm" and st.block_job_id == "4242", st
-    assert st.spend_stopped is False and "scheduler job 4242" in st.notice and "authenticate()" in st.notice
+    assert st.status == "draining" and st.block_state == "warm" and st.block_job_id == job, st
+    assert st.spend_stopped is False and f"scheduler job {job}" in st.notice and "authenticate()" in st.notice
+    assert world.sched.job(job)["state"] == "RUNNING"   # no cancel went, and none is claimed
+    store.present = True   # the user has logged in: the same call ends it
+    st = await server._stop_endpoint(app)
+    assert st.status == "down" and world.sched.job(job)["state"] == "CANCELLED", st
 
 
 @pytest.mark.parametrize("tool", ["ensure_endpoint_up", "run_shell"])
@@ -593,11 +617,11 @@ async def test_the_background_batch_loop_never_arms_a_login(monkeypatch):
 @pytest.mark.parametrize("login", ["stored", "lands-in-the-wait", "never"])
 async def test_a_block_confirmed_in_an_envelope_is_reserved_once(world, monkeypatch, login):  # noqa: F811
     from hpc_bridge import login_gate
+    from hpc_bridge.ledger import JOB_LIVE
     from tests.test_batch_phase2a import _confirmed, _envelope_of
 
     out = await _confirmed(world.app, command="sleep 60", envelope={"cap": 100})
     eid = _envelope_of(out)
-    server._shape_runtime(world.app, "compute").user_endpoint_config["walltime"] = "01:00:00"
     store = _Store(present=login == "stored")
     world.app.login_flow = _flow(store)
 
@@ -609,15 +633,17 @@ async def test_a_block_confirmed_in_an_envelope_is_reserved_once(world, monkeypa
 
     _orig = login_gate._start_login_and_wait
     monkeypatch.setattr(login_gate, "_start_login_and_wait", landed)
-    await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main")
+    st = await server._ensure_endpoint_up(world.app, "compute", confirm_spend=True, partition="main",
+                                          walltime="01:00:00")
     rows = [j for j in world.app.ledger.jobs(envelope_id=eid) if j.get("source") == "pool_block"]
-    live = [j for j in rows if j["state"] == "reserved"]
+    live = [j for j in rows if j["state"] in JOB_LIVE]
     rt = world.app.shapes["compute"]
     if login == "never":
-        assert live == [] and rt.block.reservation is None and not rt.spend_confirmed, rows
+        assert live == [] and rt.block.driver is None and not rt.spend_confirmed, rows
         assert [j["state"] for j in rows] == ["refused"]
     else:
-        assert len(live) == 1 and rt.block.reservation == live[0]["id"] and rt.spend_confirmed, rows
+        assert len(live) == 1 and rt.block.driver.row == live[0]["id"] and rt.spend_confirmed, rows
+        assert live[0]["native_id"] == st.block_job_id is not None, (rows, st)   # the block's own job, and it alone
 
 
 # ==== review round 3 ===============================================================================================
@@ -660,19 +686,18 @@ def _idle_presumed(rt, window):
     _age(rt, window + _IDLE_GRACE_S + 10)
 
 
-async def test_a_block_presumed_released_that_may_still_be_up_is_named_by_a_no_login_stop():
-    store = _Store()
-    app = _fake_session(_flow(store))
-    assert (await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)).status == "up"
+async def test_a_block_presumed_released_that_may_still_be_up_is_named_by_a_no_login_stop(monkeypatch):
+    from tests.test_mep_stop_names_block import IDLE, _warm
+
+    app, _r = await _warm(monkeypatch, "77")
     rt = app.shapes["compute"]
-    rt.block.job = "77"
-    _idle_presumed(rt, 600)
+    _idle_presumed(rt, IDLE)
     await server._run_shell(app, "true", shape="compute")   # the idle presumption: released, but up until its end
     assert rt.presumed.job == "77" and rt.block.since is None and not rt.spend_confirmed
-    store.present = False   # the login leaves
+    app.login_flow = _flow(_StoredApp(required=True))   # the login leaves
     st = await server._stop_endpoint(app)
     assert st.status == "draining" and st.block_state == "warm" and st.block_job_id == "77", st
-    assert st.spend_stopped is False and "scheduler job 77" in st.notice
+    assert st.spend_stopped is not True and "scancel 77" in st.notice, st
 
 
 async def test_a_facility_block_presumed_released_that_may_still_be_up_is_never_said_down_with_no_login(monkeypatch):

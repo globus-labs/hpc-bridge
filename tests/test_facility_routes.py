@@ -42,6 +42,7 @@ from hpc_bridge.facility_manager import FacilityManager, Pin
 from hpc_bridge.models import ShellOutcome
 from hpc_bridge.profile import Profile
 from tests.fakes import MEP_UUID, FakeCatalog, FakeFacility, fake_entry, fake_mep_entry
+from tests.support.node_block import asks, node_jobs, on_node, submitted, yes  # noqa: F401 - the fixture
 from tests.support.runners import _FakeRunner, _Res
 
 SEED_DIR = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog" / "seed"
@@ -1020,7 +1021,8 @@ async def test_the_sophia_seed_offers_a_personal_route_proven_live_on_2026_12_11
     assert _ingested("alcf-sophia.yaml")["subject"] == "alcf:sophia"
 
 
-async def test_the_deltaai_seed_offers_a_personal_route_proven_live_on_2026_12_11():
+@pytest.mark.usefixtures("node_jobs")
+async def test_the_deltaai_seed_offers_a_personal_route_proven_live_on_2026_12_11(tmp_path):
     """NCSA DeltaAI (added 2026-12-11): no facility endpoint (its running-jobs guide has no MEP section), so one route,
     your own endpoint over SSH, signed in as on Delta's personal route (the NCSA password and Duo). From the probe's free
     check that day, curated: the two partitions NCSA documents, `ghx4` (the default) and `ghx4-interactive`, shared
@@ -1059,20 +1061,18 @@ async def test_the_deltaai_seed_offers_a_personal_route_proven_live_on_2026_12_1
     # the first block, as the server words and sends it: a slice with its one GPU, costed summed (MAX_TRES would bill 500)
     from hpc_bridge.facility.remote import SlurmFacility
     from tests.test_resource_requests import _Sized
-    from tests.test_spend_terms import _runners
 
     real = SlurmFacility(profile_from_catalog_entry(ai, user="x-u", account="abcd-dtai-gh"), cli=None)
-    real.takes_resources = True
-    app = AppCtx(facility=_Sized(real), profile=Profile())
-    _runners(app)
-    b = (await server._ensure_endpoint_up(app, shape="compute", account="abcd-dtai-gh")).block
+    w = on_node(AppCtx(facility=_Sized(real), profile=Profile()), tmp_path)
+    b = (await server._ensure_endpoint_up(w.app, shape="compute", account="abcd-dtai-gh")).block
     # 649.99 billing units (summed: 590.9 for its 30 min walltime, and the 3 min a facility may bill past it), quoted in
     # DeltaAI's allocation unit since 2026-12-13: GH200 GPU-hours, ÷ 1000
     assert (b.queue, b.whole_node, b.cores_per_node, b.gpus_per_node, b.max_charge, b.charge_unit) == (
         "ghx4", False, 8, 1, 0.65, "GPU-hours"), b
     assert (b.charge_basis or "").endswith(" = 649.99 billing units, 1000 per GPU-hour"), b.charge_basis
-    await server._ensure_endpoint_up(app, shape="compute", confirm_spend=True)
-    assert "#SBATCH --gpus-per-node=1" in (app.built[-1].get("scheduler_options") or ""), app.built[-1]
+    await yes(w)
+    assert len(submitted(w)) == 1
+    assert {"--partition=ghx4", "--account=abcd-dtai-gh", "--cpus-per-task=8", "--gres=gpu:1"} <= set(asks(w)), asks(w)
 
 
 # (Delta offers both since 2026-12-09: tests/test_partition_shapes_delta_route.py)
@@ -1509,15 +1509,18 @@ async def test_a_refused_personal_route_names_the_registry_id_whatever_was_typed
 
 
 @pytest.mark.skipif(__import__("shutil").which("bash") is None, reason="needs bash")
+@pytest.mark.usefixtures("node_jobs")
 async def test_an_ssh_campaigns_abort_refusal_off_its_endpoint_says_nothing_of_facility_campaigns(tmp_path):
-    """Guard (kills A1): an SSH campaign refused an abort because another endpoint is bound is no facility campaign —
-    the refusal says nothing of staying drain-only on a facility endpoint, nor points at a route."""
+    """Guard (kills A1): an SSH campaign refused an abort because another facility is bound is no facility campaign —
+    the refusal says nothing of staying drain-only on a facility endpoint, nor points at a route: it says where to
+    connect."""
     from tests.test_campaign_phase3a import _opened, _world
 
     w = _world(tmp_path)
     out = await _opened(w.app)
-    w.app.state.endpoint_id = "22222222-3333-4444-5555-666666666666"   # another endpoint: no channel to its pool here
+    w.app.machine = "otherhpc"                                        # another facility: no channel to its pool here
+    w.app.state.endpoint_id = "22222222-3333-4444-5555-666666666666"
     r = await server._cancel(w.app, out.campaign.campaign_id, "abort")
     notice = r.notice or ""
-    assert r.status == "refused" and "drain-only" in notice, r
+    assert r.status == "refused" and "connect_facility to fakehpc first" in notice and "drain-only" not in notice, r
     assert "stays on the endpoint it started on" not in notice and "lifts these limits" not in notice, notice
