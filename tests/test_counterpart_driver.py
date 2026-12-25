@@ -413,6 +413,19 @@ async def test_the_hand_cancel_of_a_job_with_no_id_goes_by_its_name(w, monkeypat
     assert st.status == "draining" and all(cmd in st.notice for cmd in by_hand), st
 
 
+async def test_a_stop_with_the_login_endpoint_offline_leaves_the_cancel_to_the_user(w, monkeypatch):
+    """The cancel goes through the login endpoint: with its manager gone the job runs on, and another stop sends
+    nothing either."""
+    await _yes(w)
+    w.app.facility.manager_up = False
+    _kill_logins(monkeypatch, lambda cmd: "unsent")
+    st = await stopping._stop_endpoint(w.app)
+    cancel = {"slurm": "scancel", "pbs": "qdel"}[w.kind]
+    assert (st.status, bool(st.spend_stopped), _row(w)["state"] in JOB_LIVE) == ("draining", False, True), st
+    assert f"`{cancel} {_row(w)['native_id']}`" in st.notice, st
+    assert "OFFLINE" in st.notice and "Call stop_endpoint again in a few" not in st.notice, st
+
+
 @pytest.mark.slow
 async def test_a_cancelled_call_and_two_at_once_make_one_job(w, monkeypatch):
     real, gate, there = node_job.submit, asyncio.Event(), asyncio.Event()
@@ -1905,15 +1918,21 @@ async def test_a_block_that_never_came_to_a_submit_costs_nothing_once_its_server
     assert not ledger_of(w2.app).open_blocks(EID)
 
 
-async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged(w, monkeypatch):
-    """A pilot of the endpoint's leaves the same row: its job is not known, and may have billed."""
+async def test_a_block_no_record_says_is_a_job_of_ours_is_still_charged_and_named(w, monkeypatch):
+    """A block that an older hpc-bridge had the endpoint start leaves the same row: its job is not known, and may have
+    billed, or still bill."""
     row = await _reserved_only(w, monkeypatch, "mailbox")
     w2 = _later(w)
     with ledger_of(w2.app)._tx() as c:
         c.execute("update block set row = null")
     st = await stopping._stop_endpoint(w2.app)
     row = ledger_of(w2.app).job(row["id"])
-    assert (st.status, row["state"], row["charged"]) == ("down", "done", row["worst_case"]), (st, row)
+    assert (st.status, row["state"], row["charged"]) == ("draining", "done", row["worst_case"]), (st, row)
+    assert st.spend_stopped is False and "a block that an older hpc-bridge asked for" in st.notice
+    assert ledger_of(w2.app).open_blocks(EID)                              # …until a teardown, or its latest end
+    _deletes(w2)
+    st = await stopping._teardown_endpoint(w2.app)
+    assert st.status == "down" and not ledger_of(w2.app).open_blocks(EID), st
 
 
 # ---- a long queue ----------------------------------------------------------------------------------------------------
