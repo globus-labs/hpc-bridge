@@ -391,6 +391,12 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   each in a session of its own, ran on after a stop had said `down`. It now tells its commands to end, kills what is
   left after 6 s, and then ends itself. In a swarm of several nodes on such a cluster this holds for the first node; on
   the others, commands still run until the dead-man time.
+- **A command cut by its block's end no longer reads as `complete`, exit code 0** (`session_shell.wrap`). A shell that a
+  signal ended left the exit code of the last thing it had run, mostly 0, and `poll_task` read that from the session's
+  directory once the service had no result. It now leaves 143 (TERM) or 129 (HUP), or 141 (PIPE: the reader of its
+  output was ended first), and `poll_task` says that a signal ended the command and that its output may be partial. A
+  command that had ended by itself keeps its own exit code, and its directory and variables are saved, also where the
+  signal comes while they are being saved.
 - **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
   ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is
