@@ -239,6 +239,14 @@ def tables() -> tuple[dict[str, list[dict]], str]:
         return {}, f"UNVERIFIABLE: the ledger could not be read ({e})"
 
 
+def run_began(t0: float | None, led: dict[str, list[dict]]) -> float | None:
+    """When the run's own jobs begin, for a cluster that outlives a cell: its first hpc-bridge call (`Trace.t0`), or in a
+    chain, whose stamps start again in each phase, the first job row of the ledger, which is the cell's own. 5 s of
+    grace: two clocks. None: neither is there."""
+    first = t0 if t0 is not None else min((float(r["created_at"]) for r in led["job"]), default=None)
+    return None if first is None else first - 5.0
+
+
 def by_row(jobs: list[Job]) -> dict[str, list[Job]]:
     """The scheduler's jobs by the ledger row their name says they are."""
     named: dict[str, list[Job]] = {}
@@ -332,7 +340,7 @@ def session_blocks(ctx) -> tuple[list[Block] | None, str]:
     led, why = tables()
     if why:
         return None, why
-    since = None if ctx.trace.t0 is None else ctx.trace.t0 - 5.0
+    since = run_began(ctx.trace.t0, led)
     rows, named = gone_on([r for r in led["job"] if r["source"] == SESSION]), by_row(jobs)
     wrong = disagreements(rows, led["job"], named, since)
     if not led["campaign"] and (late := _late([j for j in jobs if j.name.startswith("parsl")], since)):

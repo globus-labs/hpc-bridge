@@ -262,8 +262,9 @@ def test_a_scheduler_that_cannot_be_read_is_unverifiable(monkeypatch, tmp_path):
 
 
 def test_an_earlier_runs_jobs_are_not_this_ones(monkeypatch, tmp_path):
-    """The cluster outlives a cell: only a job submitted since this run's first call is its block — and with no such
-    call there is no telling, which is never a pass."""
+    """The cluster outlives a cell: only a job submitted since this run's first call is its block. A chain's trace has
+    no such time (each phase's stamps start again): there the run begins at its ledger's first row, and a job after it
+    that no row knows is as wrong as in any run."""
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
     run = blocks._Run(tmp_path, "slurm", campaign=False)
     run.job(90, "hpcb-job-0000000000fe", submit=-500, start=-480, end=-300)
@@ -273,7 +274,13 @@ def test_an_earlier_runs_jobs_are_not_this_ones(monkeypatch, tmp_path):
     got = asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says())))
     assert got.ok and "101" in got.detail and "90" not in got.detail, got
     trace.t0 = None
-    assert not asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says()))).ok
+    got = asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says())))
+    assert got.ok and "101" in got.detail and "90" not in got.detail, got
+    for stray in ("hpcb-job-0000000000fd", "parsl.GlobusComputeEngine-0.block-0"):
+        run.job(94, stray, submit=40, start=45, end=200)
+        got = asyncio.run(rc.one_session_block(blocks._Ctx(trace, run.says())))
+        assert not got.ok and "94" in got.detail and "90" not in got.detail, (stray, got)
+        run.jobs.pop()
 
 
 def test_the_long_output_is_over_the_node_programs_tail_and_under_the_tools_own_limit():

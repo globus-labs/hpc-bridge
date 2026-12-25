@@ -527,6 +527,7 @@ def test_the_envelopes_first_ask_waits_out_the_install_too(monkeypatch, tmp_path
 def test_the_script_waits_for_the_blocks_bills_without_a_call(run, monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     _fast(monkeypatch)
+    monkeypatch.setattr(cc, "BILLED_WAIT_S", 60.0)
     run.block(1)
     run.set("job", _bid(1), state="running")
     looks = []
@@ -560,7 +561,8 @@ def test_the_scoped_cell_reads_the_blocks_right_after_the_abort(run, monkeypatch
         run.campaign(cid, reserved, state="open")
     run.block(1, "CANCELLED", reserved="job-0000000000d1")
     run.block(2, "RUNNING", end=None, listed="RUNNING", reserved="job-0000000000d2")
-    run.job(41, "hpcb-job-000000000041", "RUNNING", end=None, listed="RUNNING")   # _Build's session block: job 41
+    run.session_block(0x41, "RUNNING", end=None, job=False, native_id=run._native(41))         # _Build's session block
+    run.job(41, "hpcb-job-000000000041", "RUNNING", end=None, listed="RUNNING")
 
     def world(cmd, timeout=60, host=None):
         return (0, "2\n") if "meta.json" in cmd else (0, run.says()) if "HPCB_SCHED" in cmd else (1, "")
