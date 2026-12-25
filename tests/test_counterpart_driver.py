@@ -1461,6 +1461,27 @@ async def test_other_terms_beside_an_earlier_block_ask_first(pbs):
     assert (st.status, len(_submits(w2))) == ("needs_confirmation", 1) and native in st.notice, st
 
 
+async def test_a_yes_beside_an_earlier_block_that_no_row_counts_is_asked_again(pbs, monkeypatch):
+    """The user knows of the block an earlier server left and says yes to other terms while the ledger is busy: nothing
+    is submitted, and the answer names the block that runs on, never `down`."""
+    await _up(pbs)
+    native = _row(pbs)["native_id"]
+    w2 = _later(pbs)
+    assert native in (await _yes(w2, walltime="00:30:00")).notice
+
+    def busy(*_a, **_kw):
+        raise LedgerBusy("another process holds the ledger")
+
+    with monkeypatch.context() as held:
+        held.setattr(Ledger, "reserve_job", busy)
+        st = await _yes(w2, walltime="00:30:00")
+    assert (st.status, st.reason, st.block_state) == ("needs_confirmation", "ledger_unreadable", "cold"), st
+    assert native in st.notice and "was not submitted" in st.notice, st.notice
+    assert (len(_submits(w2)), _cancels(w2), w2.compute, _live(w2)) == (1, [], [], [native])
+    st = await _yes(w2, walltime="00:30:00")
+    assert (st.status, len(_submits(w2))) == ("provisioning", 2), st
+
+
 @pytest.mark.slow
 async def test_a_command_is_polled_after_a_restart(w):
     await _up(w)
