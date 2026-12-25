@@ -13,7 +13,8 @@ installed plugin only when that version changes); git tags mark releases.
   hpc-bridge cannot confirm that and says so, with the command to check it. An open campaign of an earlier version is
   not run: end it with the version that opened it.
 - **Upgrade hpc-bridge on every computer that shares an endpoint.** An endpoint this version configures serves the login
-  node only, with no compute template, so an older version's compute commands would run on the login node.
+  node only. An older version's login-node commands still work there, but its compute commands are refused, with a
+  message that says to upgrade. An endpoint that is already running keeps its old configuration until it next starts.
 - **Compute on a facility you reach over SSH now needs your consent to the Academy exchange**, and compute nodes that
   can reach `exchange.academy-agents.org`. The first call that needs a block asks for it in your browser and waits for
   you, with stewards on or off; nothing is submitted before you approve. Login-node commands, `submit_job` and

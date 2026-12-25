@@ -235,6 +235,7 @@ async def test_an_older_hpc_bridges_compute_config_is_refused_with_what_to_do(wr
     said = " ".join(f"TaskExecutionFailed: Unable to start user endpoint process for {'u' * 32} [exit code: 73; "
                     f"(ValidationError) {refused.value}]".split())[:600].replace("' '", "")
     assert "This endpoint runs login-node commands only" in said and "upgrade hpc-bridge on the computer" in said
+    assert "connect to the facility by name" in said, said   # (one of today's, bound to it by its id, is told that too)
     # the template alone refuses it too, where the schema file is gone or not read
     with pytest.raises(jinja2.UndefinedError, match="compute_blocks_require_newer_hpc_bridge"):
         _render(written["user_config_template.yaml.j2"], uec)

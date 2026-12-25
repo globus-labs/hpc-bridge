@@ -2960,7 +2960,7 @@ async def after_stop(app: AppCtx, st: EndpointStatus, choice: str | None, cancel
         st.notice = (f"{st.notice or ''} The scheduler's figure for what the block billed was not read yet: "
                      f"{' or '.join(f'status({e!r})' for e in sorted(unread))} reads it"
                      + (", unless this PBS server keeps no job history: hpc-bridge's own estimate then stands."
-                        if scheduler_of(app) == "pbs" else ".")).strip()
+                        if sched_of(app).may_keep_no_history else ".")).strip()
     if notes:
         st.notice = f"{st.notice or ''} {' '.join(notes)}".strip()
     try:

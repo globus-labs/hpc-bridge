@@ -71,6 +71,10 @@ class SchedulerAdapter(Protocol):
         squeue fills them in); PBS's qstat lists both."""
         ...
     @property
+    def may_keep_no_history(self) -> bool:
+        """Whether its accounting may know nothing of an ended job: a PBS server's job history is the site's choice."""
+        ...
+    @property
     def arrays_must_rerun(self) -> bool:
         """Whether an array job must stay rerunnable (qsub refuses a non-rerunable array job)."""
         ...
@@ -179,6 +183,7 @@ class SlurmAdapter:
     pool_overrun_blocks: int = 1
     states_billing: bool = True
     accounting_misses_queued: bool = True
+    may_keep_no_history: bool = False
     arrays_must_rerun: bool = False
     has_select: bool = False
     bare_walltime_is_seconds: bool = False
@@ -236,6 +241,7 @@ class PbsAdapter:
     pool_overrun_blocks: int = 2
     states_billing: bool = False
     accounting_misses_queued: bool = False
+    may_keep_no_history: bool = True
     arrays_must_rerun: bool = True
     has_select: bool = True
     bare_walltime_is_seconds: bool = True

@@ -1581,7 +1581,8 @@ engine:
 # quotes the refused key's part of this and the asking hpc-bridge shows the first 600 characters of it: so each key says
 # what to do, first, and in few words.
 _UPGRADE = ("This endpoint runs login-node commands only. For compute blocks, upgrade hpc-bridge on the computer that "
-            "sent this (to a version after 0.1.39).")
+            "sent this (to a version after 0.1.39), and connect to the facility by name, not with "
+            "HPC_BRIDGE_ENDPOINT_ID.")
 _LOGIN_SCHEMA = json.dumps({
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
