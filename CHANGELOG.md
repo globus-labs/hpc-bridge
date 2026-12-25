@@ -57,8 +57,10 @@ Also changed:
   reading made while it was queued is not taken as its bill. A block that ran out with nobody asking is billed to its
   end, not for what it had run when it was last read, and its figure no longer goes on after the stop. So is a job of
   `submit_job`'s, or an adopted one.
-- A teardown of your own endpoint ends the blocks of your other sessions on it, as it always did, and now says so. A
-  stop with nothing connected ends a gone session's block also where a running session has one on the same endpoint.
+- A teardown of your own endpoint is refused while another running session has a block on it: it names that job, cancels
+  nothing and leaves the endpoint as it is. Call `stop_endpoint` in that session first. A teardown that could not read
+  its record of an older version's blocks now says so, and is never `down`.
+- A stop with nothing connected ends a gone session's block also where a running session has one on the same endpoint.
 - An endpoint you run yourself: a stop answers `draining` where it said `down`, and a teardown disconnects without
   saying that spend stopped. hpc-bridge cannot cancel a block there. `open_campaign` is refused there, for a campaign's
   blocks are jobs on a facility that names its scheduler; `run_batch` runs rows on the session's block.
