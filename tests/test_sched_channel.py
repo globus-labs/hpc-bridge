@@ -269,13 +269,47 @@ async def test_a_receipt_names_the_job_the_scheduler_does_not_list_yet(w, wire):
     assert (row["state"], str(row["native_id"]).split(".")[0]) == ("queued", str(job["id"]))
 
 
+CUT_OFF = "kill -9 $(ps -o ppid= -p $PPID) $PPID"   # the submit's shell dies before it notes what came of it
+
+
 async def test_a_submit_that_began_and_was_cut_off_is_given_up_only_once_it_must_be_over(w):
     """Its process died before it could note what came of it: the scheduler's word counts only once a submit that began
     then has surely ended, on the login node's own clock."""
-    _stub(w, _submitter(w), "kill -9 $(ps -o ppid= -p $PPID) $PPID")
+    _keeps_history(w)
+    _stub(w, _submitter(w), CUT_OFF)
     assert (await _submit(w)).fate == "unknown"
     assert (await _read(w, after_s=sched_channel.SUBMIT_SETTLE_S - 5))["state"] == "submit_unknown"
     _is_settled(w, await _read(w, after_s=10))
+
+
+def _keeps_history(w, *, since_s: float = 30 * HOUR, clock_shown: bool = False) -> None:
+    """The scheduler still lists a job of the user's that ended `since_s` ago; `clock_shown`: and one that runs, so a
+    PBS reading's times are known to read true."""
+    end = w.clock.t - since_s
+    w.sched.add_job(name="older", state="COMPLETED", start_time=end - 60, end_time=end, elapsed=60)
+    if clock_shown:
+        w.sched.add_job(name="other", state="RUNNING", start_time=w.clock.t - 60, elapsed=60)
+
+
+@pytest.mark.parametrize(("older", "shown"), [
+    ({}, False), ({"since_s": 2 * HOUR}, False), ({"since_s": 2 * HOUR, "clock_shown": True}, True),
+    ({"since_s": -60, "clock_shown": True}, False), ({"since_s": 30 * HOUR}, True)])
+async def test_a_job_that_may_have_come_and_gone_is_no_job_only_where_the_reading_would_show_it(w, older, shown):
+    """The submit made a job that ran and ended, and nothing noted it. PBS drops ended jobs after a while, or keeps
+    none: a listing without it proves there was none only where it still shows one that ended before the submit began."""
+    if older:
+        _keeps_history(w, **older)
+    _submitter_that(w, CUT_OFF)
+    assert (await _submit(w)).fate == "unknown"
+    job = str(w.sched.submitted()[-1]["id"])
+    w.sched.set(job, state="COMPLETED", start_time=w.clock.t, end_time=w.clock.t + 9, elapsed=9)
+    w.sched.knob(hide_sacct=[job], hide_squeue=[job])
+    row = await _read(w, after_s=sched_channel.SUBMIT_SETTLE_S + 10)
+    if shown or w.scheduler == "slurm":   # (Slurm's accounting keeps what ended)
+        assert (row["state"], job_hold(row)) == ("refused", 0)
+        return
+    assert (row["state"], row["native_id"], job_hold(row)) == ("ended", None, 1.0) and _held(w) >= 1.0
+    assert (await _read(w, n=3))["state"] == "ended" and job_hold(ledger_of(w.app).job(JOB)) == 1.0
 
 
 # ---- an answer that sent nothing -------------------------------------------------------------------------------------
@@ -303,6 +337,59 @@ async def test_a_submit_another_reading_gave_up_while_it_was_on_its_way_says_so(
     assert (out.fate, out.cause) == ("not_sent", "stopped")
     assert w.sched.submitted() == []
     _is_settled(w, led.job(JOB))
+
+
+def _read_meanwhile(w, *, asked: bool, before=lambda native: None) -> None:
+    """Another server reads the scheduler after the submit ran and before its answer is on the row; `before`: what
+    became of the job by then; `asked`: a cancel came too."""
+    led, other, real = ledger_of(w.app), another_server_beside(w), sched_jobs._submit_script
+
+    async def meanwhile(app, job_id, *args):
+        got = await real(app, job_id, *args)
+        w.clock.advance(30)
+        before(str(w.sched.submitted()[-1]["id"]))
+        if asked:
+            led.update_job(job_id, cancel_requested=1)
+        await governance.tick(other)
+        return got
+
+    w.mp.setattr(sched_jobs, "_submit_script", meanwhile)
+
+
+def _over(w, state: str = "COMPLETED"):
+    return lambda native: w.sched.set(native, state=state, start_time=w.clock.t - 20, end_time=w.clock.t, elapsed=20)
+
+
+def _cancels(w) -> list[str]:
+    return [a for call in w.sched.calls({"pbs": "qdel", "slurm": "scancel"}[w.scheduler]) for a in call[1:]]
+
+
+@pytest.mark.parametrize("asked", [False, True])
+async def test_what_a_reading_said_of_a_job_before_its_submits_answer_came_stands(w, asked):
+    _read_meanwhile(w, asked=asked, before=_over(w))
+    out = await _submit(w)
+    (job,), row = w.sched.submitted(), ledger_of(w.app).job(JOB)
+    assert (row["state"], str(row["native_id"]).split(".")[0]) == ("done", str(job["id"]))
+    assert (out.fate, str(out.native).split(".")[0]) == ("submitted", str(job["id"]))
+    assert job_hold(row) == pytest.approx(20 / HOUR, rel=0.01)   # what it billed, and nothing more
+    # a cancel that came meanwhile goes to the scheduler all the same
+    assert [a.split(".")[0] for a in _cancels(w)] == ([str(job["id"])] if asked else [])
+
+
+async def test_a_receipt_brings_back_a_job_a_reading_gave_up_meanwhile(w):
+    led, real = ledger_of(w.app), sched_jobs._submit_script
+
+    async def meanwhile(app, *args):
+        got = await real(app, *args)
+        led.update_job(JOB, state="refused", reason=f"{governance.NO_JOB}: none is listed")
+        return got
+
+    w.mp.setattr(sched_jobs, "_submit_script", meanwhile)
+    out = await _submit(w)
+    row = led.job(JOB)
+    assert out.fate == "submitted" and (row["state"], row["native_id"]) == ("queued", out.native)
+    assert row["reason"] is None and job_hold(row) == 1.0
+    assert (await _read(w))["state"] == "queued" and _held(w) >= 1.0
 
 
 def another_server_beside(w):
@@ -352,6 +439,7 @@ async def test_an_error_that_leaves_it_open_whether_there_is_a_job_is_no_refusal
     if nth >= len(UNSURE[w.scheduler]):
         pytest.skip("no such text")
     said = UNSURE[w.scheduler][nth].replace("\n", "\\n")
+    _keeps_history(w)
     if made:
         _submitter_that(w, f"printf '{said}\\n' >&2; exit 1")
     else:
@@ -387,6 +475,7 @@ async def test_any_other_error_is_a_refusal(w, said):
 @pytest.mark.slow
 async def test_a_submit_that_hangs_is_ended_and_looked_up(w, monkeypatch):
     monkeypatch.setattr(sched_channel, "SUBMIT_BOUND_S", 1)
+    _keeps_history(w)
     _stub(w, _submitter(w), "exec sleep 30")
     began = time.monotonic()
     out = await _submit(w)
@@ -399,7 +488,8 @@ async def test_a_submit_that_hangs_is_ended_and_looked_up(w, monkeypatch):
 
 async def _job_mode(w, wire, *then: str):
     """A submit_job whose submit's answer was lost: its answer."""
-    wire.then = list(then)
+    if wire is not None:
+        wire.then = list(then)
     said = dict(command="echo hi", partition="capacity", walltime="01:00:00", nodes=1)
     out = await server._submit_job(w.app, **said)
     if out.phase == "needs_confirmation":
@@ -411,6 +501,15 @@ async def test_submit_job_answers_busy_when_its_submit_was_not_sent(w, wire):
     out = await _job_mode(w, wire, COLD)
     assert (out.phase, out.reason) == ("busy", "login_channel_busy")
     assert not ledger_of(w.app).jobs(states=JOB_LIVE)
+
+
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize(("ended", "phase"), [("COMPLETED", "done"), ("FAILED", "failed")])
+async def test_submit_job_says_of_a_job_that_is_over_already_what_came_of_it(w, wire, asked, ended, phase):
+    _read_meanwhile(w, asked=asked, before=_over(w, ended))
+    out = await _job_mode(w, wire)
+    assert (out.phase, out.job.state) == (phase, ended)
+    assert ledger_of(w.app).job(out.job.job_id)["state"] == phase
 
 
 async def test_a_cancel_of_such_a_job_ends_it(w, wire):
@@ -463,6 +562,46 @@ async def test_a_stop_and_a_teardown_over_such_a_job_reach_down(w, wire, end, ma
     assert row["state"] == ("cancelled" if made else "refused")
     await wire.arrive()
     assert [j for j in w.sched.submitted() if j["state"] in MADE] == []
+
+
+forgets = pytest.mark.parametrize("scheduler", ["pbs"], indirect=True)   # a scheduler that keeps no ended job
+
+
+@forgets
+@pytest.mark.slow
+@pytest.mark.parametrize("end", ["cancel", "stop", "teardown"])
+async def test_a_job_that_may_have_come_and_gone_is_over_at_its_worst_case(w, end):
+    """Nothing ever says whether its submit made a job: it ends all the same, and what it may have billed counts."""
+    _stub(w, _submitter(w), CUT_OFF)
+    out = await _job_mode(w, None)
+    jid, led = out.job.job_id, ledger_of(w.app)
+    assert (out.phase, out.reason) == ("queued", "submit_unknown")
+    w.clock.advance(sched_channel.SUBMIT_SETTLE_S + 10)
+    if end == "cancel":
+        got = await server._cancel(w.app, jid, "abort")
+        assert jid in got.notice and "None" not in got.notice
+    else:
+        got = await {"stop": server._stop_endpoint, "teardown": server._teardown_endpoint}[end](w.app, jobs="cancel")
+    assert got.status == "down", got.notice
+    row = led.job(jid)
+    assert (row["state"], row["native_id"]) == ("ended", None) and job_hold(row) == row["worst_case"] > 0
+
+
+@forgets
+async def test_what_is_said_of_a_job_that_may_have_come_and_gone(w):
+    """Its figure is not known, and no answer sends the caller to wait for a reading that would say it."""
+    _stub(w, _submitter(w), CUT_OFF)
+    jid = (await _job_mode(w, None)).job.job_id
+    w.clock.advance(sched_channel.SUBMIT_SETTLE_S + 10)
+    st = await server._status(w.app, jid)
+    assert (st.job.state, st.job.billed, st.job.billed_basis) == ("ENDED", None, "worst_case")
+    assert "None" not in st.notice and "until the accounting lists it" not in st.notice
+    env = ledger_of(w.app).job(jid)["envelope_id"]
+    st = await server._status(w.app, env)
+    assert st.envelope.committed > 0
+    assert "None" not in st.notice and "until the accounting lists it" not in st.notice
+    out = await _job_mode(w, None)   # the same job again: its budget was one such job's
+    assert out.reason == "envelope_exhausted" and "wait for a reading" not in out.notice
 
 
 # ---- a campaign's block ----------------------------------------------------------------------------------------------
@@ -523,6 +662,41 @@ def test_an_abort_over_a_block_that_never_was_reaches_down(site, wire, restart):
     assert site.sched.jobs() == {}
 
 
+@forgets
+@pytest.mark.slow
+def test_an_abort_over_a_block_that_may_have_come_and_gone_reaches_down(site, wire, w):
+    _stub(w, _submitter(w), CUT_OFF)
+    site.open({"max_blocks": 1})
+    site.rows(2)
+    site.until(lambda: wire.sent == 1, "a submit")
+    assert site.cancel("abort").status == "draining"   # its submit may be running yet
+    w.clock.advance(sched_channel.SUBMIT_SETTLE_S + 10)
+    out = site.cancel("abort")
+    assert out.status == "down" and site.camp()["state"] == "closed", out.notice
+    (row,) = site.blocks()
+    assert (row["state"], row["native_id"]) == ("ended", None) and job_hold(row) == row["worst_case"] > 0
+    spend = governance.campaign_spend(site.led, site.camp())
+    assert spend.spent == spend.held == row["worst_case"]   # it may have billed that: never said to be nothing
+
+
+@forgets
+@pytest.mark.slow
+def test_blocks_that_may_have_come_and_gone_stop_the_submits(site, wire, w):
+    """Each may have billed its worst case, and none took a row: they count for the pause as any other such block."""
+    site.mp.setattr(counterpart_pool, "REST_S", 0.0)
+    _stub(w, _submitter(w), CUT_OFF)
+    site.open({"max_blocks": 1})
+    site.rows(2)
+
+    def paused():
+        w.clock.advance(60)
+        return site.camp()["state"] != "open"
+
+    site.until(paused, "paused")
+    assert site.camp()["state"] == "paused" and site.states() == ["ended"] * 3 and wire.sent == 3
+    assert all(governance.MAYBE_MADE in r["came_to_nothing"] for r in site.blocks())
+
+
 def test_an_abort_does_not_say_such_a_block_is_listed(site, wire):
     _no_answer_to_its_block(site, wire, NEVER)
     site.sched.knob(down=list(READS))
@@ -554,6 +728,14 @@ def _run(w, cmd: str) -> str:
     return subprocess.run([str(BASH), "-c", cmd], capture_output=True, text=True, env=w.login.env(), timeout=60).stdout
 
 
+def _not_run(w, said: str) -> None:
+    """The submit's directory kept it from running the submit command, and the shell says why: that is no word of the
+    scheduler's."""
+    why, mark, _ = said.partition(sched_channel.SUBMIT_NOT_RUN)
+    assert mark and why.strip() and "1234" not in said
+    assert sched_channel.submit_verdict(w.scheduler, said) is None
+
+
 def test_a_submit_that_cannot_claim_its_directory_sends_nothing(w):
     d = Path(w.home) / "job"
     d.mkdir()
@@ -562,12 +744,32 @@ def test_a_submit_that_cannot_claim_its_directory_sends_nothing(w):
         said = _run(w, sched_channel.submit_once(f"'{d}'", "echo 1234"))
     finally:
         d.chmod(0o700)
-    assert sched_channel.submit_verdict(w.scheduler, said) == "" and "1234" not in said
+    _not_run(w, said)
 
 
 def test_a_submit_in_a_directory_that_is_not_there_sends_nothing(w):
-    said = _run(w, sched_channel.submit_once(f"'{w.home}/gone'", "echo 1234"))
-    assert sched_channel.submit_verdict(w.scheduler, said) == "" and "1234" not in said
+    _not_run(w, _run(w, sched_channel.submit_once(f"'{w.home}/gone'", "echo 1234")))
+
+
+@pytest.mark.parametrize("broken", ["cd", "ln"])
+async def test_a_submit_its_directory_kept_from_running_is_not_the_schedulers_refusal(w, wire, monkeypatch, broken):
+    """Nothing reached the scheduler: the caller is told that, and the login node's own words for why."""
+    real, d = wire.login, Path(sched_jobs.job_dir(w.app, JOB).replace("$HOME", str(w.home)))
+
+    async def login(app, cmd):
+        if "HPCB_SUBMIT_RC" in cmd:
+            if broken == "cd":
+                d.rename(d.with_name("elsewhere"))
+            else:
+                cmd = 'ln() { echo "ln: failed to create symbolic link: No space left on device" >&2; return 1; }; ' + cmd
+        return await real(app, cmd)
+
+    monkeypatch.setattr(sched_channel, "_login", login)
+    got = await _submit(w)
+    assert (got.fate, got.cause) == ("not_sent", "script_refused")
+    assert {"cd": "No such file", "ln": "No space left"}[broken] in got.why and _submitter(w) in got.why
+    assert w.sched.submitted() == []
+    _is_settled(w, ledger_of(w.app).job(JOB))
 
 
 @pytest.mark.parametrize("ln", ["", "File exists", "Already exists"])   # this machine's own, GNU's words, uutils'

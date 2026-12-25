@@ -371,12 +371,15 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
 - **A job whose submit got no answer is settled.** When the login node did not answer an `sbatch` or `qsub`, the job
   stayed `submit_unknown` for ever if there was none: its worst case stayed in the envelope, `cancel`, `stop_endpoint`
   and `teardown_endpoint` answered `draining` without end, and a campaign of one block
-  (`HPC_BRIDGE_COUNTERPART_POOL=1`) stopped. Now the next reading of the scheduler finds the job, or proves that there is
-  none and that the submit can no longer run; the job is then `refused` and holds nothing. A submit runs at most once,
-  however late it arrives (vault `Modules/sched_channel.md`, "A job's submit"). Also: an error that leaves it open whether
-  the scheduler took the job (a timed-out connection) is no longer read as a refusal; a submit that was certainly not
-  sent releases its reservation at once; an `sbatch` or `qsub` that takes over 3 minutes is ended and its job looked for;
-  and an answer about such a job says that it is looked for by its name, never that it is listed or bills until a time.
+  (`HPC_BRIDGE_COUNTERPART_POOL=1`) stopped. Now the next reading of the scheduler finds the job, or proves that there
+  is none and that the submit can no longer run; the job is then `refused` and holds nothing. Where the scheduler
+  forgets ended jobs (PBS) and the submit did run, it may never be known whether there was one: the job is then `ENDED`
+  and its worst case stays counted. A submit runs at most once, however late it arrives (vault
+  `Modules/sched_channel.md`, "A job's submit"). Also: an error that leaves it open whether the scheduler took the job
+  (a timed-out connection) is no longer read as a refusal; a submit that was certainly not sent releases its
+  reservation at once; an `sbatch` or `qsub` that takes over 3 minutes is ended and its job looked for; and an answer
+  about such a job says that it is looked for by its name, never that it is listed or bills until a time. And a job
+  directory the login node cannot enter or write in (a full disk) is said as that, not as the scheduler's refusal.
 - **A process that is over no longer counts as work on a swarm's node** (`counterpart._Command.live`). One that a
   finished command left in its process group, on a node where nothing collects orphans (a container whose first process
   is `slurmd`), kept the node "running" work for as long as its job.
@@ -388,17 +391,21 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   each in a session of its own, ran on after a stop had said `down`. It now tells its commands to end, kills what is
   left after 6 s, and then ends itself. In a swarm of several nodes on such a cluster this holds for the first node; on
   the others, commands still run until the dead-man time.
-- **A yes to a new block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
+- **A yes to a block while a teardown still runs starts nothing** and answers `busy` (`call_in_flight`) until that
   teardown has ended. The block had started on the endpoint being removed, and the teardown answered `down` while its job
-  ran on, with nothing left that could release it. Make the same call again once it has ended.
+  ran on, with nothing left that could release it. A yes on the terms of the block that the teardown is releasing is
+  answered so too: its check could start one more. Make the same call again once it has ended.
 - **A batch whose rows were presumed lost ends once their block has** (SSH route). After a server restart such rows
   were left out of the look at the scheduler, so they were never settled and their batch never finished. They are now
-  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`.
+  `lost` on that evidence as rows in flight are, or sent again where the batch is `idempotent`. A paused or cancelled
+  batch looks for it in the background too, for up to a day past their walltime.
 - **A row whose result can only be read at the service is not lost to the end of its block before that read** (SSH
   route): a row a gone server sent, one presumed lost, or one whose result channel failed. It was settled `lost`, or
   run again, as soon as the scheduler said its block had ended, also where its task had finished and the last read of it
-  had failed or was older. It now waits for a read of its result made after that word, for at most two minutes. The
-  block is marked as gone at once, as before. A row whose result comes back here while the scheduler is asked is `done`.
+  had failed or was older. It now waits for a read of its result made after that word, for at most two minutes. Where
+  the record does not name the row's task, that read counts once every task in the batch's task groups has answered.
+  The block is marked as gone at once, as before. A row whose result comes back here while the scheduler is asked is
+  `done`.
   - A batch with rows left to send is paused at once, as before. One with none is not: it stays as it was, `status`
     says that its last results are being looked for, and a yes starts no block. It then ends, or is paused if a row
     goes back to its backlog.

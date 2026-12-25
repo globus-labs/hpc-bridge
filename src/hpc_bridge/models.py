@@ -498,11 +498,12 @@ class JobInfo(BaseModel):
     times (a swarm's job that ended with no listing to read: billed from its start to when it was seen gone, never past
     its walltime), unlisted (a job its cancel found the scheduler lists no more, with nothing in the accounting yet:
     state ENDED — whether the cancel or the job itself ended it is not known —, held as last read, or at its worst case
-    when never read), walltime (a job submitted no-requeue, last seen running, whose time limit has run out since, with
-    no reading to say how it ended: state ENDED, unconfirmed, held as last read — #368), reservation (a reservation
-    charged its whole worst case at its close, never read), released (a compute block's reservation a stop left to the
-    meter, ended unconfirmed — listed no more while last read queued, or its stop's time plus its walltime passed —
-    held as last read), none (not read yet).
+    when never read; or a submit with no clear answer, of a job the scheduler does not list and whose history is too
+    short to say whether it ran and ended: ENDED, no `native_id`, its worst case counted for good), walltime (a job
+    submitted no-requeue, last seen running, whose time limit has run out since, with no reading to say how it ended:
+    state ENDED, unconfirmed, held as last read — #368), reservation (a reservation charged its whole worst case at its
+    close, never read), released (a compute block's reservation a stop left to the meter, ended unconfirmed — listed no
+    more while last read queued, or its stop's time plus its walltime passed — held as last read), none (not read yet).
 
     `billed`: what it has billed, in `unit` — THE figure its envelope's `spent` counts (meter.billed; vault `Planned/One
     spend system.md` §6 step 1), never below `charged`; None when not known yet (no reading has read it: its worst case
@@ -653,7 +654,7 @@ class EnvelopeRequest(BaseModel):
 
 
 JobPhase = Literal["needs_confirmation", "needs_account", "refused", "busy", "queued", "running", "done", "failed",
-                   "cancelled", "open", "exhausted", "draining", "closed"]
+                   "cancelled", "ended", "open", "exhausted", "draining", "closed"]
 
 
 class ToolAnswer(BaseModel):
@@ -723,7 +724,7 @@ class JobStatus(_OmitsNullReason):
     run, without confirm_spend first if that changed the route or the details: a yes given before was for the old
     terms) |
     queued | running |
-    done | failed | cancelled (the job, submitted)."""
+    done | failed | cancelled | ended (the job, submitted; one that is over already has one of the last four)."""
 
     phase: JobPhase
     reason: str | None = None   # omitted when None (_OmitsNullReason)

@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -819,6 +820,39 @@ def test_a_cancel_the_scheduler_did_not_take_is_never_said_to_have_gone(site, sc
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("history", [True, False])
+def test_a_block_the_reading_after_its_cancel_read_keeps_what_that_reading_said(site, scheduler, history):
+    """The cancel's own list only says that the job is gone; the accounting, where it answers, says how and for what."""
+    site.open()
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    if not history:
+        site.sched.knob(**({"hide_sacct": site.queued()} if scheduler == "slurm" else {"no_history": True}))
+    asyncio.run(work_queue._pool(site.app, site.camp()).end(site.app, site.camp()))
+    row, = site.blocks()
+    hold = governance.job_hold(row)
+    if history:
+        assert (row["state"], row["charged"], hold) == ("cancelled", 0, 0) and row["meter_source"] != "unlisted"
+    else:
+        assert (row["state"], row["meter_source"], hold) == ("ended", "unlisted", row["worst_case"])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("whose", ["the block's", "another job's"])
+def test_an_abort_looks_for_a_block_its_record_calls_over_by_its_name_never_by_its_id(site, scheduler, whose):
+    """The scheduler lists the id again: the block was there after all, or the id is somebody else's job now."""
+    site.open()
+    site.rows(1)
+    site.until(site.queued, "a block submitted")
+    row, = site.blocks()
+    site.led.update_job(row["id"], state="ended", ended_at=site.w.clock.t)
+    if whose == "another job's":
+        site.sched.set(row["native_id"], name="somebody-elses")
+    asyncio.run(work_queue._pool(site.app, site.camp()).end(site.app, site.camp()))
+    assert site.queued() == ([] if whose == "the block's" else [str(row["native_id"]).split(".")[0]])
+
+
+@pytest.mark.slow
 def test_an_abort_keeps_what_was_finished_when_the_blocks_end(site):
     """Two rows run at once; one is done, and its result only in its files, when the abort's cancel ends the block."""
     bid, node = one_block(site, 2, "[ {x} = 0 ] && exit 0; sleep 60")
@@ -829,6 +863,51 @@ def test_an_abort_keeps_what_was_finished_when_the_blocks_end(site):
     kill(node)
     site.until(lambda: site.camp()["state"] == "closed", "the campaign closed")
     assert site.results(bid) == {0: "done", 1: "cancelled"}
+
+
+def _beside_the_owner(site) -> None:
+    """From here on the calls are another server's, and the campaign's own still runs."""
+    site.restart()
+    site.led.pid_alive = lambda pid: True
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("who", ["its own server", "the next server", "a server beside its own"])
+def test_an_abort_that_reads_all_its_rows_left_settles_them_and_is_down_in_that_call(site, who):
+    """One row is done and the other cut off, both told by their files alone."""
+    bid, node = one_block(site, 2, "[ {x} = 0 ] && exit 0; sleep 60")
+    site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    _wait(lambda: any((a / "rc").exists() for a in site.attempts(bid)))
+    site.ex.dead.add(node.id)
+    kill(node)
+    site.mp.setattr(counterpart_pool, "WAIT_S", 60.0)   # (a loaded machine reads slowly)
+    if who == "the next server":
+        site.restart()
+    elif who == "a server beside its own":
+        _beside_the_owner(site)
+    out = site.cancel("abort")
+    assert (out.status, site.camp()["state"]) == ("down", "closed")
+    assert site.results(bid) == {0: "done", 1: "cancelled"}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("who", ["its own server", "a server beside its own"])
+def test_an_abort_whose_files_cannot_be_read_ends_when_its_time_for_them_is_over(site, who):
+    """Counted from the abort, whichever server asks and however often."""
+    bid, node = one_block(site, 2, HELD)
+    site.until(lambda: len(site.attempts(bid)) == 2, "both started")
+    site.ex.dead.add(node.id)
+    kill(node)
+    _reads(site, {"is": True})
+    if who == "a server beside its own":
+        _beside_the_owner(site)
+    for _ in range(3):
+        assert site.cancel("abort").status == "draining" and site.counts() == {"in_flight": 2}
+        site.w.clock.advance(counterpart_pool.ABORT_READ_S / 3 - 1)
+    assert site.cancel("abort").status == "draining"
+    site.w.clock.advance(4)
+    assert site.cancel("abort").status == "down"
+    assert site.camp()["state"] == "closed" and site.results(bid) == {0: "cancelled", 1: "cancelled"}
 
 
 @pytest.mark.slow
@@ -1308,11 +1387,14 @@ DEVICES = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MASK")
 
 
 def _shares(tmp_path, monkeypatch, n, *, workers=2, gpus=0, cpus="0-7", cores=0, env=None, flock=True, wait_s=20,
-            holds=1.0) -> list[dict[str, str]]:
+            holds=1.0, dev=()) -> list[dict[str, str]]:
     """What each of `n` chunks started at once is given: the slot script in real bash, with a `taskset` that writes down
-    what it was asked. `cores`: CPUs c and c + cores are two threads of one core."""
+    what it was asked. `cores`: CPUs c and c + cores are two threads of one core. `dev`: the devices the node has."""
     bin_dir, status, topo = tmp_path / "bin", tmp_path / "status", tmp_path / "topology"
     bin_dir.mkdir()
+    (tmp_path / "dev").mkdir()
+    for name in dev:
+        (tmp_path / "dev" / name).touch()
     status.write_text(f"Name:\tbash\nCpus_allowed:\tff\nCpus_allowed_list:\t{cpus}\n")
     for cpu in range(2 * cores):
         here = topo / f"cpu{cpu}" / "topology"
@@ -1327,6 +1409,7 @@ def _shares(tmp_path, monkeypatch, n, *, workers=2, gpus=0, cpus="0-7", cores=0,
         (bin_dir / "flock").chmod(0o755)
     monkeypatch.setattr(counterpart_pool, "STATUS_FILE", str(status))
     monkeypatch.setattr(counterpart_pool, "TOPOLOGY_DIR", str(topo))
+    monkeypatch.setattr(counterpart_pool, "DEV_DIR", str(tmp_path / "dev"))
     monkeypatch.setattr(counterpart_pool, "SLOT_WAIT_S", wait_s)
     show = 'echo "$__hs_n" > "$OUT.slot"; echo "$#" > "$OUT.args"; ' + "".join(
         f'echo "${{{name}-unset}}" > "$OUT.{name}"; ' for name in DEVICES) + f"sleep {holds}"
@@ -1362,6 +1445,31 @@ def test_each_slot_has_its_share_of_the_gpus(tmp_path, monkeypatch, workers, gpu
                   env={"CUDA_VISIBLE_DEVICES": given} if given else None)
     assert sorted(g["CUDA_VISIBLE_DEVICES"] for g in got) == want
     assert sorted(g["slot"] for g in got) == [str(n) for n in range(workers)]
+
+
+@pytest.mark.parametrize(("dev", "given", "shared"), [
+    ("nvidiactl", ["CUDA"], ["CUDA"]), ("nvidiactl", ["CUDA", "ROCR", "ZE"], ["CUDA", "ROCR", "ZE"]),
+    ("nvidiactl", [], ["CUDA", "ZE"]),
+    ("kfd", ["ROCR"], ["ROCR"]), ("kfd", ["CUDA", "ROCR"], ["ROCR"]), ("kfd", ["CUDA"], ["CUDA"]), ("kfd", [], ["ROCR"]),
+    ("dri", ["ZE"], ["ZE"]), ("dri", [], ["CUDA", "ZE"])])
+def test_only_the_variables_that_name_a_nodes_gpus_are_shared(tmp_path, monkeypatch, dev, given, shared):
+    """HIP on an AMD node looks for the numbers in CUDA_VISIBLE_DEVICES among the devices ROCR_VISIBLE_DEVICES leaves it,
+    numbered anew: a later slot, with "2,3" in both, would find none."""
+    names = {name.split("_")[0]: name for name in DEVICES}
+    got, = _shares(tmp_path, monkeypatch, 1, gpus=4, env={names[g]: "0,1,2,3" for g in given}, dev=[dev], holds=0)
+    assert [g for g in names if got[names[g]] == "0,1"] == shared
+
+
+@pytest.mark.parametrize(("mode", "slot"), [(0o700, "0"), (0o2700, "0"), (0o2770, ""), (0o750, "")])
+def test_the_slots_directory_is_this_users_alone_also_where_it_inherits_a_group(tmp_path, monkeypatch, mode, slot):
+    """A directory made below one with the setgid bit has that bit too; it is as private as before."""
+    d = tmp_path / f"hpcb-chunks-{os.getuid()}-7-t"
+    d.mkdir()
+    os.chown(d, -1, os.getgid())
+    d.chmod(mode)
+    assert stat.S_IMODE(d.stat().st_mode) == mode
+    got, = _shares(tmp_path, monkeypatch, 1, holds=0)
+    assert (got["slot"], got["stderr"] == "") == (slot, bool(slot))
 
 
 @pytest.mark.slow
@@ -1402,6 +1510,28 @@ def test_what_a_chunks_rows_left_on_disk(tmp_path):
     assert (said.index, said.attempt, said.rc) == (0, 1, 0)
 
 
+@pytest.mark.parametrize(("line", "read"), [
+    ('{"index": 0, "attempt": 1, "job": "7.pbs", "rc": 0}', False),
+    ('{"index": 0, "attempt": 2, "rc": 0}', True),                       # another attempt's
+    ('{"index": 0, "attempt": 1, "rc": 1, "duplicate": true}', True),    # a second copy, that did not run it
+    ('{"index": "0", "attempt": 1, "rc": 0}', True),
+    ('{"index": 0, "attempt": 1, "rc"', True),                           # cut short
+    ('[0, 1]', True)])
+def test_a_row_its_chunks_output_tells_of_is_not_looked_for_on_the_disk(tmp_path, monkeypatch, line, read):
+    asked = _chunk_on_disk(tmp_path, "over", "over")
+    out = tmp_path / "job" / "chunks" / "k1.out"
+    out.parent.mkdir()
+    out.write_text(f"HPCB_CHUNK k1\nHPCB_RESULT {line}\n")
+    listed, real = [], os.listdir
+    monkeypatch.setattr(os, "listdir", lambda path: (listed.append(str(path)), real(path))[1])
+    got, = chunk_evidence.chunk_files([asked], chunk_evidence.READ_MAX_BYTES)
+    assert [at in listed for _i, _n, at in asked["rows"]] == [read, True]
+    assert [(r["state"], r["job"]) for r in got["rows"]] == [("over", "7.pbs")] * 2
+    files = _files(got)
+    said = chunk_evidence.account("k1", list(files.rows), "", files, lambda job: True)
+    assert sorted((r.index, r.attempt, r.rc) for r in said.reports) == [(0, 1, 0), (1, 1, 0)]
+
+
 def test_a_directory_that_cannot_be_listed_says_nothing_of_its_rows(tmp_path):
     asked = _chunk_on_disk(tmp_path, "over", "none")
     where = tmp_path / "b1" / "tasks" / "1"
@@ -1436,14 +1566,17 @@ def test_what_does_not_fit_in_one_answer_is_left_for_the_next(tmp_path):
     assert chunk_evidence.chunk_files([asked, asked], 10)[1] == {"later": True}
 
 
+def _files(got: dict) -> chunk_evidence.ChunkFiles:
+    return chunk_evidence.ChunkFiles(got["text"], got["taken"], {
+        RowRef("b1", i, 1): chunk_evidence.RowFiles(f["state"], f.get("job"), f.get("line") or "")
+        for i, f in enumerate(got["rows"])})
+
+
 def _account(tmp_path, *states, over=lambda job: True, job="7.pbs", **kw):
     asked = _chunk_on_disk(tmp_path, *states, job=job)
     got, = chunk_evidence.chunk_files([asked], chunk_evidence.READ_MAX_BYTES)
-    rows = [RowRef("b1", i, 1) for i in range(len(states))]
-    files = chunk_evidence.ChunkFiles(got["text"], got["taken"], {
-        r: chunk_evidence.RowFiles(f["state"], f.get("job"), f.get("line") or "")
-        for r, f in zip(rows, got["rows"], strict=True)})
-    return chunk_evidence.account("k1", rows, "", files, over, **kw)
+    files = _files(got)
+    return chunk_evidence.account("k1", list(files.rows), "", files, over, **kw)
 
 
 def test_a_chunk_whose_block_is_over_is_told_row_by_row(tmp_path):

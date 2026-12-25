@@ -36,8 +36,8 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 | The block | How it is known | Its row |
 |---|---|---|
 | worked | it took a chunk: its node gave a ticket for one, or left a chunk's files | `took_at` |
-| came to nothing | the scheduler refused it with no other block up or queued; its script could not be made or written; it ended and was never heard over the exchange; or it took no chunk though one was offered to it, or rows waited since before its submit | `came_to_nothing`: why |
-| neither | it had nothing to run; hpc-bridge cancelled it; it was refused beside another block; or its submit never reached the scheduler, or got no clear answer | `came_to_nothing` empty |
+| came to nothing | the scheduler refused it with no other block up or queued; its script could not be made or written; it ended and was never heard over the exchange; its submit got no clear answer, the scheduler cannot say whether there was a job, and nothing on disk says that it ran (`governance.maybe_made`: its worst case may have been billed); or it took no chunk though one was offered to it, or rows waited since before its submit | `came_to_nothing`: why |
+| neither | it had nothing to run; hpc-bridge cancelled it; it was refused beside another block; or its submit never reached the scheduler, or got no clear answer and there was no job (`never_made`) | `came_to_nothing` empty |
 
 - **That a block said it started is not enough**, nor is a `node0.json` in its directory: a node that cannot reach the
   exchange writes one too. The reasons name that as the likely cause.
@@ -70,13 +70,16 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   Its id is on all its rows, written in one transaction, before it is first handed over (`_on_record`): **a chunk with
   no id on any row was never sent**, and its rows go back to the backlog.
 - It takes one of the block's slots, and that slot's share of the CPUs and GPUs the job has: `chunk_slots.sh`, put
-  before the chunk's script. With fewer GPUs than slots, neighbours share one.
+  before the chunk's script. With fewer GPUs than slots, neighbours share one. The share is said in the variables
+  that name the job's GPUs already, and in no other: on an AMD node only in `ROCR_VISIBLE_DEVICES` where that is one of
+  them, or none is set, since HIP reads `CUDA_VISIBLE_DEVICES` as numbers among the devices that one leaves.
 - Its whole output is written to `<job directory>/chunks/<chunk id>.out`. What the exchange carries inline is only the
   end of it, so a cut output is read from that file, over the login shape: no `HPCB_RESULT` line is lost.
 - **A missing answer proves nothing.** While the scheduler has the block, its chunks are asked for again under the same
   `request`. A node that has the chunk answers the ticket it gave.
 - **Once the scheduler says the job is over, the rows' files decide** (`chunk_evidence.py`). Every attempt has a
-  directory on the shared disk, made as it starts, with its exit code written as it ends:
+  directory on the shared disk, made as it starts, with its exit code written as it ends. (It is read only for a row
+  whose result line is not in its chunk's output.)
 
 | Its directory | Its exit code | The row |
 |---|---|---|
@@ -89,7 +92,7 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
   own can be listed. With neither, the row is not judged.
 - Only a look that **began after** the scheduler's word, and `END_SETTLE_S` later, may say `lost`. A look that failed says
   nothing, and is made again every `FILES_EVERY_S`; `status_words` says why until one works. No clock settles such a
-  row: it keeps its state until its files are read, or, after an abort, until `ABORT_READ_S`.
+  row: it keeps its state until its files are read, or, after an abort, until `ABORT_READ_S` after it was asked for.
 
 ### A restart, a stop, an abort
 
@@ -109,8 +112,11 @@ Each block that ended is one of three things, on its row in the [[ledger]]:
 - **`end`** cancels every block by its job id. A block whose submit was never answered is looked for by its name; the
   next reading finds it, or proves that it never was and frees its place ([[sched_channel]] "A job's submit"). A
   cancel the scheduler refused, or could not be reached for, is never said to have gone (`went`), so a teardown does not go on over it.
+  What the reading after the cancel says of a block stands. Every `ABORT_READ_S` it also asks, by their names, for the
+  blocks the record calls refused or ended while one could still run: by name, since an old id may be another job's.
 - **`listing`** brings the rows up to date and is quiet only with nothing reserved or unanswered, and, in an abort, once
-  what the rows left is read.
+  what the rows left is read, or `ABORT_READ_S` after the abort by the campaign's record (`abort_at`), so for any server
+  that asks. What it read goes with it (`Listing.answers`), and the queue settles those rows by it in the same call.
 - **`room` waits on nothing**: it is called under `app.lock` and reads the ledger and this module's own records.
   Everything that needs the network runs beside the pass (`_beside`), one task per thing to do.
 

@@ -1107,7 +1107,7 @@ async def _resume_batch(app: AppCtx, bid: str, *, ensure_up: block_terms.EnsureU
                 f"block: run_batch(batch_id='{bid}', confirm_spend=True)" if unconfirmed else size_call)
         out.notice = (f"{bid} waits for its rows' size ({b['pause_reason']}): {both}. " + (out.notice or "")).strip()
         return out
-    if (q := app.batches.get(bid)) is not None and _only_reads_left(q, led.counts(bid)) is not None:
+    if (q := app.batches.get(bid)) is not None and _only_reads_left(app, q, led.counts(bid)) is not None:
         out = _status_of(app, bid)   # nothing for a block to run: a yes starts none
         kept = " Its new size is recorded." if resize is not None else ""
         out.notice = f"Nothing was started for {bid}.{kept} " + (out.notice or "")
@@ -1751,6 +1751,7 @@ async def _resume_campaign(app: AppCtx, cid: str, *, confirm_spend: bool, agent_
 TICK_S = 2.0
 IDLE_TICK_S = 10.0
 REST_EVERY_S = 10.0                    # after a restart: how often in-flight rows are pulled by REST
+PRESUMED_WATCH_S = 24 * 3600.0         # SSH: how long past its walltime a presumed-lost row alone keeps the loop going
 CALL_BUDGET_S = 100.0                  # one status / cancel call's passes, past its wait_s (under every client timeout)
 LOCK_WAIT_S = 10.0   # the most a tool call waits for the loop's pass to finish before answering from the ledger
 
@@ -1834,16 +1835,21 @@ def _rest_s(app: AppCtx, qid: str) -> float | None:
 
 def _still_settling(app: AppCtx, q: Queue) -> bool:
     """Something of the batch may still settle without this process's futures — a row in flight it did not send (a
-    restart), a submit of unknown fate — or its slice still watches a block that went: the loop keeps going."""
+    restart), a submit of unknown fate, on SSH a row presumed lost, whose block's end the scheduler tells — or its slice
+    still watches a block that went: the loop keeps going. A row presumed lost keeps it going for PRESUMED_WATCH_S at
+    most: the scheduler may never say what became of its block."""
     if q.backend.facts().watching:
         return True
     try:
         led = _led(app)
         c = led.counts(q.id)
         holding = bool(facility_caps(app).personal_route and led.unknown_holding(q.id))
+        presumed = led.tasks(q.id, states=("presumed_lost",)) if facility_caps(app).can_meter_scheduler else []
+        since = _now() - PRESUMED_WATCH_S - float(led.batch(q.id)["task_walltime_s"])
     except LedgerError:
         return False
-    return bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
+    return (bool(c.get("in_flight", 0) + c.get("submit_unknown", 0)) or holding
+            or any(float(t["admitted_at"] or 0) > since for t in presumed))
 
 
 async def tick(app: AppCtx, qid: str, *, deadline: float | None = None,
@@ -3019,10 +3025,12 @@ def _status_of(app: AppCtx, bid: str, *, detail: str = "summary", offset: int = 
         blocks_seen=json.loads(b.get("blocks_seen") or "[]"), **said)
 
 
-def _only_reads_left(q: Queue | None, c: dict[str, int]) -> str | None:
-    """Why a batch needs no new block now, and no yes for one: no row of it is left to send, and its last ones wait for
-    a read of their results, their block ended (`SliceFacts.unread`). None for any other."""
-    if q is None or c.get("backlog", 0) or not _held(c) or not q.backend.facts().unread:
+def _only_reads_left(app: AppCtx, q: Queue | None, c: dict[str, int]) -> str | None:
+    """Why a batch needs no new block now, and no yes for one: no row of it is left to send, and its last ones all wait
+    for a read of their results, their block ended (`SliceFacts.unread`). None for any other."""
+    if q is None or c.get("backlog", 0) or not _held(c) or not (unread := q.backend.facts().unread):
+        return None
+    if any((q.id, int(t["idx"]), int(t["attempt"])) not in unread for t in _holding(_led(app), q)):
         return None
     return ("no row is left to send, so it needs no new block now: the block its last rows ran on ended, and their "
             f"results are being looked for at the service (status('{q.id}', wait_s=60) waits for them)")
@@ -3061,7 +3069,7 @@ def _said_alone(app: AppCtx, b: dict[str, Any], c: dict[str, int], detail: str) 
             gone = (f"the hpc-bridge server that ran this batch is gone ({owner}); this server takes it over once "
                     f"its heartbeat is {int(led.lease_stale_s)} s old, collects what finished, and sends nothing more "
                     "before the user's yes")
-    reads = _only_reads_left(q, c) if phase in ("admitting", "needs_confirmation") else None
+    reads = _only_reads_left(app, q, c) if phase in ("admitting", "needs_confirmation") else None
     paused = b.get("pause_reason") if phase in ("needs_confirmation", "needs_sizing", "cancelled") else None
     reason = gone or reads or paused or (q.waiting if q is not None and phase == "waiting" else None)
     parts = [f"{bid}: {c.get('done', 0)} done, {c.get('failed', 0)} failed, {_held(c)} out "
@@ -3506,6 +3514,9 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
     if ended.record:
         led.update_campaign(camp["id"], **ended.record)
     lst = await pool.listing(app, camp)
+    q = _at_hand(app, camp)
+    for key, answer in lst.answers.items():   # first: what is still out below is settled with no word of its own
+        _settle(app, q, key, answer)
     camp = led.campaign(camp["id"]) or camp
     seen = json.loads(camp.get("blocks_seen") or "[]")
     if new := [j for j in lst.jobs if j not in seen]:   # its own, though no row ever ran there: never taken for the
@@ -3525,7 +3536,6 @@ async def _abort_step(app: AppCtx, camp: dict[str, Any],
         for t in led.campaign_holding(camp["id"]):
             led.settle(t["batch_id"], int(t["idx"]), int(t["attempt"]), "cancelled" if t["state"] == "in_flight"
                        else "lost", only_from=HOLDING, settled_by=f"evidence: {why}", evidence=why)
-        q = _at_hand(app, camp)
         _drop_sent(app, q)
         _finish(app, q)
         camp = led.campaign(camp["id"]) or camp

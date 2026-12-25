@@ -107,6 +107,7 @@ NOT_TAKEN = "HPCB_NOT_TAKEN"
 SLOTS_FILE = "chunk_slots.sh"
 STATUS_FILE = "/proc/self/status"
 TOPOLOGY_DIR = "/sys/devices/system/cpu"
+DEV_DIR = "/dev"
 SIGN_IN = "call authenticate(stewards=True) and give the user its link"
 UNREACHED = "its program most likely could not reach the Academy exchange from its node"
 NOT_BOUND = "no endpoint of its facility is bound here"
@@ -582,7 +583,7 @@ class CounterpartPoolBackend(PoolBackend):
         if known:
             keys = set(known.values())
             await self._join(self._rounds(app, rec), WAIT_S)
-            done = {k: c.handle.result() for k, c in self.out.items() if k in keys and c.handle.done()}
+            done = {k: answer for k, answer in self._answered().items() if k in keys}
             return Recovered(done, pending=len(done) < len(keys))
         for c in self._waiting():   # a row of theirs with no id is no row that was never sent
             self._on_record(led, c)
@@ -771,7 +772,8 @@ class CounterpartPoolBackend(PoolBackend):
             if isinstance(left, node_job.Refused):
                 self._came_to(led, jid, _no_start(left))
             elif left is None and not row.get("lead_agent"):
-                self._came_to(led, jid, f"{name} ended before it said it had started ({how})")
+                self._came_to(led, jid, f"{name} left no sign that it ran ({row['reason']})" if governance.maybe_made(
+                    row) else f"{name} ended before it said it had started ({how})")
             elif unread is None:
                 self._came_to(led, jid, f"{name} ran and was never heard here ({how}): {UNREACHED}")
             elif pool_terms._now() - float(row.get("ended_at") or 0.0) >= ABORT_READ_S:
@@ -976,7 +978,7 @@ class CounterpartPoolBackend(PoolBackend):
         if got.fate == "refused":
             self._was_refused(led, rec, job_id, why)
         elif got.cause == "script_refused" and not isinstance(got.error, sched_channel.LoginFailed):
-            self._came_to(led, job_id, why)   # its script cannot be made or written: nor can the next one's
+            self._came_to(led, job_id, why)   # its script or directory cannot be made or used: nor can the next one's
         else:   # a stop came first, or hpc-bridge's own channel failed: that says nothing of the next one
             self._came_to(led, job_id, "")
             self._rest(f"{NOT_SENT}: {why}")
@@ -1055,9 +1057,12 @@ class CounterpartPoolBackend(PoolBackend):
                 led.update_job(r["id"], cancel_requested=1)
         names = [str(r["id"]) for r in rows if not r.get("native_id") and (
             r["state"] == "submit_unknown" or (r["state"] == "reserved" and r["id"] not in app.jobs_admitting))]
-        if self._due("orphans", ABORT_READ_S):   # blocks the record gave up on, should one be there after all
-            names += [str(r["id"]) for r in led.campaign_blocks(cid, states=("refused",))]
-            natives += [str(r["native_id"]) for r in led.campaign_blocks(cid, states=("ended",)) if r.get("native_id")]
+        if self._due("orphans", ABORT_READ_S):
+            # Blocks the record gave up on less than a walltime ago, should one be there after all. By their names: an
+            # id may be another job's by now
+            now = pool_terms._now()
+            names += [str(r["id"]) for r in led.campaign_blocks(cid, states=("refused", "ended"))
+                      if now - float(r["ended_at"] or now) < float(r["walltime_s"]) + governance.RAN_OUT_GRACE_S]
         if not natives and not names:
             return Ended("none of its blocks is left", went="sent")
         try:
@@ -1074,7 +1079,9 @@ class CounterpartPoolBackend(PoolBackend):
             if str(r.get("native_id")) not in said.failed:
                 led.update_job(r["id"], cancel_requested=1)
         await governance.tick(app, envelope_ids=[str(rec["envelope_id"])])
-        governance._end_unlisted(led, rows, said.listed)
+        # (as the reading left them: what it read of one is never written over; `listed` speaks of the ids sent alone)
+        governance._end_unlisted(led, [r for r in led.campaign_blocks(cid, states=JOB_LIVE)
+                                       if str(r.get("native_id")) in natives], said.listed)
         # What the scheduler answered with a refusal is still up; one asked for by its name alone has no answer of its
         # own, so it is only taken for sent once the scheduler lists it no more
         left = led.campaign_blocks(cid, states=JOB_LIVE)
@@ -1088,7 +1095,8 @@ class CounterpartPoolBackend(PoolBackend):
 
     async def listing(self, app: AppCtx, rec: Record) -> Listing:
         """Its blocks that can still bill, after a reading of the scheduler. An abort's is quiet only once what its
-        blocks had finished is read (ABORT_READ_S at the most): the queue settles what is out as cancelled then."""
+        blocks had finished is read, or ABORT_READ_S after the abort, whichever server asks: the queue settles what is
+        out then, by what was read (`Listing.answers`) and the rest as cancelled."""
         if (no := self.why_no_end(app, rec)) is not None:
             return Listing(False, said=no)
         led, cid = ledger_of(app), str(rec["id"])
@@ -1102,15 +1110,18 @@ class CounterpartPoolBackend(PoolBackend):
             return Listing(True, jobs, quiet=not asked, unproven="a submit of its has no answer yet" if asked else "")
         self._adopt(led, cid)
         if rec["state"] == "aborting" and self.out:
-            since = self.at.setdefault("abort", time.monotonic())
             await self._join(self._rounds(app, rec), WAIT_S)
-            if self._unsettled(led, cid) and time.monotonic() - since < ABORT_READ_S:
+            if self._unread_rows(led, cid) and pool_terms._now() - float(rec["abort_at"] or 0.0) < ABORT_READ_S:
                 return Listing(True, unproven="its blocks are gone, and what their rows left is being read" + (
-                    f" ({unread})" if (unread := self._unread()) else ""))
-        return Listing(True, quiet=True)
+                    f" ({unread})" if (unread := self._unread()) else ""), answers=self._answered())
+        return Listing(True, quiet=True, answers=self._answered())
 
-    def _unsettled(self, led: Ledger, cid: str) -> bool:
-        return any(t.get("chunk") in self.out for t in led.campaign_holding(cid))
+    def _unread_rows(self, led: Ledger, cid: str) -> bool:
+        waiting = {c.key for c in self._waiting()}
+        return any(t.get("chunk") in waiting for t in led.campaign_holding(cid))
+
+    def _answered(self) -> dict[str, Answer]:
+        return {key: c.handle.result() for key, c in self.out.items() if c.handle.done()}
 
     def spared(self, rec: Record) -> tuple[str | None, int | None]:
         return None, None
@@ -1206,7 +1217,7 @@ def slot_script(*, workers: int, gpus: int, token: str) -> str:
     CPUs and of the `gpus` a node has (chunk_slots.sh). `token` names the lock directory on the node."""
     text = row_engine.without_comment_lines(row_engine.read_wrapper(name=SLOTS_FILE))
     for name, value in {"WORKERS": workers, "WAIT": SLOT_WAIT_S, "GPUS": gpus, "TOKEN": token, "STATUS": STATUS_FILE,
-                        "TOPOLOGY": TOPOLOGY_DIR}.items():
+                        "TOPOLOGY": TOPOLOGY_DIR, "DEV": DEV_DIR}.items():
         text = text.replace(f"@@{name}@@", str(value))
     return text
 

@@ -490,8 +490,9 @@ class SessionBlock:
     def _note_read(self, app: AppCtx, ended: list[RowRef], known: Mapping[str, str], listed: bool,
                    found: Recovered) -> None:
         """Which of the `ended` rows a read of the service had nothing for: those with an id on the record that is among
-        the `known` it asked for, the others where the task groups were `listed`. A row it answered for is settled from
-        that answer, at the next read if the ledger is busy at this one."""
+        the `known` it asked for, the others where the task groups were `listed` and every task there has answered (one
+        still pending names no row: it may be any of theirs). A row it answered for is settled from that answer, at the
+        next read if the ledger is busy at this one."""
         led = ledger_session.ledger_of(app)
         named = {(rep.index, rep.attempt) for _tid, answer in found.strays for rep in answer.reports}
         for row in ended:
@@ -499,7 +500,7 @@ class SessionBlock:
             if tid:
                 nothing = tid in known and known[tid] not in found.answers
             else:
-                nothing = listed and (row.idx, row.attempt) not in named
+                nothing = listed and found.complete and (row.idx, row.attempt) not in named
             if nothing and row in self.unread:
                 self.unread[row].read = True
 
@@ -541,7 +542,6 @@ class SessionBlock:
         oldest = min((float(t["admitted_at"]) for t in out_rows.values() if t.get("admitted_at")), default=None)
         if oldest is None or now - oldest < EVIDENCE_AFTER_S or now - self.last_evidence < EVIDENCE_EVERY_S:
             return
-        self.last_evidence = now
         seen = json.loads(led.batch(self.batch_id).get("blocks_seen") or "[]")
         fallback = self.block_job or (str(seen[-1]) if seen else None)
         by_job: dict[str, list[RowRef]] = {}
@@ -554,6 +554,7 @@ class SessionBlock:
         for job, rows in by_job.items():
             async for v in self._evidence_for(app, q, job, tuple(rows), now):
                 yield v
+        self.last_evidence = now   # last: what a busy ledger cut short is asked again at the next pass
 
     async def _evidence_for(self, app: AppCtx, q: Queue, job: str, rows: tuple[RowRef, ...],
                             now: float) -> AsyncIterator[Verdict]:
@@ -589,6 +590,11 @@ class SessionBlock:
         on_bound = rt is not None and (
             any(warmth._same_block(rt, s.note.block) for s in (_sent_with(q, row) for row in rows) if s is not None)
             or (rt.block.job is not None and job == rt.block.job))
+        full = f"the block (job {job}) ended under the batch — {why}"
+        # (`block_job` may name the earlier block)
+        gone = rt if on_bound and rt is not None and job in (self.block_job, rt.block.job) else None
+        if gone is not None:   # first: a ledger too busy for it leaves all of this to the next pass
+            live_work.retire_all(app, gone, full)
         if re.fullmatch(r"uep\.[0-9a-f-]{36}\.[0-9a-f-]{36}", m.group(4) or "") and job == self.block_job:
             self.old_uep, self.old_uep_until = m.group(4), now + RELEASE_OLD_UEP_S
             self.old_uep_hash = self.runner_hash or (uec_hash(rt) if rt is not None else None)
@@ -596,16 +602,13 @@ class SessionBlock:
         if settled := tuple(row for row in rows if row not in unread and row not in here):
             yield Verdict(settled, why)
         if on_bound:   # what the word means for the block waits for no read; the pause does with nothing to send
-            full = f"the block (job {job}) ended under the batch — {why}"
             left = ("; its tasks out are settled lost unless the service still gives their results" if unread else
                     "; its tasks out were settled lost" if settled else "")
             self.owed = Pause(f"the block was reaped — {full}{left}, the backlog is kept")
-            if rt is not None and job in (self.block_job, rt.block.job):   # (`block_job` may name the earlier block)
-                if app.shapes.get("compute") is rt and rt.reap.why is None:
-                    warmth._mark_reaped(app, rt, full, warmth._release_bound(app, "compute", rt), kicked=False)
-                live_work.retire_all(app, rt, full)
-        # last: a busy ledger above leaves these rows to the next look, which asks the scheduler again. The block is
-        # marked reaped by then: a config the ledger was too busy to retire is not retired there
+            if gone is not None and app.shapes.get("compute") is gone and gone.reap.why is None:
+                # after the rows are settled: the block marked gone, a next look would not know it for theirs
+                warmth._mark_reaped(app, gone, full, warmth._release_bound(app, "compute", gone), kicked=False)
+        # last: a busy ledger above leaves these rows to the next pass, which asks the scheduler again
         self.unread.update({row: Unread(heard, why) for row in unread})
 
     def _to_read(self, app: AppCtx, q: Queue, rows: tuple[RowRef, ...]) -> list[RowRef]:

@@ -11,7 +11,8 @@ __hs_ok=""
 if mkdir -m 700 "$__hs_dir" 2>/dev/null; then
   __hs_ok=1
 elif [ ! -L "$__hs_dir" ] && [ -d "$__hs_dir" ] && [ -O "$__hs_dir" ]; then
-  case "$(ls -ld "$__hs_dir" 2>/dev/null)" in drwx------*) __hs_ok=1;; esac
+  # (`S`: made in a directory that hands its group on; it opens nothing to the group)
+  case "$(ls -ld "$__hs_dir" 2>/dev/null)" in drwx------*|drwx--S---*) __hs_ok=1;; esac
 fi
 
 __hs_take() {   # slot $1 is this shell's: true when it was free
@@ -98,10 +99,17 @@ if [ -n "$__hs_n" ]; then
         || echo "hpc-bridge: taskset refused CPUs $__hs_out; this chunk runs on all of the job's" >&2
     fi
   fi
-  # GPUs: of the ones the job was given, by the variable that names them (an id may have a `/`: MIG-GPU-<uuid>/1/0),
-  # else by number
+  # GPUs: of the ones the job was given, by the variables that name them (an id may have a `/`: MIG-GPU-<uuid>/1/0),
+  # else by number. On an AMD node only by ROCR_VISIBLE_DEVICES, unless another names them: what a program sees there
+  # is numbered anew, and HIP would look for CUDA_VISIBLE_DEVICES' numbers among those
   if [ @@GPUS@@ -gt 0 ]; then
-    for __hs_v in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES ZE_AFFINITY_MASK; do
+    __hs_vars=${CUDA_VISIBLE_DEVICES:+CUDA_VISIBLE_DEVICES}
+    __hs_vars="$__hs_vars ${ROCR_VISIBLE_DEVICES:+ROCR_VISIBLE_DEVICES} ${ZE_AFFINITY_MASK:+ZE_AFFINITY_MASK}"
+    if [ -e @@DEV@@/kfd ] && [ ! -e @@DEV@@/nvidiactl ]; then
+      case "$__hs_vars" in *ROCR*|"  ") __hs_vars=ROCR_VISIBLE_DEVICES;; esac
+    fi
+    [ "$__hs_vars" != "  " ] || __hs_vars="CUDA_VISIBLE_DEVICES ZE_AFFINITY_MASK"
+    for __hs_v in $__hs_vars; do
       eval "__hs_list=\${$__hs_v:-}"
       if [ -z "$__hs_list" ]; then
         __hs_i=0

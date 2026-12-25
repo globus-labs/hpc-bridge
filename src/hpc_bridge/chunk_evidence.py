@@ -46,7 +46,7 @@ class Ask:
 class RowFiles:
     """What one attempt left. `state`: "none" (it has no directory), "started" (no exit code), "over", or "unknown" (it
     has no directory where nothing says that the disk is there). `job`: the scheduler's id of the job that ran it, where
-    it says one. `line`: its result line, put together from its files."""
+    it says one. `line`: its result line, put together from its files; "" where its chunk's output has one."""
 
     state: str
     job: str | None = None
@@ -72,7 +72,8 @@ def attempt_dir(results_dir: str, row: RowRef) -> str:
 def chunk_files(chunks: list, max_bytes: int) -> list:
     """On the login node (a function task, sent as its source: self-contained). For each {"key", "dir", "rows": [[index,
     attempt, directory], …]}: {"text", "taken", "rows": [{"state", "job", "line"}, …]}; {"error"} where a row's
-    directory cannot be listed though it may be there; {"later": true} once `max_bytes` is reached."""
+    directory cannot be listed though it may be there; {"later": true} once `max_bytes` is reached. A row whose result
+    is in the chunk's output is told from there: its directory is not read."""
     import base64
     import glob
     import json
@@ -98,7 +99,23 @@ def chunk_files(chunks: list, max_bytes: int) -> list:
         word = raw.decode("ascii", "replace").strip()
         return int(word) if word.isdigit() else None
 
+    def results(text: str) -> dict:   # by (index, attempt), as row_engine.parse_chunk reads them
+        found = {}
+        for line in text.splitlines():
+            if line.startswith("HPCB_RESULT "):
+                try:
+                    d = json.loads(line[len("HPCB_RESULT "):])
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and not d.get("duplicate"):
+                    at = d.get("index"), d.get("attempt")
+                    if all(isinstance(n, int) for n in at):
+                        found[at] = d
+        return found
+
     def row(index: int, attempt: int, where: str, *, block: bool) -> dict:
+        if (told := said.get((index, attempt))) is not None:
+            return {"state": "over", "job": told.get("job")}
         where = os.path.expanduser(os.path.expandvars(where))
         batch = os.path.dirname(os.path.dirname(where))
         if batch not in there:
@@ -145,8 +162,10 @@ def chunk_files(chunks: list, max_bytes: int) -> list:
         lists(os.path.dirname(out))
         paths = [out] if os.path.exists(out) else sorted(glob.glob(os.path.join(glob.escape(here), "*.out")))
         lines = [line for p in paths for line in text_of(p).splitlines() if line.startswith(b"HPCB_")]
+        text = b"\n".join(lines).decode("utf-8", "replace")
+        said = results(text)
         try:
-            got: dict = {"text": b"\n".join(lines).decode("utf-8", "replace"),
+            got: dict = {"text": text,
                          "taken": bool(paths) or os.path.isdir(here), "rows": [row(*r, block=block) for r in c["rows"]]}
         except OSError as exc:
             answers.append({"error": exc.strerror or type(exc).__name__})

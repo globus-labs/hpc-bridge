@@ -1139,6 +1139,7 @@ def _said_by_id(ids: list[str], lines: list[str], rc: str | None) -> dict[str, s
 
 SUBMIT_CLAIM = "submit.once"   # the link, in the job's directory: `ran.<the login node's epoch>.<unique>`, or `closed`
 SUBMIT_SAID = "submit.said"    # beside it: what sbatch / qsub said and its exit code, for the answer that is lost
+SUBMIT_NOT_RUN = "HPCB_SUBMIT_NOT_RUN"   # the submit's word that its directory kept it from running sbatch / qsub
 SUBMIT_BOUND_S = 180           # the longest one sbatch / qsub may take: then it is ended, and its job looked for
 # How long after it began a submit with no exit code, or an unsure one (`_UNSURE`), is surely over, its job listed if it
 # made one: the bound and two minutes, by the login node's clock at both ends
@@ -1179,9 +1180,10 @@ def submit_once(quoted_dir: str, submit: str) -> str:
     """The login-shape command that runs `submit` (an sbatch / qsub) in a job's directory, at most once however often it
     is delivered. The link's own text says whose it is: a file system may report a link as there that this very process
     made. A second delivery repeats what the first noted. It says HPCB_SUBMIT_CLOSED when a reading closed the directory
-    first, and no exit code where nobody can tell (`submit_verdict`)."""
+    first, SUBMIT_NOT_RUN after the shell's own words when it could not enter the directory or make the link (then
+    sbatch / qsub was not run), and no exit code where nobody can tell (`submit_verdict`)."""
     said = f"cat {SUBMIT_SAID} 2>/dev/null"
-    return (f'{meter._bound(SUBMIT_BOUND_S)}if ! cd {quoted_dir} 2>&1; then echo "HPCB_SUBMIT_RC=1"; else '
+    return (f'{meter._bound(SUBMIT_BOUND_S)}if ! cd {quoted_dir} 2>&1; then echo {SUBMIT_NOT_RUN}; else '
             '__me="ran.$(date +%s).$$.${RANDOM:-0}"; '
             f'__e=$(LC_ALL=C ln -s "$__me" {SUBMIT_CLAIM} 2>&1); '
             f'case "$(readlink {SUBMIT_CLAIM} 2>/dev/null)" in '
@@ -1191,8 +1193,7 @@ def submit_once(quoted_dir: str, submit: str) -> str:
             f'ran.*) {said};; '
             # no link to read: there but unreadable (nothing is known; GNU ln says "File exists", uutils' "Already
             # exists"), or not made at all (nothing was submitted)
-            '*) case "$__e" in *exists*) ;; *) printf "%s\\n" "its directory could not be claimed: $__e" '
-            '"HPCB_SUBMIT_RC=1";; esac;; esac; fi')
+            f'*) case "$__e" in *exists*) ;; *) printf "%s\\n" "$__e" {SUBMIT_NOT_RUN};; esac;; esac; fi')
 
 
 def submit_verdict(sched: str, said: str) -> str | None:
