@@ -1,8 +1,8 @@
 """Resource requests: a block's slice of a node, and what N nodes means (vault `Planned/Resource requests.md`).
 
-A block used to be whole nodes, always: parsl's SlurmProvider writes `#SBATCH --exclusive` unless told otherwise, and on
-the live Anvil run of 2026-10-24 a bring-your-own block on the per-core `shared` partition asked for an exclusive node,
-queued for more than a day waiting for an idle one, and would have billed all 128 cores. The maintainer's decisions:
+A block used to be whole nodes, always: every job asked `#SBATCH --exclusive`, and on the live Anvil run of 2026-10-24
+a bring-your-own block on the per-core `shared` partition asked for an exclusive node, queued for more than a day
+waiting for an idle one, and would have billed all 128 cores. The maintainer's decisions:
 
 - D1. Ask for what you need: cores, memory and GPUs per node, and the node count. A whole node only when asked, or when
   the partition hands out only whole nodes.
@@ -12,27 +12,11 @@ queued for more than a day waiting for an idle one, and would have billed all 12
   memory) for the user to confirm or change. On a whole-node partition, it is a whole node.
 
 The request lives in the compute shape's runtime config under hpc-bridge's names (`SIZE_KEYS`), persisted for the
-session in `AppCtx.compute_choice` like the partition and account; each facility maps it only AT THE WIRE (its
-`dispatch_uec`): hpc-bridge's own Slurm and PBS templates (facility/remote.py), a facility endpoint's own keys
-(facility/mep.py). What a partition hands out — `models.PartitionShape`, from the login-node probe (`classify_slurm`,
-`classify_pbs`) or the registry — decides the default slice, the validation and the cost estimate. Pure: no I/O.
-
-What parsl does with it (read from the locked parsl 2026.8.10 and the 2026.10.x the endpoint venv takes — the same in
-both; globus-compute-endpoint 4.18 passes every provider key through to the class, None values dropped):
-- SlurmProvider `cores_per_node=C` → `#SBATCH --cpus-per-task=C` (floor(C / tasks_per_node), and HTEX always submits
-  with tasks_per_node=1, so `--ntasks-per-node=1` and C cpus on each node), exporting PARSL_CORES; `mem_per_node=M`
-  (an int, GB) → `#SBATCH --mem=Mg`, exporting PARSL_MEMORY_GB; `exclusive` → `#SBATCH --exclusive` (True by
-  default); its `gpus_per_node` exists only from parsl 2026.04, so the GPU request is hpc-bridge's own
-  `#SBATCH --gpus-per-node=G` in scheduler_options (any parsl).
-- PBSProProvider writes `#PBS -l select=<nodes>:ncpus=<cpus_per_node><:select_options>`; it has no placement
-  setting, so `place` goes only through scheduler_options (its template writes them after the select): `pbs_wire`.
-- Launchers: SrunLauncher runs `srun --ntasks <nodes>` — a worker pool on EVERY node of the block, as a job step that
-  holds the CPUs it was given (a user's own `srun` from inside it waits for them); SingleNodeLauncher starts
-  <nodes> × tasks_per_node pools, all on the FIRST node; SimpleLauncher runs the command as is, once, in the batch
-  script on the first node (it only logs a warning when nodes_per_block > 1). So a block of N > 1 nodes takes
-  SimpleLauncher on both schedulers: one worker on the first node, in the batch step, from which `srun -N<N>` /
-  `mpiexec` reach every node as from an `salloc` shell. One node keeps the launcher it had (SrunLauncher on Slurm,
-  SingleNodeLauncher on PBS).
+session in `AppCtx.compute_choice` like the partition and account. Each route maps it only where it asks for the block:
+the header of hpc-bridge's own scheduler job (`sched_jobs.job_header`, from `counterpart_driver._spec`), or a facility
+endpoint's own keys (facility/mep.py `dispatch_uec`). What a partition hands out — `models.PartitionShape`, from the
+login-node probe (`classify_slurm`, `classify_pbs`) or the registry — decides the default slice, the validation and the
+cost estimate. Pure: no I/O.
 """
 from __future__ import annotations
 
@@ -46,14 +30,12 @@ from typing import Any, Literal
 from .models import PartitionShape
 from .sched_adapter import adapter_for
 
-# The runtime config's keys for a block's size (hpc-bridge's names; parsl's for Slurm); nodes_per_block was always
-# there.
+# The runtime config's keys for a block's size (hpc-bridge's names, which are parsl's for Slurm).
 NODES, CORES, MEM, GPUS, WHOLE = "nodes_per_block", "cores_per_node", "mem_per_node", "gpus_per_node", "exclusive"
 SIZE_KEYS = (NODES, CORES, MEM, GPUS, WHOLE)
 SLICE_KEYS = (CORES, MEM, GPUS, WHOLE)
 # Batch row sizing: a block derived from a batch's rows runs exactly its slots + 1 workers — carried under this
-# hpc-bridge key in the runtime config (part of the block's identity) and mapped to max_workers_per_node at the wire
-# (facility/remote.py dispatch_uec); never a size of the terms.
+# hpc-bridge key in the runtime config (part of the block's identity); never a size of the terms.
 WORKERS = "hpcb_workers"
 # ensure_endpoint_up's argument -> the runtime config key it sets
 ARG_KEYS = {"cores": CORES, "memory_gb": MEM, "gpus": GPUS, "nodes": NODES, "whole_node": WHOLE}
@@ -81,7 +63,7 @@ def requested(cores: Any = None, memory_gb: Any = None, gpus: Any = None, nodes:
       partition decides (a whole-node partition refuses a slice).
     - `gpus=0` clears a GPU request.
     - `memory_gb` is a number, a fraction included (1.5 GB: review G4), sent in MB where the scheduler takes MB
-      (`slurm_wire`, `pbs_wire`); the other counts are whole."""
+      (`sched_jobs.job_header`); the other counts are whole."""
     named = {k: v for k, v in (("cores", cores), ("memory_gb", memory_gb), ("gpus", gpus), ("nodes", nodes),
                                ("whole_node", whole_node)) if v is not None}
     for arg, v in named.items():
@@ -120,25 +102,14 @@ def requested(cores: Any = None, memory_gb: Any = None, gpus: Any = None, nodes:
     return out, None
 
 
-def needs_new_template(request: Mapping[str, Any]) -> list[str]:
-    """The size keys of a request (or the session's choice) only a template of this plugin renders (facility/remote.py
-    `takes_resources`): cores, memory, GPUs, a slice (whole_node=False), more than one node. Whole nodes are what an
-    older template asks for anyway."""
-    asked = [k for k in (CORES, MEM, GPUS) if request.get(k) is not None]
-    if request.get(WHOLE) is False:
-        asked.append(WHOLE)
-    if (_int(request.get(NODES)) or 1) > 1:
-        asked.append(NODES)
-    return asked
-
-
 # ---- what the block gets ---------------------------------------------------------------------------------------------
 #
 # The rule behind every reading here (review round 1, 2026-10-24): the terms must never UNDERSTATE what the block can
-# bill. Where the evidence is weak, the block is a whole node — parsl's default `--exclusive`, or the facility's own
-# default size — never a slice and its SU. A slice is claimed only on all of it (review round 2): no `--exclusive` sent,
-# to a template that renders it, on a partition known to hand out slices (`kind == "per_core"`). Anywhere else a slice
-# the wire asks for (`wire_slice`) is the partition's own sharing to decide, and costed as the whole node it may be.
+# bill. Where the evidence is weak, the block is a whole node — hpc-bridge's default (`--exclusive`), or the facility's
+# own default size — never a slice and its SU. A slice is claimed only on all of it (review round 2): no `--exclusive`
+# sent, by a job of ours or a template that renders it, on a partition known to hand out slices (`kind == "per_core"`).
+# Anywhere else a slice the request asks for (`wire_slice`) is the partition's own sharing to decide, and costed as the
+# whole node it may be.
 
 @dataclass(frozen=True)
 class Size:
@@ -152,17 +123,16 @@ class Size:
     gpus: int | None = None          # per node: asked, or what the facility's own scheduler_options ask
     proposed: bool = False           # D3: hpc-bridge's default slice of a per-core partition (nothing was asked)
     by_partition: bool = False       # whole nodes because the partition hands out only whole nodes
-    # the memory the wire asks for (GB), when any: a whole number goes as GB (parsl's mem_per_node), a fraction as MB
-    # where hpc-bridge's own template sends it (`slurm_wire`, `pbs_wire`) — a facility template's GB key gets whole GB
+    # the memory the request asks for (GB), when any: a job of ours asks it in MB, a fraction included — a facility
+    # template's GB key gets whole GB (`whole_gb`)
     send_mem: float | None = None
-    # the wire asks for a slice (no --exclusive; the cores and memory above) that the terms cannot claim: the partition
+    # the request is a slice (no --exclusive; the cores and memory above) that the terms cannot claim: the partition
     # is not known to hand out slices, so its own sharing decides (whole_node None, costed as a whole node)
     wire_slice: bool = False
-    # why whole nodes — or maybe whole nodes (None) — when nothing here asked for them: "parsl" (no exclusive sent:
-    # parsl's default --exclusive), "old_template" (the same, on an endpoint whose template predates block sizes, on a
-    # per-core partition), "options" (the facility's own scheduler_options ask for it: --exclusive, place=excl,
-    # --core-spec), "unshared" (a slice asked, or a registry's `exclusive: false` sent, where the partition is not known
-    # to hand one out)
+    # why whole nodes — or maybe whole nodes (None) — when nothing here asked for them: "default" (a job of ours asks
+    # `--exclusive` unless told otherwise), "options" (the facility's own scheduler_options ask for it: --exclusive,
+    # place=excl, --core-spec), "unshared" (a slice asked, or a registry's `exclusive: false` sent, where the partition
+    # is not known to hand one out)
     why_whole: str | None = None
     # The memory sent is above the cores' per-core memory share (`cores_for_memory`, the Anvil live test of 2026-11-10):
     # `cores` is raised to what the memory needs — the count Slurm raises the job to, so the request and its CPUs
@@ -230,8 +200,8 @@ def tenth_down(gb: float) -> float:
 # block of 8 cores and 15.5 GB went out as `--cpus-per-task=8 --mem=15872M`. 15872 MB is more than 8 × 1896, so Slurm's
 # MaxMemPerCPU enforcement raised the job to 9 CPUs, and parsl's launcher `srun` died at once ("cpus-per-task set by
 # two different environment variables SLURM_CPUS_PER_TASK=9 != SLURM_TRES_PER_TASK=cpu=8"): the block FAILED in 5 s,
-# while its terms said 8 cores. The rule, on every path that sends a block's cores and memory (the SSH template's
-# wire, a facility template's, a Jobs-mode job, a batch's derived block): where the partition's ENFORCED per-core share
+# while its terms said 8 cores. The rule, on every path that sends a block's cores and memory (a facility
+# template's wire, a job of hpc-bridge's own, a batch's derived block): where the partition's ENFORCED per-core share
 # is known (MaxMemPerCPU), a memory above the cores' share raises the cores to ceil(memory / share) — what Slurm raises
 # the job to and bills. The request and Slurm's own CPU count then agree (srun's check passes), and the terms say it
 # and bill it. The other choice — hold the memory to the share and refuse — would make the user ask again for what the
@@ -494,7 +464,7 @@ def with_block_memory(size: Size, shape: PartitionShape | None, scheduler: str, 
     `shared` a core with up to 2 GB is one SU) — a rate not known (None: Expanse's `debug`, its node not described)
     cannot show that, so nothing is added (PR #383's review round 2, F3). Never where an ENFORCED per-core share is
     known (`enforced_share_mb`): a memory over it raises the cores, which this never re-covers (F4). The memory is
-    MB-exact on hpc-bridge's own template (`--mem=2000M`); `whole`: a facility's template takes whole GB (`whole_gb`,
+    MB-exact in a job of hpc-bridge's own (`--mem=2000M`); `whole`: a facility's template takes whole GB (`whole_gb`,
     as it is sent). A memory asked, whole nodes, a size the facility decides, and a partition stating none are never
     touched: the terms and the wire read the same Size."""
     floor = shape.block_memory_mb if shape is not None else None
@@ -529,14 +499,13 @@ def effective(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: 
     - a slice only on all the evidence (review round 2): a partition known to hand out slices (`per_core`), and —
       * a facility endpoint (`mep`, `uec` being the keys it RECEIVES): `exclusive: false` reaching a template known
         to render it (`takes`);
-      * hpc-bridge's own template (`ssh`), where it takes a size (`takes`): a slice asked (cores, memory, `exclusive`
-        False), or — D3 — the proposed slice of a per-core partition;
-    - a slice the wire asks for anywhere else (a partition not known to share nodes — Anvil's `standard` and `wide`,
+      * hpc-bridge's own job (`ssh`): a slice asked (cores, memory, `exclusive` False), or — D3 — the proposed
+        slice of a per-core partition;
+    - a slice asked anywhere else (a partition not known to share nodes — Anvil's `standard` and `wide`,
       whose OverSubscribe says NO and which bill whole nodes; one the registry does not describe; a template not read)
-      is the partition's own sharing to decide: None (`wire_slice`: the wire still asks for it), costed as a whole node;
-    - otherwise Slurm's block is parsl's default WHOLE node (no `exclusive` is sent: `--exclusive`), PBS's its
-      profile's ncpus on the queue's default placement (None), a facility endpoint's its template's own default (None,
-      parsl's being the whole node);
+      is the partition's own sharing to decide: None (`wire_slice`: it is still asked for), costed as a whole node;
+    - otherwise a Slurm job is a WHOLE node (`--exclusive`), a PBS one its profile's ncpus (None: the queue's
+      placement decides), a facility endpoint's block its template's own default (None, parsl's being the whole node);
     - anything else (local dev): nodes only.
     A node count or a walltime the facility's own scheduler_options set (`options_size`) stands over the config's
     (parsl writes its own lines before them): the most nodes are counted, and the walltime is carried
@@ -585,9 +554,8 @@ def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Cha
         # the cores the template receives (never a `-c` of its own options) are raised to the memory's share, as the
         # facility's wire raises them (facility/mep.py `dispatch_uec`: the same `cores_for_memory`)
         return _cover(out, shape) if cores else out
-    asked = cores is not None or mem is not None or whole is False
-    if asked or (per_core and takes is True):
-        proposed = cores is None and per_core and takes is True
+    if per_core or cores is not None or mem is not None or whole is False:
+        proposed = cores is None and per_core
         if proposed:
             cores = default_slice_cores(shape, nodes)
         if mem is not None:
@@ -598,7 +566,7 @@ def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Cha
             gb, mem_default, send = None, False, None
         if cores is None and profile_cpus:  # PBS: the profile's ncpus stands
             cores = profile_cpus
-        # the wire sends these cores and memory: a memory above the cores' share raises the cores (`cores_for_memory`)
+        # the job asks these cores and memory: a memory above the cores' share raises the cores (`cores_for_memory`)
         if per_core:
             return _cover(Size(nodes=nodes, whole_node=False, cores=cores, memory_gb=gb, memory_default=mem_default,
                                gpus=gpus, proposed=proposed, send_mem=send), shape)
@@ -609,9 +577,7 @@ def _sized(uec: Mapping[str, Any], shape: PartitionShape | None, *, channel: Cha
                            gpus=gpus, send_mem=send, wire_slice=True, why_whole="unshared"), shape)
     if scheduler == "pbs":   # ncpus of the profile, on the queue's default placement: the queue decides
         return Size(nodes=nodes, whole_node=None, cores=profile_cpus, gpus=gpus)
-    # nothing asks for a slice: parsl's SlurmProvider writes `#SBATCH --exclusive` by default — a whole node
-    why_whole = "old_template" if per_core and takes is False else "parsl"
-    return _whole(nodes, shape, gpus, why_whole=why_whole)
+    return _whole(nodes, shape, gpus, why_whole="default")   # nothing asks for a slice: `#SBATCH --exclusive`
 
 
 def billed_cores(size: Size, shape: PartitionShape | None) -> tuple[int | None, str]:
@@ -740,7 +706,7 @@ def refusal(uec: Mapping[str, Any], shape: PartitionShape | None, *, named: Iter
     return None
 
 
-# ---- the wire: hpc-bridge's own templates ----------------------------------------------------------------------------
+# ---- a PBS request's parts -------------------------------------------------------------------------------------------
 
 def merge_select(base: str | None, mem: float | None, gpus: int | None) -> str | None:
     """A PBS chunk's resources (`select_options`) with the request's memory (GB; a fraction as its MB) and GPUs in
@@ -755,30 +721,9 @@ def merge_select(base: str | None, mem: float | None, gpus: int | None) -> str |
     return ":".join(pairs) or None
 
 
+# Stage 11: goes at integration
 def _with_line(options: str | None, line: str) -> str:
     return f"{options.rstrip()}\n{line}" if options and options.strip() else line
-
-
-def slurm_wire(uec: Mapping[str, Any], size: Size) -> dict[str, Any]:
-    """The Slurm config hpc-bridge's template renders for `size`: `exclusive`, `cores_per_node`, `mem_per_node` (parsl's
-    names) and the GPUs ASKED as hpc-bridge's own `#SBATCH --gpus-per-node` in scheduler_options. A whole node by
-    parsl's default (or the facility's options) sends what the config had; a slice the terms cannot claim
-    (`wire_slice`) is asked for all the same."""
-    out = {k: v for k, v in uec.items() if k not in (CORES, MEM, GPUS)}
-    if size.whole_node is True and size.why_whole is None:
-        out[WHOLE] = True
-    elif size.whole_node is False or size.wire_slice:
-        out[WHOLE] = False
-        if size.cores:
-            out[CORES] = size.cores
-        if size.send_mem and float(size.send_mem).is_integer():
-            out[MEM] = int(size.send_mem)
-        elif size.send_mem:   # parsl's mem_per_node takes whole GB: a fraction is asked as the MB it is (review G4)
-            out["scheduler_options"] = _with_line(out.get("scheduler_options"),
-                                                  f"#SBATCH --mem={mem_mb(size.send_mem)}M")
-    if asked := _int(uec.get(GPUS)):
-        out["scheduler_options"] = _with_line(out.get("scheduler_options"), f"#SBATCH --gpus-per-node={asked}")
-    return out
 
 
 # A whole-node PBS request — a job's, a swarm's, a block's — asks this placement: each chunk on a host
@@ -798,32 +743,6 @@ def slice_place(nodes: int, shape: PartitionShape | None) -> str | None:
     if nodes > 1:
         return "scatter:shared" if share else "scatter"
     return share
-
-
-def pbs_wire(uec: Mapping[str, Any], size: Size, shape: PartitionShape | None) -> dict[str, Any]:
-    """The PBS config hpc-bridge's template renders for `size`: ncpus (`cpus_per_node`), the chunk's memory and GPUs in
-    `select_options`, and a `place` as a `#PBS -l place=` line after scheduler_options' own (parsl's PBSProProvider has
-    no placement setting) — whole nodes WHOLE_NODE_PLACE however many, whatever their ncpus (a node's cores as the
-    catalog says them are fewer than PBS counts on an SMT node: they never fill it), a slice `slice_place`. (What a
-    submit_job slice asks is a follow-up of its own: vault `Planned/Resource requests.md`.)"""
-    out = {k: v for k, v in uec.items() if k not in (CORES, MEM, GPUS, WHOLE)}
-    place = None
-    if size.whole_node is True:
-        if size.cores and size.why_whole is None:
-            out["cpus_per_node"] = size.cores
-        place = WHOLE_NODE_PLACE
-    elif size.whole_node is False or size.wire_slice:
-        if size.cores:
-            out["cpus_per_node"] = size.cores
-        place = slice_place(size.nodes, shape)
-    select = merge_select(uec.get("select_options"), size.send_mem if size.whole_node is False or size.wire_slice
-                          else None,
-                          _int(uec.get(GPUS)))
-    if select is not None:
-        out["select_options"] = select
-    if place is not None:
-        out["scheduler_options"] = _with_line(uec.get("scheduler_options"), f"#PBS -l place={place}")
-    return out
 
 
 # ---- the terms and the cost ------------------------------------------------------------------------------------------
@@ -1197,7 +1116,7 @@ def classify_slurm(*, select_type: str | None, select_params: str | None, shapes
     whole/exclusive (Anvil's `wholenode`, whose OverSubscribe says NO: a submit plugin makes it whole). Per-core only on
     evidence that the site shares nodes by default (review round 1): a DefMemPerCPU (memory handed out per core) or
     OverSubscribe=YES/FORCE — cons_tres with OverSubscribe=NO alone is not enough (Anvil's `standard` says that and
-    shares the QoS of its whole-node `wholenode`). Not known (so the terms say a whole node, parsl's default): a
+    shares the QoS of its whole-node `wholenode`). Not known (so the terms say a whole node, the default): a
     partition with neither, one under CR_Socket (Slurm allocates whole sockets), one whose QoS is a whole-node
     partition's."""
     linear = (select_type or "").strip().lower() == "select/linear"
@@ -1256,7 +1175,7 @@ def classify_slurm(*, select_type: str | None, select_params: str | None, shapes
             kinds[name] = ("per_core", f"{sel}{ev}" + (f" ({params})" if params else ""))
         elif t:
             kinds[name] = (None, "nothing shows it shares nodes by default (no DefMemPerCPU, OverSubscribe="
-                                 f"{over or '?'}): parsl's default, a whole node, is assumed")
+                                 f"{over or '?'}): a whole node, the default, is assumed")
         else:
             kinds[name] = (None, None)
     whole_qos = {detail[n].get("QoS") for n, (k, _w) in kinds.items()
@@ -1412,7 +1331,7 @@ def summary(partitions: Iterable[PartitionShape]) -> str:
     if whole:
         parts.append("whole-node: " + ", ".join(f"{p.name} ({p.why})" for p in whole[:6]))
     if unknown:
-        parts.append("not known (a block is parsl's default whole node): " + ", ".join(p.name for p in unknown[:8]))
+        parts.append("not known (a block is a whole node by default): " + ", ".join(p.name for p in unknown[:8]))
     return ("partitions: " + "; ".join(parts) + ". On a per-core partition the first block's terms propose a slice of "
             "a few cores; the user confirms or changes it (ensure_endpoint_up cores=/memory_gb=/gpus=/nodes=/"
             "whole_node=).") if parts else ""

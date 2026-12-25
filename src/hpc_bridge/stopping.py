@@ -1044,7 +1044,7 @@ async def _end_node_jobs(app: AppCtx, eid: str, call_deadline: float) -> Endpoin
         natives = _native_ids(app, freed)
         late = counterpart_driver.reached_late(app, driver) if natives or freed.left else ""
         detail = f"released {' '.join(natives) or 'none'}"
-        before = earlier.released_note(app, eid, detail)
+        before = earlier.released_note(app, eid, natives)
         earlier.end_rows(app, eid, freed.ended, "stop")
         if not await _acquire_within(app, call_deadline):
             return _lock_busy_status(app, eid, released=detail if not freed.left else None)

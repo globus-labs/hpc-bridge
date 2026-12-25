@@ -81,47 +81,19 @@ async def test_373_a_whole_node_job_asks_one_chunk_per_host(polaris, nodes, part
         assert "#PBS -J 0-3" in heads, heads
 
 
-def _polaris_personal():
-    """Polaris's personal route as the server sees it: hpc-bridge's own endpoint over SSH, a REAL SlurmFacility built
-    from the bundled registry entry (its PBS template, its wire), coming up warm."""
+def test_373_a_block_of_the_personal_route_asks_one_chunk_per_host():
+    """A session block on the personal route (a job of hpc-bridge's own, its lines after the facility's
+    `filesystems=home`). On 0.1.35 a whole node of known cores asked no placement at all: the queue's default could
+    pack the chunks. A campaign's block is the same job (test_counterpart_pool: a whole node asks `scatter:excl`)."""
     from hpc_bridge.catalog.bundled import BundledCatalog
     from hpc_bridge.facility.remote import SlurmFacility, profile_from_catalog_entry
-    from hpc_bridge.profile import Profile
-    from hpc_bridge.server import AppCtx
-    from tests.test_resource_requests import _Sized
-    from tests.test_spend_terms import _runners
+    from tests.test_resource_templates import _asks
 
     entry = asyncio.run(BundledCatalog().get("polaris")).route("personal")
-    real = SlurmFacility(profile_from_catalog_entry(entry, user="u", account="MyProject"), cli=None)
-    real.takes_resources = True
-    app = AppCtx(facility=_Sized(real), profile=Profile())
-    _runners(app)
-    return app
-
-
-def test_373_a_block_of_the_personal_route_asks_one_chunk_per_host():
-    """A session block on the personal route (hpc-bridge's own PBS template: parsl writes `select=<nodes>:ncpus=32` and
-    has no placement setting, so the line rides scheduler_options after the facility's `filesystems=home`). On 0.1.35 a
-    whole node of known cores asked no placement at all: the queue's default could pack the chunks."""
-    app = _polaris_personal()
+    polaris = SlurmFacility(profile_from_catalog_entry(entry, user="u", account="MyProject"), cli=None)
     for nodes in (10, 1):
-        wire = app.facility.dispatch_uec({"compute": True, "partition": "debug-scaling", "nodes_per_block": nodes})
-        assert wire.get("cpus_per_node") == 32, wire
-        assert str(wire.get("scheduler_options") or "").splitlines()[-1:] == [SCATTER_EXCL], wire
-
-
-def test_373_a_campaign_pools_block_asks_one_chunk_per_host():
-    """A campaign's pool on the personal route runs one-node blocks of its partition, sent through the same wire: each
-    block's qsub asks `scatter:excl` too (on 0.1.35, nothing)."""
-    from hpc_bridge import parsl_pool, pool_backend
-
-    app = _polaris_personal()
-    spec = pool_backend.PoolSpec(max_blocks=4, walltime="00:30:00", walltime_s=1800.0, task_walltime_s=60.0,
-                         drain_period_s=60, partition="preemptable", account="MyProject")
-    plan = parsl_pool.ParslPool().plan(app, spec, time.time() + 3600, None)
-    wire = app.facility.dispatch_uec(plan.config)
-    assert wire.get("nodes_per_block") == 1 and wire.get("cpus_per_node") == 32, wire
-    assert str(wire.get("scheduler_options") or "").splitlines()[-1:] == [SCATTER_EXCL], wire
+        heads = _asks(polaris, partition="debug-scaling", nodes_per_block=nodes)
+        assert f"#PBS -l select={nodes}:ncpus=32" in heads and SCATTER_EXCL in heads, heads
 
 
 def test_373_a_swarms_job_asks_one_whole_host_per_chunk():

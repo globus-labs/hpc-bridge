@@ -2,15 +2,14 @@
 which `run_batch` rows ride — and SSH campaign pools, plus a facility pool's end through them (`mep_pool.MepPool`).
 
 What is pinned (the design's §1, §7, §9 and the step's must-holds):
-- the worker_init snippet: its text, the facility templates' rules (A9's `snippet_problems`, ported here), its render
-  through the real `_SLURM_TEMPLATE` and `_PBS_TEMPLATE`, `snippet; <own>`, ids and a path only, a direct child;
+- the worker_init snippet: its text, the facility templates' rules (A9's `snippet_problems`, ported here),
+  `snippet; <own>`, ids and a path only, a direct child;
 - the batch shell under bash, shaped as parsl's submit script: a SIGTERM to every process of the step (Slurm's cancel
   with proctrack/cgroup) lets the steward's `ending` out before the step's leftovers are killed, bounded by
   BLOCK_WAIT_S, with no wait on a normal end or for a steward that never registered (live on Anvil, 2026-12-14);
 - THE WARNING BOX: a block's config is byte for byte the same for the record's life — the wire hash is stable across a
   restart with the flag on in the first server and off in the second, and the other way round;
-- flag off: every user-endpoint config and wire hash is byte-identical to the base (a frozen copy of `dispatch_uec`
-  before stewards), and no row is written;
+- flag off: the user endpoint's config and its wire hash are as without stewards, and no row is written;
 - the placement is prepared before the lock and the exchange is never called under it; an unused one's mailbox goes;
 - stop and teardown answers are identical to flag-off for the same scheduler listing; `end()` goes before the release,
   and only after a drain;
@@ -51,16 +50,12 @@ from hpc_bridge import (
 )
 from hpc_bridge.config import _parse_hhmmss
 from hpc_bridge.context import SentCheck
-from hpc_bridge.facility import remote
-from hpc_bridge.facility.remote import SlurmFacility
 from hpc_bridge.ledger import Ledger
 from hpc_bridge.profile import Profile
 from hpc_bridge.server import _ensure_endpoint_up, _stop_endpoint, _teardown_endpoint
-from hpc_bridge.shapes import shape_config
 from tests.support import node_home
 from tests.support.sessions import _none, _scripted_login
 from tests.swarm_world import FakeClock, FakeExchange, FakeSteward
-from tests.test_remote_facility import _pbs_profile, _profile, _render
 from tests.test_restart_block_record import EID, _connect, _listing, _server, _Slurm
 
 BASH = shutil.which("bash")
@@ -133,88 +128,13 @@ def test_a_bad_value_never_becomes_text(bad):
         stewards.snippet(**kw)
 
 
-# ---- the snippet through the real templates -------------------------------------------------------------------------
+# ---- the snippet in a config ------------------------------------------------------------------------------------------
 
-def _wire(f: SlurmFacility, key: dict | None, **over) -> tuple[str, dict, dict]:
-    tmpl, defaults = f.config_template(Profile(mode="interactive"))
-    uec = {**defaults, **shape_config("compute"), **over}
-    if key is not None:
-        uec[stewards.KEY] = key
-    return tmpl, uec, f.dispatch_uec(dict(uec))
-
-
-@pytest.mark.parametrize("prof", [_profile, _pbs_profile], ids=["slurm", "pbs"])
-def test_the_snippet_renders_through_the_real_template_before_the_own_worker_init(prof):
-    f = SlurmFacility(prof(), cli=None)
-    tmpl, uec, wire = _wire(f, stewards.key_of(MAILBOX, "blk-7"))
-    _t, _u, base = _wire(f, None)
-    assert stewards.KEY not in wire                                   # popped there, never sent as it is
-    text = stewards.snippet(MAILBOX, "blk-7", _parse_hhmmss(uec["walltime"]))
-    assert wire["worker_init"] == f"{text}; {base['worker_init']}" == f"{text}; {prof().worker_init}"
-    prov = _render(tmpl, wire)["engine"]["provider"]
-    assert prov["worker_init"] == wire["worker_init"]                 # through the manager's sanitizer, unchanged
-    # A3, as a unit property: the steward is no worker and starts no block — only worker_init differs
-    assert {k: v for k, v in wire.items() if k != "worker_init"} == {k: v for k, v in base.items() if k != "worker_init"}
-    rendered_base = _render(tmpl, base)
-    rendered = _render(tmpl, wire)
-    rendered["engine"]["provider"].pop("worker_init")
-    rendered_base["engine"]["provider"].pop("worker_init")
-    assert rendered == rendered_base
-
-
-def test_the_own_worker_init_is_the_endpoints_once_adopted_and_none_leaves_the_snippet_alone():
-    f = SlurmFacility(_profile(), cli=None)
-    f.endpoint_worker_init = "module load y"
-    _t, uec, wire = _wire(f, stewards.key_of(MAILBOX, "blk-7"))
-    text = stewards.snippet(MAILBOX, "blk-7", _parse_hhmmss(uec["walltime"]))
-    assert wire["worker_init"] == f"{text}; module load y"
-    f.endpoint_worker_init = ""
-    assert _wire(f, stewards.key_of(MAILBOX, "blk-7"))[2]["worker_init"] == text
-
-
-def test_the_login_shape_and_a_foreign_key_add_nothing():
-    f = SlurmFacility(_profile(), cli=None)
-    login_uec = {**shape_config("login"), stewards.KEY: stewards.key_of(MAILBOX, "blk-7")}
-    assert f.dispatch_uec(dict(login_uec)) == shape_config("login")
-    _t, _u, base = _wire(f, None)
-    for odd in ({"mailbox": "nope", "record": "blk-7"}, {"mailbox": MAILBOX, "record": "a b"}, "text", ["x"]):
-        assert _wire(f, odd)[2] == base                               # dropped: no text from outside
-
-
-# ---- flag off: byte-identical to the base ------------------------------------------------------------------------------
-
-def _base_dispatch_uec(self, uec: dict) -> dict:
-    """SlurmFacility.dispatch_uec as it was before stewards (58449c1), frozen."""
-    if self.endpoint_worker_init is not None and "worker_init" in uec:
-        uec = {**uec, "worker_init": self.endpoint_worker_init}
-    if not uec.get("compute"):
-        return uec
-    from hpc_bridge import resources, sizing
-
-    size = self.block_size(uec)
-    derived = uec.get(resources.WORKERS)
-    workers = derived if isinstance(derived, int) and not isinstance(derived, bool) and derived > 0 else (
-        size.cores or sizing.WORKER_CEILING)
-    uec = {**{k: v for k, v in uec.items() if k != resources.WORKERS}, "max_workers_per_node": workers}
-    if self.profile.scheduler == "pbs":
-        return resources.pbs_wire(uec, size, resources.shape_of(self.profile.partitions, uec.get("partition")))
-    return resources.slurm_wire(uec, size)
-
-
-@pytest.mark.parametrize("prof", [_profile, _pbs_profile], ids=["slurm", "pbs"])
-@pytest.mark.parametrize("over", [{}, {"cores": 3}, {"cores": 2, "memory_gb": 5.5}, {"whole_node": True},
-                                  {"hpcb_block": 12345}, {"_hpcb_workers": 4}, {"compute": False}])
-def test_a_config_with_no_steward_key_is_sent_byte_for_byte_as_before(prof, over):
-    from hpc_bridge import resources
-
-    over = {resources.WORKERS if k == "_hpcb_workers" else k: v for k, v in over.items()}
-    for adopted in (None, "module load z"):
-        f = SlurmFacility(prof(), cli=None)
-        f.endpoint_worker_init = adopted
-        _tmpl, defaults = f.config_template(Profile(mode="interactive"))
-        uec = {**defaults, **shape_config("compute"), **over}
-        assert json.dumps(f.dispatch_uec(dict(uec)), sort_keys=True) == json.dumps(
-            _base_dispatch_uec(f, dict(uec)), sort_keys=True)
+@pytest.mark.parametrize("odd", [{"mailbox": "nope", "record": "blk-7"}, {"mailbox": MAILBOX, "record": "a b"}, "text",
+                                 ["x"], None])
+def test_a_value_that_is_no_steward_key_adds_nothing_to_a_config(odd):
+    wire = {"compute": True, "walltime": "00:30:00", "worker_init": "module load y"}
+    assert stewards.into_wire(wire, odd, own_default=None) == wire            # dropped: no text from outside
 
 
 # ---- the parsl batch shell under bash ------------------------------------------------------------------------------
@@ -1080,8 +1000,3 @@ def test_the_install_prunes_what_block_stewards_leave():
     cmd = node_install.install_cmd({"exchange": "https://exchange.example.invalid"})
     assert node_install.PRUNE in cmd and cmd.endswith("echo HPCB_CP_READY")
     assert '"$d/jobs" -mindepth 1 -maxdepth 1 -mtime +7' in node_install.PRUNE
-
-
-def test_the_templates_are_the_ones_the_snippet_was_checked_against():
-    assert "worker_init: {{ worker_init | default(@@WORKER_INIT@@) }}" in remote._SLURM_TEMPLATE
-    assert "worker_init: {{ worker_init | default(@@WORKER_INIT@@) }}" in remote._PBS_TEMPLATE

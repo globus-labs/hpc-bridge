@@ -503,13 +503,12 @@ def cut_tail(text: str, limit: int) -> str:
     return "…" + tail.lstrip()
 
 
-def submit_answer(text: str | None, *, framed: bool = True) -> SubmitAnswer | None:
+def submit_answer(text: str | None) -> SubmitAnswer | None:
     """The submit command's answer in a block submission parsl could not read a job id from (`; recode=…, stdout=…,
     stderr=…`; the last one, the newest block's, when several blocks failed), its streams whitespace-normalised; the
     words quoted are its stderr, else its stdout, at most `SCHEDULER_WORDS_MAX` chars (their end). They end at the next
-    block's error; and `framed` — the text is a task's failure — at the endpoint's LAST closing rule (a rule in stderr
-    comes before it) or the next attempt; else (a user endpoint log's error, `scheduler_ops._refused_answer`) at its
-    end. None when the text carries no such answer (another failure, or a text cut before its stderr)."""
+    block's error, at the next attempt, or at the endpoint's LAST closing rule (a rule in stderr comes before it).
+    None when the text carries no such answer (another failure, or a text cut before its stderr)."""
     t = str(text or "")
     found = list(_SUBMIT_STREAMS.finditer(t))
     if not found:
@@ -517,11 +516,10 @@ def submit_answer(text: str | None, *, framed: bool = True) -> SubmitAnswer | No
     rest = t[found[-1].end():]
     if m := _NEXT_ERROR.search(rest):
         rest = rest[:m.start()]
-    if framed:
-        if m := _NEXT_ATTEMPT.search(rest):
-            rest = rest[:m.start()]
-        if rules := list(_RULE.finditer(rest)):
-            rest = rest[:rules[-1].start()]
+    if m := _NEXT_ATTEMPT.search(rest):
+        rest = rest[:m.start()]
+    if rules := list(_RULE.finditer(rest)):
+        rest = rest[:rules[-1].start()]
     out, sep, err = rest.rpartition(", stderr=")
     if not sep:
         return None

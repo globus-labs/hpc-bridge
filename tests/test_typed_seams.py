@@ -34,7 +34,7 @@ SEAM = SRC / "facility" / "base.py"
 # (resources.effective), and the uploaded node program, which cannot import hpc_bridge (counterpart.py). A new branch
 # on the raw name goes through the adapter (sched_adapter) instead: lower a count here when one goes, never raise it.
 SCHEDULER_COMPARES = {
-    "facility/remote.py": 7,
+    "facility/remote.py": 3,
     "scheduler_ops.py": 5,
     "discovery.py": 3,
     "uep_template.py": 1,
@@ -144,11 +144,10 @@ def test_the_uep_and_ssh_views_default_what_a_facility_leaves_out():
         assert isinstance(uep, UepContract) and isinstance(ssh, SshGateway)
         cfg = {"compute": True}
         assert uep.dispatch_uec(cfg) is cfg and uep.sanitize_uec(cfg) is cfg and not uep.dispatches
-        assert (uep.fresh_ueps, uep.logs_block_requests, uep.takes_resources, uep.block_size, uep.takes_size_key,
-                uep.load_template, uep.adopt_endpoint, dict(uep.key_map), dict(uep.user_opts)) == (
-                    False, False, None, None, None, None, None, {}, {})
-        assert (ssh.target, ssh.login_exec, ssh.teardown, ssh.bootstrap, ssh.worker_init_note, ssh.select_note) == (
-            None, None, None, None, "", "")
+        assert (uep.fresh_ueps, uep.block_size, uep.takes_size_key, uep.load_template, uep.adopt_endpoint,
+                dict(uep.key_map), dict(uep.user_opts)) == (False, None, None, None, None, {}, {})
+        assert (ssh.target, ssh.login_exec, ssh.teardown, ssh.bootstrap, ssh.worker_init_note) == (
+            None, None, None, None, "")
     local = uep_of(LocalFacility(cli=None))
     assert local.keeps_block_warm is not None and local.keeps_block_warm(Profile(mode="interactive")) is True
     assert uep_of(SimpleNamespace(fresh_ueps="yes")).fresh_ueps is False   # only True is True

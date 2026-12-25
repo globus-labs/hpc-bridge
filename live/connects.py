@@ -97,6 +97,7 @@ class Outcome:
     later: Any = None           # local only (live.runs.Block): a block whose accounting is read later
     verify: dict[str, Any] | None = None   # local only (live.runs): a facility route's verification block
     stewards: dict[str, Any] | None = None   # local only (live.steward_checks): a stewards sweep's evidence
+    node: dict[str, Any] | None = None   # local only (live.runs): what a personal route's block showed of its node
 
 
 class HpcBridge:

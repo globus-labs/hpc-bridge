@@ -1395,7 +1395,7 @@ def sweep_world(tmp_path, monkeypatch):
         monkeypatch.setattr(f"{fn.__module__}.{name}", _guard(violations, name, fn))
     monkeypatch.setattr(swarm, "open_swarm", _guard(violations, "open_swarm", swarm.open_swarm))
     monkeypatch.setattr(work_queue, "open_campaign", _guard(violations, "open_campaign", work_queue.open_campaign))
-    monkeypatch.setattr(run, "globus_state", lambda: {"login": ("works", None)})   # never the real token store
+    monkeypatch.setattr(run, "globus_state", lambda **kw: {"login": ("works", None)})   # never the real token store
     monkeypatch.setattr(run, "keep_awake", lambda: False)   # no real caffeinate from a test
     # each facility's worker runs here, where the fakes are (a worker process would reach the real hpc-bridge);
     # tests/live_fake_worker.py starts real worker processes with fakes of their own
@@ -1572,7 +1572,7 @@ def test_only_and_levels_beyond_runs_are_checked(sweep_world, capsys):
 @SWEEP
 def test_no_globus_login_stops_before_anything(sweep_world, monkeypatch, capsys):
     w = sweep_world
-    monkeypatch.setattr(run, "globus_state", lambda: {"login": ("missing", None)})
+    monkeypatch.setattr(run, "globus_state", lambda **kw: {"login": ("missing", None)})
     assert run.main(w["args"], ask=lambda p: "", clock=lambda: NOW) == 2
     out = capsys.readouterr().out
     assert "Globus" in out and "--globus-login" in out
@@ -2790,6 +2790,7 @@ def test_the_allow_list_takes_the_runs_fields_strictly():
     assert p.entry_problems(ok, "x") == []
     assert p.entry_problems(dict(ok, evidence=dict(ok["evidence"], reconciled="unknown")), "x") == []
     for kind in (p.OVER_BUDGET, p.OVER_MONTH, p.NO_ACCOUNT, p.NOT_CONFIGURED, p.COST_UNKNOWN, p.NO_GPU,
+                 p.NODE_UNREACHED, f"{p.NODE_UNREACHED}; then release: not confirmed (draining)",
                  p.TERMS_DIFFER, p.QUEUED_TOO_LONG, p.CONNECTS_FIRST, p.RUNS_NO_ANSWER,
                  p.understated(0.25, 0.2511, "node-hours"), "runs: spend understated (worst 0.25 < bill 0.26 SU)",
                  p.bill_not_read(RuntimeError("x")), "runs: bill not read (TimeoutError)",
@@ -2891,13 +2892,33 @@ class _App:
         self.left_blocks: list = []
 
 
+EGRESS_DIRECT = "HPCB_EGRESS_ENV=unset\nHPCB_EGRESS_DIRECT_HTTP=404\nHPCB_EGRESS_DIRECT_RC=0\n"
+EGRESS_PROXY = ("HPCB_EGRESS_ENV=unset\nHPCB_EGRESS_DIRECT_HTTP=000\nHPCB_EGRESS_DIRECT_RC=28\n"
+                "HPCB_EGRESS_PROXY_HTTP=404\nHPCB_EGRESS_PROXY_RC=0\n")
+STARTED = 1765445600.0   # when the scheduler started the block's job, in the looks below
+
+
+def _node(*, up=False, **over):
+    """One look at a personal route's block (runs.NodeSeen): up, its first answer came 14 s after its job began; else
+    its job waits in the queue."""
+    from live import runs
+
+    base = {"up": up, "running": up, "stuck": False, "submitted": True, "words": "" if up else "The job is queued.",
+            "job_began": STARTED if up else None, "answered": STARTED + 14 if up else None}
+    return runs.NodeSeen(**{**base, **over})
+
+
 class _FakeBilled:
     """runs.Billed's methods answered as a facility would: `up_after` polls before the block is up (None: never),
     `stop_status` the release's answer; every call recorded, and every billed one checked against the approval."""
 
     def __init__(self, *, kind="personal", up_after=0, stop_status=None, job="77654321", hang=None,
-                 sacct=SACCT_DONE, hpcb=0.03, terms=None, partition=PARTITION_NO_WEIGHTS, per_unit=None):
+                 sacct=SACCT_DONE, hpcb=0.03, terms=None, partition=PARTITION_NO_WEIGHTS, per_unit=None,
+                 looks=None, egress=EGRESS_DIRECT, proxy=None):
         self.kind, self.up_after, self.job, self.hang, self.sacct, self.hpcb = kind, up_after, job, hang, sacct, hpcb
+        self.is_up = False
+        self.looks = list(looks or [])   # what the block's driver says of it, a poll at a time (`_node`; the last stays)
+        self.egress, self.proxy = egress, proxy
         self.partition = partition   # what `scontrol show partition <p> -o` answers
         self.per = per_unit          # the registry's billing units per allocation unit (Billed.per_unit; None: none)
         self.stop_status = stop_status or ("draining" if kind == "facility" else "down")
@@ -2941,13 +2962,32 @@ class _FakeBilled:
                 self.up_after -= 1
             return types.SimpleNamespace(status="provisioning", block_job_id=self.job if self.kind == "personal"
                                          else None, notice="queued")
+        self.is_up = True
         return types.SimpleNamespace(status="up", block_job_id=self.job, notice="up")
+
+    def node_block(self, app):
+        """A personal route's block is a job of hpc-bridge's own, with a driver; a facility endpoint's has none."""
+        if self.kind == "facility":
+            return None
+        if self.looks:
+            return self.looks.pop(0) if len(self.looks) > 1 else self.looks[0]
+        return _node(up=self.is_up)
+
+    def exchange_url(self, app):
+        return "https://exchange.academy-agents.org/v1"
+
+    def node_proxy(self, app):
+        return self.proxy
 
     async def run_compute(self, app, command):
         from live import runs
 
         if runs.approved(app) is None:
             self.unapproved.append("run_compute")
+        if "HPCB_EGRESS" in command:
+            self.calls.append(("egress", command))
+            return types.SimpleNamespace(phase="complete", exit_code=0, stdout=self.egress, stderr_snippet="",
+                                         notice=None)
         self.calls.append(("run_compute", command))
         if self.hang == "command":
             raise KeyboardInterrupt
@@ -2997,7 +3037,9 @@ def _target(kind="personal", facility="anvil"):
 
 
 def _go(api, kind="personal", *, tmp, cfg=None, ledger=None, later=False, quiet=True, cancel_after=None, now=None,
-        facility="anvil", partition="shared"):
+        facility="anvil", partition="shared", waits=None):
+    """One route at the runs level. `waits` (a list) gives it a clock of its own: each wait is instant, is kept there,
+    and moves the clock."""
     r = _runs()
     ask = r.Ask(account="cis999111", cfg=cfg or _cfg(), partition=partition, send_walltime=False, gpu_ok=False,
                 later=later, registry="anvil" if kind == "facility" else None,
@@ -3005,9 +3047,14 @@ def _go(api, kind="personal", *, tmp, cfg=None, ledger=None, later=False, quiet=
     ctx = r.Ctx(ledger=ledger or _ledger(tmp), sweep="2026-12-11T09:30:00Z", now=now or (lambda: NOW))
     said: list[str] = []
 
+    async def sleep(s):
+        if waits is not None:
+            waits.append(s)
+        await asyncio.sleep(0)
+
     async def go():
-        task = asyncio.create_task(r.run_runs(api, _target(kind, facility), ask, ctx, sleep=lambda s: asyncio.sleep(0),
-                                              out=said.append))
+        task = asyncio.create_task(r.run_runs(api, _target(kind, facility), ask, ctx, sleep=sleep, out=said.append,
+                                              clock=time.monotonic if waits is None else lambda: sum(waits)))
         if cancel_after is not None:
             await asyncio.sleep(cancel_after)
             task.cancel()
@@ -3022,16 +3069,243 @@ def test_a_personal_route_runs_one_block_releases_it_and_reconciles_over_its_log
     api = _FakeBilled()
     o, ctx, _said = _go(api, tmp=tmp_path)
     names = [c[0] for c in api.calls]
-    # the accounting, then (an SU bill on Slurm) the partition's billing weights, both over its login node
-    assert names == ["connect", "terms", "start_block", "run_compute", "stop", "login", "login", "teardown"]
+    # its command, then the probe of the exchange's address from its node; the accounting, then (an SU bill on Slurm)
+    # the partition's billing weights, both over its login node
+    assert names == ["connect", "terms", "start_block", "run_compute", "egress", "stop", "login", "login", "teardown"]
     assert api.calls[3][1] == r.COMMAND == "hostname; nproc" and not api.unapproved
-    assert "sacct" in api.calls[5][1] and "-j 77654321" in api.calls[5][1]
-    assert api.calls[6][1].startswith("scontrol show partition shared -o")
+    assert "sacct" in api.calls[6][1] and "-j 77654321" in api.calls[6][1]
+    assert api.calls[7][1].startswith("scontrol show partition shared -o")
     assert (o.result, o.reason, o.spend) == ("pass", p.PASS_RUNS, 0.03)
     assert o.evidence["reconciled"] is True and o.evidence["unit"] == "SU" and o.evidence["cpus"] == 1
     assert ctx.ledger.month_total("anvil", "2026-12", "SU") == pytest.approx(0.03)
     assert r.approved(api) is None and o.verify is None and o.later is None
     assert "a123.anvil.example" in json.dumps(o.raw)            # the raw output: the local log's alone
+
+
+# -- a personal route's block is a job of hpc-bridge's own, reached over the Academy exchange
+
+
+def test_a_personal_blocks_result_says_what_its_node_did(tmp_path):
+    """Gate D's three questions, answered on every runs sweep of a personal route: did its node reach the exchange and
+    by which path, how long from its job's start to its first answer, and did the stop end the job, by the
+    scheduler's own record. Local only: the public result holds none of it."""
+    p = _public()
+    api = _FakeBilled()
+    o, _ctx, _said = _go(api, tmp=tmp_path)
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS)
+    assert (o.node["reached"], o.node["path"], o.node["start_s"], o.node["start_from"]) == (
+        True, "direct", 14.0, "the scheduler's start")
+    assert (o.node["stopped"], o.node["confirmed"], o.node["why"]) == (True, True, "")
+    [line] = [n for n in o.notes if "Academy exchange" in n]
+    assert line.startswith("anvil (personal): ") and "directly" in line and "14 s after its job began" in line
+    assert "77654321" not in line and "a123" not in line
+    assert not {"node", "reached", "path", "start_s"} & set(o.evidence)
+    record = {"result": o.result, "on": "2026-12-11", "sweep": "2026-12-11T09:30:00Z", "reason": o.reason,
+              "spend": o.spend, "evidence": o.evidence}
+    assert "exchange" not in json.dumps(record)
+    # through the registry's node_proxy, where the node has no direct way out
+    api = _FakeBilled(egress=EGRESS_PROXY, proxy="http://proxy.example:3128")
+    o, _ctx, _said = _go(api, tmp=tmp_path)
+    assert (o.node["reached"], o.node["path"], o.node["direct_ok"]) == (True, "node_proxy", False)
+    assert any("node_proxy" in n for n in o.notes) and not any("proxy.example" in n for n in o.notes)
+    # a proxy that the job's own environment sets comes before the registry's (counterpart._exchange_env)
+    env = EGRESS_PROXY.replace("ENV=unset", "ENV=set") + "HPCB_EGRESS_AS_IS_RC=0\n"
+    o, _ctx, _said = _go(_FakeBilled(egress=env, proxy="http://proxy.example:3128"), tmp=tmp_path)
+    assert o.node["path"] == "environment"
+
+
+def test_a_personal_blocks_start_is_read_from_the_accounting_where_the_scheduler_was_not_asked_in_time(tmp_path,
+                                                                                                       monkeypatch):
+    """hpc-bridge stops asking the scheduler once the node answers, so a quick start may leave no reading of when the
+    job began. Its accounting then bounds it: the job ran 108 s, and ended no earlier than its stop was asked."""
+    r = _runs()
+    monkeypatch.setattr(r, "_wall", lambda: STARTED + 100)          # the stop is asked 80 s after the first answer
+    looks = [_node(up=True, job_began=None, answered=STARTED + 20)]
+    o, _ctx, _said = _go(_FakeBilled(looks=looks), tmp=tmp_path)
+    assert (o.node["start_s"], o.node["start_from"]) == (28.0, "at most, by the accounting")
+    assert any("at most 28 s after its job began" in n for n in o.notes)
+    # and where the accounting was not read either, it is not known: never a guess
+    o, _ctx, _said = _go(_FakeBilled(looks=looks, stop_status="draining"), tmp=tmp_path)
+    assert o.node["start_s"] is None and (o.node["stopped"], o.node["confirmed"]) == (False, False)
+    assert any("its stop was not confirmed" in n for n in o.notes)
+
+
+def test_a_personal_node_that_never_reaches_the_exchange_is_stopped_at_once_and_fails(monkeypatch, tmp_path):
+    """A job that runs and whose node program is not on the exchange bills, and can be given no command. hpc-bridge's
+    status stays `provisioning`: the runner stops it on that word, never at the end of the queue budget, and never
+    calls it a long queue."""
+    r, p = _runs(), _public()
+    words = "The block's job 77654321 has run for 3 min and bills, and its node program never reached the exchange."
+    api = _FakeBilled(up_after=None, looks=[_node(), _node(running=True, job_began=STARTED),
+                                            _node(running=True, stuck=True, job_began=STARTED, words=words)])
+    waits: list[float] = []
+    o, _ctx, _said = _go(api, tmp=tmp_path, waits=waits)
+    names = [c[0] for c in api.calls]
+    assert names.count("start_block") == 3 and "run_compute" not in names and "egress" not in names
+    # the queue is asked now and then; a job that runs, often: its first answer is timed by the polls
+    assert waits[:2] == [r.QUEUE_POLL_S, r.NODE_POLL_S] and r.NODE_POLL_S < r.QUEUE_POLL_S
+    assert names[names.index("stop"):] == ["stop", "login", "login", "teardown"]     # stopped, and its bill read
+    assert (o.result, o.reason, o.step) == ("failed", p.NODE_UNREACHED, "block") and p.reason_ok(o.reason)
+    assert words in o.detail and "77654321" not in o.reason
+    assert (o.node["reached"], o.node["path"], o.node["start_s"]) == (False, None, None)
+    assert (o.node["stopped"], o.node["confirmed"]) == (True, True)
+    assert any("did not reach the Academy exchange" in n for n in o.notes)
+
+
+def test_a_personal_block_whose_job_cannot_be_submitted_is_given_up_after_a_few_looks(tmp_path):
+    """Its job has not been submitted and nothing bills; each poll tries the submit again. A few, then it fails with
+    hpc-bridge's words, where the queue budget would have been waited out."""
+    r, p = _runs(), _public()
+    words = "The block's job has not been submitted: the job directory could not be written. Nothing bills yet."
+    api = _FakeBilled(up_after=None, job=None, looks=[_node(stuck=True, submitted=False, words=words)])
+    waits: list[float] = []
+    o, _ctx, _said = _go(api, tmp=tmp_path, waits=waits)
+    assert [c[0] for c in api.calls].count("start_block") == r.UNSUBMITTED_LOOKS == 3
+    assert (o.result, o.reason, o.step) == ("failed", p.runs_answered("provisioning"), "block")
+    assert words in o.detail and o.node["reached"] is None
+    # one that is submitted at the second look goes on
+    api = _FakeBilled(up_after=2, looks=[_node(stuck=True, submitted=False), _node(), _node(up=True)])
+    o, _ctx, _said = _go(api, tmp=tmp_path, waits=[])
+    assert o.result == "pass" and o.node["reached"] is True
+
+
+def test_a_personal_job_that_starts_at_the_end_of_the_queue_budget_is_waited_for(tmp_path):
+    """The queue budget is for the queue: a job that runs has left it, and its node program gets NODE_START_S to
+    answer. Stopped as `queued too long` it would have billed for nothing, and its reason would have been untrue."""
+    r, p = _runs(), _public()
+    running = _node(running=True, job_began=STARTED)
+    api = _FakeBilled(up_after=3, looks=[_node(), running, running, _node(up=True)])
+    waits: list[float] = []
+    o, _ctx, _said = _go(api, tmp=tmp_path, cfg=_cfg(queue_wait_min=0.5), waits=waits)
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS) and waits[:3] == [30, r.NODE_POLL_S, r.NODE_POLL_S]
+    # it does not wait for ever: a node program that never answers, and that hpc-bridge says nothing of
+    api = _FakeBilled(up_after=None, looks=[_node(), running])
+    waits = []
+    o, _ctx, _said = _go(api, tmp=tmp_path, cfg=_cfg(queue_wait_min=0.5), waits=waits)
+    assert (o.result, o.reason, o.step) == ("failed", p.RUNS_NO_ANSWER, "block")
+    assert r.NODE_START_S <= sum(waits) <= r.NODE_START_S + 60 and o.node["reached"] is None
+    assert any("not known" in n for n in o.notes)
+
+
+def test_a_facility_endpoints_block_has_no_node_of_ours_to_speak_of(tmp_path):
+    """A facility endpoint's block is Globus Compute's: no probe on it, no word on the exchange, the queue polled as
+    ever."""
+    api = _FakeBilled(kind="facility", job="77123456", up_after=1)
+    waits: list[float] = []
+    o, _ctx, _said = _go(api, "facility", tmp=tmp_path, waits=waits)
+    assert o.result == "pass" and o.node is None and waits == [_runs().QUEUE_POLL_S]
+    assert "egress" not in [c[0] for c in api.calls] and not any("exchange" in n for n in o.notes)
+
+
+def test_a_probe_that_fails_never_fails_a_personal_block(tmp_path):
+    class NoCurl(_FakeBilled):
+        async def run_compute(self, app, command):
+            if "HPCB_EGRESS" in command:
+                raise RuntimeError("the node said something odd")
+            return await super().run_compute(app, command)
+
+    o, _ctx, _said = _go(NoCurl(), tmp=tmp_path)
+    assert (o.result, o.reason) == ("pass", _public().PASS_RUNS)
+    assert o.node["reached"] is True and o.node["path"] is None and "RuntimeError" in json.dumps(o.raw)
+
+
+def _real_block(tmp, monkeypatch, on_poll):
+    """hpc-bridge's own block behind the runner: a personal route on a fake Slurm, its block the product's node job over
+    a stand-in exchange. Only the connect and the teardown are answered here. `on_poll(world, job, n)`: what the facility
+    does between the runner's polls. Returns the world, and a call that runs the route."""
+    from hpc_bridge import bring_up
+    from tests import test_batch_phase2a as phase2a
+    from tests.fake_sched import FakeSched
+    from tests.support import node_block
+
+    r = _runs()
+    node_block.quick(monkeypatch, tmp)
+    node_block.own_home()
+    w = phase2a._app(tmp, FakeSched(tmp / "sched", user="u")).test_world
+    w.app.facility.config_template = lambda profile: ("", {
+        "partition": "main", "walltime": "01:00:00", "nodes_per_block": 1, "max_workers_per_node": 1})
+    curl = w.stubs / "curl"          # the node's probe of the exchange's address: any status is an answer
+    curl.write_text("#!/bin/sh\nexit 0\n")
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{w.stubs}{os.pathsep}{os.environ['PATH']}")
+    for name in ("https_proxy", "http_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+
+    class Api(r.Billed):
+        def new_app(self):
+            return w.app
+
+        async def connect(self, app, facility, **kw):
+            await bring_up._ensure_endpoint_up(app, shape="login")
+            return types.SimpleNamespace(phase="needs_account", notice="up")
+
+        async def teardown(self, app):
+            return types.SimpleNamespace(status="down", notice="")
+
+    polls: list[float] = []
+
+    async def sleep(s):
+        polls.append(s)
+        jobs = list(w.sched.load()["jobs"])
+        on_poll(w, jobs[0] if jobs else None, len(polls))
+        await asyncio.sleep(0.05)
+
+    def go():
+        ask = r.Ask(account="cis999111", cfg=_cfg("0.5 node-hours", partition="main", cores=None), partition="main",
+                    send_walltime=True, gpu_ok=False)
+        ctx = r.Ctx(ledger=_ledger(tmp), sweep="2026-12-11T09:30:00Z", now=lambda: NOW)
+        said: list[str] = []
+        o = _no_escape(lambda: asyncio.run(asyncio.wait_for(
+            r.run_runs(Api(), _target(), ask, ctx, sleep=sleep, out=said.append), 60)))
+        return o, said, polls
+
+    return w, go
+
+
+@pytest.mark.slow
+def test_the_runner_on_hpc_bridges_own_block_from_the_yes_to_the_schedulers_bill(tmp_path, monkeypatch):
+    """The whole route with nothing of the block faked: what the runner reads of it (`Billed.node_block`) is what the
+    product's driver says. One job, one command and the probe on its node, one cancel by its id."""
+    r, p = _runs(), _public()
+
+    def facility(w, job, n):
+        if job is not None and n >= 2 and w.sched.job(job)["state"] == "PENDING":
+            w.exchange.start(w, hosts=("a001",), native=job)
+
+    w, go = _real_block(tmp_path, monkeypatch, facility)
+    o, said, polls = go()
+    assert (o.result, o.reason) == ("pass", p.PASS_RUNS), (o.reason, o.detail, o.raw)
+    [job] = w.sched.load()["jobs"]
+    assert w.sched.job(job)["state"] == "CANCELLED"
+    assert (o.node["reached"], o.node["path"], o.node["stopped"], o.node["confirmed"]) == (True, "direct", True, True)
+    assert o.node["host"] and o.node["start_s"] is not None and o.node["start_s"] < 60
+    assert polls[0] == r.QUEUE_POLL_S                                   # it was queued, and polled as a queued job
+    assert any(f"{r.JOB_SAID} {job}" in line for line in said)          # said at once, with how to end it by hand
+    assert o.evidence["reconciled"] is True and job not in json.dumps([o.reason, o.evidence])
+
+
+@pytest.mark.slow
+def test_the_runner_stops_hpc_bridges_own_block_when_its_node_never_reaches_the_exchange(tmp_path, monkeypatch):
+    """The same with a node that has no way out: its job runs, and nothing of it reaches the exchange. The product's
+    driver says so once the job has run UNHEARD_S, and the runner stops the job on that word."""
+    from hpc_bridge import counterpart_driver
+
+    r, p = _runs(), _public()
+
+    def facility(w, job, n):
+        if job is not None and w.sched.job(job)["state"] == "PENDING":
+            w.sched.set(job, state="RUNNING", reason="", start_time=w.clock.t)
+        elif job is not None:
+            w.sched.set(job, elapsed=counterpart_driver.UNHEARD_S + 60, billing=1)
+
+    w, go = _real_block(tmp_path, monkeypatch, facility)
+    o, _said, polls = go()
+    assert (o.result, o.reason, o.step) == ("failed", p.NODE_UNREACHED, "block"), (o.reason, o.detail, o.raw)
+    [job] = w.sched.load()["jobs"]
+    assert w.sched.job(job)["state"] == "CANCELLED" and r.NODE_POLL_S in polls
+    assert (o.node["reached"], o.node["ran"], o.node["submitted"]) == (False, True, True)
+    assert (o.node["stopped"], o.node["confirmed"]) == (True, True)
 
 
 def test_a_route_refused_by_its_budget_never_starts_a_block(tmp_path):
@@ -3563,6 +3837,50 @@ def test_a_runs_dry_run_prints_each_routes_block_with_the_account_masked(runs_wo
         assert "shared" in ln and "1 core" in ln and "00:05:00" in ln and "0.5 SU" in ln and "c********" in ln
         assert "cis999111" not in ln
     assert not w["hpcb"].calls and not (w["tmp"] / "root" / "spend.json").exists()
+    said = {ln.split()[1]: ln for ln in lines}
+    assert "a job of hpc-bridge's own" in said["personal"] and "over the Academy exchange" in said["personal"]
+    assert "a job of hpc-bridge's own" not in said["facility"]
+
+
+def _nodes_cannot_reach(monkeypatch):
+    """The registry as if Anvil said its compute nodes cannot reach the Academy exchange (no seed entry does today)."""
+    real = manifest.seed_entries
+
+    def patched():
+        entries = real()
+        a = entries["anvil"]
+        entries["anvil"] = a.model_copy(update={"compute": a.compute.model_copy(update={"node_exchange": "none",
+                                                                                        "node_proxy": None})})
+        return entries
+
+    monkeypatch.setattr(manifest, "seed_entries", patched)
+
+
+@SWEEP
+def test_a_personal_block_the_registry_says_cannot_be_reached_is_skipped_before_anything_bills(
+        runs_world, monkeypatch, capsys):
+    """The block's commands reach its node over the exchange: where the registry says the nodes cannot reach it, the
+    block would bill until it is given up. The plan skips that step alone; the route's free level and the facility
+    route's block, which is Globus Compute's, run as they were."""
+    p = _public()
+    w = runs_world
+    _nodes_cannot_reach(monkeypatch)
+    facilities = manifest.load_manifest(w["tmp"] / "facilities.yaml")
+    local = manifest.load_local(w["tmp"] / "facilities.local.yaml", facilities)
+    plan = run.build_plan(facilities, local, level="runs", entries=manifest.seed_entries())
+    assert {(q.route.name, q.level): q.skip for q in plan} == {
+        ("facility", "connects"): None, ("facility", "runs"): None,
+        ("personal", "connects"): None, ("personal", "runs"): p.NODE_UNREACHED}
+    assert not run.personal_blocks(plan)                        # so no consent is asked for it
+    line = next(run.describe(q) for q in plan if q.skip)
+    assert "skipped" in line and "cannot reach the Academy exchange" in line
+    assert run.main(w["args"], ask=w["ask"], clock=lambda: NOW) == 0
+    assert w["violations"] == []
+    assert {c[1] for c in w["hpcb"].calls if c[0] == "ensure"} == {"anvil"}   # not even the personal block's terms
+    doc = json.loads((w["tmp"] / "results" / "facilities" / "anvil.json").read_text())
+    assert doc["routes"]["personal"]["runs"]["skipped"]["reason"] == p.NODE_UNREACHED
+    assert doc["routes"]["personal"]["connects"]["result"] == "pass"
+    assert doc["routes"]["facility"]["runs"]["result"] == "pass"
 
 
 @SWEEP

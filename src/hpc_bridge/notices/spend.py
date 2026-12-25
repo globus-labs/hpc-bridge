@@ -135,10 +135,6 @@ def _size_sentence(app: AppCtx, t: BlockTerms) -> str:
         shape = resources.shape_of(facility_meta(app).partitions, t.queue)
         why = f" ({shape.why})" if shape is not None and shape.why else ""
         out += f"Whole nodes: {word} '{t.queue}' hands out only whole nodes{why}. "
-    elif t.size_why and "predates block sizes" in t.size_why and t.queue:
-        out += (f"{word.capitalize()} '{t.queue}' can give a slice of a node, but this endpoint was configured before "
-                "hpc-bridge sized blocks, so it asks for parsl's default whole node there: teardown_endpoint, then "
-                "connect_facility, to configure it again for a slice. ")
     elif t.whole_node is None and t.compute_only and t.cores_per_node and t.size_why and "parsl's" in t.size_why:
         # "counted" only where a count is shown (review round 2)
         out += ("Whether that node is shared is the facility template's own default (parsl's is the whole node), so "

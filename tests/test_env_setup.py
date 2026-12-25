@@ -1,6 +1,6 @@
 """hpc-bridge's short env_setup line, run in REAL shells (bash, and POSIX sh/dash where installed) against a temp home;
-the discovery probe, run for real and parsed; the upgrade-on-read of lines earlier versions generated; and the
-worker_init a task carries (the endpoint's own).
+the discovery probe, run for real and parsed; the upgrade-on-read of lines earlier versions generated; and what an
+endpoint's template says of the env_setup it was started with.
 
 Found live on globus1 (2026-10-10): the old guards (`[ -d {venv} ] ||`, `command -v globus-compute-endpoint ||`) kept a
 venv whose globus-sdk had drifted, so the gce CLI failed at import on every first bring-up; on a heterogeneous cluster
@@ -219,22 +219,6 @@ def test_a_home_relative_venv_is_quoted_and_expands(box, shell):
     v = vs.venv(box, box["key"], PIN)
     r = _run(box, shell, line=line, job="SLURM_JOB_ID")
     assert r.returncode == 0 and _activated(r) == str(v), r.stderr
-
-
-def test_the_line_survives_the_endpoint_template():
-    # the line reaches the block through the manager's sanitized UEC and its template default: both intact
-    from hpc_bridge.profile import Profile
-
-    for wi in (ev.short_env_setup("/home/u/hpc-bridge/gce-venv", python="3.13", gce="4.18.0"),
-               "type module >/dev/null 2>&1 || . /etc/profile.d/lmod.sh; module load uv/0.12.9; "
-               + ev.short_env_setup("/home/u/hpc-bridge/gce-venv", python="3.13", gce="4.18.0")):
-        fac = _facility(wi)
-        tmpl, defaults = fac.config_template(Profile())
-        from hpc_bridge.shapes import shape_config
-
-        uec = {**defaults, **shape_config("compute")}
-        assert _render(tmpl, uec)["worker_init"] == wi
-        assert _render(tmpl, {k: v for k, v in uec.items() if k != "worker_init"})["worker_init"] == wi
 
 
 # ---- the discovery probe reports what is there (run for real, then parsed) ------------------------------------------
@@ -506,8 +490,19 @@ def _facility(wi: str, sched: str = "slurm", client=None):
     return SlurmFacility(prof, cli=None, client_factory=client)
 
 
+def _old_template(wi: str, sched: str = "slurm", *, encode: int = 1) -> str:
+    """The template of an endpoint that an earlier hpc-bridge configured (the 0.1.27 one): the default of its
+    worker_init line is the env_setup, encoded once (plugins up to 0.1.23) or twice (since)."""
+    tmpl = (Path(__file__).parent / "pool_fixtures" / f"{sched}-template-0.1.27.yaml.j2").read_text()
+    default = json.dumps(wi) if encode == 1 else json.dumps(json.dumps(wi))
+    assert tmpl.count(json.dumps('"true"')) == 1
+    return tmpl.replace(json.dumps('"true"'), default)
+
+
 _WORKER_INITS = {
     "the short line": ev.short_env_setup("/home/u/hpc-bridge/gce-venv", python="3.13", gce="4.18.0"),
+    "Lmod set up before it": ("type module >/dev/null 2>&1 || . /etc/profile.d/lmod.sh; module load uv/0.12.9; "
+                              + ev.short_env_setup("/home/u/hpc-bridge/gce-venv", python="3.13", gce="4.18.0")),
     "the old discovery line": _OLD_UV.replace("{venv}", "/home/u/hpc-bridge/gce-venv"),
     "true": "true",
     "colon-space": 'module load gce; export PS1="h: "',
@@ -525,33 +520,26 @@ _WORKER_INITS = {
 
 @pytest.mark.parametrize("sched", ["slurm", "pbs"])
 @pytest.mark.parametrize("wi", list(_WORKER_INITS.values()), ids=list(_WORKER_INITS))
-def test_every_worker_init_reaches_the_block_intact(sched, wi):
+def test_the_template_keeps_the_env_setup_its_endpoint_is_started_with(sched, wi):
+    # one comment line holds it: read back whole, and nothing in it changes what the endpoint's manager renders
+    from hpc_bridge.facility.remote import configured_worker_init
     from hpc_bridge.profile import Profile
     from hpc_bridge.shapes import shape_config
 
-    fac = _facility(wi, sched)
-    tmpl, defaults = fac.config_template(Profile())
-    uec = {**defaults, **shape_config("compute")}
-    assert uec["worker_init"] == wi  # every task carries one
-    assert _render(tmpl, uec)["worker_init"] == wi
-    # an endpoint configured by a plugin up to 0.1.23: its template's default was encoded once, and was never what a
-    # block used (the task's config always carried worker_init) — it still is not
-    old_tmpl = tmpl.replace(json.dumps(json.dumps(wi)), json.dumps(wi))
-    assert old_tmpl != tmpl
-    assert _render(old_tmpl, uec)["worker_init"] == wi
-    # and with no worker_init in the task's config, the template's own default reaches the block intact
-    assert _render(tmpl, {k: v for k, v in uec.items() if k != "worker_init"})["worker_init"] == wi
+    tmpl, defaults = _facility(wi, sched).config_template(Profile())
+    assert configured_worker_init(tmpl) == configured_worker_init(tmpl, prefer="another") == wi
+    uec = {**defaults, **shape_config("login")}
+    plain, _ = _facility("true", sched).config_template(Profile())
+    assert _render(tmpl, uec) == _render(plain, uec) and "LocalProvider" in str(_render(tmpl, uec))
 
 
+@pytest.mark.parametrize("sched", ["slurm", "pbs"])
 @pytest.mark.parametrize("encode", [1, 2], ids=["single (up to 0.1.23)", "double"])
-def test_the_configured_worker_init_is_read_back_from_the_template(encode):
+def test_the_env_setup_of_an_endpoint_an_earlier_hpc_bridge_configured_is_read_back(sched, encode):
     from hpc_bridge.facility.remote import configured_worker_init
-    from hpc_bridge.profile import Profile
 
     for wi in _WORKER_INITS.values():
-        tmpl, _ = _facility(wi).config_template(Profile())
-        if encode == 1:
-            tmpl = tmpl.replace(json.dumps(json.dumps(wi)), json.dumps(wi))
+        tmpl = _old_template(wi, sched, encode=encode)
         assert configured_worker_init(tmpl, prefer=wi) == wi
         if not (wi.startswith('"') and wi.endswith('"')):
             assert configured_worker_init(tmpl) == wi  # unambiguous: no preference needed
@@ -580,13 +568,7 @@ class _Client:
         return self.md if self.md is not None else {"user_config_template": self.template}
 
 
-def _old_template(wi: str) -> str:
-    from hpc_bridge.profile import Profile
-
-    return _facility(wi).config_template(Profile())[0].replace(json.dumps(json.dumps(wi)), json.dumps(wi))
-
-
-async def test_a_reused_endpoint_keeps_the_worker_init_it_was_configured_with():
+async def test_a_reused_endpoint_keeps_the_env_setup_it_was_started_with():
     hand = "module load gce-old && source /x/bin/activate"
     client = _Client(_old_template(hand))
     new = ev.short_env_setup("/home/u/hpc-bridge/gce-venv")
@@ -594,35 +576,12 @@ async def test_a_reused_endpoint_keeps_the_worker_init_it_was_configured_with():
     await fac.adopt_endpoint("eid-1")
     await fac.adopt_endpoint("eid-1")  # once per endpoint
     assert client.calls == 1
-    sent = fac.dispatch_uec({"worker_init": new, "compute": True})
-    assert sent["worker_init"] == hand  # the blocks run what the manager was started with
+    sent = fac.dispatch_uec({"worker_init": new, "compute": False})
+    assert sent["worker_init"] == hand  # the same config, so the same user endpoint on the login node, as before the edit
     note = fac.worker_init_note
-    assert "Only if its blocks fail or you changed env_setup" in note and "teardown_endpoint, then connect_facility" in note
+    assert "The next block or job takes the current one" in note
+    assert "Only if the login shape fails or you changed venv_dir: teardown_endpoint, then connect_facility" in note
     assert fac.dispatch_uec({"compute": False}) == {"compute": False}  # nothing added where nothing was sent
-
-
-async def test_a_reused_endpoint_gives_fresh_compute_user_endpoints_only_if_its_template_lets_them_exit():
-    # the upgrade path: an endpoint configured by an earlier plugin keeps one compute user endpoint (a fresh one per
-    # block request would never exit there); its published template says which it is — no SSH, once per endpoint
-    from hpc_bridge.profile import Profile
-
-    wi = ev.short_env_setup("/home/u/hpc-bridge/gce-venv")
-    ours = _facility(wi).config_template(Profile())[0]
-    fac = _facility(wi, client=lambda: _Client(ours))
-    await fac.adopt_endpoint("eid-1")
-    assert fac.fresh_ueps is True and fac.logs_block_requests is True  # …and its log names each block request
-    earlier = "\n".join(line for line in ours.splitlines() if "idle_heartbeats_soft" not in line)
-    fac = _facility(wi, client=lambda: _Client(earlier))
-    await fac.adopt_endpoint("eid-1")
-    assert fac.fresh_ueps is False
-    # fresh user endpoints, configured before their logs named the block request: a stop has nothing to match there
-    unnamed = "\n".join(line for line in ours.splitlines() if "endpoint_setup" not in line)
-    fac = _facility(wi, client=lambda: _Client(unnamed))
-    await fac.adopt_endpoint("eid-1")
-    assert fac.fresh_ueps is True and fac.logs_block_requests is False
-    fac = _facility(wi, client=lambda: _Client(exc=RuntimeError("503")))
-    await fac.adopt_endpoint("eid-1")
-    assert fac.fresh_ueps is False and fac.logs_block_requests is False  # unreadable: never presumed
 
 
 @pytest.mark.parametrize("current", ["", "module load gce && source /x/bin/activate"], ids=["emptied", "hand-written"])
@@ -633,7 +592,6 @@ async def test_replacing_hpc_bridges_line_on_a_running_endpoint_warns(current):
     note = fac.worker_init_note
     assert note.startswith("this endpoint was started with a different env_setup")
     assert "WARNING: the current env_setup is not hpc-bridge's own line" in note
-    assert "cannot fix a pilot that says its venv does not run on the compute nodes' architecture" in note
     assert "Teardown still stops this endpoint through the venv it was started with" in note
 
 
@@ -643,7 +601,7 @@ async def test_hpc_bridges_line_with_a_path_it_cannot_build_into_is_not_called_h
     assert ev.is_line(current) and ev.managed_venv(current) is None
     fac = _facility(current, client=lambda: _Client(_old_template(started)))
     await fac.adopt_endpoint("eid-1")
-    assert "Only if its blocks fail" in fac.worker_init_note and "WARNING" not in fac.worker_init_note
+    assert "Only if the login shape fails" in fac.worker_init_note and "WARNING" not in fac.worker_init_note
 
 
 async def test_editing_between_lines_of_hpc_bridges_or_hand_written_ones_does_not_warn():
@@ -652,7 +610,7 @@ async def test_editing_between_lines_of_hpc_bridges_or_hand_written_ones_does_no
                              ("source /a/bin/activate", ours)):
         fac = _facility(current, client=lambda s=started: _Client(_old_template(s)))
         await fac.adopt_endpoint("eid-1")
-        assert "Only if its blocks fail" in fac.worker_init_note and "WARNING" not in fac.worker_init_note
+        assert "Only if the login shape fails" in fac.worker_init_note and "WARNING" not in fac.worker_init_note
 
 
 async def test_an_upgraded_line_is_not_reported_as_an_edit():
@@ -690,7 +648,7 @@ async def test_the_default_venv_spelled_under_slash_home_is_the_upgrade_not_an_e
         fac = _facility(current, client=lambda: _Client(_old_template(own)))
         fac.cli = SimpleNamespace(target=SimpleNamespace(user=user))
         await fac.adopt_endpoint("eid-1")
-        assert "Only if its blocks fail" in fac.worker_init_note
+        assert "Only if the login shape fails" in fac.worker_init_note
     assert ev.spelled_as_default(ev.short_env_setup("/scratch/u/gce"), user="u") == ev.short_env_setup("/scratch/u/gce")
     assert ev.spelled_as_default("source /home/u/hpc-bridge/gce-venv/bin/activate", user="u").startswith("source /home")
 
@@ -1067,9 +1025,8 @@ def test_a_blocks_setup_is_all_but_hpc_bridges_own_line(text, want):
     from hpc_bridge.facility.base import ssh_of
 
     fac = _facility(text)
-    assert ssh_of(fac).block_setup == want                     # not known what the endpoint has: the profile's
-    fac = _facility("module load another")
-    fac.endpoint_worker_init = text                            # what its endpoint was started with, "" too
+    assert ssh_of(fac).block_setup == want
+    fac.endpoint_worker_init = "module load another"   # what its endpoint was started with: the job starts nothing of it
     assert ssh_of(fac).block_setup == want
 
 
