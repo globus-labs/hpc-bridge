@@ -32,6 +32,7 @@ discovers). [Facilities](facilities.md) has the table and the registered machine
 | **[`uv`](https://docs.astral.sh/uv/)**, the only local prerequisite (it fetches Python 3.11 or newer itself if you don't have one) | the **public facility registry**: which machines exist and what each needs from you |
 | **A Globus account**, logged in with the identity your facility knows you by (usually institutional or ACCESS) | the **Globus login in your terminal**: the browser opens once, and the token is remembered |
 | **Access to a facility**: an account whose Globus identity it has mapped (zero SSH), or an account plus key-based SSH to its login node in `~/.ssh/config` | the **endpoint setup**: on an SSH facility hpc-bridge installs Globus Compute in your home directory there, then reconnects with no SSH; nothing for you to install on the machine |
+| For compute on your own endpoint, one more Globus consent (the Academy exchange) and compute nodes that can reach it | your block as an ordinary batch job hpc-bridge submits for you |
 | For a cluster that isn't in the registry, a minute to confirm the settings the agent discovers | **discovery** of that cluster's settings, the **spend gate** before anything billed, and **idle self-release** |
 
 Nothing hpc-bridge-specific is configured by hand. [Install](install.md) has each prerequisite in full.

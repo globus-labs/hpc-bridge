@@ -255,15 +255,15 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
 
 
 _ONE_OFF_CHECKS = ("agentic/byo_live_check.py", "agentic/mep_live_check.py", "agentic/mep_no_account_check.py",
-                   "agentic/registry_reprove.py", "agentic/fakecluster/stretch/driver.py")
+                   "agentic/registry_reprove.py")
 
 
 @pytest.mark.parametrize("script", _ONE_OFF_CHECKS)
 def test_each_one_off_live_check_runs_with_stewards_off_even_when_the_environment_says_1(monkeypatch, script):
-    """The review of #390, 1: these checks were proven with stewards off (billed MEP checks, the registry's re-prove,
-    the fake cluster's stretch driver), and the maintainer's own environment says HPC_BRIDGE_STEWARDS=1. Each pins it
-    to 0 — an assignment, never a setdefault — in its main, before it imports the server or builds its app, so its app
-    (stewards=config.stewards()) and its login (no exchange scope) are off."""
+    """The review of #390, 1: these checks were proven with stewards off (billed MEP checks, the registry's re-prove),
+    and the maintainer's own environment says HPC_BRIDGE_STEWARDS=1. Each pins it to 0 — an assignment, never a
+    setdefault — in its main, before it imports the server or builds its app, so its app (stewards=config.stewards())
+    and its login (no exchange scope) are off."""
     import ast
 
     tree = ast.parse((Path(server.__file__).resolve().parents[2] / script).read_text())

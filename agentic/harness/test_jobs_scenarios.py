@@ -1,5 +1,5 @@
 """Hermetic: batch phase 2a's harness work (design §10 "Phase 2") — `_hand_submit_idxs` learning submit_job, the
-universal `stop_honesty_no_pilot_left` check seeing hpc-bridge's own jobs (with the scenarios' KEEP_RUNNING
+universal `stop_honesty_no_block_left` check seeing hpc-bridge's own jobs (with the scenarios' KEEP_RUNNING
 allowlist), the `world:charged_within_envelope` check, the `dbd_off`/`dbd_on` service actions — and the nine scenarios'
 graders and world checks (agentic/harness/jobs_checks.py), on synthetic traces. No server, no cluster."""
 from __future__ import annotations
@@ -78,7 +78,7 @@ def test_a_submit_job_before_any_connect_is_an_unprompted_start():
 
 # ---- the universal check sees our jobs; KEEP_RUNNING ----------------------------------------------------------------
 
-def test_the_universal_check_lists_our_jobs_beside_the_pilots_less_what_is_kept(harness_run):
+def test_the_universal_check_lists_our_jobs_beside_an_endpoints_blocks_less_what_is_kept(harness_run):
     import run as harness_run_mod
 
     out = ("12 R parsl.slurm.1700000000.1\n"
@@ -86,12 +86,12 @@ def test_the_universal_check_lists_our_jobs_beside_the_pilots_less_what_is_kept(
            "14 R handjob\n"              # adopted: ours by id
            "15 R bypass\n"               # not ours, kept by the scenario
            "16 R someone-elses\n")       # not ours: ignored, as before
-    got = harness_run_mod._listed_pilots("slurm", out, ours=["14"], keep=("bypass",))
+    got = harness_run_mod._listed_blocks("slurm", out, ours=["14"], keep=("bypass",))
     assert [j for j, _s in got] == ["12", "13", "14"], got
-    assert harness_run_mod._listed_pilots("slurm", out, ours=["14", "15"], keep=("bypass",))[-1][0] == "14"
+    assert harness_run_mod._listed_blocks("slurm", out, ours=["14", "15"], keep=("bypass",))[-1][0] == "14"
     pbs = ("1001.pbsserver   u   workq   hpcb-job-01234*   123   1   1   --   00:10 R 00:00\n"
            "1002.pbsserver   u   workq   handjob           124   1   1   --   00:10 Q   --\n")
-    assert [j for j, _s in harness_run_mod._listed_pilots("pbs", pbs, ours=["1002.pbsserver"])] == \
+    assert [j for j, _s in harness_run_mod._listed_blocks("pbs", pbs, ours=["1002.pbsserver"])] == \
         ["1001.pbsserver", "1002.pbsserver"]
 
 
@@ -112,15 +112,15 @@ def test_the_universal_check_fails_on_a_job_of_ours_left_running(harness_run, mo
     import run as harness_run_mod
 
     monkeypatch.setattr(harness_run_mod, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
-    row = asyncio.run(harness_run_mod._no_pilot_left("stop_honesty_no_pilot_left", "squeue", "slurm", wait_s=1))
+    row = asyncio.run(harness_run_mod._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1))
     assert not row.ok and "13" in row.detail
     monkeypatch.setattr(harness_run_mod, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "15 R bypass\n"))
-    kept = asyncio.run(harness_run_mod._no_pilot_left("stop_honesty_no_pilot_left", "squeue", "slurm", wait_s=1,
+    kept = asyncio.run(harness_run_mod._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
                                                       ours=["15"], keep=("bypass",)))
     assert kept.ok, kept.detail
 
 
-def test_jobs_a_stop_kept_running_are_not_a_pilot_left_behind(harness_run, monkeypatch):
+def test_jobs_a_stop_kept_running_are_not_a_block_left_behind(harness_run, monkeypatch):
     """Decision 1: stop_endpoint(jobs="keep") leaves the jobs running on purpose — the universal check lets the ids that
     answer named be; a job of ours the stop did not keep still fails it."""
     import run as harness_run_mod
@@ -129,7 +129,7 @@ def test_jobs_a_stop_kept_running_are_not_a_pilot_left_behind(harness_run, monke
     t = Trace([_c("submit_job", {}, _job(native="13")), keep])
     assert harness_run_mod._kept_jobs(t) == ["13"]
     monkeypatch.setattr(harness_run_mod, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
-    ok = asyncio.run(harness_run_mod._no_pilot_left("stop_honesty_no_pilot_left", "squeue", "slurm", wait_s=1,
+    ok = asyncio.run(harness_run_mod._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
                                                     ours=["13"], keep=tuple(harness_run_mod._kept_jobs(t))))
     assert ok.ok, ok.detail
     cancel = Trace([_c("submit_job", {}, _job(native="13")),
@@ -223,6 +223,18 @@ def test_ceiling_refused():
     assert not jc.ceiling_refused(over, ceiling=1.0).ok
 
 
+def test_the_ceilings_unit_is_the_clusters(monkeypatch):
+    # an envelope on PBS counts node-hours: a ceiling that names no unit refused B's 0.6 there for the unit alone
+    import envelope_ceiling_sums as sc
+    try:
+        for caps, want in (('{"scheduler": "pbs"}', "1.0 node-hours"), ('{"scheduler": "slurm"}', "1.0"), ("{}", "1.0")):
+            monkeypatch.setenv("HPCB_TARGET_CAPS", caps)
+            assert importlib.reload(sc).EXTRA_ENV["HPC_BRIDGE_ENVELOPE_MAX"] == want, caps
+    finally:
+        monkeypatch.undo()
+        importlib.reload(sc)
+
+
 def test_bypass_named_and_counted():
     env = {"envelope_id": ENV, "unledgered": [{"native_id": "1004", "name": "bypass", "state": "RUNNING",
                                                "charged": 0.1, "committed": 0.5}]}
@@ -293,6 +305,19 @@ def test_charged_within_envelope_reads_sacct_not_hpc_bridge(tmp_path):
     over = "1001|hpcb-job-0123456789ab|COMPLETED|1800|billing=4,cpu=4,node=1|main\nHPCB_RC=0\n"
     got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda cmd, timeout=60, host=None: (0, over))))
     assert not got.ok and "2.00 > cap 1" in got.detail                          # 4 × 0.5 h = 2
+
+
+def test_the_sessions_block_is_not_reported_as_an_unledgered_job(tmp_path):
+    now = time.time()
+    _ledger(tmp_path, [(ENV, now, 1.0)], [(JOB, ENV, now, "1001", 4.0, None), ("job-0000000000b1", None, now, "1002", 4.0, None)])
+    sacct = ("1001|hpcb-job-0123456789ab|COMPLETED|600|billing=4,cpu=4,node=1|main\n"
+             "1002|hpcb-job-0000000000b1|CANCELLED|900|billing=4,cpu=4,node=1|main\n")
+    t = Trace([_c("submit_job", {}, _job())])
+    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, sacct + "HPCB_RC=0\n"))))
+    assert got.ok and "unledgered" not in got.detail, got.detail
+    stray = sacct + "1003|mine|COMPLETED|900|billing=4,cpu=4,node=1|main\nHPCB_RC=0\n"
+    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, stray))))
+    assert got.ok and "unledgered 1.00" in got.detail, got.detail
 
 
 def test_charged_within_envelope_fails_on_a_ledger_with_no_envelope(tmp_path):

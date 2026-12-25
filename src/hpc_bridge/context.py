@@ -131,12 +131,12 @@ def block_now(rt: ShapeRuntime | None) -> tuple[Literal["warm", "cold", "provisi
 
 @dataclass
 class LetGoRow:
-    """A batch row of ours still out on the endpoint when another server took its batch's lease (live_work.let_go): the
-    lease holder collects it, and it still runs on the block it went out on — so it is work on that block, an earlier
-    block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
+    """A batch row of ours still out on a Globus Compute endpoint's block when another server took its batch's lease
+    (live_work.let_go): the lease holder collects it, and it still runs on the block it went out on — so it is work on
+    that block, an earlier block's after a reap (warmth._earlier_block_work), and holds off the block's idle presumption
     (warmth._no_idle_block) until it ends: its own future resolves, or the ledger's row for its attempt is settled
     (warmth._let_go_ended). No time ends it: a row queued behind a relaunched block runs past any bound guessed for it
-    (review round 4 of the spend clock, N8)."""
+    (review round 4 of the spend clock, N8). A node job's rows need none: its end is asked, never presumed."""
 
     block: Block = field(repr=False, compare=False)
     future: Any = field(repr=False, compare=False)   # its handle (`pool_backend.Handle`)

@@ -217,14 +217,6 @@ def test_sizing_announced_compares_every_accepted_batch():
     assert not sc.sizing_announced(Trace([]), slots=2).ok
 
 
-def test_block_allocation_reads_this_runs_pilot_from_sacct():
-    eid = "0123abcd-0000-4000-8000-000000000000"
-    out = (f"77|parsl.HTEX.block-0|shared|3|1G|1|COMPLETED|sbatch --job-name=x uep.{eid}.1/submit\n"
-           "78|other|shared|4|4G|1|COMPLETED|sbatch y\nHPCB_RC=0\n")
-    a = sc.block_allocation(out, [eid])
-    assert a is not None and (a["job"], a["cpus"], a["mem_mb"], a["nodes"]) == ("77", "3", 1024.0, "1")
-
-
 def test_srun_graders_want_each_step_run_and_said():
     """batch_row_srun (the Anvil live test, F3): each row's step ran (its line, srun's rc 0), each result says it ran
     srun steps, and an answer says where such a step runs."""

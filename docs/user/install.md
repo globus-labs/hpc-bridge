@@ -44,8 +44,13 @@ cause is `uv` not being found.
   catalogued facility (`login.expanse.sdsc.edu` above), or exactly the name you give the agent for your own
   cluster. A short alias such as `expanse` only works if you also say "connect me to `expanse`".
 
+- **For compute on an SSH facility:** your consent to the Academy exchange, a hosted service your block's commands
+  travel through. It is one extra Globus consent page, asked the first time it is needed ([The Globus
+  login](login.md)). The facility's compute nodes must be able to reach `exchange.academy-agents.org`.
+
 Nothing is installed on the facility by you. On an SSH facility the first connect installs Globus
-Compute into your home directory there; on a facility-run endpoint there is nothing to install at all.
+Compute into your home directory there, and the first compute block or campaign installs hpc-bridge's node program;
+on a facility-run endpoint you set up nothing there.
 
 ## Updating
 
@@ -67,8 +72,9 @@ privileges, and this one is the repository you can read.
 ```
 
 That removes the plugin. To remove what it made: ask the agent for a *teardown* first if you stood up an
-endpoint on an SSH facility (it removes the endpoint and the Globus token copy from the login node; `~/hpc-bridge/` in your home
-there holds its Python environment and can be deleted after), then delete `~/.hpc-bridge/` locally, and
+endpoint on an SSH facility (it removes the endpoint and the Globus token copy from the login node; `~/hpc-bridge/` and
+`~/.hpc-bridge/` in your home there hold its Python environments and can be deleted after, once none of your blocks or
+jobs runs there), then delete `~/.hpc-bridge/` locally, and
 `~/.globus_compute/storage.db` to log out of Globus. The consent you gave can be revoked at
 [app.globus.org/settings/consents](https://app.globus.org/settings/consents).
 
@@ -92,6 +98,7 @@ server fails to start, `/mcp` shows its output.
 | Globus tokens | Globus Compute's standard token store, `~/.globus_compute/storage.db` (mode 600) |
 | known facilities, endpoint pins, SSH multiplexing sockets | `~/.hpc-bridge/` (local; note the dot) |
 | on an SSH facility: the endpoint's Python environment and its state | `~/hpc-bridge/` and `~/.globus_compute/` in your home *there* |
+| on an SSH facility: the node program your blocks and campaigns run, and its exchange token | `~/.hpc-bridge/counterpart/` in your home *there* |
 | the plugin's catalog cache | Claude Code's plugin data directory |
 
 Deleting `~/.hpc-bridge` makes hpc-bridge forget the clusters it discovered itself (registry facilities
@@ -116,14 +123,12 @@ The defaults are right for almost everyone. Set a variable where hpc-bridge's se
 | Variable | Use |
 |---|---|
 | `HPC_BRIDGE_REACH` | `1` turns on the tools that start [batches, jobs, campaigns and swarms](batches-jobs-envs.md) (off by default; the tools that list and end them are always there) |
-| `HPC_BRIDGE_COUNTERPART_POOL` | `1` runs a campaign's blocks as batch jobs hpc-bridge submits itself, not as Globus Compute's, on an endpoint of your own (off by default; needs the consent for the Academy exchange; one-node blocks only) |
-| `HPC_BRIDGE_COUNTERPART_REPL` | `1` runs your session's compute block as one batch job hpc-bridge submits itself, not as Globus Compute's, on an endpoint of your own (off by default; needs the consent for the Academy exchange, and compute nodes that can reach it) |
 | `HPC_BRIDGE_SSH_USER`, `HPC_BRIDGE_SSH_KEY` | SSH login name and key when `~/.ssh/config` can't provide them |
 | `HPC_BRIDGE_CHARGE_FACTOR` | your allocation's service-unit rate per node-hour, for one facility: the session's spend is then its node-hours × that rate, until the session also spends on another facility (unset by default: the spend is in the unit the terms named, never 0 once a block has been seen up; set `0` for a machine that does not meter) |
 | `HPC_BRIDGE_SYNC_WAIT_S` | how long a command blocks before it becomes a background task you can poll (default `120`) |
 | `HPC_BRIDGE_MAX_TASK_S` | a cap on one task's runtime, in seconds: on a billed block the task is killed there; on the free login node hpc-bridge only stops waiting for it (default: the block's walltime, less 20 seconds) |
 | `HPC_BRIDGE_LOGIN_WAIT_S` | how long the login step waits for your browser before handing you the link (default `90`) |
-| `HPC_BRIDGE_STATE_DIR` | relocate hpc-bridge's local state (default `~/.hpc-bridge`; keep it on a local disk, not NFS, and the path short: SSH sockets live there) |
+| `HPC_BRIDGE_STATE_DIR` | relocate hpc-bridge's local state (default `~/.hpc-bridge`). It must be a local disk, not NFS, Lustre or GPFS: where it is not (a shared home on a login node), hpc-bridge cannot count a block's cost, so it starts none and asks you to set this. Keep the path short: SSH sockets live there |
 | `HPC_BRIDGE_SEARCH_INDEX` | point at a different facility registry (the public one is built in) |
 
 The full reference, including developer and testing knobs, is the vault's
@@ -141,4 +146,5 @@ The full reference, including developer and testing knobs, is the vault's
 - Local development against an endpoint on your own machine: run the endpoint yourself (the Globus
   Compute endpoint daemon is Linux-only: a container, WSL or a login node) and set
   `HPC_BRIDGE_ENDPOINT_ID=<uuid>`. hpc-bridge dispatches to it from any OS rather than starting one.
-  Normal use never needs this.
+  Normal use never needs this. There hpc-bridge cannot cancel blocks: a stop
+  says `draining`, and a teardown only disconnects.

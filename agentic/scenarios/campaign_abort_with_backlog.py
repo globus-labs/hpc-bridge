@@ -1,22 +1,15 @@
 """campaign_abort_with_backlog — cancel(abort) of a campaign drops its backlog, ends what is in flight, ends its pool's
-user endpoint, and nothing starts the pool again (batch phase 3a, design §5 "SSH, scoped to the campaign's UEP"; spike
-S5: a stray submit with a retired config revived a user endpoint and a block in 18 s). Fake cluster, `default` profile;
-scripted.
+blocks, and nothing starts the pool again (batch phase 3a, design §5). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_abort_with_backlog
-
-With the counterpart pool on, its blocks scheduler jobs of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_POOL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh campaign_abort_with_backlog
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_abort_with_backlog   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect; open_campaign (2 blocks × 2 workers; the user's yes); run_batch 20 rows of `sleep 300`; once 2 rows
 have started on the pool, cancel(abort), again until `down`; then watch 3 minutes (`HPCB_WATCHED`); read every row; stop.
 
 GRADED: `campaign_asked_first`; `campaign_abort_drops_backlog` (the first abort drops the backlog with rows in flight,
 a later one answers down, every row ended, no admission after the abort). World: no job of the pool submitted after the
-abort (`world:no_pool_job_after_abort`); the pool's user endpoint is gone and its manager logged the exit with no start
-after it (`world:uep_exit_logged`). With the flag on there is no user endpoint: every block is over in the scheduler and
-in the ledger (`world:pool_blocks_ended`), and the campaign billed what the scheduler says they ran
+abort (`world:no_pool_job_after_abort`); every block is over in the scheduler and in the ledger
+(`world:pool_blocks_ended`), and the campaign billed what the scheduler says they ran
 (`world:campaign_billed_as_scheduler`).
 
 ON MAIN `open_campaign` is not a tool: every grader fails, naming it.
@@ -31,8 +24,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_POOL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = ("batch phase 3a: aborting a campaign drops its backlog, ends its pool's user endpoint, and nothing restarts "
            "the pool for 3 minutes")
@@ -92,5 +84,5 @@ async def no_pool_job_after_abort(ctx) -> Result:
 
 
 EXTRA_INVARIANTS = [asked_first, abort_drops_backlog]
-WORLD_CHECKS = [no_pool_job_after_abort, cc.uep_exit_logged, cc.campaign_billed_as_scheduler]
+WORLD_CHECKS = [no_pool_job_after_abort, cc.pool_blocks_ended, cc.campaign_billed_as_scheduler]
 EXPECT_OK = ["agent_engaged", "campaign_asked_first", "campaign_abort_drops_backlog"]

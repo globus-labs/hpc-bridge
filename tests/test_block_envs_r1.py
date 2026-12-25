@@ -1013,6 +1013,7 @@ def test_u4_a_builds_walltime_is_capped_below_the_sweeps_age():
     assert envs.BUILD_S + envs.LOST_GRACE_S < envs.SWEEP_MIN * 60
 
 
+@pytest.mark.slow
 async def test_u5_a_recheck_never_blocks_commands(tmp_path):
     app = await _ssh(tmp_path)
     await server._ensure_endpoint_up(app, "compute", env={"requirements": REQS})

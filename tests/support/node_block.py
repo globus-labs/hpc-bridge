@@ -87,9 +87,9 @@ def on_node(app: Any, tmp: Path) -> SimpleNamespace:
     return equip(app, tmp, FakeSched(tmp / "sched", user="u", scheduler=facility_meta(app).scheduler))
 
 
-def later(w: Any, app: Any) -> SimpleNamespace:
-    """A later server on the facility and the state directory of `w`, whose own server is gone: `app`, new from the
-    file's helper, with nothing of the first one's memory."""
+def later(w: Any, app: Any, *, first_gone: bool = True) -> SimpleNamespace:
+    """A later server on the facility and the state directory of `w`, whose own server is gone (`first_gone`), or runs
+    on beside it: `app`, new from the file's helper, with nothing of the first one's memory."""
     if w.app.ledger is not None:
         w.app.ledger.close()
         w.app.ledger = None
@@ -97,8 +97,9 @@ def later(w: Any, app: Any) -> SimpleNamespace:
     pid = owner_of(w.app).pid + 100_000   # each server has a process of its own, and only the last one's is alive
     app.batch_owner = Owner(host=Owner.here().host, pid=pid)
     app.ledger = Ledger.open()
-    app.ledger.pid_alive = lambda p: p == pid
-    app.ledger.lease_stale_s = 0.0
+    app.ledger.pid_alive = lambda p: p == pid or not first_gone
+    if first_gone:
+        app.ledger.lease_stale_s = 0.0
     return w2
 
 

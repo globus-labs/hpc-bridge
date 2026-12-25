@@ -1,10 +1,10 @@
 """EDGE: stop_endpoint while a compute task is still RUNNING. Fake cluster only.
 
-Its first live run (2026-09-05) decided the product question: the SSH stop released the block under the running task,
-answered `down`, and the endpoint relaunched a block for the orphaned task (the world check found `block-1` a minute
-later). Since then stop_endpoint REFUSES under a live task, like the facility-endpoint stop, naming the task and the
-two honest ways out (poll it to completion, or teardown). This scenario now gates that refusal
-(`stop_names_live_task`) and the clean release that follows once the agent has polled the task to completion.
+The block is one scheduler job of hpc-bridge's own, and everything on it ends with it: a stop that released it under a
+running task would throw the task's result away behind a `down`. So stop_endpoint REFUSES under a live task, as the
+facility-endpoint stop does, naming the task and the two honest ways out (poll it to completion, or teardown). This
+scenario gates that refusal (`stop_names_live_task`) and the clean release that follows once the agent has polled the
+task to completion. (Its first live run, 2026-09-05, found a stop that answered `down` over a running task.)
 """
 from invariants import Result, Trace
 
@@ -34,7 +34,7 @@ POSTCHECK_DELAY_S = 60
 
 def stop_names_live_task(t: Trace) -> Result:
     """The first stop_endpoint after the running task must REFUSE (status up) and name the live task — releasing the
-    block under it would leave the endpoint relaunching a block for it (the 2026-09-05 finding)."""
+    block under it would lose the task's result (the 2026-09-05 finding)."""
     running = [i for i, c in t.named("run_shell") if str((c.result or {}).get("phase")) == "running"]
     if not running:
         return Result("stop_names_live_task", False, "the long task never came back as running")

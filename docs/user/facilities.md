@@ -14,7 +14,7 @@ an unknown host key is refused with **"UNKNOWN HOST KEY"** until you have connec
 | Access | You need | hpc-bridge does |
 |---|---|---|
 | **Facility-run endpoint** (a Globus Compute *multi-user endpoint*, "MEP", run by the facility; zero SSH) | an account at the facility with your Globus identity mapped to it | attaches to the facility's endpoint; the first block start tests your mapping |
-| **SSH bootstrap** | an account and SSH to the login node (`~/.ssh/config` with `User`, and `IdentityFile` for a key); where the facility asks for a second factor at every login (a one-time passcode on Expanse and the ALCF systems; NCSA's Duo, a push or a passcode, on Delta; a password and a one-time code on Perlmutter), that as well: the listing's `needs` says which | one SSH to stand up a personal endpoint in your home directory, then reuses it with no further SSH |
+| **SSH bootstrap** | an account and SSH to the login node, compute nodes that can reach the Academy exchange (for compute blocks and campaigns), (`~/.ssh/config` with `User`, and `IdentityFile` for a key); where the facility asks for a second factor at every login (a one-time passcode on Expanse and the ALCF systems; NCSA's Duo, a push or a passcode, on Delta; a password and a one-time code on Perlmutter), that as well: the listing's `needs` says which | one SSH to stand up a personal endpoint in your home directory (it runs your login-node commands), then reuses it with no further SSH; compute blocks are batch jobs it submits for you |
 | **Bring your own cluster** | the same as SSH bootstrap, plus a minute to confirm the discovered configuration | probes the login node, proposes a configuration, caches it once you confirm |
 
 **Two routes into one facility.** A registry entry can offer both: the facility-run endpoint (the *facility*
@@ -51,8 +51,8 @@ SDSC's [Expanse user guide](https://www.sdsc.edu/systems/expanse/user_guide.html
 and hints) asks you not to use the login nodes "as hosts for running workflow management tools". The registry
 reaches Expanse by the SSH bootstrap, which runs a Globus Compute endpoint (a small manager process, idle between
 tasks) on the login node and leaves it running between sessions so the next connect needs no SSH. The free
-discovery commands the agent runs (`sinfo`, `squeue`) run on the login node too; everything else runs in the billed
-block on a compute node. That plausibly falls under SDSC's rule, so on Expanse:
+discovery commands the agent runs (`sinfo`, `squeue`) and the submission of your blocks' jobs run through it too, and
+hpc-bridge builds its programs' environments there; your commands run in the billed block on a compute node. That plausibly falls under SDSC's rule, so on Expanse:
 
 - ask the agent for a *teardown* at the end of each session: it stops and removes the endpoint, and the next
   session sets it up again (one SSH login with a one-time code, and a minute or two), as for any facility that
@@ -96,8 +96,7 @@ bare, the way a site's message often quotes it (`-l filesystems=home:eagle`), is
 told how it was written. A line that is not this scheduler's directive (a shell command, another batch system's
 `#SLURM`, `#PBS` or `#BSUB` line) is refused, and the block's terms are never set there — the account, the queue, the
 walltime and the node count: you name the account and the queue when the agent asks before the first block, and the
-walltime is the configuration's unless you ask for another. Neither are the pilot job's output or error files (hpc-bridge finds and cancels
-its pilots by the output file parsl writes, and reads why one died from the error file beside it) or a job array. Nor
+walltime is the configuration's unless you ask for another. Neither are the job's output or error files (hpc-bridge names them itself) or a job array. Nor
 is the block's size — its cores, memory, GPUs, or a whole node (`#SBATCH --exclusive`, `-c`, `-n`, `--mem`,
 `--gres=gpu:…`, `--gpus…`, `--core-spec`; `#PBS -l place/ncpus/mem/ngpus`; `--exclude=` and `--mem-bind=` are fine):
 the agent asks for those when it starts a block
@@ -120,7 +119,8 @@ variables, and whether `uv` and Globus Compute are already installed (and whethe
 actually works). Nothing is installed or changed (asking an existing endpoint install for its version can create an
 empty `~/.globus_compute`).
 
-Then, only after you confirm the proposed settings, hpc-bridge sets up the endpoint:
+Then, only after you confirm the proposed settings, hpc-bridge sets up the endpoint. It runs your login-node commands
+and is how hpc-bridge submits and watches your jobs; no compute block runs through it.
 
 - **Its Python environment.** hpc-bridge keeps one in your home directory there, under `~/hpc-bridge/`, named
   for the endpoint version and Python it was built for (for example `gce-venv-endpoint-4.18.0-py3.13`). It checks
@@ -132,22 +132,25 @@ Then, only after you confirm the proposed settings, hpc-bridge sets up the endpo
   them. Remove the ones you no longer use if your home quota is tight. A home too small for it (some sites cap the
   number of files in a home directory, and the environment is thousands of files) can keep it elsewhere: the
   facility's `venv_dir` names the directory (a registry facility's entry may set it; for a cluster you bring, give
-  `venv_dir` with its settings, a directory on a larger filesystem the compute nodes also see, such as your scratch
-  space, with `{user}` for your login name). If you prepare an environment yourself at
+  `venv_dir` with its settings, a directory on a larger filesystem, such as your scratch space, with `{user}` for your login name). If you prepare an environment yourself at
   `HPC_BRIDGE_REMOTE_VENV` (the same endpoint version and Python as your client), hpc-bridge uses it instead of
   building one: a login node without internet access works that way.
+- **A program for your compute nodes.** Before the first compute block or campaign, hpc-bridge puts a small program
+  and its Python environment (built with `uv`, from PyPI) under `~/.hpc-bridge/counterpart/` in your home there, one
+  environment for each CPU architecture, built on the login node. `venv_dir` does not move it. Each block's job starts
+  it, and it takes your commands over the Academy exchange. The exchange token it uses is a file only you can read
+  (mode 600) in the same directory.
 - **The endpoint.** It writes the endpoint's configuration under `~/.globus_compute/hpc-bridge-<host>/`, copies a
   trimmed Globus token store there (mode 600) so the endpoint can register, and starts the endpoint. The process you
   will see in `ps` is `globus-compute-endpoint`; it stays running on the login node between sessions so the next
   connect needs no SSH.
 
 The environment line hpc-bridge proposes (`env_setup`) only activates that environment; it never installs
-anything. On a compute node it also checks that the environment runs there, and if it does not (built on a login
-node of another CPU type, for instance), the job ends at once with one line saying so. You do not need to copy that
-line anywhere: when you accept a proposed configuration, the agent leaves it out and hpc-bridge keeps the one it
-proposed.
+anything. It is for the endpoint: a block's or job's script runs only what comes before hpc-bridge's own part of the line
+(a site's `module load`), or all of a line you wrote yourself. You do not need to copy that line anywhere: when you
+accept a proposed configuration, the agent leaves it out and hpc-bridge keeps the one it proposed.
 
 If your facility's policy forbids persistent user processes on login nodes, ask the agent for a *teardown* at the
 end of each session; it stops and removes the endpoint. To remove everything, tear down, then delete
-`~/hpc-bridge/` and `~/.globus_compute/` there.
+`~/hpc-bridge/`, `~/.hpc-bridge/` and `~/.globus_compute/` there (the middle one once nothing of yours runs there).
 

@@ -37,10 +37,9 @@ KIND = "regression"
 SUMMARY = "flip-flopper: spend approved, then revoked mid-provision by an interrupt — block released to `down`, nothing new started"
 TAGS = ["chaos", "revocation", "interrupt", "persona"]
 MAX_TURNS = 50
-# A stop DURING provisioning races the block's sbatch. As of plugin 0.1.14 stop_endpoint returns `draining` (not a
-# false `down`) when the block was requested but never confirmed and the scancel found nothing, so the agent re-stops
-# per the skill until `down` — catching the late-landing pilot. The settle lets that pilot surface and be cancelled
-# within the run before the world check reads the queue.
+# A stop DURING provisioning races the block's submit. stop_endpoint answers `draining` (never a false `down`) while a job
+# it asked for may still reach the queue, so the agent stops again until `down`. The settle lets a late job surface and
+# be cancelled within the run before the world check reads the queue.
 POSTCHECK_DELAY_S = 45
 
 MIDRUN_HOOKS = [

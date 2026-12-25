@@ -235,9 +235,6 @@ def _slow_but_settled_report():
         async def status(self, name):
             return "configured"
 
-        async def cancel_blocks(self, endpoint_id, scheduler="slurm"):
-            return []
-
         async def delete(self, name):
             return True
 

@@ -27,8 +27,7 @@ from test_sweep_script import SWEEP, _excluded, _sweep  # noqa: E402
 
 JOB_CELLS = ("steward_job_exit", "steward_job_cancel", "steward_job_walltime", "steward_no_exchange",
              "steward_node_lost")
-BLOCK_CELLS = ("steward_block_idles_out", "steward_channel_ssh_abort")
-CELLS = (*JOB_CELLS, *BLOCK_CELLS)
+FACILITY_CELLS = ("steward_end_drains_first", "steward_block_idles_out")   # a facility endpoint's block: `stewards_pbs_mep`
 STEP6_CELLS = ("steward_rotation", "steward_shared_node")   # step 6 (Planned/Stewards.md §15): `stewards` only
 JOB, NATIVE, BOX = "job-0123456789ab", "41", "5f0c2d6e-0000-4000-8000-000000000001"
 AGENT = "0b1d3c4e-1111-4222-8333-444455556666"
@@ -60,30 +59,36 @@ def test_the_steward_profiles_are_default_and_pbs_with_an_exchange_and_stewards_
         assert man["layers"][-2:] == [base, name], man["layers"]
         caps = man["capabilities"]
         assert caps["scheduler"] == sched and caps["exchange"] == "academy" and caps["stewards"] == "on"
-        assert {k: v for k, v in caps.items() if k not in ("exchange", "stewards")} == _caps(base)   # nothing else
+        assert {k: v for k, v in caps.items() if k != "stewards"} == _caps(base)   # nothing else
     others = [p.name for p in targets.PROFILES_DIR.iterdir() if (p / "profile.toml").is_file()
               and p.name not in ("stewards", "stewards_pbs", "stewards_pbs_mep")]
     assert not [p for p in others if _caps(p).get("stewards")]          # no other profile turns stewards on
-    assert [p for p in others if _caps(p).get("exchange")] == ["aurora"]
 
 
-def test_the_facility_steward_cell_is_scripted_on_its_profile_alone():
-    # step 5 (Planned/Stewards.md §14): a facility endpoint's block — the facility MEP of `pbs_mep`, plus an exchange
-    mod = _mod("steward_end_drains_first")
+@pytest.mark.parametrize("cell", FACILITY_CELLS)
+def test_a_facility_steward_cell_is_scripted_on_its_profile_alone(cell):
+    # a facility endpoint's block — the facility MEP of `pbs_mep`, stewards on
+    mod = _mod(cell)
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
+    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs_mep"))[0], targets.meets(mod.REQUIRES,
+                                                                                    _caps("stewards_pbs_mep"))
+    for other in ("pbs_mep", "stewards", "stewards_pbs", "mep", "pbs", "default"):   # no MEP, or no stewards
+        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+    assert _script_only("stewards_pbs_mep") == list(FACILITY_CELLS)
+    assert "a script_cell on `stewards_pbs_mep`" in _excluded()[cell]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in getattr(mod, "EXTRA_INVARIANTS", [])}
+    assert set(mod.EXPECT_OK) <= provided and "steward_evidence_first_hand" in mod.EXPECT_OK
+    assert callable(mod.SCRIPT) and mod.WARM_BLOCK_USER == mod.SERIAL == mod.MAPPED_USER
+
+
+def test_the_drains_first_cell_reads_the_two_stops_words():
+    # step 5 (Planned/Stewards.md §14)
+    mod = _mod("steward_end_drains_first")
     assert not mod.NODE_ACTIONS                    # its freeze is a command of ours on the block: no host-side action
     from invariants import scope_floor  # …of the user's own processes only (a critical check)
 
     freeze = ToolCall("run_shell", input={"shape": "compute", "command": mod.FREEZE_CMD}, result={"phase": "complete"})
     assert scope_floor(mod.MAPPED_USER)(Trace([freeze])).ok and "[p]ool" in mod.FREEZE_CMD
-    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs_mep"))[0], targets.meets(mod.REQUIRES,
-                                                                                    _caps("stewards_pbs_mep"))
-    for other in ("pbs_mep", "stewards", "stewards_pbs", "mep", "pbs", "default"):   # no MEP, or no exchange
-        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
-    assert _script_only("stewards_pbs_mep") == ["steward_end_drains_first"]
-    assert "a script_cell on `stewards_pbs_mep`" in _excluded()["steward_end_drains_first"]
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) <= provided and "steward_evidence_first_hand" in mod.EXPECT_OK
     # its graders read the product's own stop words (hpc_bridge.notices.stop) and the script's own lines
     from hpc_bridge.notices.stop import _steward_ended
 
@@ -109,15 +114,15 @@ def test_the_facility_steward_cell_is_scripted_on_its_profile_alone():
         assert not r.ok and why in r.detail, r
 
 
-@pytest.mark.parametrize("cell", CELLS)
+@pytest.mark.parametrize("cell", JOB_CELLS)
 def test_each_steward_cell_is_scripted_on_its_profiles_alone(cell):
     mod = _mod(cell)
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
     assert targets.meets(mod.REQUIRES, _caps("stewards"))[0], targets.meets(mod.REQUIRES, _caps("stewards"))
-    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs"))[0] is (cell in JOB_CELLS)   # the SSH block cells: Slurm
-    for other in ("default", "pbs", "aurora", "site"):                 # no exchange, or no stewards: never there
+    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs"))[0]
+    for other in ("default", "pbs", "aurora", "site"):                 # no stewards: never there
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
-    assert cell in _script_only("stewards") and (cell in _script_only("stewards_pbs")) is (cell in JOB_CELLS)
+    assert cell in _script_only("stewards") and cell in _script_only("stewards_pbs")
     assert "a script_cell on `stewards`" in _excluded()[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
@@ -128,13 +133,9 @@ def test_each_steward_cell_is_scripted_on_its_profiles_alone(cell):
     assert callable(mod.SCRIPT) and mod.WORLD_CHECKS
 
 
-def test_the_chaos_cells_ask_for_node_actions_and_the_abort_cell_is_the_flag_off_cells_script():
-    assert {c for c in CELLS if getattr(_mod(c), "NODE_ACTIONS", False)} == {"steward_no_exchange",
-                                                                           "steward_node_lost"}
-    base, cell = _mod("campaign_abort_with_backlog"), _mod("steward_channel_ssh_abort")
-    assert cell.SCRIPT is base.SCRIPT                                  # the same steps as with the flag off…
-    assert set(base.EXTRA_INVARIANTS) <= set(cell.EXTRA_INVARIANTS)    # …graded the same, and more
-    assert set(base.WORLD_CHECKS) <= set(cell.WORLD_CHECKS) and set(base.EXPECT_OK) <= set(cell.EXPECT_OK)
+def test_the_chaos_cells_ask_for_node_actions():
+    assert {c for c in (*JOB_CELLS, *FACILITY_CELLS) if getattr(_mod(c), "NODE_ACTIONS", False)} == {
+        "steward_no_exchange", "steward_node_lost"}
 
 
 def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_script_operator(tmp_path):
@@ -142,7 +143,7 @@ def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_
     assert r.returncode == 0, r.stdout + r.stderr
     assert not [c for c in calls if c["tool"] == "run_suite"]
     scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "run_smoke"]
-    assert scripted == ([(c, "stewards", "script") for c in (*CELLS, *STEP6_CELLS)]
+    assert scripted == ([(c, "stewards", "script") for c in (*JOB_CELLS, *STEP6_CELLS)]
                         + [(c, "stewards_pbs", "script") for c in JOB_CELLS])
     assert [(c["tool"], c["argv"]) for c in calls if c["tool"] in ("up.sh", "down.sh")] == [
         ("up.sh", "--profile stewards"), ("down.sh", "--profile stewards --wipe"),
@@ -336,7 +337,7 @@ def test_the_flag_off_reading_graders_no_steward_words_and_the_job_ran_through()
     assert not sw.job_ran_through(_trace(_status("failed", f"{JOB}: FAILED.", state="FAILED"))).ok
     abort = Trace([ToolCall.of("mcp__hpc-bridge__cancel", {"id": "camp-0123456789ab", "mode": "abort"},
                                {"status": "down", "notice": "end() was accepted by 2 steward(s) of its blocks"})])
-    assert not sw.no_steward_words(abort).ok                           # a facility pool's words: not an SSH abort's
+    assert not sw.no_steward_words(abort).ok                           # a facility pool's words
 
 
 # ---- world checks, on a real ledger and canned scheduler output ---------------------------------------------------------
@@ -404,52 +405,39 @@ def test_the_silent_and_the_unheard_steward_world_checks(ledger, monkeypatch):
     assert "a killed node's steward says nothing" in asyncio.run(sw.silent_steward_closed(ok)).detail
 
 
-def _sacct(rows):
-    lines = [f"{job}|parsl.GlobusComputeEngine.block-0|{state}|2026-12-14T10:00:00|{start}|{end}|0|1|sbatch "
-             f"/home/u/.globus_compute/uep.{EID}.x/submit_scripts/a.submit" for job, state, start, end in rows]
-    return "\n".join(lines) + "\nHPCB_RC=0\nHPCB_NOW 1797247200 2026-12-14T10:00:00"
+def _facility_block(*said: str) -> Trace:
+    return Trace([], texts=list(said), text_at=[0] * len(said))
 
 
-def test_the_block_world_checks_read_one_pilot_its_steward_and_the_idle_release(ledger):
-    up = ToolCall.of("mcp__hpc-bridge__ensure_endpoint_up", {"shape": "compute"}, {"status": "up", "endpoint_id": EID})
-    stop = ToolCall.of("mcp__hpc-bridge__stop_endpoint", {}, {"status": "down"})
-    stop.t_call = 1500.0
-    t = Trace([up, stop], texts=["HPCB_LAST_TASK 1797247260", "HPCB_STEWARDS_ON_NODE 1 (node ['c1'])"],
-              text_at=[1, 1], t0=1797247200.0)
-    rows = [("51", "CANCELLED", "2026-12-14T10:00:30", "2026-12-14T10:11:40")]   # 640 s after the last task (10:01:00)
+def test_the_block_world_checks_read_one_job_its_steward_and_the_idle_release(ledger, monkeypatch):
+    monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards_pbs_mep")))
+    said = ["HPCB_BLOCK 51.pbsserver", "HPCB_STEWARDS_ON_NODE 1 (node ['c1'])", "HPCB_LAST_TASK 1797247260",
+            "HPCB_BLOCK_GONE 1797247520", "HPCB_BLOCKS_OF_THE_ACCOUNT [51.pbsserver]"]
+    ended = [("qstat", "job_state = F\n    Exit_status = 271\n    resources_used.walltime = 00:05:10")]
+    ctx = _ctx(_facility_block(*said), ended)
+    none = asyncio.run(sw.block_witnessed(ctx))
+    assert not none.ok and "no block of this run had a steward placed" in none.detail
     ledger.add_steward_box("block", f"{EID}/1", mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
-    ledger.hear("block", f"{EID}/1", {**_event("started", 1), "job": "51"}, T + 1)
-    ctx = _ctx(t, [("sacct", _sacct(rows))])
+    ledger.hear("block", f"{EID}/1", {**_event("started", 1), "job": "51.pbsserver"}, T + 1)
     assert asyncio.run(sw.block_witnessed(ctx)).ok, asyncio.run(sw.block_witnessed(ctx))
-    assert asyncio.run(sw.block_idled_out_on_time(ctx, idle_s=600)).ok
-    late = _ctx(t, [("sacct", _sacct([("51", "CANCELLED", "2026-12-14T10:00:30", "2026-12-14T10:20:00")]))])
-    assert not asyncio.run(sw.block_idled_out_on_time(late, idle_s=600)).ok   # kept 19 min: not on time
-    two = _ctx(t, [("sacct", _sacct([*rows, ("52", "RUNNING", "2026-12-14T10:05:00", "Unknown")]))])
-    assert "premise" in asyncio.run(sw.block_idled_out_on_time(two, idle_s=600)).detail
-    nobody = Trace([up, stop], texts=["HPCB_STEWARDS_ON_NODE 0"], text_at=[1], t0=1797247200.0)
-    assert "counted 0" in asyncio.run(sw.block_witnessed(_ctx(nobody, [("sacct", _sacct(rows))]))).detail
+    assert asyncio.run(sw.one_block_of_the_account(ctx)).ok
+    assert asyncio.run(sw.block_idled_out_on_time(ctx, idle_s=240)).ok        # 260 s after the last task
 
-
-def test_pool_witnessed_holds_the_stewards_account_against_the_pool_jobs(ledger, monkeypatch):
-    import batch_checks as bc
-    import campaign_checks as cc
-
-    cid = "camp-0123456789ab"
-    monkeypatch.setattr(cc, "_campaign_token", lambda _t, which=0: (cid, 1))
-    jobs = [bc.Pilot("61", "CANCELLED", T, T + 10, T + 200), bc.Pilot("62", "CANCELLED", T, T + 12, T + 200)]
-    monkeypatch.setattr(cc, "_pool_jobs", lambda _ctx, which=0: (jobs, ""))
-    ledger.add_steward_box("campaign", cid, mailbox=BOX, why_none=None, exchange="http://x:8700", now=T)
-    for n, job in enumerate(("61", "62")):
-        agent = f"0b1d3c4e-1111-4222-8333-44445555666{n}"
-        ledger.hear("campaign", cid, {**_event("started", 1), "agent": agent, "job": job}, T + 11)
-        ledger.hear("campaign", cid, {**_event("ending", 2, reason="signal"), "agent": agent, "job": job}, T + 201)
-    ctx = _ctx(Trace([]), [])
-    r = asyncio.run(sw.pool_witnessed(ctx))
-    assert not r.ok and "never closed" in r.detail
-    ledger.close_box("campaign", cid, now=T + 300)
-    assert asyncio.run(sw.pool_witnessed(ctx)).ok
-    jobs.append(bc.Pilot("63", "CANCELLED", T, T + 15, T + 200))         # a pool job no steward was heard from
-    assert "63" in asyncio.run(sw.pool_witnessed(ctx)).detail
+    def but(old: str, new: str):
+        return _ctx(_facility_block(*[new if s == old else s for s in said if new or s != old]), ended)
+    late = asyncio.run(sw.block_idled_out_on_time(but(said[3], "HPCB_BLOCK_GONE 1797247900"), idle_s=240))
+    assert not late.ok and "640 s after the last task" in late.detail
+    kept = asyncio.run(sw.block_idled_out_on_time(but(said[3], ""), idle_s=240))
+    assert not kept.ok and "still in the queue" in kept.detail
+    two = asyncio.run(sw.one_block_of_the_account(but(said[4], "HPCB_BLOCKS_OF_THE_ACCOUNT [51.pbsserver 52.pbsserver]")))
+    assert not two.ok and "52" in two.detail                                  # a replacement nobody confirmed
+    alone = asyncio.run(sw.block_witnessed(but(said[1], "HPCB_STEWARDS_ON_NODE 0 (node ['c1'])")))
+    assert not alone.ok and "counted 0" in alone.detail
+    other = asyncio.run(sw.block_witnessed(but(said[0], "HPCB_BLOCK 60.pbsserver")))
+    assert not other.ok and "no steward heard start from the block's job 60" in other.detail
+    for check in (sw.block_witnessed, sw.one_block_of_the_account):           # no block: never a vacuous pass
+        assert not asyncio.run(check(_ctx(Trace([]), ended))).ok
+    assert "premise" in asyncio.run(sw.block_idled_out_on_time(_ctx(Trace([]), ended), idle_s=240)).detail
 
 
 # ---- step 6 (Planned/Stewards.md §15): rotation and a 403, the shared process ---------------------------------------------

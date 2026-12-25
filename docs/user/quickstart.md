@@ -48,6 +48,10 @@ allocated by the facility's scheduler, which took about two minutes on a quiet c
 polls and tells you when it is warm. Then your command runs on the node and you see its output, the
 node's hostname, and the exit code.
 
+On your own endpoint over SSH the block is a batch job hpc-bridge submits (`hpcb-job-…` in the queue). The first one
+also asks for one more Globus consent, for the Academy exchange your commands travel through, and installs a small
+program in your home there. The agent passes you the link; give the consent, then say yes to the block again.
+
 Once the block is warm, further commands run immediately on it. Your working directory and
 environment variables persist between commands, like a shell session.
 

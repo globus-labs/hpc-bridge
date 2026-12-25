@@ -139,17 +139,19 @@ bills.
 1. **SSH once, or not at all.** On the first connect, hpc-bridge uses your SSH key once to set up a Globus Compute
    endpoint in your home directory on the login node. Where the facility runs its own endpoint, your mapped Globus
    identity is the access, and there is no SSH at all.
-2. **An endpoint on the login node.** From then on, discovery and commands travel through Globus with a scoped token.
-   Reconnecting later needs no SSH.
-3. **A billed compute block.** Once you say yes to its terms, the endpoint submits a Slurm or PBS job, and your
-   commands run in a shell on its node, which stays warm between them.
+2. **An endpoint on the login node.** It runs your discovery commands there through Globus, with a scoped token, and
+   reconnecting later needs no SSH.
+3. **A billed compute block.** Once you say yes to its terms, a Slurm or PBS job starts and your commands run in a shell
+   on its node, which stays warm between them. On your own endpoint hpc-bridge submits that job itself (`hpcb-job-…` in
+   the queue) and sends your commands to it through the hosted Academy exchange, which needs one more Globus consent; on
+   a facility's own endpoint, the facility starts the block.
 4. **Idle self-release.** A stop cancels the block (on a facility's own endpoint, which can't cancel, the facility's
    idle timeout ends it), and a block left idle releases itself. Your own endpoint stays up between sessions, costing
    nothing.
 
-<p align="center"><img src="https://raw.githubusercontent.com/globus-labs/hpc-bridge/main/docs/media/how-it-works.png" width="100%" alt="Your laptop's agent and hpc-bridge reach the facility's login node through Globus; the endpoint there runs your commands on a billed compute block"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/globus-labs/hpc-bridge/main/docs/media/how-it-works.png" width="100%" alt="Your laptop's agent and hpc-bridge reach the facility's login node through Globus, and your commands run on a billed compute block"></p>
 <p align="center"><sub>The one SSH, dashed, sets up the endpoint. Everything after it, and everything on a facility that runs
-its own endpoint, goes through Globus.</sub></p>
+its own endpoint, goes through Globus (on your own endpoint, a block's commands through the Academy exchange).</sub></p>
 
 ## Facilities
 
@@ -170,13 +172,14 @@ and used once. The agent never handles a password: a facility that wants one get
 terminal, and only a one-time code ever passes through the chat. What the facility prints reaches the agent as data,
 unfiltered, so read [Trusting the facility](docs/user/trust.md) before you connect to a cluster you don't fully trust.
 
-Each billed job and compute block also runs a small steward (about 80 MB) that reports to the hosted Academy exchange
-(`exchange.academy-agents.org`): when the work started and ended, a heartbeat, and about once a minute the job's CPU,
-memory and GPU use, a per-minute record linked on the exchange to your Globus identity. Ids and numbers only, never file
-contents, command output or credentials. The exchange needs one optional Globus consent, asked once, apart from the
-login: declining it means no stewards, and nothing else changes.
-`HPC_BRIDGE_STEWARDS=0` turns stewards off, and `HPC_BRIDGE_TELEMETRY=0` only the per-minute numbers:
-[The steward beside your work](docs/user/stewards.md) lists every field.
+A compute block or campaign on your own endpoint takes your commands, and returns the end of their output, through the
+hosted Academy exchange (`exchange.academy-agents.org`), so it needs that one extra Globus consent and nodes that can
+reach the exchange. Each billed job, and each block on a facility's own endpoint, also runs a small steward (about
+80 MB) that reports there: when the work started and ended, a heartbeat, and about once a minute the job's CPU, memory
+and GPU use, a per-minute record linked on the exchange to your Globus identity. A steward sends ids and numbers only,
+never file contents, command output or credentials, and is optional: `HPC_BRIDGE_STEWARDS=0` turns stewards off, and
+`HPC_BRIDGE_TELEMETRY=0` only the per-minute numbers. [The steward beside your work](docs/user/stewards.md) lists every
+field.
 
 ## Status
 

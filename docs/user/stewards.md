@@ -1,16 +1,20 @@
 # The steward beside your work
 
-Each billed job and compute block hpc-bridge starts also runs a **steward**: a small process beside your work that
+Each billed job hpc-bridge starts, and each compute block on a facility's own endpoint, also runs a **steward**: a small process beside your work that
 tells hpc-bridge first-hand that the work started, that it is still running, and how it ended. With **node telemetry**
 it also reports, about once a minute, how your job is using its CPUs, memory and GPUs. hpc-bridge uses the reports to
 answer more precisely (which node a job runs on, its exit code, a walltime or a cancel) and to draw a node-health page
 on your own machine (`hpc-bridge dashboard`). Both are on by default, and each turns off with one setting
 ([below](#turning-it-off)).
 
+On **your own endpoint over SSH**, a compute block or a campaign's block has no separate steward. The block is a batch
+job that runs hpc-bridge's node program, which reports the same way and also **carries your commands**: see
+[Your own endpoint: the block itself uses the exchange](#your-own-endpoint-the-block-itself-uses-the-exchange).
+
 ## One optional consent, asked once
 
 The steward reports through the hosted **Academy exchange** (`exchange.academy-agents.org`), which needs your
-permission. That permission is **optional, and separate from hpc-bridge's own Globus login**: the login asks only what
+permission. For stewards that permission is **optional** (compute on your own endpoint does need it), **and separate from hpc-bridge's own Globus login**: the login asks only what
 hpc-bridge itself needs (Globus Compute and Auth), and it is complete without it.
 
 hpc-bridge asks for it the first time a steward is about to start (your first billed job or compute block in a
@@ -21,10 +25,11 @@ simply runs without a steward.
 - **Approve it** and stewards are on: the jobs and blocks started after that get one where their facility and size
   allow ([below](#what-runs-on-the-node)), with no restart. Later sessions do not ask again. If you approved it under
   an earlier release, nothing changes and nothing is asked.
-- **Decline it, or ignore it**, and nothing else changes: your login stays as it was, and hpc-bridge works as before,
+- **Decline it, or ignore it**, and your login stays as it was. On a facility-run endpoint hpc-bridge works as before,
   without stewards, for the rest of that session. It is asked once per session, never again within it.
 - **Changed your mind?** Ask the agent to turn stewards on: it calls `authenticate(stewards=True)`, which shows the
-  same consent page again. To never be asked, set `HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)).
+  same consent page again. To never be asked, set `HPC_BRIDGE_STEWARDS=0` ([below](#turning-it-off)), after giving the
+  consent once if you compute on your own endpoint.
 - **Declining a page asked again** while an earlier consent still works changes nothing: that consent stands and
   stewards stay on, and the answer says so.
 
@@ -37,6 +42,22 @@ That permission stays on your machine. What reaches the facility is one access t
 48 hours, in a file only you can read (mode 600) in your home directory there. hpc-bridge writes a fresh one while your
 work runs; should one lapse, the steward goes quiet and your work carries on. That file never holds your Globus Compute
 login or any other credential.
+
+## Your own endpoint: the block itself uses the exchange
+
+A compute block (and each block of a campaign) on your own endpoint takes its work over the exchange, so it needs the
+consent above, whether stewards are on or off, and nodes that can reach the exchange. What travels through it, between
+hpc-bridge on your machine and your job's node:
+
+- **your commands** (and a batch's rows or a campaign's), as the text that will run, with the session's settings;
+- **their answers**: exit code and the end of the output (the last 8,000 characters of each stream; longer output is
+  read from a file in your job's directory over the login endpoint instead);
+- the node's own reports: that it started, what it is running, its job id and hostname, and, with telemetry on, the
+  usage samples below.
+
+It uses the same credential file in your home there as the stewards do. The node program ends with the job, and ends an
+idle job itself after the facility's idle time. `HPC_BRIDGE_STEWARDS=0` does not turn this off; a facility-run endpoint
+does not use it for your commands.
 
 ## What runs on the node
 
@@ -104,7 +125,7 @@ more — `lead`, the id of the job's steward it stands beside —; its id is the
 memory and GPUs, linked there to your Globus identity. hpc-bridge reads it into its own state on your machine to draw
 the node-health page.
 
-**What is never sent:** no file contents, no command output, no credentials. No file path, user name, command line or
+**What a steward never sends** (a block on your own endpoint carries your commands and output, as said above): no file contents, no command output, no credentials. No file path, user name, command line or
 environment variable is ever sent either.
 
 ## The node-health page
@@ -154,7 +175,10 @@ state on your machine only: it reaches no facility, and changes nothing.
 
 Some facilities' compute nodes cannot reach the internet. Where the registry knows it, hpc-bridge starts no steward
 there. Where it does not know, the steward tries, cannot connect and gives up, and your work runs exactly as it would
-have without it. Either way the job, its scheduler and what it costs are unaffected: hpc-bridge reads the scheduler
+have without it. A compute block or campaign on your own endpoint cannot work without the exchange: none is offered
+where the registry says the nodes cannot reach it (use a batch job), and where it does not know, the block's job runs
+and bills, hpc-bridge says its node never reached the exchange, and you stop it. For stewards, either way the job, its
+scheduler and what it costs are unaffected: hpc-bridge reads the scheduler
 whether or not a steward reports. A facility that would rather have none can ask for its registry entry to say so
 (`node_exchange: none`; [Adding a facility](../adding-a-facility.md)).
 
@@ -162,7 +186,7 @@ whether or not a steward reports. A facility that would rather have none can ask
 
 | Setting | Effect |
 |---|---|
-| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the consent for the exchange is never asked |
+| `HPC_BRIDGE_STEWARDS=0` | no stewards, so no node telemetry either; the consent for the exchange is never asked (so give it first if you compute on your own endpoint) |
 | `HPC_BRIDGE_TELEMETRY=0` | stewards still run and report their events; no node samples |
 
 `false`, `no` and `off` work as well as `0`. Set it where every hpc-bridge server you run starts — the `env` block of

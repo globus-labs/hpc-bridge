@@ -2,11 +2,7 @@
 proposal in sbatch terms (seff's pattern), then the rest at that size (batch row sizing). Fake cluster, `default`
 profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_pilot_proposal
-
-With the session's block a scheduler job of hpc-bridge's own (Slurm on `stewards`, PBS on `stewards_pbs`):
-
-    HPCB_COUNTERPART_REPL=1 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh batch_pilot_proposal
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_pilot_proposal   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block; run_batch 3 rows with pilot=1 — each row keeps two CPUs busy for 6 s (two
 `yes`) and holds 200 MB; wait for `needs_sizing`; resume with the proposal (run_batch(batch_id=…, cores=…,
@@ -26,8 +22,7 @@ from invariants import Result, Trace
 
 OPERATORS = ("script",)
 TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-REQUIRES_COUNTERPART_REPL = {"mfa": "none", "exchange": "academy"}   # Slurm or PBS (counterpart_flags.py)
+REQUIRES = {"mfa": "none"}   # Slurm or PBS
 KIND = "regression"
 SUMMARY = "batch row sizing: pilot=1 runs one row alone, proposes cores 2 and ~0.25-0.5 GB, the rest run at that size"
 TAGS = ["fake", "batch", "sizing", "pilot", "scripted"]

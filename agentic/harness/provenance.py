@@ -151,8 +151,7 @@ def write_run_record(
     """Write the bundle; never raises (best-effort provenance must not fail the run).
 
     `gating` (the check names that decided the verdict), `failed` and `result` (OK | FAILED | INFRA | RATE_LIMITED |
-    SETUP FAILED | CRASHED | INTERRUPTED | SKIPPED: a cell that does not apply with this run's counterpart flags) are
-    persisted so a bundle explains its own verdict — regrade.py and watch.sh read them (review 2026-09-05, 2.5: `run_completed` used to exist only on stdout). `infra_reason` says why a cell is
+    SETUP FAILED | CRASHED | INTERRUPTED) are persisted so a bundle explains its own verdict — regrade.py and watch.sh read them (review 2026-09-05, 2.5: `run_completed` used to exist only on stdout). `infra_reason` says why a cell is
     INFRA (infra.py; None otherwise); `setup_failure`, which world step a SETUP FAILED cell stopped at, with its rc
     and output (run.py; it used to reach only the jail's stderr, so the reason was lost). `server`: what the harness saw of the MCP server's processes (server_stderr:
     each start, when it went away, whether its client ran on); its stderr is `server-stderr.log`, written by run.py."""
