@@ -654,8 +654,10 @@ Its results are bundles in `agentic/runs/`: they never touch the badges. How to 
 `agentic/README.md`, "A real facility". It first ran on Crux on 2026-12-26: three scenarios on ALCF's own endpoint.
 
 On a facility's own endpoint the facility submits the block's job, and only hpc-bridge's answers name it. So the cost is read
-from the run's own record: the jobs its answers name, taken only when the run ended with a final stop that speaks of no
-other block. The scheduler is asked over an ssh sign-in that is already open, and otherwise the whole cap stays booked: the
+from the run's own record: the jobs its answers name, taken only when the run ended with a final stop, no stop speaks of
+another block, and no two calls to the block were more than two minutes apart. A block that comes up after a call has
+stopped waiting, and is let go before the next one, is named by no answer (found in review: hpc-bridge drops the late
+answer of a check when the next one is answered by another job). The scheduler is asked over an ssh sign-in that is already open, and otherwise the whole cap stays booked: the
 ledger may say too much, never too little.
 
 ## Open (to settle in the build)

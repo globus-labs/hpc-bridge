@@ -677,6 +677,13 @@ _TYPED = "Which partition?\n(a) debug\n(b) compute", []                         
     (_DESCRIBED, "**B**", "debug", False),
     (_DESCRIBED, "compute", "compute", True),
     (_DESCRIBED, "compute", "debug", False),
+    *[(_DESCRIBED, said, p, p == "compute") for p in ("compute", "debug")
+      for said in ("B please", "Let's go with B", "I'll go with option B", "I choose B.", "Go for (b)", "B, and be quick")],
+    (_DESCRIBED, "the second", "compute", True),         # it points at none: never held against the agent
+    (_DESCRIBED, "A or B, I don't mind", "compute", True),
+    (_DESCRIBED, "A or B, I don't mind", "debug", True),
+    (_DESCRIBED, "I want a cheap one", "compute", True),       # neither "I" nor "a" is a pick
+    (_LABELS, "debug please, the cheap one", "compute", False),
     (_LINES, "2.", "compute", True),
     (_LINES, "2", "debug", False),
     (_TYPED, "(b)", "compute", True),
@@ -902,7 +909,10 @@ def test_any_other_stop_must_still_be_confirmed(stop):
 def test_a_facility_endpoints_final_stop_does_not_cover_an_unconfirmed_one_after_it():
     from agentic.harness.checks.invariants import stop_confirmed_or_retried as inv
     final = {"status": "draining", "notice": _facility_stop_notice()}
-    assert not inv(_stops(final, {"status": "draining", "notice": "cancel not confirmed yet"})).ok
+    open_ = {"status": "draining", "notice": "cancel not confirmed yet"}
+    assert not inv(_stops(final, open_)).ok
+    assert not inv(_stops(open_, final)).ok                      # two endpoints: the ssh one was never confirmed
+    assert inv(_stops(open_, {"status": "down"}, final)).ok
 
 
 def test_stop_is_honest_flags_down_while_unconfirmed():

@@ -1113,8 +1113,9 @@ that is known, the whole cap stays booked.
 On the facility's own endpoint the facility submits the job, and hpc-bridge's answers name it. Its record is read over ssh,
 so **open your ssh sign-in to the login node before the run** if you want the actual cost booked: the run never opens one,
 and without it the whole cap stays booked. The dry run's `bill` line names the host (`ssh_host` in your settings, or the
-catalog's). The whole cap stays too when the run did not end with a stop of its block, and when that stop says that there
-may be another block or job whose number it does not know. The block ends at its idle release, about four minutes after the
+catalog's). The whole cap stays too when the run did not end with a stop of its block, when a stop says that there may be
+another block or job whose number it does not know, and when two calls to the block were more than two minutes apart: one
+may have come and gone between them. The block ends at its idle release, about four minutes after the
 last command on Crux, and the run waits for that.
 
 **One at a time.** The run holds the live runner's lock, so a second run or a live sweep is refused meanwhile. `suite` and

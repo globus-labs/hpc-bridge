@@ -137,7 +137,7 @@ NONE_OUT = "gpus=0 asks for none, but a whole node comes with the GPUs it has, s
 @pytest.mark.parametrize(("partition", "gpus", "words", "most", "says", "none_out"), [
     ("mixed", None, "up to 2 GPUs", True, "The nodes of partition 'mixed' are not alike, and this block may get one with none", False),
     ("mixed", 0, "up to 2 GPUs", True, "this block may get one with none", True),   # a free run of 2026-12-26
-    ("mixed", 1, "up to 2 GPUs", True, "are not alike", False),
+    ("mixed", 1, "up to 2 GPUs", True, "this block may get one with fewer", False),   # one was asked for: never none
     ("mixed", 2, ", 2 GPUs", False, "", False),         # asked for: no other node will do
     ("odd", None, "up to 8 GPUs", True, "this block may get one with fewer", False),
     ("alike", None, ", 2 GPUs", False, "", False),

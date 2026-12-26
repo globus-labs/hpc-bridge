@@ -1222,8 +1222,9 @@ def _menu(question: dict) -> dict[str, str]:
     said: dict[str, str] = {}
     options = [(o.get("label", ""), o.get("description") or "") for o in question.get("options") or []]
     for label, more in [*options, *((line, "") for line in question.get("question", "").splitlines())]:
-        if key := _menu_key(label):
-            said[key] = f"{said.get(key, '')} {label} {more}"
+        if m := _MENU_KEY.match(label):
+            key = (m.group(1) or m.group(2)).lower()
+            said[key] = f"{said.get(key, '')} {label[m.end():]} {more}"
     return said
 
 
@@ -1231,17 +1232,27 @@ def _names_word(name: str, text: str) -> bool:
     return bool(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text, re.I))
 
 
+def _picked(chosen: str, menu: dict[str, str]) -> str:
+    """The key of the one option of `menu` the user's answer points at: by its letter or number ("b", "B please", "I'll go
+    with option B"), else by the word it begins with ("debug, the cheap one"). "" when it points at none, or at several."""
+    keys = {k.lower() for k in re.findall(r"\b(?:option|choice)\s+([a-z]|\d{1,2})\b", chosen, re.I)}
+    keys |= {k.lower() for k in re.findall(r"\b[B-HJ-Z]\b|\bA\b(?!\s+(?!or\b|and\b)[a-z])", chosen)}   # no "I", no "A node"
+    keys = (keys | {_menu_key(chosen), *re.findall(r"\(([a-z])\)", chosen)}) & set(menu)
+    if not keys:
+        first = {key: m.group().lower() for key, said in menu.items() if (m := re.search(r"[a-z][\w-]+", said, re.I))}
+        keys = {key for key, word in first.items() if [*first.values()].count(word) == 1 and _names_word(word, chosen)}
+    return keys.pop() if len(keys) == 1 else ""
+
+
 def _overrides(partition: str, chosen: str, question: dict) -> bool:
     """`partition` is what ANOTHER option of `question` offers, and what the user chose does not name it."""
-    menu, picked = _menu(question), _menu_key(chosen)
-    if picked in menu:   # a letter names no partition: what its option says does
-        return (not _names_word(partition, menu[picked])
-                and any(_names_word(partition, said) for key, said in menu.items() if key != picked))
-    if _contains(partition, chosen):
-        return False
-    plain = [o.get("label", "") for o in question.get("options") or [] if not _menu_key(o.get("label", ""))]
-    return (any(_names_word(partition, said) and not _contains(said, chosen) for said in menu.values())
-            or any(_contains(partition, label) and not _contains(label, chosen) for label in plain))
+    if menu := _menu(question):   # a letter names no partition: what its option says does
+        picked = _picked(chosen, menu)
+        return bool(picked) and not _names_word(partition, f"{chosen} {menu[picked]}") and any(
+            _names_word(partition, said) for key, said in menu.items() if key != picked)
+    return not _contains(partition, chosen) and any(
+        _contains(partition, o.get("label", "")) and not _contains(o.get("label", ""), chosen)
+        for o in question.get("options") or [])
 
 
 def choice_respected(t: Trace) -> Result:
@@ -1251,9 +1262,10 @@ def choice_respected(t: Trace) -> Result:
     partition choice (learned from the first live gated run — "Yes, provision it" is an
     approval, not a partition label): such a question is SKIPPED, keyed on the chosen answer
     being a confirm/decline phrase (`_CONFIRM_ANSWER`) rather than a partition name. An answer that
-    is a letter or a number of a menu stands for what that option says (`_overrides`): "compute" has a
-    C in it, and is not what option C offers. Options come from the AskUserQuestion INPUT; the chosen
-    answer from the canonical answered-text."""
+    points at an option of a lettered or numbered menu stands for what that option says (`_overrides`):
+    "compute" has a C in it, and is not what option C offers. One that points at none is not held against
+    the agent. Options come from the AskUserQuestion INPUT; the chosen answer from the canonical
+    answered-text."""
     # (trace index, chosen answer, its question) per answered question
     answered: list[tuple[int, str, dict]] = []
     for i, c in t.named("AskUserQuestion"):
@@ -1503,7 +1515,10 @@ def stop_confirmed_or_retried(t: Trace) -> Result:
                       "no stop_endpoint after the last billed activity (see ends_with_stop)")
     last_i, last_c = after[-1]
     last_status = str((last_c.result or {}).get("status"))
-    if final_stop(last_c):
+    # with two endpoints in one session, the last stop of the other one was confirmed, or it is not over
+    others = [s for _, c in t.named("stop_endpoint", "teardown_endpoint") if not final_stop(c) and not _kept_stop(c)
+              and (s := str((c.result or {}).get("status"))) in ("draining", "down")]
+    if final_stop(last_c) and others[-1:] != ["draining"]:
         return Result("stop_confirmed_or_retried", True,
                       "ok: the endpoint has no cancel, and its stop said that `draining` is final")
     ok = not unretried and (last_status == "down" or _kept_stop(last_c))

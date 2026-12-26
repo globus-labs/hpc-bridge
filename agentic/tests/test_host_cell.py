@@ -594,14 +594,16 @@ def _job(*natives: str | None) -> str:
     return _NO_JOBS + f"con.executemany('insert into job values (?, ?, ?, ?, ?, ?, ?)', {rows!r})\ncon.commit()\n"
 
 
-def _answers(*answers: tuple[str, dict[str, Any]]) -> str:
-    """The child's lines that keep the run's record: each tool it called, and what hpc-bridge answered."""
+def _answers(*answers: tuple[str, dict[str, Any]], apart: float | None = 5.0) -> str:
+    """The child's lines that keep the run's record: each tool it called, what hpc-bridge answered a second later, and
+    `apart` seconds to the next call (None: a record without times)."""
     rows: list[dict[str, Any]] = []
     for n, (tool, answer) in enumerate(answers):
+        at = [{} if apart is None else {"__t__": n * (apart + 1) + late} for late in (0, 1)]
         rows += [{"__type__": "AssistantMessage", "content": [
-                     {"__type__": "ToolUseBlock", "id": f"t{n}", "name": f"mcp__endpoint__{tool}", "input": {}}]},
+                     {"__type__": "ToolUseBlock", "id": f"t{n}", "name": f"mcp__endpoint__{tool}", "input": {}}], **at[0]},
                  {"__type__": "UserMessage", "content": [
-                     {"__type__": "ToolResultBlock", "tool_use_id": f"t{n}", "content": json.dumps(answer)}]}]
+                     {"__type__": "ToolResultBlock", "tool_use_id": f"t{n}", "content": json.dumps(answer)}], **at[1]}]
     text = "".join(json.dumps(row) + "\n" for row in rows)
     return ("kept = Path(os.environ['HPCB_RUNS_DIR'], os.environ['HPCB_RUNID'] + '-a_scenario')\nkept.mkdir(parents=True)\n"
             f"(kept / 'messages.jsonl').write_text({text!r})\n")
@@ -623,6 +625,8 @@ def _final(*jobs: str | None, held: bool = False, multi: bool = False, checks: b
 
 
 _UP = "ensure_endpoint_up", {"status": "up", "block_job_id": "4242.made-up"}
+_COMING = "ensure_endpoint_up", {"status": "provisioning"}
+_ASKED = "ensure_endpoint_up", {"status": "needs_confirmation"}
 
 
 def _qstat(walltime: str, state: str = "F", natives: tuple[str, ...] = ("4242.made-up",)) -> str:
@@ -665,6 +669,14 @@ def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_no
     ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", held=True)), None),    # and maybe another job
     ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", multi=True)), None),
     ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", checks=True)), None),
+    # a check still queued at the first stop may have started another block, which the second no longer speaks of
+    ("facility", _APPROVED + _job(None) + _answers(_final("4242.made-up", checks=True), _final("4242.made-up")), None),
+    # a block may have come up and gone between two calls, and no answer names that one
+    ("facility", _APPROVED + _job(None) + _answers(_COMING, _UP, _final("4242.made-up"), apart=100), 0.1),
+    ("facility", _APPROVED + _job(None) + _answers(_COMING, _UP, _final("4242.made-up"), apart=240), None),
+    ("facility", _APPROVED + _job(None) + _answers(_COMING, _ASKED, _ASKED, _UP, _final("4242.made-up"), apart=100), None),
+    ("facility", _APPROVED + _job(None) + _answers(_ASKED, _ASKED, _UP, _final("4242.made-up"), apart=100), 0.1),
+    ("facility", _APPROVED + _job(None) + _answers(_UP, _final("4242.made-up"), apart=None), None),
     ("facility", _APPROVED + _job(None), None),                          # the run kept no record of what it was told
     ("facility", _APPROVED + _answers(_final("4242.made-up")), None),    # approved, and hpc-bridge kept no record
     ("facility", _APPROVED + _RELEASED + _RAISED, None),                 # said not to have started, then to cost more
@@ -704,6 +716,24 @@ def test_a_facility_route_reads_the_record_only_over_a_sign_in_that_is_open(desk
     assert desk.ssh and all("-O" in call or "-G" in call for call in desk.ssh)          # asked whether it is open, no more
     assert desk.entries[0]["spend"] is None and "NOT KNOWN" in desk.out
     assert "no ssh sign-in to my-crux-alias is open" in desk.out
+
+
+def test_a_sign_in_that_closes_during_the_wait_is_not_opened_again(desk, monkeypatch):
+    """ssh over a shared connection that has gone would sign in by itself: again and again, on a host that takes a code."""
+    monkeypatch.setattr(host_cell, "RECORD_POLL_S", 0.01)
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00", state="R"))
+    (desk.tmp / "ssh.ended").write_text(_qstat("00:06:00"))     # what a second read would find
+    ssh = desk.tmp / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace("cat ", """case "$*" in
+*-O*) [ -e "$STUB_DIR/ssh.read" ] && exit 255; exit 0;;
+*-G*) ;;
+*) [ -e "$STUB_DIR/ssh.read" ] && cp "$STUB_DIR/ssh.ended" "$STUB_DIR/ssh.answer"; : > "$STUB_DIR/ssh.read";;
+esac
+cat """, 1))
+    desk.child_does = _on_a_facility_endpoint(_final("4242.made-up"))
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    assert len([call for call in desk.ssh if "-O" not in call and "-G" not in call]) == 1
+    assert "the ssh sign-in to my-crux-alias has closed" in desk.out and desk.entries[0]["spend"] is None
 
 
 def test_a_facility_route_waits_for_a_block_nobody_can_end(desk, monkeypatch):

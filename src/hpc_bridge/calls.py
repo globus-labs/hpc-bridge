@@ -182,8 +182,9 @@ def _block_work(app: AppCtx, *, then: str) -> tuple[str, str] | None:
     block = "the block" if mep else "the compute block"
     # the latest any of it can still be running: a task is killed at its ceiling (counted from its start — it may queue
     # first); a call in its sync-wait has at most its full ceiling ahead of it; and none outlives its block, whose
-    # walltime is what poll_task says too (0: past it, so another block may be running it)
-    wall = _block_left_s(rt) or math.inf
+    # walltime is what poll_task says too (under a second of it left: another block may be running it)
+    wall = _block_left_s(rt) or 0.0
+    wall = wall if wall >= 1 else math.inf
     left = max([min(h.ceiling_s - (now - h.submitted_at), wall if warmth._same_block(rt, h.block) else math.inf)
                 for _, h in live]
                + [min(_task_ceiling_s(r.user_endpoint_config), wall if r is rt else math.inf) for r in waiting])

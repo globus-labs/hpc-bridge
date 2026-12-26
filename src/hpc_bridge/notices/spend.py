@@ -157,7 +157,8 @@ def _whole_node_gpus_sentence(app: AppCtx, t: BlockTerms) -> str:
     out = ""
     if t.gpus_at_most:
         shape = resources.shape_of(facility_meta(app).partitions, t.queue)
-        fewer = "none" if shape is not None and shape.gpus == 0 else "fewer"
+        asked = app.compute_choice.get(resources.GPUS)
+        fewer = "none" if shape is not None and shape.gpus == 0 and not asked else "fewer"
         out += (f"The nodes of {queue_word(app)} '{t.queue}' are not alike, and this block may get one with {fewer}: "
                 "gpus=N asks for N. ")
     if app.compute_choice.get(resources.GPUS, 1) is None:   # gpus=0, this call's or an earlier one's

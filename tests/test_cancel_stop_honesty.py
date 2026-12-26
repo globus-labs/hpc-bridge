@@ -621,6 +621,21 @@ async def test_a_refused_stop_counts_from_when_the_command_was_sent(monkeypatch)
         runner.settle()
 
 
+@pytest.mark.parametrize("left", [0.5, 0.0])
+async def test_a_refused_stop_in_the_blocks_last_second_still_answers(left):
+    """A command in its sync-wait has no handle, so there is no lost task to speak of."""
+    app, rt, runner = _app(mep=True, timeout=0.05)
+    rt.user_endpoint_config["walltime"] = "00:10:00"
+    rt.block.since = time.monotonic() - 600 + left
+    rt.inflight = 1
+    try:
+        st = await _stop_endpoint(app)
+        assert st.status == "up" and "still inside its sync-wait" in st.notice, st.notice
+    finally:
+        rt.inflight = 0
+        runner.settle()
+
+
 async def test_a_task_past_its_ceiling_still_holds_its_block_and_its_session():
     # Its ceiling counts from when it STARTS: past it (from the submit) a task may only be queued behind a relaunching
     # block. On an endpoint the user runs, a stop would let go of the block while the endpoint relaunches one for it, a
