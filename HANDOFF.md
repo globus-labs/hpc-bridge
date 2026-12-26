@@ -90,7 +90,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 | What | Count |
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
-| `agentic/tests` | 3,500 passed, 1 skipped |
+| `agentic/tests` | 3,628 passed, 1 skipped |
 | Live-agent tier (`agentic/scenarios/`) | 151 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
