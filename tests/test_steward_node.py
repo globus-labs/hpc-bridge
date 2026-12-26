@@ -318,8 +318,9 @@ def test_checkpoint_reaches_a_payload_behind_job_shs_subshell_and_its_exit_is_it
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="what a process handles is read from /proc (Linux)")
 def test_checkpoint_goes_to_a_payload_shell_that_traps_it(tmp_path):
     """A payload whose own shell traps USR1 (it runs in job.sh's subshell): that shell gets the signal and its trap
-    runs (and the command it waits on gets it too: every process of the payload's)."""
-    payload = (f"cd {tmp_path / 'job'}; trap 'echo y > checkpointed; kill $c 2>/dev/null; exit 7' USR1; "
+    runs (and the command it waits on gets it too: every process of the payload's). The trap waits for that command to
+    die of its own signal: ended by the trap, it could be gone before the steward reached it (CI, Linux)."""
+    payload = (f"cd {tmp_path / 'job'}; trap 'echo y > checkpointed; wait $c; exit 7' USR1; "
                "sleep 30 & c=$!; echo y > ready; wait")
     got, rc, job = _run_and_checkpoint(tmp_path, payload)
     assert (job / "checkpointed").exists() and rc == "7", (got, rc)
