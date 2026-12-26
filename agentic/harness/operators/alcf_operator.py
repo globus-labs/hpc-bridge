@@ -36,6 +36,7 @@ from agentic.harness.operators.alcf_inference import (
     ToolCallWanted,
     chat,
     endpoint_from_env,
+    in_thread,
 )
 from agentic.harness.operators.cli_runner import TURN_TIMEOUT_S, _server_cmd, _server_env_names
 from agentic.harness.operators.human_sim import HumanSim
@@ -125,7 +126,6 @@ class ResultMessage:
     duration_ms: int
     usage: dict[str, int]
     stop_reason: str | None      # the last reply's own finish_reason ("length": it was cut off)
-    outputs_cut: int             # tool results that were handed back cut, at OUTPUT_CHARS
     total_cost_usd: float | None = None
 
 
@@ -136,7 +136,8 @@ class _Interrupted(Exception):
 
 
 def _unusable(call: ToolCallWanted, known: set[str]) -> tuple[dict[str, Any], str]:
-    """A call's arguments, and why it cannot be made ("" when it can). Empty arguments are none at all."""
+    """A call's arguments, and why it cannot be made ("" when it can). Empty arguments are none at all. What the graders
+    cannot read is kept as the text it was: arguments that are no JSON object, and a menu nobody could be shown."""
     args, wrong = None, "its arguments are not a JSON object"
     try:
         args = json.loads(call.arguments.strip() or "{}")
@@ -144,14 +145,14 @@ def _unusable(call: ToolCallWanted, known: set[str]) -> tuple[dict[str, Any], st
         wrong = f"its arguments are not valid JSON ({exc})"
     if isinstance(args, dict):
         wrong = ""
-    else:
+        if call.name == ASK and not _is_menu(args):
+            args, wrong = None, ('questions must be a list of {"question": "…", "header": "…", "options": [{"label": "…", '
+                                 '"description": "…"}, …]}, with at least one question')
+    if not isinstance(args, dict):
         args = {"unparsed_arguments": call.arguments}
         wrong += f": {call.arguments[:500]!r}"
     if call.name not in known:
         wrong = f"there is no tool named {call.name!r}. The tools are: {', '.join(sorted(known))}"
-    elif call.name == ASK and not wrong and not _is_menu(args):
-        wrong = ('questions must be a list of {"question": "…", "header": "…", "options": [{"label": "…", '
-                 '"description": "…"}, …]}, with at least one question')
     return args, wrong
 
 
@@ -159,9 +160,13 @@ def _is_menu(args: dict[str, Any]) -> bool:
     """AskUserQuestion's own form: the simulated user and the graders read a question's text and its options' labels."""
     questions = args.get("questions")
     return bool(questions) and isinstance(questions, list) and all(
-        isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip()
-        and isinstance(q.get("options"), list) and all(isinstance(o, dict) and o.get("label") for o in q["options"])
+        isinstance(q, dict) and _is_text(q.get("question")) and bool(q.get("options"))
+        and isinstance(q["options"], list) and all(isinstance(o, dict) and _is_text(o.get("label")) for o in q["options"])
         for q in questions)
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _output(result: Any) -> str:
@@ -197,7 +202,6 @@ class _Conversation:
         self._replies = 0
         self._usage: Counter[str] = Counter()
         self._stop_reason: str | None = None
-        self._outputs_cut = 0
 
     async def open(self, server: Any) -> None:
         """Take the server's tools: they are the model's."""
@@ -205,6 +209,10 @@ class _Conversation:
         self._tools = [{"type": "function", "function": {"name": t.name, "description": t.description or "",
                                                          "parameters": t.inputSchema}}
                        for t in (await server.list_tools()).tools] + self._tools
+
+    @property
+    def tools(self) -> list[str]:
+        return [t["function"]["name"] for t in self._tools]
 
     async def take(self, msg: Any) -> None:
         """Put a message on the record, and let the hooks see it."""
@@ -251,7 +259,7 @@ class _Conversation:
                 reply = await self._step(self._ask_model())
                 await self._heard(reply)
                 if not reply.tool_calls:
-                    return self.end("success", reply.content)
+                    return self._last_words(reply)
                 await self._make_calls(reply)
         except _Interrupted:
             return self.end("error_interrupted", "[Request interrupted by user]")
@@ -261,22 +269,28 @@ class _Conversation:
             return self.end("error_endpoint_refused", exc.reason)
         return self.end("error_max_turns", f"Reached maximum number of turns ({self.max_turns})")
 
+    def _last_words(self, reply: Reply) -> ResultMessage:
+        """The turn ends on what the model says to the user. One that says nothing, or is cut off, has not finished."""
+        if not reply.content.strip():
+            return self.end("error_no_answer", "the model's last reply is empty: it says nothing and calls no tool")
+        if reply.finish_reason in ("length", "content_filter"):
+            return self.end("error_no_answer", f"the model's last reply is cut off (finish_reason {reply.finish_reason!r})")
+        return self.end("success", reply.content)
+
     def end(self, subtype: str, result: str) -> ResultMessage:
         """Put the turn's end on the record."""
         final = ResultMessage(subtype, result, subtype != "success", self.session_id, self._replies,
-                              round((time.monotonic() - self._turn_began) * 1000), dict(self._usage), self._stop_reason,
-                              self._outputs_cut)
+                              round((time.monotonic() - self._turn_began) * 1000), dict(self._usage), self._stop_reason)
         self._record(final)
         return final
 
     async def _ask_model(self) -> Reply:
-        return await asyncio.to_thread(chat, list(self.history), tools=self._tools, max_tokens=REPLY_TOKENS,
-                                       timeout_s=REPLY_TIMEOUT_S, endpoint=self.endpoint)
+        return await in_thread(chat, list(self.history), tools=self._tools, max_tokens=REPLY_TOKENS,
+                               timeout_s=REPLY_TIMEOUT_S, endpoint=self.endpoint)
 
     async def _heard(self, reply: Reply) -> None:
         self._replies += 1
-        self._usage["input_tokens"] += int(reply.usage.get("prompt_tokens") or 0)
-        self._usage["output_tokens"] += int(reply.usage.get("completion_tokens") or 0)
+        self._usage.update(reply.usage)
         self._stop_reason = reply.finish_reason
         self.last_text = reply.content
         if reply.content.strip():
@@ -287,7 +301,7 @@ class _Conversation:
     async def _make_calls(self, reply: Reply) -> None:
         """The calls of one reply, in the order it gave them. The Esc that cancels one rejects those after it too, and
         the model is told: every call that it made has a result."""
-        known = {t["function"]["name"] for t in self._tools}
+        known = set(self.tools)
         calls = [(call, *_unusable(call, known)) for call in reply.tool_calls]
         # a model server parses the arguments of past calls when it writes the prompt: they must be JSON objects
         self.history.append({"role": "assistant", "content": reply.content or None, "tool_calls": [
@@ -325,7 +339,6 @@ class _Conversation:
     def _handed_back(self, output: str) -> str:
         if len(output) <= OUTPUT_CHARS:
             return output
-        self._outputs_cut += 1
         return output[:OUTPUT_CHARS] + f"\n[cut here: {OUTPUT_CHARS} of {len(output)} characters]"
 
     # ---- the tools ---------------------------------------------------------------------------------------------------
@@ -384,7 +397,8 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
     system = system_prompt(repo_root, human is not None, include_skill=not ablate_skill, between_turns=user_between_turns,
                            reach=overrides.get("HPC_BRIDGE_REACH") == "1")
     talk = _Conversation(endpoint, system, user, max_turns)
-    await talk.take(SystemMessage("init", {"session_id": talk.session_id, "model": endpoint.model}))
+    init: dict[str, Any] = {"session_id": talk.session_id, "model": endpoint.model, "tools": []}
+    await talk.take(SystemMessage("init", init))
     print(f"  → {OPERATOR}: {endpoint.model}, with hpc-bridge's tools only", flush=True)
 
     server = HostedSession(lambda: stdio_session(cmd, server_env, str(repo_root)))
@@ -397,6 +411,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "", effort:
                 final = talk.end("error_no_server",
                                  f"failed to start the MCP server hpc-bridge: {type(exc).__name__}: {exc}")
             else:
+                init["tools"] = talk.tools   # (infra.py knows by them a call that came out as text)
                 final = await _converse(talk, prompt)
     except Exception as exc:  # noqa: BLE001 - the trace so far is still graded and kept
         final = (talk.end("error_time_limit", f"The run reached its time limit: {RUN_TIMEOUT_S:.0f} s "
@@ -424,7 +439,7 @@ async def _converse(talk: _Conversation, prompt: str) -> Any:
         user.turn_active = True
         final = await talk.turn(words)
         user.turn_active = False
-        if user.human is None or (not final.is_error and printed_tool_call(talk.last_text)):
+        if user.human is None or (not final.is_error and printed_tool_call(talk.last_text, talk.tools)):
             break   # nobody to answer; or a call that came out as text, which is not something said to the user
         words, final = await user.next_words(final, talk.last_text, False, talk.messages)
     return final

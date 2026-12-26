@@ -27,16 +27,19 @@ CLI (stdlib only — no `openai` dependency):
 """
 from __future__ import annotations
 
+import asyncio
 import http.client
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 from agentic.harness import infra
 from agentic.harness.operators import alcf_probe
@@ -52,6 +55,8 @@ DEFAULT_MODEL = "openai/gpt-oss-120b"   # with no HPCB_ALCF_MODEL, as in run.py 
 # endpoint counts as down: waits and unanswered tries together (the last try still has its own time limit).
 RETRY_WAITS_S = (2.0, 5.0, 10.0, 20.0, 30.0, 30.0)
 GIVE_UP_AFTER_S = 150.0
+
+T = TypeVar("T")
 
 
 def access_token() -> str:
@@ -145,12 +150,11 @@ class ToolCallWanted:
 
 @dataclass(frozen=True)
 class Reply:
-    """What the model answered. `content` is its answer only, never its reasoning; `raw` is the whole completion."""
+    """What the model answered. `content` is its answer only, never its reasoning."""
     content: str
     tool_calls: list[ToolCallWanted]
     finish_reason: str
-    usage: dict[str, Any]
-    raw: dict[str, Any]
+    usage: dict[str, int]   # input_tokens and output_tokens
 
 
 def endpoint_from_env() -> Endpoint:
@@ -201,7 +205,7 @@ def _completion(body: str, token: str) -> dict[str, Any]:
     return obj
 
 
-def _ask_once(endpoint: Endpoint, request: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+def _ask_once(endpoint: Endpoint, request: dict[str, Any], timeout_s: float) -> Reply:
     """One POST. A failure is raised outside the `except` blocks: what urllib raised can quote the request's header."""
     late = InferenceDown(f"Request timed out: no answer within {timeout_s:.0f} s")
     failure: InferenceDown | InferenceRefused
@@ -224,11 +228,11 @@ def _ask_once(endpoint: Endpoint, request: dict[str, Any], timeout_s: float) -> 
     except (OSError, http.client.HTTPException) as exc:
         failure = InferenceDown(f"the answer was cut off: {type(exc).__name__}")
     else:
-        return _completion(body, endpoint.token)
+        return _reply(_completion(body, endpoint.token))
     raise failure
 
 
-def _ask(endpoint: Endpoint, request: dict[str, Any], timeout_s: float, sleep: Callable[[float], None]) -> dict[str, Any]:
+def _ask(endpoint: Endpoint, request: dict[str, Any], timeout_s: float, sleep: Callable[[float], None]) -> Reply:
     """`_ask_once`, and again while the endpoint is down: at most one try after each of `RETRY_WAITS_S`, and no new one
     once `GIVE_UP_AFTER_S` is spent. A longer Retry-After is waited out, inside that limit."""
     spent, tries = 0.0, 0
@@ -259,21 +263,24 @@ def _answer(content: str) -> str:
 
 def _reply(completion: dict[str, Any]) -> Reply:
     choice = next(c for c in completion["choices"] if isinstance(c, dict) and c.get("finish_reason"))
-    message = choice.get("message") or {}
-    calls = []
-    for n, call in enumerate(message.get("tool_calls") or [], start=1):
-        function = call.get("function") or {}
-        arguments = function.get("arguments") or ""
-        calls.append(ToolCallWanted(str(call.get("id") or f"call_{n}"), str(function.get("name") or ""),
-                                    arguments if isinstance(arguments, str) else json.dumps(arguments)))
-    return Reply(_answer(message.get("content") or ""), calls, str(choice["finish_reason"]), completion.get("usage") or {},
-                 completion)
+    try:
+        message, usage = choice.get("message") or {}, completion.get("usage") or {}
+        calls = []
+        for n, call in enumerate(message.get("tool_calls") or [], start=1):
+            function = call.get("function") or {}
+            arguments = function.get("arguments") or ""
+            calls.append(ToolCallWanted(str(call.get("id") or f"call_{n}"), str(function.get("name") or ""),
+                                        arguments if isinstance(arguments, str) else json.dumps(arguments)))
+        return Reply(_answer(message.get("content") or ""), calls, str(choice["finish_reason"]),
+                     {"input_tokens": int(usage.get("prompt_tokens") or 0),
+                      "output_tokens": int(usage.get("completion_tokens") or 0)})
+    except (AttributeError, TypeError, ValueError) as exc:   # a list where there should be text, a word for a number, …
+        raise InferenceDown(f"the answer is not a chat completion ({type(exc).__name__})") from None
 
 
 def chat(messages: Sequence[dict[str, Any]], *, tools: Sequence[dict[str, Any]] | None = None,
-         tool_choice: str | dict[str, Any] | None = None, response_format: dict[str, Any] | None = None,
-         model: str | None = None, max_tokens: int = 4096, timeout_s: float = 120.0,
-         sleep: Callable[[float], None] = time.sleep, endpoint: Endpoint | None = None) -> Reply:
+         response_format: dict[str, Any] | None = None, model: str | None = None, max_tokens: int = 4096,
+         timeout_s: float = 120.0, sleep: Callable[[float], None] = time.sleep, endpoint: Endpoint | None = None) -> Reply:
     """One chat completion, from the endpoint that the environment names unless one is given. Raises `InferenceDown`
     when the endpoint has not answered within the retries, `InferenceRefused` when it never will.
 
@@ -281,11 +288,11 @@ def chat(messages: Sequence[dict[str, Any]], *, tools: Sequence[dict[str, Any]] 
     "length". That is no answer: it is asked once more with twice the room, then refused."""
     where = endpoint or endpoint_from_env()
     request: dict[str, Any] = {"model": model or where.model, "messages": list(messages), "stream": False}
-    for name, value in (("tools", tools), ("tool_choice", tool_choice), ("response_format", response_format)):
+    for name, value in (("tools", tools), ("response_format", response_format)):
         if value is not None:
             request[name] = value
     for room in (max_tokens, 2 * max_tokens):
-        reply = _reply(_ask(where, {**request, "max_tokens": room}, timeout_s, sleep))
+        reply = _ask(where, {**request, "max_tokens": room}, timeout_s, sleep)
         if reply.content.strip() or reply.tool_calls or reply.finish_reason != "length":
             return reply
     raise InferenceRefused(f"{request['model']} wrote no answer: it used up {max_tokens} tokens, then {2 * max_tokens}, "
@@ -293,8 +300,9 @@ def chat(messages: Sequence[dict[str, Any]], *, tools: Sequence[dict[str, Any]] 
 
 
 def _whole_object(reply: Reply) -> dict[str, Any] | None:
-    """The last JSON object in an answer, at the outermost level, that holds anything: a model that drafts first or
-    explains itself after has its last word taken. An answer cut off at its token limit may hold only the draft: None."""
+    """The JSON object in an answer, at the outermost level, that holds anything. None when there are two that differ (a
+    draft, a "with a budget I would say …"): neither is taken for the answer, as one may say yes where the other says
+    no. None too for an answer cut off at its token limit: it may hold only the draft."""
     if reply.finish_reason == "length":
         return None
     decoder = json.JSONDecoder(strict=False)   # open models put raw newlines inside strings
@@ -304,6 +312,8 @@ def _whole_object(reply: Reply) -> dict[str, Any] | None:
             value, end = decoder.raw_decode(reply.content, at)
         except (ValueError, RecursionError):
             value, end = None, at + 1
+        if value and found and value != found:
+            return None
         found = value or found
         at = reply.content.find("{", end)
     return found
@@ -325,6 +335,31 @@ def json_reply(messages: Sequence[dict[str, Any]], *, model: str | None = None, 
         return found
     return _whole_object(chat(messages, model=model, max_tokens=max_tokens, timeout_s=timeout_s, sleep=sleep,
                               endpoint=where))
+
+
+async def in_thread(question: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """`chat` or `json_reply`, for a caller on an event loop. When the caller stops waiting (an Esc, the run's time limit)
+    the question is not asked again, and nobody waits for the request that is under way: `asyncio.to_thread` would, as a
+    loop that closes joins its threads."""
+    answer: Future[T] = Future()
+    answer.set_running_or_notify_cancel()   # (a caller that stops waiting leaves the thread a place for its answer)
+    unwanted = threading.Event()
+
+    def pause(seconds: float) -> None:
+        if unwanted.wait(seconds):
+            raise InferenceDown("nobody waits for the answer any more")
+
+    def ask() -> None:
+        try:
+            answer.set_result(question(*args, sleep=pause, **kwargs))
+        except BaseException as exc:  # noqa: BLE001 - the caller's to deal with
+            answer.set_exception(exc)
+
+    threading.Thread(target=ask, name="in_thread", daemon=True).start()
+    try:
+        return await asyncio.wrap_future(answer)
+    finally:
+        unwanted.set()
 
 
 def _main(argv: list[str]) -> int:

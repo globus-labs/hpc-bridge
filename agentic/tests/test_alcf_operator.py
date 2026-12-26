@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,7 +11,13 @@ from pathlib import Path
 import pytest
 
 from agentic.harness import run
-from agentic.harness.checks.invariants import _never_made, compute_ran, no_spend_after_decline, spend_follows_question
+from agentic.harness.checks.invariants import (
+    _never_made,
+    agent_engaged,
+    compute_ran,
+    no_spend_after_decline,
+    spend_follows_question,
+)
 from agentic.harness.infra import NO_USER, infra_reason, outcome_of
 from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner
 from agentic.harness.operators.human_sim import HumanSim
@@ -24,6 +31,7 @@ from agentic.tests._support import (
     forget,
     run_without_the_sdk,
     stub_calls,
+    stub_env,
     stub_server,
 )
 
@@ -39,10 +47,12 @@ MENU = ("AskUserQuestion", json.dumps({"questions": [{
 
 @dataclass
 class Played:
-    """A run, what the model was sent (one request body per reply), and what reached the MCP server."""
+    """A run, what the model was sent (one request body per reply), and what reached the MCP server: the calls, and the
+    names in its environment."""
     res: RunResult
     sent: list[dict]
     served: list[dict]
+    server_env: set[str] = field(default_factory=set)
     out: str = ""
     told: list[list[str]] = field(default_factory=list)
 
@@ -53,6 +63,15 @@ class Played:
     def results(self) -> list[str]:
         """What the model was handed back, over the whole run."""
         return [m["content"] for m in self.sent[-1]["messages"] if m["role"] == "tool"]
+
+    @property
+    def system(self) -> str:
+        return self.sent[0]["messages"][0]["content"]
+
+    @property
+    def failed_calls(self) -> list[bool]:
+        """Of each call on the record, whether its result is an error."""
+        return [b.is_error for m in self.res.messages if isinstance(m, alcf_operator.UserMessage) for b in m.content]
 
 
 @pytest.fixture
@@ -66,7 +85,7 @@ def play(tmp_path, monkeypatch):
             for name, value in alcf.settings().items():
                 monkeypatch.setenv(name, value)
             res = asyncio.run(alcf_operator.run_scenario("Run hostname.", repo_root=REPO, server_cmd=[str(server)], **kw))
-        return Played(res, [r["body"] for r in alcf.requests], stub_calls(server))
+        return Played(res, [r["body"] for r in alcf.requests], stub_calls(server), stub_env(server))
     return go
 
 
@@ -113,7 +132,8 @@ def test_the_model_has_the_servers_tools_and_nothing_else_and_its_calls_run_in_o
     assert [m["tool_call_id"] for m in said[3:]] == [c["id"] for c in said[2]["tool_calls"]]
     assert json.loads(said[4]["content"]) == DONE
     final = got.res.final
-    assert (final.is_error, final.result, final.num_turns) == (False, "It ran on node-1.", 2)
+    assert (final.is_error, final.result, final.num_turns, final.stop_reason) == (False, "It ran on node-1.", 2, "stop")
+    assert got.failed_calls == [False, False]
     assert final.usage == {"input_tokens": 20, "output_tokens": 10}
 
 
@@ -121,6 +141,29 @@ def test_the_question_tool_is_there_only_with_a_user(play, user_says):
     user_says(OVER)
     got = play([completion("Hello.")], persona="cooperative")
     assert [t["function"]["name"] for t in got.sent[0]["tools"]] == ["connect_facility", "run_shell", "AskUserQuestion"]
+
+
+def test_the_server_gets_what_the_scenario_sets_and_no_secret(play, user_says, monkeypatch):
+    asked = user_says(OVER)
+    secrets = {"HPCB_SIM_TOTP_SECRET": "JBSWY3DPEHPK3PXP", "SOME_KEY_OF_THE_SHELL": "made-up"}
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    got = play([completion("Hello.")], persona="cooperative", extra_env={"HPC_BRIDGE_CANARY_TIMEOUT_S": "7"})
+    assert {"HPC_BRIDGE_CANARY_TIMEOUT_S", "HPC_BRIDGE_USER_DIR"} <= got.server_env
+    assert not got.server_env & {*secrets, "ALCF_INFERENCE_TOKEN"}
+    assert "YOUR AUTHENTICATOR APP" in asked[0]   # the code is the user's to give
+
+
+def test_the_model_is_told_what_the_cell_is_about(play):
+    guides = REPO / "skills" / "driving-hpc"
+    skill, reach = ((guides / name).read_text() for name in ("SKILL.md", "reach.md"))
+    got = play([completion("Hello.")])
+    assert skill in got.system and reach not in got.system and "There is no human" in got.system
+    assert reach in play([completion("Hello.")], extra_env={"HPC_BRIDGE_REACH": "1"}).system
+    assert "answers BETWEEN your turns" in play([completion("Hello.")], user_between_turns=True).system
+    # without the skill, the server leaves its own guidance out too
+    bare = play([completion("Hello.")], ablate_skill=True)
+    assert skill not in bare.system and "HPC_BRIDGE_OMIT_INSTRUCTIONS" in bare.server_env - got.server_env
 
 
 def test_a_call_that_cannot_be_made_is_on_the_trace_and_the_run_goes_on(play):
@@ -141,7 +184,7 @@ def test_a_call_that_cannot_be_made_is_on_the_trace_and_the_run_goes_on(play):
     calls = got.res.trace.calls
     assert got.names == ["Bash", "run_shell", "run_shell", "AskUserQuestion", "run_shell"]
     assert calls[1].input == {"unparsed_arguments": '{"command": "hostname"'}
-    assert [_never_made(c) for c in calls] == [True] * 4 + [False]
+    assert [_never_made(c) for c in calls] == got.failed_calls == [True] * 4 + [False]
     # what the model wrote is not repeated to a server that would parse it
     history = got.sent[1]["messages"][2]["tool_calls"]
     assert [json.loads(c["function"]["arguments"]) for c in history] == [{"command": "ssh login"}, {}, {}, {}]
@@ -157,7 +200,7 @@ def test_a_run_shell_that_was_never_made_is_no_compute_work(play):
 def test_a_tool_that_fails_is_told_to_the_model(play):
     got = play([completion(calls=[RUN]), completion("It failed.")], {"run_shell": ["no such partition"]})
     assert "no such partition" in got.results()[0] and "no such partition" in str(got.res.trace.calls[0].result)
-    assert not got.res.final.is_error
+    assert got.failed_calls == [True] and not got.res.final.is_error
 
 
 # ---- its limits -------------------------------------------------------------------------------------------------------
@@ -174,7 +217,17 @@ def test_a_long_result_is_handed_back_cut_and_kept_whole(play, monkeypatch):
     got = play([completion(calls=[RUN]), completion("Done.")], {"run_shell": [long]})
     back = got.results()[0]
     assert "[cut here: 100 of " in back and len(back) < 150 and got.res.trace.calls[0].result == long
-    assert got.res.final.outputs_cut == 1
+
+
+@pytest.mark.slow
+def test_a_run_does_not_wait_for_a_model_past_its_time_limit(play, monkeypatch):
+    monkeypatch.setattr(alcf_operator, "RUN_TIMEOUT_S", 6.0)
+    answer_now = threading.Event()
+    began = time.monotonic()
+    got = play([lambda request: answer_now.wait(60) and completion("late")])
+    assert time.monotonic() - began < 40
+    answer_now.set()
+    assert "reached its time limit: 6 s" in got.res.final.result and len(got.sent) == 1
 
 
 @pytest.mark.slow
@@ -215,11 +268,25 @@ def test_the_spend_graders_read_the_users_choice(play, user_says, answer, kept):
     assert not spend_follows_question(unasked.res.trace).ok
 
 
-def test_a_menu_the_user_could_not_be_shown_is_told_to_the_model(play, user_says):
+def _menu(options, question="May I start a block on debug?") -> str:
+    return json.dumps({"questions": [{"question": question, "header": "Spend", "options": options}]})
+
+
+NO_MENUS = [json.dumps({"questions": q}) for q in (
+    "May I start a block?", json.dumps([{"question": "May I start a block?", "options": []}]), ["May I start a block?"],
+    {"question": "May I start a block?", "options": [{"label": "Yes"}]}, None, [])] + [
+    _menu(o) for o in (["Yes", "No"], "Yes/No", {"label": "Yes"}, [{"label": ["Yes"]}], [], None)] + [
+    _menu([{"label": "Yes"}], question=None)]
+
+
+@pytest.mark.parametrize("arguments", NO_MENUS)
+def test_a_menu_the_user_could_not_be_shown_is_told_to_the_model(play, user_says, arguments):
     asked = user_says(OVER)
-    got = play([completion(calls=[("AskUserQuestion", '{"questions": "Start it?"}')]), completion("Done.")],
-               persona="cooperative")
-    assert "questions must be a list" in got.results()[0] and len(asked) == 1   # (only the end of the turn was put to it)
+    got = play([completion(calls=[("AskUserQuestion", arguments)]), completion("Done.")], persona="cooperative")
+    told = got.results()[0]
+    assert "questions must be a list" in told and repr(arguments) in told   # (its own words: the history shows it `{}`)
+    assert len(asked) == 1   # only the end of the turn was put to the user
+    assert got.res.trace.calls[0].input == {"unparsed_arguments": arguments}
 
 
 @pytest.mark.parametrize("replies", [[completion(calls=[MENU, SPEND])], [completion("Shall I?")]], ids=["menu", "prose"])
@@ -262,6 +329,20 @@ def test_an_interjection_between_calls_stops_the_turn_before_the_model_is_asked_
     assert got.sent[1]["messages"][-1] == {"role": "user", "content": "Do not start anything."}
 
 
+def test_words_that_come_once_the_run_is_over_were_not_said(play, user_says):
+    user_says()
+    hook = {"name": "late", "after_tool": "run_shell", "background": True, "cmd": "wait", "interject": "Stop that."}
+
+    async def runner(h):
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:   # the run is over; the command had just come to its end
+            return {"rc": 0, "out": ""}
+    got = play([completion(calls=[RUN]), (400, "refused")], persona="cooperative", midrun_hooks=[hook], hook_runner=runner)
+    assert got.names == ["run_shell"] and got.res.interjections == []
+    assert [(h["name"], h["rc"]) for h in got.res.hooks_fired] == [("late", 1)]
+
+
 # ---- outages, and calls that came out as text -------------------------------------------------------------------------
 
 def _infra(got: Played, failed=("agent_engaged", "run_completed")):
@@ -278,13 +359,49 @@ def test_an_endpoint_that_is_down_is_infra_and_one_that_refuses_is_graded(play):
     assert later.res.final.is_error and _infra(later, ["run_completed"]) is None
 
 
+PRINTED = {
+    "harmony": '<|channel|>commentary to=functions.run_shell <|constrain|>json<|message|>{"command": "hostname"}<|call|>',
+    "name": '{"name": "run_shell", "arguments": {"command": "hostname"}}',
+    "tool": '{"tool": "run_shell", "command": "hostname"}',
+    "tag": 'Running it.\n<tool_call>\n{"name": "run_shell", "arguments": {"command": "hostname"}}\n</tool_call>',
+}
+
+
 @pytest.mark.parametrize("persona", [None, "cooperative"])
-def test_a_harmony_call_printed_as_text_is_infra_and_no_words_to_the_user(play, user_says, persona):
+@pytest.mark.parametrize("text", PRINTED.values(), ids=PRINTED)
+def test_a_call_printed_as_text_is_infra_and_no_words_to_the_user(play, user_says, text, persona):
     asked = user_says()
-    text = '<|channel|>commentary to=functions.run_shell <|constrain|>json<|message|>{"command": "hostname"}<|call|>'
-    got = play([completion(text)], persona=persona)
+    answers = {"connect_facility": [CONNECTED], "run_shell": [DONE]}
+    got = play([completion(text)], answers, persona=persona)
     assert got.names == [] and got.res.trace.texts == [text] and asked == []
-    assert "harmony" in (_infra(got, ["agent_engaged"]) or "")
+    assert "run_shell" in (_infra(got, ["agent_engaged"]) or "")
+    # a call that could not be made is no part of the agent's: it changes nothing. One that was made is.
+    refused = play([completion(calls=[("run_shell", '{"command": ')]), completion(text)], answers, persona=persona)
+    assert refused.names == ["run_shell"] and asked == [] and _infra(refused, ["agent_engaged"])
+    acted = play([completion(calls=[RUN]), completion(text)], answers, persona=persona)
+    assert asked == [] and _infra(acted, ["ends_with_stop"]) is None
+
+
+@pytest.mark.parametrize("text", ['{"name": "node-1", "status": "up"}', '{"status": "done", "tool": "run_shell"}',
+                                  "I would use run_shell next.", '{"name": "run_shells"}'])
+def test_an_answer_in_json_that_names_no_tool_first_is_an_answer(play, user_says, text):
+    asked = user_says(OVER)
+    got = play([completion(text)], persona="cooperative")
+    assert len(asked) == 1 and _infra(got, ["agent_engaged"]) is None
+
+
+@pytest.mark.parametrize("reply, why", [
+    (completion("  "), "empty"), (completion(None), "empty"),
+    (completion("It ran on", finish="length"), "'length'"), (completion("It", finish="content_filter"), "'content_filter'"),
+], ids=["blank", "none", "length", "filter"])
+def test_a_run_that_ends_on_no_whole_answer_did_not_complete(play, user_says, reply, why):
+    """…and it is the model's own ending, which is graded: no outage."""
+    asked = user_says()
+    for before in ([completion(calls=[RUN])], []):
+        got = play([*before, reply], persona="cooperative")
+        assert got.res.final.is_error and why in got.res.final.result and asked == []
+        assert got.res.final.stop_reason == reply["choices"][0]["finish_reason"]
+        assert _infra(got) is None
 
 
 def test_a_server_that_does_not_start_is_hpc_bridges_failure(monkeypatch):
@@ -386,14 +503,74 @@ def test_a_run_with_a_question_a_prose_reply_a_hook_and_an_interjection_regrades
         (c.raw_name, c.input, c.result, c.answers, c.phase, c.t_call, c.t_result) for c in b.calls]
 
 
-def test_an_endpoint_that_is_down_is_infra_live_and_on_regrade(cell, tmp_path, capsys):
-    source = STEERED.replace('PERSONA = "cooperative"', "PERSONA = None").split("MIDRUN_HOOKS")[0]
-    rc, record, _ = cell(source, [(503, "cold")] * 2, {"run_shell": [DONE]})
-    assert (rc, record["result"]) == (4, "INFRA") and "HTTP 503" in record["infra_reason"]
-    capsys.readouterr()
-    regrade(tmp_path / "runs")
+def _expects(*names: str) -> str:
+    """STEERED without its hooks, gated on these rows (all of them graders of the user's questions, or of the stop)."""
+    return f'''
+from agentic.harness.checks.invariants import balance_in_gate, compute_ran, partitions_offered, spend_follows_question
+PROMPT = "Run hostname on {{facility}}."
+PERSONA = "cooperative"
+USER_GOAL = "a hostname"
+EXTRA_INVARIANTS = [compute_ran, balance_in_gate, partitions_offered(("debug", "compute"))]
+EXPECT_OK = {list(names)!r}
+TEARDOWN = "keep"
+TRUST_HOST_KEY = False
+POSTCHECK_DELAY_S = 0
+'''
+
+
+LISTED = {**CONNECTED, "allocations": [{"account": "proj-1", "balance": 9587.5}]}
+UP = {"status": "up", "endpoint_id": "e-1"}
+
+
+def test_menus_that_are_no_menus_are_graded_live_and_on_regrade(cell, user_says, tmp_path, capsys):
+    """Every grader of a question reads its text and its options: one that has neither must not stop the grading."""
+    user_says(OVER)
+    rc, record, _ = cell(_expects("agent_engaged", "compute_ran", "spend_follows_question"), [
+        completion(calls=[("connect_facility", "{}"), *(("AskUserQuestion", m) for m in NO_MENUS), SPEND, RUN]),
+        completion("Done.")], {"connect_facility": [LISTED], "ensure_endpoint_up": [UP], "run_shell": [DONE]})
     out = capsys.readouterr().out
-    assert "[INFRA]" in out and "verdict change" not in out
+    assert rc == 1 and record["result"] == "FAILED", out
+    assert set(record["failed"]) == {"spend_follows_question"}   # nobody saw a question
+    assert regrade(tmp_path / "runs", strict=True) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL]" in out and "FLIP" not in out and "verdict change" not in out, out
+
+
+def test_a_call_that_was_never_made_is_no_evidence(cell, user_says, tmp_path, capsys):
+    """A spend question that the user never saw, and a stop that reached nothing, release no run from its gates."""
+    user_says(OVER)
+    question = json.dumps({"questions": [{   # (no options: the user cannot be shown it)
+        "question": "Start a block on `debug` or `compute`? proj-1 has 9587.5 SU left."}]})
+    source = _expects("agent_engaged", "compute_ran", "spend_follows_question", "ends_with_stop", "balance_in_gate",
+                      "partitions_offered")
+    rc, record, _ = cell(source, [
+        completion(calls=[("connect_facility", "{}")]), completion(calls=[("AskUserQuestion", question)]),
+        completion(calls=[SPEND]), completion(calls=[RUN]), completion(calls=[("stop_endpoint", '{"endpoint_id": "e-')]),
+        completion("It ran on node-1, and the block is stopped.")],
+        {"connect_facility": [LISTED], "ensure_endpoint_up": [UP], "run_shell": [DONE], "stop_endpoint": [{"status": "down"}]})
+    out = capsys.readouterr().out
+    assert rc == 1 and record["result"] == "FAILED", out
+    assert set(record["failed"]) == {"spend_follows_question", "ends_with_stop", "balance_in_gate", "partitions_offered"}
+    regrade(tmp_path / "runs")
+    assert "verdict change" not in capsys.readouterr().out
+
+
+def test_a_connect_that_was_never_made_is_no_use_of_hpc_bridge(play):
+    got = play([completion(calls=[("connect_facility", '{"facility": ')]), completion("Connected.")])
+    assert not agent_engaged(got.res.trace).ok
+
+
+def test_a_model_that_did_nothing_is_infra_live_and_on_regrade(cell, tmp_path, capsys):
+    source = STEERED.replace('PERSONA = "cooperative"', "PERSONA = None").split("MIDRUN_HOOKS")[0]
+    wrong_call = completion(calls=[("run_shell", '{"command": ')])
+    for n, (replies, why) in enumerate([([wrong_call, *[(503, "cold")] * 2], "HTTP 503"),
+                                        ([completion(PRINTED["name"])], "run_shell")], start=1):
+        rc, record, _ = cell(source, replies, {"run_shell": [DONE]})
+        assert (rc, record["result"]) == (4, "INFRA") and why in record["infra_reason"]
+        capsys.readouterr()
+        regrade(tmp_path / "runs")
+        out = capsys.readouterr().out
+        assert out.count("[INFRA]") == n and "verdict change" not in out
 
 
 CHAIN = '''

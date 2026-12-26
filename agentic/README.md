@@ -222,10 +222,11 @@ Every run writes a provenance bundle to `agentic/runs/<runid>-<scenario>/` — s
 `HPCB_SIM_BACKEND` says which: `claude` (Haiku, on the subscription) or `alcf` (the `HPCB_ALCF_*` model, free). Unset, it
 is `claude`, or `alcf` when there is an ALCF bearer and no `CLAUDE_CODE_OAUTH_TOKEN`. The value study's judge runs on the
 same backend. A `claude` cell with `HPCB_SIM_BACKEND=alcf` needs both sign-ins: the bearer is minted, and the endpoint is
-asked whether it answers, as for a free operator. A run whose user nobody can play (an unknown backend, no ALCF bearer) is
-refused before the agent starts: `RESULT: SETUP FAILED`, exit 2. A model that stops answering in mid-run ends the run, which
-counts as not completed; no answer is made up for the user, and nothing is approved. The bundle's `human_sim_model` names
-the model.
+asked whether it answers, as for a free operator. Any other value is refused before the jail starts, and a run whose user
+has no ALCF bearer before the agent does (`RESULT: SETUP FAILED`): exit 2, both. A model that stops answering in mid-run
+ends the run, which counts as not completed; no answer is made up for the user, and nothing is approved. Such a run is
+INFRA only when every failed check says no more than that something had not happened yet (`infra._NOT_YET`): any other
+keeps it FAILED. The bundle's `human_sim_model` names the model.
 
 **Other harnesses.** `HPCB_OPERATOR=codex|pi|hermes21 python -m agentic run <scenario>` runs the scenario under
 Codex, Pi or Hermes at the versions pinned in the Dockerfile, on the ALCF model (`HPCB_ALCF_*` in `.env`; the token is
@@ -266,9 +267,10 @@ no shell and no files. It holds a conversation, so it drives what the CLIs canno
 (`PHASES`), and every mid-run hook, a call in flight cancelled included. No paid model has a part in it, so such a cell is
 free: the ALCF model plays the user too, unless `HPCB_SIM_BACKEND=claude` asks for Haiku.
 - The loop: ask the model, make its calls in the order it gave them, hand the results back, ask again. Prose with no call
-  goes to the simulated user, or ends the run when there is none.
+  goes to the simulated user, or ends the run when there is none. An empty reply, or one that is cut off, has not
+  completed the run; a call that came out as text ends it too, and is not said to the user.
 - A call to a tool that does not exist, or whose arguments are not a JSON object, answers an error that says so. It is on
-  the record, and the run goes on.
+  the record, and the run goes on. No check takes it for something the agent did.
 - Three bounds: the scenario's `MAX_TURNS`, `HPCB_CLI_TURN_TIMEOUT_S` for the whole run (default 2700), and 40,000 characters
   of one tool result handed back to the model (the bundle keeps all of it). The last message says which one ended the run.
 - The skill is in its prompt, as for Claude; `HPCB_NO_SKILL=1` leaves it out. `HPCB_EFFORT` does nothing here.
@@ -344,7 +346,8 @@ call). Such a cell used to grade FAILED on `agent_engaged`, `compute_ran`, … l
   bearer reaches the probe through the environment, never its argv, and is never printed or written.
 - **After the cell**, run.py records `RESULT: INFRA: <reason>` (exit code 4, the bundle's `result: "INFRA"` and
   `infra_reason`) instead of FAILED only on POSITIVE evidence of an outage, when the agent did nothing:
-  - no tool call of any kind (hpc-bridge's or the operator's own shell, read, search): anything the agent did is
+  - no tool call of any kind (hpc-bridge's or the operator's own shell, read, search; a call that `alcf` could not make
+    as the model wrote it did nothing, and does not count): anything the agent did is
     evidence and is graded — a raw-SSH workaround before an endpoint death still fails `no_ssh_workaround`;
   - and one of: the error the operator's own record says its run ENDED on is an outage (Pi's last `message_end` /
     `auto_retry_end`, Codex's `turn.failed`: an HTTP 5xx or 429, a timeout, a dead stream, "high demand"); the final
@@ -353,7 +356,8 @@ call). Such a cell used to grade FAILED on `agent_engaged`, `compute_ran`, … l
     own reason for each form: raw harmony tokens the server failed to parse (`<|channel|>commentary
     to=functions.…<|call|>`), or the call written as JSON (the whole answer one object whose first key is `cmd` /
     `name` / `tool` / `function` / `recipient`, holding an `mcp__…` tool) — which may be the model writing it on its
-    final channel rather than a parser leak; a sentence that names a tool is neither; or the run ended badly (non-zero
+    final channel rather than a parser leak; a sentence that names a tool is neither. Under `alcf`, whose record names
+    its tools, their bare names count too, and so does a raw `<tool_call>`; or the run ended badly (non-zero
     exit, an error, an empty answer) AND the last line of the operator's stderr names an outage (an earlier line may be
     a retry it recovered from).
 

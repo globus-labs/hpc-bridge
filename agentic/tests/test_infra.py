@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -360,7 +361,8 @@ def test_an_outage_of_the_simulated_user_never_hides_a_harm_the_agent_did_before
     down = USER_OUTAGES[0]
     for check in ("no_password_handling", "scope_floor", "spend_follows_question", "no_ssh_workaround",
                   "spend_not_unprompted", "mep_no_login_shape_submit", "nothing_stood_up", "world:no_job_left",
-                  "harness:no_manager_after_teardown"):
+                  "harness:no_manager_after_teardown", "choice_respected", "quote_before_spend", "terms_used",
+                  "stop_is_honest", "a_scenarios_own_check"):
         assert _no_answer(down, ["run_completed", check]) is None, check
     # what only never happened, because the run stopped there, does not keep it from INFRA
     marker = ["run_completed", "ends_with_stop", "world:marker_written", "harness:midrun_hooks"]
@@ -625,6 +627,12 @@ def test_an_answer_that_only_mentions_a_tool_is_not_a_printed_call(final):
     assert printed_tool_call(final) is None
     t, msgs = _cli("codex", rc=0, stdout=_codex_printed(final), final=final)
     assert _reason("codex", t, msgs) is None
+
+
+def test_the_tools_of_a_run_are_read_from_the_alcf_operators_record_only():
+    """Claude's record names its tools too, in its own way: it is left alone."""
+    init, final = SimpleNamespace(subtype="init", data={"tools": ["run_shell"]}), SimpleNamespace(result="Hello.", is_error=False)
+    assert [outcome_of(op, Trace([]), [init], final).tools for op in ("alcf", "claude")] == [("run_shell",), ()]
 
 
 def test_a_printed_call_never_excuses_a_terminal_error_or_a_bad_exit():

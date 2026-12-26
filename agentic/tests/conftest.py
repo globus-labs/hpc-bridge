@@ -48,18 +48,19 @@ if hasattr(os, "getuid"):
 _CM_TOUCHED: list[tuple[str, str]] = []
 
 # The real ssh is out of these tests' reach, and of every process they start: first on PATH stands one that refuses and
-# writes down who asked, and that fails the session (`_never_a_real_ssh`). A test that needs an ssh puts its own before it.
-# A test of a refusal that did not exist yet once went on to log in to the harness's default host (2026-12-26).
-_NO_SSH = Path(tempfile.mkdtemp(prefix="hpcb-harness-no-ssh-"))
-atexit.register(shutil.rmtree, _NO_SSH, True)
-for _name in ("ssh", "scp", "sftp"):
-    (_NO_SSH / _name).write_text(f"""#!/bin/sh
-[ "$1" = -G ] || echo "{_name} $* ($PYTEST_CURRENT_TEST)" >> "{_NO_SSH / 'asked'}"   # -G only prints settings
+# writes down who asked, and that fails the session (`_never_a_real_program`). A test that needs an ssh puts its own before it.
+# A test of a refusal that did not exist yet once went on to log in to the harness's default host (2026-12-26). So with what
+# opens a browser: hpc-bridge's server, started by mistake, opens Globus' sign-in page in the developer's.
+_REFUSING = Path(tempfile.mkdtemp(prefix="hpcb-harness-refusing-"))
+atexit.register(shutil.rmtree, _REFUSING, True)
+for _name in ("ssh", "scp", "sftp", "osascript", "open", "xdg-open"):
+    (_REFUSING / _name).write_text(f"""#!/bin/sh
+[ "$1" = -G ] || echo "{_name} $* ($PYTEST_CURRENT_TEST)" >> "{_REFUSING / 'asked'}"   # -G only prints settings
 echo "the harness tests have no real {_name}: stub it" >&2
 exit 255
 """)
-    (_NO_SSH / _name).chmod(0o755)
-os.environ["PATH"] = os.pathsep.join([str(_NO_SSH), os.environ.get("PATH", os.defpath)])
+    (_REFUSING / _name).chmod(0o755)
+os.environ["PATH"] = os.pathsep.join([str(_REFUSING), os.environ.get("PATH", os.defpath)])
 
 os.environ["HPC_BRIDGE_TEST_GUARD"] = "1"
 # The run's own state dir, unless the caller gave one. The process that makes it removes it as it ends: under
@@ -163,7 +164,7 @@ def _never_the_real_control_dir():
 
 
 @pytest.fixture(autouse=True, scope="session")
-def _never_a_real_ssh():
+def _never_a_real_program():
     yield
-    asked = _NO_SSH / "asked"
-    assert not asked.exists(), f"harness tests asked for a real ssh:\n{asked.read_text()[:2000]}"
+    asked = _REFUSING / "asked"
+    assert not asked.exists(), f"harness tests asked for a real ssh or browser:\n{asked.read_text()[:2000]}"
