@@ -17,6 +17,9 @@ import os
 import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+from typing import Any
+
+from agentic.harness.checks import own_jobs
 
 RUN_FILE = "HPCB_FACILITY_RUN"   # the environment variable that names the run's file
 REPO = Path(__file__).resolve().parents[3]
@@ -109,13 +112,45 @@ def server_env(run: FacilityRun) -> dict[str, str]:
     return env
 
 
+def approvals(run: FacilityRun) -> set[str]:
+    """The spends the guard let through, less those hpc-bridge then said it did not start. Raises when the guard's log
+    cannot be read."""
+    if not run.guard_log.exists():   # no server was started
+        return set()
+    open_: set[str] = set()
+    for line in run.guard_log.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry["event"] == "approved":
+            open_.add(entry["booking"])
+        elif entry["event"] == "released":
+            open_.discard(entry["booking"])
+    return open_
+
+
+def recorded_jobs(run: FacilityRun) -> tuple[list[dict[str, Any]], str]:
+    """(the jobs on hpc-bridge's own record of this run, ""), or ([], why it cannot say): the record cannot be read, or
+    there is none though a spend was approved."""
+    if own_jobs.ledger_path().exists():
+        tables, why = own_jobs.tables()
+        return tables.get("job", []), why
+    try:
+        spent = approvals(run)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [], f"hpc-bridge kept no record of its jobs, and the spend guard's log could not be read ({type(exc).__name__})"
+    return [], f"hpc-bridge kept no record of its jobs, though {len(spent)} spend(s) were approved" if spent else ""
+
+
 def ssh_argv(run: FacilityRun, remote: str, *, node: str | None = None) -> list[str]:
     """One command on the login node, over the sign-in that is already open: ControlMaster=no never opens or replaces
     the shared connection, BatchMode=yes never asks for a password, and a host key that is not known is refused. `node`:
-    the login node that holds the run's endpoint, as hpc-bridge reaches it (the same alias, another HostName)."""
+    the login node that holds the run's endpoint, reached as hpc-bridge reaches it: the same alias with another
+    HostName, its host key checked under the name the maintainer trusted."""
     if run.ssh_host is None:
         raise ValueError("a facility route has no ssh")
-    pinned = ["-o", f"HostName={node}"] if node else []
+    pinned: list[str] = []
+    if node:
+        from hpc_bridge.facility.remote import _ssh_route
+        pinned = ["-o", f"HostName={node}", "-o", f"HostKeyAlias={_ssh_route(run.ssh_host).known_hosts_name}"]
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR",
             "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=no", "-o", f"ControlPath={run.control_dir}/%C",
             *pinned, "--", run.ssh_host, remote]

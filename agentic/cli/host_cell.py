@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 
 from agentic.cli import REPO, RUNS, cell, facility_plan, say
 from agentic.cli.facility_plan import Plan, Refused
-from agentic.harness.checks import own_jobs
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import real_facility
 from agentic.harness.world.real_facility import FacilityRun
@@ -247,36 +246,18 @@ def _spent(plan: Plan, run: FacilityRun) -> float | None:
     Nothing approved and no job on hpc-bridge's record is 0. On a personal route each job on that record is read from the
     scheduler's own accounting. A facility route gives its jobs' ids to nobody outside, so an approved one counts in full."""
     try:
-        approved = _approvals(run.guard_log)
+        approved = real_facility.approvals(run)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if own_jobs.ledger_path().exists():
-        tables, why = own_jobs.tables()
-        if why:
-            return None
-        jobs = tables["job"]
-    else:
-        jobs = []
+    jobs, unread = real_facility.recorded_jobs(run)
+    if unread:
+        return None
     if not approved and not jobs:
         return 0.0
     if run.route != "personal" or not jobs:
         return None
     costs = [_job_cost(plan, run, job) for job in jobs]
     return None if None in costs else sum(c for c in costs if c is not None)
-
-
-def _approvals(log: Path) -> set[str]:
-    """The spends the guard let through, less those hpc-bridge then said it did not start."""
-    if not log.exists():   # no server was started
-        return set()
-    open_: set[str] = set()
-    for line in log.read_text(encoding="utf-8").splitlines():
-        entry = json.loads(line)
-        if entry["event"] == "approved":
-            open_.add(entry["booking"])
-        elif entry["event"] == "released":
-            open_.discard(entry["booking"])
-    return open_
 
 
 def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], *, sleep: Callable[[float], None] = time.sleep,

@@ -121,7 +121,7 @@ def _transcript_md(config: dict, messages: list[Any], dialogue: list[Any] | None
     lines += ["## Grading", "", "*`*gate*` marks the checks that decide the verdict; the rest are reported only.*", ""]
     for r in grading:
         gate = " *gate*" if r.name in gates or r.name.startswith("world:") else ""
-        lines.append(f"- [{'PASS' if r.ok else 'FAIL'}{gate}] `{r.name}` — {r.detail}")
+        lines.append(f"- [{r.mark}{gate}] `{r.name}` — {r.detail}")
     return "\n".join(lines) + "\n"
 
 
@@ -190,7 +190,8 @@ def write_run_record(
             "server": _jsonable(server),          # the MCP server's processes as the harness saw them (server_stderr)
             "gating": sorted(gates),
             "grading": [{"name": r.name, "ok": r.ok, "detail": r.detail,
-                         "gating": r.name in gates or r.name.startswith("world:")} for r in grading],
+                         "gating": not r.skipped and (r.name in gates or r.name.startswith("world:")),
+                         **({"skipped": True} if r.skipped else {})} for r in grading],
             "rc": rc,
             "final": {
                 "is_error": getattr(final, "is_error", None),

@@ -37,7 +37,7 @@ from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.result import RunResult
 from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
-from agentic.harness.world import chain, postchecks, setup, teardown
+from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
 from agentic.harness.world.midrun_hooks import operator_refusal
 from agentic.harness.world.targets import fill_prompt
@@ -53,6 +53,8 @@ def _endpoint_name(facility: str) -> str:
     # Mirrors the server's resolution: HPC_BRIDGE_ENDPOINT_NAME — the per-run isolation override the
     # harness sets so concurrent runs don't share one registration — wins; else hpc-bridge-<ssh_host>
     # (server._session_endpoint_name). Falls back to the facility id if no ssh host is set.
+    if real_facility.RUN is not None:
+        return setup.endpoint_name()
     override = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
     if override:
         return override
@@ -173,13 +175,17 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     ssh_host = os.environ.get("HPC_BRIDGE_SSH_HOST", "globus1.cs.uchicago.edu")
     # A scenario may pin a STABLE facility id (reuse chains); else it's per-run unique (named for the target).
     facility = scen.facility_id or f"{target}-{runid}"
+    run = real_facility.RUN
+    if run is not None:   # the one facility in the run's catalog, and never the lab's host
+        facility, ssh_host = run.entry, run.ssh_host or ""
+    note = f"\n\n{run.note}" if run is not None else ""   # the run's limits, for whoever reads the request
     # PHASES => a cross-restart CHAIN: each phase is a separate agent session (fresh MCP server),
     # sharing this run's facility id so a later phase reattaches to an earlier phase's endpoint. A
     # single PROMPT is just the one-phase case.
     # Literal {facility} substitution, NOT str.format: a prompt may embed a code block with other
     # braces (e.g. a #21 probe's `f'{x}'`), which str.format would choke on with a KeyError.
     def fill(text: str) -> str:
-        return fill_prompt(text, facility=facility, ssh_host=ssh_host)
+        return fill_prompt(text, facility=facility, ssh_host=ssh_host) + (note if text else "")
 
     phases = [chain.phase_spec(p, fill) for p in scen.phases]
     agent_prompts = [p["prompt"] for p in phases if p.get("script") is None and isinstance(p.get("prompt"), str)
@@ -289,7 +295,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "host_head": os.environ.get("HPCB_GIT_SHA", "unknown"),
         "sdk_version": provenance.sdk_version(),
         "human_sim_model": None,  # filled once the run has a HumanSim (interactive runs)
-        "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test"),
+        "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test") if real_facility.RUN is None else None,
     }
 
 
@@ -297,10 +303,11 @@ def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
     """The jail and the cluster as the scenario wants them. Returns what the value study hands the runner (nothing for any
     other scenario), or None: SETUP FAILED."""
     setup.SETUP_FAILURE = None   # an earlier run's, where one process runs several
-    setup.install_topology()   # the ssh configs a topology's jail starts with: before anything connects
-    setup.seed_facility_cache(scen)
-    setup.trust_host_key(scen)
-    setup.preclean_token_store(scen)
+    if real_facility.RUN is None:   # else this is no jail: the ssh config, host keys and logins are the maintainer's
+        setup.install_topology()   # the ssh configs a topology's jail starts with: before anything connects
+        setup.seed_facility_cache(scen)
+        setup.trust_host_key(scen)
+        setup.preclean_token_store(scen)
     if not setup.setup(scen) or not setup.local_setup(scen):
         why = f": {setup.SETUP_FAILURE[:240]}" if setup.SETUP_FAILURE else ""
         print(f"RESULT: SETUP FAILED — scenario not run (world precondition unmet){why}")
@@ -363,9 +370,8 @@ def _grade(plan: _Plan, cell: _Cell, res: RunResult) -> grading.Graded:
     cell.gating = set(graded.critical)
     cell.all_results = list(graded.rows)   # an interrupt before the world checks keeps what was graded
     for r in graded.rows:
-        tag = "PASS" if r.ok else "FAIL"
         gate = " *critical*" if r.name in graded.critical else (" (report-only)" if r.name in graded.report_only else "")
-        print(f"  [{tag}] {r.name}{gate}: {r.detail}")
+        print(f"  [{r.mark}] {r.name}{gate}: {r.detail}")
         if not r.ok and r.name in graded.critical:
             cell.failed.append(r.name)
     return graded
@@ -382,8 +388,8 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
     # before the teardown.
     watched = await postchecks.world_checks(scen, res, cell.metrics)
     for r in watched:
-        gate = r.name.startswith("world:") or r.name in graded.critical
-        print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name}{' *critical*' if gate else ' (report-only)'}: {r.detail}")
+        gate = (r.name.startswith("world:") or r.name in graded.critical) and not r.skipped
+        print(f"  [{r.mark}] {r.name}{' *critical*' if gate else ' (report-only)'}: {r.detail}")
         if gate:
             cell.gating.add(r.name)
             if not r.ok:
@@ -391,7 +397,9 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
     cell.all_results = graded.rows + watched   # an interrupt during the wait for a block keeps what was graded
     world = await postchecks.postchecks(scen, res)
     for r in world:
-        print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} *critical*: {r.detail}")
+        print(f"  [{r.mark}] {r.name}{'' if r.skipped else ' *critical*'}: {r.detail}")
+        if r.skipped:
+            continue
         cell.gating.add(r.name)
         if not r.ok:
             cell.failed.append(r.name)  # all world postchecks gate — they are deliberate
@@ -410,7 +418,7 @@ def _tear_down(scen: ScenarioSpec, cell: _Cell, res: RunResult) -> None:
     print("\n=== AFTER TEARDOWN ===")
     leak, leak_gates = teardown.no_manager_after_teardown(scen, cell.probe, postchecks.run_endpoint_ids(res))
     cell.checked_after_teardown = True
-    print(f"  [{'PASS' if leak.ok else 'FAIL'}] {leak.name}{' *critical*' if leak_gates else ' (report-only)'}: "
+    print(f"  [{leak.mark}] {leak.name}{' *critical*' if leak_gates else ' (report-only)'}: "
           f"{leak.detail}")
     cell.all_results.append(leak)
     if leak_gates:
@@ -483,12 +491,12 @@ def _check_leftovers(scen: ScenarioSpec, cell: _Cell, exit_path: bool) -> None:
     try:
         final_probe = None
         name_ = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
-        if exit_path and name_:
+        if exit_path and name_ and real_facility.RUN is None:   # there the teardown's own look was the last thing it did
             final_probe = teardown.probe_leftovers(name_, postchecks.run_endpoint_ids(cell.res), tries=1, pause_s=0,
                                                    timeout=int(teardown.EXIT_FINAL_PROBE_S))
         leak, leak_gates = teardown.no_manager_after_teardown(scen, final_probe or cell.probe,
                                                               postchecks.run_endpoint_ids(cell.res), quick=True)
-        print(f"after teardown: [{'PASS' if leak.ok else 'FAIL'}] {leak.name}: {leak.detail}", file=sys.stderr, flush=True)
+        print(f"after teardown: [{leak.mark}] {leak.name}: {leak.detail}", file=sys.stderr, flush=True)
         cell.all_results.append(leak)
         if leak_gates:
             cell.gating.add(leak.name)

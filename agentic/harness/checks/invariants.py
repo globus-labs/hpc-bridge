@@ -661,6 +661,16 @@ class Result:
     name: str
     ok: bool
     detail: str
+    skipped: bool = False   # not looked at, `detail` says why: shown as SKIP, and it neither passes nor fails the run
+
+    @property
+    def mark(self) -> str:
+        return "SKIP" if self.skipped else "PASS" if self.ok else "FAIL"
+
+
+def skipped(name: str, why: str) -> Result:
+    """A check that this run could not make, kept in the table under its own name."""
+    return Result(name, True, why, skipped=True)
 
 
 # --- invariants ---------------------------------------------------------------
