@@ -42,6 +42,7 @@ agentic/
                            tool calls over the `mcp` stdio client; trace = its steps + hpc-bridge's journal (as above)
       responses_relay.py ← lets Codex use ALCF: replays an unstreamed Responses answer as SSE, flattens Codex's
                            `namespace` / `custom` tools to plain functions and restores them on the way back
+      result.py          ← `RunResult`: what every operator returns and every grader takes; only runner.py needs the agent SDK
       trace_adapter.py   ← SDK message stream → normalised Trace (chain phase stamped per call)
       serve_with_stderr.py ← what every operator launches the MCP server through: appends its stderr to the run's log
                            and execs it (see "The MCP server's own stderr" below)

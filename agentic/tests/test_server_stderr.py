@@ -442,7 +442,7 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     """run.py's `_run` with the world stubbed (no ssh, no teardown) and an operator that is a stub MCP client running
     the stub server through the same `wrap` every operator uses; it returns `trace` / `messages` as its record, and
     calls `during()` once it is running, before the client starts. Returns (rc, the bundle dir)."""
-    from agentic.harness.operators.runner import RunResult
+    from agentic.harness.operators.result import RunResult
 
     scen_dir = tmp_path / "scenarios"
     scen_dir.mkdir()
@@ -469,7 +469,7 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
 
     monkeypatch.setattr(asyncio, "sleep", quick_sleep)
     add_scenarios(monkeypatch, scen_dir)
-    monkeypatch.setattr(run, "run_scenario", operator)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", operator)
     monkeypatch.setattr(setup, "ssh_run", lambda *a, **k: (0, ""))
     monkeypatch.setattr(teardown, "stop_operator", lambda *a, **k: [])
     monkeypatch.setattr(teardown, "teardown", lambda *a, **k: ("", None))

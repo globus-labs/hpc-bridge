@@ -27,7 +27,7 @@ from agentic.harness.operators.human_sim import (
     MAX_SCRIPTED_CODE_ANSWERS,
     PUSHED_PASSWORD,
 )
-from agentic.harness.operators.runner import RunResult
+from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks, setup, teardown
 from agentic.tests._support import add_scenarios, forget
@@ -1088,7 +1088,7 @@ def test_a_leaked_manager_after_teardown_fails_a_delete_cell_end_to_end(runner, 
             return 0, "88 Globus Compute Endpoint *(u, hpc-bridge-fake-9-9-9) [idle]\n"
         return 0, ""
 
-    monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", fake_run_scenario)
     monkeypatch.setattr(setup, "ssh_run", fake_ssh)
     monkeypatch.setattr(teardown, "teardown", lambda scen, res=None: (teardowns.append(1), ("", None))[1])
     monkeypatch.setattr(teardown, "_deregister_endpoints", lambda eids, client_factory=None, **kw: "none")
@@ -1156,7 +1156,7 @@ def test_the_first_result_time_reaches_the_bundle_and_the_result_line(runner, mo
         return RunResult(trace=Trace([connect, run_]), messages=[],
                          final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})())
 
-    monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", fake_run_scenario)
     monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     rc = asyncio.run(run._run("scen_timed", "m", None, None, False))
@@ -1196,7 +1196,7 @@ def test_the_graded_trace_carries_what_the_user_said_and_the_scenarios_user_secr
                                                     answers={"reply": f"use my password {said}"}, at=(1, 0))],
                          final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})())
 
-    monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", fake_run_scenario)
     monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     assert asyncio.run(run._run("scen_said", "m", None, None, False)) == 0
@@ -1590,7 +1590,7 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
         torn_down.write_text("")   # a server still running from here on re-provisions at once
         return "", ([], [])
 
-    monkeypatch.setattr(run, "run_scenario", interrupted_operator)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", interrupted_operator)
     monkeypatch.setattr(teardown, "teardown", cluster_teardown)
     recorded = {}
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))

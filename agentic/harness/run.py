@@ -34,7 +34,7 @@ from agentic.harness.checks.invariants import Result, first_result_seconds
 from agentic.harness.infra import INFRA_RC, absences, agent_part, infra_reason, outcome_of
 from agentic.harness.operators import server_stderr
 from agentic.harness.operators.proctree import become_subreaper
-from agentic.harness.operators.runner import RunResult, run_scenario
+from agentic.harness.operators.result import RunResult
 from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 from agentic.harness.world import chain, postchecks, setup, teardown
@@ -221,8 +221,8 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
 
         run_agent = functools.partial(_cli_run, harness=operator)
         model = os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b")
-    else:
-        run_agent = run_scenario
+    else:   # the one operator that needs the agent SDK
+        from agentic.harness.operators.runner import run_scenario as run_agent
     return _Plan(scen=scen, operator=operator, run_agent=run_agent, model=model, effort=effort, persona=persona,
                  no_skill=no_skill, runid=runid, target=target, ssh_host=ssh_host, facility=facility, phases=phases,
                  prompt=prompt, user_goal=user_goal)
