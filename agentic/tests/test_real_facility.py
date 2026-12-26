@@ -8,12 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import os
+import pty
 import re
+import select
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
+import termios
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -22,17 +28,19 @@ from typing import Any
 
 import pytest
 
-from agentic.cli import cell
+from agentic.cli import cell, host_cell
 from agentic.harness import grading
 from agentic.harness import run as run_py
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, skipped
 from agentic.harness.grading import Graded
-from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, runner, script_runner
+from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, proctree, script_runner
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, facility_teardown, postchecks, prev_release, real_facility, setup, teardown
 from agentic.harness.world.spend_guard import Limits
-from agentic.tests._support import completion, fake_alcf, stub_calls, stub_server
+from agentic.tests._support import add_scenarios, completion, fake_alcf, stub_calls, stub_server
+from live import manifest
+from live import run as live
 
 NAME = "hpc-bridge-eval-crux-r1"
 MINE, THEIRS = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
@@ -45,6 +53,8 @@ argv = sys.argv[1:]
 print(json.dumps(argv), file=open({calls!r}, "a"))
 if argv[0] == "-G":
     print("user someone\\nhostname login.example.org\\nport 22")
+    sys.exit()
+if "-O" in argv:                       # the sign-in is open
     sys.exit()
 node = next((a.split("=", 1)[1] for a in argv if a.startswith("HostName=")), "login1.example.org")
 sys.exit(subprocess.run(["/bin/bash", "-c", argv[-1]], stdin=subprocess.DEVNULL,
@@ -61,8 +71,10 @@ _ON_THE_NODE = {
     "scancel": 'echo "scancel $*" >> "$HOME/did"; [ -e "$HOME/stuck" ] || { grep -v "^$1 " "$HOME/queue" > "$HOME/q2"; '
                'mv "$HOME/q2" "$HOME/queue"; }',
     "qdel": 'echo "qdel $*" >> "$HOME/did"; grep -v "^${1%%.*}[. ]" "$HOME/queue" > "$HOME/q2"; mv "$HOME/q2" "$HOME/queue"',
-    # `qstat -w` cuts a name to 15 columns; `qstat -f` prints it whole
-    "qstat": """if [ "$1" = -f ]; then
+    # `qstat -w` cuts a name to 15 columns; `qstat -f` prints it whole; `qstat -x` has the jobs that ended, too
+    "qstat": """if [ "$1" = -x ]; then
+  cat "$HOME/ended-${@: -1}"
+elif [ "$1" = -f ]; then
   while read -r id st name; do printf 'Job Id: %s\\n    Job_Name = %s\\n    Job_Owner = someone@login1\\n    job_state = %s\\n' "$id" "$name" "$st"; done < "$HOME/queue"
 else
   while read -r id st name; do echo "$id someone debug $(echo "$name" | cut -c1-14)* 123 1 64 -- 00:10 $st 00:01"; done < "$HOME/queue"
@@ -286,6 +298,8 @@ def test_no_operator_starts_the_server_without_the_guard(site, monkeypatch, oper
 
     async def drive(other: list[str] | None) -> None:
         if operator == "claude":                                    # it takes no other server
+            from agentic.harness.operators import runner        # here: it needs the agent SDK, or conftest's stand-in for it
+
             server = runner._mcp_servers(real_facility.REPO)["endpoint"]
             session([server["command"], *server["args"]])
         if operator == "alcf":
@@ -672,3 +686,122 @@ def test_on_a_facility_route_the_teardown_uses_no_ssh_and_says_what_may_bill(sit
 
 def test_a_skipped_row_is_marked_so(site):
     assert (skipped("a", "why").mark, Result("a", True, "").mark, Result("a", False, "").mark) == ("SKIP", "PASS", "FAIL")
+
+
+# ---- the whole run, interrupted while nobody reads its output ----------------------------------------------------------
+# The real host_cell.py starts the real run.py, whose operator starts the real spend guard. The server behind it, ssh, the
+# Globus sign-in and the deregistration are stand-ins in each of these processes, and none of them has a network.
+
+def _command(function: Callable[[], None]) -> list[str]:
+    return [sys.executable, "-c", f"from agentic.tests.test_real_facility import {function.__name__} as go; go()"]
+
+
+def _stand_ins() -> Path:
+    """In a process that a test started: what `site` does in the test's own."""
+    def no_network(_socket: socket.socket, address: Any) -> None:
+        raise OSError(f"these tests have no network, not to {address} either")
+
+    def deregister(eids: list[str], runner: Any = None, **options: Any) -> str:
+        with (root / "deregistered").open("a") as f:
+            f.write(" ".join([options["name"], *eids]) + "\n")
+        return "deleted"
+
+    root = Path(os.environ["MADE_UP"])
+    socket.socket.connect = no_network
+    teardown._deregister_in_project_env = deregister
+    facility_teardown.ENDING_POLL_S = 0.01
+    cli_runner._UV = str(root / "bin" / "uv")
+    real_facility.SERVER = [sys.executable, str(root / "stub" / "hpc-bridge-stub")]
+    add_scenarios(pytest.MonkeyPatch(), root / "scenarios")
+    return root
+
+
+def _run_py() -> None:
+    _stand_ins()
+    run_py.main()
+
+
+def _host_cell() -> None:
+    root = _stand_ins()
+    if sys.stdin.isatty():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)   # as a shell in a terminal window has it
+    live.globus_state = lambda **_: {"login": ("works", None), "consent": ("works", None)}
+    host_cell.ENV_FILE, host_cell.RUNS, manifest.LOCAL = root / "no.env", root / "bundles", root / "no-settings.yaml"
+    run_jail = cell.Stopper.run_jail
+
+    def run_jail_with_stand_ins(self: cell.Stopper, argv: list[str], **options: Any) -> int:
+        assert argv[:3] == [sys.executable, "-m", "agentic.harness.run"]
+        return run_jail(self, [*_command(_run_py), *argv[3:]], **options)
+
+    cell.Stopper.run_jail = run_jail_with_stand_ins
+    sys.exit(cell.main(["--target", "facility:crux:personal", "two_jobs"]))
+
+
+async def _two_jobs(ops: Any) -> None:
+    """The scenario: a block goes through the guard, two jobs and an endpoint are on hpc-bridge's record, and it waits."""
+    await ops.call("connect_facility", facility="crux-personal")
+    await ops.call("ensure_endpoint_up", facility="crux-personal", shape="compute", account="MyProject", partition="debug",
+                   nodes=1, walltime="00:05:00", confirm_spend=True)
+    site = Site(Path(os.environ["MADE_UP"]), pytest.MonkeyPatch())
+    site.folder = Path(real_facility.RUN.folder)
+    jobs = {"job-0123456789a1": "4242", "job-0123456789a2": "4243"}
+    site.record(*((row, native, "running", "pool_block") for row, native in jobs.items()))
+    site.queued(*(f"{native} R hpcb-{row}" for row, native in jobs.items()), f"777 R hpcb-{THEIR_ROW}", "778 R my-simulation")
+    site.endpoint()
+    (site.root / "started").write_text(str(os.getpid()))
+    await asyncio.sleep(120)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("ends", "rc"), [
+    ("Ctrl-C, which ends the `| tee log` too", 130), ("the terminal window is closed", 130),
+    ("a hangup of run.py alone", 130), ("run.py is killed", 128 + 9)])
+def test_a_run_whose_output_nobody_reads_is_torn_down_all_the_same(site, tmp_path, ends, rc):
+    """Each print then fails, and a teardown that stopped at its first one left the endpoint and the second job."""
+    for folder in ("scenarios", "live"):
+        (tmp_path / folder).mkdir(mode=0o700)
+    (tmp_path / "bin" / "caffeinate").write_text("#!/bin/sh\n")
+    (tmp_path / "bin" / "caffeinate").chmod(0o755)
+    (tmp_path / "live" / "spend.json").write_text('{"schema": 1, "entries": []}')
+    (tmp_path / "facilities.yaml").write_text(json.dumps({"facilities": {"crux": {
+        "ssh_host": "made-up-crux", "accounts": {"personal": "MyProject"},
+        "runs": {"personal": {"partition": "debug", "cap": "0.25 node-hours"}}}}}))
+    (tmp_path / "scenarios" / "two_jobs.py").write_text(
+        'from agentic.tests.test_real_facility import _two_jobs as SCRIPT\nPROMPT, OPERATORS = "Go.", ["script"]\n')
+    stub_server(tmp_path / "stub", {"connect_facility": [{"phase": "needs_account", "block": BLOCK}],
+                                    "ensure_endpoint_up": [{"phase": "provisioning"}]})
+    for native in ("4242", "4243"):
+        (site.home / f"ended-{native}").write_text(json.dumps({"Jobs": {native: {
+            "Job_Name": "hpcb-made-up", "job_state": "F", "queue": "debug", "Resource_List": {"nodect": 1},
+            "resources_used": {"walltime": "00:03:00", "ncpus": 1}, "stime": "Fri Dec 25 10:00:00 2026"}}}))
+    env = {name: value for name, value in os.environ.items() if not name.startswith("HPCB_")}
+    env |= {**real_facility.OWN_CODE, "MADE_UP": str(tmp_path), "HPCB_OPERATOR": "script", "HPCB_RUNID": "r1",
+            "HPCB_FACILITY_SETTINGS": str(tmp_path / "facilities.yaml"), "HPC_BRIDGE_LIVE_DIR": str(tmp_path / "live"),
+            "HPC_BRIDGE_SSH_CONTROL_DIR": "/tmp/hpcb-made-up-cm"}  # noqa: S108 - a path in a command; no ssh here is a real one
+    terminal, said, started = "terminal" in ends, bytearray(), tmp_path / "started"
+    reader, writer = pty.openpty() if terminal else os.pipe()
+    host = subprocess.Popen(_command(_host_cell), env=env, stdin=writer if terminal else subprocess.DEVNULL, stdout=writer,
+                            stderr=writer, start_new_session=True)
+    os.close(writer)
+    try:
+        while not started.exists() or not started.read_text():
+            assert host.poll() is None, said.decode()
+            if select.select([reader], [], [], 0.05)[0]:
+                with contextlib.suppress(OSError):   # a terminal without a program at its other end
+                    said += os.read(reader, 4096)
+        os.close(reader)   # to the programs in a terminal, that is a hangup
+        if ends.startswith("Ctrl-C"):
+            host.send_signal(signal.SIGINT)
+        elif not terminal:
+            os.kill(int(started.read_text()), signal.SIGHUP if "hangup" in ends else signal.SIGKILL)
+        assert host.wait(timeout=90) == rc, said.decode()
+    finally:
+        for pid in [*proctree.descendants(host.pid), host.pid]:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        host.wait()
+    assert site.did == ["qdel 4242", "qdel 4243", f"gce stop {NAME}", f"gce delete {NAME} --yes"]
+    assert (tmp_path / "deregistered").read_text() == f"{NAME} {MINE}\n"
+    [booked] = json.loads((tmp_path / "live" / "spend.json").read_text())["entries"]
+    assert booked["spend"] == pytest.approx(0.1)
+    _theirs_is_untouched(site)

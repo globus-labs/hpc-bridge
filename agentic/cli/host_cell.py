@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentic.cli import REPO, RUNS, cell, facility_plan, say
 from agentic.cli.facility_plan import Plan, Refused
+from agentic.harness.output import outlive_the_reader
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import real_facility
 from agentic.harness.world.real_facility import FacilityRun
@@ -68,6 +69,7 @@ class Asked:
 
 def main(target: str, scenario: str, *, dry_run: bool, stopper: Stopper) -> int:
     """Run `scenario` on the real facility `target` names, or with `dry_run` say what that would do."""
+    outlive_the_reader()   # the teardown and the ledger come after a Ctrl-C, which ends a `| tee` too
     env = os.environ
     cell.load_env_file(ENV_FILE, env)
     try:

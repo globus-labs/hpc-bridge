@@ -36,6 +36,7 @@ from agentic.harness.operators import server_stderr
 from agentic.harness.operators.human_sim import sim_refusal
 from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.result import RunResult
+from agentic.harness.output import outlive_the_reader
 from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
@@ -594,12 +595,14 @@ def main() -> None:
                          "alcf = the ALCF model with hpc-bridge's tools only, no shell and no files, and a user to talk to; "
                          "script = no model: the scenario's own SCRIPT makes the tool calls)")
     args = ap.parse_args()
+    if real_facility.RUN is not None:   # its output is the maintainer's terminal or pipe, which may go before the teardown
+        outlive_the_reader()
     sys.exit(asyncio.run(_main(args)))
 
 
 async def _main(args: argparse.Namespace) -> int:
-    """SIGTERM (`docker stop` -> entrypoint.sh) CANCELS the run task through asyncio's own signal handling, so
-    `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
+    """SIGTERM (`docker stop` -> entrypoint.sh), a Ctrl-C or a hangup CANCELS the run task through
+    asyncio's own signal handling, so `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
     KeyboardInterrupt from inside the loop's select() tore the process down instead — no teardown, no bundle (live
     2026-09-05, twice). Returns rc 130 when interrupted, after the cleanup."""
     task = asyncio.current_task()
@@ -611,12 +614,13 @@ async def _main(args: argparse.Namespace) -> int:
 
     def _cancel(signum: int) -> None:
         state["signalled"] = True
-        print(f"\n⛔ signal {signum}: stopping the run — teardown + bundle follow", file=sys.stderr, flush=True)
-        if task is not None:
+        if task is not None:   # first: the print may fail
             task.cancel()
+        print(f"\n⛔ signal {signum}: stopping the run — teardown + bundle follow", file=sys.stderr, flush=True)
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, _cancel, sig)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if sig != signal.SIGHUP or signal.getsignal(sig) is not signal.SIG_IGN:   # under nohup a hangup stays ignored
+            loop.add_signal_handler(sig, _cancel, sig)
     try:
         return await _run(args.scenario, args.model, args.effort, args.persona, args.no_skill, args.operator)
     except asyncio.CancelledError:

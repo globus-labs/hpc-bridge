@@ -1,9 +1,10 @@
 """The commands of `python -m agentic` (../__main__.py), and what they share."""
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
+
+from agentic.harness.output import to_nowhere
 
 REPO = Path(__file__).resolve().parents[2]
 RUNS = REPO / "agentic" / "runs"   # each run's bundle lands here (gitignored)
@@ -25,6 +26,4 @@ def say(text: str) -> None:
     try:
         print(text, flush=True)
     except OSError:
-        nowhere = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(nowhere, sys.stdout.fileno())
-        os.close(nowhere)
+        to_nowhere(sys.stdout)

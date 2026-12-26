@@ -1,0 +1,44 @@
+"""What a process prints once nobody reads it: `… | tee log` whose tee ended with the same Ctrl-C, or a terminal window that
+was closed. Each print then fails, and a clean-up that says what it does would stop at its first line."""
+from __future__ import annotations
+
+import os
+import sys
+from typing import Any, TextIO
+
+
+def to_nowhere(stream: TextIO) -> None:
+    """Send what `stream` still holds, and whatever is written to it from here on, nowhere."""
+    nowhere = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(nowhere, stream.fileno())
+    os.close(nowhere)
+
+
+class _Unread:
+    """`stream`, but a write that fails sends the rest nowhere."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        try:
+            return self._stream.write(text)
+        except OSError:
+            to_nowhere(self._stream)
+            return len(text)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except OSError:
+            to_nowhere(self._stream)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def outlive_the_reader() -> None:
+    """From here on no print of this process fails, to standard output or to standard error."""
+    for name in ("stdout", "stderr"):
+        if (stream := getattr(sys, name)) is not None:   # None: it was closed before this process started
+            setattr(sys, name, _Unread(stream))
