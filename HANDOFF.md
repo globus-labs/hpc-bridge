@@ -1,6 +1,6 @@
 # hpc-bridge: handoff
 
-_Snapshot: 2026-12-25, `main` at the 0.2.0 release. The repository is `globus-labs/hpc-bridge`._
+_Snapshot: 2026-12-26, `main` after 0.2.0 and the seven `agentic/` stages. The repository is `globus-labs/hpc-bridge`._
 
 The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. History is in git,
 [`CHANGELOG.md`](CHANGELOG.md) and the vault.
@@ -11,14 +11,17 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   "Before you upgrade" list is what users must be told.
 - **It carries all 11 consolidation stages** (#423 to #442) and Stage 11's small follow-ups (#443). The plan of
   record is vault `Planned/Consolidation blueprint 2026-12.md`.
-- **Next:** the consolidation of `agentic/`, in seven stages. Stage 1 removed the scripts `live/` replaced, the REPL
+- **Since then:** the consolidation of `agentic/`, in seven stages, all merged. Stage 1 removed the scripts `live/` replaced, the REPL
   latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`). Stage 2 made `agentic/` a
   package: `agentic/harness/{operators,world,checks}`, its tests in `agentic/tests`. Stage 3 made
   `run.py` a list of named steps and a scenario's settings one typed record. Stage 4 put every command under `python -m
   agentic`. Stage 5 added the free operator `alcf` and lets the ALCF model play the simulated user. Stage 6 added
   the Antigravity CLI, `agy`, billed to the Google account that signs in. Stage 7 lets one
   scenario run against a real facility (`--target facility:<id>`), behind a spend guard; it has not run on one yet.
-- **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
+- **Unreleased:** a yes to a block bigger than the terms last stated is asked again (vault `Concepts/Resource shapes & the
+  spend floor.md`).
+- **Next:** the first live runs of a scenario on Crux with the ALCF model, each with its own `--dry-run` and cap.
+- **What 0.2.0 changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
 ### Live checks of Stage 11 (2026-12-25, one small block each)

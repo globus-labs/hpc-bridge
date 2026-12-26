@@ -249,7 +249,8 @@ def _connect_terms_note(app: AppCtx, terms: BlockTerms | None, *, listed: bool =
     else:
         ask = (f"Before the first block, ask the user in one question {', and '.join(asks)} (naming these terms), "
                f"unless they already said; their yes is the spend confirmation: send it with their answer in one "
-               f"call, {call}.")
+               f"call, {call}." + (" A bigger block than these terms is asked about again, with its own terms."
+                                   if terms.size_source == "proposed" else ""))
     from ..warmth import _seed_uec  # (it imports the notices)
 
     return (lead + _terms_line(app, terms, compute_note=False, lead="The next block's terms") + said + ask
@@ -280,6 +281,14 @@ def _yes_spent_notice(why: str, *, kept: bool = False) -> str:
     out = f"This call's confirm_spend started nothing: {why} while it waited, and a yes covers only its own block."
     return out + (" Nothing this call named was set, neither its terms nor its env: the block below is the one another "
                   "call confirmed." if kept else "")
+
+
+def _bigger_block_notice(more: list[str], terms: BlockTerms | None) -> str:
+    """What an answer opens with when its call's yes started nothing because the block it would start is bigger than the
+    terms last stated here (`more`: terms.beyond). `terms`: that block's, where the answer states them."""
+    return ("This call's confirm_spend started nothing: the block it asks for is bigger than the terms last stated to "
+            f"the user ({'; '.join(more)}), and a yes covers what it was asked for."
+            + (" These are its terms." if terms is not None else ""))
 
 
 def _budget_clause(app: AppCtx, uec: dict[str, Any], agent_id: str | None = None) -> str:
@@ -420,7 +429,8 @@ def _spend_floor_guidance(app: AppCtx | None, terms: BlockTerms | None = None) -
     else:
         ask = "Ask the user, naming these terms, then call ensure_endpoint_up(confirm_spend=True)"
     if terms is not None and terms.size_source == "proposed":
-        ask += " — with cores=/memory_gb=/gpus=/nodes= in the same call if they want another size"
+        ask += (" — with cores=/memory_gb=/gpus=/nodes= in the same call if they want another size (a bigger block is "
+                "asked about again, with its own terms)")
     if app is not None and not facility_caps(app).has_login_channel:
         return f"No free login shape here (the facility's login nodes are outside this channel). {ask}."
     return (f"{ask} (with the allocation balance where the facility's balance tool shows one: it runs free on "

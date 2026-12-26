@@ -51,6 +51,7 @@ class _Machine:
         self.run, self.wrong = _Run(tmp_path, scheduler, campaign=False), wrong
         self.scheduler, self.dir, self.nodes, self.slow = scheduler, tmp_path, 1, {}
         self.job = self.run._native(101)
+        self.stated = 1                                   # the nodes of the block the connect's terms named
         self.rows: list[str] = []
         self.env, self.cwd = tmp_path / "session.env", tmp_path / "session.cwd"
         bin_ = tmp_path / "bin"
@@ -91,8 +92,11 @@ class _Machine:
     # -- the tools -----------------------------------------------------------------------------------------------------
     def up(self, a: dict) -> dict:
         if not self.run.jobs:
-            assert a.get("confirm_spend") is True
-            self.nodes = int(a.get("nodes") or 1)
+            nodes, stated = int(a.get("nodes") or 1), self.stated
+            self.stated = nodes
+            if not a.get("confirm_spend") or nodes > stated:   # the spend question: a yes covers what was stated
+                return {"status": "needs_confirmation", "endpoint_id": EID, "block": {"queue": "main", "nodes": nodes}}
+            self.nodes = nodes
             self._submit()
             said = 1 if self.wrong == "one node's receipt" else self.nodes
             return {"status": "provisioning", "endpoint_id": EID, "block": {"queue": "main", "nodes": said}}
