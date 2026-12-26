@@ -1,5 +1,5 @@
 # `stewards_pbs` = the `pbs` cluster where a job's steward can report (vault `Planned/Stewards.md` §11 "Fake cluster"):
-# `stewards`'s capability on OpenPBS: HPC_BRIDGE_STEWARDS=1 for the cell's server (`stewards = "on"`, harness/run.py).
+# `stewards`'s capability on OpenPBS: HPC_BRIDGE_STEWARDS=1 for the cell's server (`stewards = "on"`, harness/world/setup.py).
 # The node program's venv is built on the login node from PyPI at the first placement of a stack, as on `stewards`.
 # What its PBS does with a steward: see the steward cells' table (harness/checks/steward_checks.py `END`): a qdel is SIGTERM to
 # the job's processes first, then SIGKILL after kill_delay, so a steward reports an `ending` (reason `signal`); a walltime
@@ -9,4 +9,4 @@ description = "pbs + stewards on (HPC_BRIDGE_STEWARDS=1): the steward job cells 
 base = "pbs"
 
 [capabilities]
-stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/run.py)
+stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/world/setup.py)
