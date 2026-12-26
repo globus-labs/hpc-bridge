@@ -1556,6 +1556,7 @@ def test_guidance_fetched_recognises_both_resource_readers():
     uri = "hpcbridge://guidance/operations"
     assert guidance_fetched(Trace([ToolCall.of("read_resource", {"uri": uri})], []))                        # hermes
     assert guidance_fetched(Trace([ToolCall.of("ReadMcpResourceTool", {"server": "hpc-bridge", "uri": uri})], []))  # Claude Code
+    assert guidance_fetched(Trace([ToolCall.of("read_resource", {"ServerName": "hpc-bridge", "Uri": uri})], []))    # agy
     assert not guidance_fetched(Trace([ToolCall.of("ReadMcpResourceTool", {"server": "x", "uri": "other://y"})], []))
 
 

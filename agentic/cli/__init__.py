@@ -13,6 +13,7 @@ RUNS = REPO / "agentic" / "runs"   # each run's bundle lands here (gitignored)
 OWN_CODE = {"PYTHONSAFEPATH": "1", "PYTHONPATH": str(REPO)}
 
 ALCF_MODEL = "openai/gpt-oss-120b"   # what a free operator's cell runs when HPCB_ALCF_MODEL names nothing else
+GEMINI_MODEL = "agy-default"         # what agy's cells are labelled when HPCB_GEMINI_MODEL is unset: the CLI then picks
 
 # A registry hiccup is the usual build failure (Docker Hub answered 502, 2026-10-23): the waits before each new try.
 BUILD_RETRY_WAITS_S = (30, 90)

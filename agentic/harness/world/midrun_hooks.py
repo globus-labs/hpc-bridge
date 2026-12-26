@@ -66,8 +66,9 @@ Which operator can do what (`OPERATOR_HOOK_ACTIONS`; run.py reports a cell SKIPP
   a run with a user (a persona); a DURING hook is timed from the ToolUseBlock's arrival on the stream.
 - `alcf` (an open model with hpc-bridge's tools only, alcf_operator) — everything, as `claude`: the harness makes its
   calls, so it sees each one start and can cancel it.
-- `codex`, `pi`, `hermes21` (one-shot CLI turns) — `cmd` / `world` after a tool result only. They are fed from hpc-bridge's own
-  journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a matching result;
+- `codex`, `pi`, `hermes21`, `agy` (one-shot CLI turns) — `cmd` / `world` after a tool result only. They are fed from
+  hpc-bridge's own journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a
+  matching result;
   nothing can see a call in flight (no DURING hook), and a one-shot CLI turn cannot take a user message mid-turn (no
   `interject`, no `interrupt`).
 - `script` (no model: the scenario's own SCRIPT makes the calls, script_runner) — `cmd` after a tool result (polling
@@ -295,10 +296,12 @@ OPERATOR_HOOK_ACTIONS: dict[str, frozenset[str]] = {
     "codex": frozenset({"cmd"}),
     "pi": frozenset({"cmd"}),
     "hermes21": frozenset({"cmd"}),
+    "agy": frozenset({"cmd"}),
     "script": frozenset({"cmd"}),
 }
-CLI_OPERATORS = ("codex", "pi", "hermes21")
-FREE_OPERATORS = (*CLI_OPERATORS, "alcf")   # an open model on an endpoint that bills no subscription (HPCB_ALCF_*)
+OPEN_MODEL_CLIS = ("codex", "pi", "hermes21")    # an agent CLI on an open model (HPCB_ALCF_*)
+CLI_OPERATORS = (*OPEN_MODEL_CLIS, "agy")        # one-shot CLI turns; `agy` (Antigravity) is on Gemini, and billed
+FREE_OPERATORS = (*OPEN_MODEL_CLIS, "alcf")      # their endpoint bills no subscription
 NO_USER_OPERATORS = (*CLI_OPERATORS, "script")   # nobody to answer a persona's questions: one-shot turns, or no model
 CHAIN_OPERATORS = ("claude", "alcf")   # one fresh session after another: chain.py stamps each phase from its session id
 

@@ -15,7 +15,8 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`). Stage 2 made `agentic/` a
   package: `agentic/harness/{operators,world,checks}`, its tests in `agentic/tests`. Stage 3 made
   `run.py` a list of named steps and a scenario's settings one typed record. Stage 4 put every command under `python -m
-  agentic`. Stage 5 added the free operator `alcf` and lets the ALCF model play the simulated user.
+  agentic`. Stage 5 added the free operator `alcf` and lets the ALCF model play the simulated user. Stage 6 added
+  the Antigravity CLI, `agy`, billed to the Google account that signs in.
 - **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -88,7 +89,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 | What | Count |
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
-| `agentic/tests` | 2,541 passed, 1 skipped |
+| `agentic/tests` | 2,644 passed, 1 skipped |
 | Live-agent tier (`agentic/scenarios/`) | 151 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 

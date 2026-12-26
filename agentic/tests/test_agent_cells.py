@@ -170,7 +170,7 @@ def test_the_config_names_a_composed_phase_without_a_function_in_it():
 def test_each_agent_scenario_is_a_seeded_chain_every_agent_operator_drives_and_the_script_operator_skips():
     for name in AGENT_SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        for op in (*FREE_OPERATORS, "claude"):
+        for op in (*FREE_OPERATORS, "agy", "claude"):
             assert operator_refusal(op, persona=mod.PERSONA, phases=mod.PHASES, hooks=None) is None, (name, op)
         seeds = (ac.connect_first, getattr(mod, "seed_memory_kill", None))
         assert "script" not in mod.OPERATORS and mod.PHASES[0]["script"] in seeds, name

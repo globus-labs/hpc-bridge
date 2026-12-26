@@ -40,7 +40,7 @@ from agentic.harness.provenance import write_run_record
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 from agentic.harness.world import chain, postchecks, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
-from agentic.harness.world.midrun_hooks import operator_refusal
+from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.harness.world.targets import fill_prompt
 
 
@@ -230,13 +230,15 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
             return None
         run_agent = functools.partial(_alcf_run, endpoint=endpoint)
         model = endpoint.model
-    elif operator in ("codex", "pi", "hermes21"):
+    elif operator in CLI_OPERATORS:
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
-        # say; graded from hpc-bridge's own tool-call journal (cli_runner). Autonomous scenarios only for now.
+        # say, or Antigravity (agy) on the Gemini API; graded from hpc-bridge's own tool-call journal (cli_runner).
+        # Autonomous scenarios only for now.
         from agentic.harness.operators.cli_runner import run_scenario as _cli_run
 
         run_agent = functools.partial(_cli_run, harness=operator)
-        model = os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b")
+        model = (os.environ.get("HPCB_GEMINI_MODEL") or "agy-default" if operator == "agy"   # its `init` event names it
+                 else os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b"))
     else:   # the one operator that needs the agent SDK
         from agentic.harness.operators.runner import run_scenario as run_agent
     return _Plan(scen=scen, operator=operator, run_agent=run_agent, model=model, effort=effort, persona=persona,
@@ -553,6 +555,7 @@ def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_
         # the cluster by teardown, so this file is the only copy. See cluster_ops.capture_logs_cmd.
         (rec / "endpoint-logs.txt").write_text(cell.endpoint_logs)
     if rec is not None:
+        provenance.hide_gemini_login_in(rec)
         try:
             shown = rec.relative_to(provenance.REPO_ROOT)
         except ValueError:
@@ -572,9 +575,10 @@ def main() -> None:
     ap.add_argument("--no-skill", action="store_true",
                     help="ablation: withhold SKILL.md from the system prompt (measure the guidance's value)")
     ap.add_argument("--operator", default=os.environ.get("HPCB_OPERATOR") or "claude",
-                    choices=["claude", "codex", "pi", "hermes21", "alcf", "script"],
+                    choices=["claude", *CLI_OPERATORS, "alcf", "script"],
                     help="which agent harness drives hpc-bridge (default: claude; codex / pi / hermes21 = those "
                          "harnesses at their latest release, headless, on the ALCF model, graded from the server's journal; "
+                         "agy = Antigravity's CLI likewise, on the Gemini API (billed); "
                          "alcf = the ALCF model with hpc-bridge's tools only, no shell and no files, and a user to talk to; "
                          "script = no model: the scenario's own SCRIPT makes the tool calls)")
     args = ap.parse_args()

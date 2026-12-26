@@ -141,9 +141,16 @@ def _guidance_row(scen: ScenarioSpec, trace: Trace, operator: str) -> Result:
                         else "did NOT fetch the MCP guidance resource (this run ran guidance-lighter)"))
 
 
+# What the record of a CLI operator can lack, by its count in `trace_stats` (the last three: agy's, cli_runner.agy_gaps).
+_GAPS = {"journal_unplaced": "hpc-bridge call(s) the harness's record does not account for",
+         "unread_lines": "line(s) of its stream that are not a JSON object",
+         "shell_calls_without_arguments": "shell call(s) recorded without what they ran",
+         "subagents_unseen": "sub-agent(s) none of whose steps are in its stream"}
+
+
 def _record_rows(res: RunResult) -> list[Result]:
     """What the run's own record says of its phases: the server each scripted one ran on, the chain's failure, and
-    whether the trace holds every hpc-bridge call."""
+    whether anything is known to be missing from the trace."""
     results = []
     # The Codex / Pi / Hermes-latest operator merges the harness's own record with hpc-bridge's journal: a journal
     # row no harness event accounts for is a reader blind spot (e.g. a sub-agent the reader cannot see) and the
@@ -159,11 +166,11 @@ def _record_rows(res: RunResult) -> list[Result]:
     if (chain_failure := getattr(res, "chain_failure", None)):
         results.append(Result("harness:chain", False, chain_failure[:1200]))
     if heads:
-        unplaced = sum(int(h["trace_stats"].get("journal_unplaced") or 0) for h in heads)
-        results.append(Result("harness:trace_complete", unplaced == 0,
+        counts = {gap: sum(int(h["trace_stats"].get(gap) or 0) for h in heads) for gap in _GAPS}
+        missing = "; ".join(f"{n} {_GAPS[gap]}" for gap, n in counts.items() if n)
+        results.append(Result("harness:trace_complete", not missing,
                               " | ".join(", ".join(f"{k}={v}" for k, v in h["trace_stats"].items()) for h in heads)
-                              + (f" — {unplaced} hpc-bridge call(s) the harness's record does not account for"
-                                 if unplaced else "")))
+                              + (f" — {missing}" if missing else "")))
     return results
 
 

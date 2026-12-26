@@ -49,7 +49,19 @@ def test_the_matrix_is_every_combination_and_an_option_left_out_is_one_unset_val
     assert suite.plan(_args(), ["a"]) == [Job("a", suite.DEFAULT_MODEL)]
 
 
-def test_a_free_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path):
+@pytest.mark.parametrize("operator, own", [("agy", "gemini-x"), ("alcf", "org/open"), ("codex", "org/open")])
+def test_an_operator_with_a_model_of_its_own_has_one_cell_however_many_models_are_named(monkeypatch, operator, own):
+    """--models never reaches it, so each further model would be the same cell again: for agy, billed again."""
+    for name, value in (("HPCB_OPERATOR", operator), ("HPCB_GEMINI_MODEL", "gemini-x"), ("HPCB_ALCF_MODEL", "org/open")):
+        monkeypatch.setenv(name, value)
+    args = _args("--models", "m1,m2", "--efforts", "low,high")
+    assert suite.plan(args, ["a"]) == [Job("a", own, "low"), Job("a", own, "high")]
+    assert suite._shape(args).startswith("1 model × 2 effort × ")
+    monkeypatch.setenv("HPCB_OPERATOR", "claude")
+    assert len(suite.plan(args, ["a"])) == 4 and suite._shape(args).startswith("2 model × 2 effort × ")
+
+
+def test_a_cli_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path):
     # --models never reaches a free operator: its cells run HPCB_ALCF_MODEL, and a free sweep's rows once said `opus`
     monkeypatch.setenv("HPCB_OPERATOR", "codex")
     monkeypatch.setenv("HPCB_ALCF_MODEL", "qwen3.8-flash-next")
@@ -58,16 +70,20 @@ def test_a_free_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path)
     assert suite.short_model(JOB.model) == "gpt-oss-120b"
     monkeypatch.delenv("HPCB_ALCF_MODEL")
     monkeypatch.setattr(suite, "REPO", tmp_path)                     # no agentic/.env: the cell's own default
-    assert suite.free_model() == "openai/gpt-oss-120b"
+    assert suite.own_model() == "openai/gpt-oss-120b"
     (tmp_path / "agentic").mkdir()
     (tmp_path / "agentic" / ".env").write_text("HPCB_ALCF_MODEL=qwen-from-env\n")
     assert suite.short_model(JOB.model) == "qwen-from-env"
     monkeypatch.delenv("HPCB_OPERATOR")                              # the operator may be named there as well
-    assert suite.free_model() is None
+    assert suite.own_model() is None
     (tmp_path / "agentic" / ".env").write_text("HPCB_OPERATOR=pi\nHPCB_ALCF_MODEL=qwen-from-env\n")
-    assert suite.free_model() == "qwen-from-env"
+    assert suite.own_model() == "qwen-from-env"
     monkeypatch.setenv("HPCB_OPERATOR", "alcf")
     assert suite.short_model(JOB.model) == "qwen-from-env"
+    monkeypatch.setenv("HPCB_OPERATOR", "agy")                       # Gemini's: neither ALCF's model nor --models
+    assert JOB.name == "happy_path · agy-default/default"
+    monkeypatch.setenv("HPCB_GEMINI_MODEL", "gemini-x-high")
+    assert JOB.configuration == "gemini-x-high @ default"
     monkeypatch.setenv("HPCB_OPERATOR", "claude")
     full = Job("happy_path", "claude-opus-5", "high", "budget_hawk", "skill")
     assert full.name == "happy_path · opus/high/budget_hawk ~skill"
@@ -250,7 +266,7 @@ def test_cell_env_strips_stray_settings_but_keeps_credentials_and_the_target(mon
     for name, value in {"HPCB_NO_SKILL": "1", "HPCB_EFFORT": "max", "HPCB_PERSONA": "stray",   # a persisted ablation must not
                         "HPCB_TEST_GLOBUS_DB": "/x/storage.db", "HPCB_NODE_PARTITION": "main",   # leak into a baseline cell
                         "HPCB_TARGET": "fake", "HPCB_FAKE_SSH_PORT": "2222", "HPCB_ALCF_WAIT_S": "300", "HPCB_SIM_BACKEND": "alcf",
-                        "HPCB_JAIL_CODE": "mount", "HPCB_CLI_TURN_TIMEOUT_S": "900"}.items():
+                        "HPCB_JAIL_CODE": "mount", "HPCB_CLI_TURN_TIMEOUT_S": "900", "HPCB_GEMINI_MODEL": "g"}.items():
         monkeypatch.setenv(name, value)
     env = suite.cell_env(JOB, "hpcbridge-test-03", "123-4")
     assert not {"HPCB_NO_SKILL", "HPCB_EFFORT", "HPCB_PERSONA"} & set(env)
@@ -258,6 +274,7 @@ def test_cell_env_strips_stray_settings_but_keeps_credentials_and_the_target(mon
     assert env["HPCB_TARGET"] == "fake" and env["HPCB_FAKE_SSH_PORT"] == "2222" and env["HPCB_ALCF_WAIT_S"] == "300"
     assert env["HPCB_SIM_BACKEND"] == "alcf"
     assert env["HPCB_JAIL_CODE"] == "mount" and env["HPCB_CLI_TURN_TIMEOUT_S"] == "900"   # once dropped without a word
+    assert env["HPCB_GEMINI_MODEL"] == "g"
     assert (env["HPCB_TEST_SSH_USER"], env["HPCB_RUNID"], env["HPCB_MODEL"], env["HPCB_SKIP_BUILD"]) == (
         "hpcbridge-test-03", "123-4", "claude-opus-5", "1")
     own = suite.cell_env(Job("happy_path", "m", "low", "budget_hawk", "skill"), "u", "r")

@@ -107,7 +107,7 @@ def test_the_docs_list_every_scenario_and_count_them_right():
 
 def test_the_free_wave_leaves_out_exactly_what_the_free_operators_cannot_drive():
     # a stale entry would hide a free cell; a missing one would launch a container just to skip it
-    for op in ("claude", *FREE_OPERATORS):
+    for op in sweep.OPERATORS:
         refused = {s.name for s in map(spec.load, AGENT | SCRIPTED | {"spend_gate_enforced"})
                    if operator_refusal(op, persona=s.persona, phases=s.phases, hooks=s.midrun_hooks)}
         assert refused == sweep.cannot_drive(op) == (sweep.paid_only() if op in CLI_OPERATORS else set()), op
@@ -115,7 +115,7 @@ def test_the_free_wave_leaves_out_exactly_what_the_free_operators_cannot_drive()
 
 def test_every_operator_the_sweep_takes_is_let_in_by_every_cell_it_is_given():
     """A scenario that names its OPERATORS and leaves one out would be a container launched to say SKIPPED."""
-    assert {"claude", *FREE_OPERATORS} == set(sweep.OPERATORS)
+    assert {"claude", "agy", *FREE_OPERATORS} == set(sweep.OPERATORS)
     left_out = {(name, op) for name in AGENT for op in sweep.OPERATORS
                 if name not in sweep.cannot_drive(op) and (only := spec.load(name).operators) and op not in only}
     assert not left_out, sorted(left_out)
@@ -284,7 +284,7 @@ def test_the_spend_gate_runs_once_for_each_model(tmp_path):
     assert r.returncode == 0 and gate == [("claude", "m1"), ("claude", "org/m2"), ("pi", "m1")]   # pi runs HPCB_ALCF_MODEL
     assert "    [claude] spend_gate_enforced org/m2 — RESULT: OK" in summary
     assert len(list((root / "agentic" / "runs").glob("sweep-*-default-spend_gate-*.log"))) == 3
-    assert {_arg(c, "--models") for c in calls if c["tool"] == "suite"} == {"m1,org/m2"}
+    assert {c["operator"]: _arg(c, "--models") for c in calls if c["tool"] == "suite"} == {"claude": "m1,org/m2", "pi": "m1"}
 
 
 def test_no_cell_runs_on_a_cluster_no_suite_could_start(tmp_path):
@@ -363,6 +363,28 @@ def test_the_summary_names_the_model_each_operator_really_drives(tmp_path):
     assert paid.splitlines()[0].endswith("target fake, models claude-opus-5"), paid.splitlines()[0]
     _, _, both, _ = _sweep(tmp_path / "c", "--operators", "claude,pi", "--profiles", "lmod")
     assert both.splitlines()[0].endswith("models claude-opus-5; free operators: model openai/gpt-oss-120b")
+    _, _, agy, _ = _sweep(tmp_path / "d", "--operators", "agy,pi", "--profiles", "lmod", HPCB_GEMINI_MODEL="gemini-x")
+    assert agy.splitlines()[0].endswith("target fake, agy (billed): model gemini-x; free operators: model openai/gpt-oss-120b")
+
+
+def test_agy_is_paid_for_and_runs_only_the_cells_it_can_drive(tmp_path):
+    """Its cells are those of the other one-shot CLIs, and nothing the sweep prints counts it in the free wave."""
+    r, calls, summary, _ = _sweep(tmp_path, "--operators", "agy", "--profiles", "default", "--models", "m1,m2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    [ran] = [c for c in calls if c["tool"] == "suite"]
+    assert ran["operator"] == "agy" and _arg(ran, "--scenarios").split(",") == _free("default")
+    assert _arg(ran, "--models") == "m1"   # two would bill every cell twice, on the one model it runs
+    assert [c["operator"] for c in calls if c["argv"] == "spend_gate_enforced"] == ["agy"]   # its one model
+    assert "agy (billed): model agy-default" in summary and "free" not in summary.split("## not swept")[0]
+    assert "## default [agy] — leaves out (paid_only): gated_provision," in summary
+
+
+def test_only_its_name_selects_a_billed_cli_operator(tmp_path):
+    """An empty setting is Claude's, whatever login is there; --paid-only is Claude's alone."""
+    _, calls, _, _ = _sweep(tmp_path, "--profiles", "lmod", HPCB_OPERATOR="", GEMINI_API_KEY=" ".join(["not", "a", "key"]))
+    assert {c["operator"] for c in calls} == {"claude", "script"}
+    r, calls, _, _ = _sweep(tmp_path / "b", "--paid-only", "--operators", "agy", "--profiles", "default")
+    assert r.returncode == 2 and not calls and "only the claude operator" in r.stderr
 
 
 def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scripted_cells(tmp_path):

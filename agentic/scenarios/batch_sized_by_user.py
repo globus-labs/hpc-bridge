@@ -27,7 +27,7 @@ from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21")
+OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
 KIND = "regression"
 SUMMARY = "agent + sizing: the user's per-task size carried into run_batch, the derived block shown, started on the yes"
 TAGS = ["fake", "batch", "sizing", "spend", "agent", "chain"]

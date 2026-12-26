@@ -405,10 +405,11 @@ three verified live — so the sweep ran 34 cells over 10 profiles — see the v
 61 agent cells over 13 profiles: the map's 60 (23 on `default`, 10 on `site`, 11 on `mep`, 3 on `nersc`, the rest one or
 two per profile) plus the no-skill `spend_gate_enforced` run on `default`. That is the paid (Claude) wave;
 `HPCB_OPERATOR=codex|pi|hermes21` makes it the free wave, which leaves out `paid_only()` (a persona, PHASES, a hook that
-needs the interrupt). `HPCB_OPERATOR=alcf` is free too and leaves out nothing: it drives all 61. The map's scripted cells (no model) run once a sweep in either wave. The scenarios it does NOT
-sweep are listed with their reasons in `EXCLUDED` beside the map, and the summary prints them. Its hermetic test fails on
-any scenario that can run here but is in neither list. ≈ 1 h end to end. The agent model is
-Opus (never Fable unless asked); `mep` and `pbs_mep` need `HPCB_MEP_EMAIL` in `agentic/.env` or they are skipped.
+needs the interrupt). `HPCB_OPERATOR=alcf` is free too and leaves out nothing: it drives all 61. `agy` leaves out the same
+cells as the free wave, but it is billed. The map's scripted cells (no model) run once a sweep in every wave. The scenarios
+it does NOT sweep are listed with their reasons in `EXCLUDED` beside the map, and the summary prints them. Its hermetic test
+fails on any scenario that can run here but is in neither list. ≈ 1 h end to end. The agent model is Opus (never Fable
+unless asked); `mep` and `pbs_mep` need `HPCB_MEP_EMAIL` in `agentic/.env` or they are skipped.
 
 Two flags split the waves without rebooting clusters more than needed:
 - `--operators pi,codex,hermes21` runs the free wave for each listed operator in turn **within** each profile: the

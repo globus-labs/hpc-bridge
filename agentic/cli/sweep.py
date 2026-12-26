@@ -8,13 +8,15 @@ agentic/runs/. From the repo root:
     python -m agentic sweep --operators pi,codex,hermes21        # the free wave: one boot per profile, a pass per operator
     HPCB_OPERATOR=pi python -m agentic sweep --profiles default,site
     python -m agentic sweep --operators alcf                     # free as well, and every agent cell: a second model is its user
-    python -m agentic sweep --paid-only                          # Claude, on the cells pi, codex and hermes21 cannot drive
+    python -m agentic sweep --paid-only                          # Claude, on the cells the agent CLIs cannot drive
+    python -m agentic sweep --operators agy                      # Antigravity's CLI on the Gemini API: billed
     HPCB_ALCF_NO_AUTH=1 HPCB_ALCF_BASE_URL=http://api.globus.internal/v1 HPCB_ALCF_MODEL=qwen3.8-flash-next \\
         python -m agentic sweep --operators pi,codex,hermes21    # the free wave on a self-hosted model: no ALCF token
 
 A free operator (codex, pi, hermes21, alcf) runs the model in HPCB_ALCF_MODEL, not --models. Each of its cells first asks whether
 the model endpoint is healthy, and waits HPCB_ALCF_WAIT_S seconds for it to be (default 0); if it is not, the cell is not
-run and counts as INFRA, which says nothing about hpc-bridge.
+run and counts as INFRA, which says nothing about hpc-bridge. agy is no free operator: it runs the cells they do, on
+HPCB_GEMINI_MODEL (its own default when unset), and its Google account pays.
 
 What is not swept, and why, is EXCLUDED. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
 agentic/.env: their managers register a contact address.
@@ -38,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 
-from agentic.cli import ALCF_MODEL, OWN_CODE, REPO, RUNS, say
+from agentic.cli import ALCF_MODEL, GEMINI_MODEL, OWN_CODE, REPO, RUNS, say
 from agentic.cli.cell import PER_CELL
 from agentic.cli.suite import CELL_ARGV, DEFAULT_MODEL, FAKE_BIN, NOT_STARTED_RC, dotenv, load_spec, names
 from agentic.harness.checks.returning import load_cells
@@ -242,7 +244,9 @@ class Sweep:
 
     def _header(self) -> None:
         free = [op for op in self.operators if op in FREE_OPERATORS]
-        drives = [f"models {','.join(self.models)}"] if len(free) < len(self.operators) else []
+        drives = [f"models {','.join(self.models)}"] if "claude" in self.operators else []
+        if "agy" in self.operators:
+            drives.append(f"agy (billed): model {os.environ.get('HPCB_GEMINI_MODEL') or GEMINI_MODEL}")
         if free:
             drives.append(f"free operators: model {os.environ.get('HPCB_ALCF_MODEL') or ALCF_MODEL}")
         self.note(f"# profile sweep {self.stamp} — target fake, {'; '.join(drives)}", show=False)
@@ -312,11 +316,15 @@ class Sweep:
             raise Interrupted
         return rc
 
+    def _models(self, operator: str) -> Sequence[str]:
+        """The models to run its cells with. --models names claude's; any other operator has one of its own."""
+        return self.models if operator == "claude" else self.models[:1]
+
     def _suite(self, name: str, profile: Profile, operator: str, scenarios: Iterable[str], *, reset: bool) -> bool:
         """One operator's agent cells on a profile; the summary keeps the suite's rows about cells and its totals. False when
         the suite could not start: the cluster did not boot, or the image did not build."""
         argv = [*SUITE_ARGV, "--target", "fake", "--profile", name, *(["--reset-cluster"] if reset else []),
-                "--models", ",".join(self.models), "--scenarios", ",".join(scenarios), "--concurrency", str(profile.parallel)]
+                "--models", ",".join(self._models(operator)), "--scenarios", ",".join(scenarios), "--concurrency", str(profile.parallel)]
 
         def keep(line: str) -> None:
             if re.search("done |skip |SUITE|passed", line):
@@ -360,8 +368,8 @@ class Sweep:
 
     def _spend_gate_without_the_skill(self, operator: str) -> None:
         """The server's own spend floor shows only with the skill withheld: the agent then follows the literal order. One cell
-        for each model the operator runs; a free one runs its own, whatever --models says."""
-        models = self.models[:1] if operator in FREE_OPERATORS else self.models
+        for each model the operator runs."""
+        models = self._models(operator)
         for model in models:
             which = f" {model}" if len(models) > 1 else ""
             row = f"{self._by(operator)}spend_gate_enforced{which}"
@@ -417,7 +425,8 @@ class Sweep:
             else:
                 left_out = _among(profile.agent, cannot_drive(operator))   # none for claude, and none for alcf
                 if left_out:
-                    self.note(f"{title} — free wave leaves out (paid_only): {','.join(left_out)}")
+                    wave = "free wave " if operator in FREE_OPERATORS else ""
+                    self.note(f"{title} — {wave}leaves out (paid_only): {','.join(left_out)}")
                 scenarios = [s for s in profile.agent if s not in left_out]
                 if not scenarios:
                     self.note(f"{title} — SKIPPED (every cell is paid-only)")
@@ -489,8 +498,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--models", default=DEFAULT_MODEL, help="comma-separated Anthropic model ids, for the claude operator")
     ap.add_argument("--profiles", default=",".join(SCHEDULE), help="comma-separated profiles, in the order to run them (default: all)")
     ap.add_argument("--operators", help=f"comma-separated, of {', '.join(OPERATORS)}: each profile is booted once and "
-                                                    "its cells run for each in turn (default: HPCB_OPERATOR, or claude)")
-    ap.add_argument("--paid-only", action="store_true", help="only the agent cells that codex, pi and hermes21 cannot drive, with claude")
+                                                    "its cells run for each in turn; claude and agy are billed (default: HPCB_OPERATOR, or claude)")
+    ap.add_argument("--paid-only", action="store_true", help="only the agent cells that the agent CLIs cannot drive, with claude")
     return ap
 
 

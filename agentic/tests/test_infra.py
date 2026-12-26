@@ -817,6 +817,69 @@ def test_ended_on_says_what_a_run_with_no_final_answer_ended_on():
     assert ended_on("pi", PI_RECOVERED) == "" and ended_on("hermes21", CODEX_FAILED, hops) == ""
 
 
+def _agy_end(status="ERROR", error=None, **more):
+    """agy's last line; its docs: "Agent execution terminated due to error." is all a model error says here."""
+    result = {"conversation_id": "c", "status": status, "response": "", "num_turns": 0, **({"error": error} if error else {})}
+    return json.dumps({"event": "result", "result": {**result, **more}})
+
+
+@pytest.mark.parametrize("error,stderr,infra", [
+    # the API's status is on stderr, in the AGY_ERROR line; the result event says only that the run failed
+    ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "RESOURCE_EXHAUSTED (code 429)"}', True),
+    ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "UNAVAILABLE (code 503)"}\nbye', True),
+    ("You exceeded your current quota, please check your plan and billing details.", "", True),
+    ("Individual quota reached.", "", True), ("Quota exceeded for this account.", "", True),
+    ("The model is overloaded. Please try again later.", "", True),
+    ("HTTP 500 Internal Server Error", "", True),
+    ("DEADLINE_EXCEEDED", "", True), ("MODEL_CAPACITY_EXHAUSTED", "", True),
+    ("The service is temporarily unavailable.", "", True),
+    ("it broke", 'AGY_ERROR: {"short_error": "INTERNAL"}\nAGY_ERROR: {"short_error": "UNAVAILABLE"}', True),   # the last one
+    ("it broke", 'AGY_ERROR: {"short_error": "UNAVAILABLE"}\nAGY_ERROR: {"short_error": "INTERNAL"}', False),
+    # the request's own fault, a refused login, an account without the model, an error that names nothing: a verdict
+    ("This model is unavailable for your account.", "", False),
+    ("The model is temporarily unavailable for this Google Cloud account.", "", False),
+    ("UNAVAILABLE: no licence for the model", "", False),
+    ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "INVALID_ARGUMENT (code 400): API key not valid"}',
+     False),
+    ("Agent execution terminated due to error.", 'AGY_ERROR: {"short_error": "PERMISSION_DENIED (code 403): quota project '
+     'exceeded its quota"}', False),
+    ("Agent execution terminated due to error.", "", False),
+])
+def test_a_gemini_outage_or_a_used_up_quota_with_nothing_done_is_infra(error, stderr, infra):
+    trace, messages = _cli("agy", rc=3, stdout=_agy_end(error=error), stderr=stderr)
+    reason = _reason("agy", trace, messages)
+    assert bool(reason) is infra, reason
+    if infra:
+        assert reason.startswith("agy: ") and reason.endswith("(0 tool calls)")
+    # with anything done, or another operator's error in the same words, it is graded
+    assert _reason("agy", *_cli("agy", rc=3, stdout=_agy_end(error=error), stderr=stderr, calls=[_bash()])) is None
+
+
+def test_agys_ending_is_read_from_its_result_event():
+    from agentic.harness.infra import ended_on, signature
+    late = 'AGY_ERROR: {"short_error": "UNAVAILABLE (code 503)"}'
+    assert ended_on("agy", _agy_end(error="it broke"), stderr=late) == f"agy ended on: it broke; {late}"
+    assert ended_on("agy", _agy_end("INTERRUPTED")) == "agy ended on: INTERRUPTED"
+    assert ended_on("agy", "", stderr=late) == f"agy ended on: {late}"                       # it died before its result
+    assert ended_on("agy", "", stderr="") == "agy ended without a `result` event"
+    assert ended_on("agy", _agy_end("SUCCESS"), stderr=late) == ""                           # recovered from
+    assert ended_on("agy", _agy_end("SUCCESS", finished_reason="print_timeout")) == "agy ended on: print_timeout"
+    assert ended_on("agy", _agy_end(error="first") + "\n" + _agy_end(error="last")) == "agy ended on: last"
+    assert ended_on("agy", _agy_end(error="first") + "\n" + _agy_end("SUCCESS")) == ""
+    assert signature("RESOURCE_EXHAUSTED", "agy") and signature("RESOURCE_EXHAUSTED", "pi") is None
+
+
+def test_an_agy_run_that_died_on_an_outage_with_no_result_is_infra_from_its_stderr():
+    """No `result` event, no AGY_ERROR line: the last thing it wrote to stderr, in the Gemini API's words, says why,
+    whatever its exit code; a run whose `result` says SUCCESS recovered from it."""
+    trace, messages = _cli("agy", rc=1, stderr="retrying\nThe model is overloaded.")
+    assert _reason("agy", trace, messages).startswith("agy exited rc=1; its stderr: 'model is overloaded'")
+    trace, messages = _cli("agy", stderr="The model is overloaded.", final="Let me look.")
+    assert _reason("agy", trace, messages).startswith("agy errored; its stderr: ")
+    trace, messages = _cli("agy", stdout=_agy_end("SUCCESS"), stderr="The model is overloaded.", final="Let me look.")
+    assert _reason("agy", trace, messages) is None
+
+
 def test_absence_checks_are_the_postchecks_that_only_expect_something_present(monkeypatch):
     from agentic.harness.infra import absence_checks
     from agentic.scenarios import canary_compute_output, esc_mid_call, partition_choice, teardown_slow_fs

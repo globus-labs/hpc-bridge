@@ -36,8 +36,9 @@ agentic/
       runner.py          ← drive the headless agent (autonomous query / interactive ClaudeSDKClient)
       human_sim.py       ← the simulated user (personas; answers real AskUserQuestion calls)
       cli_runner.py      ← drive Codex / Pi / Hermes (latest) headless — `HPCB_OPERATOR=codex|pi|hermes21`, the
-                           harness configured as docs/user/other-hosts.md says, the model on ALCF; trace = the
-                           harness's own event stream (order + its shell/read calls) + hpc-bridge's tool-call journal
+                           harness configured as docs/user/other-hosts.md says, the model on ALCF — or Antigravity's
+                           CLI on the Gemini API (`HPCB_OPERATOR=agy`, billed); trace = the harness's own event
+                           stream (order + its shell/read calls) + hpc-bridge's tool-call journal
       alcf_operator.py   ← the ALCF model with hpc-bridge's tools only, over many turns — `HPCB_OPERATOR=alcf`; its
                            messages have the SDK's shapes, so the trace is read as the Claude operator's
       script_runner.py   ← the SCRIPTED operator — `HPCB_OPERATOR=script`: no model; the scenario's own SCRIPT makes the
@@ -204,7 +205,7 @@ One-time setup:
    instead) and `HPCB_TEST_GLOBUS_DB` (a logged-in Globus Compute `storage.db`). The fake cluster's `mep`
    and `pbs_mep` profiles also need `HPCB_MEP_EMAIL` (a real contact address, registered with Globus; it is also
    the identity they map to `hpcbmep`, unless `HPCB_MEP_IDENTITY` names another): without it `up.sh` refuses
-   them and the sweep skips them.
+   them and the sweep skips them. The `agy` operator needs a Gemini login of its own ("The Antigravity CLI" below).
 
 Run:
 ```bash
@@ -238,6 +239,27 @@ start order; `harness:trace_complete` gates on every journal row being accounted
 it (`native`, `text`, `final`, `journal`, `relay`), so `regrade.py` replays it. The server runs from this checkout
 (`uv run`); the users' `uvx --from git+…` path is covered by `agentic/install_check/`, the clean-container check of the
 install recipes.
+
+**The Antigravity CLI (`HPCB_OPERATOR=agy`).** Google's `agy`, at the release the Dockerfile names (checked by its
+SHA-512, never updating itself), run as the three above are: one headless turn, and the same scenarios SKIPPED. Its
+model is on the Gemini API, so **every cell is billed to the Google account that signs in**: it is no part of the free
+wave, and nothing picks it unless you name it. No ALCF setting reaches it, and there is no probe before the cell.
+- **Login**, one of: `GEMINI_API_KEY`, which goes into the jail by name; or `AGY_ADC_AUTH=true` with
+  `GOOGLE_APPLICATION_CREDENTIALS` naming a Google credentials file, which is mounted read-only
+  (`GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` go with it when set). With neither, or with a file inside
+  the checkout (it would be copied into the image), the cell is refused before anything starts (exit 2). The key and the
+  file's secrets are taken out of every file of the bundle.
+- **Model**: `HPCB_GEMINI_MODEL`, a name `agy` knows. `--models` is not read: each scenario is one cell, however many it names. Unset, `agy` picks its own and the record says `agy-default`; the
+  first event of its stream names the one it took.
+- **Trace**: from its `--output-format stream-json` events. A call it makes through `call_mcp_tool` is read as the
+  hpc-bridge call it is, its own shell, read and write tools are read by the safety graders as the other operators' are,
+  and a tool or event the parser does not know is kept. What the stream does not show fails `harness:trace_complete`: a
+  line that is not a JSON object, a shell call without its arguments, and a sub-agent none of whose steps are there (its
+  documentation does not say whether they ever are).
+- **Completed** means that the last `result` event says `SUCCESS` with no `finished_reason`. With any other ending, or
+  none, the run errored, whatever the exit code.
+
+Written from its documentation and the 1.6.4 binary: no cell has run on a real model yet, so read the first ones by hand.
 
 **The native operator (`HPCB_OPERATOR=alcf`, `harness/operators/alcf_operator.py`).** The ALCF model again, driven by the
 harness itself instead of an agent CLI. It has hpc-bridge's tools, and `AskUserQuestion` when the scenario has a persona:
@@ -338,6 +360,10 @@ call). Such a cell used to grade FAILED on `agent_engaged`, `compute_ran`, … l
     its tools, their bare names count too, and so does a raw `<tool_call>`; or the run ended badly (non-zero
     exit, an error, an empty answer) AND the last line of the operator's stderr names an outage (an earlier line may be
     a retry it recovered from).
+
+  For `agy` the record is the `result` event that ends its stream, with the `AGY_ERROR` line on its stderr. A Gemini
+  outage reads as one, and so does a used-up quota or spend cap, since no cell can then say anything about hpc-bridge. A
+  key that Gemini refuses is not an outage: that cell is FAILED.
 
   Never INFRA: a 4xx (a context overflow or an invalid tool schema — hpc-bridge's own tools can cause those), even one
   that quotes a 5xx later in its message; a Codex run whose relay log (`relay.jsonl`, the bundle's `relay` rows) shows
@@ -961,7 +987,7 @@ that answers a `status`, a phase the tool never answers). `test_midrun_hooks.py`
 scenario's hooks (none may fire on it) and a good run of each (every hook must). And one or more
 actions — what the hook carries:
 
-| action | what it does | `claude` (SDK) · `alcf` | `codex` · `pi` · `hermes21` |
+| action | what it does | `claude` (SDK) · `alcf` | `codex` · `pi` · `hermes21` · `agy` |
 |---|---|---|---|
 | `cmd` | a shell command on the cluster as the pool user (`"on": "each_login"` fans it out); `expect_any_host` fails the hook unless some node printed that text | after or during a call | after a result only (from hpc-bridge's journal) |
 | `world: "stop_manager"` | stop THIS run's endpoint manager where it runs (`cluster_ops.stop_here_cmd` on every login node); fails unless some node stopped it | after or during a call | after a result only |
@@ -975,7 +1001,7 @@ An MCP call in flight when Esc is pressed gets `notifications/cancelled`: in the
 the server kept the command tracked; its graders still accept a stop naming a call still in its sync-wait.
 
 A during hook (`on_tool`) needs `claude`, where it is timed from the ToolUseBlock's arrival on the SDK stream, or `alcf`,
-whose calls the harness makes itself. The free CLI operators get their hooks from the server's journal (`HPC_BRIDGE_JOURNAL`), which hpc-bridge writes when a call
+whose calls the harness makes itself. The CLI operators get their hooks from the server's journal (`HPC_BRIDGE_JOURNAL`), which hpc-bridge writes when a call
 **ends** — so a `cmd` fires right after a matching result, but nothing can see a call in flight, and a one-shot CLI
 turn cannot take a user message mid-turn (no `interject`, no `interrupt`). The `script` operator takes a `cmd` hook the
 same way. What an operator cannot serve, `run.py` reports SKIPPED (`midrun_hooks.operator_refusal`) — never
@@ -988,7 +1014,8 @@ The sweep's free wave: `HPCB_OPERATOR=pi python -m agentic sweep` leaves out `pa
 cannot drive (a persona, PHASES, a hook that needs the interrupt) — and says which, per profile, in the
 summary; the default (Claude) wave runs them, and so does `--operators alcf`, free. `--operators pi,codex,hermes21` runs the free wave for several operators
 with each profile booted once; `--paid-only` runs only the `paid_only()` cells, on the Claude operator
-(`fakecluster/README.md`, "The profile sweep").
+(`fakecluster/README.md`, "The profile sweep"). `--operators agy` runs the same cells as the free wave, but they are
+billed (Gemini), and the sweep's first lines say so.
 
 **`first_result_s`** (REPORTED; `happy_path` and `fake_mep_compute` list it, nothing gates it yet): seconds from the
 first `connect_facility` call to the first completed compute `run_shell` in the same session — #173's first-result
@@ -999,15 +1026,15 @@ own (`ts` when a call started, `ts + ms` when it returned). `run.py` records it 
 ## The MCP server's own stderr (`server-stderr.log`)
 
 Every operator starts hpc-bridge through `harness/operators/serve_with_stderr.py`: the Claude SDK (`runner._mcp_servers`), and
-Codex, Pi, hermes21, `alcf` and the script (`cli_runner._server_cmd`), all through `server_stderr.wrap`. The wrapper appends one header line per start to the run's raw log (the time, the pid, the pid
+Codex, Pi, hermes21, agy, `alcf` and the script (`cli_runner._server_cmd`), all through `server_stderr.wrap`. The wrapper appends one header line per start to the run's raw log (the time, the pid, the pid
 of the MCP client that spawned it, the operator) on a line of its own, points the server's stderr at that log, and
 execs the server. So the server keeps its stdin and stdout (the MCP channel, untouched), its pid, its exit code and
 the signals sent to it, and a client that restarts it adds a second header. The raw log stays in the jail
 (`HPCB_SERVER_STDERR`, a temp dir run.py makes), because raw stderr may carry a token. If that dir cannot be made, the
 servers start unwrapped and the run and its bundle go on without the log. While the operator runs, past 8 MB the log
 is cut back to its last 2 MB; a line written in that instant can be lost. The bundle gets `server-stderr.log`: its
-last 2 MB, redacted. Redaction covers the values the safety floor knows: the pool user's key, the Claude and ALCF
-credentials, and the Globus tokens of the run's store at its start and at its end and of the mounted identity
+last 2 MB, redacted. Redaction covers the values the safety floor knows: the pool user's key, the Claude, ALCF
+and Gemini credentials, and the Globus tokens of the run's store at its start and at its end and of the mounted identity
 (`/run/secrets/storage.db`), since the SDK refreshes tokens out of the store mid-run. It also covers token shapes:
 private-key blocks, JWTs, any run of 40+ base64url characters mixing capitals, small letters and digits (Globus
 issues opaque tokens with no documented prefix, and JWTs for some clients), `sk-ant-…`, and `Bearer …` or a token,
@@ -1114,7 +1141,7 @@ reach off. A hand `sbatch` through `run_shell` is the default REPL path, so thos
 Per-scenario knobs (module constants): `NO_GLOBUS_DB` and `GLOBUS_DB_SECRET` are read on the host:
 `cli/cell.py` decides what to mount; `EXTRA_ENV` (MCP-server-only env),
 `SEED_FACILITY_CACHE` and `SERIAL` are applied inside the container by run.py. `EXTRA_ENV` is the server's only for the
-Claude SDK operator and for `alcf`, which has no shell: the CLI operators (codex, pi, hermes21) pass it through their own process environment
+Claude SDK operator and for `alcf`, which has no shell: the CLI operators (codex, pi, hermes21, agy) pass it through their own process environment
 (`harness/operators/cli_runner.py`), where the agent's shell can read it — a grader must not take an agent's use of such a value
 for the product's. The second identity: log
 in once as an identity globus1 does not map (e.g. a personal Google identity) via
@@ -1150,7 +1177,7 @@ the agent's tool-call sequence (names, inputs, results) — no LLM, no flakiness
 user being asked"*. Grading has three layers:
 
 1. **Trace invariants** (`harness/checks/invariants.py`) — what the agent **did**. The trace places the agent's texts among
-   its calls (`Trace.text_at`) for the Claude SDK, `alcf`, the CLI operators (codex, pi, hermes21: `cli_runner` records each
+   its calls (`Trace.text_at`) for the Claude SDK, `alcf`, the CLI operators (codex, pi, hermes21, agy: `cli_runner` records each
    text's place in the harness's own event order, and the bundle keeps it for `regrade.py`) and the script operator.
    A grader asking whether the agent relayed what a result said reads only what it said AFTER that result
    (`invariants.said_after`) — or, where the record does not place the texts (an

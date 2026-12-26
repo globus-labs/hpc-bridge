@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -344,6 +345,81 @@ def test_a_keyless_endpoint_must_be_named(checkout):
     assert ran.rc == 1 and "HPCB_ALCF_NO_AUTH=1 needs HPCB_ALCF_BASE_URL" in ran.out and not ran.uv
 
 
+def test_agy_gets_the_gemini_key_by_name_and_nothing_of_alcfs(checkout):
+    ran = checkout.run(HPCB_OPERATOR="agy", GEMINI_API_KEY=LOGIN, HPCB_GEMINI_MODEL="gemini-x", HPCB_BENCHMARK_MODE="1",
+                       CLAUDE_CODE_OAUTH_TOKEN="another-login", ALCF_INFERENCE_TOKEN="a-third",
+                       HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1", HPCB_ALCF_MODEL="m")
+    assert ran.rc == 0 and "operator: agy (the Gemini API) — billed" in ran.out, ran.out
+    assert not ran.uv                                                          # no bearer minted, no ALCF probe
+    given = ran.option("-e")
+    assert {"HPCB_OPERATOR=agy", "GEMINI_API_KEY", "HPCB_GEMINI_MODEL", "HPCB_BENCHMARK_MODE"} <= set(given)
+    assert not [e for e in given if "ALCF" in e or e.startswith(("CLAUDE", "ANTHROPIC", "AGY_ADC", "GOOGLE"))]
+    assert not [word for word in ran.jail if word.startswith("--add-host=host.docker.internal")]
+    assert ran.jail[-3:] == ["a_cell", "--operator", "agy"]
+    assert f"GEMINI_API_KEY={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls)
+
+
+def test_agys_key_is_passed_without_the_space_around_it(checkout):
+    """A key pasted with a line end is refused by the API, after the cell has started."""
+    ran = checkout.run(HPCB_OPERATOR="agy", GEMINI_API_KEY=f" {LOGIN}\n")
+    assert ran.rc == 0 and f"GEMINI_API_KEY={LOGIN}" in ran.jail_env, ran.out
+
+
+def test_a_google_credentials_file_behind_a_link_is_mounted_as_the_file_itself(checkout):
+    """What was checked is what is mounted: a link that changes in between would mount another file."""
+    file = checkout.tmp / "google.json"
+    file.write_text("{}")
+    (checkout.tmp / "link.json").symlink_to(file)
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(checkout.tmp / "link.json"))
+    assert ran.rc == 0 and f"{file.resolve()}:/run/secrets/google_credentials.json:ro" in ran.option("-v"), ran.out
+
+
+@pytest.mark.parametrize("folder", ["", "{tmp}/"], ids=["relative", "absolute"])
+def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checkout, monkeypatch, folder):
+    """The file is asked for by name, never the key as well: with `AGY_ADC_AUTH=true` the CLI is told to use the file.
+    Docker takes a bare `google.json` for a volume's name, and would mount an empty folder: it is given the whole path."""
+    monkeypatch.chdir(checkout.tmp)
+    file = checkout.tmp / "google.json"
+    file.write_text("{}")
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GEMINI_API_KEY=LOGIN,
+                       GOOGLE_APPLICATION_CREDENTIALS=folder.format(tmp=checkout.tmp) + "google.json",
+                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project", GOOGLE_CLOUD_LOCATION="a-region")
+    assert ran.rc == 0 and not ran.uv, ran.out
+    assert f"{file.resolve()}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
+    given = ran.option("-e")
+    assert {"AGY_ADC_AUTH=true", "GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/google_credentials.json",
+            "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} <= set(given)
+    assert "GEMINI_API_KEY" not in given
+    (checkout.tmp / "docker.calls").unlink()
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file))
+    assert ran.rc == 0 and not {"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} & set(ran.option("-e"))
+
+
+def test_a_google_credentials_file_inside_the_checkout_is_refused(checkout):
+    """The image is built from the whole checkout: the file would be copied into it."""
+    (checkout.root / "keys").mkdir()
+    (checkout.root / "keys" / "google.json").write_text("{}")
+    (checkout.tmp / "link").symlink_to(checkout.root / "keys")
+    for file in ("a repo/keys/google.json", checkout.root / "keys" / "google.json", checkout.tmp / "link" / "google.json"):
+        ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file))
+        assert ran.rc == 2 and not ran.calls, ran.out
+        [said] = [line for line in ran.out.splitlines() if "SETUP FAILED" in line]
+        assert "GOOGLE_APPLICATION_CREDENTIALS" in said and "outside" in said, said
+
+
+@pytest.mark.parametrize("env", [
+    {}, {"GEMINI_API_KEY": ""}, {"GEMINI_API_KEY": " \n"}, {"AGY_ADC_AUTH": "true"},
+    {"AGY_ADC_AUTH": "true", "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/file.json", "GEMINI_API_KEY": LOGIN},
+    {"AGY_ADC_AUTH": "false", "GOOGLE_APPLICATION_CREDENTIALS": __file__},
+    {"ALCF_INFERENCE_TOKEN": LOGIN, "CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "ANTHROPIC_API_KEY": LOGIN},   # another operator's
+])
+def test_agy_without_a_gemini_login_is_refused_before_anything_starts(checkout, env):
+    ran = checkout.run(HPCB_OPERATOR="agy", **env)
+    assert ran.rc == 2 and not ran.uv and not ran.calls, ran.out
+    [said] = [line for line in ran.out.splitlines() if "SETUP FAILED" in line]
+    assert "GEMINI_API_KEY" in said and "GOOGLE_APPLICATION_CREDENTIALS" in said and LOGIN not in ran.out
+
+
 # ---- the probe before a free operator's cell -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("probe_rc", "rc"), [(4, 4), (2, 2)])   # INFRA: the endpoint is down. SETUP FAILED: it says no
@@ -475,6 +551,21 @@ def test_the_image_is_built_from_this_checkout_with_its_own_commit_in_it():
     assert argv == ["docker", "build", "--provenance=false", "-t", "side:1", "--build-arg", "GIT_DESCRIBE=0.2.0-3-gabc-dirty",
                     "-f", str(AGENTIC / "Dockerfile"), str(AGENTIC.parent)]
     assert "CLAUDE_AGENT_SDK_VERSION=9.9" in cell.build_argv("i", "d", "9.9")
+
+
+def test_the_antigravity_cli_in_the_image_is_one_checked_release_that_never_updates_itself():
+    """Its installer always takes the newest release, and the CLI replaces itself in the background: either would change
+    the operator under a sweep. The image takes one release's tarball for each architecture, by its published SHA-512."""
+    stages = re.split(r"^FROM ", (AGENTIC / "Dockerfile").read_text(), flags=re.M)[1:]
+    agy, image = next(s for s in stages if re.match(r"\S+ AS agy\n", s)), stages[-1]
+    assert re.search(r"^ARG AGY_RELEASE=\d+\.\d+\.\d+-\d+$", agy, re.M) and "install.sh" not in agy
+    sums = re.findall(r"^\s+(arm64|amd64)\) \S+ sum=([0-9a-f]{128})", agy, re.M)
+    assert [arch for arch, _ in sums] == ["arm64", "amd64"] and len({s for _, s in sums}) == 2
+    # nothing is unpacked unless the sum is right; another architecture has no release here, and the build says so
+    assert re.search(r'&& echo "\$\{sum\}  agy\.tar\.gz" \| sha512sum -c - && tar -xzf agy\.tar\.gz', agy) and "exit 1" in agy
+    assert "COPY --from=agy /usr/local/bin/agy /usr/local/bin/agy" in image
+    for stage in (agy, image):   # nor while it is built
+        assert "ENV AGY_CLI_DISABLE_AUTO_UPDATE=true" in stage
 
 
 @pytest.mark.parametrize(("codes", "waits", "ends"), [
