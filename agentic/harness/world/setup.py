@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +60,8 @@ def signin_cmds(scen: ScenarioSpec) -> dict[str, Any]:
 def capabilities() -> dict:
     """The target cluster's capabilities (HPCB_TARGET_CAPS, JSON from targets.py via run_smoke.sh)."""
     try:
-        return json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}")
+        caps: dict = json.loads(os.environ.get("HPCB_TARGET_CAPS") or "{}")
+        return caps
     except json.JSONDecodeError:
         return {}
 
@@ -190,7 +192,8 @@ def trust_host_key(scen: ScenarioSpec) -> bool:
     return ok
 
 
-def _seed_plain_host_keys(hosts: list[str], port: str, known_hosts: Path | None = None, keyscan=None) -> int:
+def _seed_plain_host_keys(hosts: list[str], port: str, known_hosts: Path | None = None,
+                          keyscan: Callable[[str, str], str] | None = None) -> int:
     """Append `<host> <type> <key>` known_hosts lines for each of `hosts`, taken from `ssh-keyscan -p <port>` (which
     prints them as `[host]:port …`). Returns the number of lines added (existing lines are kept, duplicates skipped)."""
     kh = known_hosts or (Path.home() / ".ssh" / "known_hosts")
@@ -218,10 +221,10 @@ def _seed_plain_host_keys(hosts: list[str], port: str, known_hosts: Path | None 
     return added
 
 
-def world_cmds(entries) -> list[tuple[str, str | None]]:
+def world_cmds(entries: Iterable[str | dict[str, Any]] | None) -> list[tuple[str, str | None]]:
     """SETUP/CLEANUP entries are shell strings (run on the default login host) or dicts {"cmd", "on": "each_login"} that
     fan out to every login node of a round-robin pool (fail2ban / per-node state). Returns (cmd, host|None) pairs."""
-    hosts = login_hosts() or [None]
+    hosts: Sequence[str | None] = login_hosts() or [None]
     out: list[tuple[str, str | None]] = []
     for c in entries or []:
         if isinstance(c, dict):
@@ -289,7 +292,7 @@ def note_chain_failure(why: str) -> None:
     SETUP_FAILURE = f"the chain stopped: {why.strip()[-900:]}"
 
 
-def local_setup(scen: ScenarioSpec, runner=None) -> bool:
+def local_setup(scen: ScenarioSpec, runner: Callable[[str], subprocess.CompletedProcess[str]] | None = None) -> bool:
     """LOCAL_SETUP: shell commands run INSIDE THE JAIL before the agent starts — the CLIENT side of the world, which no
     remote command can shape: e.g. spend fail2ban's failed-auth budget from THIS address so the agent meets a login
     node that has banned it. Runs after SETUP (so remote baselines are recorded first). A failure aborts the run."""

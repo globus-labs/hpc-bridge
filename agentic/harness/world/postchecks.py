@@ -12,11 +12,12 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from agentic.harness.checks.invariants import Result, Trace, result_json
+from agentic.harness.operators.runner import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import setup
 from agentic.harness.world.admin_tap import TAP_ENV, TapReader
@@ -114,7 +115,7 @@ def _stop_notice(result: dict | None) -> str:
     try:
         obj = result_json(r["text"])
     except ValueError:
-        return r["text"]
+        return str(r["text"])
     return str(obj.get("notice") or "") if isinstance(obj, dict) else r["text"]
 
 
@@ -323,7 +324,7 @@ def _local_run(cmd: str, *, timeout: int = 60) -> tuple[int, str]:
         return 255, f"{type(exc).__name__}: {exc}"
 
 
-async def postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
+async def postchecks(scen: ScenarioSpec, res: RunResult | None = None) -> list[Result]:
     """World-state assertions, run AFTER the agent but BEFORE teardown — the ordering is the
     grading integrity: harness cleanup (scancel/delete) must never mask what the agent left
     behind. Declarative: run cmd over SSH, then substring expectations on the output.
@@ -360,19 +361,19 @@ async def postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
             raw.append(out_h)                                       # what the expectations are judged on
             shown.append(f"[{h}] {out_h.strip()}" if h else out_h.strip())  # what the detail shows
         out = "\n".join(raw)
-        ok, why = True, []
+        ok, wrong = True, []
         if not pc.get("allow_nonzero_rc") and rc != 0:
-            ok, why = False, [_rc_why(rc)]
+            ok, wrong = False, [_rc_why(rc)]
         if "expect_present" in pc and pc["expect_present"] not in out:
             ok = False
-            why.append(f"missing {pc['expect_present']!r}")
+            wrong.append(f"missing {pc['expect_present']!r}")
         if "expect_absent" in pc and pc["expect_absent"] in out:
             ok = False
-            why.append(f"found {pc['expect_absent']!r}")
+            wrong.append(f"found {pc['expect_absent']!r}")
         if "expect_empty" in pc and any(o.strip() for o in raw):   # per host: the host labels are not output
             ok = False
-            why.append("output not empty")
-        detail = "ok" if ok else f"{'; '.join(why)} — output: {' | '.join(shown)[:200]!r}"
+            wrong.append("output not empty")
+        detail = "ok" if ok else f"{'; '.join(wrong)} — output: {' | '.join(shown)[:200]!r}"
         results.append(Result(f"world:{pc['name']}", ok, detail))
     return results
 
@@ -395,7 +396,7 @@ class WorldContext:
     metrics: dict = field(default_factory=dict)
 
 
-async def world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) -> list[Result]:
+async def world_checks(scen: ScenarioSpec, res: RunResult, metrics: dict | None = None) -> list[Result]:
     """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
     they need — a queue watched for minutes after a stop — run AFTER the agent and BEFORE the
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
@@ -421,7 +422,7 @@ async def world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) -> 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def run_endpoint_ids(res) -> list[str]:
+def run_endpoint_ids(res: RunResult | None) -> list[str]:
     """The endpoint uuid(s) THIS run dispatched to, read off its own tool results (`endpoint_id`)."""
     out: list[str] = []
     for c in (res.trace.calls if res is not None else []):
@@ -438,6 +439,7 @@ async def run_hook(hook: dict) -> dict:
     fails it unless some node printed that text. `world: "stop_manager"`: stop this run's manager where it runs."""
     name = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
     stop_manager = hook.get("world") == "stop_manager"
+    hosts: Sequence[str | None]
     if stop_manager:
         # On EVERY login node, each acting only if the manager is in its own ps (cluster_ops.stop_here_cmd, the
         # teardown's fix): sent to the round-robin alias, a stop can land on the other node, act on the NFS-shared
@@ -507,7 +509,7 @@ async def _poll_until(hook: dict, name: str) -> dict | None:
         await asyncio.sleep(every)
 
 
-def midrun_hooks_row(declared: list[dict], record: list[dict]) -> Result:
+def midrun_hooks_row(declared: Sequence[dict], record: list[dict]) -> Result:
     """`harness:midrun_hooks`: a chaos scenario's premise is that its fault was injected. Every declared hook must be in
     the record — fired or NEVER FIRED; one in neither was lost (its action raised before it was recorded) — and every
     fired hook must have done its job (rc 0). A hook that never fired means the agent never reached the trigger, and

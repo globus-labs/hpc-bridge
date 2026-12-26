@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from agentic.harness import provenance
-from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.operators.runner import RunResult, run_scenario
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup
@@ -35,7 +36,9 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
     splits the bundle on the markers and rebuilds each phase with its own reader. `prompts`: the prompt a phase was
     given when it was COMPOSED from the conversation so far (a callable phase prompt — the agent cells' follow-up
     turns, agent_cells.py), kept in its marker as `prompt` so the bundle shows what the agent was told."""
-    calls, text_at, text_phase = [], [], []
+    calls: list[ToolCall] = []
+    text_at: list[int] = []
+    text_phase: list[int] = []
     for k, r in enumerate(results):
         at = getattr(r.trace, "text_at", None) or []
         if len(at) == len(r.trace.texts):   # positions, shifted past the earlier phases' calls
@@ -64,7 +67,7 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
                      messages=messages, dialogue=dialogue, arrivals=arrivals)
 
 
-def phase_spec(phase, fill=lambda x: x) -> dict:
+def phase_spec(phase: str | dict[str, Any], fill: Callable[[str], str] = lambda x: x) -> dict:
     """One PHASES entry as a dict. A string is a prompt for the cell's own operator (every chain before 2026-10-30); a
     dict may also name ANOTHER operator for its phase — `{"operator": "script", "script": <async fn(ops)>, "server":
     "previous"}` runs a scripted session (script_runner), on an older hpc-bridge release when `server` says so —
@@ -127,12 +130,12 @@ def server_release(slot: str, root: Path | None = None) -> dict:
     )
     current = pyproject_version(provenance.REPO_ROOT)
     if slot == "current":
-        got = installed_version(provenance.REPO_ROOT / ".venv") or current
+        got: str | None = installed_version(provenance.REPO_ROOT / ".venv") or current
         return {"slot": slot, "want": current, "version": got, "current": current, "ok": got == current}
     info = installed(slot, root or ROOT) or {}
     want = slot if slot != "previous" else info.get("version")
     got = installed_version(slot_dir(slot, root or ROOT) / "venv")
-    older = bool(got) and (version_key(got) or ()) < (version_key(current) or ())
+    older = bool(got and (version_key(got) or ()) < (version_key(current) or ()))
     return {"slot": slot, "want": want, "version": got, "commit": info.get("commit"), "date": info.get("date"),
             "current": current, "ok": bool(want) and got == want and older}
 
@@ -190,8 +193,9 @@ def phase_label(spec: dict, operator: str) -> str:
     return operator
 
 
-async def run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user_goal, no_skill, run_agent=None, operator="claude",
-                    facility: str = "", ssh_host: str = ""):
+async def run_chain(phases: list[dict], scen: ScenarioSpec, *, model: str, effort: str | None, persona: str | None,
+                    user_goal: str, no_skill: bool, run_agent: Callable[..., Awaitable[RunResult]] | None = None,
+                    operator: str = "claude", facility: str = "", ssh_host: str = "") -> RunResult:
     """A cross-restart reuse CHAIN: each phase is a SEPARATE agent session (a fresh MCP server —
     the "restart"), sharing this run's facility id + pool user with NO teardown between. So a
     later phase's cold server must reattach (find_online_endpoint) to the endpoint an earlier
@@ -211,7 +215,7 @@ async def run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user_
     `chain_failure` says which and why, and run.py reports the cell SETUP FAILED (the phases after it would be graded
     against a world nobody made)."""
     delay = max(0, int(scen.interphase_delay_s))
-    run_agent = run_agent or run_scenario
+    drive: Callable[..., Awaitable[RunResult]] = run_agent or run_scenario
     mixed = any(spec.get("script") is not None or spec.get("when") is not None for spec in phases)
     results: list[RunResult] = []
     labels: list[str] = []
@@ -247,12 +251,12 @@ async def run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user_
             # a phase whose user answers between turns (agent_cells.py): the operator must not say there is no human,
             # nor keep a tool that answers for the user (hermes' `clarify`, one-shot)
             between = {"user_between_turns": True} if spec.get("user_between_turns") else {}
-            r = await run_agent(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
-                                persona=persona, user_goal=user_goal, ablate_skill=no_skill,
-                                max_turns=scen.max_turns,
-                                extra_env=setup.scenario_server_env(scen),
-                                midrun_hooks=scen.midrun_hooks if not agent_ran else None,
-                                hook_runner=postchecks.run_hook, **between)
+            r = await drive(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
+                            persona=persona, user_goal=user_goal, ablate_skill=no_skill,
+                            max_turns=scen.max_turns,
+                            extra_env=setup.scenario_server_env(scen),
+                            midrun_hooks=scen.midrun_hooks if not agent_ran else None,
+                            hook_runner=postchecks.run_hook, **between)
             agent_ran = True
         results.append(r)
         labels.append(label)

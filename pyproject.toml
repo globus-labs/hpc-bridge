@@ -86,7 +86,8 @@ ignore = ["SIM105", "RUF001", "RUF002", "RUF003", "ISC004", "PLW1510", "RUF005"]
 [tool.mypy]
 python_version = "3.11"
 files = ["src/hpc_bridge", "live",   # live/: the live facility runner (a top-level folder beside src/)
-         "agentic/harness/world", "agentic/harness/operators", "agentic/harness/provenance.py", "agentic/harness/infra.py"]
+         "agentic/harness/world", "agentic/harness/operators", "agentic/harness/provenance.py", "agentic/harness/infra.py",
+         "agentic/harness/spec.py", "agentic/harness/grading.py", "agentic/harness/run.py", "agentic/harness/regrade.py"]
 ignore_missing_imports = true      # mcp / globus_sdk / globus_compute_sdk stubs are partial
 warn_unused_ignores = true
 warn_redundant_casts = true
@@ -116,8 +117,9 @@ strict_equality = true
 extra_checks = true
 disallow_subclassing_any = true
 
-[[tool.mypy.overrides]]            # strict on the agentic harness: what builds a run's world and drives its agent
-module = ["agentic.harness.world.*", "agentic.harness.operators.*", "agentic.harness.provenance", "agentic.harness.infra"]
+[[tool.mypy.overrides]]            # strict on the agentic harness: all but its graders
+module = ["agentic.harness.world.*", "agentic.harness.operators.*", "agentic.harness.provenance", "agentic.harness.infra",
+          "agentic.harness.spec", "agentic.harness.grading", "agentic.harness.run", "agentic.harness.regrade"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

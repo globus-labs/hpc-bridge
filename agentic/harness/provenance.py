@@ -76,7 +76,7 @@ def _block_lines(block: Any) -> list[str]:
     return []
 
 
-def _transcript_md(config: dict, messages: list[Any], dialogue: list[Any],
+def _transcript_md(config: dict, messages: list[Any], dialogue: list[Any] | None,
                    grading: list[Any], rc: int | None, gating: list[str] | None = None,
                    result: str | None = None, failed: list[str] | None = None,
                    infra_reason: str | None = None, setup_failure: str | None = None) -> str:
@@ -135,7 +135,7 @@ def write_run_record(
     *,
     config: dict,
     messages: list[Any],
-    dialogue: list[Any],
+    dialogue: list[Any] | None,
     grading: list[Any],
     final: Any,
     rc: int | None,
@@ -243,7 +243,7 @@ def _tokens_from_storage_db(path: Path) -> list[str]:
 
     out: set[str] = set()
 
-    def walk(o) -> None:
+    def walk(o: Any) -> None:
         if isinstance(o, dict):
             for k, v in o.items():
                 if isinstance(v, str) and "token" in str(k).lower() and len(v) >= 16:

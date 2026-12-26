@@ -9,12 +9,15 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators.proctree import stop_tree
+from agentic.harness.operators.runner import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup
 from agentic.harness.world.cluster_ops import (
@@ -92,7 +95,7 @@ class _Budget:
         return None if left < 3 else int(min(default, left))
 
 
-def _on_hosts(cmd: str, hosts: list[str | None], timeout: int) -> list[tuple[int, str]]:
+def _on_hosts(cmd: str, hosts: Sequence[str | None], timeout: int) -> list[tuple[int, str]]:
     """One command on several login nodes at once (results in `hosts` order)."""
     if len(hosts) == 1:
         return [setup.ssh_run(cmd, timeout=timeout, host=hosts[0])]
@@ -127,7 +130,7 @@ def _own_block_scripts(last: int = 20) -> list[str]:
     return [str(r["script_path"]) for r in rows if r["script_path"]][-last:]
 
 
-def teardown(scen: ScenarioSpec, res=None, *,
+def teardown(scen: ScenarioSpec, res: RunResult | None = None, *,
              budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
     """Tear down THIS RUN's endpoint and blocks — and nothing else the pool user owns — unless the
     scenario keeps state for a reuse chain (TEARDOWN != 'delete'). Runs AFTER postchecks so cleanup
@@ -176,7 +179,7 @@ def teardown(scen: ScenarioSpec, res=None, *,
     probe: tuple[list[str], list[str]] | None = None
     delete = 'echo "no HPC_BRIDGE_ENDPOINT_NAME: endpoint left in place (never enumerate-delete; see agentic/sweep_pool_user.sh)"'
     delete_host: str | None = None
-    hosts = setup.login_hosts() or [None]
+    hosts: Sequence[str | None] = setup.login_hosts() or [None]
     if name:
         try:
             stop_cmd = stop_here_cmd(name)
@@ -276,7 +279,7 @@ def probe_leftovers(name: str, eids: list[str] | None = None, *, tries: int = 10
         return [], [f"all (bad name: {exc})"]
     left: list[str] = []
     unverifiable: list[str] = []
-    hosts = setup.login_hosts() or [None]
+    hosts: Sequence[str | None] = setup.login_hosts() or [None]
     for h, (rc, out) in zip(hosts, _on_hosts(cmd, hosts, timeout), strict=True):
         if rc != 0 or "HPCB_UNVERIFIABLE" in out:
             unverifiable.append(f"{h or 'login'} ({f'ssh rc={rc}' if rc else 'no ps there'})")
@@ -317,9 +320,11 @@ def no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[s
 _DEREGISTER_PY = ("import sys; from agentic.harness.world.cluster_ops import delete_records; "
                   "import globus_compute_sdk as g; print('\\n'.join(delete_records(g.Client(), sys.argv[2:], sys.argv[1])))")
 
+_Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 
-def _deregister_endpoints(eids: list[str], client_factory=None, *, name: str = "", runner=None,
-                          timeout: int = 60) -> str:
+
+def _deregister_endpoints(eids: list[str], client_factory: Callable[[], Any] | None = None, *, name: str = "",
+                          runner: _Runner | None = None, timeout: int | None = 60) -> str:
     """Delete this run's endpoint RECORDS from the Globus Compute service by uuid, from here (the jail holds the
     identity's tokens). `gce delete` on the login node only deregisters when the pool user's copy of the
     credentials is still there — after the product's own teardown wiped them (or when the delete itself failed
@@ -348,7 +353,8 @@ def _deregister_endpoints(eids: list[str], client_factory=None, *, name: str = "
     return "; ".join(delete_records(client, eids, name))
 
 
-def _deregister_in_project_env(eids: list[str], runner=None, *, name: str = "", timeout: int = 60) -> str:
+def _deregister_in_project_env(eids: list[str], runner: _Runner | None = None, *, name: str = "",
+                               timeout: int | None = 60) -> str:
     # --frozen --offline: the environment was synced when the image was built; never re-resolve or download here
     argv = ["uv", "run", "--frozen", "--offline", "--directory", str(provenance.REPO_ROOT), "--extra", "integration",
             "python",

@@ -61,7 +61,7 @@ def _endpoint_name(facility: str) -> str:
     return f"hpc-bridge-{key}"
 
 
-def _side_streams(res) -> dict[str, list] | None:
+def _side_streams(res: RunResult | None) -> dict[str, list] | None:
     """The bundle's extra JSONL files (provenance.write_run_record `extra_jsonl`), or None."""
     out: dict[str, list] = {}
     tap = os.environ.get(TAP_ENV, "").strip()
@@ -178,7 +178,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     # single PROMPT is just the one-phase case.
     # Literal {facility} substitution, NOT str.format: a prompt may embed a code block with other
     # braces (e.g. a #21 probe's `f'{x}'`), which str.format would choke on with a KeyError.
-    fill = lambda s: fill_prompt(s, facility=facility, ssh_host=ssh_host)  # noqa: E731 - two tokens, one place
+    def fill(text: str) -> str:
+        return fill_prompt(text, facility=facility, ssh_host=ssh_host)
+
     phases = [chain.phase_spec(p, fill) for p in scen.phases]
     agent_prompts = [p["prompt"] for p in phases if p.get("script") is None and isinstance(p.get("prompt"), str)
                      and p.get("prompt")]
@@ -560,7 +562,7 @@ def main() -> None:
     sys.exit(asyncio.run(_main(args)))
 
 
-async def _main(args) -> int:
+async def _main(args: argparse.Namespace) -> int:
     """SIGTERM (`docker stop` -> entrypoint.sh) CANCELS the run task through asyncio's own signal handling, so
     `_run`'s `finally` (teardown + bundle) executes on the loop. A plain `signal.signal` handler that raised
     KeyboardInterrupt from inside the loop's select() tore the process down instead — no teardown, no bundle (live

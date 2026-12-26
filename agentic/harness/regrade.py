@@ -19,12 +19,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 
 from agentic.harness.checks.invariants import (
     FLOOR_NAMES,
     OPERATOR_PREFERENCE_GRADERS,
+    ToolCall,
     Trace,
     check_all,
     dialogue_positions,
@@ -72,8 +74,8 @@ def _setenv(k: str, v: str | None) -> None:
 def _scenario_modules() -> dict[str, ModuleType]:
     """The cached modules that are scenario FILES (a test's stand-in module, with no file, is not one)."""
     return {k: m for k, m in list(sys.modules.items())
-            if getattr(m, "__file__", None) and Path(m.__file__).parent.name == SCENARIOS_DIR.name
-            and Path(m.__file__).parent.resolve() == SCENARIOS_DIR}
+            if (file := getattr(m, "__file__", None)) and Path(file).parent.name == SCENARIOS_DIR.name
+            and Path(file).parent.resolve() == SCENARIOS_DIR}
 
 
 def _set_on_package(name: str, module: ModuleType | None) -> None:
@@ -127,7 +129,8 @@ def _first_line(d: Path) -> dict:
         for line in fh:
             if line.strip():
                 try:
-                    return json.loads(line)
+                    row: dict = json.loads(line)
+                    return row
                 except json.JSONDecodeError:
                     return {}
     return {}
@@ -168,7 +171,10 @@ def chain_trace(rows: list) -> Trace:
             phases.append((int(m["chain_phase"]), []))
         elif phases:
             phases[-1][1].append(m)
-    calls, texts, text_at, text_phase = [], [], [], []
+    calls: list[ToolCall] = []
+    texts: list[str] = []
+    text_at: list[int] = []
+    text_phase: list[int] = []
     scripted = [int(m["chain_phase"]) for m in rows if isinstance(m, dict) and "chain_phase" in m
                 and str(m.get("operator") or "").startswith("script")]
     for k, seg in phases:
@@ -204,7 +210,8 @@ def _preflight(rec: dict) -> str | None:
     return None if pre is None else str(pre.get("detail") or "the model endpoint was unhealthy before launch")
 
 
-def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str], postchecks=()) -> str | None:
+def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str],
+                 postchecks: Sequence[dict] = ()) -> str | None:
     """Why a bundle that fails is INFRA, as run.py decided it live (infra.py), or None. `postchecks`: the scenario's
     POSTCHECKS, which say which stored world failures only found missing what the agent's work would have left."""
     if not crit_fail_names or rec.get("rc") == 3 or rec.get("result") not in (None, "OK", "FAILED", "INFRA"):
@@ -252,7 +259,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         t.user_said_at = dialogue_positions(rec.get("dialogue"))
         # under THIS bundle's run env: its graders are this run's. A scenario that is gone has none, nor any gate, of its own
         scen = load_scenario(scen_name, rec) or ScenarioSpec(name=scen_name)
-        t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
+        t.preapproved_blocks = scen.preapproved_blocks   # as run.py stamps it live
         # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
         # the scenario's USER_SECRETS (a fixture in the module: the replay compares exactly what the live run did)
         results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
