@@ -849,8 +849,8 @@ def _sh(cmd, env):
 def _stub_cluster(tmp_path, *, qstat="", squeue="", user="hpcbridge-test-00", cancel_rc=0, cancel_err=""):
     """A PATH of stand-ins for one login node: `qstat` / `squeue` print a canned listing, `whoami` names the pool user,
     `qdel` / `scancel` log their arguments and exit `cancel_rc` with `cancel_err` on stderr, and `sed` does what the
-    GNU one-liner does (join `qstat -f`'s 80-column continuations: drop every newline+tab) — BSD sed cannot run it, and
-    test_pbs_cancel_reads_the_marker_through_a_wrapped_line pins the expression itself. Returns (env, the cancel log path)."""
+    GNU one-liner does (join `qstat -f`'s 80-column continuations: drop every newline+tab), since BSD sed cannot run it: on
+    Linux the real one runs. Returns (env, the cancel log path)."""
     import os
     import sys
     d = tmp_path / "bin"
@@ -865,6 +865,8 @@ def _stub_cluster(tmp_path, *, qstat="", squeue="", user="hpcbridge-test-00", ca
         "whoami": f"#!/bin/sh\necho {user}\n",
         "sed": f"#!{py}\nimport sys; sys.stdout.write(sys.stdin.read().replace('\\n\\t', ''))\n",
     }
+    if sys.platform.startswith("linux"):
+        del stubs["sed"]
     for cancel in ("qdel", "scancel"):
         stubs[cancel] = (f"#!{py}\nimport sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
                          f"sys.stderr.write({cancel_err!r})\nsys.exit({cancel_rc})\n")

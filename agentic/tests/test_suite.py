@@ -624,7 +624,7 @@ def test_the_clean_up_goes_on_to_the_next_cell_when_one_fails(monkeypatch, capsy
         ran.append(argv)
         if len(ran) == 1:
             raise subprocess.TimeoutExpired(argv, 60)
-        return subprocess.CompletedProcess(argv, 0, f"{BEGAN + 60}\n11111111-2222-3333-4444-555555555555\n", "")
+        return subprocess.CompletedProcess(argv, 0, f"HPCB_SAID\n{BEGAN + 60}\n11111111-2222-3333-4444-555555555555\n", "")
 
     monkeypatch.setattr(suite.subprocess, "run", run)
     monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
@@ -654,8 +654,9 @@ def test_the_clean_up_signs_in_with_the_key_the_cells_used(monkeypatch, tmp_path
 BEGAN = 1798279200   # 2026-12-26 10:00:00 UTC: when the abandoned cell of these tests was started
 
 # A login node's `squeue` and `qstat -f`, which print a time as the real ones do: in the zone and, on Slurm, the format the
-# environment asks for (`old`: a Slurm that knows no format). `squeue` lists the user it is asked for, `qstat -f` everybody.
-# A job that was cancelled is still there, ending.
+# environment asks for (`old`: a Slurm that knows no format). `squeue` lists the user it is asked for, `qstat -f` everybody,
+# and that one goes on in a next line, after a tab, where a line is longer than `fold`. A job that was cancelled is still
+# there, ending. One named `uep.<…>` is a block Globus Compute submitted: that is in the path of its output.
 _JOBS = """#!{python}
 import json, os, sys, time
 def jobs():
@@ -663,32 +664,40 @@ def jobs():
     cancelled = open(log).read().replace(".pbsserver", "").split() if {obeys} and os.path.exists(log) else []
     for jid, state, name, user, at in json.load(open({jobs!r})):
         yield jid, {ending!r} if jid.split("_")[0] in cancelled else state, name, user, at
+def output(name, user):
+    return f"/home/{{user}}/.globus_compute/{{name}}/submit_scripts/block-0.stdout" if name.startswith("uep.") else "/dev/null"
 """
 _SQUEUE = _JOBS + """
 asked = dict(zip(sys.argv, sys.argv[1:]))
 fmt = "%Y-%m-%dT%H:%M:%S" if {old} else os.environ.get("SLURM_TIME_FORMAT", "%Y-%m-%dT%H:%M:%S")
 for jid, state, name, user, at in jobs():
-    if user == asked["-u"] and "-o" in asked:
+    if user == asked["-u"] and "-O" in asked:
+        print(f"{{jid:<24}}{{output(name, user):<1024}}")
+    elif user == asked["-u"]:
         when = time.strftime(fmt, time.localtime(at)) if at else "N/A"
         print(asked["-o"].replace("%i", jid).replace("%F", jid.split("_")[0]).replace("%t", state).replace("%j", name)
               .replace("%V", when))
 """
 _QSTAT = _JOBS + """
 for jid, state, name, user, at in jobs():
-    print(f"Job Id: {{jid}}.pbsserver\\n    Job_Name = {{name}}\\n    Job_Owner = {{user}}@login\\n    job_state = {{state}}\\n"
-          f"    queue = workq" + (f"\\n    ctime = {{time.ctime(at)}}\\n    mtime = {{time.ctime(at + 5)}}" if at else ""))
+    print(f"Job Id: {{jid}}.pbsserver")
+    for line in (f"    Job_Name = {{name}}", f"    Job_Owner = {{user}}@login", f"    job_state = {{state}}", "    queue = workq",
+                 *((f"    ctime = {{time.ctime(at)}}", f"    mtime = {{time.ctime(at + 5)}}") if at else ()),
+                 f"    Output_Path = login:{{output(name, user)}}"):
+        print("\\n\\t".join(line[i:i + {fold}] for i in range(0, len(line), {fold})))
 """
 
 
-def _login_node(monkeypatch, tmp_path, *jobs, old: bool = False, ahead_s: int = 0, **stubs):
+def _login_node(monkeypatch, tmp_path, *jobs, old: bool = False, ahead_s: int = 0, fold: int = 79, profile: str = ":", **stubs):
     """The suite's ssh runs its command in a shell of this machine's, as the user it signs in as, on a login node in Tokyo
     with `jobs` in the queue: (id, state, name, user, when it was submitted) each. It is 21 hours after `BEGAN` here, and
-    there too, but for the `ahead_s` seconds its clock is ahead. Returns the log of the cancels."""
+    there too, but for the `ahead_s` seconds its clock is ahead. The user's login `profile` runs first. Returns the log of
+    the cancels."""
     env, log = _stub_cluster(tmp_path, **stubs)
     (tmp_path / "jobs.json").write_text(json.dumps(jobs))
     for name, body, ending in (("squeue", _SQUEUE, "CG"), ("qstat", _QSTAT, "E")):
         (tmp_path / "bin" / name).write_text(body.format(
-            python=sys.executable, jobs=str(tmp_path / "jobs.json"), old=old, log=str(log), ending=ending,
+            python=sys.executable, jobs=str(tmp_path / "jobs.json"), old=old, log=str(log), ending=ending, fold=fold,
             obeys=not stubs.get("cancel_rc")))
     monkeypatch.setattr(suite.time, "time", lambda: BEGAN + 21 * 3600 + 0.5)
     (tmp_path / "bin" / "date").write_text(f'#!/bin/sh\n[ "$*" = +%s ] && echo {BEGAN + 21 * 3600 + ahead_s}\n')
@@ -700,8 +709,8 @@ def _login_node(monkeypatch, tmp_path, *jobs, old: bool = False, ahead_s: int = 
     def ssh(argv, **kw):
         assert argv[0] == "ssh"
         user = next(word for word in argv if "@" in word).split("@")[0]
-        return shell(["bash", "-c", argv[-1]], **kw, env={**env, "HOME": str(tmp_path / "home"), "TZ": "Asia/Tokyo",
-                                                          "SIGNED_IN_AS": user})
+        return shell(["bash", "-c", f"{profile}; {argv[-1]}"], **kw, env={
+            **env, "HOME": str(tmp_path / "home"), "TZ": "Asia/Tokyo", "LC_ALL": "C", "SIGNED_IN_AS": user})
 
     monkeypatch.setattr(suite.subprocess, "run", ssh)
     monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
@@ -712,9 +721,18 @@ def _own(n: int, kind: str = "job") -> str:
     return f"hpcb-{kind}-{n:012x}"
 
 
-@pytest.mark.parametrize(("scheduler", "old"), [("slurm", False), ("slurm", True), ("pbs", False)], ids=["slurm", "old-slurm", "pbs"])
+def _registered(tmp_path, runid: str, eid: str) -> None:
+    """The cell's endpoint, as its own directory on the login node says it."""
+    d = tmp_path / "home/.globus_compute" / f"hpc-bridge-fake-{runid}"
+    d.mkdir(parents=True)
+    (d / "endpoint.json").write_text(json.dumps({"endpoint_id": eid}))
+
+
+# `fold`: a name, an owner or a time that goes on in the next line of `qstat -f`
+@pytest.mark.parametrize(("scheduler", "how"), [("slurm", {}), ("slurm", {"old": True}), ("pbs", {}), ("pbs", {"fold": 25})],
+                         ids=["slurm", "old-slurm", "pbs", "pbs-folded"])
 def test_the_clean_up_cancels_the_jobs_hpc_bridge_submitted_in_the_abandoned_cell_and_no_others(monkeypatch, tmp_path, capsys,
-                                                                                                scheduler, old):
+                                                                                                scheduler, how):
     # they carry no endpoint's marker, so they were left to run (and bill) after a killed cell
     waiting, ending = ("PD", "CG") if scheduler == "slurm" else ("Q", "E")
     me, other = "hpcbridge-test-00", "hpcbridge-test-01"
@@ -727,7 +745,8 @@ def test_the_clean_up_cancels_the_jobs_hpc_bridge_submitted_in_the_abandoned_cel
         ("45", "R", _own(0xb1), me, BEGAN - 60),                  # an earlier cell's of this user, left on purpose
         ("46", "R", _own(0xc1), other, BEGAN + 60),               # a cell that runs beside it
         ("47", "R", "hpcb-sat", me, BEGAN + 60),                  # a scenario's own: its CLEANUP knows it
-        ("48", "R", "my-analysis", me, BEGAN + 60), old=old)
+        ("48", "R", "my-analysis", me, BEGAN + 60),
+        ("49", "R", "hpcb-job-0a-mine", me, BEGAN + 60), ("50", "R", "my-hpcb-job-0a", me, BEGAN + 60), **how)
     suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
     ids = "41 42 43" if scheduler == "slurm" else "41.pbsserver 42.pbsserver 43.pbsserver"
     assert log.read_text() == ids + "\n"
@@ -748,6 +767,21 @@ def test_the_cells_start_is_read_off_the_login_nodes_clock(monkeypatch, tmp_path
     suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
     assert log.read_text().replace(".pbsserver", "") == "41\n"
     assert "own jobs — left: 45" in capsys.readouterr().out.replace(".pbsserver", "")
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_what_a_login_profile_prints_is_neither_the_time_nor_an_endpoint(monkeypatch, tmp_path, capsys, scheduler):
+    # each line after the first was read as an endpoint's id: a blank one made the marker `uep.`, which all their blocks carry
+    me, mine, other = "hpcbridge-test-00", "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-000000000000"
+    log = _login_node(
+        monkeypatch, tmp_path, ("41", "R", _own(1), me, BEGAN + 60), ("45", "R", _own(2), me, BEGAN - 60),
+        ("51", "R", f"uep.{mine}.0a", me, BEGAN + 60), ("52", "R", f"uep.{other}.0a", me, BEGAN + 60),
+        profile=f"echo {BEGAN - 3600}; echo; echo Your last session was; echo {other}")
+    _registered(tmp_path, f"{BEGAN}-77-1", mine)
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
+    assert set(log.read_text().replace(".pbsserver", "").split()) == {"41", "51"}
+    said = capsys.readouterr().out.replace(".pbsserver", "")
+    assert "own jobs — cancelled: 41\n" in said and "its endpoint — cancelled: 51\n" in said and "last session" not in said
 
 
 def test_a_login_node_that_does_not_tell_its_time_loses_no_job_and_it_is_said(monkeypatch, tmp_path, capsys):
@@ -772,10 +806,12 @@ def test_a_queue_that_cannot_be_read_is_not_an_empty_one(monkeypatch, tmp_path, 
     me = "hpcbridge-test-00"
     log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, BEGAN + 60))
     (tmp_path / "bin" / ("squeue" if scheduler == "slurm" else "qstat")).write_text("#!/bin/sh\nexit 3\n")
+    _registered(tmp_path, f"{BEGAN}-77-1", "11111111-2222-3333-4444-555555555555")
     suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
     said = capsys.readouterr().out
-    assert not log.exists() and "own jobs — NOT KNOWN: the queue could not be read (rc=3)\n" in said
-    assert "own jobs — cancelled: none" not in said
+    assert not log.exists() and "cancelled: none" not in said
+    for whose in ("hpc-bridge's own jobs", "its endpoint"):
+        assert f"   {whose} — NOT KNOWN: the queue could not be read (rc=3)\n" in said
 
 
 def test_a_job_array_is_cancelled_whole_by_its_own_id(monkeypatch, tmp_path):
