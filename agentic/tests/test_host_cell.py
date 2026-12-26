@@ -189,7 +189,7 @@ def test_a_dry_run_says_every_reason_a_run_would_be_refused(desk):
     before = _written(desk)
     os.environ["HPCB_OPERATOR"] = "codex"
     assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 2
-    for why in ("no spend left", "codex has a shell of its own", "is for fake only", "NODE_ACTIONS"):
+    for why in ("no spend left", "operator codex may not drive a real facility", "is for fake only", "NODE_ACTIONS"):
         assert why in desk.out
     assert "WOULD NOT RUN" in desk.out and _written(desk) == before
 
@@ -257,10 +257,17 @@ def test_a_run_id_is_used_once(desk):
     assert "is there already: give another HPCB_RUNID" in _refused(desk)
 
 
-@pytest.mark.parametrize("operator", ["codex", "pi", "hermes21", "agy"])
-def test_an_operator_with_a_shell_of_its_own_is_refused(desk, operator):
+@pytest.mark.parametrize("operator", [*cell.OPERATORS, "next-years-agent"])
+def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(desk, monkeypatch, operator):
+    """The others are command-line agents with a shell, which would run on the maintainer's own machine. A new operator
+    is refused until it is named."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "made-up")
+    desk.scenario('PROMPT = "Connect to {facility}."\nasync def SCRIPT(ops): pass\n')
     os.environ["HPCB_OPERATOR"] = operator
-    assert f"operator {operator} has a shell of its own on this machine" in _refused(desk)
+    if operator in ("claude", "alcf", "script"):
+        assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0, desk.out
+    else:
+        assert f"operator {operator} may not drive a real facility" in _refused(desk)
 
 
 @pytest.mark.parametrize(("source", "why"), [
@@ -278,6 +285,7 @@ def test_an_operator_with_a_shell_of_its_own_is_refused(desk, operator):
     ('REQUIRES = {"mfa": "totp"}\n', "needs mfa"),               # what is not known of a facility is not met
     ("NEEDS_COMPUTE_NODE = 4\n", "needs 4 compute nodes"),
     ('EXTRA_ENV = {"HPC_BRIDGE_ACCOUNT": "other"}\n', "HPC_BRIDGE_ACCOUNT"),
+    ('EXTRA_ENV = {"HPC_BRIDGE_REACH": "1"}\n', "needs the batch, job, campaign or swarm tools"),
     ("TRUST_HOST_KEY = False\n", "TRUST_HOST_KEY"),
     ('FACILITY_ID = "anvil"\n', "is about another facility"),
     ('POSTCHECKS = [{"name": "x", "cmd": "true"}]\n', "commands of its own on the login node (POSTCHECKS)"),
@@ -374,11 +382,39 @@ def test_claude_is_refused_without_its_login_or_its_package(desk, monkeypatch):
     assert "uv run --with claude-agent-sdk==" in _refused(desk)
 
 
-def test_a_simulated_user_needs_claudes_login_whatever_the_operator(desk, monkeypatch):
+def test_a_persona_the_caller_adds_is_held_against_the_operator(desk):
     os.environ["HPCB_PERSONA"] = "cooperative"
+    assert "operator script cannot drive a_scenario: an interactive persona" in _refused(desk)
+
+
+def _on_a_keyless_endpoint(desk: Desk, **more: str) -> None:
+    """The `alcf` operator with a simulated user, on an endpoint that no bearer is minted for."""
+    desk.scenario('PERSONA = "cooperative"\n')
+    os.environ.update({"HPCB_OPERATOR": "alcf", "HPCB_ALCF_NO_AUTH": "1", "HPCB_ALCF_BASE_URL": "http://127.0.0.1:9/v1", **more})
+
+
+def test_a_user_whom_claude_plays_needs_its_login_and_package(desk, monkeypatch):
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")       # cell.sign_in hands that one to the claude operator only
+    _on_a_keyless_endpoint(desk, HPCB_SIM_BACKEND="claude")
     assert "no login for Claude" in _refused(desk)
+    os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "made-up"
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    assert "uv run --with claude-agent-sdk==" in _refused(desk)
+    os.environ["HPCB_SIM_BACKEND"] = "another"
+    assert "HPCB_SIM_BACKEND=another is no model that plays the user" in _refused(desk)
+
+
+def test_a_user_whom_the_alcf_model_plays_needs_nothing_of_claudes(desk, monkeypatch):
+    """Beside the `alcf` operator that is so unless the caller says otherwise, also when Claude's login is at hand."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "made-up")
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    _on_a_keyless_endpoint(desk, HPCB_CLI_TURN_TIMEOUT_S="600")
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    env = desk.child["env"]
+    assert env["ALCF_INFERENCE_TOKEN"] and env["HPCB_ALCF_BASE_URL"] == "http://127.0.0.1:9/v1"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env            # run.py would take the user for Claude's
+    assert env["HPCB_CLI_TURN_TIMEOUT_S"] == "600"         # the operator's own time limit
 
 
 def test_without_the_projects_environment_it_says_how_to_start_it(desk, monkeypatch):
@@ -409,10 +445,13 @@ def test_the_run_is_a_process_of_this_machine_with_folders_of_its_own(desk):
     assert not any("exit" in call or "stop" in call for call in desk.ssh)
 
 
-def test_an_api_key_never_wins_over_the_subscription(desk):
-    os.environ.update({"CLAUDE_CODE_OAUTH_TOKEN": "made-up", "ANTHROPIC_API_KEY": "made-up-too"})
+@pytest.mark.parametrize(("operator", "kept"), [("claude", {"CLAUDE_CODE_OAUTH_TOKEN"}), ("script", set())])
+def test_the_run_gets_the_model_logins_it_uses_and_no_other(desk, operator, kept):
+    """An API key would win over the subscription's login, and a script needs none."""
+    logins = {name: "made-up" for name in host_cell.MODEL_LOGINS}
+    os.environ.update({"HPCB_OPERATOR": operator, **logins})
     assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
-    assert desk.child["env"]["ANTHROPIC_API_KEY"] == ""
+    assert set(logins) & set(desk.child["env"]) == kept
 
 
 @pytest.mark.parametrize("route", ["personal", "facility"])

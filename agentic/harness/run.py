@@ -199,6 +199,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     # Operator dispatch: every operator drives the SAME scenario + graders.
     # What an operator cannot drive is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
     # operators are autonomous-only and serve `cmd` hooks through the server's journal.
+    if run is not None and operator not in real_facility.OPERATORS:   # the plan refused it already: this is the last word
+        print(f"RESULT: SKIPPED — the {operator} operator may not drive a real facility")
+        return None
     reason = operator_refusal(operator, persona=persona, phases=scen.phases, hooks=scen.midrun_hooks)
     if reason:
         print(f"RESULT: SKIPPED — the {operator} operator does not support {reason} yet")

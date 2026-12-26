@@ -22,6 +22,11 @@ from typing import Any
 from agentic.harness.checks import own_jobs
 
 RUN_FILE = "HPCB_FACILITY_RUN"   # the environment variable that names the run's file
+# The operators that may drive a real facility: the ones that act through hpc-bridge's tools and in no other way. Claude
+# Code has its built-in tools taken away (mcp_only.py), `alcf` never had any, and `script` is a scenario's own calls. The
+# others are command-line agents with a shell, which would run on the maintainer's machine, beside his keys and his open
+# ssh sign-ins. An operator that is not named here is refused.
+OPERATORS = ("claude", "alcf", "script")
 REPO = Path(__file__).resolve().parents[3]
 
 # The interpreter and its import path: this checkout's code, and nothing from the folder a process is started in.

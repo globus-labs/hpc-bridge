@@ -32,7 +32,7 @@ from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.midrun_hooks import HookWatcher
-from agentic.tests._support import add_scenarios, forget
+from agentic.tests._support import add_scenarios, completion, fake_alcf, forget
 
 HERE = Path(__file__).resolve().parent
 _ASK = runner_module.HumanSim._ask   # the real one: the fixture below replaces it
@@ -693,6 +693,16 @@ def test_on_a_facility_the_simulated_user_has_no_tools_either(monkeypatch, facil
     asyncio.run(_ASK(runner.HumanSim(persona="cooperative", goal="x"), "p", "s"))
     assert seen[0]["tools"] == [] and seen[0]["strict_mcp_config"] and seen[0]["cwd"] == str(facility.scratch)
     assert "tools" not in seen[1] and "cwd" not in seen[1]
+
+
+def test_on_a_facility_a_simulated_user_on_alcf_is_asked_for_words_only(monkeypatch, facility, runner):
+    with fake_alcf([completion('{"action": "conclude"}')]) as alcf:
+        for name, value in alcf.settings().items():
+            monkeypatch.setenv(name, value)
+        user = runner.HumanSim(persona="cooperative", goal="x", backend="alcf")
+        assert json.loads(asyncio.run(_ASK(user, "p", "s"))) == {"action": "conclude"}
+    [request] = alcf.requests
+    assert not {"tools", "tool_choice", "functions"} & set(request["body"])
 
 
 def test_a_timer_still_waiting_when_the_run_ends_is_cancelled_and_reported_unfired(runner):

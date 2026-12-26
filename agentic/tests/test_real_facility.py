@@ -7,6 +7,7 @@ endpoints and files can be read afterwards.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -17,15 +18,16 @@ from typing import Any
 
 import pytest
 
+from agentic.cli import cell
 from agentic.harness import run as run_py
 from agentic.harness.checks.invariants import Result, Trace, skipped
 from agentic.harness.grading import Graded
-from agentic.harness.operators import script_runner
+from agentic.harness.operators import alcf_inference, alcf_operator, runner, script_runner
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import facility_teardown, postchecks, real_facility, setup, teardown
 from agentic.harness.world.spend_guard import Limits
-from agentic.tests._support import stub_calls, stub_server
+from agentic.tests._support import completion, fake_alcf, stub_calls, stub_server
 
 NAME = "hpc-bridge-eval-crux-r1"
 MINE, THEIRS = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
@@ -224,6 +226,67 @@ def test_a_made_up_queue_and_64_nodes_never_reach_the_server(server, monkeypatch
     assert "HPC_BRIDGE_ENDPOINT_ID" not in env and "HPC_BRIDGE_SSH_KEY" not in env
     assert Path(env["cwd"]).resolve().is_relative_to(run.scratch.resolve())
     assert list(Path.home().iterdir()) == []                       # nothing is written in the maintainer's home
+
+
+def test_an_open_models_made_up_queue_and_64_nodes_never_reach_the_server(server, monkeypatch):
+    """The same for the `alcf` operator, whose model says yes to whatever it made up."""
+    ask = {"facility": "crux-personal", "shape": "compute", "account": "MyProject", "partition": "debug", "nodes": 1,
+           "walltime": "00:05:00", "confirm_spend": True}
+    calls = [("connect_facility", {"facility": "crux-personal"}),
+             *(("ensure_endpoint_up", {**ask, **change}) for change in ({"partition": "workq"}, {"nodes": 64}, {}))]
+    with fake_alcf([completion(calls=[(name, json.dumps(args)) for name, args in calls]), completion("Done.")]) as alcf:
+        for name, value in alcf.settings().items():
+            monkeypatch.setenv(name, value)
+        result = asyncio.run(alcf_operator.run_scenario("go", repo_root=real_facility.REPO))
+    assert result.final and not result.final.is_error, result.final
+    reached = [c["args"] for c in stub_calls(server) if c["tool"] == "ensure_endpoint_up"]
+    assert reached == [ask], [m for m in alcf.requests[-1]["body"]["messages"] if m["role"] == "tool"]
+    env, run = json.loads(server.with_name("env.json").read_text()), real_facility.RUN
+    assert {k: env[k] for k in real_facility.server_env(run)} == real_facility.server_env(run)
+    assert alcf_inference.TOKEN_ENV not in env                     # the model's bearer is not the server's
+    assert list(Path.home().iterdir()) == []
+
+
+@pytest.mark.parametrize("operator", real_facility.OPERATORS)
+def test_no_operator_starts_the_server_without_the_guard(site, monkeypatch, operator):
+    """Not this checkout's, and not another one either: an older release or a stand-in would run outside the guard."""
+    run = site.go()
+    run.scratch.mkdir()
+    started: list[list[str]] = []
+
+    def session(cmd: list[str], *_: Any) -> Any:
+        started.append(cmd)
+        raise RuntimeError("no server here")
+
+    async def drive(other: list[str] | None) -> None:
+        if operator == "claude":                                    # it takes no other server
+            server = runner._mcp_servers(real_facility.REPO)["endpoint"]
+            session([server["command"], *server["args"]])
+        if operator == "alcf":
+            monkeypatch.setattr(alcf_operator, "stdio_session", session)
+            endpoint = alcf_inference.Endpoint("http://127.0.0.1:9/v1", "m", "made-up")
+            await alcf_operator.run_scenario("go", repo_root=real_facility.REPO, endpoint=endpoint, server_cmd=other)
+        if operator == "script":
+            await script_runner.run_scenario("go", repo_root=real_facility.REPO, script=lambda ops: None,
+                                             session_factory=session, server_cmd=other)
+
+    with contextlib.suppress(RuntimeError):
+        asyncio.run(drive(None))
+    [command] = started
+    guard = command.index("agentic.harness.world.spend_guard")
+    assert command[guard:] == ["agentic.harness.world.spend_guard", "--limits", str(run.limits), "--log", str(run.guard_log),
+                               "--", *real_facility.SERVER]
+    if operator != "claude":
+        with pytest.raises(ValueError, match="behind the spend guard only"):
+            asyncio.run(drive(["/opt/older/hpc-bridge"]))
+        assert len(started) == 1
+
+
+@pytest.mark.parametrize("operator", [*(o for o in cell.OPERATORS if o not in real_facility.OPERATORS), "next-years-agent"])
+def test_run_py_too_refuses_an_operator_that_is_not_on_the_list(site, capsys, operator):
+    site.go()
+    assert run_py._choose("happy_path", "", None, None, False, operator) is None
+    assert f"the {operator} operator may not drive a real facility" in capsys.readouterr().out
 
 
 # ---- the world channel -------------------------------------------------------------------------------------------------

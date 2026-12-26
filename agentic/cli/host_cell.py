@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,8 +38,12 @@ if TYPE_CHECKING:
 NOT_RUN = 2
 ENV_FILE = REPO / "agentic" / ".env"
 # Of the harness's and hpc-bridge's settings in the maintainer's shell, these alone reach the run: where the Globus login
-# is, the operator's model and the simulated user's. Any other (another endpoint, host, account or catalog) goes.
-KEPT = ("HPC_BRIDGE_USER_DIR", "HPCB_ALCF_", "HPCB_SIM_")
+# is, the operator's model and its time limit, and the simulated user's model. Any other (another endpoint, host, account
+# or catalog) goes.
+KEPT = ("HPC_BRIDGE_USER_DIR", "HPCB_ALCF_", "HPCB_CLI_TURN_TIMEOUT_S", "HPCB_SIM_")
+# The model logins a shell or agentic/.env may hold. The run gets those its operator and its simulated user need.
+MODEL_LOGINS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_TOKEN", "GEMINI_API_KEY",
+                "GOOGLE_APPLICATION_CREDENTIALS")
 # How long the scheduler's record of a job that has ended is waited for, before the run is charged in full.
 RECORD_WAIT_S, RECORD_POLL_S = 300.0, 20.0
 
@@ -65,12 +69,14 @@ def main(target: str, scenario: str, *, dry_run: bool, stopper: Stopper) -> int:
     cell.load_env_file(ENV_FILE, env)
     try:
         asked = _asked(env)
-        plan = facility_plan.make_plan(target, load_spec(scenario), asked.operator, runid=asked.runid,
-                                       settings=asked.settings, root=asked.root, month=time.strftime("%Y-%m", time.gmtime()))
+        spec = load_spec(scenario)
+        plan = facility_plan.make_plan(target, replace(spec, persona=asked.persona or spec.persona), asked.operator,
+                                       runid=asked.runid, settings=asked.settings, root=asked.root,
+                                       month=time.strftime("%Y-%m", time.gmtime()))
     except (Refused, ValueError) as exc:   # an unknown scenario, or a shared ssh folder that cannot serve
         return _refused(str(exc))
     _drop_settings(env)
-    refusals = [*plan.refusals, *_not_ready(plan, asked, env)]
+    refusals = [*plan.refusals, *_not_ready(plan, env)]
     if dry_run:
         _show(plan, asked, refusals)
         return NOT_RUN if refusals else 0
@@ -104,14 +110,19 @@ def _drop_settings(env: MutableMapping[str, str]) -> None:
     env["HPC_BRIDGE_TEST_GUARD"] = "1"   # hpc-bridge then refuses the maintainer's own state folder
 
 
-def _not_ready(plan: Plan, asked: Asked, env: MutableMapping[str, str]) -> list[str]:
+def _not_ready(plan: Plan, env: MutableMapping[str, str]) -> list[str]:
     """What this machine lacks for the run. This only looks; the sign-ins are checked by a real run (`_sign_ins`)."""
     why = []
     if plan.folder.exists():
         why.append(f"{plan.folder} is there already: give another HPCB_RUNID")
-    if plan.operator == "claude" or asked.persona or plan.spec.persona:
-        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")):
-            why.append("no login for Claude: set CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or ANTHROPIC_API_KEY")
+    user = _user_model(plan, env)
+    if user not in ("", "claude", "alcf"):
+        why.append(f"HPCB_SIM_BACKEND={user} is no model that plays the user: set it to alcf or claude")
+    if "claude" in (plan.operator, user):
+        # beside another operator only the subscription's login is handed on (cell.sign_in)
+        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or (plan.operator == "claude" and env.get("ANTHROPIC_API_KEY"))):
+            why.append("no login for Claude: set CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`)"
+                       + (" or ANTHROPIC_API_KEY" if plan.operator == "claude" else ", or HPCB_SIM_BACKEND=alcf"))
         try:
             importlib.import_module("claude_agent_sdk")
         except ImportError:
@@ -120,6 +131,14 @@ def _not_ready(plan: Plan, asked: Asked, env: MutableMapping[str, str]) -> list[
             why.append(f"Claude needs a package this interpreter does not have: start it with `uv run --with {package} "
                        "python -m agentic run …`")
     return why
+
+
+def _user_model(plan: Plan, env: MutableMapping[str, str]) -> str:
+    """Which model plays the scenario's user, by cell.sign_in's rule: beside `alcf` it is the ALCF model too, unless
+    HPCB_SIM_BACKEND says otherwise. "" when nobody answers."""
+    if plan.spec.persona is None:
+        return ""
+    return env.get("HPCB_SIM_BACKEND", "").strip() or ("alcf" if plan.operator == "alcf" else "claude")
 
 
 def _show(plan: Plan, asked: Asked, refusals: list[str]) -> None:
@@ -160,7 +179,7 @@ def _run_alone(plan: Plan, asked: Asked, stopper: Stopper) -> int:
         plan.folder.mkdir(parents=True, mode=0o700)
         try:
             live.isolate(plan.folder, asked.control_dir, stewards=False)
-            why = _sign_ins(plan, asked)
+            why = _sign_ins(plan, asked, os.environ)
             booking = None if why else _book(plan)
         except BaseException:
             shutil.rmtree(plan.folder)
@@ -173,9 +192,10 @@ def _run_alone(plan: Plan, asked: Asked, stopper: Stopper) -> int:
         live.release_lock(lock)
 
 
-def _sign_ins(plan: Plan, asked: Asked) -> str | None:
+def _sign_ins(plan: Plan, asked: Asked, env: MutableMapping[str, str]) -> str | None:
     """Why the run cannot start, or None: hpc-bridge's Globus login (and on a personal route the exchange's consent,
-    which its compute commands travel by), each refreshed now, and an open ssh sign-in where one takes a person."""
+    which its compute commands travel by), each refreshed now; an open ssh sign-in where one takes a person; and the
+    model logins, of which `env` keeps only the ones this run uses."""
     state = live.globus_state(node_blocks=plan.route == "personal")
     if live.not_current(state):
         return live.consent_line(plan.root, state)
@@ -183,9 +203,12 @@ def _sign_ins(plan: Plan, asked: Asked) -> str | None:
     if host and plan.sign_in == "mfa" and not signin.is_open(host, asked.control_dir):
         return f"not signed in to {host}: run `{signin.open_line(host, asked.control_dir)}` in your own terminal first"
     try:
-        cell.sign_in(plan.operator, os.environ)
+        given = cell.sign_in(plan.operator, env)   # `docker run`'s options, which name each login the run gets
     except SystemExit:   # it has said why
         return f"no model login for operator {plan.operator}"
+    for name in MODEL_LOGINS:
+        if name not in given:
+            env.pop(name, None)
     return None
 
 
@@ -226,17 +249,14 @@ def _write_run(plan: Plan, run: FacilityRun) -> None:
 
 def _child_env(plan: Plan, run: FacilityRun) -> dict[str, str]:
     """run.py's environment: this process's, without the maintainer's own settings (`_drop_settings`), and the run's."""
-    env = {**os.environ, **real_facility.OWN_CODE,
-           real_facility.RUN_FILE: str(plan.folder / "run.json"),
-           "HPCB_TARGET": f"facility:{plan.facility.id}:{plan.route}",
-           "HPCB_TARGET_CAPS": json.dumps(plan.capabilities, separators=(",", ":")),
-           "HPCB_RUNID": plan.runid, "HPCB_RUNS_DIR": str(RUNS),
-           "HPCB_GIT_SHA": cell.capture("git", "-C", str(REPO), "rev-parse", "--short", "HEAD") or "unknown",
-           # Claude Code keeps its settings and transcripts here, and reads none of the maintainer's
-           "CLAUDE_CONFIG_DIR": str(plan.folder / "claude")}
-    if env.get("CLAUDE_CODE_OAUTH_TOKEN"):
-        env["ANTHROPIC_API_KEY"] = ""   # it would win over the subscription's login
-    return env
+    return {**os.environ, **real_facility.OWN_CODE,
+            real_facility.RUN_FILE: str(plan.folder / "run.json"),
+            "HPCB_TARGET": f"facility:{plan.facility.id}:{plan.route}",
+            "HPCB_TARGET_CAPS": json.dumps(plan.capabilities, separators=(",", ":")),
+            "HPCB_RUNID": plan.runid, "HPCB_RUNS_DIR": str(RUNS),
+            "HPCB_GIT_SHA": cell.capture("git", "-C", str(REPO), "rev-parse", "--short", "HEAD") or "unknown",
+            # Claude Code keeps its settings and transcripts here, and reads none of the maintainer's
+            "CLAUDE_CONFIG_DIR": str(plan.folder / "claude")}
 
 
 # ---- what it cost ------------------------------------------------------------------------------------------------------

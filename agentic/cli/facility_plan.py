@@ -21,16 +21,12 @@ import yaml
 from agentic.harness.operators.script_runner import script_refusal
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import midrun_hooks, targets
-from agentic.harness.world.real_facility import FacilityRun
+from agentic.harness.world.real_facility import OPERATORS, FacilityRun
 from agentic.harness.world.spend_guard import Limits
 from live import connects, manifest, runs
 
 SETTINGS = "HPCB_FACILITY_SETTINGS"   # another settings file than live/facilities.local.yaml
 ENDPOINT_PREFIX = "hpc-bridge-eval-"
-# The operators that can be held to hpc-bridge's tools. The others are command-line agents with a shell of their own,
-# and that shell would run on the maintainer's machine, with his keys and his open ssh sign-ins.
-OPERATORS = ("claude", "alcf", "script")
-SHELL_OPERATORS = ("codex", "pi", "hermes21", "agy")
 # What a scenario may set in the server's environment here: how long an answer may take. The rest would name another
 # facility, another host, another account or another folder.
 SERVER_SETTINGS = frozenset({"HPC_BRIDGE_SYNC_WAIT_S", "HPC_BRIDGE_CANARY_TIMEOUT_S"})
@@ -212,16 +208,10 @@ def _refusals(plan: Plan, others: list[str]) -> Iterator[str]:
 
 
 def _operator_refusals(plan: Plan) -> Iterator[str]:
-    from agentic.cli import cell
-
     operator, spec = plan.operator, plan.spec
-    if operator in SHELL_OPERATORS:
-        yield (f"operator {operator} has a shell of its own on this machine: only {', '.join(OPERATORS)} may drive a "
-               "real facility")
-        return
-    if operator not in OPERATORS or operator not in cell.OPERATORS:
-        known = [o for o in OPERATORS if o in cell.OPERATORS]
-        yield f"unknown operator {operator!r}: a real facility takes {', '.join(known)}"
+    if operator not in OPERATORS:
+        yield (f"operator {operator} may not drive a real facility: only {', '.join(OPERATORS)} act through hpc-bridge's "
+               "tools alone")
         return
     if spec.operators and operator not in spec.operators:
         yield f"{spec.name} is for the operators {', '.join(spec.operators)}, not {operator}"
@@ -261,7 +251,10 @@ def _scenario_refusals(plan: Plan) -> Iterator[str]:
         yield f"{spec.name} leaves its endpoint running (TEARDOWN)"
     if spec.keep_running:
         yield f"{spec.name} leaves jobs running (KEEP_RUNNING)"
-    if other := sorted(set(spec.extra_env) - SERVER_SETTINGS):
+    if "HPC_BRIDGE_REACH" in spec.extra_env:
+        yield (f"{spec.name} needs the batch, job, campaign or swarm tools (HPC_BRIDGE_REACH), which a run on a real "
+               "facility does not have")
+    if other := sorted(set(spec.extra_env) - SERVER_SETTINGS - {"HPC_BRIDGE_REACH"}):
         yield f"{spec.name} sets {', '.join(other)} in the server's environment (EXTRA_ENV)"
     if any(isinstance(p, dict) and p.get("server", "current") != "current" for p in spec.phases):
         yield f"{spec.name} starts an older hpc-bridge, which would run outside the spend guard (PHASES)"
