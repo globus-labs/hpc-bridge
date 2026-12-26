@@ -3,6 +3,20 @@
 All notable changes to hpc-bridge. The plugin version lives in `.claude-plugin/plugin.json` (Claude Code updates an
 installed plugin only when that version changes); git tags mark releases.
 
+## Unreleased
+
+### For people who work on hpc-bridge
+
+- **`agentic/` is smaller** (the first of seven steps). Removed:
+  - the one-off live checks and `registry_reprove.py`, which `live/` replaced: prove a registry entry with
+    `python -m live.run --only <id> --level runs`;
+  - the REPL latency benchmark and its two scenarios (the scripted REPL scenarios stay);
+  - the sweep dashboard page;
+  - the `hermes` and `claude-acp` operators. `claude`, `codex`, `pi`, `hermes21` and `script` stay. `regrade.py` reports
+    a stored run of a removed operator as skipped.
+- `clean-session.sh` moved from `agentic/` to `scripts/`.
+- The `dev` extra no longer installs `agent-client-protocol`.
+
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 
 ### In short

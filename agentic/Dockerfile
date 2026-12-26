@@ -4,9 +4,8 @@
 # image, and the admin key is never present. Design: Planned/Agentic testing - Plan B.
 FROM python:3.11-slim
 
-# System deps: ssh client (hpc-bridge's control plane), git/curl/ca-certs. No Node: the Python Agent
-# SDK BUNDLES the Claude Code CLI it spawns (the npm CLI on Node 20 — EOL 2026-04 — was dead weight;
-# dependency audit 2026-09-03).
+# System deps: ssh client (hpc-bridge's control plane), git/curl/ca-certs. The Claude Code CLI needs no Node here: the
+# Python Agent SDK BUNDLES the one it spawns (Node is installed below, for Codex and Pi).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-client git curl ca-certificates \
         build-essential python3-dev libatomic1 xz-utils \
@@ -21,29 +20,15 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.9 /uv /usr/local/bin/uv
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.152
 RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}"
 
-# NousResearch hermes-agent — a SECOND operator harness, so the same scenarios can be driven by a non-Claude model
-# (via ALCF inference) as well as by Claude Code. Only used when HPCB_OPERATOR=hermes; a no-op for the default Claude path.
-# PINNED to the exact upstream commit the maintainer runs locally (v0.21.0). NOT the PyPI build: PyPI's latest is 0.19.0,
-# whose MCP client reads the removed camelCase `CallToolResult.isError` and crashes on EVERY tool result with
-# "AttributeError: 'CallToolResult' object has no attribute 'isError'" — surfacing to the model as "server unreachable".
-# hermes blocks non-editable wheel builds by design, so clone + editable-install (its MCP types are vendored; core deps only).
-RUN git clone -q https://github.com/NousResearch/hermes-agent.git /opt/hermes-agent \
-    && git -C /opt/hermes-agent checkout -q 245e48008fa814b3251f50755eb656bd9fb86cb1 \
-    && pip install --no-cache-dir -e /opt/hermes-agent
-# ACP (Agent Client Protocol): needed for `hermes acp` AND for our agent-agnostic ACP benchmark client
-# (agentic/harness/acp_client.py). PINNED to what hermes 0.21.0 declares: under 0.12.1 `hermes acp` refuses to start
-# ("ACP dependencies not installed" — its own dependency check; live 2026-09-08), while the Claude adapter works with
-# either. 0.12.x adds the ELICITATION client methods the adapter's unreleased structured asks will need — when that
-# lands, hermes needs its own venv (or a newer hermes) before this pin can move. acp_client adapts the permission
-# outcome shape per release.
-RUN pip install --no-cache-dir agent-client-protocol==0.9.0
-# Node + Zed's claude-agent-acp: Claude Code as an ACP agent — the SECOND harness on the benchmark's harness axis
-# (agentic/harness/acp_runner.py drives it with the same client/human-sim/graders as hermes). Node 22 via NodeSource
-# (Debian's nodejs is too old); the adapter is pinned (its published 0.23.1 disallows AskUserQuestion → prose asks).
+# What the harness itself imports under this system Python (entrypoint.sh runs run.py with it, not with the project's
+# venv): `mcp` (script_runner's MCP client; the range is pyproject's) and PyYAML (cli_runner, live/ and the seeds). Named
+# here so no other package has to bring them.
+RUN pip install --no-cache-dir "mcp>=1.28.1,<2" "pyyaml>=6"
+
+# Node 22 via NodeSource (Debian's nodejs is too old): Codex and Pi are npm packages.
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/* \
-    && npm install -g --no-audit --no-fund @zed-industries/claude-agent-acp@0.23.1 \
-    && claude-agent-acp --version >/dev/null 2>&1 || true
+    && node --version
 # Codex and Pi at their latest releases — the `codex` / `pi` operators (agentic/harness/cli_runner.py) drive them
 # headless on the ALCF model, configured as docs/user/other-hosts.md tells a user to.
 ARG CODEX_VERSION=0.162.0
@@ -51,7 +36,7 @@ ARG PI_VERSION=1.1.0
 RUN npm install -g --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" "@earendil-works/pi-coding-agent@${PI_VERSION}"
 # The non-root user exists BEFORE the code layers so the latest Hermes (the `hermes21` operator) installs as that user,
 # with its official installer (it brings its own Python 3.14 + Node; libatomic1 above is for that Node), in a layer
-# that code edits do not invalidate. The older pinned hermes (`hermes` operator) stays the pip install above.
+# that code edits do not invalidate.
 RUN useradd --create-home --uid 1000 agent
 ARG HERMES_REF=v0.21.6
 USER agent

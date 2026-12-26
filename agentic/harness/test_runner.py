@@ -1200,7 +1200,7 @@ def test_an_operator_that_cannot_serve_a_scenarios_hooks_skips_the_cell(runner, 
     assert asyncio.run(run_mod._run("scen_esc", "m", None, None, False, operator="pi")) == 2
     out = capsys.readouterr().out
     assert "RESULT: SKIPPED — the pi operator does not support mid-run hooks that need during_tool, interject, interrupt" in out
-    assert asyncio.run(run_mod._run("scen_cmd", "m", None, None, False, operator="claude-acp")) == 2
+    assert asyncio.run(run_mod._run("scen_cmd", "m", None, None, False, operator="someone-new")) == 2
     assert "mid-run hooks that need cmd" in capsys.readouterr().out
     for m in ("scen_esc", "scen_cmd"):
         sys.modules.pop(m, None)

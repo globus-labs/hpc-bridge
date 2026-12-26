@@ -53,5 +53,5 @@
          why: "ALCF Sophia: node sharing=default_shared; 1-8 nodes, up to 24 h; 5 running jobs per project"}
   provenance: curated
   last_validated: 2026-12-11
-  verification:                     # an SSH entry's: the free check's date, by hand (agentic/registry_reprove.py is MEP-only)
+  verification:                     # an SSH entry's: the free check's date, by hand (the live runner writes a facility route's only)
     verified_on: 2026-12-11

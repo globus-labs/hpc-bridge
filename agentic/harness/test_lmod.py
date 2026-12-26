@@ -154,7 +154,7 @@ def test_the_staged_failure_is_the_scenarios_and_the_script_operators_alone():
     t = Trace([conn(failed, d), conn({"phase": "provisioning"}, d)])
     assert staged_connects(t, scen, "script") == frozenset({0})
     # nothing an agent sends earns it: other operators, or a scenario that declares none, pass over nothing
-    for op in ("claude", "hermes21", "codex", "pi", "claude-acp", None):
+    for op in ("claude", "hermes21", "codex", "pi", None):
         assert staged_connects(t, scen, op) == frozenset()
     assert staged_connects(t, SimpleNamespace(), "script") == frozenset()
     skip = staged_connects(t, scen, "script")

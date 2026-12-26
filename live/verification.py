@@ -61,7 +61,7 @@ def record_verification(text: str, entry_id: str, block: dict[str, Any], on: dat
     if li is None:
         raise ValueError(f"entry {entry_id!r} has no `last_validated:` line")
     body[li] = f"  last_validated: {on.isoformat()}\n"
-    new = ["  verification:                    # written by agentic/registry_reprove.py — what the live run met\n",
+    new = ["  verification:                    # written by python -m live.run --only <id> --level runs\n",
            f"    verified_on: {on.isoformat()}\n"]
     for key in ("endpoint_version", "python_version", "template_sha256", "config_sha256", "worker"):
         if block.get(key):

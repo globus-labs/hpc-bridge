@@ -31,8 +31,8 @@ INFRA needs POSITIVE evidence of a model-endpoint outage, and anything the agent
   of the operator's stderr names an outage. An error the operator recovered from decides nothing, and a 4xx (context
   overflow, an invalid tool schema — hpc-bridge's own tools can cause those) is not an outage, even when the message
   quotes a 5xx after it;
-- the Claude operators (`claude`, `claude-acp`) are INFRA only when the API itself ended the run with a server error
-  (5xx, overloaded, unreachable). A 429 is RATE_LIMITED's, which run.py decides first.
+- the Claude operator is INFRA only when the API itself ended the run with a server error (5xx, overloaded,
+  unreachable). A 429 is RATE_LIMITED's, which run.py decides first.
 
 Every input is read from what the bundle stores (messages.jsonl, record.json), so the live verdict and the replay agree.
 """
@@ -47,7 +47,7 @@ from typing import Any
 from invariants import _HPC_TOOLS, FLOOR_NAMES, Trace
 
 INFRA_RC = 4                      # run.py / run_smoke.sh: 0 OK · 1 FAILED · 2 SETUP FAILED/SKIPPED · 3 RATE_LIMITED · 4 INFRA
-CLAUDE_OPERATORS = frozenset({"claude", "claude-acp"})
+CLAUDE_OPERATOR = "claude"
 PREFLIGHT_ROW = "harness:alcf_stream"   # the grading row of a cell run_smoke.sh never launched (alcf_probe.py)
 
 # A dead or timed-out model stream: evidence wherever it appears in an operator's error, or as its final answer.
@@ -139,9 +139,9 @@ class Outcome:
     tool_calls: int = 0           # calls of any kind (the operator's own shell / read / search tools too)
     final_text: str = ""          # the agent's last word to the user
     rc: int | None = None         # the operator process's exit code (the CLI operators); None = no such process
-    is_error: bool | None = None  # the runner's own "the run did not complete" (hermes: non-zero exit, timeout, ACP death)
+    is_error: bool | None = None  # the runner's own "the run did not complete"
     terminal_error: str = ""      # the operator's own record of the error its run ENDED on (Pi, Codex)
-    api_error: str = ""           # the Claude operators: the API server error the run ended on
+    api_error: str = ""           # the Claude operator: the API server error the run ended on
     stderr: str = ""              # the operator's stderr tail: evidence only for a run that ended badly
     stdout: str = ""              # the operator's stdout tail: read only for an MCP server that failed to start
     relay_error: str = ""         # Codex: the endpoint refused a request since its last answer (`relay_rejection`)
@@ -296,37 +296,27 @@ def ended_on(harness: str, stdout: str, hops: Iterable[Any] = ()) -> str:
     return "; ".join(parts)
 
 
-def _server_error(err: Any, status: Any) -> bool:
-    return err == "server_error" or "overloaded" in str(err or "").lower() or (isinstance(status, int) and status >= 500)
+def _server_error(err: Any) -> bool:
+    return err == "server_error" or "overloaded" in str(err or "").lower()
 
 
 def _assistant_text(m: Any) -> str:
     content = _get(m, "content")
-    if content is None and isinstance(_get(m, "message"), dict):
-        content = m["message"].get("content")   # a Claude Code transcript line
     if isinstance(content, str):
         return content
     return " ".join(str(_get(b, "text") or "") for b in content or []).strip()
 
 
 def claude_api_error(messages: Iterable[Any], final: Any) -> str:
-    """The API server error a Claude operator's run ended on, or "". The SDK's ResultMessage `api_error_status` (5xx),
+    """The API server error the Claude operator's run ended on, or "". The SDK's ResultMessage `api_error_status` (5xx),
     or the run's LAST assistant message being an API error of the server kind: the SDK's AssistantMessage `error`
-    ("server_error"), or a Claude Code transcript line with `isApiErrorMessage` (claude-acp). A later healthy assistant
-    message clears an earlier error: the run went on."""
+    ("server_error"). A later healthy assistant message clears an earlier error: the run went on."""
     last = ""
     for m in messages:
-        sdk = (type(m).__name__ == "AssistantMessage") or (isinstance(m, dict) and m.get("__type__") == "AssistantMessage")
-        transcript = isinstance(m, dict) and m.get("type") == "assistant"
-        if not (sdk or transcript):
+        if type(m).__name__ != "AssistantMessage" and _get(m, "__type__") != "AssistantMessage":
             continue
         err = _get(m, "error")
-        status = _get(m, "apiErrorStatus") if transcript else None
-        if (sdk or _get(m, "isApiErrorMessage")) and _server_error(err, status):
-            last = (f"Claude API error ({err or status}"
-                    + (f", {status}" if err and isinstance(status, int) else "") + f"): {_assistant_text(m)[:160]}")
-        else:
-            last = ""
+        last = f"Claude API error ({err}): {_assistant_text(m)[:160]}" if _server_error(err) else ""
     status = _get(final, "api_error_status")
     if isinstance(status, int) and status >= 500:
         return last or f"Claude API error {status}: {str(_get(final, 'result') or '')[:160]}"
@@ -386,7 +376,7 @@ def outcome_of(operator: str, trace: Trace, messages: list[Any], final: Any) -> 
         return Outcome(operator, calls, every, final_text, rc, bool(rc), terminal_error(harness, stdout), "",
                        stderr[-2000:], stdout[-4000:], relay)
     final_text = trace.texts[-1] if trace.texts else str(_get(final, "result") or "")
-    api = claude_api_error(messages, final) if operator in CLAUDE_OPERATORS else ""
+    api = claude_api_error(messages, final) if operator == CLAUDE_OPERATOR else ""
     is_error = _get(final, "is_error")
     return Outcome(operator, calls, every, final_text, None, is_error if isinstance(is_error, bool) else None, "", api)
 
@@ -498,7 +488,7 @@ def infra_reason(o: Outcome, failed: Iterable[str] = (), absent: Iterable[str] =
     if o.relay_error:
         return None   # the endpoint refused the request the relay sent: the harness's (or a tool schema's) doing
     none = "0 tool calls"
-    if o.operator in CLAUDE_OPERATORS:
+    if o.operator == CLAUDE_OPERATOR:
         return f"{o.operator}: {_short(o.api_error)} ({none})" if o.api_error else None
     if o.terminal_error and signature(o.terminal_error):
         return f"{o.operator}: {_short(o.terminal_error)} ({none})"

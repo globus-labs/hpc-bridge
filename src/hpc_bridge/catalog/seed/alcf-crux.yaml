@@ -66,7 +66,7 @@
          why: "ALCF Crux: whole nodes; up to 1 h; its group's members only"}
   provenance: curated
   last_validated: 2026-12-25
-  verification:                    # written by agentic/registry_reprove.py — what the live run met
+  verification:                    # written by python -m live.run --only <id> --level runs
     verified_on: 2026-12-25
     endpoint_version: "4.20.0"
     python_version: "3.13.13"

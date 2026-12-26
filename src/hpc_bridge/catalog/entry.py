@@ -179,7 +179,7 @@ def verification_problems(entry: Any) -> list[str]:
     missing = [f for f in fields if getattr(ver, f) is None]
     if not missing:
         return []
-    return [f"verification lacks {', '.join(missing)} (re-prove with agentic/registry_reprove.py --record)"]
+    return [f"verification lacks {', '.join(missing)} (re-prove with python -m live.run --only <id> --level runs)"]
 
 
 def verification_raw_problems(raw: Any) -> list[str]:

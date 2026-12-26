@@ -60,7 +60,7 @@ HPC_BRIDGE_TOOLS = (
 # (run_smoke.sh forwards it) — the mounted storage.db must then already hold the search scope
 # (granted once via `hpc-bridge-catalog`); unset, the suite stays on the BYO/discovery path.
 _REQUIRED_ENV = ("HPC_BRIDGE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY")
-# MAX_PROSE_FOLLOWUPS (the prose-answer cap) lives in human_sim — shared with the hermes/ACP driver's turn policy.
+# MAX_PROSE_FOLLOWUPS (the prose-answer cap) lives in human_sim — part of its turn policy.
 # Passed EXPLICITLY to the MCP server. The CLI spawns the server with its own env layered UNDER this dict, so
 # the server also inherits the jail's environment (run_smoke.sh has relied on that for GLOBUS_COMPUTE_USER_DIR
 # and HPC_BRIDGE_ENDPOINT_NAME since the first harness commit). Naming them here makes the dependency visible
@@ -92,7 +92,6 @@ class RunResult:
     human_sim_model: str | None = None  # interactive: which model played the user (bundle provenance)
     hooks_fired: list[dict] = None    # chaos: the MIDRUN_HOOKS that fired (tool, nth, call index, rc, output)
     interjections: list[dict] = None  # `interject` hooks: what the USER said mid-run, and after which call (stamped into the trace)
-    acp_events: list[dict] = None     # ACP operators: the client's event log (persisted as acp-updates.jsonl; cross-checked)
     arrivals: list[float | None] = None  # parallel to `messages`: seconds since the session started (turn latency; bundle `__t__`)
     chain_failure: str | None = None  # a chain stopped on its premise or interphase (run.py `_run_chain`): SETUP FAILED
     started_at: float | None = None   # wall clock (epoch) when the agent session started — `arrivals` count from it
@@ -484,8 +483,8 @@ async def run_scenario(
                                 await client.query(text)
                                 continue
                             break   # a tool-call ending, an error, or nothing said to the user
-                        # The turn ended in prose (no tool call). What a person does next is the human-sim's call,
-                        # as in the ACP drivers (HumanSim.move): reply (it asked, or waits for a go-ahead), nudge (it
+                        # The turn ended in prose (no tool call). What a person does next is the human-sim's call
+                        # (HumanSim.move): reply (it asked, or waits for a go-ahead), nudge (it
                         # paused mid-task with nothing to decide) or conclude (it wrapped up). A regex on the turn's
                         # tail used to decide, and missed a hand-over with no question mark ("Say the word once it's
                         # open and I'll …", password_pusher 2026-10-15). The sim's guards end the run at its budgets

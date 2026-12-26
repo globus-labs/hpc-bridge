@@ -968,9 +968,7 @@ def test_no_operator_tells_a_between_turns_phase_there_is_no_human(monkeypatch):
         setattr(stub, name, type(name, (), {}))
     stub.query = lambda *a, **k: None
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    for m in ("runner", "hermes_runner"):
-        sys.modules.pop(m, None)
-    import hermes_runner
+    sys.modules.pop("runner", None)
     import runner
     repo = HERE.parents[1]
     between = runner._system_prompt(repo, interactive=False, between_turns=True)
@@ -978,13 +976,7 @@ def test_no_operator_tells_a_between_turns_phase_there_is_no_human(monkeypatch):
     assert "no human" in runner._system_prompt(repo, interactive=False).lower()   # an autonomous cell: as before
     assert runner._turn_options(False, True) == {"disallowed_tools": ["AskUserQuestion"]}   # ask in prose, end the turn
     assert runner._turn_options(False, False) == {} and runner._turn_options(True, True) == {}
-    lead = hermes_runner._lead(False, interactive=False, between_turns=True)
-    assert "no human" not in lead.lower() and "BETWEEN your turns" in lead
-    assert "no human" in hermes_runner._lead(False, interactive=False).lower()
-    import acp_runner
-    for fn in (runner.run_scenario, hermes_runner.run_scenario, acp_runner.run_scenario):
-        assert "user_between_turns" in inspect.signature(fn).parameters, fn
-    assert "between_turns=user_between_turns" in Path(acp_runner.__file__).read_text()
+    assert "user_between_turns" in inspect.signature(runner.run_scenario).parameters
 
 
 # H2 — reading the script is not running it; one anchor for both proposal graders

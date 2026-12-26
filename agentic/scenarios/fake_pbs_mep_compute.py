@@ -2,7 +2,7 @@
 multi-user endpoint on the OpenPBS login node, our Globus identity mapped to `hpcbmep`, and a user-endpoint template
 like Polaris's published one (PBSProProvider; `queue` and `account` REQUIRED; `#PBS -l filesystems=home` by default;
 240 s idle-release; the facility's own endpoint venv on the workers' PATH, so the catalog entry sends no worker_init).
-Before this, the Polaris entry had only been proven agent-free (registry_reprove.py): nothing exercised, through an
+Before this, the Polaris entry had only been proven agent-free: nothing exercised, through an
 agent, the `compute.key_map` rename (partition -> queue) at the wire, `account_required` on PBS, the filesystems
 default, the 240 s window, or a facility-endpoint stop that names a PBS job and `qdel`.
 

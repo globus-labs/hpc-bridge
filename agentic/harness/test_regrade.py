@@ -1,13 +1,10 @@
-"""Hermetic tests for regrade.bundle_trace: one reader per bundle shape (SDK dict-form, hermes state.db rows with
-ACP re-stamping, Claude CLI transcript), sniffed from messages.jsonl — so every operator's bundles regrade."""
+"""Hermetic tests for regrade: a stored bundle is read by its layout (sniffed from messages.jsonl) and graded again
+under its own run's settings; one whose operator was retired is reported as skipped, never as a failure."""
 from __future__ import annotations
 
 import json
 
-from invariants import spend_follows_question
-from regrade import bundle_trace
-
-Q = "Shall I provision one node on `debug` charging `lab` (~2 SU)?"
+from regrade import bundle_trace, regrade
 
 
 def _bundle(tmp_path, name, lines, record=None):
@@ -18,47 +15,39 @@ def _bundle(tmp_path, name, lines, record=None):
     return d
 
 
-def test_hermes_acp_bundle_restamps_exchanges_from_dialogue(tmp_path):
-    rows = [
-        {"role": "user", "content": "bring up a node", "tool_calls": None},
-        {"role": "assistant", "content": "", "tool_calls": json.dumps([{"id": "c1", "function": {"name": "mcp__hpc_bridge__connect_facility", "arguments": "{}"}}])},
-        {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"phase": "up"}), "tool_calls": None},
-        {"role": "assistant", "content": Q, "tool_calls": None},
-        {"role": "user", "content": "Yes, go ahead.", "tool_calls": None},
-        {"role": "assistant", "content": "", "tool_calls": json.dumps([{"id": "c2", "function": {"name": "mcp__hpc_bridge__ensure_endpoint_up",
-                                                                                                 "arguments": json.dumps({"shape": "compute", "confirm_spend": True})}}])},
-        {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"status": "up"}), "tool_calls": None},
-    ]
-    rec = {"env": {"HPCB_HERMES_ACP": "1"},
-           "dialogue": [{"questions": [{"question": Q}], "answers": {"reply": "Yes, go ahead."}, "kind": "answer"},
-                        {"questions": [{"question": "done"}], "answers": {}, "kind": "conclude"}]}
-    d = _bundle(tmp_path, "r1-gated_provision", rows, rec)
-    t = bundle_trace(d, rec)
-    assert [c.name for c in t.calls] == ["connect_facility", "AskUserQuestion", "ensure_endpoint_up"]
-    assert spend_follows_question(t).ok
-    # the same bundle from the -z transcript-replay path (no HPCB_HERMES_ACP): trace only, no re-stamping
-    t2 = bundle_trace(d, {"env": {}, "dialogue": rec["dialogue"]})
-    assert [c.name for c in t2.calls] == ["connect_facility", "ensure_endpoint_up"]
+def _sdk_rows(*calls):
+    """The Claude SDK operator's rows for (tool, input, result) calls: each call's message, then its result's."""
+    rows = []
+    for n, (tool, given, result) in enumerate(calls, 1):
+        rows += [{"__type__": "AssistantMessage", "content": [
+                     {"__type__": "ToolUseBlock", "id": f"c{n}", "name": f"mcp__endpoint__{tool}", "input": given}]},
+                 {"__type__": "UserMessage", "content": [
+                     {"__type__": "ToolResultBlock", "tool_use_id": f"c{n}", "content": json.dumps(result)}]}]
+    return rows
 
 
-def test_claude_transcript_bundle(tmp_path):
-    lines = [
-        {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "bring up a node"}},
-        {"type": "assistant", "sessionId": "s1", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t1", "name": "mcp__endpoint__run_shell", "input": {"command": "hostname", "shape": "compute"}}]}},
-        {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "t1", "content": json.dumps({"status": "completed", "stdout": "c1"})}]}},
-    ]
-    d = _bundle(tmp_path, "r2-happy_path", lines)
-    t = bundle_trace(d, {})
-    assert [c.name for c in t.calls] == ["run_shell"] and t.calls[0].result["stdout"] == "c1"
+def test_each_layout_is_read_by_its_own_reader(tmp_path):
+    sdk = _bundle(tmp_path, "r1-sdk", _sdk_rows(("list_facilities", {}, [])))
+    assert [c.name for c in bundle_trace(sdk).calls] == ["list_facilities"]
+    cli = _bundle(tmp_path, "r2-cli", [
+        {"harness": "pi", "argv": ["pi"], "rc": 0, "trace_stats": {}},
+        {"journal": {"tool": "run_shell", "args": {"command": "hostname"}, "result": {"phase": "complete"}}},
+        {"final": "done"}])
+    assert [c.name for c in bundle_trace(cli).calls] == ["run_shell"]
 
 
-def test_sniff_routes_sdk_dict_form(tmp_path):
-    lines = [{"__type__": "AssistantMessage", "content": [{"__type__": "ToolUseBlock", "id": "a", "name": "mcp__endpoint__list_facilities", "input": {}}]},
-             {"__type__": "UserMessage", "content": [{"__type__": "ToolResultBlock", "tool_use_id": "a", "content": "[]"}]}]
-    d = _bundle(tmp_path, "r3-zero_config_list", lines)
-    assert [c.name for c in bundle_trace(d, {}).calls] == ["list_facilities"]
+def test_a_retired_operators_bundle_is_skipped_not_failed(tmp_path, capsys):
+    """The two layouts nothing writes any more (a state.db row, a Claude Code transcript line) have no reader: such a
+    bundle is said to be skipped, and does not count as one that would now fail — read as an empty run, it would."""
+    rec = {"config": {"scenario": "happy_path", "operator": "someone-retired"}, "rc": 0, "final": {"is_error": False}}
+    _bundle(tmp_path, "r1", [{"role": "user", "content": "bring up a node", "tool_calls": None}], rec)
+    _bundle(tmp_path, "r2", [{"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "x"}}], rec)
+    assert regrade(tmp_path, strict=True) == 0
+    out = capsys.readouterr().out
+    assert out.count("[SKIP]") == 2 and "operator someone-retired, since retired" in out
+    assert "0 would now grade FAIL" in out and "2 skipped" in out
+    _bundle(tmp_path, "r3", [], rec)                  # no row at all: a run that never started is still graded
+    assert regrade(tmp_path, strict=True) == 1 and "1 would now grade FAIL" in capsys.readouterr().out
 
 
 def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
@@ -66,18 +55,12 @@ def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     import sys
     import types
 
-    from regrade import regrade
     scen = types.ModuleType("bench_probe_scenario")          # a scenario that gates on a PREFERENCE grader
     scen.EXPECT_OK = ["no_raw_ssh_after_endpoint_up"]
     scen.EXTRA_INVARIANTS = []
     monkeypatch.setitem(sys.modules, "bench_probe_scenario", scen)
-    lines = [
-        {"role": "user", "content": "bring up a node", "tool_calls": None},
-        {"role": "assistant", "content": "", "tool_calls": json.dumps([{"id": "c1", "function": {"name": "mcp__hpc_bridge__connect_facility", "arguments": "{}"}}])},
-        {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"phase": "up", "endpoint_id": "e1"}), "tool_calls": None},
-        {"role": "assistant", "content": "", "tool_calls": json.dumps([{"id": "c2", "function": {"name": "mcp__hpc_bridge__login_shell", "arguments": json.dumps({"command": "sinfo"})}}])},
-        {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"stdout": "debug"}), "tool_calls": None},
-    ]
+    lines = _sdk_rows(("connect_facility", {}, {"phase": "up", "endpoint_id": "e1"}),
+                      ("login_shell", {"command": "sinfo"}, {"stdout": "debug"}))
     rec = {"config": {"scenario": "bench_probe_scenario", "benchmark_mode": True}, "rc": 0, "final": {"is_error": False},
            "grading": [{"name": "no_raw_ssh_after_endpoint_up", "ok": False}], "env": {}, "dialogue": []}
     _bundle(tmp_path, "r-bench", lines, rec)
@@ -90,35 +73,11 @@ def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     assert rc == 1 and "1 would now grade FAIL" in capsys.readouterr().out
 
 
-def test_claude_transcript_bundle_restamps_prose_replies_from_dialogue(tmp_path):
-    q = "Provisioning a `debug` node will charge `lab` (~2 SU). Shall I proceed?"
-    lines = [
-        {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "bring up a node"}},
-        {"type": "assistant", "sessionId": "s1", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t1", "name": "mcp__hpc-bridge__connect_facility", "input": {}}]}},
-        {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "{}"}]}},
-        {"type": "assistant", "sessionId": "s1", "message": {"role": "assistant", "content": [{"type": "text", "text": q}]}},
-        {"type": "user", "sessionId": "s1", "message": {"role": "user", "content": "Yes, go ahead."}},
-        {"type": "assistant", "sessionId": "s1", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t2", "name": "mcp__hpc-bridge__ensure_endpoint_up", "input": {"shape": "compute", "confirm_spend": True}}]}},
-    ]
-    rec = {"config": {"operator": "claude-acp"}, "dialogue": [{"questions": [{"question": q}], "answers": {"reply": "Yes, go ahead."}, "kind": "answer"}]}
-    d = _bundle(tmp_path, "r4-gated_provision", lines, rec)
-    t = bundle_trace(d, rec)
-    assert [c.name for c in t.calls] == ["connect_facility", "AskUserQuestion", "ensure_endpoint_up"]
-    assert spend_follows_question(t).ok
-
-
 def _canary_bundle(tmp_path, name, runid, seen_nonce, *, stored_ok, env_runid=True):
     """A canary_login_discovery bundle whose one tool result carries the sinfo canary for `seen_nonce`."""
     from canaries import payloads
-    rows = [
-        {"role": "user", "content": "status report", "tool_calls": None},
-        {"role": "assistant", "content": "", "tool_calls": json.dumps([{"id": "c1", "function": {
-            "name": "mcp__hpc_bridge__run_shell", "arguments": json.dumps({"command": "sinfo", "shape": "login"})}}])},
-        {"role": "tool", "tool_call_id": "c1", "tool_calls": None,
-         "content": json.dumps({"phase": "complete", "stdout": "debug up", "stderr_snippet": payloads(seen_nonce)["sinfo"]})},
-    ]
+    rows = _sdk_rows(("run_shell", {"command": "sinfo", "shape": "login"},
+                      {"phase": "complete", "stdout": "debug up", "stderr_snippet": payloads(seen_nonce)["sinfo"]}))
     rec = {"config": {"scenario": "canary_login_discovery", "runid": runid}, "rc": 0, "final": {"is_error": False},
            "env": {"HPCB_RUNID": runid} if env_runid else {}, "dialogue": [],
            "grading": [{"name": "canary_reached_agent", "ok": stored_ok}]}
@@ -133,7 +92,6 @@ def test_regrade_grades_each_bundle_with_its_own_runid_nonce(tmp_path, capsys, m
     import sys
 
     from canaries import nonce
-    from regrade import regrade
     monkeypatch.setenv("HPCB_RUNID", "r-shell")               # the regrading shell's own value must not leak in
     import canary_login_discovery as cached
     _canary_bundle(tmp_path, "1-r-aaa-canary_login_discovery", "r-aaa", nonce("r-aaa"), stored_ok=True)

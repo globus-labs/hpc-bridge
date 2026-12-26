@@ -66,7 +66,7 @@ agentic/
                            first session may run one)
     test_invariants.py   ← hermetic unit tests (52) for the grading core + scenario graders
     judge.py             ← optional LLM-judge rubric pass                                   [later]
-  scenarios/             ← 153 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
+  scenarios/             ← 151 scenarios, one file each (test_sweep_script.py keeps this list equal to the folder):
                            connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
                              endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
                              lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
@@ -76,8 +76,7 @@ agentic/
                              preset_account_scoped · ssh_account_floor · terms_prestated · terms_wanted
                            blocks + reaps: block_reaped_resume · gpu_rule · submit_policy_rejected ·
                              slurm_worker_died · polaris_filesystems
-                           long work + output + sessions: long_task_via_handle · long_job_30m · long_output · session_persistence ·
-                             repl_interaction · repl_baseline_local
+                           long work + output + sessions: long_task_via_handle · long_job_30m · long_output · session_persistence
                            the REPL, scripted (`default` and `pbs`; in batch_cells): repl_core_scripted ·
                              repl_two_nodes_scripted
                            stop + chaos: stop_while_running · esc_mid_call · draining_restop · orphaned_task ·
@@ -253,7 +252,7 @@ cell; `run_suite` skips it.
 its streaming path answered HTTP 200 carrying `StreamingTimeoutError`; Pi then ended with an empty answer and no tool
 call). Such a cell used to grade FAILED on `agent_engaged`, `compute_ran`, … like a product regression. Now:
 - **Before the cell**, `run_smoke.sh` asks the endpoint one tiny chat completion (`harness/alcf_probe.py`), the way the
-  operator will: streamed for `pi` and `hermes21`, plain for `codex` and `hermes` (Codex's relay calls `/responses`
+  operator will: streamed for `pi` and `hermes21`, plain for `codex` (its relay calls `/responses`
   unstreamed; the plain chat probe stands in for the same endpoint). Healthy means HTTP 200, a `finish_reason`, and no
   error object in the answer. If it is down (a 5xx, 408 or 429, an error object, no `finish_reason`, a timeout, an
   answer cut off), the probe asks again every 30 s for up to `HPCB_ALCF_WAIT_S` seconds (default 0: one probe; at most
@@ -721,7 +720,7 @@ agent that never measured is still a premise not met, and one that ran the rest 
 
 **The user is there between turns.** Every agent phase says so (`agent_cells.TURNS` at the top of the prompt) and
 carries `user_between_turns`, which `_run_chain` hands the operator: no operator then tells it "there is no human"
-(runner.py's and hermes_runner's autonomous leads), Claude loses AskUserQuestion (nobody answers it inside a one-shot
+(runner.py's autonomous lead), Claude loses AskUserQuestion (nobody answers it inside a one-shot
 turn), and Hermes loses `clarify` (`-z` mode answers it "no user available — decide yourself"). The returning-user
 cells keep their framing: they pre-authorise everything and their user's part is an act outside the chat.
 
@@ -848,7 +847,7 @@ in the project's own environment (`uv run … python`), because the harness' int
 and only a record the service names for THIS run's endpoint and that is not multi-user (`cluster_ops.delete_records`).
 A facility endpoint the run attached to is left alone: deleting its record shut the fake cluster's multi-user
 endpoint (and munged) down on 2026-10-13, and on globus1 it would be the lab's production endpoint.
-Before any teardown the harness stops the operator's whole process tree and waits for it: the agent CLI or ACP agent
+Before any teardown the harness stops the operator's whole process tree and waits for it: the agent CLI
 and the hpc-bridge MCP server under it (run.py is their subreaper, so orphans count; `harness/proctree.py`). The CLI
 operators' turns also run in their own process group, killed on cancellation. Why: an interrupted Pi cell's operator
 outlived the teardown, and a later tool call re-provisioned the endpoint. On an exit path (interrupted, crashed,
@@ -898,12 +897,12 @@ that answers a `status`, a phase the tool never answers). `test_midrun_hooks.py`
 scenario's hooks (none may fire on it) and a good run of each (every hook must). And one or more
 actions — what the hook carries:
 
-| action | what it does | `claude` (SDK) | `codex` · `pi` · `hermes21` | `hermes` · `claude-acp` |
-|---|---|---|---|---|
-| `cmd` | a shell command on the cluster as the pool user (`"on": "each_login"` fans it out); `expect_any_host` fails the hook unless some node printed that text | after or during a call | after a result only (from hpc-bridge's journal) | — |
-| `world: "stop_manager"` | stop THIS run's endpoint manager where it runs (`cluster_ops.stop_here_cmd` on every login node); fails unless some node stopped it | after or during a call | after a result only | — |
-| `interject` | the SDK interrupt (Esc), then the text as the user's next turn | with a persona | — | — |
-| `"action": "interrupt"` | the interrupt alone (Esc, nothing said after it — the run ends there) | with a persona | — | — |
+| action | what it does | `claude` (SDK) | `codex` · `pi` · `hermes21` |
+|---|---|---|---|
+| `cmd` | a shell command on the cluster as the pool user (`"on": "each_login"` fans it out); `expect_any_host` fails the hook unless some node printed that text | after or during a call | after a result only (from hpc-bridge's journal) |
+| `world: "stop_manager"` | stop THIS run's endpoint manager where it runs (`cluster_ops.stop_here_cmd` on every login node); fails unless some node stopped it | after or during a call | after a result only |
+| `interject` | the SDK interrupt (Esc), then the text as the user's next turn | with a persona | — |
+| `"action": "interrupt"` | the interrupt alone (Esc, nothing said after it — the run ends there) | with a persona | — |
 
 A world `cmd` reports its REAL outcome: rc 0 only when it did its job. A plain `gce stop …; echo stopped` sent to the
 round-robin `login` alias can land on the node without the manager and still say it worked — `orphaned_task` did
@@ -914,9 +913,8 @@ the server kept the command tracked; its graders still accept a stop naming a ca
 A during hook (`on_tool`) needs `claude`: it is timed from the ToolUseBlock's arrival on the SDK stream. The free CLI
 operators get their hooks from the server's journal (`HPC_BRIDGE_JOURNAL`), which hpc-bridge writes when a call
 **ends** — so a `cmd` fires right after a matching result, but nothing can see a call in flight, and a one-shot CLI
-turn cannot take a user message mid-turn (no `interject`, no `interrupt`). The ACP operators (`hermes`, `claude-acp`)
-take no hooks yet, nor does the `script` operator (a script that needs the world changed mid-run does it in its own
-steps). What an operator cannot serve, `run.py` reports SKIPPED (`midrun_hooks.operator_refusal`) — never
+turn cannot take a user message mid-turn (no `interject`, no `interrupt`). The `script` operator takes a `cmd` hook the
+same way. What an operator cannot serve, `run.py` reports SKIPPED (`midrun_hooks.operator_refusal`) — never
 graded vacuously. That made the `cmd`-only chaos cells free: `orphaned_task`, `draining_restop`, `reap_replaced_block`.
 `harness:midrun_hooks` gates every hooked cell: a hook that never fired, failed, or is missing from the record (its
 action raised) fails it. A journal hook's `call_index` is the journal row (hpc-bridge calls only), not the trace
@@ -936,10 +934,8 @@ own (`ts` when a call started, `ts + ms` when it returned). `run.py` records it 
 
 ## The MCP server's own stderr (`server-stderr.log`)
 
-Every operator starts hpc-bridge through `harness/serve_with_stderr.py`: the Claude SDK (`runner._mcp_servers`), the
-ACP operators `claude-acp` and `hermes` with `HPCB_HERMES_ACP` (`acp_client.hpc_bridge_mcp`), `hermes`
-(`hermes_setup.build_config`), and Codex, Pi and hermes21 (`cli_runner._server_cmd`), all through
-`server_stderr.wrap`. The wrapper appends one header line per start to the run's raw log (the time, the pid, the pid
+Every operator starts hpc-bridge through `harness/serve_with_stderr.py`: the Claude SDK (`runner._mcp_servers`), and
+Codex, Pi and hermes21 (`cli_runner._server_cmd`), all through `server_stderr.wrap`. The wrapper appends one header line per start to the run's raw log (the time, the pid, the pid
 of the MCP client that spawned it, the operator) on a line of its own, points the server's stderr at that log, and
 execs the server. So the server keeps its stdin and stdout (the MCP channel, untouched), its pid, its exit code and
 the signals sent to it, and a client that restarts it adds a second header. The raw log stays in the jail
@@ -966,7 +962,7 @@ Three report-only rows read it (REPORTED, never gating, even in a scenario that 
   mid-teardown, the process may have lived on, and no bundle held a line from the server. Over the 887 bundles
   stored on 2026-10-15 (all six operators) it fires on exactly those two.
 - **`harness:server_exited`**: a server process went away while its MCP client ran on for more than 3 s, with the
-  last 20 lines that server wrote. A server that ends with its client is not reported: each `hermes -z` turn, each
+  last 20 lines that server wrote. A server that ends with its client is not reported: each
   `PHASES` phase, and every normal end.
 - **`harness:server_orphaned`**: a server process ran on for more than 3 s after its MCP client went. Nobody can
   reach it, and while it runs it can still act.
@@ -996,12 +992,6 @@ python3 agentic/run_suite.py --scenarios gated_provision --repeat 2   # the spen
 HPCB_NO_SKILL=1 ./agentic/run_smoke.sh spend_gate_enforced   # the SERVER-side floor: unacknowledged compute call refused
 ./agentic/run_smoke.sh session_persistence    # session shell: cwd/env persist across calls, reset clears (login-only, free)
 HPCB_TARGET=fake ./agentic/run_smoke.sh block_reaped_resume   # chaos: block reaped under an idle session, user returns — spend re-asked naming the reap, session cwd survives, work completes on a new block (fake only, ~8 min)
-./agentic/run_smoke.sh repl_interaction       # REPL benchmark on a warm compute block: P1/P3/P4/P5 gated, turn latency reported
-./agentic/run_smoke.sh repl_baseline_local    # …and ONLY alongside it: the same protocol on the local Bash tool (the reference; no HPC)
-python agentic/repl_report.py agentic/runs    # side-by-side properties + latency, and the hpc-bridge / local ratio
-python3 agentic/repl_sweep.py --repeat 5 --dry-run   # REPL sweep: 5 alternating local/hpc-bridge rounds on fake, then the graph (plan + estimate)
-python3 agentic/repl_sweep.py --repeat 5             # run it; writes agentic/runs/repl-sweep-<id>/{manifest.json,logs/,repl-sweep.html}
-python3 agentic/repl_sweep.py --repeat 6 --targets fake,globus1   # add the lab cluster: waits for an idle node, records its load per cell
 ./agentic/run_smoke.sh mep_compute_only     # facility MEP: zero-SSH attach, compute-only run as glabs-gc, draining-only stop (the registry id is built in — no index env needed)
 ./agentic/run_smoke.sh byo_teardown_clean   # BYO bring-up + full teardown on the login shape only (no node needed); world-checks the login node is clean
 ./agentic/run_smoke.sh unknown_host_key     # the host-key boundary, both halves: refused + explained on an unknown key (phase 1), succeeds once trusted (phase 2)
@@ -1060,11 +1050,11 @@ reach off. A hand `sbatch` through `run_shell` is the default REPL path, so thos
 Per-scenario knobs (module constants): `NO_GLOBUS_DB` and `GLOBUS_DB_SECRET` are read on the host by
 `harness/scenario_knobs.py` (run_smoke.sh decides what to mount); `EXTRA_ENV` (MCP-server-only env),
 `SEED_FACILITY_CACHE` and `SERIAL` are applied inside the container by run.py. `EXTRA_ENV` is the server's only for the
-Claude SDK and ACP operators: the CLI operators (codex, pi, hermes21) pass it through their own process environment
+Claude SDK operator: the CLI operators (codex, pi, hermes21) pass it through their own process environment
 (`harness/cli_runner.py`), where the agent's shell can read it — a grader must not take an agent's use of such a value
 for the product's. The second identity: log
 in once as an identity globus1 does not map (e.g. a personal Google identity) via
-`scripts/fresh_user_session.sh --reset` or `agentic/mep_no_account_check.py`, then point
+`scripts/fresh_user_session.sh --reset`, then point
 `HPCB_TEST_GLOBUS_DB_NOACCOUNT=<that dir>/storage.db` in `agentic/.env`.
 
 ```bash
@@ -1099,7 +1089,7 @@ user being asked"*. Grading has three layers:
    its calls (`Trace.text_at`) for the Claude SDK, the CLI operators (codex, pi, hermes21: `cli_runner` records each
    text's place in the harness's own event order, and the bundle keeps it for `regrade.py`) and the script operator.
    A grader asking whether the agent relayed what a result said reads only what it said AFTER that result
-   (`invariants.said_after`) — or, where the record does not place the texts (hermes, the Claude Code transcript, an
+   (`invariants.said_after`) — or, where the record does not place the texts (an
    older bundle), the final message alone, never the whole transcript: read that way, a restated prompt or plan passed
    (`orphan_relayed`, `cause_relayed`, `rule_relayed` — the 2026-10-22 qwen sweep).
 2. **World postchecks** (per scenario + universal) — what the **cluster** says is true

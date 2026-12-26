@@ -11,7 +11,8 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   "Before you upgrade" list is what users must be told.
 - **It carries all 11 consolidation stages** (#423 to #442) and Stage 11's small follow-ups (#443). The plan of
   record is vault `Planned/Consolidation blueprint 2026-12.md`.
-- **Next:** a review of `agentic/`.
+- **Next:** the consolidation of `agentic/`, in seven stages. Stage 1 removed the scripts `live/` replaced, the REPL
+  latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`).
 - **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -83,9 +84,9 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 
 | What | Count |
 |---|---|
-| Unit tests | 10,904 passed, 63 skipped (10,967 collected: 10,068 not marked `slow`, 899 marked) |
-| `agentic/harness` | 2,143 passed, 1 skipped |
-| Live-agent tier (`agentic/scenarios/`) | 153 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
+| Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
+| `agentic/harness` | 2,031 passed, 1 skipped |
+| Live-agent tier (`agentic/scenarios/`) | 151 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
 The `returning` sweep profile also runs one scenario once for each of the 22 rows of
@@ -201,8 +202,8 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - "Provisioning" is inferred on a facility endpoint; the service's task status could make it partly observed.
 - A production-named registry index with a named curator (vault `Planned/V1 release.md`).
 - Retire `docs/design/` into the vault.
-- Cross-harness: interactive persona cells under Codex, Pi and Hermes; report the Codex and vLLM gaps upstream; the
-  next steps of vault `Planned/ACP interactive benchmark driver.md`.
+- Cross-harness: interactive persona cells under Codex, Pi and Hermes (only the Claude operator drives a persona);
+  report the Codex and vLLM gaps upstream.
 
 ### On GitHub
 

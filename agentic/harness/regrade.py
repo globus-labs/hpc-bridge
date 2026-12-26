@@ -117,41 +117,24 @@ def _first_line(d: Path) -> dict:
     return {}
 
 
-def bundle_trace(d: Path, rec: dict) -> Trace:
-    """Rebuild the graded Trace from a bundle, whichever operator wrote it — sniffed from messages.jsonl's shape:
-    the SDK dict-form (`__type__`, Claude-SDK operator), the cli_runner record (`harness`), hermes' state.db rows (`role` + `tool_calls`), or Claude
-    Code's native CLI transcript (`sessionId` + `type`, the Claude-over-ACP operator). A hermes ACP bundle also
-    re-stamps the human-sim's prose exchanges from the record's dialogue (message-order correlation, as live), so
-    the interactive gates replay; a hermes transcript-replay (`-z`) bundle cannot (each turn was its own session
-    carrying the whole conversation) and replays trace-only."""
+def has_reader(d: Path) -> bool:
+    """Whether `bundle_trace` can read this bundle: its first row is of a layout an operator writes today, or it has no
+    row at all (a run that never started). Bundles of operators since retired (2026-12) stay on disk, unread."""
+    first = _first_line(d)
+    return not first or "chain_phase" in first or "__type__" in first or ("harness" in first and "rc" in first)
+
+
+def bundle_trace(d: Path) -> Trace:
+    """Rebuild the graded Trace from a bundle, whichever operator wrote it — sniffed from messages.jsonl's shape: a mixed
+    chain (`chain_phase`), the cli_runner record (`harness`: Codex, Pi, Hermes, the script operator), or the SDK
+    dict-form (`__type__`, the Claude SDK operator)."""
     first = _first_line(d)
     if "chain_phase" in first:
         return chain_trace(_rows(d))
-    if "__type__" in first:
-        return trace_from_bundle(d)
-    if "harness" in first and "rc" in first:  # the Codex / Pi / Hermes-latest operator (cli_runner)
+    if "harness" in first and "rc" in first:
         from cli_runner import trace_from_bundle_messages
         return trace_from_bundle_messages(
             [json.loads(line) for line in (d / "messages.jsonl").read_text().splitlines() if line.strip()])
-    from claude_transcript import exchanges_from_transcript, load_lines, looks_like_transcript, trace_from_transcript
-    if looks_like_transcript(first):
-        lines = load_lines(d / "messages.jsonl")
-        t = trace_from_transcript(lines)
-        replies = [{"answer": (x.get("answers") or {}).get("reply", ""), "kind": x.get("kind")}
-                   for x in rec.get("dialogue") or [] if x.get("kind") not in (None, "", "conclude")]
-        if replies:   # the claude-acp operator: prose asks, stamped by prompt order (as live)
-            from hermes_trace import stamp_exchanges
-            t = stamp_exchanges(t, exchanges_from_transcript(lines, replies))
-        return t
-    if "role" in first and "tool_calls" in first:
-        from hermes_trace import exchanges_from_messages, stamp_exchanges, trace_from_messages
-        rows = [json.loads(line) for line in (d / "messages.jsonl").read_text().splitlines() if line.strip()]
-        t = trace_from_messages(rows)
-        if (rec.get("env") or {}).get("HPCB_HERMES_ACP"):
-            replies = [{"answer": (x.get("answers") or {}).get("reply", ""), "kind": x.get("kind")}
-                       for x in rec.get("dialogue") or [] if x.get("kind") not in (None, "", "conclude")]
-            t = stamp_exchanges(t, exchanges_from_messages(rows, replies))
-        return t
     return trace_from_bundle(d)
 
 
@@ -225,9 +208,9 @@ def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str], postc
 def regrade(runs_dir: Path, *, strict: bool = False) -> int:
     """Replay every bundle. `strict`: exit 1 when any bundle would now grade FAIL (a CI guard over a golden
     corpus). The completion gate is re-derived from the persisted `rc`/`final` — a bundle with rc=1 and every
-    trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle is
-    reported, never counted as "would now grade FAIL"."""
-    bundles = flips = now_failing = now_infra = 0
+    trace row PASS used to re-grade as OK (review 2026-09-05, 2.5). An INFRA bundle, and one no reader is left for
+    (`has_reader`), is reported, never counted as "would now grade FAIL"."""
+    bundles = flips = now_failing = now_infra = unread = 0
     for d in sorted(runs_dir.iterdir()):
         if not (d / "record.json").exists() or not (d / "messages.jsonl").exists():
             continue
@@ -243,7 +226,12 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
             print(f"[INFRA] {d.name}  (not launched)\n        INFRA: {pre[:200]}")
             continue
 
-        t = insert_interjections(bundle_trace(d, rec), [e for e in rec.get("events") or [] if e.get("interject")])
+        if not has_reader(d):
+            unread += 1
+            print(f"[SKIP] {d.name}  (no reader for this bundle's layout: operator {cfg.get('operator') or '?'}, since retired)")
+            continue
+
+        t = insert_interjections(bundle_trace(d), [e for e in rec.get("events") or [] if e.get("interject")])
         t.user_said = dialogue_words(rec.get("dialogue"))   # what the user said, as run.py stamps it live
         t.user_said_at = dialogue_positions(rec.get("dialogue"))
         scen = load_scenario(scen_name, rec)   # under THIS bundle's run env: its graders are this run's
@@ -259,8 +247,6 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         if scen is not None:
             results += [fn(t) for fn in getattr(scen, "EXTRA_INVARIANTS", [])]
             critical |= set(getattr(scen, "EXPECT_OK", []))
-            if getattr(scen, "LOCAL_BASELINE", False):
-                critical.discard("agent_engaged")   # a calibration run that must not use hpc-bridge (run.py, same rule)
         if first_bring_up_had_details(t, staged):   # the same conditional gate as run.py: a details= bring-up must land first time
             critical.add("first_details_connect_succeeds")
         # the completion gate, from what the bundle recorded (not from the trace)
@@ -301,8 +287,9 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
                   f" — {new[n].detail[:110]}")
         for r in fresh_crit_fails:
             print(f"        new critical FAIL {r.name} — {r.detail[:110]}")
-    print(f"\n{bundles} bundles re-graded · {flips} per-invariant verdict flips · "
-          f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)")
+    print(f"\n{bundles - unread} bundles re-graded · {flips} per-invariant verdict flips · "
+          f"{now_failing} would now grade FAIL · {now_infra} INFRA (the model endpoint failed: not graded)"
+          + (f" · {unread} skipped (a retired operator's layout: no reader)" if unread else ""))
     return 1 if (strict and now_failing) else 0
 
 

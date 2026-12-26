@@ -23,10 +23,10 @@ Only real facilities find some bugs. Two ad-hoc Anvil sessions (2026-11) found e
   each facility's allocation from a gitignored local file; no project id is written in the repo, which is public
   (2026-12-09). One allocation per facility, chosen by the maintainer; any other project the maintainer belongs to is
   never charged.
-- **L7. No model in the runner.** It drives hpc-bridge's own functions, as `agentic/registry_reprove.py` does. The live-agent tier (`agentic/`) stays separate.
+- **L7. No model in the runner.** It drives hpc-bridge's own functions. The live-agent tier (`agentic/`) stays separate.
 - **L8. Every live finding becomes a hermetic or fake-cluster test,** so the live suite stays small.
 - **L9. The runner lives in a top-level `live/`** (2026-12-11), beside `src/`; the paid live-agent tier `agentic/`
-  stays separate (L7). In stage 2 it absorbs `agentic/registry_reprove.py`.
+  stays separate (L7). In stage 2 it absorbed `agentic/registry_reprove.py`, removed 2026-12-25.
 - **L10. The badges are in the main README and point at files on `facility-status`** (2026-12-11; the badges
   superseded by the tile, L33, which keeps the rule: written once on `main`, drawn on `facility-status`). The README's
   table is written once, on `main`; a sweep commits to `facility-status` only. A badge was
@@ -231,10 +231,10 @@ sweep):
   is read by job id over the same facility's personal route once that route has run in the sweep (its connects
   passed), with a login node brought up for the read and torn down after; with no such route, `unknown`, `no login
   route`.
-- **L40. A facility route's pass writes its verification block.** As `agentic/registry_reprove.py` does: the
+- **L40. A facility route's pass writes its verification block.** That is: the
   facility's published metadata before and after the block (unchanged, else not written: the proof is of neither
   state) and what the worker reported, into the checkout's seed — reported as a file to commit and ingest, never
-  committed by the runner. registry_reprove.py stays, its seed edit moved to `live/verification.py`, which both use.
+  committed by the runner. The seed edit is `live/verification.py`.
 - **L41. The public fields of a runs result.** `spend` (the result's own field, now a strict number: at most four
   decimals, 0 to 9999), and in its evidence `unit` (SU, GPU-hours, node-hours), `reconciled` (true, false,
   "unknown"), `meter` (hpc-bridge's session meter, a strict number) and `gap` (meter − bill, signed, strict), `cpus`
@@ -363,7 +363,7 @@ Two YAML files beside the runner (as built, 2026-12-11):
      - the budget check: the worst case from hpc-bridge's own terms, against the route's cap and what is left of the facility's month; refuse before asking otherwise;
      - one block as configured, `hostname; nproc`, then stop;
      - once the job has left the queue, read the scheduler's accounting for its job id (`sacct -j` / `qstat -x -f`) and compare it with hpc-bridge's figure for the block.
-     - On a facility route a pass writes the entry's `verification` block, as `registry_reprove.py` does (L40).
+     - On a facility route a pass writes the entry's `verification` block (L40).
    - **full** (personal route only):
      - `submit_job` (a tiny job), `open_campaign` (two rows, drain), then a one-node swarm with one command;
      - each is stopped and checked to have left the queue.
@@ -500,8 +500,8 @@ files (nothing committed); 4, git failed after the sweep (the results kept); 130
 
 ## Stage 2 (runs) as built (2026-12-12)
 
-`live/runs.py` (the level, its ledger and its accounting read), `live/verification.py` (the seed edit, shared with
-`agentic/registry_reprove.py`), and in `run.py` the plan (each route's connects, then its runs), the facility-route
+`live/runs.py` (the level, its ledger and its accounting read), `live/verification.py` (the seed edit),
+and in `run.py` the plan (each route's connects, then its runs), the facility-route
 read over the personal route, and the verification writes. `connects.py` gave up its bring-up (`bring_up`) and its
 shielded teardown (`shielded`, `teardown_said`) for both levels to share. Tests: `tests/test_live_runner.py`, the runs
 section: the end-to-end runs sweep behind guards that allow a billed call only for an app whose budget check passed,

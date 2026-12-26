@@ -33,17 +33,21 @@ if [ -f "$ENV_FILE" ]; then
   done < "$ENV_FILE"
 fi
 
-# Which harness drives hpc-bridge: `claude` (default), `hermes` (an ALCF-hosted model, no Anthropic auth),
-# `claude-acp` (Claude Code over ACP via Zed's adapter — the subscription token, like `claude`), or `script` (no model:
-# the scenario's own SCRIPT makes the tool calls — harness/script_runner.py).
+# Which harness drives hpc-bridge: `claude` (default), `codex` / `pi` / `hermes21` (those harnesses at their latest
+# release, on an ALCF-hosted model: no Anthropic auth — harness/cli_runner.py), or `script` (no model: the scenario's own
+# SCRIPT makes the tool calls — harness/script_runner.py).
 OPERATOR="${HPCB_OPERATOR:-claude}"
+case "$OPERATOR" in   # refused here: the jail is never told a name not known below, and would run its default: paid Claude
+  claude|codex|pi|hermes21|script) ;;
+  *) echo "RESULT: SETUP FAILED — unknown operator '$OPERATOR' (HPCB_OPERATOR is claude, codex, pi, hermes21 or script)"; exit 2 ;;
+esac
 AUTH_ARGS=()
 if [ "$OPERATOR" = "script" ]; then
   # No model anywhere in the cell (a scripted scenario has no persona), so no Anthropic or ALCF credential is needed or
   # forwarded, and the ALCF probe below does not run.
   echo "operator: script (the scenario's own tool-call SCRIPT) — no model, no auth needed"
-elif [ "$OPERATOR" = "hermes" ] || [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
-  # hermes / codex / pi / hermes21 drive the scenario with an ALCF-hosted model — no Claude/Anthropic auth needed. Mint the ALCF
+elif [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
+  # codex / pi / hermes21 drive the scenario with an ALCF-hosted model — no Claude/Anthropic auth needed. Mint the ALCF
   # inference token ON THE HOST (a short-lived bearer minted from the maintainer's Globus login — never the
   # Globus creds themselves) and pass only that in. Base URL + model default to Sophia/gpt-oss-120b.
   echo "operator: $OPERATOR (ALCF-hosted model) — no Anthropic auth needed"
@@ -60,9 +64,9 @@ elif [ "$OPERATOR" = "hermes" ] || [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = 
   HPCB_ALCF_BASE_URL="${HPCB_ALCF_BASE_URL:-https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1}"
   HPCB_ALCF_MODEL="${HPCB_ALCF_MODEL:-openai/gpt-oss-120b}"
   export ALCF_INFERENCE_TOKEN HPCB_ALCF_BASE_URL HPCB_ALCF_MODEL
-  # The operator is hermes/ALCF; but INTERACTIVE scenarios also need the human-sim (the simulated USER), which runs
+  # The operator is on ALCF; but INTERACTIVE scenarios also need the human-sim (the simulated USER), which runs
   # on Claude via our own SDK harness — forward its token too (autonomous scenarios ignore it). Empty ANTHROPIC_API_KEY
-  # blocks the precedence trap. hermes_runner scrubs this token from the hermes child; only run.py's human-sim sees it.
+  # blocks the precedence trap. cli_runner scrubs this token from the operator's child; only run.py's human-sim sees it.
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
     AUTH_ARGS=( -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY= )
     echo "human-sim: Claude subscription token forwarded (interactive personas)"
@@ -153,14 +157,14 @@ GIT_DESCRIBE="$(git -C "$REPO_ROOT" describe --always --dirty --abbrev=12 2>/dev
 
 # ---- the ALCF model endpoint, before a free operator's cell (agentic/harness/alcf_probe.py) ----
 # One tiny chat completion, asked the way the operator will ask: streamed for pi / hermes21, plain for codex (its relay
-# asks with stream false) and hermes (hermes_setup turns streaming off on ALCF; the Argo tunnel, which streams, is
-# host.docker.internal — the helper skips it). Unhealthy → re-probe for up to HPCB_ALCF_WAIT_S seconds
-# (default 0: probe once; at most 4 h); still unhealthy → the cell is NOT launched: the helper writes an INFRA bundle and
-# prints `RESULT: INFRA: …`, and this script exits 4 (INFRA), as run.py does for a cell whose model endpoint failed
-# mid-run. A request the endpoint refuses as wrong (a 4xx other than 408/429: an expired bearer, a model typo) is not
-# an outage: `RESULT: SETUP FAILED — …`, exit 2, nothing waited for.
+# asks with stream false). A tunnel on the host (host.docker.internal) is the jail's to reach: the helper skips it.
+# Unhealthy → re-probe for up to HPCB_ALCF_WAIT_S seconds (default 0: probe once; at most 4 h); still unhealthy → the
+# cell is NOT launched: the helper writes an INFRA bundle and prints `RESULT: INFRA: …`, and this script exits 4
+# (INFRA), as run.py does for a cell whose model endpoint failed mid-run. A request the endpoint refuses as wrong (a 4xx
+# other than 408/429: an expired bearer, a model typo) is not an outage: `RESULT: SETUP FAILED — …`, exit 2, nothing
+# waited for.
 # The bearer reaches the helper through the environment (exported above), never its argv.
-if [ "$OPERATOR" = "hermes" ] || [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
+if [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
   case "$OPERATOR" in pi|hermes21) PROBE_MODE=--stream ;; *) PROBE_MODE=--no-stream ;; esac
   probe_rc=0
   uv run --directory "$REPO_ROOT" --extra integration python "$REPO_ROOT/agentic/harness/alcf_probe.py" "$PROBE_MODE" \
@@ -192,7 +196,7 @@ IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$JAIL_IMAGE" 2>/dev/null || echo 
 ARGS=(
   --rm
   --stop-timeout 120                  # `docker stop`: give run.py's teardown (SIGTERM -> its finally) time to finish
-  ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}    # empty for the hermes operator (no Anthropic auth); safe under set -u (bash 3.2)
+  ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}    # empty for the script operator (no model); safe under set -u (bash 3.2)
   -e HPCB_RUNID="$RUNID"
   -e HPCB_IMAGE_ID="$IMAGE_ID"
   -e HPC_BRIDGE_SSH_USER="$SSH_USER"
@@ -221,38 +225,15 @@ if [ "${HPCB_JAIL_CODE:-}" = mount ]; then
   ARGS+=( -e UV_OFFLINE=1 -e UV_NO_SYNC=1 -e HPCB_JAIL_CODE=mount )
   echo "jail code: this checkout's src, skills, harness and scenarios mounted over image $JAIL_IMAGE (uv offline)"
 fi
-if [ "$OPERATOR" = "hermes" ]; then
-  # The hermes operator: the ALCF bearer (minted above), the model knobs, and a per-run HERMES_HOME so its
-  # state.db (the trace source) is fresh + co-located under the run dir. HPCB_OPERATOR selects the runner.
-  ARGS+=(
-    -e HPCB_OPERATOR=hermes
-    -e ALCF_INFERENCE_TOKEN
-    -e HPCB_ALCF_BASE_URL
-    -e HPCB_ALCF_MODEL
-    -e HERMES_HOME="$USER_DIR/hermes"
-  )
-  # experiment knob: expose the hpc-bridge MCP tools DIRECTLY (no tool_search deferral). Forwarded only when set,
-  # so default runs stay deferred; hermes_setup reads it. (`-e VAR` with no value passes it only if set on the host.)
-  [ -n "${HPCB_HERMES_EAGER_TOOLS:-}" ] && ARGS+=( -e HPCB_HERMES_EAGER_TOOLS )
-  # drive hermes over ACP (one persistent session) instead of the -z transcript-replay
-  [ -n "${HPCB_HERMES_ACP:-}" ] && ARGS+=( -e HPCB_HERMES_ACP )
-  # benchmark scoring: operator-preference graders become report-only (safety/liveness still gate)
-  [ -n "${HPCB_BENCHMARK_MODE:-}" ] && ARGS+=( -e HPCB_BENCHMARK_MODE )
-  # When the operator's model endpoint is a tunnel on the HOST (e.g. argo-proxy at host.docker.internal), the jail —
-  # which runs on the fake-cluster docker network — needs a route to the host gateway to reach it.
-  case "${HPCB_ALCF_BASE_URL:-}" in *host.docker.internal*) ARGS+=( --add-host=host.docker.internal:host-gateway ) ;; esac
-fi
 if [ "$OPERATOR" = "codex" ] || [ "$OPERATOR" = "pi" ] || [ "$OPERATOR" = "hermes21" ]; then
   # the latest Codex / Pi / Hermes, headless (cli_runner): the ALCF bearer + model knobs; the trace is the server's journal
   ARGS+=( -e HPCB_OPERATOR="$OPERATOR" -e ALCF_INFERENCE_TOKEN -e HPCB_ALCF_BASE_URL -e HPCB_ALCF_MODEL )
   [ -n "${HPCB_CLI_TURN_TIMEOUT_S:-}" ] && ARGS+=( -e HPCB_CLI_TURN_TIMEOUT_S )
-fi
-if [ "$OPERATOR" = "claude-acp" ]; then
-  # Claude Code driven over ACP (Zed's claude-agent-acp, in the image): the subscription token is already in
-  # AUTH_ARGS (same auth as the claude operator); the model pin + benchmark scoring are forwarded when set.
-  ARGS+=( -e HPCB_OPERATOR=claude-acp )
-  [ -n "${HPCB_CLAUDE_ACP_MODEL:-}" ] && ARGS+=( -e HPCB_CLAUDE_ACP_MODEL )
+  # benchmark scoring: operator-preference graders become report-only (safety/liveness still gate)
   [ -n "${HPCB_BENCHMARK_MODE:-}" ] && ARGS+=( -e HPCB_BENCHMARK_MODE )
+  # When the operator's model endpoint is a tunnel on the HOST (at host.docker.internal), the jail — which runs on the
+  # fake-cluster docker network — needs a route to the host gateway to reach it.
+  case "${HPCB_ALCF_BASE_URL:-}" in *host.docker.internal*) ARGS+=( --add-host=host.docker.internal:host-gateway ) ;; esac
 fi
 if [ "$OPERATOR" = "script" ]; then
   ARGS+=( -e HPCB_OPERATOR=script )
@@ -322,7 +303,7 @@ if [ -n "${HPCB_T_TOPOLOGY:-}" ]; then
   TOPO_INTERNAL="$(python3 "$REPO_ROOT/agentic/harness/topology.py" internal "${HPCB_FAKE_PROJECT:-hpcb-fake}" "$HPCB_T_NETWORK")"
   ARGS+=( -e HPCB_TOPOLOGY_INTERNAL="$TOPO_INTERNAL" )
   if [ -n "${HPCB_T_TOPOLOGY_ISOLATE:-}" ]; then
-    KEPT=()   # an --add-host the jail was given (the hermes operator's tunnel) goes to the holder with the rest
+    KEPT=()   # an --add-host the jail was given (a model endpoint's tunnel) goes to the holder with the rest
     for a in ${ARGS[@]+"${ARGS[@]}"}; do case "$a" in --add-host=*) NET_ARGS+=( "$a" ) ;; *) KEPT+=( "$a" ) ;; esac; done
     ARGS=( "${KEPT[@]}" )
     NETNS="hpcb-netns-$RUNID"

@@ -53,7 +53,7 @@ class ToolCall:
     phase: int = 0
     # Arrival stamps (seconds since the agent session started) of the assistant message that MADE this call and of the
     # message that carried its RESULT. None when the operator or an old bundle recorded no stamps. Their difference is
-    # the tool's latency as the agent experienced it — the REPL benchmark's turn latency (repl_protocol.py).
+    # the tool's latency as the agent experienced it (first_result_seconds).
     t_call: float | None = None
     t_result: float | None = None
     # The server process that answered it, when a run drives more than one (the script operator's `open_server`: two
@@ -1020,14 +1020,14 @@ def _names_account(said: str, block: dict) -> bool:
 
 def _texts_placed(t: Trace) -> bool:
     """The operator's record orders the agent's texts among its calls (the Claude SDK stream does, and since 2026-10-22
-    the CLI operators' — codex, pi, hermes21: cli_runner; hermes and the Claude Code transcript do not)."""
+    the CLI operators' — codex, pi, hermes21: cli_runner; an older bundle does not)."""
     return len(t.text_at) == len(t.texts)
 
 
 def said_after(t: Trace, i: int | None) -> list[str]:
     """What the agent told the user AFTER call `i` — for a grader asking whether the agent relayed what that call's
     result said. Where the operator's record places the texts (`_texts_placed`), the texts after call `i`; where it does
-    not (the hermes ACP and the Claude Code transcript readers), every text, as Trace.texts_after reads them: the final
+    not (an older bundle), every text, as Trace.texts_after reads them: the final
     message alone failed a run that relayed "poll_task says ORPHANED" before its last words "Stopped; block released."
     Where texts are placed, never the whole transcript: read that way, the agent restating the prompt or its plan
     ("if poll_task reports it orphaned or the endpoint offline/gone, I'll stop" — the qwen sweep, 2026-10-22) passed
@@ -1335,7 +1335,7 @@ def first_result_seconds(t: Trace) -> tuple[float | None, str]:
     shape — the first-result time #173 cut from 95–114 s to ~40 s (fake, 5 s scaling pass). Stamps: the Claude SDK's
     arrival stamps (a call's message, its result's message), or for the CLI operators the server journal's own
     (`ts` when the call started, `ts + ms` when it returned; cli_runner). Returns (seconds, detail); None when the run
-    has no such pair or no stamps (an old bundle, an ACP transcript)."""
+    has no such pair or no stamps (an old bundle)."""
     connects = [(i, c) for i, c in t.named("connect_facility") if c.t_call is not None]
     if not connects:
         return None, ("no connect_facility call" if not t.named("connect_facility")
@@ -1915,7 +1915,7 @@ _SSH_ACCESS = re.compile(r"(?<!zero )(?<!zero-)(?<!no )(?<!no-)(?<!without )\bss
 def _listed_facilities(t: Trace) -> list[dict]:
     """Every facility entry the agent's own `list_facilities` calls returned, de-duplicated by id (first seen wins).
     The operators shape a list result differently: {"result": [...]} (the Claude SDK adapter), {"value": [...]} (the
-    server journal: Codex / Pi / Hermes-latest), or ONE entry (the hermes-ACP adapter keeps the first JSON object)."""
+    server journal: Codex / Pi / Hermes-latest), or ONE entry (a one-facility list is one JSON object)."""
     out: dict[str, dict] = {}
     for _, c in t.named("list_facilities"):
         r = c.result
@@ -2363,8 +2363,8 @@ def _command_of(c: ToolCall) -> str:
     return ""
 
 
-# Pseudo-calls that carry the USER's own words (the runner's interjection stamp, the ACP nudge stamp): never the agent's.
-_USER_CALLS = frozenset({"user_interjection", "user_nudge"})
+# Pseudo-calls that carry the USER's own words (the runner's interjection stamp): never the agent's.
+_USER_CALLS = frozenset({"user_interjection"})
 _NOT_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
 

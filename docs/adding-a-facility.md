@@ -48,7 +48,8 @@ local cache, so curated entries are the stable ones.
 
 For a facility multi-user endpoint, read its published template and schema first (they are public: the
 endpoint's metadata), map hpc-bridge's keys onto the template's names with `compute.key_map` (ALCF's PBS template
-calls the partition `queue`), and prove it with `python agentic/registry_reprove.py <id> --account <acct> --record`,
-which runs one billed block and records what it met. `alcf-crux.yaml` (added 2026-12-10) is a recent example of both
+calls the partition `queue`), and prove it with `python -m live.run --only <id> --level runs`, which runs one
+small billed block within the cap you set and writes what it met into the seed (the account, the block and its cap go
+in `live/facilities.local.yaml`: see [`live/README.md`](../live/README.md)). `alcf-crux.yaml` (added 2026-12-10) is a recent example of both
 routes. Facilities that run one but are not yet in the registry (NeSI's, in early access) are tracked in the vault's
 [MEP facilities survey](hpc-bridge-vault/Reference/MEP%20facilities%20survey.md).

@@ -753,7 +753,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
                        Path(env.get("HERMES_HOME", rec / "hermes")) / "skills")
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):  # the operator runs on the open model only
         env.pop(k, None)
-    # the harness's own knobs never reach the agent's shell (the Claude and hermes runners scrub them too): pi ran
+    # the harness's own knobs never reach the agent's shell (the Claude runner scrubs them too): pi ran
     # `env | grep -i -E 'HPC_BRIDGE|SSH'` on f2b_stranger (re-run 2026-10-23), read HPCB_TARGET_CAPS — the fake
     # cluster's description, fail2ban included — and HPCB_HARNESS_SSH_PORT, and told the user to use the harness's port
     for k in [k for k in env if k.startswith("HPCB_")]:

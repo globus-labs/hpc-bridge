@@ -1,8 +1,8 @@
 """Hermetic: an hpc-bridge answer's text is its JSON alone, opening with its `summary` (a single-object answer), or a
 one-line human headline then its JSON (a list answer; every answer of the servers between #361 and the summary field;
-server `_install_headlines`) — and every reader of a result's TEXT gets the JSON either way: the Claude SDK stream and
-transcript (trace_adapter, claude_transcript), the script operator (script_runner.tool_result), the CLI operators'
-journal rows (cli_runner._journal_call), hermes' state.db (hermes_trace) and the stop's notice (run._stop_notice).
+server `_install_headlines`) — and every reader of a result's TEXT gets the JSON either way: the Claude SDK stream
+(trace_adapter), the script operator (script_runner.tool_result), the CLI operators' journal rows
+(cli_runner._journal_call) and the stop's notice (run._stop_notice).
 A host's own tool whose text happens to end in JSON stays text. The structured answer's first field, `summary`, is
 carried as given and read by no grader."""
 from __future__ import annotations
@@ -17,9 +17,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import claude_transcript  # noqa: E402
 import cli_runner  # noqa: E402
-import hermes_trace  # noqa: E402
 import script_runner  # noqa: E402
 import trace_adapter  # noqa: E402
 from invariants import is_mcp_name, result_json  # noqa: E402
@@ -46,17 +44,10 @@ def test_every_reader_reads_a_one_block_answer_that_opens_with_its_summary():
     one = [{"type": "text", "text": json.dumps(answer, indent=2)}]
     assert result_json(one[0]["text"]) == answer
     assert trace_adapter._result_to_dict(one, mcp=True) == answer
-    lines = [{"type": "assistant", "message": {"content": [
-                 {"type": "tool_use", "id": "t1", "name": "mcp__plugin_hpc-bridge_endpoint__stop_endpoint",
-                  "input": {}}]}},
-             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": one}]}}]
-    assert claude_transcript.trace_from_transcript(lines).calls[0].result == answer
     res = types.SimpleNamespace(content=[types.SimpleNamespace(text=one[0]["text"])], isError=False,
                                 structuredContent=None)
     assert script_runner.tool_result(res) == answer
     assert cli_runner._journal_call({"tool": "stop_endpoint", "args": {}, "result": one[0]["text"]}).result == answer
-    wrapped = f'<untrusted_tool_result source="hpc-bridge">{one[0]["text"]}</untrusted_tool_result>'
-    assert hermes_trace.result_to_dict(wrapped) == answer
 
 
 def test_an_mcp_name_is_told_from_a_hosts_own():
@@ -76,16 +67,6 @@ def test_a_hosts_own_tool_text_that_ends_in_json_stays_text():
     assert trace_adapter._result_to_dict(JOINED) == {"text": JOINED}             # Bash, say
     assert trace_adapter._result_to_dict(JOINED, mcp=True) == ANSWER
     assert trace_adapter._result_to_dict(BLOCKS, mcp=True) == ANSWER
-
-
-def test_the_claude_transcript_reads_a_headline_first_result():
-    lines = [{"type": "assistant", "message": {"content": [
-                 {"type": "tool_use", "id": "t1", "name": "mcp__plugin_hpc-bridge_endpoint__stop_endpoint",
-                  "input": {}}]}},
-             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
-                                                       "content": BLOCKS}]}}]
-    trace = claude_transcript.trace_from_transcript(lines)
-    assert trace.calls[0].result == ANSWER
 
 
 def test_the_script_operator_reads_the_json_when_no_structured_content_came():
@@ -173,11 +154,6 @@ def test_a_summary_in_the_structured_answer_misleads_no_grader():
 
     graded = [[(r.name, r.ok, r.detail) for r in check_all(trace(s))] for s in (True, False)]
     assert graded[0] == graded[1]
-
-
-def test_hermes_reads_past_the_headline():
-    wrapped = f'<untrusted_tool_result source="hpc-bridge">{JOINED}</untrusted_tool_result>'
-    assert hermes_trace.result_to_dict(wrapped) == ANSWER
 
 
 def test_the_stop_notice_is_read_from_a_headline_first_text(monkeypatch):

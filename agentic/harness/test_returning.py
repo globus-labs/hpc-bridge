@@ -483,7 +483,7 @@ def test_the_free_operators_drive_a_chain_that_opens_with_a_script_and_no_other(
         assert operator_refusal(op, persona=None, phases=seeded, hooks=None) is None
         assert operator_refusal(op, persona=None, phases=["a", "b"], hooks=None) == "cross-restart chains (PHASES)"
         assert operator_refusal(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
-    assert operator_refusal("hermes", persona=None, phases=seeded, hooks=None) == "cross-restart chains (PHASES)"
+    assert operator_refusal("someone-new", persona=None, phases=seeded, hooks=None) == "cross-restart chains (PHASES)"
     assert operator_refusal("claude", persona=None, phases=seeded, hooks=None) is None
     import returning_all_well
     import returning_user

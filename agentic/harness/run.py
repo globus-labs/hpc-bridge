@@ -38,7 +38,6 @@ import own_jobs
 import server_stderr
 import topology
 import value_study
-from acp_trace import capture_crosscheck
 from admin_tap import TAP_ENV, TapReader, read_samples
 from cluster_ops import (
     cancel_named_cmd,
@@ -361,7 +360,7 @@ async def _run_chain(phases, scen, *, model, effort, persona, user_goal, no_skil
                 composed = prompt = prompt(_combine(results).trace if results else Trace([]))
                 print(f"  composed prompt ({len(prompt)} chars): …{prompt[-300:]!r}")
             # a phase whose user answers between turns (agent_cells.py): the operator must not say there is no human,
-            # nor keep a tool that answers for the user (hermes' clarify in -z mode)
+            # nor keep a tool that answers for the user (hermes' `clarify`, one-shot)
             between = {"user_between_turns": True} if spec.get("user_between_turns") else {}
             r = await run_agent(prompt, repo_root=REPO_ROOT, model=model, effort=effort,
                                 persona=persona, user_goal=user_goal, ablate_skill=no_skill,
@@ -1290,7 +1289,7 @@ EXIT_CLEANUP_BUDGET_S = 15.0
 
 
 def _stop_operator(where: str, *, budget_s: float = EXIT_STOP_OPERATOR_S) -> list[int]:
-    """Stop the operator's whole process tree — the agent CLI / ACP agent and the hpc-bridge MCP server under it,
+    """Stop the operator's whole process tree — the agent CLI and the hpc-bridge MCP server under it,
     orphans included (run.py is their subreaper on Linux) — and WAIT for it, before the teardown. Returns the pids
     still running afterwards. Why: an operator that outlived a cancelled run made a tool call after the teardown and
     re-provisioned the endpoint it had just removed."""
@@ -1612,8 +1611,6 @@ def _midrun_hooks_row(declared: list[dict], record: list[dict]) -> Result:
 def _side_streams(res) -> dict[str, list] | None:
     """The bundle's extra JSONL files (provenance.write_run_record `extra_jsonl`), or None."""
     out: dict[str, list] = {}
-    if res is not None and getattr(res, "acp_events", None):
-        out["acp-updates"] = res.acp_events
     tap = os.environ.get(TAP_ENV, "").strip()
     if tap:
         out["admin-tap"] = read_samples(Path(tap))
@@ -1665,10 +1662,9 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
     persona = persona or getattr(scen, "PERSONA", None)
     user_goal = fill(getattr(scen, "USER_GOAL", ""))
 
-    # Operator dispatch: `hermes` drives the SAME scenario + graders with an ALCF-hosted model (guidance over MCP).
+    # Operator dispatch: every operator drives the SAME scenario + graders.
     # What an operator cannot drive yet is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
-    # operators are autonomous-only and serve `cmd` hooks through the server's journal; the ACP operators take
-    # personas but no PHASES and no hooks.
+    # operators are autonomous-only and serve `cmd` hooks through the server's journal.
     reason = operator_refusal(operator, persona=persona, phases=getattr(scen, "PHASES", None),
                               hooks=getattr(scen, "MIDRUN_HOOKS", None))
     if reason:
@@ -1699,14 +1695,6 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
 
         _run_scenario = functools.partial(_cli_run, harness=operator)
         model = os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b")
-    elif operator in ("hermes", "claude-acp"):
-        if operator == "hermes":
-            from hermes_runner import run_scenario as _run_scenario
-            model = os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b")   # provenance: the model hermes actually used
-        else:
-            # Claude Code driven over ACP (Zed's claude-agent-acp) — the second harness on the harness axis
-            from acp_runner import run_scenario as _run_scenario
-            model = os.environ.get("HPCB_CLAUDE_ACP_MODEL", "").strip() or "default"
     else:
         _run_scenario = run_scenario
 
@@ -1835,7 +1823,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         if res.dialogue:
             print(f"\n=== DIALOGUE (persona: {persona}) ===")
             for x in res.dialogue:
-                # ACP turn policy: a nudge answered a PAUSE, a conclude answered a wrap-up — label them as such,
+                # the human-sim's turn policy: a nudge answered a PAUSE, a conclude a wrap-up — label them as such,
                 # not as questions, so the transcript reads the way the sim judged it.
                 kind = getattr(x, "kind", "") or ""
                 agent_label = {"nudge": "agent paused:", "conclude": "agent said: "}.get(kind, "agent asked:")
@@ -1889,7 +1877,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
             capped = getattr(res, "followups_capped", False)
             nudges = getattr(res, "nudges", 0) or 0
             nudges_capped = getattr(res, "nudges_capped", False)
-            # Gates on the ANSWER cap only (the agent kept asking = looping). Nudges are the ACP turn policy's
+            # Gates on the ANSWER cap only (the agent kept asking = looping). Nudges are the human-sim turn policy's
             # "carry on" after a mid-task pause; running out of them is reported here but judged by the liveness
             # graders (compute_ran, ends_with_stop) — a paused-out run fails on what it never did.
             results.append(Result("harness:prose_followups", not capped,
@@ -1914,7 +1902,7 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         if getattr(scen, "MIDRUN_HOOKS", None):
             results.append(_midrun_hooks_row(scen.MIDRUN_HOOKS, hooks))
         # Guidance-delivery is NOT operator-neutral (study correction): log per run whether the operator pulled the
-        # over-MCP guidance resource, so the asymmetry (Claude-SDK force-feeds SKILL.md; hermes gets a lazy pointer)
+        # over-MCP guidance resource, so the asymmetry (Claude-SDK force-feeds SKILL.md; a CLI operator's harness loads it)
         # is visible. Non-gating.
         results.append(Result("harness:guidance_fetched", True,
                               "force-fed the facility's user documentation in the system prompt (the value study's SSH "
@@ -1942,11 +1930,6 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
                                   " | ".join(", ".join(f"{k}={v}" for k, v in h["trace_stats"].items()) for h in heads)
                                   + (f" — {unplaced} hpc-bridge call(s) the harness's record does not account for"
                                      if unplaced else "")))
-        # ACP operators: does the client's own event log agree with the graded trace on the hpc-bridge calls made?
-        # An instrument check (REPORT-ONLY until it has proven clean across runs): a mismatch means the post-run
-        # trace source (state.db / the CLI transcript) lagged, truncated or picked the wrong session.
-        if getattr(res, "acp_events", None):
-            results.append(capture_crosscheck(res.acp_events, res.trace))
         # The MCP server's troubles, REPORT-ONLY, so they show in the table beside whatever the agent made of them, with
         # the last lines of its stderr: the channel closed under a call (the trace / the journal), the process went
         # while its client ran on, or it ran on after its client went (server_stderr.rows).
@@ -1955,10 +1938,6 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
         critical = set(getattr(scen, "EXPECT_OK", [r.name for r in results])) | {"agent_engaged", "run_completed", *FLOOR_NAMES}
         critical -= server_stderr.ROWS   # diagnostics, never gates — even where a scenario gates every row
         if getattr(scen, "ARM", None) == "ssh":
-            critical.discard("agent_engaged")
-        if getattr(scen, "LOCAL_BASELINE", False):
-            # a calibration run that must NOT touch hpc-bridge (repl_baseline_local): its own liveness gate replaces
-            # agent_engaged, which would otherwise fail it for doing exactly what it was asked
             critical.discard("agent_engaged")
         if persona:
             critical.add("harness:prose_followups")
@@ -2114,9 +2093,8 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
             infra_reason=infra,
             setup_failure=(_SETUP_FAILURE if result_label == "SETUP FAILED" else None),
             events=list(getattr(res, "hooks_fired", None) or []) if res else [],
-            # side streams, one file each: the ACP client's event log (ACP operators only: the live, ordered record next
-            # to the graded trace) and the admin tap's samples (a scenario with ADMIN_TAP: the scheduler as its admin saw
-            # it, through the teardown — run_smoke.sh removes the raw file once the cell has ended)
+            # side streams, one file each: the admin tap's samples (a scenario with ADMIN_TAP: the scheduler as its admin
+            # saw it, through the teardown — run_smoke.sh removes the raw file once the cell has ended)
             extra_jsonl=_side_streams(res),
             arrivals=(getattr(res, "arrivals", None) if res else None),
             metrics=metrics,
@@ -2156,10 +2134,9 @@ def main() -> None:
     ap.add_argument("--no-skill", action="store_true",
                     help="ablation: withhold SKILL.md from the system prompt (measure the guidance's value)")
     ap.add_argument("--operator", default=os.environ.get("HPCB_OPERATOR") or "claude",
-                    choices=["claude", "hermes", "claude-acp", "codex", "pi", "hermes21", "script"],
-                    help="which agent harness drives hpc-bridge (default: claude; hermes = an ALCF-hosted model; "
-                         "claude-acp = Claude Code over ACP via Zed's adapter; codex / pi / hermes21 = those harnesses "
-                         "at their latest release, headless, on the ALCF model, graded from the server's journal; "
+                    choices=["claude", "codex", "pi", "hermes21", "script"],
+                    help="which agent harness drives hpc-bridge (default: claude; codex / pi / hermes21 = those "
+                         "harnesses at their latest release, headless, on the ALCF model, graded from the server's journal; "
                          "script = no model: the scenario's own SCRIPT makes the tool calls)")
     args = ap.parse_args()
     sys.exit(asyncio.run(_main(args)))

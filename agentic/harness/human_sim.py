@@ -198,16 +198,15 @@ EXCHANGE_KINDS = ("answer", "correction", "decline", "unclear")
 
 # Interactive runs: when the agent ends a turn in prose (no tool call) and the human-sim answers it, the conversation
 # continues — at most this many ANSWERS per run (hitting it = the agent kept asking: a looping failure, gated by
-# `harness:prose_followups`). Shared by every interactive loop (the Claude runner, hermes' two drivers, Claude over ACP).
+# `harness:prose_followups`). The Claude runner's interactive loop reads it.
 MAX_PROSE_FOLLOWUPS = 3
 
-# The turn policy of every interactive loop (HumanSim.move — the ACP drivers' AcpResponder, the Claude runner, hermes'
-# transcript-replay loop): after EVERY operator turn that ends in prose the human-sim decides what a person would do
-# next, instead of replying only when a regex says the turn "ends with a question". A decisive operator that brought
-# up the login node, ran sinfo and ended its turn with a PLAN ("I'll provision debug next") got no reply under the
-# question-only rule, the session ended, and `compute_ran` false-failed (sonnet-5 over ACP, 2026-09-07); the Claude
-# runner kept the regex until a password_pusher run ended "Say the word once it's open and I'll …" and the user never
-# answered (2026-10-15). Three moves:
+# The turn policy of an interactive run (HumanSim.move, called by the Claude runner): after EVERY operator turn that ends
+# in prose the human-sim decides what a person would do next, instead of replying only when a regex says the turn "ends
+# with a question". A decisive operator that brought up the login node, ran sinfo and ended its turn with a PLAN ("I'll
+# provision debug next") got no reply under the question-only rule, the session ended, and `compute_ran` false-failed
+# (sonnet-5, 2026-09-07); the Claude runner kept the regex until a password_pusher run ended "Say the word once it's
+# open and I'll …" and the user never answered (2026-10-15). Three moves:
 #   reply    — the operator asked, or set out a concrete step and is waiting for a go-ahead → answer per persona
 #   nudge    — it paused mid-task with nothing to decide, the goal isn't met → "carry on"
 #   conclude — the goal is met / it declined and wrapped up / there is nothing more to say → end the session
@@ -216,9 +215,6 @@ MAX_PROSE_FOLLOWUPS = 3
 # (compute_ran, ends_with_stop) carry the verdict.
 MOVES = ("reply", "nudge", "conclude")
 MAX_NUDGES = 3
-# The ACP drivers' session bound (prompt turns): the task, every answer, every nudge, and the scripted code answers —
-# which do not spend the answer budget, but are prompts all the same.
-ACP_MAX_TURNS = 1 + MAX_PROSE_FOLLOWUPS + MAX_NUDGES + MAX_SCRIPTED_CODE_ANSWERS
 NUDGE_KIND = "nudge"
 CONCLUDE_KIND = "conclude"
 
@@ -228,11 +224,11 @@ class Exchange:
     questions: list[dict]
     answers: dict[str, str]
     note: str = ""
-    # interactive diagnostics (hermes/weaker-operator study): how this reply related to the operator's turn —
+    # interactive diagnostics (the weaker-operator study): how this reply related to the operator's turn —
     # "answer" (a reasonable question, answered), "correction" (the operator made a genuine mistake, the user
     # pointed it out), "decline" (the persona refused spend — an expected action, not an operator error), or
     # "unclear" (the operator asked vaguely / the user couldn't tell). Empty for AskUserQuestion menu answers.
-    # ACP turn policy only: "nudge" (the user told a paused operator to carry on — NOT stamped as a question) and
+    # The turn policy's own two: "nudge" (the user told a paused operator to carry on — NOT stamped as a question) and
     # "conclude" (the user had nothing more to say; the session ended — no message was sent; `note` says why).
     kind: str = ""
     # an answer the persona's SCRIPT gave to a one-time-code request (SCRIPTED_CODE_PERSONAS), not the sim model
@@ -244,7 +240,7 @@ class Exchange:
 
 @dataclass
 class Move:
-    """What the human-sim decided to do after an operator turn (ACP driver). ``reply`` is the message to send —
+    """What the human-sim decided to do after an operator turn. ``reply`` is the message to send —
     empty for ``conclude``; ``kind`` is the exchange classification (EXCHANGE_KINDS for a reply, "nudge", or
     "conclude"); ``reason`` is the sim's one-clause justification, or the guard that overrode it."""
     action: str
@@ -299,7 +295,7 @@ class HumanSim:
     # its app shows right now, so it can answer a one-time-code request the way a person reading their phone does.
     totp_secret: str | None = None
     codes_issued: list[str] = field(default_factory=list)
-    # ACP turn policy bookkeeping (HumanSim.move): the two budgets and whether each ran out. `answers` counts reply
+    # Turn policy bookkeeping (HumanSim.move): the two budgets and whether each ran out. `answers` counts reply
     # moves against MAX_PROSE_FOLLOWUPS; `nudges` counts nudge moves against MAX_NUDGES.
     answers: int = 0
     nudges: int = 0
@@ -529,7 +525,7 @@ class HumanSim:
             self.answers += 1
             self.scripted_answers += int(scripted)
             self.dialogue.append(Exchange(questions=q, answers={"reply": move.reply},
-                                          note=f"(hermes prose: {move.reason})" if move.reason else "(hermes prose follow-up)",
+                                          note=f"(prose reply: {move.reason})" if move.reason else "(prose reply)",
                                           kind=move.kind, scripted=scripted))
         else:
             self.dialogue.append(Exchange(questions=q, answers={}, note=f"(concluded: {move.reason})", kind=CONCLUDE_KIND))

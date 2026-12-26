@@ -375,6 +375,20 @@ def test_run_smoke_launches_anyway_when_the_probe_cannot_run(tmp_path):
     assert r.returncode == 0 and "the ALCF probe could not run (rc=1)" in r.stdout and "run --rm" in docker
 
 
+@pytest.mark.parametrize("operator", ["hermes", "claude-acp", "pii"])
+def test_run_smoke_refuses_an_operator_it_does_not_know(tmp_path, operator):
+    """A retired or mistyped HPCB_OPERATOR never reached the jail, which then drove the cell with its default: Claude, on
+    the maintainer's subscription. Refused before anything is asked or launched."""
+    r, uv_args, docker = _smoke(tmp_path, operator, CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-" + "x" * 20)
+    assert r.returncode == 2 and f"RESULT: SETUP FAILED — unknown operator '{operator}'" in r.stdout, r.stdout + r.stderr
+    assert uv_args is None and not docker
+
+
+def test_run_smoke_hands_a_free_operator_the_benchmark_scoring_and_the_route_to_a_tunnel(tmp_path):
+    _, _, docker = _smoke(tmp_path, "codex", HPCB_BENCHMARK_MODE="1", HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1")
+    assert "-e HPCB_BENCHMARK_MODE" in docker and "--add-host=host.docker.internal:host-gateway" in docker
+
+
 def test_run_smoke_does_not_probe_for_the_claude_operator(tmp_path):
     r, uv_args, docker = _smoke(tmp_path, "claude", CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-" + "x" * 20)
     assert r.returncode == 0, r.stdout + r.stderr
