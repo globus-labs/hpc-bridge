@@ -20,6 +20,7 @@ from typing import ClassVar
 import pytest
 
 from agentic.harness import provenance, run
+from agentic.harness.operators import mcp_only
 from agentic.harness.operators import runner as runner_module
 from agentic.harness.operators.alcf_inference import InferenceDown
 from agentic.harness.operators.human_sim import (
@@ -692,7 +693,29 @@ def test_on_a_facility_the_simulated_user_has_no_tools_either(monkeypatch, facil
     monkeypatch.setattr(real_facility, "RUN", None)
     asyncio.run(_ASK(runner.HumanSim(persona="cooperative", goal="x"), "p", "s"))
     assert seen[0]["tools"] == [] and seen[0]["strict_mcp_config"] and seen[0]["cwd"] == str(facility.scratch)
-    assert "tools" not in seen[1] and "cwd" not in seen[1]
+    assert set(mcp_only.REACH_THIS_MACHINE) <= set(seen[0]["disallowed_tools"]) and seen[0]["permission_mode"] == "dontAsk"
+    [matcher] = seen[0]["hooks"]["PreToolUse"]
+    [hook] = matcher.hooks
+    assert getattr(matcher, "matcher", None) is None        # for every tool, hpc-bridge's too: the user calls none
+    for tool in (*BUILT_IN, "mcp__endpoint__run_shell", "AskUserQuestion", "ToolSearch"):
+        assert asyncio.run(hook({"tool_name": tool}, "t1", None))["hookSpecificOutput"]["permissionDecision"] == "deny", tool
+    assert set(seen[1]) == {"model", "max_turns", "allowed_tools", "setting_sources", "system_prompt"}
+
+
+@pytest.mark.parametrize("on_a_facility", [True, False])
+def test_on_a_facility_a_simulated_user_whose_session_has_a_shell_says_nothing(monkeypatch, facility, runner, on_a_facility):
+    async def query(prompt, options=None):
+        yield SystemMessage({"tools": ["Bash"], "mcp_servers": []})
+        yield AssistantMessage([TextBlock("yes")])
+
+    monkeypatch.setattr(sys.modules["claude_agent_sdk"], "query", query)
+    user = runner.HumanSim(persona="cooperative", goal="x")
+    if on_a_facility:
+        with pytest.raises(RuntimeError, match=r"the session was ended: .*Bash"):
+            asyncio.run(_ASK(user, "p", "s"))
+    else:
+        monkeypatch.setattr(real_facility, "RUN", None)
+        assert asyncio.run(_ASK(user, "p", "s")) == "yes"
 
 
 def test_on_a_facility_a_simulated_user_on_alcf_is_asked_for_words_only(monkeypatch, facility, runner):

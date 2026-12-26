@@ -488,8 +488,8 @@ def worst_case(block: Mapping[str, Any], unit: str) -> float | None:
         return hours
     if unit == "GPU-hours":
         held = _count(block.get("gpus_per_node"))
-        if held is None:
-            return None
+        if held is None or (charge is not None and charge_unit not in (unit, "SU", "billing units")):
+            return None   # billed in another of the allocation's units, as below
         return max(held * hours, charge or 0.0) if charge_unit == unit else held * hours
     figures = []
     if charge is not None:

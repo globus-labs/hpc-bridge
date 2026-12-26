@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
-from agentic.cli import cell, host_cell
+from agentic.cli import cell, facility_plan, host_cell
 from agentic.harness.operators import proctree
 from agentic.harness.world import facility_teardown, real_facility, teardown
 from agentic.harness.world.spend_guard import environment_problem
@@ -144,6 +144,7 @@ def desk(tmp_path, monkeypatch, capsys) -> Desk:
     monkeypatch.setattr(live, "globus_state", lambda **kw: made.globus)
     monkeypatch.setattr(manifest, "LOCAL", tmp_path / "no-settings.yaml")
     monkeypatch.setattr(real_facility, "RUN", None)   # put back afterwards: a teardown from here sets it
+    monkeypatch.setattr(facility_plan, "LOCAL_PYTHON", "3.13")   # Crux's, whichever one runs these tests
     monkeypatch.setattr(teardown, "_deregister_in_project_env", lambda eids, **kw: pytest.fail("asked Globus"))
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "dont_write_bytecode", True)   # a scenario may be written twice in one second
@@ -244,6 +245,23 @@ def test_a_personal_route_whose_compute_nodes_take_no_commands_is_refused(desk, 
     no_way = {"compute": crux.compute.model_copy(update={"node_exchange": "none"})}
     monkeypatch.setattr(manifest, "seed_entries", lambda: {**entries, "crux": crux.model_copy(update=no_way)})
     assert "cannot take commands on the personal route" in _refused(desk, "--target", "facility:crux:personal", "a_scenario")
+
+
+@pytest.mark.parametrize(("facility", "route", "local", "refused"), [
+    ("crux", "facility", "3.13", False), ("crux", "facility", "3.12", True), ("crux", "facility", "3.14", True),
+    ("polaris", "facility", "3.11", True),
+    ("crux", "personal", "3.12", False),       # hpc-bridge sets up the endpoint and its Python there
+    ("anvil", "facility", "3.12", False)])     # its workers get the Python of whoever asks
+def test_a_facility_whose_workers_run_another_python_is_refused(desk, monkeypatch, facility, route, local, refused):
+    """A block would start and bill, and hpc-bridge's functions would not load on it."""
+    monkeypatch.setattr(facility_plan, "LOCAL_PYTHON", local)
+    desk.settings(**{facility: {"ssh_host": "my-alias", "accounts": {route: "MyProject"},
+                                "runs": {route: {"partition": "debug", "cap": "0.25 node-hours"}}}})
+    desk.run("--dry-run", "--target", f"facility:{facility}:{route}", "a_scenario")
+    said = [line for line in desk.out.splitlines() if "Python 3.13" in line]
+    assert bool(said) is refused, desk.out
+    if refused:
+        assert f"this is Python {local}:" in said[0] and "uv run --python 3.13" in said[0]
 
 
 def test_the_live_folder_is_never_hpc_bridges_own_state(desk):
@@ -552,6 +570,7 @@ _JOB = ("create table job (id text, native_id text, state text, source text, par
         " created_at real)")
 _OTHER = "create table campaign (created_at real); create table envelope (created_at real)"
 _APPROVED = 'print(json.dumps({"event": "approved", "booking": "b1", "amount": 0.2}), file=open(folder / "spend-guard.jsonl", "a"))\n'
+_SECOND = _APPROVED.replace("b1", "b2")
 _RELEASED = 'print(json.dumps({"event": "released", "booking": "b1"}), file=open(folder / "spend-guard.jsonl", "a"))\n'
 _RAISED = 'print(json.dumps({"event": "raised", "booking": "b1", "amount": 0.3}), file=open(folder / "spend-guard.jsonl", "a"))\n'
 _NO_JOBS = (f"import sqlite3\ncon = sqlite3.connect(folder / 'state' / 'ledger.sqlite3')\n"
@@ -566,11 +585,11 @@ def _job(*natives: str | None) -> str:
     return _NO_JOBS + f"con.executemany('insert into job values (?, ?, ?, ?, ?, ?, ?)', {rows!r})\ncon.commit()\n"
 
 
-def _qstat(walltime: str, state: str = "F") -> str:
+def _qstat(walltime: str, state: str = "F", natives: tuple[str, ...] = ("4242.made-up",)) -> str:
     job = {"Job_Name": "hpcb-job-0123456789a0", "job_state": state, "queue": "debug", "Resource_List": {"nodect": 1},
            "resources_used": {"walltime": walltime, "ncpus": 1}, "stime": "Fri Dec 25 10:00:00 2026"}
     from hpc_bridge import meter
-    return f"{meter.QSTAT_MARK}\n{json.dumps({'Jobs': {'4242.made-up': job}})}\nHPCB_QSTAT_RC=0\n{meter.END_MARK}\n"
+    return f"{meter.QSTAT_MARK}\n{json.dumps({'Jobs': dict.fromkeys(natives, job)})}\nHPCB_QSTAT_RC=0\n{meter.END_MARK}\n"
 
 
 def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_nothing_costs_nothing(desk):
@@ -585,6 +604,8 @@ def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_no
 @pytest.mark.parametrize(("route", "does", "spend"), [
     ("personal", _APPROVED + _job("4242.made-up"), 0.1),                 # read from the scheduler's own record
     ("personal", _APPROVED + _job(None), None),                          # no job number
+    ("personal", _APPROVED + _SECOND + _job("4242.made-up"), None),      # two approved, and one of them on it
+    ("personal", _APPROVED + _SECOND + _RELEASED + _job("4242.made-up"), 0.1),
     ("personal", _APPROVED, None),                                       # approved, and no record
     ("personal", _APPROVED + _NO_JOBS, None),                            # approved, and nothing on it
     ("personal", _APPROVED + _RELEASED + _job("4242.made-up"), 0.1),     # said not to have started, and there it is
@@ -606,6 +627,15 @@ def test_what_the_run_cost_is_written_or_its_whole_cap_stays(desk, route, does, 
     for call in read:
         assert "ControlMaster=no" in call and "BatchMode=yes" in call and f"ControlPath={SOCKETS}/%C" in call
         assert "4242.made-up" in call[-1] and call[-2] == "my-crux-alias" and "-i" not in call
+
+
+def test_the_jobs_of_one_budget_do_not_stand_for_another_approval(desk):
+    """A budget and a block were approved. The budget's two jobs are on the record, the block's is not."""
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00", natives=("4242.made-up", "4243.made-up")))
+    in_a_budget = "con.execute('alter table job add column envelope_id text')\ncon.execute(\"update job set envelope_id = 'e1'\")\n"
+    desk.child_does = _APPROVED + _SECOND + _job("4242.made-up", "4243.made-up") + in_a_budget + "con.commit()\n"
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 0, desk.out
+    assert desk.entries[0]["spend"] is None and "NOT KNOWN" in desk.out
 
 
 def test_a_job_the_scheduler_still_shows_is_waited_for_and_then_charged_in_full(desk, monkeypatch):

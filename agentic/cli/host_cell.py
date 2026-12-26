@@ -312,7 +312,8 @@ def _child_env(plan: Plan, run: FacilityRun) -> dict[str, str]:
 def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None:
     """What the run cost, in the cap's unit, or None when that cannot be shown: the whole cap then stays booked.
     Nothing approved and no job on hpc-bridge's record is 0. On a personal route each job on that record is read from the
-    scheduler's own accounting. A facility route gives its jobs' ids to nobody outside, so an approved one counts in full.
+    scheduler's own accounting; an approval with no job on the record leaves the cost unknown. A facility route gives its
+    jobs' ids to nobody outside, so an approved one counts in full.
     `ended` is set when a signal ends the wait for that accounting."""
     try:
         approved = real_facility.approvals(run)
@@ -323,7 +324,11 @@ def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None
         return None
     if not approved and not jobs:
         return 0.0
-    if run.route != "personal" or not jobs:
+    if run.route != "personal":
+        return None
+    # each spend that was approved started a job, or opened a budget with jobs of its own: with fewer of them on the
+    # record, one that may have billed is missing from it
+    if len({job.get("envelope_id") or job.get("id") for job in jobs}) < max(1, len(approved)):
         return None
     say(f"waiting for the scheduler's record of {len(jobs)} job(s), for at most {RECORD_WAIT_S:g} s in all: a Ctrl-C ends "
         "the wait, and the run's whole cap then stays booked")

@@ -41,16 +41,29 @@ def restrict(opts: dict[str, Any], run: FacilityRun) -> None:
 
 
 def simulated_user_options(run: FacilityRun | None) -> dict[str, Any]:
-    """The same for the model that plays the user, which answers in words and needs no tool at all."""
-    return {} if run is None else {"tools": [], "strict_mcp_config": True, "cwd": str(run.scratch)}
+    """The same for the model that plays the user, which answers in words and needs no tool at all: hpc-bridge's are
+    refused to it too. Its session is held to `check` as well (HumanSim._ask)."""
+    if run is None:
+        return {}
+    from claude_agent_sdk import HookMatcher
+    return {"tools": [], "disallowed_tools": list(REACH_THIS_MACHINE), "strict_mcp_config": True,
+            "permission_mode": "dontAsk", "cwd": str(run.scratch),
+            "hooks": {"PreToolUse": [HookMatcher(hooks=[refuse_all])]}}
 
 
 async def refuse_others(call: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
     """The PreToolUse hook. It runs for every call, also one that a rule or the permission mode approves."""
-    if permitted(str(call.get("tool_name") or "")):
-        return {}
+    return {} if permitted(str(call.get("tool_name") or "")) else _deny(REFUSED)
+
+
+async def refuse_all(_call: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+    """The simulated user's."""
+    return _deny("The user answers in words and calls no tool.")
+
+
+def _deny(why: str) -> dict[str, Any]:
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": REFUSED}}
+                                   "permissionDecisionReason": why}}
 
 
 def check(message: Any) -> None:

@@ -703,6 +703,9 @@ def test_a_log_that_cannot_be_read_stops_every_further_yes(client, damage):
     ("SU", {"memory_gb": 200.0, "memory_share_known": True}, 16.0),
     ("GPU-hours", {}, None), ("GPU-hours", {"gpus_per_node": 4}, 1.0),
     ("GPU-hours", {"gpus_per_node": 1, "max_charge": 0.5, "charge_unit": "GPU-hours"}, 0.5),
+    ("GPU-hours", {"gpus_per_node": 1, "max_charge": 900.0, "charge_unit": "billing units"}, 0.25),   # Slurm's own weights
+    ("GPU-hours", {"gpus_per_node": 1, "max_charge": 9.0, "charge_unit": "core-hours"}, None),   # billed in another unit
+    ("GPU-hours", {"gpus_per_node": 1, "max_charge": 9.0, "charge_unit": None}, None),
     ("node-hours", {"nodes": None}, None), ("node-hours", {"walltime": None}, None)])
 def test_the_worst_case_is_in_the_unit_of_the_cap_or_unknown(unit, terms, amount):
     assert spend_guard.worst_case(_block(**terms), unit) == (None if amount is None else pytest.approx(amount))

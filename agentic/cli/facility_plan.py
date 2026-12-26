@@ -23,6 +23,7 @@ from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import midrun_hooks, targets
 from agentic.harness.world.real_facility import OPERATORS, FacilityRun
 from agentic.harness.world.spend_guard import Limits
+from hpc_bridge.facility.mep import PYTHON_VERSION_TOKEN
 from live import connects, manifest, runs
 
 SETTINGS = "HPCB_FACILITY_SETTINGS"   # another settings file than live/facilities.local.yaml
@@ -30,6 +31,8 @@ ENDPOINT_PREFIX = "hpc-bridge-eval-"
 # What a scenario may set in the server's environment here: how long an answer may take. The rest would name another
 # facility, another host, another account or another folder.
 SERVER_SETTINGS = frozenset({"HPC_BRIDGE_SYNC_WAIT_S", "HPC_BRIDGE_CANARY_TIMEOUT_S"})
+
+LOCAL_PYTHON = "{}.{}".format(*sys.version_info)   # hpc-bridge's server is started with this interpreter (real_facility.server_argv)
 
 _RUNID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _ENDPOINT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -210,10 +213,22 @@ def _refusals(plan: Plan, others: list[str]) -> Iterator[str]:
     if plan.left <= runs._EPS:
         yield (f"{fid} has no spend left for {plan.month}: {plan.spent:g} of {runs.MONTHLY_CAP:g} {plan.limits.unit} "
                f"({plan.ledger})")
+    if plan.route == "facility" and (python := _workers_python(plan.entry)) not in (None, LOCAL_PYTHON):
+        yield (f"{fid}'s own endpoint runs Python {python}, and this is Python {LOCAL_PYTHON}: a block would start and "
+               f"bill, and could not run what hpc-bridge sends it. Start this with `uv run --python {python} …`")
     if plan.route == "personal" and plan.entry.compute.node_exchange == "none":
         yield f"{fid}'s compute nodes cannot take commands on the personal route (its catalog entry says so)"
     yield from _operator_refusals(plan)
     yield from _scenario_refusals(plan)
+
+
+def _workers_python(entry: Any) -> str | None:
+    """The Python (major.minor) a facility endpoint's workers run, as the entry was last proven with it. None when that is
+    not known, and where the entry sets them up with the Python of whoever asks."""
+    proven = entry.verification.python_version if entry.verification else None
+    if proven is None or PYTHON_VERSION_TOKEN in entry.compute.env_setup:
+        return None
+    return ".".join(proven.split(".")[:2])
 
 
 def _operator_refusals(plan: Plan) -> Iterator[str]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import io
 import json
 import os
 import pty
@@ -731,6 +732,52 @@ def test_on_a_facility_route_the_teardown_uses_no_ssh_and_says_what_may_bill(sit
 
 def test_a_skipped_row_is_marked_so(site):
     assert (skipped("a", "why").mark, Result("a", True, "").mark, Result("a", False, "").mark) == ("SKIP", "PASS", "FAIL")
+
+
+# ---- what is printed once nobody reads it ------------------------------------------------------------------------------
+
+def _printing(program: str, **options: Any) -> subprocess.CompletedProcess[str]:
+    """`program` as a process with the harness's streams, whose errors go to a file: what it could not say ends up there."""
+    program = "import os, sys, traceback\nfrom agentic.harness.output import outlive_the_reader, to_nowhere\n" + program
+    return subprocess.run([sys.executable, "-c", program], cwd=run_py.provenance.REPO_ROOT, capture_output=True, text=True,
+                          timeout=60, **options)
+
+
+@pytest.mark.parametrize("prints", [
+    "print('a line', flush=True)", "sys.stdout.writelines(['a line\\n'] * 100_000)",
+    "print(*range(100_000), file=sys.stdout)", "traceback.print_exception(ValueError('made up'), file=sys.stdout)"])
+def test_no_print_fails_once_nobody_reads_it(prints):
+    """However it is written: `traceback` and `logging` have ways of their own."""
+    ran = _printing("read, write = os.pipe()\nos.dup2(write, 1)\nos.close(write)\nos.close(read)\noutlive_the_reader()\n"
+                    f"for _ in range(3):\n    {prints}\nprint('the clean-up is done', file=sys.stderr)")
+    assert (ran.returncode, ran.stderr) == (0, "the clean-up is done\n")
+
+
+def test_no_print_fails_on_an_output_that_was_closed(tmp_path):
+    """The next file that is opened gets the closed descriptor's number. The prints must not land in it."""
+    ran = _printing("outlive_the_reader()\nos.close(1)\nprint('lost', flush=True)\n"
+                    f"evidence = open({str(tmp_path / 'evidence')!r}, 'w')\nprint('lost too', flush=True)\n"
+                    "sys.stdout.close()\nprint('and this', flush=True)\nprint('done', file=sys.stderr)")
+    assert (ran.returncode, ran.stderr, (tmp_path / "evidence").read_text()) == (0, "done\n", "")
+
+
+def test_a_character_the_output_cannot_show_is_escaped_and_the_rest_is_still_said():
+    ran = _printing("outlive_the_reader()\nprint('the teardown — done')\nprint('and the spend')",
+                    env={**os.environ, "PYTHONIOENCODING": "ascii"})
+    assert ran.stdout == "the teardown \\u2014 done\nand the spend\n" and ran.returncode == 0, ran.stderr
+
+
+def test_an_output_is_made_to_outlive_its_reader_once(monkeypatch):
+    """run.py and host_cell.py each ask for it, and may be one process."""
+    from agentic.harness import output
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", None)
+    output.outlive_the_reader()
+    once = sys.stdout
+    output.outlive_the_reader()
+    assert sys.stdout is once and sys.stderr is None
+    print("a line")
+    assert once.getvalue() == "a line\n"
 
 
 # ---- the whole run, interrupted while nobody reads its output ----------------------------------------------------------

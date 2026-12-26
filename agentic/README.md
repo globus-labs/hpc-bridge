@@ -1066,12 +1066,14 @@ server are processes of this machine, so that they can use your Globus login and
   a wrong folder would start the month again at nothing; the refusal prints the command that starts one the first time;
 - a Globus login (on a personal route also the exchange's consent), and an open ssh sign-in where the facility asks for
   one. The run checks both and says what to do; it never signs in for you;
+- the Python that the facility's own endpoint runs, where its workers are the facility's (3.13 on Crux and Polaris):
+  another one could not send them anything, so the run is refused, with the `uv run --python …` to start it with;
 - the project's environment. For Claude also the agent SDK, which is not one of the project's dependencies: the refusal
   prints the `uv run --with claude-agent-sdk==…` to start it with.
 
 **Who may drive it.** `claude`, `alcf` and `script`: the operators that act through hpc-bridge's tools alone
 (`real_facility.OPERATORS`). Any other is refused, a new one too, because its shell would be your machine's. Claude loses
-its built-in tools for the run (`operators/mcp_only.py`), and so does the simulated user. A run is handed only the model
+its built-in tools for the run (`operators/mcp_only.py`), and so does the simulated user, whose every call is refused. A run is handed only the model
 logins it uses. Every operator reaches the server through the spend guard (`harness/world/spend_guard.py`), with the
 account, the partition, the nodes, the walltime, the cap and the GPU opt-in from your settings; what is left of the month
 lowers the cap. The operator is told the limits beside the scenario's request.
@@ -1104,8 +1106,8 @@ teardown and the same booking, though nobody reads what they say.
 
 **The bill.** The run's cap is booked in the month's ledger before anything starts. Afterwards the booking becomes what the
 scheduler's own record says the jobs cost, or 0 when nothing was approved. The run says how long it waits for that record
-at most, for all its jobs together, and a Ctrl-C ends the wait. If the cost was not read, or the block was the facility
-endpoint's, the whole cap stays booked.
+at most, for all its jobs together, and a Ctrl-C ends the wait. If the cost was not read, an approved spend has no job on
+the run's record, or the block was the facility endpoint's, the whole cap stays booked.
 
 **One at a time.** The run holds the live runner's lock, so a second run or a live sweep is refused meanwhile. `suite` and
 `sweep` refuse a facility outright.

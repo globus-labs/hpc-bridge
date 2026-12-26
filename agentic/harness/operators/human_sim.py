@@ -374,6 +374,8 @@ class HumanSim:
                                   system_prompt=system, **mcp_only.simulated_user_options(real_facility.RUN))
         text = ""
         async for msg in query(prompt=prompt, options=opts):
+            if real_facility.RUN is not None:
+                mcp_only.check(msg)
             for b in getattr(msg, "content", []) or []:
                 t = getattr(b, "text", None)
                 if t:
