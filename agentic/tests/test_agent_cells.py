@@ -21,7 +21,7 @@ from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.spec import ScenarioSpec, load
 from agentic.harness.world import chain, targets
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
+from agentic.harness.world.midrun_hooks import FREE_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
 from agentic.tests._support import _Run, add_scenarios, forget
 
@@ -170,7 +170,7 @@ def test_the_config_names_a_composed_phase_without_a_function_in_it():
 def test_each_agent_scenario_is_a_seeded_chain_every_agent_operator_drives_and_the_script_operator_skips():
     for name in AGENT_SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        for op in (*CLI_OPERATORS, "claude"):
+        for op in (*FREE_OPERATORS, "claude"):
             assert operator_refusal(op, persona=mod.PERSONA, phases=mod.PHASES, hooks=None) is None, (name, op)
         seeds = (ac.connect_first, getattr(mod, "seed_memory_kill", None))
         assert "script" not in mod.OPERATORS and mod.PHASES[0]["script"] in seeds, name

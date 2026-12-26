@@ -62,7 +62,7 @@ def build_trace(
 
     ``injected_answers`` (tool_use_id -> answers) is the harness' structural record of what
     the human-sim answered — attached to the matching ToolCall so grading is independent of
-    the CLI's answer-rendering. ``arrivals`` (parallel to ``messages``: seconds since the session
+    the CLI's answer-rendering. (The `alcf` operator's result blocks carry theirs, `answers`, into the bundle too.) ``arrivals`` (parallel to ``messages``: seconds since the session
     started) stamps each call's ``t_call`` / ``t_result``; absent => the stamps stay None."""
     injected_answers = injected_answers or {}
     arrivals = arrivals or []
@@ -99,6 +99,8 @@ def build_trace(
                 if tc is not None and tc.result is None:
                     tc.result = _result_to_dict(getattr(b, "content", None), mcp=is_mcp_name(tc.raw_name))
                     tc.t_result = t_at
+                    if (answers := getattr(b, "answers", None)) is not None:   # the `alcf` operator's own block
+                        tc.answers = dict(answers)
     return Trace(calls, texts, text_at)
 
 
@@ -156,6 +158,8 @@ def trace_from_rows(rows: Iterable[dict]) -> Trace:
                 if tc is not None and tc.result is None:
                     tc.result = _result_to_dict(b.get("content"), mcp=is_mcp_name(tc.raw_name))
                     tc.t_result = t_at
+                    if b.get("answers") is not None:
+                        tc.answers = dict(b["answers"])
     return Trace(calls, texts, text_at)
 
 

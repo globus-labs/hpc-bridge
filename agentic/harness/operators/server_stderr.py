@@ -5,7 +5,7 @@ Codex: "Transport closed"), the teardown never reached `down`, and the bundles h
 the crash could not be diagnosed. Its diagnostics and any traceback go to its stderr.
 
 - `wrap` puts `serve_with_stderr.py` in front of the server command in every operator's config (the Claude SDK,
-  Codex, Pi, hermes21, the script operator). It appends the server's stderr to the run's raw log, which run.py names
+  Codex, Pi, hermes21, alcf, the script operator). It appends the server's stderr to the run's raw log, which run.py names
   in `HPCB_SERVER_STDERR` (a scratch file in the jail, never the bundle: raw stderr may carry a token), with a header
   line per server start, and then execs the server.
 - `ServerWatch` follows that log while the operator runs: it learns each server process from its header, notes when

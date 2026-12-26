@@ -17,7 +17,6 @@ agentic harness image). The hermetic ``pytest -q`` never imports this module
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import sys
 import time
@@ -33,14 +32,13 @@ from claude_agent_sdk import (
     query,
 )
 
-from agentic.harness.checks.invariants import logical_name
 from agentic.harness.operators.alcf_inference import TOKEN_ENV
 from agentic.harness.operators.human_sim import HumanSim
 from agentic.harness.operators.prompt import system_prompt
 from agentic.harness.operators.result import RunResult, _AbortedResult
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace
-from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide
+from agentic.harness.operators.user_side import NOT_AVAILABLE, UserSide, show_calls
 from agentic.harness.world.midrun_hooks import HookRunner
 
 # Logical hpc-bridge tool names (see Modules/server.md). Registered under SDK key
@@ -133,20 +131,6 @@ def _turn_options(interactive: bool, between_turns: bool) -> dict[str, Any]:
     if between_turns and not interactive:
         return {"disallowed_tools": ["AskUserQuestion"]}
     return {}
-
-
-def _live(msg: Any) -> None:
-    """Stream a one-line marker per tool call as the agent works — to stderr, so progress
-    interleaves with container logs while the final structured trace goes to stdout."""
-    content = getattr(msg, "content", None)
-    if not isinstance(content, list):
-        return
-    for b in content:
-        if hasattr(b, "name") and hasattr(b, "input") and hasattr(b, "id"):  # ToolUseBlock
-            inp = json.dumps(getattr(b, "input", {}) or {}, default=str)
-            if len(inp) > 90:
-                inp = inp[:89] + "…"
-            print(f"  → {logical_name(getattr(b, 'name', '') or '')}({inp})", file=sys.stderr, flush=True)
 
 
 async def run_scenario(
@@ -246,7 +230,7 @@ async def run_scenario(
     async def _take(msg: Any) -> None:
         messages.append(msg)
         arrivals.append(round(time.monotonic() - t0, 3))
-        _live(msg)
+        show_calls(msg)
         await user.observe(msg)
 
     try:

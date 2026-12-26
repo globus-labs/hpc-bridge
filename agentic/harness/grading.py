@@ -130,12 +130,12 @@ def _dialogue_rows(res: RunResult) -> list[Result]:
 
 def _guidance_row(scen: ScenarioSpec, trace: Trace, operator: str) -> Result:
     """Guidance-delivery is NOT operator-neutral (study correction): log per run whether the operator pulled the
-    over-MCP guidance resource, so the asymmetry (Claude-SDK force-feeds SKILL.md; a CLI operator's harness loads it)
+    over-MCP guidance resource, so the asymmetry (`claude` and `alcf` force-feed SKILL.md; a CLI operator's harness loads it)
     is visible. Non-gating."""
     return Result("harness:guidance_fetched", True,
                   "force-fed the facility's user documentation in the system prompt (the value study's SSH "
                   "arm: no hpc-bridge)" if scen.arm == "ssh"
-                  else "force-fed SKILL.md in the system prompt (Claude-SDK operator)" if operator == "claude"
+                  else f"force-fed SKILL.md in the system prompt (the {operator} operator)" if operator in ("claude", "alcf")
                   else "no model reads guidance: the scenario's SCRIPT made the calls" if operator == "script"
                   else ("fetched the MCP guidance resource" if guidance_fetched(trace)
                         else "did NOT fetch the MCP guidance resource (this run ran guidance-lighter)"))

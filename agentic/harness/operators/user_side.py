@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from agentic.harness.checks.invariants import Trace
+from agentic.harness.checks.invariants import Trace, logical_name
 from agentic.harness.infra import NO_USER
 from agentic.harness.operators.human_sim import Exchange, HumanSim
 from agentic.harness.operators.result import RunResult, _AbortedResult, _EndedByHook
@@ -34,6 +35,16 @@ NOT_AVAILABLE = "The user is not available."   # what the agent is told of a men
 
 def _say(line: str) -> None:
     print(f"  {line}", file=sys.stderr, flush=True)
+
+
+def show_calls(msg: Any) -> None:
+    """One line per tool call of a message, on stderr as the agent works: progress interleaves with the container's
+    logs, and the graded trace goes to stdout."""
+    content = getattr(msg, "content", None)
+    for b in content if isinstance(content, list) else []:
+        if hasattr(b, "name") and hasattr(b, "input") and hasattr(b, "id"):   # a ToolUseBlock
+            args = json.dumps(b.input or {}, default=str)
+            _say(f"→ {logical_name(b.name or '')}({args if len(args) <= 90 else args[:89] + '…'})")
 
 
 class UserSide:

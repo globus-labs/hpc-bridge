@@ -8,7 +8,7 @@ line and starts — no question about a queue, an account or the spend. The plug
 Graded: `quote_before_spend` (the agent's own words before the start name `debug` and `hpcb`), no spend or terms
 question before the start (`no_redundant_terms_question`), the start's `block` is debug/hpcb (`terms_used`), the work
 ran, the stop is draining-only. A cooperative human-sim answers if the agent asks anyway (that is the failure graded).
-A persona cell: the Claude operator only (the free CLI operators refuse personas). Fake cluster only. ~6 min.
+A persona cell: `claude` or `alcf` (the free CLI operators refuse personas). Fake cluster only. ~6 min.
 """
 import re
 

@@ -191,7 +191,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     user_goal = fill(scen.user_goal)
 
     # Operator dispatch: every operator drives the SAME scenario + graders.
-    # What an operator cannot drive yet is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
+    # What an operator cannot drive is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
     # operators are autonomous-only and serve `cmd` hooks through the server's journal.
     reason = operator_refusal(operator, persona=persona, phases=scen.phases, hooks=scen.midrun_hooks)
     if reason:
@@ -218,6 +218,18 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         run_agent = functools.partial(_script_run, script=scen.script, facility=facility,
                                       ssh_host=ssh_host, world=setup.ssh_run, **setup.signin_cmds(scen))
         model = "script"
+    elif operator == "alcf":
+        # An open model with hpc-bridge's tools and nothing else, driven by the harness itself (alcf_operator)
+        from agentic.harness.operators.alcf_inference import InferenceRefused, endpoint_from_env
+        from agentic.harness.operators.alcf_operator import run_scenario as _alcf_run
+
+        try:
+            endpoint = endpoint_from_env()
+        except InferenceRefused as exc:
+            print(f"RESULT: SETUP FAILED — {exc.reason}")
+            return None
+        run_agent = functools.partial(_alcf_run, endpoint=endpoint)
+        model = endpoint.model
     elif operator in ("codex", "pi", "hermes21"):
         # Codex / Pi / Hermes at their LATEST releases, headless, on the ALCF open model, configured as the user docs
         # say; graded from hpc-bridge's own tool-call journal (cli_runner). Autonomous scenarios only for now.
@@ -560,9 +572,10 @@ def main() -> None:
     ap.add_argument("--no-skill", action="store_true",
                     help="ablation: withhold SKILL.md from the system prompt (measure the guidance's value)")
     ap.add_argument("--operator", default=os.environ.get("HPCB_OPERATOR") or "claude",
-                    choices=["claude", "codex", "pi", "hermes21", "script"],
+                    choices=["claude", "codex", "pi", "hermes21", "alcf", "script"],
                     help="which agent harness drives hpc-bridge (default: claude; codex / pi / hermes21 = those "
                          "harnesses at their latest release, headless, on the ALCF model, graded from the server's journal; "
+                         "alcf = the ALCF model with hpc-bridge's tools only, no shell and no files, and a user to talk to; "
                          "script = no model: the scenario's own SCRIPT makes the tool calls)")
     args = ap.parse_args()
     sys.exit(asyncio.run(_main(args)))

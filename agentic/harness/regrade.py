@@ -147,7 +147,7 @@ def has_reader(d: Path) -> bool:
 def bundle_trace(d: Path) -> Trace:
     """Rebuild the graded Trace from a bundle, whichever operator wrote it — sniffed from messages.jsonl's shape: a mixed
     chain (`chain_phase`), the cli_runner record (`harness`: Codex, Pi, Hermes, the script operator), or the SDK
-    dict-form (`__type__`, the Claude SDK operator)."""
+    dict-form (`__type__`: the Claude SDK operator, and `alcf`)."""
     first = _first_line(d)
     if "chain_phase" in first:
         return chain_trace(_rows(d))

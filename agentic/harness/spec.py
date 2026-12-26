@@ -157,8 +157,8 @@ class ScenarioSpec:
 
     @property
     def needs_a_person(self) -> bool:
-        """Someone must answer the agent. Only the Claude operator has a simulated user, so the free ones skip the cell.
-        They also skip some chains and mid-run hooks: `midrun_hooks.operator_refusal` has the whole answer."""
+        """Someone must answer the agent. The `claude` and `alcf` operators have a simulated user; the CLI ones skip the
+        cell, and some chains and mid-run hooks too: `midrun_hooks.operator_refusal` has the whole answer."""
         return bool(self.persona)
 
 
