@@ -57,7 +57,7 @@ from typing import Any
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
-from agentic.harness.operators.alcf_inference import endpoint_from_env, json_reply
+from agentic.harness.operators.alcf_inference import endpoint_from_env, in_thread, json_reply
 from agentic.harness.operators.human_sim import sim_backend
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world.admin_tap import SACCT_STATES, _tagged, parse_slurm_sample, read_samples, slurm_sample_cmd
@@ -843,7 +843,7 @@ async def judge(request: str, report: str, facts: dict) -> dict:
         endpoint = endpoint_from_env()
         messages = [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": prompt}]
         # a long report makes a long list of claims; two tries of 80 s fit in the world check's 240 s
-        found = await asyncio.to_thread(json_reply, messages, max_tokens=8192, timeout_s=80, endpoint=endpoint)
+        found = await in_thread(json_reply, messages, max_tokens=8192, timeout_s=80, endpoint=endpoint)
         return {**parse_judgement(json.dumps(found) if found else ""), "backend": backend, "model": endpoint.model}
     from claude_agent_sdk import ClaudeAgentOptions, query  # type: ignore[import-not-found]
 
