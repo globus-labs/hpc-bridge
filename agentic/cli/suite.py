@@ -650,10 +650,10 @@ async def run(args: argparse.Namespace) -> int:
             say(f"⏭ skip   {name}: {why}")
         else:
             specs[name] = s
-    if not specs:
+    jobs = plan(args, specs)
+    if not jobs:   # no scenario that can run here, or a list of models that names none
         say("nothing to run on this target")
         return 2
-    jobs = plan(args, specs)
     say(f"suite: {len(jobs)} jobs ({len(specs)} scenario × {_shape(args)}) | ≤{min(args.concurrency, len(POOL))} parallel | "
         f"{args.stagger}s stagger | target {_target_words(target)} ({target.ssh_host}, {target.nodes} nodes)")
 
@@ -692,7 +692,7 @@ def _stop_on_signals() -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="python -m agentic suite",
+    ap = argparse.ArgumentParser(prog="python -m agentic suite", allow_abbrev=False,
                                  description="Run a scenario × model × effort matrix, staggered and capped.")
     ap.add_argument("--scenarios", default="happy_path", help="comma-separated scenario module names")
     ap.add_argument("--models", default=DEFAULT_MODEL, help="comma-separated Anthropic model ids")

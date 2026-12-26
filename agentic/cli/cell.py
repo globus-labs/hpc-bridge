@@ -405,8 +405,9 @@ class Helper:
 
 @dataclass
 class Beside:
-    """What this cell has beside its jail. A name is noted before the thing is started, so the undo covers a start that
-    failed half-way."""
+    """What this cell has beside its jail. A name is noted before the thing is started, so the undo covers a start that was
+    interrupted. A container that Docker refused to start is not noted: Docker removes it itself (`--rm`), and the name may
+    be in use by another cell that was given the same HPCB_RUNID."""
 
     image_id: str = "unknown"            # the code the cell ran
     exchange: str = ""                   # the exchange's container
@@ -430,6 +431,7 @@ def start_exchange(cfg: CellConfig, beside: Beside) -> None:
         return
     name = beside.exchange = f"hpcb-exchange-{cfg.runid}"
     if call(*exchange_argv(cfg, name), stdout=subprocess.DEVNULL):
+        beside.exchange = ""
         refuse(f"ERROR: could not start the exchange ({name})")
     ask = f'import socket; socket.create_connection(("127.0.0.1", {EXCHANGE_PORT}), 2).close()'
     if not wait_for(lambda: call("docker", "exec", name, JAIL_PYTHON, "-c", ask, quiet=True) == 0, 60, 0.5):
@@ -477,6 +479,7 @@ def join_topology(cfg: CellConfig, beside: Beside) -> None:
     if cfg.isolated:
         name = beside.netns = f"hpcb-netns-{cfg.runid}"
         if call(*netns_argv(cfg, beside), stdout=subprocess.DEVNULL):
+            beside.netns = ""
             refuse(f"ERROR: could not start the client's network namespace ({name})")
         if not wait_for(lambda: call("docker", "exec", name, "test", "-f", NETNS_READY, quiet=True) == 0, 40, 0.5):
             refuse(f"ERROR: the client's network namespace did not come up: {last_words(name)}")
@@ -765,6 +768,7 @@ class Stopper:
         if self._jail is not None:
             self._jail.terminate()
         elif not self._starting:
+            self.ignore()   # before the undo starts: a second one on its heels would skip it
             raise SystemExit(128 + signum)
 
     def ignore(self) -> None:
@@ -822,7 +826,7 @@ def run(cfg: CellConfig, stopper: Stopper) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="python -m agentic run", description=__doc__,
+    parser = argparse.ArgumentParser(prog="python -m agentic run", allow_abbrev=False, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenario", nargs="?", default="happy_path", help="a file of agentic/scenarios (default: happy_path)")
     scenario = parser.parse_args(argv).scenario or "happy_path"

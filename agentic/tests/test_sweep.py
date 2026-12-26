@@ -156,6 +156,8 @@ def test_operators_boot_each_profile_once_and_run_its_free_cells_per_operator(tm
     assert [(c["argv"], c["operator"]) for c in cells] == [
         ("spend_gate_enforced", op) for op in ("pi", "codex", "hermes21")] + _scripted("default", "lmod", "mep")
     assert [c["profile"] for c in cells if c["argv"] == "lmod_bootstrap"] == ["lmod"]
+    # without the skill, which would stop the agent before the server's own floor could
+    assert {c["argv"] for c in cells if c["no_skill"] == "1"} == {"spend_gate_enforced"}
     # every summary row names its operator; INFRA counted apart, per operator
     rows = [ln for ln in summary.splitlines() if "RESULT:" in ln]
     assert rows and all(ln.lstrip().startswith(("[pi] ", "[codex] ", "[hermes21] ", "[script] ")) for ln in rows)
@@ -192,10 +194,18 @@ def test_the_mep_profiles_need_a_contact_address(tmp_path):
     (("--paid-only", "--operators", "pi"), "only the claude operator"),
     (("--operators", "nope"), "unknown operator nope"),
     (("--operators", "pi,codex,pi"), "operator pi is listed twice"),
+    (("--operators", ""), "--operators '' names nothing"),   # `--operators "$FREE"`, not set: never the paid default
+    (("--operators", " , "), "--operators ' , ' names nothing"),
+    (("--paid",), "unrecognized arguments: --paid"),
 ])
 def test_a_command_line_it_cannot_run_is_refused_before_anything_starts(tmp_path, args, why):
     r, calls, summary, _ = _sweep(tmp_path, *args, "--profiles", "default")
     assert r.returncode == 2 and why in r.stderr and not calls and not summary
+
+
+def test_a_list_of_profiles_that_names_none_is_refused(tmp_path):
+    r, calls, summary, _ = _sweep(tmp_path, "--profiles", ",")
+    assert r.returncode == 2 and "--profiles ',' names nothing" in r.stderr and not calls and not summary
 
 
 def test_without_the_flags_the_sweep_runs_as_before_and_counts_infra_apart(tmp_path):

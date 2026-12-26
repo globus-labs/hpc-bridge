@@ -449,10 +449,11 @@ def _now() -> str:
 # ---- the command line --------------------------------------------------------------------------------------------------
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="python -m agentic sweep", description="Every fake-cluster profile, with its scenarios.")
+    ap = argparse.ArgumentParser(prog="python -m agentic sweep", allow_abbrev=False,
+                                 description="Every fake-cluster profile, with its scenarios.")
     ap.add_argument("--models", default=DEFAULT_MODEL, help="comma-separated Anthropic model ids, for the claude operator")
     ap.add_argument("--profiles", default=",".join(SCHEDULE), help="comma-separated profiles, in the order to run them (default: all)")
-    ap.add_argument("--operators", default="", help=f"comma-separated, of {', '.join(OPERATORS)}: each profile is booted once and "
+    ap.add_argument("--operators", help=f"comma-separated, of {', '.join(OPERATORS)}: each profile is booted once and "
                                                     "its cells run for each in turn (default: HPCB_OPERATOR, or claude)")
     ap.add_argument("--paid-only", action="store_true", help="only the agent cells a free operator cannot drive, with claude")
     return ap
@@ -474,7 +475,11 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     for name, value in dotenv().items():
         os.environ.setdefault(name, value)   # the caller's own wins, an empty one too
-    operators = names(args.operators) or [os.environ.get("HPCB_OPERATOR") or "claude"]
+    # A list that names nothing (`--operators "$A,$B"`, neither set) is a mistake, never the default: that one is paid for
+    for option, value in (("--operators", args.operators), ("--profiles", args.profiles)):
+        if value is not None and not names(value):
+            ap.error(f"{option} {value!r} names nothing")
+    operators = names(args.operators) if args.operators is not None else [os.environ.get("HPCB_OPERATOR") or "claude"]
     refused = _why_refused(operators, only_paid=args.paid_only)
     if refused:
         ap.error(refused)

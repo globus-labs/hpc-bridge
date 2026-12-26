@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import types
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class Checkout:
 
     def __init__(self, tmp: Path) -> None:
         self.tmp, self.root = tmp, tmp / "a repo"
+        self.started: list[subprocess.Popen[str]] = []
         self.agentic = self.root / "agentic"
         self.runs = self.agentic / "runs"
         (self.agentic / "scenarios").mkdir(parents=True)
@@ -94,14 +96,16 @@ class Checkout:
         (self.agentic / "scenarios" / f"{name}.py").write_text('PROMPT = "x"\n' + source)
 
     def start(self, *args: str, **env: str | None) -> subprocess.Popen[str]:
-        """`env` None: that variable is not set."""
+        """`env` None: that variable is not set. The fixture ends a cell that a failed test left running."""
         given = {"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(self.tmp), "STUB_DIR": str(self.tmp),
                  "RUNS": str(self.runs), "PYTHONPATH": str(self.root), "PYTHONSAFEPATH": "1", "PYTHONDONTWRITEBYTECODE": "1",
                  "HPCB_TARGET": "fake", "HPCB_OPERATOR": "script", "HPCB_RUNID": "r1", "HPCB_SKIP_BUILD": "1",
                  "HPCB_TEST_SSH_KEY": str(self.key), **env}
-        return subprocess.Popen([sys.executable, "-m", "agentic", "run", *(args or ("a_cell",))], cwd=self.tmp, text=True,
-                                env={k: v for k, v in given.items() if v is not None}, start_new_session=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        process = subprocess.Popen([sys.executable, "-m", "agentic", "run", *(args or ("a_cell",))], cwd=self.tmp, text=True,
+                                   env={k: v for k, v in given.items() if v is not None}, start_new_session=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.started.append(process)
+        return process
 
     def end(self, process: subprocess.Popen[str]) -> Ran:
         out, _ = process.communicate(timeout=120)
@@ -130,8 +134,16 @@ class Checkout:
 
 
 @pytest.fixture
-def checkout(tmp_path: Path) -> Checkout:
-    return Checkout(tmp_path)
+def checkout(tmp_path: Path) -> Iterator[Checkout]:
+    made = Checkout(tmp_path)
+    yield made
+    for process in made.started:
+        if process.poll() is None:
+            process.terminate()   # it ends its jail, which has a process group of its own
+            try:
+                process.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
 
 
 def _config(**over) -> cell.CellConfig:
@@ -535,11 +547,14 @@ def test_an_isolated_jail_reaches_the_exchange_but_no_internal_address(checkout)
     ('case "$*" in "run -d"*hpcb-netns-r1*) exit 1 ;; esac', "could not start the client's network namespace"),
 ])
 def test_a_start_that_fails_ends_the_cell_and_leaves_no_container(checkout, breaks, said):
+    """The one that Docker refused is not touched: Docker removes it itself, and the name may be another cell's, given the
+    same HPCB_RUNID."""
     ran = checkout.run(HPCB_FAKE_TOPOLOGY="host_forward", STUB_DOCKER=breaks)
     assert ran.rc == 1 and said in ran.out and not ran.jail, ran.out
     for name in ("hpcb-exchange-r1", "hpcb-netns-r1"):
-        if any(c.startswith("run -d") and f"--name {name}" in c for c in ran.calls):
-            assert f"rm -f {name}" in ran.calls
+        started = any(c.startswith("run -d") and f"--name {name}" in c for c in ran.calls)
+        refused = f'"run -d"*{name}*' in breaks
+        assert (f"rm -f {name}" in ran.calls) == (started and not refused), name
 
 
 def _catalog_config(monkeypatch, tmp_path, command: str) -> cell.CellConfig:
@@ -743,6 +758,17 @@ def test_a_signal_before_the_jail_ends_the_cell_and_undoes_what_it_started(check
     process.send_signal(signal.SIGTERM)
     ran = checkout.end(process)
     assert ran.rc == 128 + signal.SIGTERM and not ran.jail and ran.calls[-1] == "rm -f hpcb-exchange-r1", ran.out
+
+
+def test_a_second_signal_on_the_heels_of_the_first_does_not_skip_the_undo():
+    undone = False
+    with pytest.raises(SystemExit) as stop, cell.Stopper():
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        finally:                                     # the way to the undo, before its first step
+            signal.raise_signal(signal.SIGHUP)
+            undone = True
+    assert undone and stop.value.code == 128 + signal.SIGTERM
 
 
 @pytest.mark.parametrize("setup_rc", [0, 1])

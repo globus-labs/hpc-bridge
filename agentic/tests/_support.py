@@ -842,9 +842,9 @@ print(f"==== SUITE: {n_ok}/{len(scen) - n_infra} passed" + (f" · {n_infra} infr
 
 
 _STUB_CELL = r"""#!/usr/bin/env bash
-printf '{"tool": "cell", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "topology": "%s", "code": "%s"}\n' \
+printf '{"tool": "cell", "argv": "%s", "operator": "%s", "profile": "%s", "cell": "%s", "skip_build": "%s", "no_skill": "%s", "topology": "%s", "code": "%s"}\n' \
   "$*" "${HPCB_OPERATOR:-}" "${HPCB_FAKE_PROFILE:-}" "${HPCB_RETURNING_CELL:-}" \
-  "${HPCB_SKIP_BUILD:-}" "${HPCB_FAKE_TOPOLOGY:-}" "${PYTHONPATH:-}" >> "$STUB_LOG"
+  "${HPCB_SKIP_BUILD:-}" "${HPCB_NO_SKILL:-}" "${HPCB_FAKE_TOPOLOGY:-}" "${PYTHONPATH:-}" >> "$STUB_LOG"
 echo "RESULT: OK"
 """
 

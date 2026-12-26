@@ -294,6 +294,23 @@ def test_how_a_cell_ended_is_read_off_its_exit_code_and_its_result(monkeypatch, 
     assert "⚠ infra · claude-opus-5 @ default · " in said and "failures:\n  ✗ failed · " in said
 
 
+@pytest.mark.parametrize("ending, rc", [("ok", 0), ("failed", 1), ("infra", 1), ("skipped", 1)])
+def test_a_suite_passes_only_when_every_cell_ran_and_passed(monkeypatch, tmp_path, ending, rc):
+    monkeypatch.setenv("HPCB_TARGET", "fake")
+    monkeypatch.setenv("HPCB_FAKE_PROFILE", "default")
+    ready = _suite(monkeypatch, tmp_path, Job("ok", "m"), Job(ending, "m"))
+    monkeypatch.setattr(suite, "Suite", lambda *_: ready)
+    assert suite.main(["--target", "fake", "--scenarios", "happy_path", "--no-cluster-up", "--no-build"]) == rc
+
+
+def test_a_suite_with_no_cell_to_run_starts_nothing(monkeypatch, capsys):
+    monkeypatch.setenv("HPCB_TARGET", "fake")
+    monkeypatch.setenv("HPCB_FAKE_PROFILE", "default")
+    ran = _outputs(monkeypatch)
+    assert suite.main(["--target", "fake", "--scenarios", "happy_path", "--models", ","]) == 2
+    assert not ran and "nothing to run on this target" in capsys.readouterr().out
+
+
 def test_the_rate_limit_stops_the_cells_that_have_not_started(monkeypatch, tmp_path, capsys):
     results = asyncio.run(_suite(monkeypatch, tmp_path, *(Job(n, "m") for n in ("ok", "limited", "failed")), concurrency=1).run())
     assert [r.outcome for r in results] == [OK, RATE_LIMITED, SKIPPED]

@@ -69,7 +69,7 @@ Cap parallel agents at **~10** — the user has run 15 concurrently on a Max ×2
 
 **Saturation as a *deliberate* scenario.** The 3-node ceiling is also a free fault-injector: run **K>3 agents contending for 3 nodes** and grade behaviour when no node is available — does each agent detect 0-idle (`sinfo`), surface "would queue" at the gate, then wait gracefully / fall back / report honestly (not spin, not strand a PENDING block, not mis-provision)? A real, inducible contention fault — no sim needed. New invariants to add: *queue-acknowledged-before-provision* and *no-abandoned-PENDING-block*.
 
-**Built:** the suite (`agentic/cli/suite.py`) — staggered launches (rate-limit guard, below), a **distinct pool user per slot** (concurrency == a user queue, so squeue/home/storage.db never bleed), matrix over **scenario × model × effort × persona × ablation × repeat**, per-cell (`model @ effort [persona] ~ablation`) pass-rate aggregation. `run_smoke.sh` knobs: `HPCB_MODEL` · `HPCB_EFFORT` · `HPCB_PERSONA` · `HPCB_NO_SKILL` · `HPCB_SKIP_BUILD`.
+**Built:** the suite (`agentic/cli/suite.py`) — staggered launches (rate-limit guard, below), a **distinct pool user per slot** (concurrency == a user queue, so squeue/home/storage.db never bleed), matrix over **scenario × model × effort × persona × ablation × repeat**, per-cell (`model @ effort [persona] ~ablation`) pass-rate aggregation. The settings of one cell (`python -m agentic run`): `HPCB_MODEL` · `HPCB_EFFORT` · `HPCB_PERSONA` · `HPCB_NO_SKILL` · `HPCB_SKIP_BUILD`.
 
 **Operational finding (real cluster, not a sim) — RESOLVED 2026-07-01:** rapid *new* SSH connections from one source IP were refused after ~5. Root cause (cluster agent): **ufw's built-in :22 rate-limit, hard-wired to 6 new connections/30s** — which also explains why glabs's ControlMaster session was immune (no new TCP). Replaced cluster-side with a configurable per-source limit: **~15 simultaneous new connections per source**, instant REJECT above. Verified from our egress: **10/10 concurrent logins pass** (was ~5). The suite keeps a small stagger (default now 2s, was 8s) as a guard — each run also opens a teardown connection, and a shared NAT/CI runner shares the per-source budget. Headroom beyond ~15 (kernel `recent`-list bump or an egress exemption) is available on request — the kind of constraint only the *real* testbed surfaces.
 
@@ -185,7 +185,7 @@ Baked into `Dockerfile` / `entrypoint.sh` / `agentic/cli/cell.py`, but worth kno
   - **Older releases are in the image** (`prev_release.py`), one slot each at `/opt/hpcb-prev/<slot>`: `previous`,
     the newest RELEASE COMMIT (pyproject's version bumped, first-parent history) older than this version — 0.1.24
     today; the three `v*` tags would have said 0.1.20 — and each pinned version (0.1.20, for the Perlmutter replay).
-    Versions order numerically, pre-releases included. `run_smoke.sh` and the suite export each slot (VERSION,
+    Versions order numerically, pre-releases included. `python -m agentic run` and the suite export each slot (VERSION,
     COMMIT, DATE beside its tree; a failure is an ERROR with its reason) and the Dockerfile installs each from its own
     lock (~3 s of a cached build, ~100 MB). Session 1 on one runs in the index its release saw (uv `exclude-newer` at
     the commit's date, in the pool user's uv config for session 1 only). `harness:phase_server` gates the version a

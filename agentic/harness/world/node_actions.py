@@ -5,7 +5,7 @@ returning user meets when the login node their endpoint was pinned to no longer 
 
 Only the HOST can act on a node (`docker exec` into its container, as root), while the SCRIPT runs in the jail, so the
 two halves meet in the runs volume both mount, as the admin tap's do (harness/world/admin_tap.py):
-- HOST — cli/cell.py starts `node_actions.py serve --req <runs>/.node-actions-<runid> …` in the background for a
+- HOST — cli/cell.py starts `node_actions.py --req <runs>/.node-actions-<runid> …` in the background for a
   scenario that declares `NODE_ACTIONS = True`, and stops it on exit. It answers each
   request line the jail appends to the request file — `{"id", "action", "host"}` — with a line in `<req>.done`
   (`{"id", "rc", "out"}`). It runs only the actions named in ACTIONS below, only on the run's own login nodes (the
