@@ -18,7 +18,7 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Trace, check_all
 from agentic.harness.world import targets
-from agentic.tests._support import _c, _camp, _drive, _Server, _stub_sdk, _terms
+from agentic.tests._support import _c, _camp, _drive, _Server, _terms
 
 HERE = Path(__file__).resolve().parent
 
@@ -227,7 +227,7 @@ def _refusing_server():
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_against_a_refused_campaign_every_gated_grader_fails_naming_the_refusal(name, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     server = _refusing_server()
@@ -295,7 +295,7 @@ class _MepBuild:
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_against_the_builds_answers_every_gated_grader_passes(name, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     build = _MepBuild()

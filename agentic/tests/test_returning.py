@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 import tomllib
 import types
 from itertools import combinations
@@ -14,27 +13,13 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks import returning as ru
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.world import node_actions, pairwise, prev_release
 from agentic.harness.world.midrun_hooks import operator_refusal, seeded_chain
-from agentic.tests._support import forget
 
 HERE = Path(__file__).resolve().parent
-
-
-def _run_module(monkeypatch):
-    """run.py, importable without the Claude Agent SDK (only the jail has it): a stub, as test_server_stderr does."""
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run
-    return run
 
 
 # ---- the generator and the table ----------------------------------------------------------------------------------------
@@ -349,7 +334,6 @@ def test_a_failed_export_is_said_loudly(monkeypatch, capsys):
 # ---- the chain ----------------------------------------------------------------------------------------------------------
 
 def test_a_phase_names_its_operator_and_server(monkeypatch):
-    run = _run_module(monkeypatch)
     assert run._phase_spec("hi {x}", lambda s: s.replace("{x}", "there")) == {"prompt": "hi there"}
 
     async def s1(ops):
@@ -369,7 +353,6 @@ def test_a_phase_names_its_operator_and_server(monkeypatch):
 def test_each_scripted_phase_says_which_server_it_ran_and_the_gate_reads_it(monkeypatch, tmp_path):
     # the review of 2026-10-30: nothing in a bundle said which version session 1 ran (the head row cut the server's
     # argv to 8 words); `harness:phase_server` gates that it ran the release it declared, older than this checkout
-    run = _run_module(monkeypatch)
     slot = tmp_path / "previous"
     for name, value in (("VERSION", "0.1.24"), ("COMMIT", "9c75742"), ("DATE", "2026-10-13T23:38:54Z")):
         slot.mkdir(exist_ok=True)
@@ -404,7 +387,6 @@ def _agent_phase(final_error: bool, said: str = ""):
 def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monkeypatch):
     # the review of 2026-10-30: a session 1 that did not finish was graded on session 2's rows (FAILED), and an
     # interphase that raised printed to stderr only; both now stop the chain, SETUP FAILED, with the reason in a row
-    run = _run_module(monkeypatch)
     ran = []
 
     async def agent(prompt, **k):
@@ -435,7 +417,6 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
 
 
 def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_reader(monkeypatch):
-    run = _run_module(monkeypatch)
     from agentic.harness import regrade
     from agentic.harness.operators.runner import RunResult
 

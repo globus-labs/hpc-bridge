@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators import serve_with_stderr, server_stderr
 from agentic.tests._support import add_scenarios, forget
@@ -212,18 +213,7 @@ def log_env(monkeypatch, tmp_path):
     return log
 
 
-def _sdk_stub(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher", "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-
-
 def test_claude_sdk_operator_launches_the_server_through_the_wrapper(monkeypatch, log_env):
-    _sdk_stub(monkeypatch)
     for k in ("HPC_BRIDGE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY"):
         monkeypatch.setenv(k, "x")
     from agentic.harness.operators import runner
@@ -451,8 +441,6 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     """run.py's `_run` with the world stubbed (no ssh, no teardown) and an operator that is a stub MCP client running
     the stub server through the same `wrap` every operator uses; it returns `trace` / `messages` as its record, and
     calls `during()` once it is running, before the client starts. Returns (rc, the bundle dir)."""
-    _sdk_stub(monkeypatch)
-    from agentic.harness import run
     from agentic.harness.operators.runner import RunResult
 
     scen_dir = tmp_path / "scenarios"

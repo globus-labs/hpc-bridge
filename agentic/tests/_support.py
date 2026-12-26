@@ -75,16 +75,6 @@ def _connect_answers():
     return lambda a: next(seq, {"phase": "needs_account"})
 
 
-def _stub_sdk(monkeypatch, tmp_path):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "ClaudeSDKClient", "PermissionResultAllow"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner")
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-
 class _Server:
     """Stand-in MCP sessions: each `factory()` is a new 'process' (its own pid label in the journal rows); `answers`
     is tool -> callable(args) -> payload."""

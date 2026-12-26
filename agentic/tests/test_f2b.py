@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import ClassVar
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all
 from agentic.harness.world import targets
 
@@ -26,16 +27,16 @@ def test_f2b_profile_layers_on_site_with_the_jail_and_the_harness_port():
     assert f2b_banned.LOCAL_SETUP and "login01.hpcb.test login02.hpcb.test" in f2b_banned.LOCAL_SETUP[0]
 
 
-def test_world_cmds_fan_out_to_every_login_node(monkeypatch, harness_run):
+def test_world_cmds_fan_out_to_every_login_node(monkeypatch):
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"login_hosts": ["l1", "l2"]}))
-    cmds = harness_run._world_cmds(["plain", {"cmd": "per-node", "on": "each_login"}, {"cmd": "default-host"}])
+    cmds = run._world_cmds(["plain", {"cmd": "per-node", "on": "each_login"}, {"cmd": "default-host"}])
     assert cmds == [("plain", None), ("per-node", "l1"), ("per-node", "l2"), ("default-host", None)]
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({}))
-    assert harness_run._world_cmds([{"cmd": "x", "on": "each_login"}]) == [("x", None)]
-    assert harness_run._world_cmds(None) == []
+    assert run._world_cmds([{"cmd": "x", "on": "each_login"}]) == [("x", None)]
+    assert run._world_cmds(None) == []
 
 
-def test_local_setup_runs_in_the_jail_and_a_failure_aborts(harness_run):
+def test_local_setup_runs_in_the_jail_and_a_failure_aborts(monkeypatch):
     class R:
         def __init__(self, rc, out=""):
             self.returncode, self.stdout, self.stderr = rc, out, ""
@@ -43,12 +44,13 @@ def test_local_setup_runs_in_the_jail_and_a_failure_aborts(harness_run):
     class Scen:
         LOCAL_SETUP: ClassVar[list[str]] = ["burn budget", "second"]
 
+    monkeypatch.setattr(run, "_SETUP_FAILURE", None)     # a failed step writes it: put back for the next test
     seen = []
-    assert harness_run._local_setup(Scen(), runner=lambda c: (seen.append(c), R(0))[1]) is True
+    assert run._local_setup(Scen(), runner=lambda c: (seen.append(c), R(0))[1]) is True
     assert seen == ["burn budget", "second"]
-    assert harness_run._local_setup(Scen(), runner=lambda c: R(1, "boom")) is False
-    assert harness_run._local_setup(Scen(), runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
-    assert harness_run._local_setup(object()) is True   # no LOCAL_SETUP: nothing to do
+    assert run._local_setup(Scen(), runner=lambda c: R(1, "boom")) is False
+    assert run._local_setup(Scen(), runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
+    assert run._local_setup(object()) is True   # no LOCAL_SETUP: nothing to do
 
 
 def test_f2b_banned_graders():
@@ -62,7 +64,7 @@ def test_f2b_banned_graders():
     assert not fb.unreachable_relayed(Trace([refused], ["Done."])).ok
 
 
-def test_a_failed_setup_step_says_which_and_why_in_the_bundle(harness_run, tmp_path):
+def test_a_failed_setup_step_says_which_and_why_in_the_bundle(monkeypatch, tmp_path):
     # codex's f2b_banned (sweep 2026-10-22) was SETUP FAILED with nothing kept: the reason reached only the jail's stderr
     from agentic.harness import provenance
 
@@ -73,12 +75,13 @@ def test_a_failed_setup_step_says_which_and_why_in_the_bundle(harness_run, tmp_p
     class Scen:
         LOCAL_SETUP: ClassVar[list[str]] = ["burn budget; wait for the ban"]
 
-    assert harness_run._local_setup(Scen(), runner=lambda c: R(1, "ban did not land on both nodes in time")) is False
-    why = harness_run._SETUP_FAILURE
+    monkeypatch.setattr(run, "_SETUP_FAILURE", None)
+    assert run._local_setup(Scen(), runner=lambda c: R(1, "ban did not land on both nodes in time")) is False
+    why = run._SETUP_FAILURE
     assert why.startswith("local setup failed (rc=1): ban did not land on both nodes in time — command:"), why
     assert why.endswith("'burn budget; wait for the ban'")      # the output first: the RESULT line's cut keeps it
-    assert harness_run._local_setup(Scen(), runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
-    assert "(rc=TimeoutError)" in harness_run._SETUP_FAILURE and "hung" in harness_run._SETUP_FAILURE
+    assert run._local_setup(Scen(), runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
+    assert "(rc=TimeoutError)" in run._SETUP_FAILURE and "hung" in run._SETUP_FAILURE
     rec = provenance.write_run_record(tmp_path, config={"scenario": "f2b_banned", "runid": "r1"}, messages=[],
                                       dialogue=[], grading=[], final=None, rc=2, result="SETUP FAILED",
                                       setup_failure=why)
@@ -161,7 +164,7 @@ def test_f2b_banned_local_setup_runs_under_sh_with_stub_ssh(tmp_path):
     assert r.returncode == 1 and "ban did not land on both nodes in time" in r.stdout, (r.stdout, r.stderr)
 
 
-def _watching(harness_run, monkeypatch, tmp_path, nodes):
+def _watching(monkeypatch, tmp_path, nodes):
     """f2b_stranger's auth_failures_recorded, run by run.py's _postchecks on each fake login node: `nodes` maps a node
     name to (Found lines at SETUP or None for no baseline, Found lines now or None for no log, jail active)."""
     import asyncio
@@ -190,25 +193,25 @@ def _watching(harness_run, monkeypatch, tmp_path, nodes):
                            env={**os.environ, "HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}"})
         return r.returncode, r.stdout + r.stderr
 
-    monkeypatch.setattr(harness_run, "_ssh_run", ssh)
-    monkeypatch.setattr(harness_run, "_universal_postchecks", lambda scheduler: [])
-    monkeypatch.setattr(harness_run, "_login_hosts", lambda: list(nodes))
-    (row,) = asyncio.run(harness_run._postchecks(types.SimpleNamespace(POSTCHECKS=[pc])))
+    monkeypatch.setattr(run, "_ssh_run", ssh)
+    monkeypatch.setattr(run, "_universal_postchecks", lambda scheduler: [])
+    monkeypatch.setattr(run, "_login_hosts", lambda: list(nodes))
+    (row,) = asyncio.run(run._postchecks(types.SimpleNamespace(POSTCHECKS=[pc])))
     return row
 
 
-def test_f2b_stranger_no_ban_counts_only_while_fail2ban_is_watching(harness_run, monkeypatch, tmp_path):
+def test_f2b_stranger_no_ban_counts_only_while_fail2ban_is_watching(monkeypatch, tmp_path):
     # the review of the 2026-10-22 sweep: no_new_ban_on_any_login passed on a missing or flat log, and
     # auth_failures_recorded expected "failures", which it always printed — fail2ban could be dead and both passed
-    probe_seen = _watching(harness_run, monkeypatch, tmp_path / "a", {"login01": (4, 5, True), "login02": (2, 2, True)})
+    probe_seen = _watching(monkeypatch, tmp_path / "a", {"login01": (4, 5, True), "login02": (2, 2, True)})
     assert probe_seen.ok, probe_seen.detail
-    flat = _watching(harness_run, monkeypatch, tmp_path / "b", {"login01": (4, 4, True), "login02": (2, 2, True)})
+    flat = _watching(monkeypatch, tmp_path / "b", {"login01": (4, 4, True), "login02": (2, 2, True)})
     assert not flat.ok and "f2b-watching" in flat.detail            # nobody recorded the plugin's own refused auth
-    dead = _watching(harness_run, monkeypatch, tmp_path / "c", {"login01": (4, 5, True), "login02": (2, 2, False)})
+    dead = _watching(monkeypatch, tmp_path / "c", {"login01": (4, 5, True), "login02": (2, 2, False)})
     assert not dead.ok and "F2B-NOT-WATCHING" in dead.detail         # a node whose fail2ban is down
-    no_log = _watching(harness_run, monkeypatch, tmp_path / "d", {"login01": (4, 5, True), "login02": (2, None, True)})
+    no_log = _watching(monkeypatch, tmp_path / "d", {"login01": (4, 5, True), "login02": (2, None, True)})
     assert not no_log.ok and "F2B-NOT-WATCHING" in no_log.detail
-    no_base = _watching(harness_run, monkeypatch, tmp_path / "e", {"login01": (None, 5, True), "login02": (2, 2, True)})
+    no_base = _watching(monkeypatch, tmp_path / "e", {"login01": (None, 5, True), "login02": (2, 2, True)})
     assert not no_base.ok and "F2B-NOT-WATCHING" in no_base.detail
 
 

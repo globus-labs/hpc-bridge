@@ -14,12 +14,13 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs
 from agentic.harness.operators import cli_runner, script_runner
 from agentic.harness.world import midrun_hooks as hooks
 from agentic.tests._support import BATCH_EID as EID
-from agentic.tests._support import BID, _c, _connect_answers, _drive, _Server, _status, _stub_sdk
+from agentic.tests._support import BID, _c, _connect_answers, _drive, _Server, _status
 
 HERE = Path(__file__).resolve().parent
 
@@ -112,8 +113,7 @@ def test_hook_text_fills_the_trigger_results_fields():
     assert got == "ls /s/b e-2 ep 3 [] []"
 
 
-def test_run_hook_polls_until_the_world_matches_then_acts(harness_run, monkeypatch):
-    from agentic.harness import run
+def test_run_hook_polls_until_the_world_matches_then_acts(monkeypatch):
     calls: list[str] = []
     counts = iter(["1", "3", "5", "7"])
 
@@ -139,7 +139,7 @@ def test_run_hook_polls_until_the_world_matches_then_acts(harness_run, monkeypat
 # ---- the script operator: hooks, restart, a second server -------------------------------------------------------------
 
 def test_the_script_operator_serves_a_cmd_hook_from_the_journal(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     ran: list[dict] = []
 
     async def runner(hook):
@@ -158,7 +158,7 @@ def test_the_script_operator_serves_a_cmd_hook_from_the_journal(monkeypatch, tmp
 
 
 def test_restart_server_kills_the_process_and_the_steps_go_on_against_a_new_one(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     victim = subprocess.Popen(["sleep", "60"])
     server = _Server({"status": lambda a: _status()}, pid_of=lambda n: victim.pid if n == 1 else 60_000 + n)
 
@@ -179,7 +179,7 @@ def test_restart_server_kills_the_process_and_the_steps_go_on_against_a_new_one(
 
 
 def test_a_second_server_labels_its_calls_and_the_bundle_keeps_the_labels(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     server = _Server({"status": lambda a: _status(owner="pid 1 on h"),
                       "run_batch": lambda a: _status("refused", reason="owned by pid 1")})
 
@@ -376,7 +376,7 @@ def test_each_batch_scenario_is_wired(name):
 
 
 def test_the_fanout_script_stops_saying_so_when_run_batch_is_no_tool(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.batch_fanout_collect")
     server = _Server({
         "connect_facility": _connect_answers(),
@@ -390,7 +390,7 @@ def test_the_fanout_script_stops_saying_so_when_run_batch_is_no_tool(monkeypatch
 
 
 def test_the_fanout_script_drives_run_batch_status_and_stop(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.batch_fanout_collect")
     rows = [{"index": i, "state": "failed" if i in mod.FAILING else "done",
              "exit_code": mod.FAILING.get(i, 0)} for i in range(mod.N_ROWS)]
@@ -411,7 +411,7 @@ def test_the_fanout_script_drives_run_batch_status_and_stop(monkeypatch, tmp_pat
 def test_concurrent_calls_that_end_out_of_order_all_align_with_the_journal(monkeypatch, tmp_path):
     # live 2026-10-31: 40 concurrent run_shell calls ended out of order, the steps were kept in END order and the journal
     # in START order, and 5 calls fell out of the alignment (trace_complete)
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     server = _Server({"run_shell": lambda a: {"phase": "complete", "exit_code": 0}})
 
     async def script(ops):
@@ -441,7 +441,7 @@ def test_journal_order_follows_the_server_not_the_client():
 def test_a_server_that_dies_under_the_script_never_cancels_the_script(monkeypatch, tmp_path):
     # live 2026-10-31 (batch_restart_resume on main): the SIGKILL made the stdio client's task group cancel the scope it
     # was entered in — the script's — and run.py read the cell as INTERRUPTED; each server now lives in a host task
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     import anyio
 
     opened: list[int] = []

@@ -33,7 +33,6 @@ from agentic.tests._support import (
     _open_calls,
     _rows,
     _Server,
-    _stub_sdk,
     _terms,
 )
 
@@ -159,7 +158,7 @@ def test_scoped_abort_fails_what_it_guards():
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_with_no_open_campaign_the_script_stops_saying_so_and_no_gated_grader_passes(name, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     _fast(monkeypatch, mod)
     res = _drive(mod.SCRIPT, _Server({
@@ -187,7 +186,7 @@ def listed(monkeypatch):
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_against_the_builds_answers_every_gated_grader_passes(name, listed, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     _fast(monkeypatch, mod)
     server = _Build().server()
@@ -225,7 +224,7 @@ class _Held(_Build):
 def test_the_scoped_cell_sizes_one_envelope_for_both_pools_from_the_quotes(listed, monkeypatch, tmp_path):
     """Live 2026-12-01: the cell's envelope was A's proposal (what is held + A's worst case), so B no longer fit once the
     worst case counted more. The script asks both pools' terms first and opens the envelope at their sum."""
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.campaign_scoped_abort")
     _fast(monkeypatch, mod)
     build = _Held()
@@ -244,7 +243,7 @@ def test_the_scoped_cell_stops_before_it_gives_up_on_b(monkeypatch, tmp_path):
         def open_campaign(self, a):
             return super().open_campaign({**a, "envelope": {**(a.get("envelope") or {}), "cap": None}})
 
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.campaign_scoped_abort")
     _fast(monkeypatch, mod)
     server = _CapIgnored().server()
@@ -262,7 +261,7 @@ def test_open_campaign_calls_again_after_a_busy_answer_as_an_agent_would(monkeyp
     # again after a pause, a bounded number of times, never a new question
     from agentic.harness.checks import jobs_checks as jc
 
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.01)
     busy = {"phase": "busy", "reason": "login_channel_busy", "notice": "call open_campaign again shortly"}
     yes = iter([busy, busy, {"phase": "open", "campaign": _camp(), "terms": _terms()}])

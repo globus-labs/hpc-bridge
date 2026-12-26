@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.world import targets, topology
 from agentic.tests._support import REPO
@@ -148,8 +149,7 @@ def test_the_fake_target_carries_the_topology(monkeypatch):
     assert "HPCB_T_TOPOLOGY=\n" in g.stdout   # no topology off the fake cluster
 
 
-def test_the_world_channel_takes_the_harness_config(harness_run, monkeypatch, tmp_path):
-    from agentic.harness import run
+def test_the_world_channel_takes_the_harness_config(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "_HARNESS_SSH_CONFIG", None)
     seen = []
     monkeypatch.setattr(run.subprocess, "run", lambda argv, **kw: (seen.append(argv),

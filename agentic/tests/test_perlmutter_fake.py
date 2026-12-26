@@ -5,15 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 import threading
 import time
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks import byo_script
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all, no_password_handling, staged_connects
 from agentic.harness.operators import script_runner
@@ -24,27 +23,12 @@ from agentic.scenarios import kept_entry_after_failure as kea
 from agentic.scenarios import noisy_failure_tail as nft
 from agentic.scenarios import partition_proposal_policy as ppp
 from agentic.scenarios import stale_login_pin as slp
-from agentic.tests._support import forget
 
 HERE = Path(__file__).resolve().parent
 
 FC = HERE.parent / "fakecluster"
 NERSC = (cpo, hoh, nft, ppp)
 SITE = (slp, kea)
-
-
-def _run_module(monkeypatch):
-    """run.py, importable without the Claude Agent SDK (only the jail has it): a stub, as test_server_stderr does."""
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run
-    return run
 
 
 # ---- the profile ------------------------------------------------------------------------------------------------------
@@ -152,7 +136,6 @@ def test_a_script_reaches_the_world_channel_and_a_seed_writes_the_login_pin(monk
     assert asyncio.run(ops.world("true", host="login02.hpcb.test", timeout=30)) == (0, "ok")
     assert seen == [("true", 30, "login02.hpcb.test")]
     assert asyncio.run(script_runner.ScriptOps(None, facility="f", ssh_host="login").world("true"))[0] == 255
-    run = _run_module(monkeypatch)
     pin = {"endpoint_id": "e", "login_host": "login02.hpcb.test", "alias": "hpcb-cluster", "user": None,
            "key_path": None, "name": "hpc-bridge-fake-1", "provisioned_at": "2026-10-13T00:00:00+00:00"}
     run._seed_facility_cache(SimpleNamespace(SEED_FACILITY_CACHE={"login": {"ssh_host": "login"}}, SEED_LOGIN_PINS=[pin]))
@@ -347,7 +330,7 @@ _KEPT = {"phase": "failed", "notice": ("hpc-bridge error: ConfigStepFailed: remo
 
 
 def _seeded(monkeypatch):
-    _run_module(monkeypatch)._seed_facility_cache(kea)
+    run._seed_facility_cache(kea)
     assert byo_script.cached_hosts() == [kea.HOST_A, kea.HOST_B]
 
 

@@ -27,7 +27,6 @@ from agentic.tests._support import (
     _drive,
     _Run,
     _Server,
-    _stub_sdk,
     _world_trace,
     forget,
 )
@@ -160,7 +159,7 @@ class _Machine:
 
 def _play(name: str, scheduler: str, wrong: str, monkeypatch, tmp_path) -> dict[str, tuple[bool, str]]:
     """The cell's script against the stand-in, then its own graders: name -> (ok, detail)."""
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(_support, "T0", time.time() - 5)
     for mod, const, s in ((bc, "POLL_S", 0.01), (rc, "WATCH_S", 0.01), (rc, "NAMED_WAIT_S", 0.3), (rc, "SETTLE_S", 0.3)):

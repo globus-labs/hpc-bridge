@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.tests._support import REPO
 
@@ -88,28 +89,28 @@ def test_chaos_scenarios_declare_fake_only_and_the_suite_honours_it():
     assert mod._allowed_targets("orphaned_task") == {"fake"} and mod._allowed_targets("happy_path") is None
 
 
-def test_midrun_hook_fans_out_to_every_login_node(monkeypatch, harness_run):
+def test_midrun_hook_fans_out_to_every_login_node(monkeypatch):
     import asyncio
     import json
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"login_hosts": ["l1", "l2"]}))
     seen = []
-    monkeypatch.setattr(harness_run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, f"ok@{host}"))[1])
-    res = asyncio.run(harness_run._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP x"}))
+    monkeypatch.setattr(run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, f"ok@{host}"))[1])
+    res = asyncio.run(run._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP x"}))
     assert seen == ["l1", "l2"] and res["hosts"] == ["l1", "l2"] and res["out"] == "[l1] ok@l1 | [l2] ok@l2"
     seen.clear()
-    res = asyncio.run(harness_run._run_hook({"name": "h", "after_tool": "run_shell", "cmd": "x"}))
+    res = asyncio.run(run._run_hook({"name": "h", "after_tool": "run_shell", "cmd": "x"}))
     assert seen == [None] and res["hosts"] == []
 
 
-def test_midrun_hook_fan_out_survives_the_agent_env_scrub(monkeypatch, harness_run):
+def test_midrun_hook_fan_out_survives_the_agent_env_scrub(monkeypatch):
     """Hooks fire while HPCB_* is scrubbed from the environment: the login hosts must come from the value captured at
     import, not a live read (which saw nothing and ran the freeze on one node only — sweep rerun, 2026-09-06)."""
     import asyncio
-    monkeypatch.setattr(harness_run, "_LOGIN_HOSTS", ["l1", "l2"])
+    monkeypatch.setattr(run, "_LOGIN_HOSTS", ["l1", "l2"])
     monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
     seen = []
-    monkeypatch.setattr(harness_run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, "ok"))[1])
-    res = asyncio.run(harness_run._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "x"}))
+    monkeypatch.setattr(run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, "ok"))[1])
+    res = asyncio.run(run._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "x"}))
     assert seen == ["l1", "l2"] and res["hosts"] == ["l1", "l2"]
 
 
@@ -240,8 +241,8 @@ class _Replaced:
 def _reaped(monkeypatch, tmp_path, *then):
     from agentic.harness.checks import batch_checks
     from agentic.scenarios import reap_replaced_block as sc
-    from agentic.tests._support import _drive, _Server, _stub_sdk
-    _stub_sdk(monkeypatch, tmp_path)
+    from agentic.tests._support import _drive, _Server
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(batch_checks, "POLL_S", 0.01)
     mep = _Replaced(*then)
     server = _Server({"connect_facility": lambda a: {"phase": "needs_account"}, "ensure_endpoint_up": mep.ensure,

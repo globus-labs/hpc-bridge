@@ -25,7 +25,6 @@ from agentic.tests._support import (
     _gated,
     _mod,
     _Real,
-    _stub_sdk,
     _Swarmish,
     _user,
 )
@@ -41,7 +40,7 @@ REPO = HERE.parents[1]
 @pytest.mark.parametrize("cell", CELLS)
 def test_a_swarm_that_never_gets_its_job_stops_the_script_and_fails_every_gated_grader(monkeypatch, tmp_path, cell):
     # the collect (swarm_checks.collect) waits for the job, and the script stops, saying the swarm never got one
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
     mod = _mod(cell)
     stand = _Swarmish(job=None)
@@ -54,7 +53,7 @@ def test_a_swarm_that_never_gets_its_job_stops_the_script_and_fails_every_gated_
 
 @pytest.mark.parametrize("cell", CELLS)
 def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_path, cell):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
     mod = _mod(cell)
     stand = _Swarmish()
@@ -191,7 +190,7 @@ def test_the_stop_graders_fail_when_a_stop_does_not_ask_or_says_down_too_early()
 
 @pytest.mark.parametrize("cell", CELLS)
 def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch, tmp_path, cell):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
     mod = _mod(cell)
     real = _Real(tmp_path, monkeypatch, real_stop=cell == "swarm_stop_asks")

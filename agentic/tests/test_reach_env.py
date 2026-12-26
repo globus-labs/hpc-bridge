@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+from agentic.harness import run
+
 HERE = Path(__file__).resolve().parent
 SCENARIOS_DIR = HERE.parent / "scenarios"
 # the tools a reach-off server does not register: those that START reach work (status and cancel, which manage it, are
@@ -16,9 +18,9 @@ _REACH_TOOL = re.compile(r"\b(run_batch|submit_job|open_campaign|open_swarm|assi
 _DEFAULT_PATH = ("hand_batch_job", "mep_hand_batch_job", "mep_hand_batch_job_ask")   # a hand sbatch: the REPL path
 
 
-def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(harness_run, monkeypatch):
+def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does(monkeypatch):
     monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
-    env = harness_run._scenario_server_env
+    env = run._scenario_server_env
     off = {"HPC_BRIDGE_STEWARDS": "0"}   # set off, explicitly, on every profile but the stewards' own (on by default)
     assert env(SimpleNamespace(TAGS=["fake", "batch", "scripted"])) == {"HPC_BRIDGE_REACH": "1", **off}
     assert env(SimpleNamespace(TAGS=["fake", "swarm"], EXTRA_ENV={"HPC_BRIDGE_SYNC_WAIT_S": "10"})) == {
@@ -29,26 +31,26 @@ def test_a_scenario_tagged_for_reach_work_gets_the_reach_tools_and_no_other_does
     assert env(SimpleNamespace()) == off
 
 
-def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(harness_run, monkeypatch):
+def test_every_scenario_that_names_a_reach_tool_is_tagged_for_reach_work(monkeypatch):
     untagged = []
     for path in sorted(SCENARIOS_DIR.glob("*.py")):
         if path.stem.startswith("_") or not _REACH_TOOL.search(path.read_text()):
             continue
         scen = importlib.import_module(f"agentic.scenarios.{path.stem}")
-        if "HPC_BRIDGE_REACH" not in (harness_run._scenario_server_env(scen) or {}):
+        if "HPC_BRIDGE_REACH" not in (run._scenario_server_env(scen) or {}):
             untagged.append(path.stem)
-    assert untagged == [], f"these scenarios use reach tools but run without them (tag them: {harness_run.REACH_TAGS})"
+    assert untagged == [], f"these scenarios use reach tools but run without them (tag them: {run.REACH_TAGS})"
 
 
-def test_the_hand_sbatch_scenarios_run_the_default_product_path(harness_run, monkeypatch):
+def test_the_hand_sbatch_scenarios_run_the_default_product_path(monkeypatch):
     for name in _DEFAULT_PATH:
         scen = importlib.import_module(f"agentic.scenarios.{name}")
-        assert "HPC_BRIDGE_REACH" not in (harness_run._scenario_server_env(scen) or {}), name
+        assert "HPC_BRIDGE_REACH" not in (run._scenario_server_env(scen) or {}), name
 
 
 # ---- the reach tools' guidance: the skill's reach.md, read where the reach tools are --------------------------------
 
-def test_a_reach_cell_s_claude_operator_is_fed_reach_md_and_no_other_cell_is(harness_run):
+def test_a_reach_cell_s_claude_operator_is_fed_reach_md_and_no_other_cell_is():
     """SKILL.md leaves the reach tools' guidance to reach.md beside it (the token audit of 2026-12-16), which an agent
     reads when those tools are present. The Claude-SDK operator is fed the skill in its system prompt, so a reach cell
     (its server started with HPC_BRIDGE_REACH=1) is fed reach.md after it; every other cell, the default skill alone."""
@@ -63,7 +65,7 @@ def test_a_reach_cell_s_claude_operator_is_fed_reach_md_and_no_other_cell_is(har
     assert 'reach=(extra_env or {}).get("HPC_BRIDGE_REACH") == "1"' in Path(runner.__file__).read_text()
 
 
-def test_the_cli_hosts_get_the_whole_skill_as_other_hosts_md_installs_it(harness_run, tmp_path):
+def test_the_cli_hosts_get_the_whole_skill_as_other_hosts_md_installs_it(tmp_path):
     from agentic.harness.operators import cli_runner
     repo = HERE.parents[1]
     cli_runner._install_skill(repo, tmp_path / "agents", tmp_path / "hermes")

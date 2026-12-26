@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner
@@ -150,10 +151,10 @@ def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_
 
 # ---- what the cells need of the harness ---------------------------------------------------------------------------------
 
-def test_a_stewards_profile_gives_every_cell_s_server_the_flag_and_every_other_sets_it_off(harness_run, monkeypatch):
+def test_a_stewards_profile_gives_every_cell_s_server_the_flag_and_every_other_sets_it_off(monkeypatch):
     """Stewards and node telemetry are on by default (2026-12-16): every cell's server is told, explicitly. On a
     stewards profile: on, with telemetry off (those cells were proven without node samples); anywhere else: off."""
-    env = harness_run._scenario_server_env
+    env = run._scenario_server_env
     on = {"HPC_BRIDGE_STEWARDS": "1", "HPC_BRIDGE_TELEMETRY": "0"}
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
     assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) == on   # any cell run there

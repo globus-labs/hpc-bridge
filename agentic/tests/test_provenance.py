@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all, no_harness_introspection
 from agentic.harness.provenance import write_run_record
 
@@ -74,6 +75,6 @@ def test_record_keeps_the_runs_metrics_and_says_how_each_hook_was_triggered(tmp_
     assert json.loads((bare / "record.json").read_text())["metrics"] == {}
 
 
-def test_the_result_line_carries_the_first_result_time(harness_run):
-    assert harness_run._metrics_tail({"first_result_s": 41.4}) == "  (first result 41.4 s)"
-    assert harness_run._metrics_tail({"first_result_s": None}) == "" and harness_run._metrics_tail({}) == ""
+def test_the_result_line_carries_the_first_result_time():
+    assert run._metrics_tail({"first_result_s": 41.4}) == "  (first result 41.4 s)"
+    assert run._metrics_tail({"first_result_s": None}) == "" and run._metrics_tail({}) == ""

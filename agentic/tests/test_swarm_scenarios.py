@@ -22,7 +22,7 @@ from agentic.harness.operators import script_runner
 from agentic.harness.world import midrun_hooks as hooks
 from agentic.harness.world import targets
 from agentic.tests._support import _agent_c as _c
-from agentic.tests._support import _connect_answers, _details, _drive, _gated, _Server, _stub_sdk
+from agentic.tests._support import _connect_answers, _details, _drive, _gated, _Server
 from hpc_bridge.core import Core
 
 HERE = Path(__file__).resolve().parent
@@ -214,7 +214,7 @@ def _user(monkeypatch, confirm):
 
 
 def test_with_no_open_swarm_the_script_stops_saying_so_and_no_gated_grader_passes(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
     server = _Stand().server()
     server.answers["open_swarm"] = lambda a: {"text": "Unknown tool: open_swarm"}   # FastMCP 1.30's answer: plain text
@@ -225,7 +225,7 @@ def test_with_no_open_swarm_the_script_stops_saying_so_and_no_gated_grader_passe
 
 
 def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
     stand = _Stand()
     _user(monkeypatch, stand.user_confirm)
@@ -239,7 +239,7 @@ def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_p
 
 
 def test_with_no_out_of_band_user_the_script_aborts_there(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
     monkeypatch.delattr(script_runner.ScriptOps, "user_confirm", raising=False)
     stand = _Stand()
@@ -348,7 +348,7 @@ class _Real:
 
 
 def test_against_the_real_tools_every_gated_grader_passes(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
     real = _Real(tmp_path, monkeypatch)
     _user(monkeypatch, real.user_confirm)

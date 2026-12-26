@@ -44,7 +44,6 @@ from agentic.tests._support import (
     _Run,
     _Server,
     _stray,
-    _stub_sdk,
     _terms,
     _twice,
     _world_trace,
@@ -346,7 +345,7 @@ def test_one_command_reads_either_scheduler(tmp_path):
 # ---- the cells' scripts --------------------------------------------------------------------------------
 
 def test_a_pool_names_the_queue_of_the_cluster_it_runs_on(run, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     want = "main" if run.scheduler == "slurm" else "workq"
     server = _Build().server()
@@ -366,7 +365,7 @@ def test_a_pool_names_the_queue_of_the_cluster_it_runs_on(run, monkeypatch, tmp_
 
 def test_the_open_waits_out_the_node_programs_first_install(monkeypatch, tmp_path):
     """The first open on a cluster installs the node program, minutes of `busy`: longer than a held channel's."""
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.001)
     left = [jc.BUSY_TRIES * 2 + 4]                   # past what a call on a held channel waits
@@ -385,7 +384,7 @@ def test_the_open_waits_out_the_node_programs_first_install(monkeypatch, tmp_pat
 
 
 def test_the_envelopes_first_ask_waits_out_the_install_too(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.001)
     left = [3]
@@ -402,7 +401,7 @@ def test_the_envelopes_first_ask_waits_out_the_install_too(monkeypatch, tmp_path
 
 
 def test_the_script_waits_for_the_blocks_bills_without_a_call(run, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     monkeypatch.setattr(cc, "BILLED_WAIT_S", 60.0)
     run.block(1)
@@ -429,7 +428,7 @@ def test_the_script_waits_for_the_blocks_bills_without_a_call(run, monkeypatch, 
 
 def test_the_scoped_cell_reads_the_blocks_right_after_the_abort(run, monkeypatch, tmp_path):
     """The listing the script makes the moment A is down: A's blocks gone, B's and the session's running."""
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.campaign_scoped_abort")
     _fast(monkeypatch, mod)
     monkeypatch.setattr(cc, "BILLED_WAIT_S", 0.0)

@@ -3,7 +3,6 @@ reads back from hpc-bridge's own journal."""
 from __future__ import annotations
 
 import json
-import sys
 import tomllib
 from pathlib import Path
 
@@ -11,7 +10,6 @@ import yaml
 
 from agentic.harness.checks.invariants import compute_ran
 from agentic.harness.operators import cli_runner
-from agentic.tests._support import forget
 
 HERE = Path(__file__).resolve().parent
 
@@ -477,13 +475,6 @@ def test_extra_env_reaches_a_server_whose_harness_filters_the_env(tmp_path, monk
 
 def _cli_jail(tmp_path, monkeypatch):
     """The jail-only pieces stubbed: the agent SDK (runner's import), HOME, the ALCF model."""
-    import types
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "ClaudeSDKClient", "PermissionResultAllow"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner")
     monkeypatch.setenv("HOME", str(tmp_path))   # Path.home(): the run dirs and the installed skill land here
     _env(monkeypatch)
 

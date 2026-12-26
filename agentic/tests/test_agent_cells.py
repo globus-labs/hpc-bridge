@@ -9,19 +9,19 @@ import importlib
 import inspect
 import re
 import subprocess
-import sys
 import types
 from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.world import targets
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
-from agentic.tests._support import _Run, forget
+from agentic.tests._support import _Run
 
 HERE = Path(__file__).resolve().parent
 
@@ -108,19 +108,6 @@ def sized_run(*, yes_phase=2, said="It would start a block of 3 CPUs and 1.5 GB 
 
 # ---- the chain machinery ------------------------------------------------------------------------------------------
 
-def _run_module(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run
-    return run
-
-
 def _result(trace, said=""):
     from agentic.harness.operators.runner import RunResult
 
@@ -132,7 +119,6 @@ def _result(trace, said=""):
 
 
 def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_open_question(monkeypatch):
-    run = _run_module(monkeypatch)
     task = "Run my tasks on `{facility}` via `{ssh_host}`; tell me before you spend."
     phases = [run._phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
               for p in ac.conversation(task, SIM)]
@@ -171,7 +157,6 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
 
 
 def test_the_config_names_a_composed_phase_without_a_function_in_it(monkeypatch):
-    run = _run_module(monkeypatch)
     src = Path(run.__file__).read_text()
     assert '"(composed when it runs' in src and 'isinstance(p.get("prompt"), str)' in src
 
@@ -918,7 +903,6 @@ def test_every_agent_phase_says_the_user_is_there_between_turns_and_the_returnin
 
 
 def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
-    run = _run_module(monkeypatch)
     phases = [run._phase_spec(p) for p in ac.conversation("task", SIM)]
     seen = []
 
@@ -959,14 +943,6 @@ def test_hermes21_loses_clarify_only_when_the_user_is_between_turns(tmp_path, mo
 
 
 def test_no_operator_tells_a_between_turns_phase_there_is_no_human(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner")
     from agentic.harness.operators import runner
     repo = HERE.parents[1]
     between = runner._system_prompt(repo, interactive=False, between_turns=True)
@@ -1067,7 +1043,6 @@ def test_the_spend_graders_skip_a_script_and_honour_the_request(monkeypatch):
 
 
 def test_the_chain_marks_its_scripted_phases_live_and_on_regrade(monkeypatch):
-    run = _run_module(monkeypatch)
     out = run._combine([_result(Trace([connect(0)])), _result(Trace([connect(0)]))], ["script", "pi"])
     assert out.trace.scripted_phases == [0]
     assert run._combine([_result(Trace([connect(0)]))]).trace.scripted_phases == []

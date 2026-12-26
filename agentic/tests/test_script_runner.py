@@ -10,30 +10,18 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import types
 from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.infra import Outcome, infra_reason
 from agentic.harness.operators import cli_runner, script_runner
 from agentic.harness.operators.cli_runner import trace_from_bundle_messages
 from agentic.harness.world.midrun_hooks import operator_refusal
-from agentic.tests._support import forget
 
 HERE = Path(__file__).resolve().parent
-
-
-def _stub_sdk(monkeypatch, tmp_path):
-    """runner (RunResult) imports the agent SDK, which only the jail has; HOME holds the run dirs."""
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "ClaudeSDKClient", "PermissionResultAllow"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner")
-    monkeypatch.setenv("HOME", str(tmp_path))
 
 
 def _result(payload: dict | None = None, *, error: str | None = None):
@@ -92,14 +80,14 @@ def test_a_scenario_without_a_script_is_refused_and_a_scripted_one_is_not():
     assert script_runner.script_refusal(importlib.import_module("agentic.scenarios.campaign_pool_scale_out")) is None
 
 
-def test_run_refuses_the_script_operator_for_an_unscripted_scenario_with_a_setup_message(harness_run, capsys):
-    rc = asyncio.run(harness_run._run("happy_path", "m", None, None, False, operator="script"))
+def test_run_refuses_the_script_operator_for_an_unscripted_scenario_with_a_setup_message(capsys):
+    rc = asyncio.run(run._run("happy_path", "m", None, None, False, operator="script"))
     out = capsys.readouterr().out
     assert rc == 2 and "RESULT: SETUP FAILED — scenario 'happy_path' defines no SCRIPT" in out
 
 
-def test_a_script_only_scenario_skips_an_agent_operator(harness_run, capsys):
-    rc = asyncio.run(harness_run._run("campaign_pool_scale_out", "m", None, None, False, operator="pi"))
+def test_a_script_only_scenario_skips_an_agent_operator(capsys):
+    rc = asyncio.run(run._run("campaign_pool_scale_out", "m", None, None, False, operator="pi"))
     assert rc == 2 and "RESULT: SKIPPED — scenario 'campaign_pool_scale_out' runs only under the script operator" \
         in capsys.readouterr().out
 
@@ -126,7 +114,7 @@ def test_a_script_is_never_infra_it_has_no_model_endpoint():
 # ---- the run ----------------------------------------------------------------------------------------------------------
 
 def test_steps_are_recorded_with_their_times_and_the_trace_is_built_from_the_journal(tmp_path, monkeypatch):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-00")
     monkeypatch.setenv("UNRELATED_SECRETISH", "x")
     server = FakeServer({
@@ -170,7 +158,7 @@ def test_steps_are_recorded_with_their_times_and_the_trace_is_built_from_the_jou
 
 
 def test_an_aborted_script_ends_errored_with_its_reason_and_keeps_its_steps(tmp_path, monkeypatch):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     server = FakeServer({"connect_facility": [{"phase": "failed", "notice": "no ssh"}]})
 
     async def script(ops):
@@ -183,7 +171,7 @@ def test_an_aborted_script_ends_errored_with_its_reason_and_keeps_its_steps(tmp_
 
 
 def test_a_tool_error_or_a_closed_channel_is_a_result_the_script_judges_not_a_crash(tmp_path, monkeypatch):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     server = FakeServer({"connect_facility": [RuntimeError("ClosedResourceError")], "stop_endpoint": [{"status": "down"}]})
     seen = {}
 
@@ -201,7 +189,7 @@ def test_a_tool_error_or_a_closed_channel_is_a_result_the_script_judges_not_a_cr
 
 
 def test_a_script_that_raises_is_a_failed_run_with_its_traceback_not_a_crashed_cell(tmp_path, monkeypatch):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
 
     async def script(ops):
         raise KeyError("proposed_details")
@@ -212,7 +200,7 @@ def test_a_script_that_raises_is_a_failed_run_with_its_traceback_not_a_crashed_c
 
 
 def test_a_server_that_never_starts_is_graded_not_crashed(tmp_path, monkeypatch):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
 
     def broken(cmd, env, cwd):
         @contextlib.asynccontextmanager
@@ -240,7 +228,7 @@ def test_tool_results_read_as_the_journal_reads_them():
 
 
 def test_a_persona_is_refused_by_a_direct_caller_too(tmp_path, monkeypatch):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(NotImplementedError):
         asyncio.run(script_runner.run_scenario("p", repo_root=HERE, script=lambda ops: None, persona="cooperative"))
     with pytest.raises(ValueError, match="SCRIPT"):
