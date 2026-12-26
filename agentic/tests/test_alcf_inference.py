@@ -228,8 +228,10 @@ def test_a_question_that_nobody_waits_for_holds_nothing_up_and_is_not_asked_agai
     began = time.monotonic()
     asyncio.run(give_up())   # (closing its loop included)
     assert time.monotonic() - began < 30
+    asking = [t for t in threading.enumerate() if t.name == "in_thread"]
+    assert asking and all(t.daemon for t in asking)   # (the process that ends does not wait for one either)
     answer_now.set()
-    for thread in [t for t in threading.enumerate() if t.name == "in_thread"]:
+    for thread in asking:
         thread.join(30)
     assert len(fake.requests) == 1
 

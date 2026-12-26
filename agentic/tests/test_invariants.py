@@ -2175,6 +2175,14 @@ def test_a_call_that_the_user_rejected_is_no_evidence_that_it_was_made():
         assert _billed_start_idxs(Trace([call])) == [0]
 
 
+def test_a_trace_finds_no_call_that_could_not_be_made():
+    """One that the user's Esc ended did reach the tool, and is found."""
+    from agentic.harness.checks.invariants import _USER_REJECTED, NOT_MADE
+    unmade, closed = (_c("run_shell", {}, {"text": why}) for why in (NOT_MADE + "its arguments are not valid JSON", _USER_REJECTED))
+    t = Trace([unmade, closed])
+    assert t.named("run_shell") == [(1, closed)] and t.first_index("run_shell") == 1
+
+
 def test_said_after_reads_past_the_result_when_placed_and_every_text_when_not():
     from agentic.harness.checks.invariants import said_after
     t = Trace([_c("run_shell"), _c("poll_task")], ["plan: if it is orphaned I'll stop", "it was orphaned"], [0, 2])

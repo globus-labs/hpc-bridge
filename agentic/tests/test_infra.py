@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -626,6 +627,12 @@ def test_an_answer_that_only_mentions_a_tool_is_not_a_printed_call(final):
     assert printed_tool_call(final) is None
     t, msgs = _cli("codex", rc=0, stdout=_codex_printed(final), final=final)
     assert _reason("codex", t, msgs) is None
+
+
+def test_the_tools_of_a_run_are_read_from_the_alcf_operators_record_only():
+    """Claude's record names its tools too, in its own way: it is left alone."""
+    init, final = SimpleNamespace(subtype="init", data={"tools": ["run_shell"]}), SimpleNamespace(result="Hello.", is_error=False)
+    assert [outcome_of(op, Trace([]), [init], final).tools for op in ("alcf", "claude")] == [("run_shell",), ()]
 
 
 def test_a_printed_call_never_excuses_a_terminal_error_or_a_bad_exit():
