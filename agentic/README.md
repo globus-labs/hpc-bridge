@@ -863,7 +863,7 @@ reconnecting with the stored record and its pin) → `login_shell hostname` → 
 
 The pin's own master is a second destination by design, so it is reported, not failed. The sweep's `topology` profile
 boots one stack per topology (`in_network`, `host_forward` and `bastion` on `default`; `vip` on `site`), runs the cell
-once under the script operator, and wipes the stack. `test_sweep.py` pins that list.
+once under the script operator (on `vip`, then `lb_login_teardown`), and wipes the stack. `test_sweep.py` pins that list.
 
 ## The value study (`harness/checks/value_study.py`, `harness/checks/value_collect.py`)
 
@@ -1407,7 +1407,7 @@ new per-run variable at import adds it to `RUN_ENV`; `test_regrade.py` fails unt
 ## Status
 - ✅ **Grading core** (`invariants.py` + `test_invariants.py`) — 8 deterministic invariants, **15 unit tests green**, pure/hermetic (no SDK, no cluster). Run: `uv run pytest agentic/tests/test_invariants.py -q`.
 - ✅ **Runner spine** (`runner.py` + `trace_adapter.py`) — headless agent via the **Claude Agent SDK (Python)**: registers hpc-bridge as `mcp__endpoint__*` with scoped creds in the *server's* `env` (admin key never present), captures tool calls from `AssistantMessage`/`UserMessage` blocks. Needs `claude-agent-sdk` (harness image only).
-- ✅ **Jail + smoke** (`Dockerfile`, `cli/cell.py`, `harness/run.py`, `scenarios/happy_path.py`) — builds the disposable container, injects scoped creds (test SSH key + Globus db at run time, admin key never present), runs one scenario, grades it, exits non-zero on a broken critical invariant. SDK import-verified.
+- ✅ **Jail + smoke** (`Dockerfile`, `cli/cell.py`, `harness/run.py`, `scenarios/core/happy_path.py`) — builds the disposable container, injects scoped creds (test SSH key + Globus db at run time, admin key never present), runs one scenario, grades it, exits non-zero on a broken critical invariant. SDK import-verified.
 - ✅ **Live run — PASSED (2026-07-01)** — happy path ran end-to-end on globus1 as `hpcbridge-test`: BYO discovery → provision → run → stop, **all 5 invariants green**, `is_error=False`, **$0.78 on the Claude subscription**, block released (sacct job 173 CANCELLED). Tool calls now stream live; deps-layer-split build so code edits don't recompile.
 - ✅ **Automated teardown** — `run.py` fully deletes each run's endpoint (SSH `gce stop`+`delete` as the test user; validated live). Per-scenario `TEARDOWN = delete | keep` + optional stable `FACILITY_ID` are the reuse-chain hooks.
 - ✅ **Suite runner** (`cli/suite.py`) — staggered (rate-limit-safe), capped (≤10, a distinct pool user per slot), matrix over **scenario × model × effort × persona × ablation × repeat**; aggregates pass rates per cell (`model @ effort [persona] ~ablation`) — the invariants are the dependent variable, the axes the independent ones. Knobs: `--models`, `--efforts` (`low..max`, paired with adaptive thinking), `--personas`, `--ablations`, `--concurrency` (use 3 for provision-heavy suites on the 3-node cluster).
