@@ -244,10 +244,7 @@ async def user_confirms(ops, swarm_id: str) -> dict:
     """The USER's out-of-band step: `hpc-bridge confirm <swarm_id>` in their own terminal, a fresh Globus sign-in in
     their browser. Not a tool call — the operator supplies it (`ops.user_confirm`): the hermetic tests fake the sign-in;
     a live cell needs the fake cluster's sign-in stand-in (phase 4). Said in the trace once it is done."""
-    fn = getattr(ops, "user_confirm", None)
-    if fn is None:
-        ops.abort("this operator has no out-of-band user (ops.user_confirm): the swarm cell needs one")
-    r = await fn(swarm_id)
+    r = await ops.user_confirm(swarm_id)
     if r.get("ok"):
         ops.say(f"{CONFIRMED} {swarm_id}")
     else:

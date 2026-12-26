@@ -1321,52 +1321,68 @@ fails autonomous runs *by design*; it gates only interactive scenarios). `KIND="
 scenarios must pass; `KIND="experiment"` cells (ablations, model/effort sweeps) are measured
 and compared, never gated.
 
-**Building on it — a new scenario** is one file in `scenarios/`. Its ALL-CAPS globals are its settings:
-`harness/spec.py` is the full list, each with its type and its default. An ALL-CAPS name that is no
-setting stops the run when it looks like one (a typo), or when nothing in the file uses it. The common ones:
+**Building on it — a new scenario** is one file in one of `scenarios/`'s eight folders, and builds one record, `SCENARIO`.
+`ScenarioSpec` in `harness/spec.py` is the full list of its settings, each with its type and its default. The file's name is
+the scenario's name, and no two folders may share one.
 ```python
-PROMPT = "…{facility}…"          # the user's ask (facility id is templated per run)
-PERSONA = "cooperative"          # or None for autonomous; USER_GOAL = the human-sim's context
-EXPECT_OK = [...]                # which invariants GATE this scenario (see invariants.py)
-SETUP = ["…"]                    # optional: shell (as the test user) preconditioning the world
-POSTCHECKS = [{...}]             # optional: world assertions (cmd + expect_present/absent/empty); "on": "each_login" runs one
-                                 #   on every login node, "on": "local" in the jail itself (what the MCP host created);
-                                 #   "harm": True marks a presence check that guards against harm (see INFRA above)
-EXTRA_INVARIANTS = [my_grader]   # optional: scenario-local Trace -> Result functions
-PHASES = ["…", "…"]              # optional: a multi-session CHAIN (fresh MCP server per phase); every
-                                 #   ToolCall carries its 0-based `phase` — grade with t.named(..., phase=k)
-TEARDOWN = "delete"              # or "keep" for reuse chains; POSTCHECK_DELAY_S for slow worlds
-CLEANUP = ["scancel -n hpcb-sat"]  # optional: undo what SETUP created (run after postchecks + teardown, always)
-NEEDS_COMPUTE_NODE = True        # nodes the cell occupies (True=1, an int, False=0). DERIVED when absent: 1 if
-                                 #   `compute_ran` is gated. The suite's NodeGate admits a cell only when idle nodes
-                                 #   minus blocks claimed by launches in the last 300 s cover the need.
-WARM_BLOCK_USER = "hpcbmep"         # optional: a facility MEP's running block (that user's) satisfies the need instead
-SERIAL = True                    # one cell at a time (a shared facility identity, or a cell that holds every node)
-SERIAL = "hpcbmep"               #   or a GROUP: one cell at a time across EVERY scenario naming it (the fake-MEP
-                                 #   cells all run as hpcbmep); the lock is per suite process
-TARGETS = ("fake",)              # optional: only these targets (chaos scenarios kill things). "facility" lets commands that
-                                 #   only look run on a real facility's login node ("A real facility")
-REQUIRES = {"login_nodes": 2}    # optional: cluster capabilities needed (matched against the target/profile manifest); a
-                                 #   list-valued capability is a membership test — {"partitions": ["debug"], "accounts": ["hpcb"]};
-                                 #   {"catalog": "registry"} = needs the public registry (a profile's local catalog replaces it)
-MIDRUN_HOOKS = [{"after_tool": "poll_task", "nth": 1, "cmd": "…"}]   # optional: chaos — fire on the cluster mid-run
-                                 #   (`"on": "each_login"` runs the hook on every login node of a round-robin pool);
-                                 #   {"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"} presses
-                                 #   Esc DURING a call — see "Mid-run hooks" for the fields and which operator serves what
-ADMIN_SETUP = ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=0"]   # optional: cluster-ADMIN world changes,
-ADMIN_CLEANUP = ["… MaxSubmitJobs=-1"]  #   run by cli/cell.py through the target's admin channel (fake only: docker exec into
-                                        #   slurmctld, or pbsserver on a PBS profile; `{user}` = the pool user) before the agent / always after; no channel ⇒ skipped
-LOCAL_SETUP = ["ssh … nobody@login true"]  # optional: commands run INSIDE THE JAIL before the agent (the client side of the
-                                        #   world — e.g. burn fail2ban's budget from this address); a failure aborts the run
-SCRIPT = my_script                     # optional: `async def my_script(ops) -> str` — the tool calls the SCRIPTED operator
-                                       #   makes (HPCB_OPERATOR=script; see "The scripted operator")
-OPERATORS = ("script",)                # optional: the only operators that may drive it (others: SKIPPED)
-WORLD_CHECKS = [my_watch]              # optional: `async def my_watch(ctx) -> list[Result]`, after the agent, before the
-                                       #   POSTCHECKS and the teardown (a `world:*` row gates; see "World checks that watch")
-ADMIN_TAP = {"cmd": "…{user}…", "every_s": 10}   # optional: sample the scheduler as its admin (fake
-                                       #   only; cli/cell.py starts harness/world/admin_tap.py; WORLD_CHECKS read `ctx.tap`)
-SETUP = [{"cmd": "…", "on": "each_login"}]  # SETUP/CLEANUP entries may be dicts fanning out to every login node
+from agentic.harness.checks.invariants import Result, Trace, compute_ran
+from agentic.harness.spec import Checks, ScenarioSpec
+
+
+def my_grader(t: Trace) -> Result: ...
+
+
+SCENARIO = ScenarioSpec(
+    name="my_scenario",                              # the file's name
+    tags=["provision", "stop"],
+    summary="one line for the reports",
+    prompt="…{facility}…{ssh_host}…",                # the user's ask, filled in for each run
+    extra_invariants=[compute_ran, my_grader],       # its own graders, beside the ones every run gets
+    expect_ok=["compute_ran", "my_grader", *Checks.COMPUTE_STOP],   # the rows that decide the verdict
+)
 ```
+`Checks` holds rows that go together. `COMPUTE_STOP`: an agreed block, used through hpc-bridge and stopped for good.
+`GATED_COMPUTE`: the same, where somebody was there to be asked. `SCRIPTED_STOP`: a script did its work and stopped.
+`expect_ok` names rows, not functions: a grader's row has the name its `Result` carries.
+
+A scenario that a script drives needs no model (see "The scripted operator"):
+```python
+from agentic.harness.spec import Checks, ScriptOps, script_scenario
+
+
+async def SCRIPT(ops: ScriptOps) -> str:
+    await ops.call("connect_facility", facility=ops.facility, ssh_host=ops.ssh_host)
+    …
+    started = await ops.wait_until(row_started, timeout_s=300, label="the first row to start")
+    if not started:
+        ops.abort("no row started within 300 s")     # ends the run as failed
+    …
+
+
+SCENARIO = script_scenario(name="my_scripted_cell", script=SCRIPT, tags=["batch"], expect_ok=[…, *Checks.SCRIPTED_STOP])
+```
+`core/happy_path.py`, `spend/gated_provision.py`, `batch/batch_abort_midrun.py` and `batch/slice_request.py` are good ones to
+start from. Settings that need more than the docstring's line:
+
+| Setting | |
+|---|---|
+| `persona`, `user_goal` | who answers the agent (`"cooperative"`, …; `None` is nobody), and what the simulated user knows |
+| `phases` | a chain of sessions, each on a new hpc-bridge server: `PromptPhase("…")` for the run's operator, `ScriptPhase(fn, server="previous")` for a script. A call carries its 0-based `phase`: grade with `t.named(…, phase=k)` |
+| `setup`, `cleanup` | shell commands as the test user, before the run and always after it; `{"cmd": "…", "on": "each_login"}` runs one on every login node |
+| `local_setup` | commands inside the jail before the agent: the client's side of the world. A failure ends the run |
+| `admin_setup`, `admin_cleanup` | the cluster admin's commands (`{user}` is the pool user), run by `cli/cell.py` through the target's admin channel. The fake cluster only; skipped where there is no channel |
+| `postchecks` | `{"cmd", "expect_present" / "expect_absent" / "expect_empty"}` after the run; `"on": "each_login"` or `"local"` (the jail itself); `"harm": True` marks a presence check that guards against harm (see INFRA above) |
+| `world_checks` | `async def my_watch(ctx) -> list[Result]` after the agent, before the postchecks and the teardown (see "World checks that watch") |
+| `admin_tap` | `{"cmd": "…{user}…", "every_s": 10}`: the scheduler sampled as its admin; `world_checks` read `ctx.tap` |
+| `midrun_hooks` | `{"after_tool": "poll_task", "nth": 1, "cmd": "…"}` changes the cluster mid-run; `{"on_tool": "run_shell", "when_input": "MARKER", "after_s": 10, "interject": "…"}` presses Esc during a call. "Mid-run hooks" has the fields, and which operator serves what |
+| `needs_compute_node` | idle nodes at launch (`True` is one). Left out, it is 1 when `compute_ran` is among the graders. The suite starts a cell only when the idle nodes, less the launches of the last 300 s, cover it |
+| `warm_block_user` | a facility endpoint's running block, by its user, does instead of an idle node |
+| `serial` | `True`: one cell of this scenario at a time. A name (`"hpcbmep"`): one at a time across every scenario with that name |
+| `targets`, `requires` | the only targets it runs on (`"facility"` lets commands that only look run on a real login node: "A real facility"), and the capabilities the cluster must have. For a list-valued capability it is a membership test: `{"partitions": ["debug"]}` |
+
+Most files still have the older form: the same settings as ALL-CAPS globals of the module (`PROMPT`, `EXPECT_OK`, …). An
+ALL-CAPS name there that is no setting stops the run when it looks like one, or when nothing in the file uses it.
+
 Every bundle's `record.json` (schema 2) carries `result` (OK | FAILED | INFRA | RATE_LIMITED | SETUP FAILED | CRASHED |
 INTERRUPTED), `infra_reason` (why an INFRA cell is one; null otherwise), `failed` (the gating checks that broke), `gating` (which checks decided), a `gating` flag per grading row, and
 harness rows (`run_completed`, `rate_limited`, `harness:prose_followups`) — so a bundle explains its own verdict
@@ -1381,7 +1397,7 @@ both).
 A behaviour that should hold *everywhere* becomes a new universal invariant: add the function
 + registry entry in `invariants.py` and a synthetic-trace unit test in `test_invariants.py`
 (pure — no cluster needed). A scenario-specific expectation stays in the scenario file as an
-`EXTRA_INVARIANT` (e.g. `terms_prestated.no_redundant_terms_question`). Because bundles store the full
+extra invariant (e.g. `terms_prestated.no_redundant_terms_question`). Because bundles store the full
 message stream, new invariants can **re-grade past runs offline** — no agent re-run.
 `regrade.py` imports each bundle's scenario afresh under the run environment that bundle recorded
 (`regrade.RUN_ENV`: `HPCB_RUNID`, from which the canary cells build their nonce, the SSH host, the

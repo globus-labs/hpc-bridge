@@ -20,6 +20,7 @@ dependencies may be missing there):
         r = await ops.call("connect_facility", facility=ops.facility, ssh_host=ops.ssh_host)
         ops.say("what the script saw")                    # the trace's texts: the script's own words
         rc, out = await ops.world("cmd", host=None)       # the harness' world channel (not in the trace)
+        up = await ops.wait_until(pred, timeout_s=300)    # its first true answer, or the last one when the time is up
         ops.abort("why")                                  # a premise unmet: the run ends errored (run_completed fails)
 
 `ops.call` never raises for a tool's failure: an error result, a refused call or a closed channel comes back as
@@ -60,6 +61,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, NoReturn
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall, Trace, result_json
 from agentic.harness.operators.cli_runner import (
     CliFinal,
@@ -74,7 +76,7 @@ from agentic.harness.operators.cli_runner import (
     label_servers,
 )
 from agentic.harness.operators.result import RunResult
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptPhase, as_phase
 from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
     HookRunner,
@@ -133,8 +135,8 @@ def script_refusal(scen: ScenarioSpec) -> str | None:
     """Why the script operator cannot drive `scen` (run.py: RESULT: SETUP FAILED), or None when it can."""
     if scen.script is not None:
         return None
-    if scen.phases and all(isinstance(p, dict) and callable(p.get("script")) for p in scen.phases):
-        return None   # a chain of scripted sessions (chain.py `phase_spec`): every phase brings its own
+    if scen.phases and all(isinstance(as_phase(p), ScriptPhase) for p in scen.phases):
+        return None   # a chain of scripted sessions: every phase brings its own
     return (f"scenario {scen.name!r} defines no SCRIPT — the script operator (HPCB_OPERATOR=script) drives only a scenario "
             "that scripts its own tool calls (`async def SCRIPT(ops)`); run it under an agent operator")
 
@@ -223,8 +225,9 @@ class HostedSession:
             raise
 
 
-class ScriptOps:
-    """What a SCRIPT drives hpc-bridge with. `facility` / `ssh_host`: this run's (run.py: `{facility}`, `{ssh_host}`).
+class ScriptOps(spec.ScriptOps):
+    """What a SCRIPT drives hpc-bridge with; `spec.ScriptOps` is what a scenario knows of it.
+    `facility` / `ssh_host`: this run's (run.py: `{facility}`, `{ssh_host}`).
     `label`: the server this handle talks to ("A"; `open_server` makes "B"…), whose steps share one record. `env`:
     this server's changes to the run's server env (`open_server(…, env=…)`), kept across its restarts. `confirm`: the
     out-of-band user's command and env (run_scenario's `confirm_cmd`), or None."""

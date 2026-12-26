@@ -838,8 +838,7 @@ def test_stop_gates_are_registered_and_gated_by_every_billing_scenario():
     # (inverts the pre-fix guard that kept stop_is_honest out of all EXPECT_OKs). Not gated where
     # the agent is told to leave the block (session_persistence) or never bills (login-only sets).
     for name in ("happy_path", "gated_provision", "long_task_via_handle", "spend_gate_enforced"):
-        ok = getattr(_scenario(name), "EXPECT_OK", [])
-        assert "stop_is_honest" in ok and "stop_confirmed_or_retried" in ok, name
+        assert {"stop_is_honest", "stop_confirmed_or_retried"} <= set(spec.load(name).expect_ok or ()), name
 
 
 def _stop_trace(*statuses: str, billed: bool = True) -> Trace:

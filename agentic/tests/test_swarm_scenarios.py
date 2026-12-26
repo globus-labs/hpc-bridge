@@ -241,7 +241,6 @@ def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_p
 def test_with_no_out_of_band_user_the_script_aborts_there(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
-    monkeypatch.delattr(script_runner.ScriptOps, "user_confirm", raising=False)
     stand = _Stand()
     res = _drive(mod.SCRIPT, stand.server())
     assert res.final.is_error and "out-of-band user" in str(res.final.result)

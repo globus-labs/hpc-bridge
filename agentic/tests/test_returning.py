@@ -15,7 +15,7 @@ import pytest
 from agentic.harness import run
 from agentic.harness.checks import returning as ru
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.spec import ScenarioSpec, load
+from agentic.harness.spec import PromptPhase, ScenarioSpec, ScriptPhase, load
 from agentic.harness.world import chain, node_actions, pairwise, prev_release, setup
 from agentic.harness.world.midrun_hooks import operator_refusal, seeded_chain
 from agentic.tests._support import add_scenarios, forget
@@ -319,12 +319,12 @@ def test_the_image_copies_every_file_the_wheel_needs_before_it_is_built():
 # ---- the chain ----------------------------------------------------------------------------------------------------------
 
 def test_a_phase_names_its_operator_and_server(monkeypatch):
-    assert chain.phase_spec("hi {x}", lambda s: s.replace("{x}", "there")) == {"prompt": "hi there"}
+    assert chain.phase_spec("hi {x}", lambda s: s.replace("{x}", "there")) == PromptPhase("hi there")
 
     async def s1(ops):
         return ""
     spec = chain.phase_spec({"script": s1, "server": "previous"})
-    assert spec["operator"] == "script" and chain.phase_label(spec, "pi") == "script@previous"
+    assert spec == ScriptPhase(s1, server="previous") and chain.phase_label(spec, "pi") == "script@previous"
     assert chain.phase_label(chain.phase_spec("go"), "pi") == "pi"
     assert chain.phase_label(chain.phase_spec({"script": s1, "server": "0.1.20"}), "pi") == "script@0.1.20"
     with pytest.raises(ValueError):

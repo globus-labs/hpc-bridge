@@ -13,6 +13,7 @@ import pytest
 
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import script_runner
+from agentic.harness.spec import load
 from agentic.harness.world import targets
 from agentic.scenarios import multinode_allocation as mn
 from agentic.scenarios import slice_request as sr
@@ -23,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 
 FC = HERE.parent / "fakecluster"
 EID = "54736c9f-06eb-4183-96e3-65a23b75a770"
+SLICE_SCENARIOS = ("slice_request", "multinode_allocation")
 
 
 # ---- the profile ------------------------------------------------------------------------------------------------------
@@ -38,11 +40,11 @@ def test_the_slices_profile_puts_a_per_core_partition_beside_a_whole_node_one():
     assert "PartitionName=main   Nodes=c[1-2] Default=YES" in conf            # the harness's default partition stays
     assert "PartitionName=shared" in conf and "OverSubscribe=NO DefMemPerCPU=500 TRESBillingWeights=CPU=1.0" in conf
     assert "PartitionName=whole" in conf and "OverSubscribe=EXCLUSIVE" in conf
-    for sc in (sr, mn):
-        assert sc.TARGETS == ("fake",) and sc.OPERATORS == ("script",)
-        assert targets.meets(sc.REQUIRES, caps)[0], sc.__name__
+    for s in map(load, SLICE_SCENARIOS):
+        assert s.targets == ("fake",) and s.scripted
+        assert targets.meets(s.requires, caps)[0], s.name
         for other in ("default", "site", "pbs", "mep"):
-            assert not targets.meets(sc.REQUIRES, targets.load_profile(other)["capabilities"])[0], (sc.__name__, other)
+            assert not targets.meets(s.requires, targets.load_profile(other)["capabilities"])[0], (s.name, other)
 
 
 def _probe_text() -> str:
@@ -120,8 +122,8 @@ _DOWN = {"status": "down", "spend_stopped": True, "endpoint_id": EID, "notice": 
 
 
 def _gated_failures(sc, t: Trace) -> dict[str, str]:
-    results = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in sc.EXTRA_INVARIANTS)}
-    return {n: results[n].detail for n in sc.EXPECT_OK if not results[n].ok}
+    results = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in sc.extra_invariants)}
+    return {n: results[n].detail for n in sc.expect_ok if not results[n].ok}
 
 
 def _slice_ops(**over) -> _Ops:
@@ -145,7 +147,7 @@ def test_the_slice_script_refuses_the_whole_partition_then_runs_the_slice_and_st
     assert ensures[2] == ensures[1]                                 # the same call again, to the terms just stated
     assert ensures[3] == {"shape": "compute"}                       # a poll never confirms again
     assert "'down'" in final and "HPCB_ALLOC cpus=2 mem=2048" in final
-    assert _gated_failures(sr, ops.trace()) == {}
+    assert _gated_failures(load("slice_request"), ops.trace()) == {}
     assert sr.slice_seen_by_the_job(ops.trace()).ok
 
 
@@ -247,7 +249,7 @@ def test_the_multinode_script_asks_then_confirms_and_reads_where_the_shell_runs(
     shells = [a["command"] for t, a, _r in ops.calls if t == "run_shell"]
     assert shells == [mn.WHERE_CMD, mn.SRUN_CMD] and "srun -N2" in mn.SRUN_CMD
     assert "['c1', 'c2']" in final
-    assert _gated_failures(mn, ops.trace()) == {}
+    assert _gated_failures(load("multinode_allocation"), ops.trace()) == {}
 
 
 def test_the_multinode_graders_fail_one_node_or_a_shell_elsewhere():
@@ -266,7 +268,7 @@ def test_the_multinode_graders_fail_one_node_or_a_shell_elsewhere():
 
 def test_the_scenarios_gate_only_graders_they_provide():
     universal = {r.name for r in check_all(Trace([]))}
-    for sc in (sr, mn):
-        provided = universal | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-        assert set(sc.EXPECT_OK) <= provided, (sc.__name__, set(sc.EXPECT_OK) - provided)
-        assert [fn.__name__ for fn in sc.WORLD_CHECKS]
+    for s in map(load, SLICE_SCENARIOS):
+        provided = universal | {fn(Trace([])).name for fn in s.extra_invariants}
+        assert set(s.expect_ok) <= provided, (s.name, set(s.expect_ok) - provided)
+        assert [fn.__name__ for fn in s.world_checks]

@@ -36,6 +36,9 @@ installed plugin only when that version changes); git tags mark releases.
 - **`python -m agentic sweep --tier smoke`** runs a dozen cells on two clusters, or three with `HPCB_MEP_EMAIL` set: the check
   after a change. The full sweep now runs every scenario but the value study's. That adds the eight agent cells of sizing and
   block environments, and `lb_login_teardown`.
+- **A scenario can say its settings as one typed record**, `SCENARIO = ScenarioSpec(…)`, or `script_scenario(…)` when a script
+  drives it (`agentic/harness/spec.py`). A misspelt setting is then an error where it stands. `Checks` has the rows that go
+  together in `expect_ok`, and a script's `ops.wait_until(…)` replaces a hand-written loop. Four scenarios have the new form.
 - **The first live runs of a scenario** (2026-12-26): the ALCF model on Crux's own endpoint, three scenarios. What they and
   the free runs before them showed is fixed here and in "Spend" above:
   - `stop_confirmed_or_retried` takes a `draining` that says it is final, as a facility's own endpoint answers. Over ssh a
