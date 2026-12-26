@@ -469,14 +469,13 @@ _JOB = "create table job (id text, native_id text, source text, partition text, 
 _OTHER = "create table campaign (created_at real); create table envelope (created_at real)"
 _APPROVED = 'print(json.dumps({"event": "approved", "booking": "b1", "amount": 0.2}), file=open(folder / "spend-guard.jsonl", "a"))\n'
 _RELEASED = 'print(json.dumps({"event": "released", "booking": "b1"}), file=open(folder / "spend-guard.jsonl", "a"))\n'
-
-
+_RAISED = 'print(json.dumps({"event": "raised", "booking": "b1", "amount": 0.3}), file=open(folder / "spend-guard.jsonl", "a"))\n'
 _NO_JOBS = (f"import sqlite3\ncon = sqlite3.connect(folder / 'state' / 'ledger.sqlite3')\n"
             f"con.executescript({_JOB + ';' + _OTHER!r})\n")
 
 
 def _job(native: str | None) -> str:
-    return (f"{_NO_JOBS}"
+    return (_NO_JOBS +
             f"con.execute('insert into job values (?, ?, ?, ?, ?)', ('job-0123456789ab', {native!r}, 'pool_block', 'debug', 1.0))\n"
             "con.commit()\n")
 
@@ -507,6 +506,7 @@ def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_no
     ("personal", "(folder / 'spend-guard.jsonl').write_text('{half a li')\n", None),
     ("personal", "(folder / 'state' / 'ledger.sqlite3').write_text('no database, whatever its name says')\n", None),
     ("facility", _APPROVED, None),                                       # its job's number is not known outside
+    ("facility", _APPROVED + _RELEASED + _RAISED, None),                 # said not to have started, then to cost more
     ("facility", _APPROVED + _job("4242.made-up"), None)])
 def test_what_the_run_cost_is_written_or_its_whole_cap_stays(desk, route, does, spend):
     (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))

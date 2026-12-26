@@ -130,7 +130,7 @@ def approvals(run: FacilityRun) -> set[str]:
     open_: set[str] = set()
     for line in run.guard_log.read_text(encoding="utf-8").splitlines():
         entry = json.loads(line)
-        if entry["event"] == "approved":
+        if entry["event"] in ("approved", "raised"):
             open_.add(entry["booking"])
         elif entry["event"] == "released":
             open_.discard(entry["booking"])
