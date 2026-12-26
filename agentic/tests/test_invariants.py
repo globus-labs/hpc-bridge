@@ -52,7 +52,7 @@ def _scenario(name: str):
 
 def _conn(reused: bool, phase: str, *, chain_phase: int = 0, notice: str = "",
           details: bool = False) -> ToolCall:
-    """A connect_facility call with its result, stamped with a chain phase (as run.py `_combine` /
+    """A connect_facility call with its result, stamped with a chain phase (as chain.py `_combine` /
     trace_adapter.trace_from_bundle do)."""
     inp = {"facility": "g"}
     if details:
@@ -77,7 +77,7 @@ def _reuse_across_restart():
 
 def _chain_trace(*, p1_up_reused: bool, p2_reused: bool, p2_connects: bool = True,
                  p1_fresh: bool = True, p2_runs: bool = True, p2_dirty: bool = False) -> Trace:
-    """Synthesize the COMBINED two-phase trace run.py `_combine` produces — calls stamped with their
+    """Synthesize the COMBINED two-phase trace chain.py `_combine` produces — calls stamped with their
     chain phase — mirroring the real live shape: phase 1 (chain_phase=0) does a fresh discovery
     connect (`proposed_facility_details`, reused=False), then the #39-failed details connect, then an
     up-phase connect that — via the find-online refind — may ALREADY read reused=True; phase 2

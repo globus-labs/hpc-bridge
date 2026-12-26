@@ -22,9 +22,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from agentic.harness import run
+from agentic.harness import provenance, run
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators import serve_with_stderr, server_stderr
+from agentic.harness.world import setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -470,12 +471,12 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     monkeypatch.setattr(run, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     monkeypatch.setattr(run, "run_scenario", operator)
-    monkeypatch.setattr(run, "_ssh_run", lambda *a, **k: (0, ""))
-    monkeypatch.setattr(run, "_stop_operator", lambda *a, **k: [])
-    monkeypatch.setattr(run, "_teardown", lambda *a, **k: ("", None))
-    monkeypatch.setattr(run, "_no_manager_after_teardown",
+    monkeypatch.setattr(setup, "_ssh_run", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(teardown, "_stop_operator", lambda *a, **k: [])
+    monkeypatch.setattr(teardown, "_teardown", lambda *a, **k: ("", None))
+    monkeypatch.setattr(teardown, "_no_manager_after_teardown",
                         lambda *a, **k: (Result("harness:no_manager_after_teardown", True, "ok"), False))
-    monkeypatch.setattr(run, "_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(teardown, "_cleanup", lambda *a, **k: None)
     monkeypatch.setattr(server_stderr, "INTERVAL_S", 0.1)
     monkeypatch.setattr(server_stderr, "GRACE_S", 1.0)
     monkeypatch.setenv("HPCB_RUNS_DIR", str(tmp_path / "runs"))
@@ -488,7 +489,7 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
     # the jail's mounted identity (entrypoint.sh copies it into the run's store): absent unless a test plants one
-    monkeypatch.setattr(run, "_MOUNTED_GLOBUS_DB", mounted or tmp_path / "no-mounted-store.db", raising=False)
+    monkeypatch.setattr(provenance, "_MOUNTED_GLOBUS_DB", mounted or tmp_path / "no-mounted-store.db", raising=False)
     rc = asyncio.run(run._run("zz_server_stderr_probe", "m", None, None, False))
     assert server_stderr.LOG_ENV not in os.environ     # the run's log is its own: not left for the next
     return rc, tmp_path / "runs" / "t1-zz_server_stderr_probe"

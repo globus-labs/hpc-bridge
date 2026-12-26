@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from agentic.harness import run
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs
 from agentic.harness.operators import cli_runner, script_runner
 from agentic.harness.world import midrun_hooks as hooks
+from agentic.harness.world import postchecks, setup
 from agentic.tests._support import BATCH_EID as EID
 from agentic.tests._support import BID, _c, _connect_answers, _drive, _Server, _status
 
@@ -123,16 +123,16 @@ def test_run_hook_polls_until_the_world_matches_then_acts(monkeypatch):
             return 0, next(counts) + "\n"
         return 0, "reaped 42\n"
 
-    monkeypatch.setattr(run, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(setup, "_ssh_run", fake_ssh)
     hook = {"name": "reap", "after_tool": "run_batch", "poll": "ls {result:results_dir} | wc -l", "until": r"^\s*[5-9]",
             "every_s": 0.5, "cmd": "scancel by {eid}", "expect_any_host": "reaped", "endpoint_ids": ["e1"],
             "result": {"results_dir": "/r"}}
-    out = asyncio.run(run._run_hook(hook))
+    out = asyncio.run(postchecks._run_hook(hook))
     assert out["rc"] == 0 and calls == ["ls /r | wc -l"] * 3 + ["scancel by e1"]
     # never matching within its timeout: the cmd does not run, the hook fails
     calls.clear()
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (calls.append(cmd), (0, "1\n"))[1])
-    out = asyncio.run(run._run_hook({**hook, "poll_timeout_s": 1.0}))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (calls.append(cmd), (0, "1\n"))[1])
+    out = asyncio.run(postchecks._run_hook({**hook, "poll_timeout_s": 1.0}))
     assert out["rc"] == 1 and "never matched" in out["out"] and all(c.startswith("ls") for c in calls)
 
 

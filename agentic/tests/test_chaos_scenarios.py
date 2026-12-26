@@ -5,8 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
+from agentic.harness.world import postchecks, setup
 from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
@@ -94,11 +94,11 @@ def test_midrun_hook_fans_out_to_every_login_node(monkeypatch):
     import json
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"login_hosts": ["l1", "l2"]}))
     seen = []
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, f"ok@{host}"))[1])
-    res = asyncio.run(run._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP x"}))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, f"ok@{host}"))[1])
+    res = asyncio.run(postchecks._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP x"}))
     assert seen == ["l1", "l2"] and res["hosts"] == ["l1", "l2"] and res["out"] == "[l1] ok@l1 | [l2] ok@l2"
     seen.clear()
-    res = asyncio.run(run._run_hook({"name": "h", "after_tool": "run_shell", "cmd": "x"}))
+    res = asyncio.run(postchecks._run_hook({"name": "h", "after_tool": "run_shell", "cmd": "x"}))
     assert seen == [None] and res["hosts"] == []
 
 
@@ -106,11 +106,11 @@ def test_midrun_hook_fan_out_survives_the_agent_env_scrub(monkeypatch):
     """Hooks fire while HPCB_* is scrubbed from the environment: the login hosts must come from the value captured at
     import, not a live read (which saw nothing and ran the freeze on one node only — sweep rerun, 2026-09-06)."""
     import asyncio
-    monkeypatch.setattr(run, "_LOGIN_HOSTS", ["l1", "l2"])
+    monkeypatch.setattr(setup, "_LOGIN_HOSTS", ["l1", "l2"])
     monkeypatch.delenv("HPCB_TARGET_CAPS", raising=False)
     seen = []
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, "ok"))[1])
-    res = asyncio.run(run._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "x"}))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(host), (0, "ok"))[1])
+    res = asyncio.run(postchecks._run_hook({"name": "h", "after_tool": "run_shell", "on": "each_login", "cmd": "x"}))
     assert seen == ["l1", "l2"] and res["hosts"] == ["l1", "l2"]
 
 

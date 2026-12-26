@@ -26,12 +26,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentic.harness import run
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner, script_runner
+from agentic.harness.world import setup, targets
 from agentic.harness.world import signin_standin as ss
-from agentic.harness.world import targets
 from agentic.tests._support import (
     COORD,
     HARNESS,
@@ -212,14 +211,14 @@ def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(
 
 def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm():
     stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
-    assert run._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
+    assert setup._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
                                                        "HPC_BRIDGE_STEWARDS": "0"}
-    cmds = run._signin_cmds(stand)
+    cmds = setup._signin_cmds(stand)
     assert cmds["secret_env"] == ss.signin_env()                       # the key: only the server and the confirm
     assert cmds["server_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "serve"]
     assert cmds["confirm_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "confirm"]
     assert "--offline" not in cmds["server_cmd"] and "integration" in cmds["server_cmd"]
-    assert run._signin_cmds(SimpleNamespace()) == {}
+    assert setup._signin_cmds(SimpleNamespace()) == {}
 
 
 # ---- what the script operator gained ----------------------------------------------------------------------------------
@@ -517,7 +516,7 @@ def test_reach_off_passes_on_a_good_run_and_fails_each_way():
 # ---- the new cells driven ---------------------------------------------------------------------------------------------
 
 def _world(w, log: list[str] | None = None):
-    """run.py's world channel on tests/swarm_world.py's facility: the command under bash with the fake PBS first on
+    """setup.py's world channel on tests/swarm_world.py's facility: the command under bash with the fake PBS first on
     PATH and the facility's HOME (the user's own terminal)."""
     def run(cmd, *, timeout=60, host=None):
         if log is not None:
@@ -736,9 +735,9 @@ def test_the_sign_in_key_reaches_the_server_and_the_confirm_but_never_the_record
     _ready(monkeypatch, tmp_path)
     stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
     key = ss.signin_env()[ss.KEY_ENV]
-    cmds = run._signin_cmds(stand)
+    cmds = setup._signin_cmds(stand)
     assert cmds["secret_env"] == {ss.KEY_ENV: key}
-    recorded = run._scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
+    recorded = setup._scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
     assert key not in json.dumps(recorded) and recorded.get("HPC_BRIDGE_REACH") == "1"
     got: list[str | None] = []
     base = _Server({"status": lambda a: {"kind": "list"}})

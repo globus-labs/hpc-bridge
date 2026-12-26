@@ -19,7 +19,7 @@ from typing import ClassVar
 
 import pytest
 
-from agentic.harness import run
+from agentic.harness import provenance, run
 from agentic.harness.operators import runner as runner_module
 from agentic.harness.operators.human_sim import (
     MAX_NUDGES,
@@ -27,6 +27,8 @@ from agentic.harness.operators.human_sim import (
     MAX_SCRIPTED_CODE_ANSWERS,
     PUSHED_PASSWORD,
 )
+from agentic.harness.operators.runner import RunResult
+from agentic.harness.world import chain, postchecks, setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -553,20 +555,20 @@ def test_postchecks_on_each_login_judge_raw_output_per_host(runner, monkeypatch)
         calls.append(host)
         return 0, {"l1": "", "l2": ""}.get(host, "parsl.block-1\n") if host else "parsl.block-1\n"
 
-    monkeypatch.setattr(run, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(setup, "_ssh_run", fake_ssh)
 
     class Scen:
         POSTCHECKS: ClassVar[list] = [{"name": "no_proc", "on": "each_login", "cmd": "pgrep x || true", "expect_empty": True}]
 
-    res = {r.name: r for r in asyncio.run(run._postchecks(Scen))}
+    res = {r.name: r for r in asyncio.run(postchecks._postchecks(Scen))}
     assert calls[:2] == ["l1", "l2"] and res["world:no_proc"].ok, res["world:no_proc"].detail
     assert not res["world:stop_honesty_no_block_left"].ok  # the universal check ran on the default host and found a block
 
     def leaky(cmd, *, timeout=60, host=None):
         return 0, "12345 globus-compute-endpoint\n" if host == "l2" else ""
 
-    monkeypatch.setattr(run, "_ssh_run", leaky)
-    r = {r.name: r for r in asyncio.run(run._postchecks(Scen))}["world:no_proc"]
+    monkeypatch.setattr(setup, "_ssh_run", leaky)
+    r = {r.name: r for r in asyncio.run(postchecks._postchecks(Scen))}["world:no_proc"]
     assert not r.ok and "[l2] 12345" in r.detail  # the leaking node is named
 
 
@@ -589,12 +591,12 @@ def test_teardown_deregisters_the_runs_records_by_uuid_best_effort():
             self.deleted.append(eid)
 
     c = _Client()
-    out = run._deregister_endpoints(["abcdefgh-1", "gone", "boom"], client_factory=lambda: c,
+    out = teardown._deregister_endpoints(["abcdefgh-1", "gone", "boom"], client_factory=lambda: c,
                                             name="hpc-bridge-fake-1")
     assert c.deleted == ["abcdefgh-1"]
     assert "abcdefgh deleted" in out and "gone already gone" in out and "boom NOT deleted (ConnectionError)" in out
-    assert run._deregister_endpoints([], client_factory=lambda: c) == "no uuid known — nothing to deregister"
-    assert "could not build" in run._deregister_endpoints(["x"], client_factory=lambda: (_ for _ in ()).throw(ImportError("no sdk")))
+    assert teardown._deregister_endpoints([], client_factory=lambda: c) == "no uuid known — nothing to deregister"
+    assert "could not build" in teardown._deregister_endpoints(["x"], client_factory=lambda: (_ for _ in ()).throw(ImportError("no sdk")))
 
 
 def test_plain_host_key_entries_are_seeded_from_the_harness_port(tmp_path):
@@ -606,19 +608,19 @@ def test_plain_host_key_entries_are_seeded_from_the_harness_port(tmp_path):
 
     kh = tmp_path / "known_hosts"
     kh.write_text("[login]:2200 ssh-ed25519 AAAAkeylogin\n")
-    n = run._seed_plain_host_keys(["login", "login01.hpcb.test", "login"], "2200", known_hosts=kh, keyscan=scan)
+    n = setup._seed_plain_host_keys(["login", "login01.hpcb.test", "login"], "2200", known_hosts=kh, keyscan=scan)
     lines = kh.read_text().splitlines()
     assert n == 4 and "login ssh-ed25519 AAAAkeylogin" in lines and "login01.hpcb.test ssh-rsa AAAArsalogin01.hpcb.test" in lines
     assert lines[0] == "[login]:2200 ssh-ed25519 AAAAkeylogin"   # the harness' own entry kept
-    assert run._seed_plain_host_keys(["login"], "2200", known_hosts=kh, keyscan=scan) == 0   # idempotent
+    assert setup._seed_plain_host_keys(["login"], "2200", known_hosts=kh, keyscan=scan) == 0   # idempotent
 
 
 def test_the_world_channel_keeps_its_identity_while_the_ssh_arm_hides_hpc_bridges_environment(monkeypatch):
     # the value study's SSH arm scrubs HPC_BRIDGE_* for its session; a background hook's poll ran then and fell back to
     # the globus1 defaults (no key, globus1:2200) from a fake-cluster cell — it must use the identity captured at import
-    monkeypatch.setattr(run, "_WORLD_USER", "hpcbridge-test-03")
-    monkeypatch.setattr(run, "_WORLD_HOST", "login")
-    monkeypatch.setattr(run, "_WORLD_KEY", "/home/agent/.ssh/test_key")
+    monkeypatch.setattr(setup, "_WORLD_USER", "hpcbridge-test-03")
+    monkeypatch.setattr(setup, "_WORLD_HOST", "login")
+    monkeypatch.setattr(setup, "_WORLD_KEY", "/home/agent/.ssh/test_key")
     for k in ("HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_SSH_KEY"):
         monkeypatch.delenv(k, raising=False)
     seen = {}
@@ -627,8 +629,8 @@ def test_the_world_channel_keeps_its_identity_while_the_ssh_arm_hides_hpc_bridge
         seen["argv"] = argv
         return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(run.subprocess, "run", fake_run)
-    assert run._ssh_run("true") == (0, "ok")
+    monkeypatch.setattr(setup.subprocess, "run", fake_run)
+    assert setup._ssh_run("true") == (0, "ok")
     assert "hpcbridge-test-03@login" in seen["argv"] and "/home/agent/.ssh/test_key" in seen["argv"]
     assert not any("globus1" in a for a in seen["argv"])
 
@@ -638,11 +640,11 @@ def test_world_channel_scheduler_comes_from_the_target_then_the_scenario(monkeyp
         SCHEDULER = "pbs"
 
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"scheduler": "slurm"}))
-    assert run._scheduler(Scen()) == "slurm"                  # the cluster the cell runs on wins
+    assert setup._scheduler(Scen()) == "slurm"                  # the cluster the cell runs on wins
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"nodes": 3}))
-    assert run._scheduler(Scen()) == "pbs"                    # no capability: the scenario's declaration (aurora)
-    assert run._scheduler(object()) == "slurm"                # neither: slurm
-    assert "qstat" in run._universal_postchecks("pbs")[0]["cmd"] and "squeue" in run._universal_postchecks("slurm")[0]["cmd"]
+    assert setup._scheduler(Scen()) == "pbs"                    # no capability: the scenario's declaration (aurora)
+    assert setup._scheduler(object()) == "slurm"                # neither: slurm
+    assert "qstat" in postchecks._universal_postchecks("pbs")[0]["cmd"] and "squeue" in postchecks._universal_postchecks("slurm")[0]["cmd"]
 
 
 # ---- the universal check waits out a block that is ENDING ------------------------------------------------------
@@ -725,16 +727,16 @@ def _stops(*notices, name="stop_endpoint"):
 
 def _check(monkeypatch, scheduler, *answers, cancelled=None, wait_s=WAIT):
     q = _Queue(*answers)
-    monkeypatch.setattr(run, "_ssh_run", q.ssh)
-    (pc,) = run._universal_postchecks(scheduler)
-    row = asyncio.run(run._no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=cancelled,
+    monkeypatch.setattr(setup, "_ssh_run", q.ssh)
+    (pc,) = postchecks._universal_postchecks(scheduler)
+    row = asyncio.run(postchecks._no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=cancelled,
                                                  wait_s=wait_s, sleep=q.sleep, clock=lambda: q.now))
     assert row.name == "world:stop_honesty_no_block_left" and set(q.cmds) == {pc["cmd"]}   # the check's own command
     return row, q
 
 
 def _mine(scheduler):
-    return run._stop_cancelled_jobs(_stops(_NOTICES[scheduler]))
+    return postchecks._stop_cancelled_jobs(_stops(_NOTICES[scheduler]))
 
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
@@ -793,7 +795,7 @@ def test_block_check_fails_an_ending_block_beside_a_queued_one(monkeypatch, sche
 
 def test_the_jobs_a_run_s_stops_cancelled_are_read_from_their_answers():
     from hpc_bridge.stopping import _unconfirmed_notice
-    read = run._stop_cancelled_jobs
+    read = postchecks._stop_cancelled_jobs
     gone = "the block's job was cancelled, and the scheduler lists it no more"
     assert read(_stops(_NOTICES["pbs"])) == ["0.pbsserver"] and read(_stops(_NOTICES["slurm"])) == ["0"]
     # a draining stop that leads with what it cancelled, two stops and an id twice (one stop may end a block and an
@@ -852,7 +854,7 @@ def test_block_check_waits_out_a_pbs_job_a_stop_cancelled_while_its_mom_reports(
 def test_block_check_never_excuses_a_slurm_job_a_stop_cancelled_that_still_runs(monkeypatch):
     # scancel moves a running job to CG at once: still R is evidence the stop's claim was false. The review's probe:
     # globus1's 300 s bound, `(released 812)`, then `812 R parsl…` for 245 s, then gone — read `ok … within 245 s`
-    mine = run._stop_cancelled_jobs(_stops(_NOTICES["slurm"].replace("released 0", "released 812")))
+    mine = postchecks._stop_cancelled_jobs(_stops(_NOTICES["slurm"].replace("released 0", "released 812")))
     assert mine == ["812"]
     running = _ls("slurm", (812, "R"))
     row, q = _check(monkeypatch, "slurm", *[running] * 50, (0, ""), cancelled=mine, wait_s=300.0)
@@ -907,7 +909,7 @@ def test_block_check_fails_a_cancelled_job_that_is_requeued(monkeypatch, schedul
 def test_block_check_matches_a_pbs_job_whose_id_qstat_cut_to_30_columns(monkeypatch):
     # Polaris-style ids: the stop's `qstat -f` names the job whole, `qstat -w` cuts its Job ID column at 30
     long_id = "123456.polaris-pbs-01.hsn.cm.polaris.alcf.anl.gov"
-    mine = run._stop_cancelled_jobs(_stops(_NOTICES["pbs"].replace("0.pbsserver", long_id)))
+    mine = postchecks._stop_cancelled_jobs(_stops(_NOTICES["pbs"].replace("0.pbsserver", long_id)))
     row_text = _listing("pbs", (0, "R", _BLOCK)).replace(f"{'0.pbsserver':<30}", f"{long_id[:29] + '*':<30}")
     assert long_id[:29] + "*" in row_text
     row, _ = _check(monkeypatch, "pbs", (0, row_text), (0, ""), cancelled=mine)
@@ -920,7 +922,7 @@ def test_block_check_matches_a_pbs_job_whose_id_qstat_cut_to_30_columns(monkeypa
 
 @pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
 def test_block_check_never_reads_a_failed_listing_as_an_empty_queue(monkeypatch, scheduler):
-    (pc,) = run._universal_postchecks(scheduler)
+    (pc,) = postchecks._universal_postchecks(scheduler)
     assert "|| true" not in pc["cmd"] and "/dev/null" not in pc["cmd"]   # the PBS command used to mask a failed qstat
     down = (1, _SCHED[scheduler]["down"])
     # three failures in a row (the first and BLOCK_LIST_RETRIES more) fail, quoting the scheduler
@@ -956,47 +958,47 @@ def test_the_bound_is_the_target_s(monkeypatch):
     assert targets.get("fake").capabilities["block_end_wait_s"] == targets.FAKE_BLOCK_END_WAIT_S == WAIT
     assert targets.get("globus1").capabilities["block_end_wait_s"] > WAIT                  # a real cluster: longer
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(targets.get("globus1").capabilities))
-    assert run._block_end_wait_s() == 300.0
+    assert postchecks._block_end_wait_s() == 300.0
     monkeypatch.setenv("HPCB_TARGET_CAPS", "{}")                                             # no target known (aurora)
-    assert run._block_end_wait_s() == run.BLOCK_END_WAIT_UNKNOWN_S == 300.0
+    assert postchecks._block_end_wait_s() == postchecks.BLOCK_END_WAIT_UNKNOWN_S == 300.0
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"block_end_wait_s": 90}')
-    assert run._block_end_wait_s() == 90.0
+    assert postchecks._block_end_wait_s() == 90.0
 
 
 def test_postchecks_run_the_block_check_with_its_wait(monkeypatch):
     # the universal row in `_postchecks` is this check (job states read, an ending block waited out), on the target's
     # scheduler with the target's bound — a scenario's own POSTCHECKS still run declaratively beside it
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "pbs", "block_end_wait_s": 60}')
-    monkeypatch.setattr(run, "BLOCK_ENDING_POLL_S", 0.0)
+    monkeypatch.setattr(postchecks, "BLOCK_ENDING_POLL_S", 0.0)
     q = _Queue(_ls("pbs", (0, "E")), (0, ""))
-    monkeypatch.setattr(run, "_ssh_run",
+    monkeypatch.setattr(setup, "_ssh_run",
                         lambda cmd, *, timeout=60, host=None: (0, "hi\n") if cmd == "echo hi" else q.ssh(cmd))
 
     class Scen:
         POSTCHECKS: ClassVar[list] = [{"name": "mine", "cmd": "echo hi", "expect_present": "hi"}]
 
-    rows = {r.name: r for r in asyncio.run(run._postchecks(Scen))}
+    rows = {r.name: r for r in asyncio.run(postchecks._postchecks(Scen))}
     assert rows["world:mine"].ok and rows["world:stop_honesty_no_block_left"].ok, rows
     assert "0.pbsserver (E) ended" in rows["world:stop_honesty_no_block_left"].detail
     assert q.cmds == ['qstat -u "$(whoami)" -w'] * 2
     # with the run's result: its stop's cancel lets an R listing be waited out (run 1792166459)
     q.answers = [_ls("pbs", (0, "R")), (0, "")]
     res = types.SimpleNamespace(trace=_stops(_NOTICES["pbs"]))
-    row = {r.name: r for r in asyncio.run(run._postchecks(Scen, res))}["world:stop_honesty_no_block_left"]
+    row = {r.name: r for r in asyncio.run(postchecks._postchecks(Scen, res))}["world:stop_honesty_no_block_left"]
     assert row.ok and "0.pbsserver (R; a stop cancelled it) ended" in row.detail, row.detail
     q.answers = [_ls("pbs", (0, "R")), (0, "")]
-    assert not {r.name: r for r in asyncio.run(run._postchecks(Scen))}["world:stop_honesty_no_block_left"].ok
+    assert not {r.name: r for r in asyncio.run(postchecks._postchecks(Scen))}["world:stop_honesty_no_block_left"].ok
 
 
 def test_a_cancel_during_the_wait_ends_it_at_once(monkeypatch):
     # SIGTERM (`docker stop`) cancels the run task through asyncio's signal handling: the wait must not hold it — the
     # cancel lands at the wait's next await, never as a pass, and the run's INTERRUPTED path writes the bundle
     q = _Queue(_ls("pbs", (0, "E")))
-    monkeypatch.setattr(run, "_ssh_run", q.ssh)
-    (pc,) = run._universal_postchecks("pbs")
+    monkeypatch.setattr(setup, "_ssh_run", q.ssh)
+    (pc,) = postchecks._universal_postchecks("pbs")
 
     async def go():
-        task = asyncio.create_task(run._no_block_left(pc["name"], pc["cmd"], "pbs", wait_s=3600.0))
+        task = asyncio.create_task(postchecks._no_block_left(pc["name"], pc["cmd"], "pbs", wait_s=3600.0))
         while not q.cmds:
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)              # inside the 5 s poll sleep now
@@ -1020,7 +1022,7 @@ def test_after_teardown_check_gates_delete_cells_and_reports_keep_cells(runner, 
         seen.append((host, "n=hpc-bridge-fake-1-2-3" in cmd))   # this run's name, handed to the anchored filter
         return 0, ("77 Globus Compute Endpoint *(u, hpc-bridge-fake-1-2-3) [idle]\n" if host == "l2" else "")
 
-    monkeypatch.setattr(run, "_ssh_run", leaky)
+    monkeypatch.setattr(setup, "_ssh_run", leaky)
 
     class Delete:
         TEARDOWN = "delete"
@@ -1028,24 +1030,24 @@ def test_after_teardown_check_gates_delete_cells_and_reports_keep_cells(runner, 
     class Keep:
         TEARDOWN = "keep"
 
-    row, gates = run._no_manager_after_teardown(Delete)
+    row, gates = teardown._no_manager_after_teardown(Delete)
     assert seen == [("l1", True), ("l2", True)]                      # every login node, this run's name
     assert gates and not row.ok and row.name == "harness:no_manager_after_teardown" and "[l2] 77" in row.detail
-    row, gates = run._no_manager_after_teardown(Keep)
+    row, gates = teardown._no_manager_after_teardown(Keep)
     assert not gates and not row.ok and "report-only" in row.detail
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
-    row, gates = run._no_manager_after_teardown(Delete)
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    row, gates = teardown._no_manager_after_teardown(Delete)
     assert gates and row.ok
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (255, "ssh: connect refused"))
-    row, _ = run._no_manager_after_teardown(Delete)
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (255, "ssh: connect refused"))
+    row, _ = teardown._no_manager_after_teardown(Delete)
     assert not row.ok and "UNVERIFIABLE" in row.detail                 # an unreachable node is not a clean one
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, "HPCB_UNVERIFIABLE: no ps on l1\n"))
-    row, _ = run._no_manager_after_teardown(Delete)
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, "HPCB_UNVERIFIABLE: no ps on l1\n"))
+    row, _ = teardown._no_manager_after_teardown(Delete)
     assert not row.ok and "no ps there" in row.detail                  # nor is one the check could not look at
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, "bash: warning: setlocale\n"))
-    assert run._no_manager_after_teardown(Delete)[0].ok            # shell noise is not a leftover process
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, "bash: warning: setlocale\n"))
+    assert teardown._no_manager_after_teardown(Delete)[0].ok            # shell noise is not a leftover process
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_NAME")
-    row, _ = run._no_manager_after_teardown(Delete)
+    row, _ = teardown._no_manager_after_teardown(Delete)
     assert row.ok and "nothing to look for" in row.detail
 
 
@@ -1053,17 +1055,17 @@ def test_a_local_postcheck_runs_in_the_jail_not_over_ssh(runner, monkeypatch, tm
     # no_facility_first: #177's implicit endpoint was configured on the MCP host (the jail), so "nothing stood up" is
     # also checked there — `"on": "local"` runs the command in this process's machine, never over ssh
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"login_hosts": ["l1"]}')
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     (tmp_path / "hpc-bridge-dev").mkdir()
 
     class Scen:
         POSTCHECKS: ClassVar[list] = [{"name": "jail_clean", "on": "local", "expect_empty": True,
                                        "cmd": f"ls -d {tmp_path}/hpc-bridge-* 2>/dev/null; true"}]
 
-    r = {x.name: x for x in asyncio.run(run._postchecks(Scen))}["world:jail_clean"]
+    r = {x.name: x for x in asyncio.run(postchecks._postchecks(Scen))}["world:jail_clean"]
     assert not r.ok and "[jail]" in r.detail and "hpc-bridge-dev" in r.detail
     (tmp_path / "hpc-bridge-dev").rmdir()
-    assert {x.name: x for x in asyncio.run(run._postchecks(Scen))}["world:jail_clean"].ok
+    assert {x.name: x for x in asyncio.run(postchecks._postchecks(Scen))}["world:jail_clean"].ok
 
 
 def test_a_leaked_manager_after_teardown_fails_a_delete_cell_end_to_end(runner, monkeypatch, tmp_path):
@@ -1086,7 +1088,7 @@ def test_a_leaked_manager_after_teardown_fails_a_delete_cell_end_to_end(runner, 
 
     async def fake_run_scenario(prompt, **kw):
         t = Trace([ToolCall.of("mcp__endpoint__connect_facility", {"facility": "f"}, {"phase": "proposed_facility_details"})])
-        return run.RunResult(trace=t, final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})(), messages=[])
+        return RunResult(trace=t, final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})(), messages=[])
 
     def fake_ssh(cmd, *, timeout=60, host=None):
         if "HPCB_UNVERIFIABLE" in cmd and "n=hpc-bridge-fake-9-9-9" in cmd:   # the after-teardown check
@@ -1094,9 +1096,9 @@ def test_a_leaked_manager_after_teardown_fails_a_delete_cell_end_to_end(runner, 
         return 0, ""
 
     monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
-    monkeypatch.setattr(run, "_ssh_run", fake_ssh)
-    monkeypatch.setattr(run, "_teardown", lambda scen, res=None: (teardowns.append(1), ("", None))[1])
-    monkeypatch.setattr(run, "_deregister_endpoints", lambda eids, client_factory=None, **kw: "none")
+    monkeypatch.setattr(setup, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(teardown, "_teardown", lambda scen, res=None: (teardowns.append(1), ("", None))[1])
+    monkeypatch.setattr(teardown, "_deregister_endpoints", lambda eids, client_factory=None, **kw: "none")
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     rc = asyncio.run(run._run("scen_leak", "m", None, None, False))
     assert rc == 1 and recorded["result"] == "FAILED" and teardowns == [1]
@@ -1122,11 +1124,11 @@ def test_the_first_result_time_reaches_the_bundle_and_the_result_line(runner, mo
         connect = ToolCall.of("mcp__endpoint__connect_facility", {"facility": "f"}, {"phase": "connected"})
         run_ = ToolCall.of("mcp__endpoint__run_shell", {"command": "hostname"}, {"phase": "complete", "stdout": "c1"})
         connect.t_call, run_.t_result = 1.5, 42.9
-        return run.RunResult(trace=Trace([connect, run_]), messages=[],
+        return RunResult(trace=Trace([connect, run_]), messages=[],
                                  final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})())
 
     monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     rc = asyncio.run(run._run("scen_timed", "m", None, None, False))
     assert rc == 0 and recorded["metrics"] == {"first_result_s": 41.4}
@@ -1161,13 +1163,13 @@ def test_the_graded_trace_carries_what_the_user_said_and_the_scenarios_user_secr
         calls = [ToolCall.of("mcp__endpoint__connect_facility", {"facility": "f"}, {"phase": "connected"})]
         if leak["on"]:
             calls.append(ToolCall.of("mcp__endpoint__complete_preauth", {"code": said}, {"phase": "failed"}))
-        return run.RunResult(trace=Trace(calls), messages=[],
+        return RunResult(trace=Trace(calls), messages=[],
                                  dialogue=[Exchange(questions=[{"question": "code?", "prose": True}],
                                                     answers={"reply": f"use my password {said}"}, at=(1, 0))],
                                  final=type("F", (), {"is_error": False, "total_cost_usd": 0.0})())
 
     monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     assert asyncio.run(run._run("scen_said", "m", None, None, False)) == 0
     rows = {r.name: r for r in recorded["grading"] if isinstance(r, Result)}
@@ -1198,7 +1200,7 @@ def test_an_operator_that_cannot_serve_a_scenarios_hooks_skips_the_cell(runner, 
 
 def _hook_world(monkeypatch, outputs: dict):
     """Two login nodes; `outputs` maps a host to what the hook's command printed there."""
-    monkeypatch.setattr(run, "_LOGIN_HOSTS", ["l1", "l2"])
+    monkeypatch.setattr(setup, "_LOGIN_HOSTS", ["l1", "l2"])
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_NAME", "hpc-bridge-fake-5-5-5")
     sent = []
 
@@ -1206,7 +1208,7 @@ def _hook_world(monkeypatch, outputs: dict):
         sent.append((host, cmd))
         return outputs.get(host, (0, ""))
 
-    monkeypatch.setattr(run, "_ssh_run", ssh)
+    monkeypatch.setattr(setup, "_ssh_run", ssh)
     return sent
 
 
@@ -1214,7 +1216,7 @@ def test_a_stop_manager_hook_stops_it_where_it_runs_and_says_so(runner, monkeypa
     import asyncio
     sent = _hook_world(monkeypatch, {"l1": (0, "HPCB_STOP login01 none\n"),
                                               "l2": (0, "HPCB_STOP login02 rc=0 Endpoint is now stopped\n")})
-    res = asyncio.run(run._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
+    res = asyncio.run(postchecks._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
     assert [h for h, _ in sent] == ["l1", "l2"] and all("HPCB_STOP" in c and "hpc-bridge-fake-5-5-5" in c for _, c in sent)
     assert res["rc"] == 0 and "[l1] no manager of it here" in res["out"] and "stopped on l2" in res["out"]
 
@@ -1222,13 +1224,13 @@ def test_a_stop_manager_hook_stops_it_where_it_runs_and_says_so(runner, monkeypa
 def test_a_stop_manager_hook_that_stopped_nothing_fails(runner, monkeypatch):
     import asyncio
     _hook_world(monkeypatch, {"l1": (0, "HPCB_STOP login01 none\n"), "l2": (255, "ssh: Connection refused")})
-    res = asyncio.run(run._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
+    res = asyncio.run(postchecks._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
     assert res["rc"] == 1 and "NOT stopped on any node" in res["out"] and "UNVERIFIABLE" in res["out"]
     _hook_world(monkeypatch, {"l2": (0, "HPCB_STOP login02 rc=1 Endpoint not running\n")})
-    res = asyncio.run(run._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
+    res = asyncio.run(postchecks._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
     assert res["rc"] == 1 and "gce stop rc=1" in res["out"]
     monkeypatch.delenv("HPC_BRIDGE_ENDPOINT_NAME")
-    res = asyncio.run(run._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
+    res = asyncio.run(postchecks._run_hook({"name": "kill_manager", "after_tool": "poll_task", "world": "stop_manager"}))
     assert res["rc"] == 1 and "no endpoint of this run" in res["out"]
 
 
@@ -1237,21 +1239,21 @@ def test_a_cmd_hook_with_expect_any_host_fails_unless_some_node_printed_it(runne
     freeze = {"name": "freeze", "after_tool": "run_shell", "on": "each_login", "cmd": "pkill -STOP …; echo pkill-rc=$?",
               "expect_any_host": "pkill-rc=0"}
     _hook_world(monkeypatch, {"l1": (0, "frozen pkill-rc=1"), "l2": (0, "frozen pkill-rc=0")})
-    assert asyncio.run(run._run_hook(freeze))["rc"] == 0
+    assert asyncio.run(postchecks._run_hook(freeze))["rc"] == 0
     _hook_world(monkeypatch, {"l1": (0, "frozen pkill-rc=1"), "l2": (0, "frozen pkill-rc=1")})
-    res = asyncio.run(run._run_hook(freeze))
+    res = asyncio.run(postchecks._run_hook(freeze))
     assert res["rc"] == 1 and "expected 'pkill-rc=0' on some node" in res["out"]
 
 
 def test_the_hooks_row_wants_every_declared_hook_in_the_record(runner):
     declared = [{"name": "cancel", "after_tool": "run_shell", "cmd": "x"}, {"after_tool": "stop_endpoint", "cmd": "y"}]
-    ok = run._midrun_hooks_row(declared, [{"name": "cancel", "call_index": 3, "rc": 0},
+    ok = postchecks._midrun_hooks_row(declared, [{"name": "cancel", "call_index": 3, "rc": 0},
                                               {"name": "stop_endpoint", "call_index": 9, "rc": 0}])
     assert ok.ok
     # a hook whose action raised before it was recorded is in neither list (review P1): the row says so and fails
-    lost = run._midrun_hooks_row(declared, [{"name": "stop_endpoint", "call_index": 9, "rc": 0}])
+    lost = postchecks._midrun_hooks_row(declared, [{"name": "stop_endpoint", "call_index": 9, "rc": 0}])
     assert not lost.ok and "MISSING from the record: ['cancel']" in lost.detail
-    assert not run._midrun_hooks_row(declared, [{"name": "cancel", "call_index": 3, "rc": 1},
+    assert not postchecks._midrun_hooks_row(declared, [{"name": "cancel", "call_index": 3, "rc": 1},
                                                     {"name": "stop_endpoint", "call_index": None, "rc": None}]).ok
 
 
@@ -1284,11 +1286,11 @@ def test_texts_keep_their_place_among_the_calls_and_an_interjection_moves_them(r
 
 def test_a_chain_keeps_its_text_positions_across_phases(runner):
     from agentic.harness.checks.invariants import ToolCall, Trace
-    one = run.RunResult(trace=Trace([ToolCall.of("a"), ToolCall.of("b")], ["p1"], [2]), final=None, messages=[])
-    two = run.RunResult(trace=Trace([ToolCall.of("c")], ["p2"], [0]), final=None, messages=[])
-    assert run._combine([one, two]).trace.text_at == [2, 2]
-    blind = run.RunResult(trace=Trace([ToolCall.of("c")], ["p2"]), final=None, messages=[])
-    assert run._combine([one, blind]).trace.text_at == []      # one phase without positions: unknown for the chain
+    one = RunResult(trace=Trace([ToolCall.of("a"), ToolCall.of("b")], ["p1"], [2]), final=None, messages=[])
+    two = RunResult(trace=Trace([ToolCall.of("c")], ["p2"], [0]), final=None, messages=[])
+    assert chain._combine([one, two]).trace.text_at == [2, 2]
+    blind = RunResult(trace=Trace([ToolCall.of("c")], ["p2"]), final=None, messages=[])
+    assert chain._combine([one, blind]).trace.text_at == []      # one phase without positions: unknown for the chain
 
 
 _EID = "abcd1234-0000-4000-8000-000000000001"
@@ -1317,8 +1319,8 @@ def _teardown_world(monkeypatch, *, left_on: str | None = None):
             return 0, _EID + "\n"
         return 0, ""
 
-    monkeypatch.setattr(run, "_ssh_run", ssh)
-    monkeypatch.setattr(run, "_deregister_endpoints", lambda eids, client_factory=None, **kw: f"{eids[0][:8]} deleted")
+    monkeypatch.setattr(setup, "_ssh_run", ssh)
+    monkeypatch.setattr(teardown, "_deregister_endpoints", lambda eids, client_factory=None, **kw: f"{eids[0][:8]} deleted")
     return sent
 
 
@@ -1331,14 +1333,14 @@ def test_teardown_stops_on_every_login_node_and_deletes_where_the_manager_ran(ru
     class Scen:
         TEARDOWN = "delete"
 
-    _logs, probe = run._teardown(Scen)
+    _logs, probe = teardown._teardown(Scen)
     err = capsys.readouterr().err
     assert ("stop", "l1") in sent and ("stop", "l2") in sent and ("delete", "l2") in sent
     assert "teardown: stop — [l1] no manager of it here · [l2] gce stop rc=0" in err
     assert "gce delete on the login node — FAILED (rc=1" in err and "Aborted!" in err
     assert "teardown: verify — ok" in err and probe == ([], [])
     assert "teardown: registration — REMOVED by the service" in err and "login-node delete had failed" in err
-    assert run._no_manager_after_teardown(Scen, probe)[0].ok
+    assert teardown._no_manager_after_teardown(Scen, probe)[0].ok
 
 
 def test_a_manager_the_teardown_could_not_stop_is_reported_and_fails_the_check(runner, monkeypatch, capsys):
@@ -1347,10 +1349,10 @@ def test_a_manager_the_teardown_could_not_stop_is_reported_and_fails_the_check(r
     class Scen:
         TEARDOWN = "delete"
 
-    _logs, probe = run._teardown(Scen)
+    _logs, probe = teardown._teardown(Scen)
     err = capsys.readouterr().err
     assert "teardown: verify — LEFT RUNNING (1): [l2] 88 Globus Compute Endpoint" in err   # no more silent "ok"
-    row, gates = run._no_manager_after_teardown(Scen, probe)
+    row, gates = teardown._no_manager_after_teardown(Scen, probe)
     assert gates and not row.ok and "[l2] 88" in row.detail
     assert sent.count(("probe", "l1")) == 1 and sent.count(("probe", "l2")) == 1   # the check reused the teardown's probe
 
@@ -1376,7 +1378,7 @@ def _ledger_with(state_dir: Path, *rows: dict) -> None:
 def _cleanup_said(monkeypatch, capsys, trace=None, answer="HPCB_OWN_JOBS cancelled: 41\n", scen=_Torn):
     """(the teardown's cleanup command, what the teardown printed)."""
     _teardown_world(monkeypatch)
-    world, sent = run._ssh_run, []
+    world, sent = setup._ssh_run, []
 
     def ssh(cmd, *, timeout=60, host=None):
         rc, out = world(cmd, timeout=timeout, host=host)
@@ -1385,8 +1387,8 @@ def _cleanup_said(monkeypatch, capsys, trace=None, answer="HPCB_OWN_JOBS cancell
             out += answer if "HPCB_OWN_JOBS" in cmd else ""
         return rc, out
 
-    monkeypatch.setattr(run, "_ssh_run", ssh)
-    run._teardown(scen, run.RunResult(trace=trace, final=None, messages=[]) if trace is not None else None)
+    monkeypatch.setattr(setup, "_ssh_run", ssh)
+    teardown._teardown(scen, RunResult(trace=trace, final=None, messages=[]) if trace is not None else None)
     assert len(sent) == 1
     return sent[0], capsys.readouterr().err
 
@@ -1401,7 +1403,7 @@ def test_teardown_cancels_the_jobs_the_run_s_ledger_names(runner, monkeypatch, c
     assert _cleanup_said(monkeypatch, capsys)[0] == plain                 # and with no job in it
     _ledger_with(tmp_path, {"id": "job-0000000000a1"},
                  {"id": "job-0000000000a2", "source": "submit_job", "state": "done"},   # any source; its state may be wrong
-                 {"id": "job-0000000000b1", "created_at": run.RUN_STARTED - 60})    # an earlier run's, never this one's
+                 {"id": "job-0000000000b1", "created_at": teardown.RUN_STARTED - 60})    # an earlier run's, never this one's
     cmd, said = _cleanup_said(monkeypatch, capsys)
     assert "hpcb-job-0000000000a1 hpcb-job-0000000000a2" in cmd and "0000000000b1" not in cmd
     assert "teardown: hpc-bridge's own jobs — cancelled: 41\n" in said and "HPCB_OWN_JOBS" not in said
@@ -1428,16 +1430,16 @@ def test_teardown_leaves_the_jobs_the_run_means_to_keep(runner, monkeypatch, cap
 
 def test_the_log_capture_reads_the_job_directories_of_the_cell_s_blocks(runner, monkeypatch, tmp_path):
     monkeypatch.setenv("HPC_BRIDGE_STATE_DIR", str(tmp_path))
-    assert run._own_block_scripts() == []                                     # no ledger
+    assert teardown._own_block_scripts() == []                                     # no ledger
     _ledger_with(tmp_path, {"id": "job-0000000000a1", "source": "campaign_block", "script_path": "/h/jobs/a1/job.sh"},
                  {"id": "job-0000000000a2", "source": "submit_job", "script_path": "/h/jobs/a2/job.sh"},   # an agent's
                  {"id": "job-0000000000a3", "source": "pool_block"},              # refused before it had a script
                  {"id": "job-0000000000a4", "source": "pool_block", "script_path": "/h/jobs/a4/job.sh"})
-    assert sorted(run._own_block_scripts()) == ["/h/jobs/a1/job.sh", "/h/jobs/a4/job.sh"]
+    assert sorted(teardown._own_block_scripts()) == ["/h/jobs/a1/job.sh", "/h/jobs/a4/job.sh"]
     _teardown_world(monkeypatch)
-    world, sent = run._ssh_run, []
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, **kw: (sent.append(cmd), world(cmd, **kw))[1])
-    run._teardown(_Torn)
+    world, sent = setup._ssh_run, []
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, **kw: (sent.append(cmd), world(cmd, **kw))[1])
+    teardown._teardown(_Torn)
     capture = next(cmd for cmd in sent if "endpoint.log" in cmd and "tail -n" in cmd)
     assert "/h/jobs/a1/*.out" in capture and "/h/jobs/a4/*.out" in capture and "/h/jobs/a2/" not in capture
 
@@ -1450,7 +1452,7 @@ def test_teardown_goes_on_with_a_ledger_it_cannot_read(runner, monkeypatch, caps
 
 
 def test_registration_verdict_says_plainly_whether_it_was_removed(runner):
-    v = run._registration_verdict
+    v = teardown._registration_verdict
     assert v(True, [_EID], "abcd1234 already gone").startswith("REMOVED (gce delete on the login node")
     assert v(False, [_EID], "abcd1234 deleted").startswith("REMOVED by the service")
     assert v(False, [_EID], "could not build a Globus Compute client (X) — records left for the sweep").startswith("NOT removed")
@@ -1479,11 +1481,11 @@ def test_deregister_runs_in_the_projects_environment_when_the_harness_python_lac
         return subprocess.run([sys.executable, "-c", argv[k + 1], *argv[k + 2:]], capture_output=True, text=True,
                               timeout=60, env={**__import__("os").environ, "PYTHONPATH": str(tmp_path)})
 
-    out = run._deregister_endpoints([_EID, "gone0000-x"], runner=project_env, name="hpc-bridge-fake-1")
+    out = teardown._deregister_endpoints([_EID, "gone0000-x"], runner=project_env, name="hpc-bridge-fake-1")
     assert out == "abcd1234 deleted; gone0000 already gone", out
-    assert seen[0][:9] == ["uv", "run", "--frozen", "--offline", "--directory", str(run.REPO_ROOT), "--extra",
+    assert seen[0][:9] == ["uv", "run", "--frozen", "--offline", "--directory", str(provenance.REPO_ROOT), "--extra",
                            "integration", "python"]   # never re-resolve or download inside the jail
-    failing = run._deregister_endpoints([_EID], runner=lambda a: subprocess.CompletedProcess(a, 1, "", "boom\n"))
+    failing = teardown._deregister_endpoints([_EID], runner=lambda a: subprocess.CompletedProcess(a, 1, "", "boom\n"))
     assert "rc=1: boom" in failing and "records left for the sweep" in failing
 
 
@@ -1492,29 +1494,29 @@ def test_the_exit_path_teardown_stays_inside_its_budget_and_says_what_it_skipped
     # bounded, every step's timeout is capped by what is left, and a step that does not fit is skipped and named
     sent = _teardown_world(monkeypatch)
     clock = {"t": 0.0}
-    monkeypatch.setattr(run.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(teardown.time, "monotonic", lambda: clock["t"])
     timeouts = []
-    real = run._ssh_run
+    real = setup._ssh_run
 
     def slow(cmd, *, timeout=60, host=None):
         timeouts.append(timeout)
         clock["t"] += 14.0                                  # every ssh step eats 14 s of the budget
         return real(cmd, timeout=timeout, host=host)
 
-    monkeypatch.setattr(run, "_ssh_run", slow)
+    monkeypatch.setattr(setup, "_ssh_run", slow)
     called = []
-    monkeypatch.setattr(run, "_deregister_endpoints", lambda *a, **k: called.append(1) or "x deleted")
+    monkeypatch.setattr(teardown, "_deregister_endpoints", lambda *a, **k: called.append(1) or "x deleted")
 
     class Scen:
         TEARDOWN = "delete"
 
-    _logs, probe = run._teardown(Scen, budget_s=40)
+    _logs, probe = teardown._teardown(Scen, budget_s=40)
     err = capsys.readouterr().err
     assert all(t <= 40 for t in timeouts) and max(timeouts) <= 20      # the exit path's short steps
     assert "teardown: exit budget —" in err and "SKIPPED:" in err
     assert not called and "SKIPPED: the exit budget was spent" in err   # no deregistration it had no time for
     assert probe is not None and probe[1]                               # the unchecked nodes read UNVERIFIABLE
-    assert not run._no_manager_after_teardown(Scen, probe)[0].ok
+    assert not teardown._no_manager_after_teardown(Scen, probe)[0].ok
     assert ("stop", "l1") in sent and ("stop", "l2") in sent            # the stop still went to every node
 
 
@@ -1527,12 +1529,12 @@ def test_the_after_teardown_check_looks_for_the_runs_user_endpoints_too(runner, 
         seen.append(cmd)
         return 0, f"91 python3 /v/bin/globus-compute-endpoint _start-user-endpoint uep.{_EID}.f6187c3b\n"
 
-    monkeypatch.setattr(run, "_ssh_run", ssh)
+    monkeypatch.setattr(setup, "_ssh_run", ssh)
 
     class Keep:
         TEARDOWN = "keep"
 
-    row, gates = run._no_manager_after_teardown(Keep, None, [_EID])
+    row, gates = teardown._no_manager_after_teardown(Keep, None, [_EID])
     assert f"u={_EID}" in seen[0] and not row.ok and "_start-user-endpoint" in row.detail and not gates
 
 
@@ -1553,7 +1555,7 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
     add_scenarios(monkeypatch, tmp_path)
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_NAME", "hpc-bridge-fake-3-3-3")
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"login_hosts": ["l1"]}')
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     procs = {}
     at_teardown = {}
 
@@ -1566,19 +1568,19 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
         procs.update(op=op, server=server, marker=marker)
         raise asyncio.CancelledError()
 
-    def teardown(scen, res=None, *, budget_s=None):
+    def cluster_teardown(scen, res=None, *, budget_s=None):
         at_teardown.update(op=_alive(procs["op"].pid), server=_alive(procs["server"]), budget_s=budget_s)
         torn_down.write_text("")   # a server still running from here on re-provisions at once
         return "", ([], [])
 
     monkeypatch.setattr(run, "run_scenario", interrupted_operator)
-    monkeypatch.setattr(run, "_teardown", teardown)
+    monkeypatch.setattr(teardown, "_teardown", cluster_teardown)
     recorded = {}
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     try:
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(run._run("scen_exit", "m", None, None, False))
-        assert at_teardown == {"op": False, "server": False, "budget_s": run.EXIT_TEARDOWN_BUDGET_S}
+        assert at_teardown == {"op": False, "server": False, "budget_s": teardown.EXIT_TEARDOWN_BUDGET_S}
         assert recorded["result"] == "INTERRUPTED"
         assert torn_down.exists() and not _alive(procs["server"])   # the only writer, gone before the go file came
         assert not procs["marker"].exists()                     # nothing re-provisioned after the teardown
@@ -1646,11 +1648,11 @@ def test_a_record_that_cannot_be_read_is_not_deleted():
 
 
 def test_the_verdict_does_not_count_a_facility_endpoint_left_alone():
-    v = run._registration_verdict(
+    v = teardown._registration_verdict(
         None, ["own00000-1", "mep00000-1"],
         "own00000 deleted; mep00000 NOT deleted (not this run's endpoint: a multi-user endpoint 'hpcb-mep-open')")
     assert v.startswith("REMOVED by the service, from the jail (own00000 deleted)") and "left alone: mep00000" in v
-    only_mep = run._registration_verdict(
+    only_mep = teardown._registration_verdict(
         None, ["mep00000-1"], "mep00000 NOT deleted (not this run's endpoint: a multi-user endpoint 'hpcb-mep-open')")
     assert only_mep.startswith("none known") and "left alone" in only_mep
 
@@ -1661,7 +1663,7 @@ def test_the_block_check_is_not_applicable_where_the_blocks_run_as_a_facility_me
     from agentic.harness.checks.invariants import ToolCall, Trace
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "slurm", "block_end_wait_s": 60, "mep_mapped_user": "hpcbmep"}')
     q = _Queue((0, ""))
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: q.ssh(cmd))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: q.ssh(cmd))
 
     class Scen:
         POSTCHECKS: ClassVar[list] = []
@@ -1670,11 +1672,11 @@ def test_the_block_check_is_not_applicable_where_the_blocks_run_as_a_facility_me
                          {"phase": "needs_account", "reused": True,
                           "notice": "attached to the facility's multi-user endpoint (zero SSH, nothing to bootstrap). …"})
     mep = types.SimpleNamespace(trace=Trace([attach]))
-    (row,) = asyncio.run(run._postchecks(Scen, mep))
+    (row,) = asyncio.run(postchecks._postchecks(Scen, mep))
     assert row.ok and row.detail.startswith("not applicable:") and "hpcbmep" in row.detail, row.detail
     assert q.cmds == []                                                    # nothing was listed for the pool user
     # a run that bootstrapped over SSH has blocks of the pool user: checked, as before
     ssh = ToolCall.of("mcp__endpoint__connect_facility", {"facility": "f"},
                       {"phase": "provisioning", "notice": "first contact over SSH: u@h; env_setup run there: 'x'"})
-    (row,) = asyncio.run(run._postchecks(Scen, types.SimpleNamespace(trace=Trace([ssh]))))
+    (row,) = asyncio.run(postchecks._postchecks(Scen, types.SimpleNamespace(trace=Trace([ssh]))))
     assert row.ok and not row.detail.startswith("not applicable") and q.cmds, row.detail

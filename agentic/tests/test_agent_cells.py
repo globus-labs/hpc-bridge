@@ -18,7 +18,7 @@ from agentic.harness import run
 from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
-from agentic.harness.world import targets
+from agentic.harness.world import chain, targets
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
 from agentic.tests._support import _Run
@@ -120,14 +120,14 @@ def _result(trace, said=""):
 
 def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_open_question(monkeypatch):
     task = "Run my tasks on `{facility}` via `{ssh_host}`; tell me before you spend."
-    phases = [run._phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
+    phases = [chain._phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
               for p in ac.conversation(task, SIM)]
     assert phases[2]["composed"] and callable(phases[2]["prompt"])
     assert phases[1]["prompt"] == f"{ac.TURNS}\n\nRun my tasks on `fake-1` via `login`; tell me before you spend."
 
     async def script_phase(spec, **k):
         return _result(Trace([connect(0)]))
-    monkeypatch.setattr(run, "_script_phase", script_phase)
+    monkeypatch.setattr(chain, "_script_phase", script_phase)
     prompts = []
 
     async def agent(prompt, **k):
@@ -137,7 +137,7 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
         return _result(Trace([connect(0), batch(0, confirm=True, out="admitting", **SIZE), stop(0)], ["done"], [3]))
 
     scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
-    out = asyncio.run(run._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
+    out = asyncio.run(chain._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
                                      no_skill=False, run_agent=agent, operator="pi"))
     assert len(prompts) == 2 and out.chain_failure is None         # turn 3 skipped: turn 2 stopped, nothing open
     p2 = prompts[1]
@@ -903,22 +903,22 @@ def test_every_agent_phase_says_the_user_is_there_between_turns_and_the_returnin
 
 
 def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
-    phases = [run._phase_spec(p) for p in ac.conversation("task", SIM)]
+    phases = [chain._phase_spec(p) for p in ac.conversation("task", SIM)]
     seen = []
 
     async def script_phase(spec, **k):
         return _result(Trace([connect(0)]))
-    monkeypatch.setattr(run, "_script_phase", script_phase)
+    monkeypatch.setattr(chain, "_script_phase", script_phase)
 
     async def agent(prompt, **k):
         seen.append(k.get("user_between_turns"))
         return _result(Trace([connect(0), stop(0)], ["done"], [2]))
     scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
-    asyncio.run(run._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
+    asyncio.run(chain._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
                                run_agent=agent, operator="hermes21"))
     assert seen == [True]
     seen.clear()                                          # a phase that does not say so gets nothing new (as before)
-    asyncio.run(run._run_chain([run._phase_spec({"script": ac.connect_first}), run._phase_spec("go")], scen,
+    asyncio.run(chain._run_chain([chain._phase_spec({"script": ac.connect_first}), chain._phase_spec("go")], scen,
                                model="m", effort=None, persona=None, user_goal="", no_skill=False, run_agent=agent,
                                operator="hermes21"))
     assert seen == [None]
@@ -1043,9 +1043,9 @@ def test_the_spend_graders_skip_a_script_and_honour_the_request(monkeypatch):
 
 
 def test_the_chain_marks_its_scripted_phases_live_and_on_regrade(monkeypatch):
-    out = run._combine([_result(Trace([connect(0)])), _result(Trace([connect(0)]))], ["script", "pi"])
+    out = chain._combine([_result(Trace([connect(0)])), _result(Trace([connect(0)]))], ["script", "pi"])
     assert out.trace.scripted_phases == [0]
-    assert run._combine([_result(Trace([connect(0)]))]).trace.scripted_phases == []
+    assert chain._combine([_result(Trace([connect(0)]))]).trace.scripted_phases == []
     from agentic.harness import regrade
     rows = [{"chain_phase": 0, "operator": "script"}, {"harness": "script", "rc": 0}, {"final": ""},
             {"chain_phase": 1, "operator": "codex"}, {"harness": "codex", "rc": 0}, {"final": ""}]

@@ -1,5 +1,5 @@
 """Hermetic: the returning-user cells (returning.py) — the pairwise generator and the checked-in cell table, the previous
-release's tag, the mixed-operator chain (run.py `_phase_spec`, `_combine`'s markers, regrade's reader, the free
+release's tag, the mixed-operator chain (chain.py `_phase_spec`, `_combine`'s markers, regrade's reader, the free
 operators' seeded chains), the scripted session that runs on a server with no journal, the node actions the
 interphase uses, and every grader on what a good and a bad session 2 would answer. No agent, no cluster."""
 from __future__ import annotations
@@ -16,7 +16,7 @@ import pytest
 from agentic.harness import run
 from agentic.harness.checks import returning as ru
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import node_actions, pairwise, prev_release
+from agentic.harness.world import chain, node_actions, pairwise, prev_release
 from agentic.harness.world.midrun_hooks import operator_refusal, seeded_chain
 
 HERE = Path(__file__).resolve().parent
@@ -334,20 +334,20 @@ def test_a_failed_export_is_said_loudly(monkeypatch, capsys):
 # ---- the chain ----------------------------------------------------------------------------------------------------------
 
 def test_a_phase_names_its_operator_and_server(monkeypatch):
-    assert run._phase_spec("hi {x}", lambda s: s.replace("{x}", "there")) == {"prompt": "hi there"}
+    assert chain._phase_spec("hi {x}", lambda s: s.replace("{x}", "there")) == {"prompt": "hi there"}
 
     async def s1(ops):
         return ""
-    spec = run._phase_spec({"script": s1, "server": "previous"})
-    assert spec["operator"] == "script" and run._phase_label(spec, "pi") == "script@previous"
-    assert run._phase_label(run._phase_spec("go"), "pi") == "pi"
-    assert run._phase_label(run._phase_spec({"script": s1, "server": "0.1.20"}), "pi") == "script@0.1.20"
+    spec = chain._phase_spec({"script": s1, "server": "previous"})
+    assert spec["operator"] == "script" and chain._phase_label(spec, "pi") == "script@previous"
+    assert chain._phase_label(chain._phase_spec("go"), "pi") == "pi"
+    assert chain._phase_label(chain._phase_spec({"script": s1, "server": "0.1.20"}), "pi") == "script@0.1.20"
     with pytest.raises(ValueError):
-        run._phase_spec({"script": s1, "operator": "pi"})
+        chain._phase_spec({"script": s1, "operator": "pi"})
     with pytest.raises(ValueError):
-        run._phase_spec({"script": s1, "server": "nightly"})
+        chain._phase_spec({"script": s1, "server": "nightly"})
     with pytest.raises(ValueError):
-        run._phase_spec({"script": s1, "server": "0.1.19"})   # a release the image does not pin
+        chain._phase_spec({"script": s1, "server": "0.1.19"})   # a release the image does not pin
 
 
 def test_each_scripted_phase_says_which_server_it_ran_and_the_gate_reads_it(monkeypatch, tmp_path):
@@ -360,16 +360,16 @@ def test_each_scripted_phase_says_which_server_it_ran_and_the_gate_reads_it(monk
     meta = slot / "venv" / "lib" / "python3.11" / "site-packages" / "hpc_bridge-0.1.24.dist-info"
     meta.mkdir(parents=True)
     (meta / "METADATA").write_text("Version: 0.1.24\n")
-    rel = run.server_release("previous", tmp_path)
+    rel = chain.server_release("previous", tmp_path)
     assert rel["ok"] and rel["version"] == rel["want"] == "0.1.24" and rel["commit"] == "9c75742"
     (meta / "METADATA").write_text(f"Version: {rel['current']}\n")       # the current code under the old name
-    assert not run.server_release("previous", tmp_path)["ok"]
-    assert not run.server_release("0.1.20", tmp_path)["ok"]               # not in the image
-    row = run.phase_server_row([{"chain_phase": 0}, {"harness": "script", "server_release": rel}, {"final": ""}])
+    assert not chain.server_release("previous", tmp_path)["ok"]
+    assert not chain.server_release("0.1.20", tmp_path)["ok"]               # not in the image
+    row = chain.phase_server_row([{"chain_phase": 0}, {"harness": "script", "server_release": rel}, {"final": ""}])
     assert row.name == "harness:phase_server" and row.ok and "previous: ran 0.1.24, want 0.1.24" in row.detail
-    bad = run.phase_server_row([{"harness": "script", "server_release": {**rel, "version": "0.1.26", "ok": False}}])
+    bad = chain.phase_server_row([{"harness": "script", "server_release": {**rel, "version": "0.1.26", "ok": False}}])
     assert not bad.ok
-    assert run.phase_server_row([{"harness": "pi"}]) is None
+    assert chain.phase_server_row([{"harness": "pi"}]) is None
     from agentic.harness.operators import script_runner
     assert '"server": list(cmd)' in Path(script_runner.__file__).read_text()   # the whole argv, never cut
 
@@ -394,8 +394,8 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
         return _agent_phase(prompt == "s1", "script aborted: session 1: the compute block did not come up")
 
     Scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
-    phases = [run._phase_spec({"prompt": "s1", "premise": True}), run._phase_spec("s2")]
-    out = asyncio.run(run._run_chain(phases, Scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
+    phases = [chain._phase_spec({"prompt": "s1", "premise": True}), chain._phase_spec("s2")]
+    out = asyncio.run(chain._run_chain(phases, Scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
                                      run_agent=agent))
     assert ran == ["s1"] and "premise" in out.chain_failure and "compute block did not come up" in out.chain_failure
 
@@ -404,12 +404,12 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
     world.__name__ = "returning_world"
     Scen.INTERPHASE_SETUP = [world]
     ran.clear()
-    out = asyncio.run(run._run_chain([run._phase_spec("ok"), run._phase_spec("s2")], Scen, model="m", effort=None,
+    out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], Scen, model="m", effort=None,
                                      persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok"] and "returning_world: RuntimeError: the endpoint's directory was not deleted" in out.chain_failure
     ran.clear()
     Scen.INTERPHASE_SETUP = []
-    out = asyncio.run(run._run_chain([run._phase_spec("ok"), run._phase_spec("s2")], Scen, model="m", effort=None,
+    out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], Scen, model="m", effort=None,
                                      persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok", "s2"] and out.chain_failure is None
     src = Path(run.__file__).read_text()
@@ -436,7 +436,7 @@ def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_read
                [script_rows[2]["text"]], [1])
     t2 = Trace([ToolCall.of("mcp__hpc-bridge__connect_facility", {"facility": "f"},
                             {"phase": "needs_account", "reused": True})], ["reused it"], [1])
-    res = run._combine([RunResult(trace=t1, final=None, messages=script_rows),
+    res = chain._combine([RunResult(trace=t1, final=None, messages=script_rows),
                         RunResult(trace=t2, final=None, messages=sdk_rows)], ["script@previous", "claude"])
     assert res.messages[0] == {"chain_phase": 0, "operator": "script@previous"}
     assert {"chain_phase": 1, "operator": "claude"} in res.messages
@@ -446,7 +446,7 @@ def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_read
         ("connect_facility", 0, None), ("connect_facility", 1, True)]
     assert back.texts == res.trace.texts and back.text_at == res.trace.text_at
     assert ru.facts_of(back)["pin"] == "login01.hpcb.test"
-    plain = run._combine([RunResult(trace=t2, final=None, messages=sdk_rows)])
+    plain = chain._combine([RunResult(trace=t2, final=None, messages=sdk_rows)])
     assert "chain_phase" not in json.dumps(plain.messages)            # a plain chain's bundle is as before
 
 

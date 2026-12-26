@@ -12,11 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentic.harness import run
 from agentic.harness.checks import byo_script
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all, no_password_handling, staged_connects
 from agentic.harness.operators import script_runner
-from agentic.harness.world import node_actions, targets
+from agentic.harness.world import node_actions, setup, targets
 from agentic.scenarios import cached_password_otp as cpo
 from agentic.scenarios import home_outside_home as hoh
 from agentic.scenarios import kept_entry_after_failure as kea
@@ -138,7 +137,7 @@ def test_a_script_reaches_the_world_channel_and_a_seed_writes_the_login_pin(monk
     assert asyncio.run(script_runner.ScriptOps(None, facility="f", ssh_host="login").world("true"))[0] == 255
     pin = {"endpoint_id": "e", "login_host": "login02.hpcb.test", "alias": "hpcb-cluster", "user": None,
            "key_path": None, "name": "hpc-bridge-fake-1", "provisioned_at": "2026-10-13T00:00:00+00:00"}
-    run._seed_facility_cache(SimpleNamespace(SEED_FACILITY_CACHE={"login": {"ssh_host": "login"}}, SEED_LOGIN_PINS=[pin]))
+    setup._seed_facility_cache(SimpleNamespace(SEED_FACILITY_CACHE={"login": {"ssh_host": "login"}}, SEED_LOGIN_PINS=[pin]))
     state = byo_script.state_dir()
     assert json.loads((state / "endpoints.json").read_text()) == {"hpcb-cluster::hpc-bridge-fake-1": pin}
     assert byo_script.login_pin("hpcb-cluster") == "login02.hpcb.test" and byo_script.cached_hosts() == ["login"]
@@ -330,7 +329,7 @@ _KEPT = {"phase": "failed", "notice": ("hpc-bridge error: ConfigStepFailed: remo
 
 
 def _seeded(monkeypatch):
-    run._seed_facility_cache(kea)
+    setup._seed_facility_cache(kea)
     assert byo_script.cached_hosts() == [kea.HOST_A, kea.HOST_B]
 
 

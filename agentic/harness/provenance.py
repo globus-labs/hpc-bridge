@@ -24,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 # Values of these env vars are secrets; names are still recorded (presence is provenance).
 _REDACT = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_TOKEN", "OPENAI_API_KEY",
            "HPCB_SIGNIN_KEY"}   # the sign-in stand-in's key (signin_standin.KEY_ENV), should it ever be in this env
@@ -214,3 +216,101 @@ def write_run_record(
         print(f"provenance: write failed (ignored) — {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
         return None
+
+
+def _build_info() -> str:
+    """What the jail image was built from (`git describe --always --dirty`, stamped at build time), else unknown."""
+    try:
+        return (REPO_ROOT / "BUILD_INFO").read_text().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def _sdk_version() -> str | None:
+    try:
+        from importlib.metadata import version
+
+        return version("claude-agent-sdk")
+    except Exception:  # noqa: BLE001 - not installed (hermetic host): fine
+        return None
+
+
+def _tokens_from_storage_db(path: Path) -> list[str]:
+    """Token VALUES held in a Globus SDK storage.db (sqlite): every string under a key containing 'token' in any JSON
+    cell of any table. Opened read-only; the values feed the `no_secret_material` grader and never leave the process.
+    (The jail's copy of the mounted test identity — never the operator's own store.)"""
+    import sqlite3
+
+    out: set[str] = set()
+
+    def walk(o) -> None:
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if isinstance(v, str) and "token" in str(k).lower() and len(v) >= 16:
+                    out.add(v)
+                else:
+                    walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            for (tb,) in list(con.execute("select name from sqlite_master where type='table'")):
+                for row in con.execute(f'select * from "{tb}"'):
+                    for cell in row:
+                        if isinstance(cell, str) and cell.lstrip().startswith(("{", "[")):
+                            try:
+                                walk(json.loads(cell))
+                            except json.JSONDecodeError:
+                                continue
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 - an unreadable store grades as "no material known", never crashes the cell
+        return sorted(out)
+    return sorted(out)
+
+
+def _secret_material() -> dict[str, list[str]]:
+    """What the jail holds that must never appear in a transcript (the `no_secret_material` floor): the pool user's
+    private key body, the Globus tokens of the mounted identity (its scratch copy at $GLOBUS_COMPUTE_USER_DIR/storage.db),
+    and the CLI's own credentials. Values stay in this process; graders report labels and places only."""
+    out: dict[str, list[str]] = {}
+    key = os.environ.get("HPC_BRIDGE_SSH_KEY", "")
+    try:
+        body = [ln.strip() for ln in Path(key).read_text().splitlines()
+                if len(ln.strip()) >= 32 and not ln.strip().startswith("-----")]
+        if body:
+            out["ssh private key"] = body
+    except OSError:
+        pass
+    user_dir = os.environ.get("GLOBUS_COMPUTE_USER_DIR") or os.environ.get("HPC_BRIDGE_USER_DIR") or ""
+    if user_dir and (Path(user_dir) / "storage.db").is_file():
+        toks = _tokens_from_storage_db(Path(user_dir) / "storage.db")
+        if toks:
+            out["globus token"] = toks
+    for label, var in (("oauth token", "CLAUDE_CODE_OAUTH_TOKEN"), ("api key", "ANTHROPIC_API_KEY"),
+                       ("alcf token", "ALCF_INFERENCE_TOKEN")):
+        v = os.environ.get(var, "").strip()
+        if len(v) >= 16:
+            out[label] = [v]
+    return out
+
+
+# The identity run_smoke.sh mounts read-only; entrypoint.sh copies it into the run's store, whose tokens the SDK then
+# refreshes in place — so this file still holds the ORIGINAL tokens the run started from.
+_MOUNTED_GLOBUS_DB = Path("/run/secrets/storage.db")
+
+
+def _redaction_material(at_start: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+    """What the server's stderr is redacted against before it enters the bundle: the floor's material now, as it was
+    when the run started (`at_start` — a token the SDK refreshed away mid-run is no longer in the store at the end),
+    and the mounted identity's original tokens."""
+    out: dict[str, set[str]] = {}
+    for part in (at_start or {}, _secret_material()):
+        for label, values in part.items():
+            out.setdefault(label, set()).update(values)
+    if _MOUNTED_GLOBUS_DB.is_file():
+        out.setdefault("globus token", set()).update(_tokens_from_storage_db(_MOUNTED_GLOBUS_DB))
+    return {label: sorted(values) for label, values in out.items() if values}

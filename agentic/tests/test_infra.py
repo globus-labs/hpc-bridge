@@ -23,6 +23,8 @@ from agentic.harness.infra import (
     signature,
     stream_death,
 )
+from agentic.harness.operators.runner import RunResult
+from agentic.harness.world import postchecks, setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -225,8 +227,8 @@ def _scenario(tmp_path, monkeypatch, name="scen_infra"):
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
-    monkeypatch.setattr(run, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(teardown, "_stop_operator", lambda where, **kw: [])
 
 
 def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(monkeypatch, tmp_path, capsys):
@@ -243,7 +245,7 @@ def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(monk
     async def fake_cli(prompt, *, harness, **kw):
         _, msgs = _cli(harness, stdout=PI_STREAM_DIED)
         msgs += [{"journal": row} for row in journal]
-        return run.RunResult(trace=cli_runner.trace_from_bundle_messages(msgs), final=cli_runner.CliFinal(result=""),
+        return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs), final=cli_runner.CliFinal(result=""),
                                  messages=msgs)
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
@@ -313,7 +315,7 @@ def test_the_claude_operator_without_an_api_error_stays_failed(monkeypatch, tmp_
     final = {"v": type("F", (), {"is_error": False, "total_cost_usd": 0.0, "result": ""})()}
 
     async def fake_run_scenario(prompt, **kw):
-        return run.RunResult(trace=Trace([], []), final=final["v"], messages=[])
+        return RunResult(trace=Trace([], []), final=final["v"], messages=[])
 
     monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
@@ -839,15 +841,15 @@ def test_no_two_world_checks_of_a_scenario_share_a_name(monkeypatch):
 
 
 def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
-    # the details are what run.py's _postchecks writes (and the bundle keeps): read through the real thing
+    # the details are what postchecks._postchecks writes (and the bundle keeps): read through the real thing
     import types
 
     from agentic.harness.infra import absences, absent_only
     outputs = {"made": (0, ""), "harm": (0, "parsl 12"), "both": (0, "removed"), "rc": (1, ""), "ssh": (255, ""),
                "empty": (0, "left"), "ok": (0, "MARK"), "jobs": (0, "jobs=0; overlap=0;")}
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
-    monkeypatch.setattr(run, "_universal_postchecks", lambda scheduler: [])
-    monkeypatch.setattr(run, "_login_hosts", list)
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
+    monkeypatch.setattr(postchecks, "_universal_postchecks", lambda scheduler: [])
+    monkeypatch.setattr(setup, "_login_hosts", list)
     pcs = [{"name": "made", "cmd": "made", "expect_present": "MARK"},
            {"name": "harm", "cmd": "harm", "expect_absent": "parsl"},
            {"name": "both", "cmd": "both", "expect_present": "kept", "expect_absent": "removed"},
@@ -856,7 +858,7 @@ def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
            {"name": "empty", "cmd": "empty", "expect_empty": True},
            {"name": "ok", "cmd": "ok", "expect_present": "MARK"},
            {"name": "jobs", "cmd": "jobs", "expect_present": "jobs=2; overlap=0;"}]
-    got = {r.name: r for r in asyncio.run(run._postchecks(types.SimpleNamespace(POSTCHECKS=pcs)))}
+    got = {r.name: r for r in asyncio.run(postchecks._postchecks(types.SimpleNamespace(POSTCHECKS=pcs)))}
     assert got["world:made"].detail == "missing 'MARK' — output: ''" and absent_only(got["world:made"].detail, "MARK")
     assert absent_only(got["world:jobs"].detail, "jobs=2; overlap=0;")   # an expectation holding "; " reads whole
     for name in ("rc", "ssh"):   # a failed command beside the lack: no absence
@@ -1026,16 +1028,16 @@ def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_s
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(run, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(teardown, "_stop_operator", lambda where, **kw: [])
     world = {"cat ~/made": "", "ls ~/left": ""}     # the universal check's squeue reads "" too: no block
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, world.get(cmd, "")))
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, world.get(cmd, "")))
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     final = '{"cmd":"mcp__hpc_bridge__connect_facility","facility":"f","ssh_host":"login"}'
 
     async def fake_cli(prompt, *, harness, **kw):
         _, msgs = _cli(harness, rc=0, stdout=_codex_printed(final), final=final,
                        stderr="Reading additional input from stdin...\n")
-        return run.RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
+        return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
                                  final=cli_runner.CliFinal(result=final), messages=msgs)
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
@@ -1077,8 +1079,8 @@ def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(m
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(run, "_stop_operator", lambda where, **kw: [])
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(teardown, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     final = '{"cmd":"mcp__hpc_bridge__connect_facility","facility":"f"}'
     fired: list[dict] = [{"name": "freeze", "call_index": None, "rc": None, "out": "NEVER FIRED"}]
@@ -1086,7 +1088,7 @@ def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(m
     async def fake_cli(prompt, *, harness, **kw):
         _, msgs = _cli(harness, rc=0, stdout=_codex_printed(final), final=final,
                        stderr="Reading additional input from stdin...\n")
-        return run.RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
+        return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
                                  final=cli_runner.CliFinal(result=final), messages=msgs, hooks_fired=list(fired))
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)

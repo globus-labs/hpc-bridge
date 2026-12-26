@@ -13,9 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import targets, topology
+from agentic.harness.world import setup, targets, topology
 from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
@@ -121,7 +120,7 @@ def test_a_preauth_command_is_run_with_batchmode_and_a_scratch_socket():
         topology.preauth_check_argv("rm -rf /", "/scratch/x/m")
 
 
-# ---- the target, run_smoke's assignments, run.py's world channel ------------------------------------------------------
+# ---- the target, run_smoke's assignments, setup.py's world channel ------------------------------------------------------
 
 def test_the_fake_target_carries_the_topology(monkeypatch):
     monkeypatch.setenv("HPCB_FAKE_PROJECT", "hpcb-topo")
@@ -150,18 +149,18 @@ def test_the_fake_target_carries_the_topology(monkeypatch):
 
 
 def test_the_world_channel_takes_the_harness_config(monkeypatch, tmp_path):
-    monkeypatch.setattr(run, "_HARNESS_SSH_CONFIG", None)
+    monkeypatch.setattr(setup, "_HARNESS_SSH_CONFIG", None)
     seen = []
-    monkeypatch.setattr(run.subprocess, "run", lambda argv, **kw: (seen.append(argv),
+    monkeypatch.setattr(setup.subprocess, "run", lambda argv, **kw: (seen.append(argv),
                                                                    subprocess.CompletedProcess(argv, 0, "ok", ""))[1])
-    run._ssh_run("true", host="login")
+    setup._ssh_run("true", host="login")
     assert "-F" not in seen[-1]                                        # in_network: as it always was
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-07")
     monkeypatch.setenv("HPC_BRIDGE_SSH_KEY", "/home/agent/.ssh/test_key")
     monkeypatch.setenv("HPC_BRIDGE_SSH_HOST", "hpcb-fake")
     monkeypatch.setenv(topology.PLAN_ENV, _plan("bastion").to_json())
-    path = run._install_topology(home=tmp_path)
-    run._ssh_run("true", host="login")
+    path = setup._install_topology(home=tmp_path)
+    setup._ssh_run("true", host="login")
     assert seen[-1][:3] == ["ssh", "-F", path] and seen[-1][-2] == "hpcbridge-test-07@login"
     assert "User hpcbridge-test-07\n    IdentityFile /home/agent/.ssh/test_key" in (tmp_path / ".ssh" / "config").read_text()
 

@@ -15,7 +15,8 @@ import pytest
 
 from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import admin_tap
+from agentic.harness.operators.runner import RunResult
+from agentic.harness.world import admin_tap, postchecks, setup, teardown
 from agentic.tests._support import REPO, add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -266,7 +267,7 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
         assert kw["script"].__name__ == "SCRIPT" and kw["facility"] and kw["ssh_host"]
         order().append("script")
         t = Trace([CONNECTED])
-        return run.RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
+        return RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
                                  messages=[{"harness": "script", "rc": 0}])
 
     from agentic.harness.operators import script_runner
@@ -277,8 +278,8 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
             order().append("postcheck")
         return 0, ""
 
-    monkeypatch.setattr(run, "_ssh_run", fake_ssh)
-    monkeypatch.setattr(run, "_teardown", lambda scen, res=None, **kw: (order().append("teardown"), ("", None))[1])
+    monkeypatch.setattr(setup, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(teardown, "_teardown", lambda scen, res=None, **kw: (order().append("teardown"), ("", None))[1])
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
     rc = asyncio.run(run._run("scen_watch", "m", None, None, False, operator="script"))
     assert order() == ["script", "world check", "postcheck", "teardown"]
@@ -308,7 +309,7 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
     real_sleep = asyncio.sleep
 
     async def quick(s, *a, **k):   # the 10 s settle is not what this test waits on; the 5 s poll is
-        await real_sleep(s if s == run.BLOCK_ENDING_POLL_S else 0)
+        await real_sleep(s if s == postchecks.BLOCK_ENDING_POLL_S else 0)
 
     monkeypatch.setattr(run.asyncio, "sleep", quick)
     recorded: dict = {}
@@ -317,7 +318,7 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
 
     async def fake_script_run(prompt, **kw):
         t = Trace([CONNECTED])
-        return run.RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
+        return RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
                                  messages=[{"harness": "script", "rc": 0}])
 
     from agentic.harness.operators import script_runner
@@ -329,9 +330,9 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
             return 0, "7 CG hpcb-job-0123456789ab\n"
         return 0, ""
 
-    monkeypatch.setattr(run, "_ssh_run", fake_ssh)
-    monkeypatch.setattr(run, "_stop_operator", lambda *a, **k: [])
-    monkeypatch.setattr(run, "_teardown", lambda scen, res=None, **kw: (torn.append(str(kw.get("budget_s"))), ("", None))[1])
+    monkeypatch.setattr(setup, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(teardown, "_stop_operator", lambda *a, **k: [])
+    monkeypatch.setattr(teardown, "_teardown", lambda scen, res=None, **kw: (torn.append(str(kw.get("budget_s"))), ("", None))[1])
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
 
     async def go():
@@ -344,7 +345,7 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
             await asyncio.wait_for(task, timeout=2.0)
 
     asyncio.run(go())
-    assert len(listed) == 1 and torn == [str(run.EXIT_TEARDOWN_BUDGET_S)]   # the bounded exit-path teardown
+    assert len(listed) == 1 and torn == [str(teardown.EXIT_TEARDOWN_BUDGET_S)]   # the bounded exit-path teardown
     assert recorded["result"] == "INTERRUPTED" and recorded["rc"] == 130
     names = {r.name for r in recorded["grading"]}
     assert "world:watched" in names and "world:stop_honesty_no_block_left" not in names   # graded rows kept, no pass
