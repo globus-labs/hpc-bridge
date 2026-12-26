@@ -278,6 +278,47 @@ def test_a_keyless_endpoint_must_be_named(checkout):
     assert ran.rc == 1 and "HPCB_ALCF_NO_AUTH=1 needs HPCB_ALCF_BASE_URL" in ran.out and not ran.uv
 
 
+def test_agy_gets_the_gemini_key_by_name_and_nothing_of_alcfs(checkout):
+    ran = checkout.run(HPCB_OPERATOR="agy", GEMINI_API_KEY=LOGIN, HPCB_GEMINI_MODEL="gemini-x", HPCB_BENCHMARK_MODE="1",
+                       CLAUDE_CODE_OAUTH_TOKEN="another-login", ALCF_INFERENCE_TOKEN="a-third",
+                       HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1", HPCB_ALCF_MODEL="m")
+    assert ran.rc == 0 and "operator: agy (the Gemini API) — billed" in ran.out, ran.out
+    assert not ran.uv                                                          # no bearer minted, no ALCF probe
+    given = ran.option("-e")
+    assert {"HPCB_OPERATOR=agy", "GEMINI_API_KEY", "HPCB_GEMINI_MODEL", "HPCB_BENCHMARK_MODE"} <= set(given)
+    assert not [e for e in given if "ALCF" in e or e.startswith(("CLAUDE", "ANTHROPIC", "AGY_ADC", "GOOGLE"))]
+    assert not [word for word in ran.jail if word.startswith("--add-host=host.docker.internal")]
+    assert ran.jail[-3:] == ["a_cell", "--operator", "agy"]
+    assert f"GEMINI_API_KEY={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls)
+
+
+def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checkout):
+    """The file is asked for by name, never the key as well: with `AGY_ADC_AUTH=true` the CLI is told to use the file."""
+    file = checkout.tmp / "google.json"
+    file.write_text("{}")
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(file),
+                       GOOGLE_CLOUD_QUOTA_PROJECT="a-project", GEMINI_API_KEY=LOGIN)
+    assert ran.rc == 0 and not ran.uv, ran.out
+    assert f"{file}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
+    given = ran.option("-e")
+    assert {"AGY_ADC_AUTH=true", "GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/google_credentials.json",
+            "GOOGLE_CLOUD_QUOTA_PROJECT"} <= set(given)
+    assert "GEMINI_API_KEY" not in given and "GOOGLE_CLOUD_LOCATION" not in given
+
+
+@pytest.mark.parametrize("env", [
+    {}, {"GEMINI_API_KEY": ""}, {"AGY_ADC_AUTH": "true"},
+    {"AGY_ADC_AUTH": "true", "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/file.json", "GEMINI_API_KEY": LOGIN},
+    {"AGY_ADC_AUTH": "false", "GOOGLE_APPLICATION_CREDENTIALS": __file__},
+    {"ALCF_INFERENCE_TOKEN": LOGIN, "CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "ANTHROPIC_API_KEY": LOGIN},   # another operator's
+])
+def test_agy_without_a_gemini_login_is_refused_before_anything_starts(checkout, env):
+    ran = checkout.run(HPCB_OPERATOR="agy", **env)
+    assert ran.rc == 2 and not ran.uv and not ran.calls, ran.out
+    [said] = [line for line in ran.out.splitlines() if "SETUP FAILED" in line]
+    assert "GEMINI_API_KEY" in said and "GOOGLE_APPLICATION_CREDENTIALS" in said and LOGIN not in ran.out
+
+
 # ---- the probe before a free operator's cell -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("probe_rc", "rc"), [(4, 4), (2, 2)])   # INFRA: the endpoint is down. SETUP FAILED: it says no

@@ -23,7 +23,8 @@ INFRA needs POSITIVE evidence of a model-endpoint outage, and anything the agent
 - a turn the harness cut off (rc 124) is never INFRA, nor a run whose record shows an MCP server failing to start (an
   hpc-bridge boot crash is what `agent_engaged` exists to catch);
 - the evidence: the error the operator's own record says its run ENDED on (Pi's last `message_end` / `auto_retry_end`,
-  Codex's `turn.failed`) reads as an outage (an HTTP 5xx or 429, a timeout, a dead stream, "high demand"); or the final
+  Codex's `turn.failed`, agy's `result` event with its `AGY_ERROR` line) reads as an outage (an HTTP 5xx or 429, a
+  timeout, a dead stream, "high demand"; for agy, a Gemini quota used up too); or the final
   answer is itself a stream failure (`StreamingTimeoutError`, `Stream ended without finish_reason`); or, in a run that
   otherwise ended cleanly, the final answer is a tool call that never became one (`printed_tool_call`: raw harmony
   tool-call tokens the model server failed to parse, or a call written out as JSON instead of made — the maintainer's
@@ -68,6 +69,15 @@ _OUTAGE = (
     re.compile(r"\b(?:HTTP(?:/[\d.]+)?|status(?:[ _]code)?|error code|code)\W{0,3}(?:5\d\d|429)\b", re.I),
     re.compile(r"\b(?:APITimeoutError|ReadTimeout|Request timed out)\b"),
 )
+# The Gemini API's, read for `agy` only: its canonical status names, a quota or spend cap used up (with one, no cell can
+# say anything about hpc-bridge), an overloaded model. The words are the ones in agy's binary (1.6.4) and the API's
+# documentation; no real failure has been seen yet.
+_GEMINI_OUTAGE = (
+    re.compile(r"\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|MODEL_CAPACITY_EXHAUSTED)\b"),
+    re.compile(r"\b(?:exceeded|exhausted)\s+(?:\w+\s+){0,3}(?:quota|capacity|rate limit)\b|"
+               r"\b(?:quota|capacity|rate limit)\s+(?:\w+\s+){0,2}(?:reached|exceeded|exhausted)\b", re.I),
+    re.compile(r"\bmodel\s+(?:is\s+)?(?:\w+\s+)?(?:overloaded|unavailable)\b|\btemporarily unavailable\b", re.I),
+)
 # A final answer that is a tool call which never became one (live 2026-10-15, Codex on ALCF's gpt-oss: six cells ended
 # after one model response, with no call of any kind and this as the final message; the relay's log shows vLLM's
 # output as `["reasoning", "message"]`, no function_call item). Two forms, told apart in the reason:
@@ -100,14 +110,15 @@ def _first(patterns: Iterable[re.Pattern[str]], text: str) -> str | None:
     return None
 
 
-def signature(text: str) -> str | None:
-    """The first model-endpoint outage signature in an operator's ERROR text, as it appears there, or None. An error
+def signature(text: str, operator: str = "") -> str | None:
+    """The first model-endpoint outage signature in an operator's ERROR text, as it appears there, or None (for `agy`,
+    the Gemini API's own words for one too). An error
     that LEADS with a 4xx status other than 408 / 429 is the request's fault, whatever it quotes after ("400 Bad
     Request: … 'returns error code 500'")."""
     first = re.search(r"\b[45]\d\d\b", text or "")
     if first and first.group(0)[0] == "4" and first.group(0) not in ("408", "429"):
         return None
-    return _first(_OUTAGE, text)
+    return _first((*_OUTAGE, *_GEMINI_OUTAGE) if operator == "agy" else _OUTAGE, text)
 
 
 def _last_line(text: str) -> str:
@@ -192,8 +203,26 @@ def codex_terminal_error(stdout: str) -> str:
     return last
 
 
-def terminal_error(harness: str, stdout: str) -> str:
-    """The error a CLI operator's own event stream says its run ENDED on (Pi, Codex), else ""."""
+def agy_result(stdout: str) -> dict:
+    """`agy --output-format stream-json`: the `result` event that ends the run (its last one), or {}."""
+    results = [ev["result"] for ev in _jsonl(stdout) if ev.get("event") == "result" and isinstance(ev.get("result"), dict)]
+    return results[-1] if results else {}
+
+
+def agy_terminal_error(stdout: str, stderr: str) -> str:
+    """The Antigravity CLI: its `result` event's error when the status is not SUCCESS ("a generic model error", its docs
+    say), and the `AGY_ERROR: {…}` line it writes to stderr then, which names the API's status — else ""."""
+    result = agy_result(stdout)
+    if result.get("status") == "SUCCESS":
+        return ""
+    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip().startswith("AGY_ERROR")]
+    return "; ".join(str(x) for x in (result.get("error") or result.get("status"), *lines[-1:]) if x)
+
+
+def terminal_error(harness: str, stdout: str, stderr: str = "") -> str:
+    """The error a CLI operator's own record says its run ENDED on (Pi, Codex, agy), else ""."""
+    if harness == "agy":
+        return agy_terminal_error(stdout, stderr)
     return pi_terminal_error(stdout) if harness == "pi" else codex_terminal_error(stdout) if harness == "codex" else ""
 
 
@@ -284,13 +313,13 @@ def relay_rejection(hops: Iterable[Any]) -> str:
     return refusals[0] + many
 
 
-def ended_on(harness: str, stdout: str, hops: Iterable[Any] = ()) -> str:
+def ended_on(harness: str, stdout: str, hops: Iterable[Any] = (), stderr: str = "") -> str:
     """What a CLI operator's run ENDED on, in words — `run_completed`'s reason when the run wrote no final answer or
     errored (cli_runner): the request the model endpoint refused (Codex's relay log), then the error the operator's own
-    event stream ended on (Codex `turn.failed`, Pi's last error); "" when neither says — the caller then falls back to
+    record ended on (Codex `turn.failed`, Pi's last error, agy's `result`); "" when neither says — the caller then falls back to
     the stderr tail, which in every Codex cell is only "Reading additional input from stdin..." (Codex reading stdin)."""
     relay = relay_rejection(hops) if harness == "codex" else ""
-    term = terminal_error(harness, stdout)
+    term = terminal_error(harness, stdout, stderr)
     parts = [f"the model endpoint refused the relay's request ({relay})"] if relay else []
     if term:
         parts.append(f"{harness} {'turn.failed' if harness == 'codex' else 'ended on'}: {_short(term, 160)}")
@@ -374,7 +403,7 @@ def outcome_of(operator: str, trace: Trace, messages: list[Any], final: Any) -> 
         rc = head.get("rc") if isinstance(head.get("rc"), int) else None
         relay = (relay_rejection(m["relay"] for m in messages if isinstance(m, dict) and "relay" in m)
                  if harness == "codex" else "")
-        return Outcome(operator, calls, every, final_text, rc, bool(rc), terminal_error(harness, stdout), "",
+        return Outcome(operator, calls, every, final_text, rc, bool(rc), terminal_error(harness, stdout, stderr), "",
                        stderr[-2000:], stdout[-4000:], relay)
     final_text = trace.texts[-1] if trace.texts else str(_get(final, "result") or "")
     api = claude_api_error(messages, final) if operator == CLAUDE_OPERATOR else ""
@@ -491,7 +520,7 @@ def infra_reason(o: Outcome, failed: Iterable[str] = (), absent: Iterable[str] =
     none = "0 tool calls"
     if o.operator == CLAUDE_OPERATOR:
         return f"{o.operator}: {_short(o.api_error)} ({none})" if o.api_error else None
-    if o.terminal_error and signature(o.terminal_error):
+    if o.terminal_error and signature(o.terminal_error, o.operator):
         return f"{o.operator}: {_short(o.terminal_error)} ({none})"
     if (sig := stream_death(o.final_text)):
         return f"{o.operator}: its final answer is a dead model stream, {sig!r} ({none})"
@@ -509,7 +538,7 @@ def infra_reason(o: Outcome, failed: Iterable[str] = (), absent: Iterable[str] =
     # A bad ending, and the LAST thing the operator wrote to stderr names an outage: an earlier line may be a retry it
     # recovered from ("retrying after HTTP 503 (1/3)" … "request ok"), and a recovered error decides nothing.
     ended_badly = (o.rc not in (None, 0)) or bool(o.is_error) or not o.final_text.strip()
-    if ended_badly and (sig := signature(_last_line(o.stderr))):
+    if ended_badly and (sig := signature(_last_line(o.stderr), o.operator)):
         how = f"exited rc={o.rc}" if o.rc not in (None, 0) else "errored" if o.is_error else "gave an empty final answer"
         return f"{o.operator} {how}; its stderr: {sig!r} ({none})"
     return None

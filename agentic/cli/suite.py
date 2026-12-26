@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentic.cli import ALCF_MODEL, BUILD_RETRY_WAITS_S, OWN_CODE, REPO, RUNS, say
+from agentic.cli import ALCF_MODEL, BUILD_RETRY_WAITS_S, GEMINI_MODEL, OWN_CODE, REPO, RUNS, say
 from agentic.cli.cell import build_argv
 from agentic.harness import spec
 from agentic.harness.infra import INFRA_RC
@@ -40,7 +40,7 @@ from agentic.harness.world.cluster_ops import (
     scoped_cancel_cmd,
     uep_dirs_cleanup_cmd,
 )
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS
+from agentic.harness.world.midrun_hooks import ALCF_OPERATORS
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
 from agentic.harness.world.targets import Target
 
@@ -62,13 +62,14 @@ NOT_RUN_RC = 2        # the cell never ran: SKIPPED (its operator cannot drive i
 NOT_STARTED_RC = 2    # the suite's own: no cell ran (the cluster did not boot, the image did not build, nothing fits here)
 
 # The only HPCB_* variables of the shell that reach a cell. Any other would change every cell unseen: a leftover
-# HPCB_NO_SKILL ablated a baseline, and HPCB_EFFORT relabelled a whole matrix (2026-09-05). HPCB_OPERATOR and HPCB_ALCF_*
-# are choices for the whole suite, so comparing two operators or two models takes two suites.
+# HPCB_NO_SKILL ablated a baseline, and HPCB_EFFORT relabelled a whole matrix (2026-09-05). HPCB_OPERATOR, HPCB_ALCF_* and
+# HPCB_GEMINI_MODEL are choices for the whole suite, so comparing two operators or two models takes two suites.
 _KEPT_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_", "HPCB_TARGET", "HPCB_OPERATOR", "HPCB_ALCF",
+                  "HPCB_GEMINI_MODEL",
                   "HPCB_BENCHMARK",     # HPCB_BENCHMARK_MODE: the operator-preference graders only report
                   "HPCB_JAIL_IMAGE",    # a side run's own image tag
                   "HPCB_JAIL_CODE",     # `mount`: this checkout's code over that image
-                  "HPCB_CLI_TURN_TIMEOUT_S")   # how long a free operator's turn may take
+                  "HPCB_CLI_TURN_TIMEOUT_S")   # how long a CLI operator's turn may take
 
 
 def dotenv() -> dict[str, str]:
@@ -112,7 +113,7 @@ class Job:
 
     @property
     def model_and_effort(self) -> str:
-        return f"{free_model() or self.model} @ {self.effort or 'default'}"
+        return f"{own_model() or self.model} @ {self.effort or 'default'}"
 
     @property
     def _ablated(self) -> str:
@@ -150,18 +151,19 @@ def names(text: str) -> list[str]:
     return [name.strip() for name in text.split(",") if name.strip()]
 
 
-def free_model() -> str | None:
-    """The model a free operator's cells really run (HPCB_ALCF_MODEL: --models never reaches them); None for the others."""
-    if setting("HPCB_OPERATOR") not in CLI_OPERATORS:
-        return None
-    return setting("HPCB_ALCF_MODEL") or ALCF_MODEL
+def own_model() -> str | None:
+    """The model a CLI operator's cells really run (--models never reaches them); None for the others."""
+    operator = setting("HPCB_OPERATOR")
+    if operator == "agy":
+        return setting("HPCB_GEMINI_MODEL") or GEMINI_MODEL
+    return setting("HPCB_ALCF_MODEL") or ALCF_MODEL if operator in ALCF_OPERATORS else None
 
 
 def short_model(model: str) -> str:
     """A label's model: `opus` for claude-opus-5, `gpt-oss-120b` for openai/gpt-oss-120b."""
-    free = free_model()
-    if free is not None:
-        return free.rsplit("/", 1)[-1]
+    own = own_model()
+    if own is not None:
+        return own.rsplit("/", 1)[-1]
     parts = model.split("-")
     return parts[1] if len(parts) > 1 else model
 

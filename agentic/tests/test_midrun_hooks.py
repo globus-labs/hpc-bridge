@@ -278,7 +278,8 @@ def test_which_operator_can_drive_what():
     cmd = [{"after_tool": "run_shell", "cmd": "scancel"}]
     esc = [{"on_tool": "run_shell", "after_s": 10, "interject": "oops"}]
     talk = [{"after_tool": "run_shell", "interject": "I'm back"}]
-    for op in ("codex", "pi", "hermes21"):
+    assert set(hooks.CLI_OPERATORS) - set(hooks.ALCF_OPERATORS) == {"agy"}    # driven like them, and not a free one
+    for op in ("codex", "pi", "hermes21", "agy"):
         assert ref(op, persona=None, phases=False, hooks=cmd) is None          # a cmd after a result: from the journal
         assert ref(op, persona=None, phases=False, hooks=None) is None
         assert "during_tool" in ref(op, persona=None, phases=False, hooks=esc)

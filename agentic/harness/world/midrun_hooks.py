@@ -64,8 +64,9 @@ And one or more ACTIONS — what the hook carries:
 Which operator can do what (`OPERATOR_HOOK_ACTIONS`; run.py reports a cell SKIPPED rather than grade it vacuously):
 - `claude` (the Agent SDK) — everything. The interrupt needs the streaming client, so `interject` and `interrupt` need
   a run with a user (a persona); a DURING hook is timed from the ToolUseBlock's arrival on the stream.
-- `codex`, `pi`, `hermes21` (one-shot CLI turns) — `cmd` / `world` after a tool result only. They are fed from hpc-bridge's own
-  journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a matching result;
+- `codex`, `pi`, `hermes21`, `agy` (one-shot CLI turns) — `cmd` / `world` after a tool result only. They are fed from
+  hpc-bridge's own journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a
+  matching result;
   nothing can see a call in flight (no DURING hook), and a one-shot CLI turn cannot take a user message mid-turn (no
   `interject`, no `interrupt`).
 - `script` (no model: the scenario's own SCRIPT makes the calls, script_runner) — `cmd` after a tool result (polling
@@ -292,9 +293,11 @@ OPERATOR_HOOK_ACTIONS: dict[str, frozenset[str]] = {
     "codex": frozenset({"cmd"}),
     "pi": frozenset({"cmd"}),
     "hermes21": frozenset({"cmd"}),
+    "agy": frozenset({"cmd"}),
     "script": frozenset({"cmd"}),
 }
-CLI_OPERATORS = ("codex", "pi", "hermes21")
+ALCF_OPERATORS = ("codex", "pi", "hermes21")     # an open model on ALCF's endpoint (or one like it): free to run
+CLI_OPERATORS = (*ALCF_OPERATORS, "agy")         # one-shot CLI turns; `agy` (Antigravity) is Gemini's, and billed
 NO_USER_OPERATORS = (*CLI_OPERATORS, "script")   # nobody to answer a persona's questions: one-shot turns, or no model
 
 

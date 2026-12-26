@@ -1,14 +1,16 @@
-"""Drive a non-Claude agent HARNESS — Codex, Pi, or Hermes at its latest release — through a scenario, headlessly, and
-grade the run. The graded trace has two sources: the harness's OWN record of the run (Codex: the relay's log of the
-model's wire; Pi: `--mode json` events; Hermes: its state.db) fixes the order of every call and carries the agent's
-own shell / read / search calls, and hpc-bridge's tool-call journal (HPC_BRIDGE_JOURNAL, written by the server)
-carries exactly what each hpc-bridge tool received and returned.
+"""Drive a non-Claude agent HARNESS — Codex, Pi, Hermes at its latest release, or the Antigravity CLI (`agy`) — through a
+scenario, headlessly, and grade the run. The graded trace has two sources: the harness's OWN record of the run (Codex:
+the relay's log of the model's wire; Pi: `--mode json` events; Hermes: its state.db; agy: `stream-json` events) fixes the
+order of every call and carries the agent's own shell / read / search calls, and hpc-bridge's tool-call journal
+(HPC_BRIDGE_JOURNAL, written by the server) carries exactly what each hpc-bridge tool received and returned.
 
 Each harness is configured with the settings docs/user/other-hosts.md gives (Codex: startup timeout + approval mode;
 Pi: `exposure: direct` + a 300 s timeout; Hermes: a long connect timeout, the env it filters passed explicitly), the
 `driving-hpc` skill installed where it looks, and the model pointed at the ALCF OpenAI-compatible endpoint
 (HPCB_ALCF_BASE_URL, bearer ALCF_INFERENCE_TOKEN) — the same open model under every harness, so a difference is the
-harness's, not the model's. The server itself runs from this checkout (`uv run`), not the users' `uvx --from git+…`
+harness's, not the model's. `agy` is the exception: Google's own CLI on a Gemini model, signed in with a Gemini key or
+Google credentials and billed (`setup_agy`; its settings are Antigravity's docs', our user docs have no page for it yet).
+The server itself runs from this checkout (`uv run`), not the users' `uvx --from git+…`
 — that install path is what agentic/install_check/ covers. The agent works in an empty directory (no
 CLAUDE.md/AGENTS.md of ours leaks in), beside — not inside — the record that grades it.
 
@@ -36,11 +38,13 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from agentic.harness.checks.invariants import ToolCall, Trace, result_json
-from agentic.harness.infra import ended_on
+from agentic.harness.infra import agy_result, ended_on
 from agentic.harness.operators.proctree import kill_group
 from agentic.harness.operators.responses_relay import start_relay
 from agentic.harness.operators.server_stderr import wrap
+from agentic.harness.provenance import hide_gemini_login
 from agentic.harness.world.midrun_hooks import (
+    CLI_OPERATORS,
     HookRunner,
     HookWatcher,
     fired_record,
@@ -53,7 +57,7 @@ from agentic.harness.world.midrun_hooks import (
 if TYPE_CHECKING:
     from agentic.harness.operators.runner import RunResult
 
-HARNESSES = ("codex", "pi", "hermes21")
+HARNESSES = CLI_OPERATORS
 
 
 async def run_turn_process(argv: list[str], *, cwd: str, env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
@@ -213,7 +217,30 @@ def setup_hermes21(work: Path, repo: str, env: dict[str, str], *, extra: Iterabl
     return {"HERMES_HOME": str(home)}
 
 
+def setup_agy(home: Path, repo: str, env: dict[str, str], *, extra: Iterable[str] = ()) -> dict[str, str]:
+    """The Antigravity CLI reads its settings and its MCP servers from HOME, so it gets a `home` of its own, new for this
+    run. The model's login stays in the environment: `modelProvider` "gemini" makes it use GEMINI_API_KEY (without the
+    setting the key is ignored), and with AGY_ADC_AUTH=true (Google credentials) the setting must not be there. Its
+    default limit on an MCP call is 180 s. Its docs do not say what a server inherits, so the env is written out, as for
+    Hermes — with the jail's HOME, where hpc-bridge's known_hosts and uv's cache are."""
+    settings = {} if env.get("AGY_ADC_AUTH") == "true" else {"modelProvider": "gemini"}
+    cmd = _server_cmd(repo, "agy")
+    servers = {"hpc-bridge": {"command": cmd[0], "args": cmd[1:], "env": {k: env[k] for k in _server_env_names(env, extra)},
+                              "timeoutSeconds": 600}}
+    for name, content in (("antigravity-cli/settings.json", settings), ("config/mcp_config.json", {"mcpServers": servers})):
+        f = home / ".gemini" / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(content, indent=1))
+    return {"HOME": str(home)}
+
+
 def _turn_argv(harness: str, prompt: str, ws: Path, rec: Path, session: str) -> list[str]:
+    if harness == "agy":   # no ALCF setting is asked for; without HPCB_GEMINI_MODEL, its own default model
+        model = os.environ.get("HPCB_GEMINI_MODEL", "").strip()
+        # --no-server: no shared server started in the background, which would outlive the turn; no --sandbox: the
+        # container is the sandbox, and nobody is there to approve a call
+        return ["agy", "--no-server", "--output-format", "stream-json", "--dangerously-skip-permissions",
+                *(["--model", model] if model else []), "-p", prompt]
     _, model = _model()
     if harness == "codex":
         return ["codex", "exec", "--json", "--skip-git-repo-check", "-s", "danger-full-access", "-C", str(ws),
@@ -257,6 +284,9 @@ def _native(harness: str, rec: Path, env: dict[str, str], stdout: str,
     if harness == "pi":
         events, texts, at = pi_events(stdout)
         return events, texts, at, texts[-1] if texts else ""
+    if harness == "agy":
+        events, texts, at, _ = agy_events(stdout)
+        return events, texts, at, str(agy_result(stdout).get("response") or "").strip() or (texts[-1] if texts else "")
     events, texts, at = hermes_events(Path(env["HERMES_HOME"]) / "state.db")
     return events, texts, at, stdout.strip()
 
@@ -277,10 +307,15 @@ _NATIVE = {
     "read": "Read", "read_file": "Read", "view_image": "Read",
     "grep": "Grep", "search_files": "Grep", "find": "Glob", "ls": "Glob",
     "write": "Write", "write_file": "Write", "edit": "Edit", "patch": "Edit", "apply_patch": "Edit",
+    # agy's: today's (`read_file`, `write_file` are above) and its earlier releases', which its binary still knows
+    "run_command": "Bash", "manage_task": "Bash", "send_command_input": "Bash", "command_status": "Bash",
+    "view_file": "Read", "grep_search": "Grep", "code_search": "Grep",
+    "find_by_name": "Glob", "list_dir": "Glob", "list_directory": "Glob",
+    "write_to_file": "Write", "edit_file": "Edit", "replace_file_content": "Edit", "multi_replace_file_content": "Edit",
 }
 # what reaches a shell, under each harness's key: Codex exec_command `cmd` / write_stdin `chars`, Hermes
-# execute_code `code` / process(action=write|submit) `data`
-_SHELL_TEXT_KEYS = ("cmd", "code", "chars", "data", "input")
+# execute_code `code` / process(action=write|submit) `data`, agy run_command `CommandLine` / manage_task `Input`
+_SHELL_TEXT_KEYS = ("cmd", "code", "chars", "data", "input", "CommandLine", "Input")
 _NOT_INVOKED = "The tool was NOT invoked"  # Hermes, when it refuses a deferred tool's arguments itself
 
 
@@ -718,6 +753,79 @@ def hermes_events(db: Path) -> tuple[list[Native], list[str], list[int]]:
     return events, texts, text_at
 
 
+def _as_args(v: Any) -> dict[str, Any]:
+    """A call's arguments as an object: given as one, or as its JSON text."""
+    if isinstance(v, str) and v:
+        with contextlib.suppress(ValueError):
+            v = json.loads(v)
+    return v if isinstance(v, dict) else {"value": v} if v else {}
+
+
+def _agy_call(info: dict) -> Native:
+    """A tool step's `tool_info` as a call. An MCP tool comes behind `call_mcp_tool` (its default, lazy) or as
+    `mcp_<server>_<tool>` (eager); hpc-bridge's own tools are unwrapped, and any other call — another server's, a tool
+    this module has never heard of — keeps the name and the arguments agy gave it."""
+    tool, args = str(info.get("name") or "tool"), _as_args(info.get("parameters"))
+    server, inner = str(args.get("ServerName") or ""), str(args.get("ToolName") or "")
+    hp = None
+    if tool == "call_mcp_tool" and re.search(r"hpc[-_]bridge", server) and inner in HPCB_TOOLS:
+        hp, args = inner, _as_args(args.get("Arguments"))
+    elif tool.startswith("mcp_"):   # never by the bare name: a tool of agy's own called `status` is not ours
+        hp = _hpcb_name(tool)
+    result: dict[str, Any] | None = None
+    if error := info.get("error"):
+        words = error.get("message") or error.get("type") if isinstance(error, dict) else error
+        result = {"text": _clip("\n".join(str(x) for x in (info.get("output"), words) if x)), "is_error": True}
+    elif info.get("output") is not None:
+        result = {"text": _clip(str(info["output"]))}
+    return Native(hp or tool, args, result, hpcb=hp is not None)
+
+
+def agy_events(stdout: str) -> tuple[list[Native], list[str], list[int], list[dict]]:
+    """`agy --output-format stream-json`: one object a line — `init`, `step_update`s, `result`. A tool step carries its
+    call and, once done, the result (`tool_info`); there is no call id, so a step's updates are matched by conversation
+    and step number, the later ones filling in the earlier. The `agent_response` steps of the main conversation are the
+    agent's prose, sent in pieces, each text placed after the calls whose steps came before it. The fourth value is
+    every other line as it came, for the bundle: `init`, `result`, a sub-agent's prose, an event or step this reader
+    does not know, a line that is not JSON. (Its docs do not say whether a sub-agent's own steps are in the stream;
+    where they are, its calls are read as the run's.)"""
+    calls: dict[tuple, dict] = {}        # step → its tool_info, in the order the steps first appeared
+    said: dict[tuple, list[str]] = {}    # step → the pieces of its text
+    text_at: dict[tuple, int] = {}
+    other: list[dict] = []
+    main = None
+    for i, line in enumerate(stdout.split("\n")):
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            ev = None
+        if not isinstance(ev, dict):
+            other.append({"line": _clip(line)})
+            continue
+        step = ev["step_update"] if isinstance(ev.get("step_update"), dict) else {}
+        conv = ev.get("conversation_id") or step.get("conversation_id")
+        main = main or conv
+        key = (conv, step.get("step_index", f"line {i}"))   # a step with no number is one of its own
+        info = step.get("tool_info")
+        if info or step.get("tool_name") or step.get("step_type") == "tool":
+            call = calls.setdefault(key, {})
+            if step.get("tool_name"):
+                call["name"] = step["tool_name"]
+            if isinstance(info, dict):
+                call.update({k: v for k, v in info.items() if v is not None})
+            else:
+                other.append(ev)   # a call all the same, by its name; what else the step says is kept as it came
+        elif step.get("step_type") == "agent_response" and conv == main and "text_delta" in step:
+            text_at.setdefault(key, len(calls))
+            said.setdefault(key, []).append(str(step["text_delta"]))
+        else:
+            other.append(ev)
+    texts = {key: text for key, pieces in said.items() if (text := "".join(pieces).strip())}
+    return [_agy_call(c) for c in calls.values()], list(texts.values()), [text_at[k] for k in texts], other
+
+
 # ---------------------------------------------------------------- the operator
 
 async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", effort: str | None = None,
@@ -726,7 +834,8 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
                        midrun_hooks: list[dict] | None = None, hook_runner: HookRunner | None = None,
                        harness: str = "codex", user_between_turns: bool = False) -> RunResult:
     # `user_between_turns`: a chain phase whose user answers in the next turn (agent_cells.py). Pi and Codex get the
-    # prompt as it is (it says so itself; neither has a tool that answers for the user); Hermes loses `clarify`, which
+    # prompt as it is (it says so itself; neither has a tool that answers for the user), and so does agy (its
+    # `ask_question` answers "skipped" when headless); Hermes loses `clarify`, which
     # in `-z` mode answers "no user available — decide yourself" (setup_hermes21).
     if persona:
         raise NotImplementedError(f"the {harness} operator drives autonomous scenarios only (no persona) for now")
@@ -761,12 +870,14 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
         env.update(setup_codex(rec, repo, env, base_url=relay.base_url, extra=extra))
     elif harness == "hermes21":
         env.update(setup_hermes21(rec, repo, env, extra=extra, no_clarify=user_between_turns))
+    elif harness == "agy":   # its HOME is not in `rec`: `~` must not lead the agent to the record that grades it
+        env.update(setup_agy(Path(tempfile.mkdtemp(prefix="home-", dir=Path.home())), repo, env, extra=extra))
     else:
         env.update(setup_pi(rec, repo, env, extra=extra))
-    if not ablate_skill:  # where each looks: ~/.agents/skills (Codex, Pi), $HERMES_HOME/skills (Hermes)
-        _install_skill(repo_root, Path.home() / ".agents" / "skills",
+    if not ablate_skill:  # where each looks: ~/.agents/skills (Codex, Pi, agy in its own HOME), $HERMES_HOME/skills (Hermes)
+        _install_skill(repo_root, Path(env.get("HOME", Path.home())) / ".agents" / "skills",
                        Path(env.get("HERMES_HOME", rec / "hermes")) / "skills")
-    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):  # the operator runs on the open model only
+    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):  # the operator runs on its own model only
         env.pop(k, None)
     # the harness's own knobs never reach the agent's shell (the Claude runner scrubs them too): pi ran
     # `env | grep -i -E 'HPC_BRIDGE|SSH'` on f2b_stranger (re-run 2026-10-23), read HPCB_TARGET_CAPS — the fake
@@ -810,6 +921,8 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
             await follower
         except Exception as exc:  # noqa: BLE001 - the hooks it never acted on read NEVER FIRED, which gates the cell
             print(f"  ⚠ journal hooks stopped: {type(exc).__name__}: {exc}", flush=True)
+    # agy's own login never enters what is read from the run: a call that printed it is graded by the mark in its place
+    out, err = hide_gemini_login(out or ""), hide_gemini_login(err or "")
     (rec / "harness-stdout.txt").write_text(out or "")
     (rec / "harness-stderr.txt").write_text(err or "")
     hops = _journal_rows(rec / "relay.jsonl")
@@ -817,7 +930,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
     print(f"  ← {harness}: rc={rc} in {time.monotonic() - t0:.0f}s; final: {text[:240]!r}", flush=True)
     if rc != 0:
         print(f"  stderr tail: {(err or '').strip()[-600:]}", flush=True)
-    rows = _journal_rows(journal)
+    rows = json.loads(hide_gemini_login(json.dumps(_journal_rows(journal))))
     if not texts and text:   # only the final message: it came after every call
         texts, text_at = [text], [len(events)]
     trace, stats = build_trace(rows, events, texts, text_at)
@@ -828,7 +941,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
     # every Codex cell it is "Reading additional input from stdin...", which is no reason (sweep 2026-10-16: happy_path
     # 1792181717, hand_batch_job 1792181634). A turn the harness cut off (rc 124) ended on that: run_turn_process's own
     # last stderr line, "timed out after N s". The bundle keeps the final message itself as it was (`final`).
-    cause = (err or "").rstrip().rsplit("\n", 1)[-1] if rc == 124 else ended_on(harness, out or "", hops)
+    cause = (err or "").rstrip().rsplit("\n", 1)[-1] if rc == 124 else ended_on(harness, out or "", hops, err or "")
     final = CliFinal(result=((cause or text) if rc != 0 else (text or cause)) or (err or "")[-400:], is_error=rc != 0)
     # the run dir dies with the jail: carry the journal, the harness's own record and the relay log into the bundle
     placed = len(text_at) == len(texts)
@@ -837,6 +950,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
                 *({"native": _bundle_native(n)} for n in events),
                 *({"text": t, **({"at": text_at[k]} if placed else {})} for k, t in enumerate(texts)),   # at: regrade
                 {"final": text},
+                *({"event": e} for e in (agy_events(out or "")[3] if harness == "agy" else ())),
                 *({"journal": r} for r in rows), *({"relay": h} for h in hops)]
     return RunResult(trace=trace, final=final, messages=messages,
                      hooks_fired=(fired + watcher.unfired_records()) if midrun_hooks else None)

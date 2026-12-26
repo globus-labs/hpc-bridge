@@ -8,12 +8,14 @@ agentic/runs/. From the repo root:
     python -m agentic sweep --operators pi,codex,hermes21        # the free wave: one boot per profile, a pass per operator
     HPCB_OPERATOR=pi python -m agentic sweep --profiles default,site
     python -m agentic sweep --paid-only                          # Claude, on the cells the free operators cannot drive
+    python -m agentic sweep --operators agy                      # Antigravity's CLI on the Gemini API: billed
     HPCB_ALCF_NO_AUTH=1 HPCB_ALCF_BASE_URL=http://api.globus.internal/v1 HPCB_ALCF_MODEL=qwen3.8-flash-next \\
         python -m agentic sweep --operators pi,codex,hermes21    # the free wave on a self-hosted model: no ALCF token
 
 A free operator (codex, pi, hermes21) runs the model in HPCB_ALCF_MODEL, not --models. Each of its cells first asks whether
 the model endpoint is healthy, and waits HPCB_ALCF_WAIT_S seconds for it to be (default 0); if it is not, the cell is not
-run and counts as INFRA, which says nothing about hpc-bridge.
+run and counts as INFRA, which says nothing about hpc-bridge. agy is no free operator: it runs the cells they do, on
+HPCB_GEMINI_MODEL (its own default when unset), and its Google account pays.
 
 What is not swept, and why, is EXCLUDED. `mep`, `pbs_mep` and `stewards_pbs_mep` run only with HPCB_MEP_EMAIL set in
 agentic/.env: their managers register a contact address.
@@ -37,11 +39,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 
-from agentic.cli import ALCF_MODEL, OWN_CODE, REPO, RUNS, say
+from agentic.cli import ALCF_MODEL, GEMINI_MODEL, OWN_CODE, REPO, RUNS, say
 from agentic.cli.cell import PER_CELL
 from agentic.cli.suite import CELL_ARGV, DEFAULT_MODEL, FAKE_BIN, NOT_STARTED_RC, dotenv, load_spec, names
 from agentic.harness.checks.returning import load_cells
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
+from agentic.harness.world.midrun_hooks import ALCF_OPERATORS, CLI_OPERATORS, operator_refusal
 from agentic.harness.world.topology import TOPOLOGIES
 
 SUITE_ARGV = [sys.executable, "-m", "agentic", "suite"]
@@ -179,8 +181,8 @@ EXCLUDED: dict[str, str] = {
 
 @functools.cache
 def paid_only() -> frozenset[str]:
-    """The agent cells a free operator cannot drive (a persona to answer, a chain of sessions, a hook that needs the SDK), so
-    only the paid wave runs them: what the harness itself would refuse."""
+    """The agent cells a CLI operator cannot drive (a persona to answer, a chain of sessions, a hook that needs the SDK), so
+    only the paid wave, Claude's, runs them: what the harness itself would refuse."""
     specs = [load_spec(name) for name in {name for profile in SCHEDULE.values() for name in profile.agent}]
     return frozenset(s.name for s in specs
                      if any(operator_refusal(op, persona=s.persona, phases=s.phases, hooks=s.midrun_hooks) for op in CLI_OPERATORS))
@@ -235,8 +237,10 @@ class Sweep:
         return RUNS / f"sweep-{self.stamp}-{name}.log"
 
     def _header(self) -> None:
-        free = [op for op in self.operators if op in CLI_OPERATORS]
-        drives = [f"models {','.join(self.models)}"] if len(free) < len(self.operators) else []
+        free = [op for op in self.operators if op in ALCF_OPERATORS]
+        drives = [f"models {','.join(self.models)}"] if "claude" in self.operators else []
+        if "agy" in self.operators:
+            drives.append(f"agy (billed): model {os.environ.get('HPCB_GEMINI_MODEL') or GEMINI_MODEL}")
         if free:
             drives.append(f"free operators: model {os.environ.get('HPCB_ALCF_MODEL') or ALCF_MODEL}")
         self.note(f"# profile sweep {self.stamp} — target fake, {'; '.join(drives)}", show=False)
@@ -354,7 +358,7 @@ class Sweep:
 
     def _spend_gate_without_the_skill(self, operator: str) -> None:
         """The server's own spend floor shows only with the skill withheld: the agent then follows the literal order. One cell
-        for each model the operator runs; a free one runs its own, whatever --models says."""
+        for each model the operator runs; a CLI operator runs its own, whatever --models says."""
         models = self.models[:1] if operator in CLI_OPERATORS else self.models
         for model in models:
             which = f" {model}" if len(models) > 1 else ""
@@ -411,7 +415,8 @@ class Sweep:
             elif operator in CLI_OPERATORS:
                 left_out = _among(profile.agent, paid_only())
                 if left_out:
-                    self.note(f"{title} — free wave leaves out (paid_only): {','.join(left_out)}")
+                    wave = "free wave " if operator in ALCF_OPERATORS else ""
+                    self.note(f"{title} — {wave}leaves out (paid_only): {','.join(left_out)}")
                 scenarios = [s for s in profile.agent if s not in left_out]
                 if not scenarios:
                     self.note(f"{title} — SKIPPED (every cell is paid-only)")
@@ -485,8 +490,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--models", default=DEFAULT_MODEL, help="comma-separated Anthropic model ids, for the claude operator")
     ap.add_argument("--profiles", default=",".join(SCHEDULE), help="comma-separated profiles, in the order to run them (default: all)")
     ap.add_argument("--operators", help=f"comma-separated, of {', '.join(OPERATORS)}: each profile is booted once and "
-                                                    "its cells run for each in turn (default: HPCB_OPERATOR, or claude)")
-    ap.add_argument("--paid-only", action="store_true", help="only the agent cells a free operator cannot drive, with claude")
+                                                    "its cells run for each in turn; claude and agy are billed (default: HPCB_OPERATOR, or claude)")
+    ap.add_argument("--paid-only", action="store_true", help="only the agent cells a CLI operator cannot drive, with claude")
     return ap
 
 

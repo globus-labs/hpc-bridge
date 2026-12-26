@@ -7,6 +7,7 @@ to set once:
 
     CLAUDE_CODE_OAUTH_TOKEN   the Claude subscription's login, from `claude setup-token`: preferred, far cheaper
     ANTHROPIC_API_KEY         API credits, when there is no subscription login
+    GEMINI_API_KEY            the Gemini API's, for HPCB_OPERATOR=agy alone (billed)
     HPCB_TEST_SSH_KEY         the pool user's private key (default: the target's own, ~/.ssh/hpcbridge-test on globus1)
     HPCB_TEST_SSH_USER        the pool user, never an admin (default hpcbridge-test)
     HPCB_TEST_GLOBUS_DB       a Globus storage.db, for the scenarios that register an endpoint
@@ -41,13 +42,14 @@ from agentic.cli import ALCF_MODEL, BUILD_RETRY_WAITS_S, OWN_CODE, REPO, RUNS, s
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import admin_tap, node_actions, targets, topology
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS
+from agentic.harness.world.midrun_hooks import ALCF_OPERATORS, CLI_OPERATORS
 
 JAIL_REPO = "/work/hpc-bridge"                         # this checkout, in the jail
 JAIL_RUNS = f"{JAIL_REPO}/agentic/runs"
 JAIL_PYTHON = f"{JAIL_REPO}/.venv/bin/python"
 
 OPERATORS = ("claude", *CLI_OPERATORS, "script")
+GOOGLE_CREDENTIALS = "/run/secrets/google_credentials.json"   # where the jail finds the file, for agy
 ALCF_BASE_URL = "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1"
 # One cell's settings, which the suite gives each cell: a line left in .env must not change every one of them.
 PER_CELL = frozenset({"HPCB_MODEL", "HPCB_EFFORT", "HPCB_PERSONA", "HPCB_NO_SKILL", "HPCB_RUNID"})
@@ -155,8 +157,8 @@ class CellConfig:
 
     @property
     def free(self) -> bool:
-        """An operator on an ALCF-hosted model, with no Anthropic login."""
-        return self.operator in CLI_OPERATORS
+        """An operator on an ALCF-hosted model, with no login that is billed."""
+        return self.operator in ALCF_OPERATORS
 
 
 def settle(scenario: str) -> CellConfig:
@@ -166,7 +168,7 @@ def settle(scenario: str) -> CellConfig:
     operator = env.get("HPCB_OPERATOR") or "claude"
     if operator not in OPERATORS:   # the jail would run its default for a name it does not know: paid Claude
         refuse(f"RESULT: SETUP FAILED — unknown operator '{operator}' "
-               "(HPCB_OPERATOR is claude, codex, pi, hermes21 or script)", 2)
+               f"(HPCB_OPERATOR is {', '.join(OPERATORS[:-1])} or {OPERATORS[-1]})", 2)
     login = sign_in(operator, env)
     target_name = env.get("HPCB_TARGET") or targets.DEFAULT_TARGET
     try:
@@ -186,6 +188,8 @@ def settle(scenario: str) -> CellConfig:
     optional = ["HPCB_RETURNING_CELL", "HPC_BRIDGE_SEARCH_INDEX"]
     if operator in CLI_OPERATORS:
         optional += ["HPCB_CLI_TURN_TIMEOUT_S", "HPCB_BENCHMARK_MODE"]
+    if operator == "agy":
+        optional.append("HPCB_GEMINI_MODEL")
     if operator == "script":
         optional.append("HPCB_SCRIPT_TIMEOUT_S")
     # an isolated jail's own network is not the cluster's
@@ -202,7 +206,7 @@ def settle(scenario: str) -> CellConfig:
         git_describe=capture("git", "-C", str(REPO), "describe", "--always", "--dirty", "--abbrev=12") or "unknown",
         model=env.get("HPCB_MODEL") or "", effort=env.get("HPCB_EFFORT") or "", persona=env.get("HPCB_PERSONA") or "",
         no_skill=bool(env.get("HPCB_NO_SKILL")), probe_wait_s=env.get("HPCB_ALCF_WAIT_S") or "0",
-        host_tunnel=operator in CLI_OPERATORS and "host.docker.internal" in env.get("HPCB_ALCF_BASE_URL", ""),
+        host_tunnel=operator in ALCF_OPERATORS and "host.docker.internal" in env.get("HPCB_ALCF_BASE_URL", ""),
         passed_on=tuple(name for name in optional if env.get(name)),
         cluster_network=own_network or env.get("HPCB_FAKE_NETWORK") or f"{targets.fake_project()}_default",
         netns_image=env.get("HPCB_NETNS_IMAGE") or "hpcb-fake:latest",
@@ -232,7 +236,10 @@ def sign_in(operator: str, env: MutableMapping[str, str]) -> tuple[str, ...]:
     if operator == "script":
         say("operator: script (the scenario's own tool-call SCRIPT) — no model, no auth needed")
         return ()
-    if operator in CLI_OPERATORS:
+    if operator == "agy":
+        say("operator: agy (the Gemini API) — billed to the Google account that signs in")
+        return sign_in_to_gemini(env)
+    if operator in ALCF_OPERATORS:
         say(f"operator: {operator} (ALCF-hosted model) — no Anthropic auth needed")
         sign_in_to_alcf(env)
         if env.get("CLAUDE_CODE_OAUTH_TOKEN"):   # cli_runner keeps it from the operator: only the simulated user has it
@@ -248,6 +255,20 @@ def sign_in(operator: str, env: MutableMapping[str, str]) -> tuple[str, ...]:
         say("auth: API key (ANTHROPIC_API_KEY) — billed as API credits")
         return ("-e", "ANTHROPIC_API_KEY")
     refuse("ERROR: set CLAUDE_CODE_OAUTH_TOKEN ('claude setup-token', needs Pro/Max) or ANTHROPIC_API_KEY")
+
+
+def sign_in_to_gemini(env: MutableMapping[str, str]) -> tuple[str, ...]:
+    """The options for agy: the API key, or with AGY_ADC_AUTH=true (its own switch) a Google credentials file, read-only."""
+    if env.get("AGY_ADC_AUTH") == "true":
+        file = env.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+        if Path(file).is_file():
+            project = [name for name in ("GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION") if env.get(name)]
+            return ("-e", "AGY_ADC_AUTH=true", "-e", f"GOOGLE_APPLICATION_CREDENTIALS={GOOGLE_CREDENTIALS}",
+                    "-v", f"{file}:{GOOGLE_CREDENTIALS}:ro", *_by_name(project))
+    elif env.get("GEMINI_API_KEY"):
+        return ("-e", "GEMINI_API_KEY")
+    refuse("RESULT: SETUP FAILED — agy has no Gemini login: set GEMINI_API_KEY, or AGY_ADC_AUTH=true with "
+           "GOOGLE_APPLICATION_CREDENTIALS naming a Google credentials file", 2)
 
 
 def sign_in_to_alcf(env: MutableMapping[str, str]) -> None:
