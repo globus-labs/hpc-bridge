@@ -66,6 +66,8 @@ def test_a_free_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path)
     assert suite.free_model() is None
     (tmp_path / "agentic" / ".env").write_text("HPCB_OPERATOR=pi\nHPCB_ALCF_MODEL=qwen-from-env\n")
     assert suite.free_model() == "qwen-from-env"
+    monkeypatch.setenv("HPCB_OPERATOR", "alcf")
+    assert suite.short_model(JOB.model) == "qwen-from-env"
     monkeypatch.setenv("HPCB_OPERATOR", "claude")
     full = Job("happy_path", "claude-opus-5", "high", "budget_hawk", "skill")
     assert full.name == "happy_path · opus/high/budget_hawk ~skill"

@@ -239,13 +239,16 @@ def test_an_operator_it_does_not_know_is_refused(checkout, operator):
     assert not ran.uv and not ran.calls
 
 
+ALCF = {"ALCF_INFERENCE_TOKEN", "HPCB_ALCF_BASE_URL", "HPCB_ALCF_MODEL"}   # what the jail is given, by name
+
+
 def test_a_free_operators_bearer_is_minted_on_the_host_and_handed_on_by_name(checkout):
     ran = checkout.run(HPCB_OPERATOR="pi", STUB_MINTED=LOGIN)
-    assert ran.rc == 0 and "note: CLAUDE_CODE_OAUTH_TOKEN unset" in ran.out, ran.out
+    assert ran.rc == 0 and "human-sim: the ALCF model" in ran.out, ran.out   # no Claude login: it plays the user as well
     mint, probe = ran.uv
     assert mint[-2:] == [str(checkout.agentic / "harness/operators/inference_auth_token.py"), "get_access_token"]
     assert "agentic.harness.operators.alcf_probe" in probe
-    assert {"ALCF_INFERENCE_TOKEN", "HPCB_ALCF_BASE_URL", "HPCB_ALCF_MODEL"} <= set(ran.option("-e"))
+    assert set(ran.option("-e")) >= ALCF
     for line in (f"ALCF_INFERENCE_TOKEN={LOGIN}", f"HPCB_ALCF_BASE_URL={cell.ALCF_BASE_URL}",
                  f"HPCB_ALCF_MODEL={cell.ALCF_MODEL}"):
         assert line in ran.jail_env and line in (checkout.tmp / "uv.env").read_text()
@@ -257,6 +260,59 @@ def test_a_free_operator_gets_the_simulated_users_login_too(checkout):
     assert ran.rc == 0 and "human-sim: Claude subscription token forwarded" in ran.out, ran.out
     assert {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY="} <= set(ran.option("-e"))
     assert len(ran.uv) == 1 and "ALCF_INFERENCE_TOKEN=given" in ran.jail_env   # one given is used: nothing is minted
+
+
+def test_an_alcf_cell_is_free_whoever_has_a_claude_login(checkout):
+    """The `alcf` operator talks to a simulated user. A Claude login in .env must not make that user a paid one unasked."""
+    ran = checkout.run(HPCB_OPERATOR="alcf", STUB_MINTED=LOGIN, CLAUDE_CODE_OAUTH_TOKEN="a-claude-login",
+                       HPCB_CLI_TURN_TIMEOUT_S="9")
+    given = set(ran.option("-e"))
+    assert ran.rc == 0 and "human-sim: the ALCF model" in ran.out, ran.out
+    assert given >= {"HPCB_OPERATOR=alcf", "HPCB_CLI_TURN_TIMEOUT_S", *ALCF} and "CLAUDE_CODE_OAUTH_TOKEN" not in given
+    assert ran.jail[-3:] == ["a_cell", "--operator", "alcf"]
+    assert f"ALCF_INFERENCE_TOKEN={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls) + str(ran.uv)
+
+
+def test_an_alcf_cells_user_is_claude_when_that_is_asked_for(checkout):
+    ran = checkout.run(HPCB_OPERATOR="alcf", HPCB_SIM_BACKEND="claude", ALCF_INFERENCE_TOKEN="given",
+                       CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
+    assert ran.rc == 0 and "human-sim: Claude subscription token forwarded" in ran.out, ran.out
+    assert set(ran.option("-e")) >= {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY=", "HPCB_SIM_BACKEND", *ALCF}
+
+
+def test_a_free_cell_with_nobody_to_play_its_user_says_so(checkout):
+    ran = checkout.run(HPCB_OPERATOR="codex", HPCB_SIM_BACKEND="claude", ALCF_INFERENCE_TOKEN="given")
+    assert ran.rc == 0 and "note: HPCB_SIM_BACKEND=claude needs CLAUDE_CODE_OAUTH_TOKEN" in ran.out, ran.out
+    assert "human-sim:" not in ran.out and "CLAUDE_CODE_OAUTH_TOKEN" not in ran.option("-e")
+
+
+@pytest.mark.parametrize("login", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"])
+def test_a_claude_cells_user_can_be_the_alcf_model(checkout, login):
+    """It then needs both logins. The bearer is minted, handed on and asked about first, as in a free operator's cell."""
+    ran = checkout.run(HPCB_OPERATOR="claude", HPCB_SIM_BACKEND="alcf", STUB_MINTED=LOGIN, **{login: "a-claude-login"},
+                       HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1")
+    assert ran.rc == 0 and "human-sim: the ALCF model (HPCB_SIM_BACKEND=alcf)" in ran.out, ran.out
+    mint, probe = ran.uv
+    assert mint[-1] == "get_access_token" and "--no-stream" in probe and probe[probe.index("--operator") + 1] == "claude"
+    assert set(ran.option("-e")) >= {login, "HPCB_SIM_BACKEND", *ALCF}
+    assert f"ALCF_INFERENCE_TOKEN={LOGIN}" in ran.jail_env and f"HPCB_ALCF_MODEL={cell.ALCF_MODEL}" in ran.jail_env
+    assert "--add-host=host.docker.internal:host-gateway" in ran.jail
+    seen = ran.out + "".join(ran.calls) + str(ran.uv)
+    assert LOGIN not in seen and "a-claude-login" not in seen
+
+
+def test_a_claude_cell_whose_user_does_not_answer_is_not_launched(checkout):
+    ran = checkout.run(HPCB_OPERATOR="claude", HPCB_SIM_BACKEND="alcf", ALCF_INFERENCE_TOKEN="given",
+                       CLAUDE_CODE_OAUTH_TOKEN=LOGIN, STUB_UV_RC="4")
+    assert ran.rc == 4 and _nothing_started(ran), ran.out
+
+
+@pytest.mark.parametrize("backend", [None, "claude"])
+def test_a_claude_cell_asks_alcf_nothing_by_itself(checkout, backend):
+    ran = checkout.run(HPCB_OPERATOR="claude", HPCB_SIM_BACKEND=backend, CLAUDE_CODE_OAUTH_TOKEN=LOGIN,
+                       ALCF_INFERENCE_TOKEN="given", HPCB_ALCF_BASE_URL="http://host.docker.internal:1/v1")
+    assert ran.rc == 0 and not ran.uv and not ALCF & set(ran.option("-e")), ran.out
+    assert "--add-host=host.docker.internal:host-gateway" not in ran.jail
 
 
 def test_a_bearer_that_cannot_be_minted_ends_the_cell(checkout):
@@ -293,9 +349,10 @@ def test_a_cell_whose_model_does_not_answer_is_not_launched(checkout, probe_rc, 
     assert LOGIN not in str(asked) and f"ALCF_INFERENCE_TOKEN={LOGIN}" in (checkout.tmp / "uv.env").read_text()
 
 
-def test_codex_is_probed_once_without_streaming(checkout):
-    """Its relay does not stream."""
-    ran = checkout.run(HPCB_OPERATOR="codex", ALCF_INFERENCE_TOKEN=LOGIN)
+@pytest.mark.parametrize("operator", ["codex", "alcf"])
+def test_an_operator_that_does_not_stream_is_probed_once_without_streaming(checkout, operator):
+    """Codex's relay does not, nor does the native loop."""
+    ran = checkout.run(HPCB_OPERATOR=operator, ALCF_INFERENCE_TOKEN=LOGIN)
     [asked] = ran.uv
     assert ran.rc == 0 and ran.jail and "--no-stream" in asked and asked[asked.index("--wait-s") + 1] == "0"
 

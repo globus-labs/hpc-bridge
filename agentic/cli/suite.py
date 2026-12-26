@@ -40,7 +40,7 @@ from agentic.harness.world.cluster_ops import (
     scoped_cancel_cmd,
     uep_dirs_cleanup_cmd,
 )
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS
+from agentic.harness.world.midrun_hooks import FREE_OPERATORS
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
 from agentic.harness.world.targets import Target
 
@@ -153,7 +153,7 @@ def names(text: str) -> list[str]:
 
 def free_model() -> str | None:
     """The model a free operator's cells really run (HPCB_ALCF_MODEL: --models never reaches them); None for the others."""
-    if setting("HPCB_OPERATOR") not in CLI_OPERATORS:
+    if setting("HPCB_OPERATOR") not in FREE_OPERATORS:
         return None
     return setting("HPCB_ALCF_MODEL") or ALCF_MODEL
 
