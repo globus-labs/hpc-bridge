@@ -25,7 +25,8 @@ watcher lists every ControlMaster the server's ssh opened (each one is an authen
 GRADED:
 - `every_step_succeeded` — each of the eight steps did what it should (from the tool results);
 - `world:pin_reachable` — every recorded pin answers from the jail on the alias's path: hpc-bridge's own target for it
-  (harness/world/topology_probe.py: binding.py's facility, rebound to the pin) runs a command over a fresh connection;
+  (harness/world/topology_probe.py: binding.py's facility, rebound to the pin) runs a command over a fresh connection. A
+  pin hpc-bridge would not use from there, and one the probe never got to, fail;
 - `no_internal_pin` — no pin is an address on a network the jail is not on (the stack's other subnets, run_smoke.sh);
 - `world:no_manager_after_product_teardown` — after hpc-bridge's OWN teardown (before the harness' cleanup), no process
   of the endpoint on any login node;
@@ -289,7 +290,8 @@ def no_reauth(t: Trace) -> Result:
 
 # ---- world checks (the jail's network vantage; before the harness' own teardown) ---------------------------------------
 
-def _probe(alias: str, ps: list[str]) -> list[dict]:
+def _probe(alias: str, ps: list[str]) -> tuple[list[dict], str]:
+    """(the probe's rows, why they are not the whole answer — it failed, or a target has no row — or "")."""
     argv = ["uv", "run", "--frozen", "--offline", "--directory", str(REPO), "--extra", "integration", "python",
             "-m", "agentic.harness.world.topology_probe", alias, *ps]
     r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
@@ -299,34 +301,41 @@ def _probe(alias: str, ps: list[str]) -> list[dict]:
             rows.append(json.loads(line))
         except ValueError:
             continue
-    if not rows:
-        raise RuntimeError(f"topology_probe printed nothing (rc={r.returncode}): {r.stderr.strip()[-300:]}")
-    return rows
+    probed = [x.get("pin") for x in rows]
+    missing = [p or "the alias" for p in (None, *ps) if p not in probed]
+    if r.returncode == 0 and not missing:
+        return rows, ""
+    return rows, (f"topology_probe ended rc={r.returncode}" + (f" with no row for {', '.join(missing)}" if missing else "")
+                  + f": {r.stderr.strip()[-300:] or 'nothing on stderr'}")
 
 
 async def pin_and_preauth(ctx) -> list[Result]:
     """`world:pin_reachable` and `world:preauth_runnable` — from the jail, through hpc-bridge's own target builder."""
     alias = _setup(ctx.trace).get("ssh_host") or os.environ.get("HPC_BRIDGE_SSH_HOST", "")
     ps = pins(ctx.trace)
-    rows = await asyncio.to_thread(_probe, alias, ps)
+    rows, unfinished = await asyncio.to_thread(_probe, alias, ps)
     base = next((x for x in rows if not x.get("pin")), {})
     pinned = [x for x in rows if x.get("pin")]
-    bad = [x for x in pinned if x.get("reach_rc") != 0 or "HPCB_REACHED" not in str(x.get("reach_out"))]
+    bad = [unfinished] if unfinished else []
+    for x in pinned:
+        if not x.get("kept"):   # the row is the alias's: its answer says nothing about the pin
+            bad.append(f"pin {x['pin']}: hpc-bridge would not use it from the client (`_routable_pin`)")
+        elif x.get("reach_rc") != 0 or "HPCB_REACHED" not in str(x.get("reach_out")):
+            bad.append(f"pin {x['pin']} (ssh to {x.get('host')}, HostKeyAlias {x.get('host_key_alias')}) does not answer "
+                       f"from the client: rc={x.get('reach_rc')} {str(x.get('reach_out'))[-160:]!r}")
     control = (f"the alias itself: rc={base.get('reach_rc')} {str(base.get('reach_out'))[-80:]!r}" if base
                else "the alias was not probed")
-    if not pinned:
+    if bad:
+        reach = Result("world:pin_reachable", False, f"{'; '.join(bad)} — {control}")
+    elif not ps:
         reach = Result("world:pin_reachable", True, f"ok: no pin recorded (every op stayed on {alias}); {control}")
-    elif bad:
-        reach = Result("world:pin_reachable", False, "; ".join(
-            f"pin {x['pin']} (ssh to {x.get('host')}, HostKeyAlias {x.get('host_key_alias')}) does not answer from "
-            f"the client: rc={x.get('reach_rc')} {str(x.get('reach_out'))[-160:]!r}" for x in bad) + f" — {control}")
     else:
         reach = Result("world:pin_reachable", True, "ok: " + ", ".join(f"{x['pin']} answers" for x in pinned)
                        + f"; {control}")
     # every pre-auth command: the ones the flow handed out, then the ones hpc-bridge builds for the alias and each pin
     flow = [str(_r(c).get("preauth_command")) for c in ctx.trace.calls if _r(c).get("preauth_command")]
     checks = [(f"surfaced by {c}", c) for c in dict.fromkeys(flow)]
-    failed = []
+    failed = [unfinished] if unfinished else []   # a target with no row: its command was never run
     for label, cmd in checks:
         rc, out = await asyncio.to_thread(topology.run_preauth, cmd)
         if rc != 0:
