@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +42,20 @@ exit "$(cat "$STUB_DIR/ssh.rc" 2>/dev/null || echo 0)"
 _CHILD = r'''
 import json, os, sys
 from pathlib import Path
+def _open_files():
+    found = []
+    for fd in range(3, 256):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        found.append(fd)
+    return found
 run = json.loads(Path(os.environ["HPCB_FACILITY_RUN"]).read_text())
 folder = Path(run["folder"])
 Path(os.environ["STUB_DIR"], "child.json").write_text(json.dumps(
     {"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd(), "run": run,
+     "open": [[s.st_dev, s.st_ino] for s in map(os.fstat, _open_files())],
      "limits": json.loads((folder / "limits.json").read_text()), "catalog": (folder / "catalog.yaml").read_text(),
      "ledger": json.loads((folder.parent.parent / "spend.json").read_text())}))
 '''
@@ -206,10 +216,45 @@ def _refused(desk: Desk, *args: str) -> str:
     ("facility:midway3", "has no entry in hpc-bridge's catalog"),
     ("facility:polaris", "no settings for polaris"),
     ("facility:anvil:facility", "no account and runs block for anvil's facility route"),
-    ("facility:deltaai:facility", "has no facility route")])
+    ("facility:deltaai:facility", "has no facility route"),
+    ("facility:delta", "a GPU block is opt-in")])
 def test_a_facility_without_an_entry_or_settings_is_refused(desk, target, why):
-    desk.settings(deltaai={"gpu": True, "accounts": {"personal": "x"}, "runs": {"personal": {"cap": "0.3 GPU-hours"}}})
+    gpu = {"accounts": {"personal": "x"}, "runs": {"personal": {"cap": "0.3 GPU-hours"}}}
+    desk.settings(deltaai={"gpu": True, **gpu}, **({"delta": gpu} if target == "facility:delta" else {}))
     assert why in _refused(desk, "--target", target, "a_scenario")
+
+
+def test_a_paused_facility_is_refused(desk, monkeypatch):
+    load = manifest.load_manifest
+    monkeypatch.setattr(manifest, "load_manifest", lambda **kw: [replace(f, paused="moved house") for f in load(**kw)])
+    assert "crux is paused in live/facilities.yaml: moved house" in _refused(desk)
+
+
+def test_a_personal_route_whose_compute_nodes_take_no_commands_is_refused(desk, monkeypatch):
+    entries = manifest.seed_entries()
+    crux = entries["crux"]
+    no_way = {"compute": crux.compute.model_copy(update={"node_exchange": "none"})}
+    monkeypatch.setattr(manifest, "seed_entries", lambda: {**entries, "crux": crux.model_copy(update=no_way)})
+    assert "cannot take commands on the personal route" in _refused(desk, "--target", "facility:crux:personal", "a_scenario")
+
+
+def test_the_live_folder_is_never_hpc_bridges_own_state(desk):
+    os.environ["HPC_BRIDGE_LIVE_DIR"] = str(desk.tmp / "home" / ".hpc-bridge" / "live")
+    assert "is hpc-bridge's own state" in _refused(desk)
+    assert not (desk.tmp / "home" / ".hpc-bridge").exists()
+
+
+def test_a_ledger_that_cannot_be_read_is_refused(desk):
+    """Never taken for a month with nothing spent."""
+    desk.root.mkdir()
+    desk.ledger.write_text('{"entries": [{"spe')
+    assert "spend.json" in _refused(desk)
+
+
+def test_a_run_id_is_used_once(desk):
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    (desk.tmp / "child.json").unlink()
+    assert "is there already: give another HPCB_RUNID" in _refused(desk)
 
 
 @pytest.mark.parametrize("operator", ["codex", "pi", "hermes21", "agy"])
@@ -236,7 +281,18 @@ def test_an_operator_with_a_shell_of_its_own_is_refused(desk, operator):
     ("TRUST_HOST_KEY = False\n", "TRUST_HOST_KEY"),
     ('FACILITY_ID = "anvil"\n', "is about another facility"),
     ('POSTCHECKS = [{"name": "x", "cmd": "true"}]\n', "commands of its own on the login node (POSTCHECKS)"),
-    ('TARGETS = ["facility"]\nPOSTCHECKS = [{"name": "x", "cmd": "true", "on": "local"}]\n', "runs commands on this machine")])
+    ('TARGETS = ["facility"]\nPOSTCHECKS = [{"name": "x", "cmd": "true", "on": "local"}]\n', "runs commands on this machine"),
+    ('WORLD_CHECKS = [lambda *a: None]\n', "commands of its own on the login node (WORLD_CHECKS)"),
+    ('MIDRUN_HOOKS = [{"after_tool": "status", "cmd": "true"}]\n', "commands of its own on the login node (MIDRUN_HOOKS)"),
+    ('INTERPHASE_SETUP = ["true"]\n', "commands of its own (INTERPHASE_SETUP)"),
+    ('SEED_FACILITY_CACHE = True\n', "needs a prepared state or login (SEED_FACILITY_CACHE)"),
+    ('NO_GLOBUS_DB = True\n', "needs a prepared state or login (NO_GLOBUS_DB)"),
+    ('TEARDOWN = "leave"\n', "leaves its endpoint running"),
+    ('KEEP_RUNNING = ["mine"]\n', "leaves jobs running"),
+    ('PHASES = [{"script": SCRIPT, "server": "0.1.39"}, {"script": SCRIPT}]\n', "would run outside the spend guard"),
+    ('OPERATORS = ["claude"]\n', "is for the operators claude, not script"),
+    ('SCRIPT = None\n', "operator script cannot drive a_scenario"),
+    ('PERSONA = "cooperative"\n', "operator script cannot drive a_scenario: an interactive persona")])
 def test_a_scenario_that_does_not_fit_is_refused(desk, source, why):
     desk.scenario('async def SCRIPT(ops): pass\n' + source)
     assert why in _refused(desk)
@@ -253,6 +309,17 @@ def test_a_month_with_nothing_left_is_refused(desk):
     assert "0.01 node-hours for this run" in desk.out         # what is left, when it is less than the settings' cap
     desk.spent(0.01)
     assert "no spend left" in _refused(desk)
+
+
+def test_a_month_spent_while_the_run_was_made_ready_is_refused(desk, monkeypatch):
+    """The live runner may have booked it since the plan was made."""
+    def signed_in(**kw):
+        desk.spent(20)
+        return WORKS
+    monkeypatch.setattr(live, "globus_state", signed_in)
+    assert desk.run("--target", "facility:crux", "a_scenario") == 2
+    assert "month was spent meanwhile" in desk.out and not desk.child and len(desk.entries) == 1
+    assert list((desk.root / "agentic").iterdir()) == []
 
 
 def test_a_run_is_refused_while_another_holds_the_lock(desk):
@@ -276,6 +343,26 @@ def test_a_missing_sign_in_is_refused_and_leaves_nothing_behind(desk):
     assert list((desk.root / "agentic").iterdir()) == []
 
 
+@pytest.mark.parametrize(("route", "consent"), [("facility", False), ("personal", True)])
+def test_a_personal_route_needs_the_consent_its_compute_commands_travel_by(desk, monkeypatch, route, consent):
+    asked: list[dict[str, bool]] = []
+    monkeypatch.setattr(live, "globus_state", lambda **kw: asked.append(kw) or WORKS)
+    assert desk.run("--target", f"facility:crux:{route}", "a_scenario") == 0, desk.out
+    assert asked == [{"node_blocks": consent}]
+
+
+def test_a_sign_in_that_fails_leaves_nothing_behind(desk, monkeypatch):
+    def fails(*args, **kw):
+        raise SystemExit(2)
+    monkeypatch.setattr(cell, "sign_in", fails)                       # the operator's model login
+    assert desk.run("--target", "facility:crux", "a_scenario") == 2
+    assert "no model login for operator script" in desk.out and not desk.child and not desk.entries
+    assert list((desk.root / "agentic").iterdir()) == []
+    monkeypatch.setattr(live, "globus_state", lambda **kw: fails())   # and an end that nobody foresaw
+    desk.run("--target", "facility:crux", "a_scenario")
+    assert not desk.child and not desk.entries and list((desk.root / "agentic").iterdir()) == []
+
+
 def test_claude_is_refused_without_its_login_or_its_package(desk, monkeypatch):
     desk.scenario()
     os.environ["HPCB_OPERATOR"] = "claude"
@@ -285,6 +372,13 @@ def test_claude_is_refused_without_its_login_or_its_package(desk, monkeypatch):
     os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "made-up"
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
     assert "uv run --with claude-agent-sdk==" in _refused(desk)
+
+
+def test_a_simulated_user_needs_claudes_login_whatever_the_operator(desk, monkeypatch):
+    os.environ["HPCB_PERSONA"] = "cooperative"
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert "no login for Claude" in _refused(desk)
 
 
 def test_without_the_projects_environment_it_says_how_to_start_it(desk, monkeypatch):
@@ -309,9 +403,16 @@ def test_the_run_is_a_process_of_this_machine_with_folders_of_its_own(desk):
     assert env["HPCB_TARGET"] == "facility:crux:personal"
     assert not {"HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ACCOUNT", "HPC_BRIDGE_SSH_HOST", "HPCB_FAKE_PROFILE",
                 "HPC_BRIDGE_SEARCH_INDEX"} & set(env)
+    assert env["HPCB_RUNS_DIR"] == str(desk.tmp / "runs")
     assert folder.stat().st_mode & 0o077 == 0
     assert all("-O" in call for call in desk.ssh)            # the shared sign-in is looked at, never closed
     assert not any("exit" in call or "stop" in call for call in desk.ssh)
+
+
+def test_an_api_key_never_wins_over_the_subscription(desk):
+    os.environ.update({"CLAUDE_CODE_OAUTH_TOKEN": "made-up", "ANTHROPIC_API_KEY": "made-up-too"})
+    assert desk.run("--target", "facility:crux", "a_scenario") == 0, desk.out
+    assert desk.child["env"]["ANTHROPIC_API_KEY"] == ""
 
 
 @pytest.mark.parametrize("route", ["personal", "facility"])
@@ -346,9 +447,10 @@ def test_the_runs_endpoint_is_never_taken_for_the_maintainers_own(desk, runid):
         assert plain == 2 and "HPCB_RUNID" in desk.out
 
 
-def test_an_endpoint_that_begins_like_one_of_the_maintainers_is_refused(desk):
-    desk.settings(crux={**SETTINGS["crux"], "ssh_host": "eval-crux-r1-login"})
-    assert "could be taken for your own hpc-bridge-eval-crux-r1-login" in _refused(
+@pytest.mark.parametrize("alias", ["eval-crux-r1-login", "eval-crux"])
+def test_an_endpoint_that_begins_like_one_of_the_maintainers_is_refused(desk, alias):
+    desk.settings(crux={**SETTINGS["crux"], "ssh_host": alias})
+    assert f"could be taken for your own hpc-bridge-{alias}:" in _refused(
         desk, "--target", "facility:crux:personal", "a_scenario")
 
 
@@ -369,9 +471,12 @@ _APPROVED = 'print(json.dumps({"event": "approved", "booking": "b1", "amount": 0
 _RELEASED = 'print(json.dumps({"event": "released", "booking": "b1"}), file=open(folder / "spend-guard.jsonl", "a"))\n'
 
 
+_NO_JOBS = (f"import sqlite3\ncon = sqlite3.connect(folder / 'state' / 'ledger.sqlite3')\n"
+            f"con.executescript({_JOB + ';' + _OTHER!r})\n")
+
+
 def _job(native: str | None) -> str:
-    return (f"import sqlite3\ncon = sqlite3.connect(folder / 'state' / 'ledger.sqlite3')\n"
-            f"con.executescript({_JOB + ';' + _OTHER!r})\n"
+    return (f"{_NO_JOBS}"
             f"con.execute('insert into job values (?, ?, ?, ?, ?)', ('job-0123456789ab', {native!r}, 'pool_block', 'debug', 1.0))\n"
             "con.commit()\n")
 
@@ -395,7 +500,9 @@ def test_the_whole_cap_is_booked_before_anything_starts_and_a_run_that_bought_no
 @pytest.mark.parametrize(("route", "does", "spend"), [
     ("personal", _APPROVED + _job("4242.made-up"), 0.1),                 # read from the scheduler's own record
     ("personal", _APPROVED + _job(None), None),                          # no job number
-    ("personal", _APPROVED, None),                                       # approved, and nothing on record
+    ("personal", _APPROVED, None),                                       # approved, and no record
+    ("personal", _APPROVED + _NO_JOBS, None),                            # approved, and nothing on it
+    ("personal", _APPROVED + _RELEASED + _job("4242.made-up"), 0.1),     # said not to have started, and there it is
     ("personal", _APPROVED + _RELEASED, 0.0),                            # hpc-bridge said that nothing started
     ("personal", "(folder / 'spend-guard.jsonl').write_text('{half a li')\n", None),
     ("personal", "(folder / 'state' / 'ledger.sqlite3').write_text('no database, whatever its name says')\n", None),
@@ -423,6 +530,17 @@ def test_a_job_the_scheduler_still_shows_is_waited_for_and_then_charged_in_full(
     assert desk.entries[0]["spend"] is None
 
 
+def test_an_interrupt_while_the_cost_is_read_does_not_lose_it(desk, monkeypatch):
+    """A Ctrl-C at the terminal reaches the ssh that reads it too."""
+    monkeypatch.setattr(host_cell, "RECORD_WAIT_S", 0.0)
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
+    ssh = desk.tmp / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace("cat ", 'case "$*" in *-O*) ;; *) kill -INT "$PPID" $$;; esac\ncat ', 1))
+    desk.child_does = _APPROVED + _job("4242.made-up")
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 0, desk.out
+    assert desk.entries[0]["spend"] == pytest.approx(0.1)
+
+
 def test_a_run_that_is_killed_stays_booked(desk):
     desk.child_does = _APPROVED + "import signal; os.kill(os.getpid(), signal.SIGKILL)\n"
     assert desk.run("--target", "facility:crux", "a_scenario") == 128 + 9
@@ -436,6 +554,8 @@ def test_the_lock_is_free_after_the_run_and_held_while_it_lasts(desk, ends):
                        "    (folder.parent / 'held').touch()\n" + ends)
     assert desk.run("--target", "facility:crux", "a_scenario") == (128 + 15 if ends else 0)
     assert (desk.root / "agentic" / "held").exists()
+    ours = (desk.root / "sweep.lock").stat()
+    assert [ours.st_dev, ours.st_ino] in desk.child["open"]           # a run whose starter was killed holds it still
     lock = live.take_lock(desk.root)
     assert lock is not None
     live.release_lock(lock)

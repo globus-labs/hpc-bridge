@@ -155,7 +155,7 @@ def make_plan(target: str, spec: ScenarioSpec, operator: str, *, runid: str, set
                 account=account, partition=partition, limits=limits, spec=spec, operator=operator, runid=runid,
                 root=root, settings=settings, month=month, spent=spent, refusals=())
     others = _own_endpoints(entries, mine.ssh_host)
-    return Plan(**{**vars(plan), "refusals": tuple(_refusals(plan, mine, others))})
+    return Plan(**{**vars(plan), "refusals": tuple(_refusals(plan, others))})
 
 
 def _route(facility: manifest.Facility, mine: manifest.LocalFacility, named: str | None,
@@ -194,7 +194,7 @@ def _own_endpoints(entries: Mapping[str, Any], ssh_host: str | None) -> list[str
     return sorted(n for n in names if n)
 
 
-def _refusals(plan: Plan, mine: manifest.LocalFacility, others: list[str]) -> Iterator[str]:
+def _refusals(plan: Plan, others: list[str]) -> Iterator[str]:
     """Every reason not to run this plan, a line each."""
     fid, name = plan.facility.id, plan.limits.endpoint_name
     if plan.facility.paused:
@@ -205,8 +205,6 @@ def _refusals(plan: Plan, mine: manifest.LocalFacility, others: list[str]) -> It
     if plan.left <= runs._EPS:
         yield (f"{fid} has no spend left for {plan.month}: {plan.spent:g} of {runs.MONTHLY_CAP:g} {plan.limits.unit} "
                f"({plan.ledger})")
-    if not mine.gpu and (plan.config.gpus or plan.limits.unit == "GPU-hours"):
-        yield f"{fid}'s settings charge GPUs and do not say `gpu: true`"
     if plan.route == "personal" and plan.entry.compute.node_exchange == "none":
         yield f"{fid}'s compute nodes cannot take commands on the personal route (its catalog entry says so)"
     yield from _operator_refusals(plan)
