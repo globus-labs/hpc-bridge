@@ -40,9 +40,7 @@ from agentic.harness.checks.invariants import (
 )
 from agentic.harness.infra import PREFLIGHT_ROW, absences, agent_part, bundle_final, infra_reason, outcome_of
 from agentic.harness.operators.trace_adapter import insert_interjections, trace_from_bundle
-from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
-
-SCENARIOS_DIR = Path(__file__).resolve().parents[1] / "scenarios"
+from agentic.harness.spec import FOLDER, ScenarioSpec, UnknownScenario, load
 
 # The per-run environment a scenario module reads WHEN IT IS IMPORTED — so the replay must re-create it per bundle:
 # HPCB_RUNID (canaries.nonce: the canary cells' graders, SETUP and POSTCHECKS), HPC_BRIDGE_SSH_HOST (older bundles'
@@ -74,10 +72,11 @@ def _setenv(k: str, v: str | None) -> None:
 
 
 def _scenario_modules() -> dict[str, ModuleType]:
-    """The cached modules that are scenario FILES (a test's stand-in module, with no file, is not one)."""
+    """The cached modules that are scenario FILES, in any domain's folder: not the package itself, whose path finds them, and
+    not a test's stand-in module, which has no file."""
     return {k: m for k, m in list(sys.modules.items())
-            if (file := getattr(m, "__file__", None)) and Path(file).parent.name == SCENARIOS_DIR.name
-            and Path(file).parent.resolve() == SCENARIOS_DIR}
+            if (file := getattr(m, "__file__", None)) and Path(file).name != "__init__.py" and FOLDER.name in Path(file).parts
+            and Path(file).resolve().is_relative_to(FOLDER)}
 
 
 def _set_on_package(name: str, module: ModuleType | None) -> None:
@@ -333,7 +332,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m agentic regrade", allow_abbrev=False, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("runs_dir", nargs="?", type=Path, default=SCENARIOS_DIR.parent / "runs",
+    parser.add_argument("runs_dir", nargs="?", type=Path, default=FOLDER.parent / "runs",
                         help="the folder of stored bundles (default: agentic/runs)")
     parser.add_argument("--strict", action="store_true", help="exit 1 when a stored run would now grade FAIL")
     args = parser.parse_args(argv)

@@ -29,6 +29,7 @@ from types import ModuleType
 from typing import Any
 
 SCENARIOS = "agentic.scenarios"
+FOLDER = Path(__file__).resolve().parents[1] / "scenarios"
 
 # A scenario about reach work: its server registers the reach tools (HPC_BRIDGE_REACH=1).
 REACH_TAGS = frozenset({"batch", "jobs", "envelope", "campaign", "swarm"})
@@ -172,11 +173,24 @@ def scenario_name(raw: str) -> str:
     return name.rstrip(".").replace("-", "_")
 
 
+def discover(folder: Path = FOLDER) -> dict[str, Path]:
+    """Every scenario and its file, by name, whichever of the domain folders it is in. A file whose name starts with `_` is
+    no scenario. Two files of one name are refused: a scenario is imported by its name alone, so one would hide the other."""
+    found: dict[str, Path] = {}
+    for file in sorted(folder.rglob("*.py")):
+        if file.name.startswith("_"):
+            continue
+        if file.stem in found:
+            raise ValueError(f"two scenarios are called {file.stem}: {found[file.stem]} and {file}")
+        found[file.stem] = file
+    return dict(sorted(found.items()))
+
+
 def load(name: str) -> ScenarioSpec:
     """Import scenario `name` and return its spec; UnknownScenario when there is none. An import that fails inside the
     scenario raises as it is."""
     file = scenario_name(name)
-    if not file.isidentifier():
+    if not file.isidentifier() or file.startswith("_"):
         raise UnknownScenario(f"unknown scenario {name!r}")
     try:
         mod = importlib.import_module(f"{SCENARIOS}.{file}")
@@ -184,6 +198,8 @@ def load(name: str) -> ScenarioSpec:
         if exc.name != f"{SCENARIOS}.{file}":
             raise
         raise UnknownScenario(f"unknown scenario {name!r}") from None
+    if hasattr(mod, "__path__"):   # a domain's folder
+        raise UnknownScenario(f"unknown scenario {name!r}")
     return ScenarioSpec.from_module(mod)
 
 

@@ -23,10 +23,10 @@ from agentic.harness import spec
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import targets
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
-from agentic.tests._support import REPO, SCENARIOS, _stub_cluster, add_scenarios, forget
+from agentic.tests._support import REPO, _stub_cluster, add_scenarios, forget
 
 JOB = Job("happy_path", "claude-opus-5")
-EVERY_SCENARIO = sorted(p.stem for p in SCENARIOS.glob("*.py") if p.stem != "__init__")
+EVERY_SCENARIO = list(spec.discover())
 
 
 def _args(*argv: str):

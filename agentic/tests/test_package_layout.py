@@ -15,6 +15,8 @@ from typing import Any, NoReturn
 
 import pytest
 
+from agentic import scenarios
+from agentic.harness import spec
 from agentic.tests._support import AGENTIC, REPO
 
 _NOT_OURS = {"runs", ".prev-release", "__pycache__"}   # stored runs, exported older releases
@@ -135,6 +137,47 @@ def test_each_way_of_doing_it_is_found(where, source):
 def test_the_checkout_and_its_src_may_be_put_there():
     source = 'REPO = Path(__file__).resolve().parents[1]\nsys.path.insert(0, str(REPO))\nsys.path.append(str(REPO / "src"))'
     assert _into_agentic(source, REPO / "tests" / "test_x.py") == []
+
+
+def test_the_scenarios_are_in_the_domains_folders_and_no_folder_is_a_package():
+    folders = {p for p in (AGENTIC / "scenarios").iterdir() if p.is_dir() and p.name != "__pycache__"}
+    assert {p.name for p in folders} == set(scenarios.DOMAINS)
+    assert not [p for folder in folders for p in folder.rglob("__init__.py")], "a scenario would be importable under two names"
+    assert {p.parent for p in spec.discover().values()} == folders   # none beside the folders, and none of them empty
+    assert not set(scenarios.DOMAINS) & set(spec.discover())   # `agentic.scenarios.<name>` is one or the other
+
+
+def test_no_scenario_looks_for_files_from_where_it_is():
+    """`provenance.REPO_ROOT` is the checkout. Two scenarios counted the folders up from their own file, and moving them broke it."""
+    assert not [name for name, file in spec.discover().items() if "__file__" in file.read_text()]
+
+
+def _by_folder(source: str) -> list[str]:
+    """The imports that reach a scenario through its folder: a second copy of the module, under a second name."""
+    folder = re.compile(rf"\bagentic\.scenarios\.({'|'.join(scenarios.DOMAINS)})\b")
+    found = []
+    for n in ast.walk(ast.parse(source)):
+        if isinstance(n, ast.ImportFrom):
+            found += [f"{n.module}.{alias.name}" for alias in n.names if folder.match(f"{n.module}.{alias.name}")]
+        elif isinstance(n, ast.Import):
+            found += [alias.name for alias in n.names if folder.match(alias.name)]
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and folder.match(n.value):   # import_module, patch
+            found.append(n.value)
+    return found
+
+
+def test_a_scenario_is_imported_by_its_name_alone():
+    files = [p for top in ("tests", "agentic", "live", "scripts") for p in sorted((REPO / top).rglob("*.py"))
+             if not _NOT_OURS & set(p.relative_to(REPO).parts)]
+    found = [f"{p.relative_to(REPO)}: {name}" for p in files for name in _by_folder(p.read_text())]
+    assert not found, "leave the folder out, `agentic.scenarios.<name>`:\n" + "\n".join(found)
+
+
+@pytest.mark.parametrize("source", [
+    "from agentic.scenarios.{} import happy_path", "import agentic.scenarios.{}.happy_path as sc", "from agentic.scenarios import {}",
+    "from agentic.scenarios.{}.happy_path import SCENARIO", "importlib.import_module('agentic.scenarios.{}.happy_path')"])
+def test_each_import_through_a_folder_is_found(source):
+    assert _by_folder(source.format("core")) and not _by_folder(source.format("happy_path"))
 
 
 def test_no_test_file_imports_from_another():

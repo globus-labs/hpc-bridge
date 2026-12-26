@@ -10,7 +10,7 @@ import pytest
 
 from agentic.harness import spec
 from agentic.harness.world import targets
-from agentic.tests._support import REPO, SCENARIOS
+from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
 
@@ -88,13 +88,8 @@ def test_the_command_prints_the_pool_keys_default_for_a_shell(tmp_path):
 
 def test_every_ssh_scenario_names_the_login_host_by_token():
     # a literal globus1 host in a PROMPT/PHASES/USER_GOAL would silently send a fake-target run to the lab cluster
-    import importlib
-    for p in sorted((HERE.parent / "scenarios").glob("*.py")):
-        if p.stem.startswith("_"):
-            continue
-        mod = importlib.import_module(f"agentic.scenarios.{p.stem}")
-        texts = [getattr(mod, "PROMPT", ""), getattr(mod, "USER_GOAL", ""), *(getattr(mod, "PHASES", []) or [])]
-        assert not any("globus1.cs.uchicago.edu" in t for t in texts), p.stem
+    for s in map(spec.load, spec.discover()):
+        assert "globus1.cs.uchicago.edu" not in str([s.prompt, s.user_goal, *s.phases]), s.name
 
 
 def test_fake_profiles_load_and_requires_match(monkeypatch):
@@ -212,8 +207,7 @@ def test_the_scenario_that_makes_ssh_fail_runs_alone_and_waits_for_no_node():
 def test_only_the_unknown_host_key_scenario_starts_with_a_cold_known_hosts():
     # every other SSH scenario models a RETURNING user whose own ssh already trusts the cluster (run.py pre-trusts
     # the key through the harness channel); the first block-tier run after #75 failed 5/5 on UNKNOWN HOST KEY
-    names = [p.stem for p in SCENARIOS.glob("*.py") if not p.stem.startswith("_")]
-    assert [n for n in names if not spec.load(n).trust_host_key] == ["unknown_host_key"]
+    assert [n for n in spec.discover() if not spec.load(n).trust_host_key] == ["unknown_host_key"]
 
 
 def test_a_scenario_that_needs_every_node_can_read_the_target_s_count(tmp_path):

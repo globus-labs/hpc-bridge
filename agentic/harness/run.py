@@ -38,7 +38,7 @@ from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.result import RunResult
 from agentic.harness.output import outlive_the_reader
 from agentic.harness.provenance import write_run_record
-from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
+from agentic.harness.spec import ScenarioSpec, UnknownScenario, discover, load
 from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
@@ -168,8 +168,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     try:
         scen = load(scenario)
     except UnknownScenario as exc:
-        files = (provenance.REPO_ROOT / "agentic" / "scenarios").glob("*.py")
-        print(f"{exc}. Available: {', '.join(sorted(p.stem for p in files if not p.stem.startswith('_')))}")
+        print(f"{exc}. Available: {', '.join(discover())}")
         return None
 
     runid = os.environ.get("HPCB_RUNID", "local")

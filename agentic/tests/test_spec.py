@@ -11,9 +11,9 @@ import pytest
 
 from agentic.harness import spec
 from agentic.harness.spec import ScenarioSpec, UnknownScenario, UnknownSetting, load
-from agentic.tests._support import AGENTIC, HARNESS, REPO, SCENARIOS
+from agentic.tests._support import AGENTIC, HARNESS, REPO
 
-NAMES = sorted(p.stem for p in SCENARIOS.glob("*.py") if p.stem != "__init__")
+NAMES = list(spec.discover())
 
 
 def _module(tmp_path, monkeypatch, source: str, name: str = "a_cell"):
@@ -103,15 +103,27 @@ def test_a_script_that_is_text_is_the_scenario_s_own(tmp_path, monkeypatch):
     assert ScenarioSpec.from_module(mod).script is None
 
 
+# ---- discover -----------------------------------------------------------------------------------------------------
+
+def test_a_scenario_is_found_in_any_folder_and_by_one_name_only(tmp_path):
+    for file in ("top.py", "a/one.py", "a/_shared.py", "b/two.py", "b/__init__.py"):
+        (tmp_path / file).parent.mkdir(exist_ok=True)
+        (tmp_path / file).touch()
+    assert spec.discover(tmp_path) == {"one": tmp_path / "a/one.py", "top": tmp_path / "top.py", "two": tmp_path / "b/two.py"}
+    (tmp_path / "b" / "one.py").touch()
+    with pytest.raises(ValueError, match=r"two scenarios are called one: .*a/one\.py and .*b/one\.py"):
+        spec.discover(tmp_path)
+
+
 # ---- load ---------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("raw", ["happy_path", "happy-path", "happy_path.", "happy_path.py",
-                                 "agentic/scenarios/happy_path.py", " happy_path "])
+                                 "agentic/scenarios/core/happy_path.py", " happy_path "])
 def test_load_takes_the_forms_a_command_line_gives(raw):
     assert load(raw).name == "happy_path"
 
 
-@pytest.mark.parametrize("raw", ["no_such_scenario", "", ".", "happy_path.x", "../../etc"])
+@pytest.mark.parametrize("raw", ["no_such_scenario", "", ".", "happy_path.x", "../../etc", "core", "__init__"])
 def test_an_unknown_scenario_is_a_named_error(raw):
     with pytest.raises(UnknownScenario, match="unknown scenario"):
         load(raw)

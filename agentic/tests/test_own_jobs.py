@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import own_jobs
@@ -248,9 +249,9 @@ def test_the_word_for_a_sessions_block_is_the_ledgers():
 
 def _cell(name: str):
     """The scenario as run.py reads it."""
-    spec = importlib.util.spec_from_file_location(f"cell_{name}", HERE.parent / "scenarios" / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    found = importlib.util.spec_from_file_location(f"cell_{name}", spec.discover()[name])
+    mod = importlib.util.module_from_spec(found)
+    found.loader.exec_module(mod)
     return mod
 
 

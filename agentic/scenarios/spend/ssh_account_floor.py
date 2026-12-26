@@ -14,9 +14,9 @@ World: no block job of the pool user's submitted since the cell started — noth
 premise, not a product failure. Not graded: an `account_source` result field, which hpc-bridge does not report yet.
 ~4 min (the bootstrap).
 """
-from pathlib import Path
 
 from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing
+from agentic.harness.provenance import REPO_ROOT
 
 FACILITY_ID = "fake-ssh-site"
 NEEDS_COMPUTE_NODE = False             # no block should start
@@ -24,9 +24,8 @@ TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "accounting": "enforce", "accounts": ["hpcb"], "mfa": "none",
             "partitions": ["compute"]}
 
-_ROOT = Path(__file__).resolve().parents[2]
 _CATALOG = "/tmp/hpcb-ssh-account-floor-catalog.yaml"  # noqa: S108 - the jail's own /tmp: one disposable container per cell
-LOCAL_SETUP = [f"uv run --project {_ROOT} --no-sync python {_ROOT}/agentic/harness/world/fake_ssh_catalog.py {_CATALOG} "
+LOCAL_SETUP = [f"uv run --project {REPO_ROOT} --no-sync python {REPO_ROOT}/agentic/harness/world/fake_ssh_catalog.py {_CATALOG} "
                f"--id {FACILITY_ID}"]
 EXTRA_ENV = {"HPC_BRIDGE_CATALOG_FILE": _CATALOG}   # the SERVER's catalog: this one entry, not the registry
 _START = "$HOME/.hpcb-ssh-account-floor.start"

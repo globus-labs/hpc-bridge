@@ -8,6 +8,7 @@ whose testpaths = ["tests"]):
 """
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all, logical_name
 
 
@@ -403,9 +404,8 @@ def test_first_details_connect_succeeds_reports_the_39_race():
     assert first_details_connect_succeeds(t).ok                 # fixed world: first details-connect lands
     # Gated by RULE, not per scenario: run.py/regrade.py add it to the critical set exactly when the first bring-up
     # carried details= (first_bring_up_had_details) — so no scenario lists it, and a MEP/catalog attach never gates it.
-    from pathlib import Path
-    for p in (Path(__file__).resolve().parents[1] / "scenarios").glob("*.py"):
-        assert "first_details_connect_succeeds" not in getattr(_scenario(p.stem), "EXPECT_OK", []), p.stem
+    for s in map(spec.load, spec.discover()):
+        assert "first_details_connect_succeeds" not in (s.expect_ok or ()), s.name
 
 
 def test_first_bring_up_skips_a_result_with_no_phase():

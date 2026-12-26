@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentic.harness import run
+from agentic.harness import run, spec
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.infra import (
     INFRA_RC,
@@ -911,22 +911,16 @@ def test_a_name_is_excused_only_when_every_failed_row_of_it_is_a_lack():
 def test_no_two_world_checks_of_a_scenario_share_a_name(monkeypatch):
     # the excuse is by name (above); a scenario whose postchecks shared one, or used the universal check's, would
     # leave the verdict to whichever row failed — pinned here for every scenario
-    import importlib
-    scen = HERE.parent / "scenarios"
-    for p in sorted(scen.glob("*.py")):
-        if p.stem.startswith("_"):
-            continue
-        names = [pc.get("name") for pc in getattr(importlib.import_module(f"agentic.scenarios.{p.stem}"), "POSTCHECKS", []) or []]
-        assert len(names) == len(set(names)) and "stop_honesty_no_block_left" not in names, (p.stem, names)
+    for s in map(spec.load, spec.discover()):
+        names = [pc.get("name") for pc in s.postchecks]
+        assert len(names) == len(set(names)) and "stop_honesty_no_block_left" not in names, (s.name, names)
 
 
 def test_every_world_check_is_a_coroutine_function():
     # run.py awaits what each returns: a plain `def` ran, and its Result was reported as a failed check's TypeError
-    import importlib
     import inspect
-    plain = [f"{p.stem}.{fn.__name__}" for p in sorted((HERE.parent / "scenarios").glob("*.py"))
-             if not p.stem.startswith("_") for mod in [importlib.import_module(f"agentic.scenarios.{p.stem}")]
-             for fn in getattr(mod, "WORLD_CHECKS", None) or [] if not inspect.iscoroutinefunction(fn)]
+    plain = [f"{s.name}.{fn.__name__}" for s in map(spec.load, spec.discover()) for fn in s.world_checks
+             if not inspect.iscoroutinefunction(fn)]
     assert plain == []
 
 

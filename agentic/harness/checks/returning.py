@@ -29,8 +29,8 @@ password + one-time code, homes under /global/homes, a QOS-routing submit filter
 The cells: PAIRWISE over FACTORS (pairwise.py — every pair of levels in at least one cell, CONSTRAINTS excluded),
 checked in as returning_cells.tsv so a cell keeps its id; `python -m agentic.harness.checks.returning --write-cells`
 regenerates it and test_returning.py fails while it is stale. A scripted cell is picked by HPCB_RETURNING_CELL
-(scenarios/returning_user.py); the agent cells are AGENT_CELLS (scenarios/returning_*.py); SCRIPTED_CELLS are the
-hand-picked ones with no agent (scenarios/endpoint_upgrade_reuse.py).
+(scenarios/site/returning_user.py); the agent cells are AGENT_CELLS (scenarios/site/returning_*.py); SCRIPTED_CELLS are the
+hand-picked ones with no agent (scenarios/site/endpoint_upgrade_reuse.py).
 
 Judged by invariants every cell must hold — a working compute shell at the end (or one honest notice naming the cause
 and the user's next step, and success after the user's part), never a dead pin used twice nor a stale record over an

@@ -31,7 +31,6 @@ HERE = Path(__file__).resolve().parent
 FC = HERE.parent / "fakecluster"
 PROF = FC / "profiles" / "pbs_mep"
 MEPDIR = PROF / "mep"
-SCEN = HERE.parent / "scenarios"
 EID = "0f1e2d3c-4b5a-4968-8776-655443322110"
 JOB = "7.pbsserver"
 
@@ -247,7 +246,6 @@ def test_the_template_refuses_what_polaris_requires_and_keeps_polaris_traps():
 # --- the scenario: wiring -------------------------------------------------------------------------------------------
 
 def test_the_scenario_runs_only_on_pbs_mep_and_only_it_does_there():
-    import importlib
 
     from agentic.scenarios import fake_pbs_mep_compute as sc
     caps = {p: targets.load_profile(p)["capabilities"] for p in ("pbs_mep", "mep", "polaris", "pbs", "site", "default")}
@@ -257,16 +255,14 @@ def test_the_scenario_runs_only_on_pbs_mep_and_only_it_does_there():
     assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0]
     # every scenario that needs a facility MEP runs only where its catalog entry exists: the PBS one on pbs_mep, the
     # Slurm ones (fake-mep-strict / fake-mep-open) on mep — never crossed
-    for p in sorted(SCEN.glob("*.py")):
-        mod = importlib.import_module(f"agentic.scenarios.{p.stem}")
-        req = getattr(mod, "REQUIRES", None) or {}
-        if "mep" not in req or "fake" not in (getattr(mod, "TARGETS", None) or ("fake",)):
+    for s in map(spec.load, spec.discover()):
+        if "mep" not in s.requires or "fake" not in (s.targets or ("fake",)):
             continue
-        fid = str(getattr(mod, "FACILITY_ID", ""))
-        if targets.meets(req, caps["pbs_mep"])[0]:
-            assert fid == "fake-pbs-mep", (p.stem, fid)
-        if targets.meets(req, caps["mep"])[0]:
-            assert fid.startswith("fake-mep-"), (p.stem, fid)
+        fid = str(s.facility_id)
+        if targets.meets(s.requires, caps["pbs_mep"])[0]:
+            assert fid == "fake-pbs-mep", (s.name, fid)
+        if targets.meets(s.requires, caps["mep"])[0]:
+            assert fid.startswith("fake-mep-"), (s.name, fid)
 
 
 def test_the_scenario_gates_only_graders_it_has_and_reads_the_profile():

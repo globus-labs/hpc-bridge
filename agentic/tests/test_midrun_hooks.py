@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall
 from agentic.harness.world import midrun_hooks as hooks
 
 HERE = Path(__file__).resolve().parent
 
-SCENARIOS = sorted(p.stem for p in (HERE.parent / "scenarios").glob("*.py") if not p.stem.startswith("_"))
+SCENARIOS = list(spec.discover())
 
 
 @dataclass

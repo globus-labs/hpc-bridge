@@ -12,16 +12,16 @@ import pytest
 
 from agentic.cli import suite, sweep
 from agentic.cli.cell import PER_CELL
-from agentic.cli.sweep import EXCLUDED, SCHEDULE
+from agentic.cli.sweep import SCHEDULE
 from agentic.harness import spec
 from agentic.harness.checks import returning
 from agentic.harness.world import targets, topology
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, FREE_OPERATORS, operator_refusal
 from agentic.tests._support import AGENTIC, REPO, _stubbed_sweep, _sweep
-from agentic.tests._support import SCENARIOS as SCENARIO_FILES
 
-SCENARIOS = {p.stem for p in SCENARIO_FILES.glob("*.py") if not p.stem.startswith("_")}
+SCENARIOS = set(spec.discover())
 AGENT = {name for profile in SCHEDULE.values() for name in profile.agent}
+NO_SKILL = {name for profile in SCHEDULE.values() for name in profile.no_skill}
 SCRIPTED = {name for profile in SCHEDULE.values() for name in profile.scripted}
 # The network topologies in the sweep's order, with the cluster profile each boots: vip fronts `site`'s two login nodes.
 TOPOLOGY_CELLS = [("in_network", "default"), ("host_forward", "default"), ("bastion", "default"), ("vip", "site")]
@@ -29,23 +29,12 @@ TOPOLOGY_CELLS = [("in_network", "default"), ("host_forward", "default"), ("bast
 
 # ---- the table -------------------------------------------------------------------------------------------------------
 
-def test_every_fake_runnable_scenario_is_swept_or_excluded_with_a_reason():
-    fake_runnable = {n for n in SCENARIOS if not (t := spec.load(n).targets) or "fake" in t}
-    dropped = fake_runnable - AGENT - SCRIPTED - {"spend_gate_enforced"} - set(EXCLUDED)   # that one: the no-skill ablation
-    assert not dropped, f"in neither the sweep nor EXCLUDED: {sorted(dropped)} — add each to SCHEDULE or EXCLUDED"
-    assert set(EXCLUDED) <= SCENARIOS, sorted(set(EXCLUDED) - SCENARIOS)   # no stale names
-    assert all(EXCLUDED.values()), [n for n, why in EXCLUDED.items() if not why]
-    assert not (AGENT | {"spend_gate_enforced"}) & set(EXCLUDED)
-
-
-def test_an_excluded_scenario_that_runs_as_a_scripted_cell_says_where():
-    says_so = {n for n, why in EXCLUDED.items() if "scripted cell" in why}
-    assert says_so == SCRIPTED & set(EXCLUDED)
-    for name in says_so:
-        where = {p for p, profile in SCHEDULE.items() if name in profile.scripted}
-        assert where <= set(re.findall(r"`(\w+)`", EXCLUDED[name])), (name, where)
-    for name, why in EXCLUDED.items():   # what is excluded as "scripted only" no agent could drive
-        assert not why.startswith("scripted only") or spec.load(name).scripted, name
+def test_every_scenario_but_the_value_studys_is_swept():
+    """A new scenario cannot drop out of the sweeps unnoticed."""
+    value = {name for name in SCENARIOS if spec.load(name).kind == "value"}
+    left_out = SCENARIOS - AGENT - NO_SKILL - SCRIPTED - value
+    assert not left_out, f"no profile runs {sorted(left_out)}: add each to SCHEDULE"
+    assert SCENARIOS - value == AGENT | NO_SKILL | SCRIPTED   # no stale name, and the study's are run by hand
 
 
 def _fake(monkeypatch, profile):
@@ -91,16 +80,62 @@ def test_the_docs_list_every_scenario_and_count_them_right():
     # doc drift (itinerary review 2026-10-13): README's list named 18 of 48 scenarios, HANDOFF said 46
     readme = (AGENTIC / "README.md").read_text()
     block = re.search(r"^  scenarios/ +← (.*?)^  runs/", readme, re.S | re.M)
-    assert block, "agentic/README.md lost its scenarios/ block"
-    listed = set()
-    for line in block.group(1).splitlines():   # "<label>: a · b · c" (a label is optional on continuation lines)
-        items = line.split(": ", 1)[-1] if ": " in line else line
-        listed |= {x.strip() for x in items.split("·") if re.fullmatch(r"[a-z][a-z0-9_]*", x.strip())}
-    assert listed == SCENARIOS, {"not in the README": sorted(SCENARIOS - listed), "not a scenario": sorted(listed - SCENARIOS)}
-    assert f"{len(SCENARIOS)} scenarios" in block.group(1)
+    assert block and f"{len(SCENARIOS)} scenarios" in block.group(1), "agentic/README.md lost its scenarios/ block"
+    folders = {}
+    for file in spec.discover().values():
+        folders.setdefault(file.parent.name, set()).add(file.stem)
+    listed = {}
+    for folder, count, names in re.findall(r"^    (\w+)/ +← (\d+): [^\n]*\n(.*?)(?=^    \w|\Z)", block.group(1), re.S | re.M):
+        listed[folder] = {x.strip() for line in names.splitlines() for x in line.split(": ", 1)[-1].split("·")} - {""}   # "<label>: a · b"
+        assert int(count) == len(listed[folder]), folder
+    assert listed == folders
     handoff = (REPO / "HANDOFF.md").read_text()
     counts = {int(n) for n in re.findall(r"(\d+) scenarios\b", handoff)}
     assert counts == {len(SCENARIOS)}, (counts, len(SCENARIOS))
+
+
+# ---- the smoke tier --------------------------------------------------------------------------------------------------
+
+def test_the_smoke_tier_is_these_cells_of_the_full_sweep():
+    assert {name: (p.agent, p.no_skill, p.scripted) for name, p in sweep.schedule("smoke").items()
+            if p.agent or p.no_skill or p.scripted} == {
+        "default": (("happy_path", "gated_provision", "spend_refusal", "batch_fanout_collect"), ("spend_gate_enforced",),
+                    ("campaign_pool_scale_out", "repl_core_scripted", "batch_rows_overlap")),
+        "site": (("gpu_rule", "login_pin_teardown"), (), ("site_backstop_grptresmins",)),
+        "mep": (("fake_mep_compute",), (), ())}
+    for name, cells in sweep.SMOKE.items():   # each is a cell of that profile, so none is dropped without a word
+        profile = SCHEDULE[name]
+        assert set(cells) <= {*profile.agent, *profile.no_skill, *profile.scripted}, name
+    assert sweep.schedule("full") is SCHEDULE
+
+
+@pytest.mark.parametrize("email, clusters, cells", [("", 2, 11), ("ops@example.org", 3, 12)])
+def test_the_smoke_tier_boots_two_clusters_and_a_third_with_a_contact_address(tmp_path, email, clusters, cells):
+    r, calls, summary, _ = _sweep(tmp_path, "--tier", "smoke", HPCB_MEP_EMAIL=email)
+    assert r.returncode == 0, r.stdout + r.stderr
+    suites = [c for c in calls if c["tool"] == "suite"]
+    assert [_arg(c, "--profile") for c in suites] == ["default", "site", "mep"][:clusters]
+    assert all("--reset-cluster" in c["argv"] for c in suites) and not [c for c in calls if c["tool"] in ("up.sh", "down.sh")]
+    assert _arg(suites[1], "--scenarios") == "gpu_rule,login_pin_teardown"
+    assert f"## totals — OK {cells} · FAILED 0 " in summary and summary.startswith("# smoke sweep ")
+    assert ("## mep — SKIPPED (HPCB_MEP_EMAIL unset in agentic/.env)" in summary) == (not email)
+    assert "## pbs" not in summary   # a profile the tier has nothing on is not mentioned
+
+
+def test_the_smoke_tier_composes_with_the_profiles_and_the_operators(tmp_path):
+    def ran(calls):
+        return [name for c in calls for name in (_arg(c, "--scenarios").split(",") if c["tool"] == "suite" else [c["argv"]])]
+
+    _, calls, summary, _ = _sweep(tmp_path / "a", "--tier", "smoke", "--profiles", "totp,site")
+    assert ran(calls) == ["gpu_rule", "login_pin_teardown", "site_backstop_grptresmins"]   # the spend gate is default's
+    assert "## totp — SKIPPED (--tier smoke: no cell of it here; not booted)" in summary
+    _, calls, _, _ = _sweep(tmp_path / "b", "--tier", "smoke", "--operators", "pi", "--profiles", "default")
+    assert ran(calls) == ["happy_path", "batch_fanout_collect", "spend_gate_enforced",
+                          "campaign_pool_scale_out", "repl_core_scripted", "batch_rows_overlap"]
+    _, calls, _, _ = _sweep(tmp_path / "c", "--tier", "smoke", "--paid-only")
+    assert ran(calls) == ["gated_provision", "spend_refusal"]
+    r, calls, _, _ = _sweep(tmp_path / "d", "--tier", "quick")
+    assert r.returncode == 2 and "--tier" in r.stderr and not calls
 
 
 # ---- the paid cells --------------------------------------------------------------------------------------------------
@@ -108,7 +143,7 @@ def test_the_docs_list_every_scenario_and_count_them_right():
 def test_the_free_wave_leaves_out_exactly_what_the_free_operators_cannot_drive():
     # a stale entry would hide a free cell; a missing one would launch a container just to skip it
     for op in sweep.OPERATORS:
-        refused = {s.name for s in map(spec.load, AGENT | SCRIPTED | {"spend_gate_enforced"})
+        refused = {s.name for s in map(spec.load, AGENT | SCRIPTED | NO_SKILL)
                    if operator_refusal(op, persona=s.persona, phases=s.phases, hooks=s.midrun_hooks)}
         assert refused == sweep.cannot_drive(op) == (sweep.paid_only() if op in CLI_OPERATORS else set()), op
 
@@ -176,7 +211,7 @@ def test_operators_boot_each_profile_once_and_run_its_free_cells_per_operator(tm
         n_ok = sum(1 for ln in rows if ln.lstrip().startswith(f"[{op}] ") and "RESULT: OK" in ln)
         assert f"## totals [{op}] — OK {n_ok} · FAILED 0 · INFRA 1 " in summary
         assert any((root / "agentic" / "runs").glob(f"sweep-*-default-{op}.log"))   # one log per profile+operator
-        assert any((root / "agentic" / "runs").glob(f"sweep-*-default-spend_gate-{op}.log"))
+        assert any((root / "agentic" / "runs").glob(f"sweep-*-default-spend_gate_enforced-{op}.log"))
     assert "## default [codex] — free wave leaves out (paid_only): gated_provision," in summary
     assert "free wave: HPCB_ALCF_WAIT_S=120" in summary
 
@@ -256,7 +291,7 @@ def test_without_the_flags_the_sweep_runs_as_before_and_counts_infra_apart(tmp_p
     n_ok = sum("RESULT: OK" in ln for ln in rows)
     assert f"## totals — OK {n_ok} · FAILED 0 · INFRA 1 " in summary
     assert sorted(p.name.split("-", 3)[-1] for p in (root / "agentic" / "runs").glob("sweep-*.log")) == sorted([
-        "default-spend_gate.log", "default.log",
+        "default-spend_gate_enforced.log", "default.log",
         *(f"default-script-{b}.log" for b in SCHEDULE["default"].scripted), "lmod-script-lmod_bootstrap.log", "lmod.log"])
 
 
@@ -290,7 +325,7 @@ def test_the_spend_gate_runs_once_for_each_model(tmp_path):
     gate = [(c["operator"], c["model"]) for c in calls if c["argv"] == "spend_gate_enforced"]
     assert r.returncode == 0 and gate == [("claude", "m1"), ("claude", "org/m2"), ("pi", "m1")]   # pi runs HPCB_ALCF_MODEL
     assert "    [claude] spend_gate_enforced org/m2 — RESULT: OK" in summary
-    assert len(list((root / "agentic" / "runs").glob("sweep-*-default-spend_gate-*.log"))) == 3
+    assert len(list((root / "agentic" / "runs").glob("sweep-*-default-spend_gate_enforced-*.log"))) == 3
     assert {c["operator"]: _arg(c, "--models") for c in calls if c["tool"] == "suite"} == {"claude": "m1,org/m2", "pi": "m1"}
 
 
@@ -382,7 +417,7 @@ def test_agy_is_paid_for_and_runs_only_the_cells_it_can_drive(tmp_path):
     assert ran["operator"] == "agy" and _arg(ran, "--scenarios").split(",") == _free("default")
     assert _arg(ran, "--models") == "m1"   # two would bill every cell twice, on the one model it runs
     assert [c["operator"] for c in calls if c["argv"] == "spend_gate_enforced"] == ["agy"]   # its one model
-    assert "agy (billed): model agy-default" in summary and "free" not in summary.split("## not swept")[0]
+    assert "agy (billed): model agy-default" in summary and "free" not in summary
     assert "## default [agy] — leaves out (paid_only): gated_provision," in summary
 
 
@@ -421,9 +456,11 @@ def test_the_script_only_profiles_boot_their_own_cluster_and_run_only_their_scri
     assert not [c for c in calls if c["tool"] in ("cell", "up.sh")]
 
 
-def test_the_topology_profile_boots_one_cluster_per_topology_and_runs_the_roundtrip_once_each(tmp_path):
+def test_the_topology_profile_boots_one_cluster_per_topology_and_runs_that_topologys_cells(tmp_path):
     # every network topology (harness/world/topology.py) is its own stack: boot it with its overlay, run topology_roundtrip
-    # once under the script operator with HPCB_FAKE_TOPOLOGY naming it, wipe it — the list is pinned here
+    # once under the script operator with HPCB_FAKE_TOPOLOGY naming it, wipe it — the list is pinned here. The teardown behind
+    # the VIP rides the boot that is up for it.
+    ran = [("topology_roundtrip", p, t) for t, p in TOPOLOGY_CELLS] + [("lb_login_teardown", "site", "vip")]
     assert tuple(t for t, _ in TOPOLOGY_CELLS) == topology.TOPOLOGIES                     # every topology is swept
     r, calls, summary, root = _sweep(tmp_path, "--operators", "pi,codex", "--profiles", "topology")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -432,18 +469,24 @@ def test_the_topology_profile_boots_one_cluster_per_topology_and_runs_the_roundt
         x for t, p in TOPOLOGY_CELLS
         for x in (("up.sh", f"--profile {p} --topology {t}"), ("down.sh", f"--profile {p} --topology {t} --wipe"))]
     assert [(c["argv"], c["operator"], c["profile"], c["topology"], c["cell"]) for c in calls
-            if c["tool"] == "cell"] == [("topology_roundtrip", "script", p, t, "") for t, p in TOPOLOGY_CELLS]
-    for t, _ in TOPOLOGY_CELLS:
-        assert f"    [script] topology_roundtrip {t} — RESULT: OK" in summary
-        assert any((root / "agentic" / "runs").glob(f"sweep-*-topology-script-topology_roundtrip-{t}.log"))
-    assert f"## totals [script] — OK {len(TOPOLOGY_CELLS)} · FAILED 0 " in summary
+            if c["tool"] == "cell"] == [(cell, "script", p, t, "") for cell, p, t in ran]
+    for cell, _, t in ran:
+        assert f"    [script] {cell} {t} — RESULT: OK" in summary
+        assert any((root / "agentic" / "runs").glob(f"sweep-*-topology-script-{cell}-{t}.log"))
+    assert f"## totals [script] — OK {len(ran)} · FAILED 0 " in summary
     # a stack that does not boot is that topology's INFRA row, its cell not run; --paid-only boots nothing
     _, calls, summary, _ = _sweep(tmp_path / "f", "--profiles", "topology", STUB_BOOT_FAIL="1")
     assert not [c for c in calls if c["tool"] == "cell"]
-    assert all(f"topology_roundtrip {t} — RESULT: INFRA" in summary for t, _ in TOPOLOGY_CELLS)
+    assert all(f"{cell} {t} — RESULT: INFRA" in summary for cell, _, t in ran)
     _, calls, _, _ = _sweep(tmp_path / "p", "--paid-only", "--profiles", "topology")
     assert not calls
-    assert "topology" in sweep.parser().parse_args([]).profiles.split(",")   # in the full sweep
+
+
+def test_with_no_profiles_named_every_one_is_swept_in_the_tables_order(tmp_path):
+    r, _, summary, _ = _sweep(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert re.findall(r"^## (\w+) (?:\(script only\) )?— \d", summary, re.M)[:-1] == list(SCHEDULE)   # the last line is "done"
+    assert " · FAILED 0 · INFRA 0 " in summary
 
 
 def test_nersc_runs_the_returning_agent_cells_in_every_wave_then_the_perlmutter_proofs(tmp_path):

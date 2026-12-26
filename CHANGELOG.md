@@ -29,6 +29,13 @@ installed plugin only when that version changes); git tags mark releases.
 
 ### For people who work on hpc-bridge
 
+- **The live tier's scenarios are in eight folders by domain**, `agentic/scenarios/<domain>/<name>.py`: `core`, `spend`,
+  `batch`, `mep`, `swarm`, `stewards`, `site` and `value`. A scenario is still run, and imported, by its name alone. Nine that
+  no sweep ran are gone: `aurora_pbs_bringup`, `long_job_30m`, `mep_compute_only`, `mep_no_account`, `needs_login_paste`,
+  `no_ssh_access`, `registry_over_cache`, `saturation` and `stranger_mep_walk`.
+- **`python -m agentic sweep --tier smoke`** runs a dozen cells on two clusters, or three with `HPCB_MEP_EMAIL` set: the check
+  after a change. The full sweep now runs every scenario but the value study's. That adds the eight agent cells of sizing and
+  block environments, and `lb_login_teardown`.
 - **The first live runs of a scenario** (2026-12-26): the ALCF model on Crux's own endpoint, three scenarios. What they and
   the free runs before them showed is fixed here and in "Spend" above:
   - `stop_confirmed_or_retried` takes a `draining` that says it is final, as a facility's own endpoint answers. Over ssh a

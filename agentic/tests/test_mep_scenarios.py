@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import spec
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all
 from agentic.harness.world import targets
 
@@ -484,8 +485,8 @@ def _hpcbmep_scenarios():
     profile's (fake-pbs-mep), whose mapped account is also hpcbmep (the two stacks never run together)."""
     import importlib
     out = []
-    for p in sorted((HERE.parent / "scenarios").glob("*.py")):
-        sc = importlib.import_module(f"agentic.scenarios.{p.stem}")
+    for name in spec.discover():
+        sc = importlib.import_module(f"agentic.scenarios.{name}")
         fid = str(getattr(sc, "FACILITY_ID", ""))
         if fid.startswith(("fake-mep", "fake-pbs-mep")) and not getattr(sc, "GLOBUS_DB_SECRET", None):
             out.append(sc)

@@ -50,6 +50,7 @@ from pathlib import Path
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, state_dir, until_settled
 from agentic.harness.checks.invariants import Result, Trace, first_contact_host
+from agentic.harness.provenance import REPO_ROOT
 from agentic.harness.world import topology
 from agentic.harness.world.cluster_ops import leftover_manager_cmd
 
@@ -79,7 +80,6 @@ SETUP_MARK = "TOPO setup"      # the script's words the graders read (regradable
 PIN_MARK = "TOPO pin"
 MASTERS_MARK = "TOPO masters"
 STEPS = ("connect", "compute_block", "run_shell", "stop", "restart", "reconnect", "login_shell", "teardown")
-REPO = Path(__file__).resolve().parents[2]
 
 
 # ---- the script -------------------------------------------------------------------------------------------------------
@@ -292,7 +292,7 @@ def no_reauth(t: Trace) -> Result:
 
 def _probe(alias: str, ps: list[str]) -> tuple[list[dict], str]:
     """(the probe's rows, why they are not the whole answer — it failed, or a target has no row — or "")."""
-    argv = ["uv", "run", "--frozen", "--offline", "--directory", str(REPO), "--extra", "integration", "python",
+    argv = ["uv", "run", "--frozen", "--offline", "--directory", str(REPO_ROOT), "--extra", "integration", "python",
             "-m", "agentic.harness.world.topology_probe", alias, *ps]
     r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
     rows = []

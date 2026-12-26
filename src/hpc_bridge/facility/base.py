@@ -117,7 +117,7 @@ _REMOTE_FS_REFUSED = re.compile(
 # connection lost under the step, an endpoint still registering, the login node's own state (out of processes, a stale
 # NFS handle) or its filesystem (`_REMOTE_FS_REFUSED`). The same configuration may come up on the next try, so it is
 # kept. Narrow on purpose: a bare "timeout" (`sock.settimeout`, "idle sessions timeout") or a `globus_sdk` path is no
-# cause. (agentic/scenarios/lmod_bootstrap.py keeps a copy for its grader; a hermetic test holds the two equal.)
+# cause. (agentic/scenarios/site/lmod_bootstrap.py keeps a copy for its grader; a hermetic test holds the two equal.)
 _NOT_THE_CONFIG_WORDS = re.compile(
     r"\btimed out\b|timeout ?error|network timeout|globus_sdk\.\S*error|globus ?api ?error|globus ?connection ?error"
     r"|globus ?timeout ?error|auth\.globus\.org|api\.globus\.org"

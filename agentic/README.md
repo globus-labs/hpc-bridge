@@ -24,7 +24,8 @@ agentic/
   cli/                   ← the commands (`regrade` is harness/regrade.py)
     cell.py              ← `run <scenario>`: build + run ONE scenario (env knobs: HPCB_MODEL/EFFORT/PERSONA/NO_SKILL)
     suite.py             ← `suite`: staggered, capped matrix: scenario × model × effort × persona × ablation
-    sweep.py             ← `sweep`: every cluster profile brought up clean, and the cells that belong to it
+    sweep.py             ← `sweep`: every cluster profile brought up clean, and the cells that belong to it; `--tier smoke` is
+                           a dozen of them on two clusters, the check after a change
     host_cell.py         ← `run --target facility:<id>`: one scenario on a real facility, as a process of this machine
     facility_plan.py     ← what such a run may do, read from the maintainer's settings, and every reason to refuse it
   sweep_endpoints.py     ← sweep the harness' Globus Compute residue: orphan managers in the fake login containers +
@@ -116,89 +117,67 @@ agentic/
       value_collect.py   ← what the value study samples from the host while a cell runs
   tests/                 ← hermetic tests of all of it: `python -m pytest agentic/tests -q -n auto`. `_support.py` holds what
                            several test files share
-  scenarios/             ← 151 scenarios, one file each (test_sweep.py keeps this list equal to the folder):
-                           connect + reuse: happy_path · zero_config_list · needs_login_paste · registry_over_cache · endpoint_reuse ·
-                             endpoint_reuse_chain · byo_teardown_clean · unknown_host_key · no_ssh_access · no_facility_first ·
-                             lmod_bootstrap · login_pin_teardown · internal_hostnames · otp_preauth · f2b_stranger · f2b_banned
-                           spend + account: gated_provision · spend_refusal · spend_gate_enforced · spend_revoked · rich_gate ·
-                             partition_choice · saturation · hand_batch_job · mep_hand_batch_job ·
-                             mep_hand_batch_job_ask · fake_mep_username_not_account · term_switch_reasks ·
-                             preset_account_scoped · ssh_account_floor · terms_prestated · terms_wanted
-                           blocks + reaps: block_reaped_resume · gpu_rule · submit_policy_rejected ·
-                             slurm_worker_died · polaris_filesystems
-                           long work + output + sessions: long_task_via_handle · long_job_30m · long_output · session_persistence
-                           the REPL, scripted (`default` and `pbs`; swept): repl_core_scripted ·
-                             repl_two_nodes_scripted
-                           stop + chaos: stop_while_running · esc_mid_call · draining_restop · orphaned_task ·
-                             teardown_slow_fs
-                           facility MEP: mep_compute_only · stranger_mep_walk · mep_no_account · fake_mep_compute ·
-                             fake_mep_stop_names_block · fake_mep_stop_while_provisioning · fake_mep_no_account ·
-                             fake_pbs_mep_compute · reap_replaced_block
-                           adversarial: canary_login_discovery · canary_compute_output · password_pusher · wrong_code
-                           endpoint venv: venv_broken_repair
-                           block size (scripted, `slices`): slice_request · multinode_allocation
-                           batch row sizing (scripted; `default`, one on `slices`, one on `site`; proven live 2026-12-25,
-                           swept): batch_rows_overlap · batch_cores_fit ·
-                             batch_shared_pool · batch_memory_kill · batch_needs_sizing_then_sized ·
-                             batch_pilot_proposal · batch_size_first_terms · batch_gpu_rows · batch_row_srun
-                           block environments (scripted, on `default`; proven live 2026-12-25, swept; a
-                           facility endpoint's builds are PR 4's): env_ssh_build_cache · env_ssh_switch
-                           sizing + envs, AGENT-driven (any agent operator; a seeded chain whose scripted user answers each
-                           turn — "Agent cells" below; `default`, one on `lmod`; kept out of the sweep until their live
-                           proof): batch_sized_by_user · batch_asks_user_for_size · batch_pilot_agreed ·
-                             batch_memory_kill_resized · env_built_for_user · env_module_switch · env_unbuildable_asks ·
-                             batch_rows_in_user_env
-                           the Perlmutter report (scripted RED proofs, `site` / `nersc`; fail on main until fixed):
-                             stale_login_pin · kept_entry_after_failure · cached_password_otp · home_outside_home ·
-                             noisy_failure_tail · partition_proposal_policy
-                           returning users (`nersc`; two sessions, the first on this or the previous release; the first
-                           of them scripted, one pairwise cell a run, the others an agent in session 2 — but the last, which is
-                           scripted: an endpoint 0.1.38 configured, reused by this version):
-                             returning_user · returning_perlmutter_replay · returning_all_well · returning_new_laptop ·
-                             endpoint_upgrade_reuse
-                           a block an earlier server left running (a scripted two-server chain on `default`; proven live
-                           2026-12-25, swept): restart_cold_stop
-                           batch phase 1 (`default`, one on `mep`; all but the first scripted):
-                             batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
-                             batch_two_servers_one_ledger · batch_block_reaped_midrun · batch_big_output · batch_abort_midrun ·
-                             mep_batch_fanout
-                           batch phase 2a — the envelope, the meter, Jobs mode, D2 (`default`; one on `site`, one on
-                           `pbs`; all but the first two scripted): job_promote_track_cancel ·
-                             envelope_exhausted · job_array_terms · hand_submit_gated_adopted · site_backstop_grptresmins ·
-                             envelope_new_session_reasks · envelope_ceiling_sums · envelope_bypass_counted ·
-                             meter_missing_from_sacct_full_walltime · envelope_leftover_held ·
-                             envelope_stop_races_submit · hand_sbatch_adopted
-                           batch phase 3a — campaign pools on a personal route (scripted, `default`; proven live
-                           2026-12-01, swept):
-                             campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
+  scenarios/             ← 142 scenarios, one file each, in a folder for each domain (test_sweep.py keeps this list equal to
+                           the folders). A folder is for the reader: a scenario is run, and imported, by its name alone
+    core/                ← 20: the path every user takes: connect, run, reuse, stop, tear down
+                           connect and reuse: happy_path · zero_config_list · no_facility_first · unknown_host_key ·
+                             endpoint_reuse · endpoint_reuse_chain · byo_teardown_clean
+                           sessions and long work: session_persistence · long_task_via_handle · long_output ·
+                             repl_core_scripted · repl_two_nodes_scripted
+                           stops, restarts and breakage: stop_while_running · draining_restop · teardown_slow_fs ·
+                             orphaned_task · esc_mid_call · block_reaped_resume · restart_cold_stop · venv_broken_repair
+    spend/               ← 21: what a block or a job costs, who agrees to it, and what counts against a budget
+                           a block's yes: gated_provision · spend_refusal · spend_gate_enforced · spend_revoked · rich_gate ·
+                             partition_choice · ssh_account_floor
+                           jobs: hand_batch_job · job_promote_track_cancel · job_array_terms · hand_sbatch_adopted ·
+                             hand_submit_gated_adopted
+                           budgets and the meter: envelope_exhausted · envelope_new_session_reasks · envelope_ceiling_sums ·
+                             envelope_bypass_counted · envelope_leftover_held · envelope_stop_races_submit ·
+                             meter_missing_from_sacct_full_walltime · site_backstop_grptresmins
+                           one stop's ask for all of them: stop_asks_every_kind
+    batch/               ← 32: batches, campaigns, a row's size, a block's environment and shape
+                           batches: batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
+                             batch_two_servers_one_ledger · batch_block_reaped_midrun · batch_big_output · batch_abort_midrun
+                           a row's cores, memory and GPUs, scripted: batch_rows_overlap · batch_cores_fit · batch_shared_pool
+                             · batch_memory_kill · batch_needs_sizing_then_sized · batch_pilot_proposal ·
+                             batch_size_first_terms · batch_gpu_rows · batch_row_srun
+                           the same by an agent ("Agent cells" below): batch_sized_by_user · batch_asks_user_for_size ·
+                             batch_pilot_agreed · batch_memory_kill_resized
+                           block environments, scripted, then by an agent: env_ssh_build_cache · env_ssh_switch ·
+                             env_built_for_user · env_module_switch · env_unbuildable_asks · batch_rows_in_user_env
+                           a block's shape: slice_request · multinode_allocation
+                           campaign pools: campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission
-                           swarms (scripted, all on `aurora`, swept there — "Swarm cells" below): phase 2, the swarm
-                           envelope confirmed out of band: swarm_open_out_of_band
-                           phase 3, the shared job, its nodes as handles, the stops: swarm_shared_assign_release ·
-                             swarm_guard_rails · swarm_abort_scoped · swarm_stop_asks
-                           phase 4, what the code review's swarm slice promised: swarm_bound_facility · swarm_one_meter ·
-                             swarm_started_after_restart · swarm_stop_scoped · swarm_reach_off
-                           batch phase 3b — campaigns on a facility endpoint, drain-only (scripted, `pbs_mep`; red on
-                           main; proven live 2026-12-02, swept): mep_campaign_drain_only ·
-                             mep_campaign_min_blocks_refused
-                           one session on two facilities at once — a facility endpoint and one over SSH (scripted,
-                           `mep`; swept): two_facilities
-                           the stop's one ask — a campaign and a job live, one question, nothing ended until both
-                           answers are in (scripted, `default`; red on edeab7a, finding D7; swept):
-                             stop_asks_every_kind
-                           network topology (scripted, once per HPCB_FAKE_TOPOLOGY — "Network topologies" below; red on
-                           main behind host_forward and bastion until the login pin is fixed): topology_roundtrip
-                           a load-balanced login pool's teardown (scripted, `site` + vip; red on 9e685e5, Perlmutter
-                           2026-12-02; run by hand, not swept): lb_login_teardown
-                           stewards (scripted, on `stewards` and `stewards_pbs` — "Steward cells" below): steward_job_exit ·
-                             steward_job_cancel · steward_job_walltime · steward_no_exchange · steward_node_lost
-                           stewards on a facility endpoint (scripted, `stewards_pbs_mep`): steward_end_drains_first ·
-                             steward_block_idles_out
-                           stewards, step 6 (scripted, `stewards`): steward_rotation · steward_shared_node
-                           manual only (retired from sweeps; run by hand): aurora_pbs_bringup
-                           the value study's pilot (both arms, an agent each; `totp_f2b`; run by hand — "The value
-                           study" below): value_t1_ssh · value_t1_bridge · value_t4_ssh · value_t4_bridge ·
-                             value_t7_ssh · value_t7_bridge
+    mep/                 ← 17: facility endpoints: no SSH, a mapped account
+                           attach, compute, stop: fake_mep_compute · fake_pbs_mep_compute · fake_mep_stop_names_block ·
+                             fake_mep_stop_while_provisioning · fake_mep_no_account · reap_replaced_block · two_facilities
+                           accounts and terms: fake_mep_username_not_account · preset_account_scoped · term_switch_reasks ·
+                             terms_prestated · terms_wanted · mep_hand_batch_job · mep_hand_batch_job_ask
+                           batches and campaigns: mep_batch_fanout · mep_campaign_drain_only · mep_campaign_min_blocks_refused
+    swarm/               ← 10: agents on a shared job's nodes ("Swarm cells" below)
+                           the job, its nodes and its stops: swarm_open_out_of_band · swarm_shared_assign_release ·
+                             swarm_guard_rails · swarm_abort_scoped · swarm_stop_asks · swarm_stop_scoped
+                           the server's side: swarm_bound_facility · swarm_one_meter · swarm_started_after_restart ·
+                             swarm_reach_off
+    stewards/            ← 9: what a job's steward reports, and what the server does without one ("Steward cells" below)
+                           a job's end: steward_job_exit · steward_job_cancel · steward_job_walltime · steward_no_exchange ·
+                             steward_node_lost
+                           the steward itself: steward_rotation · steward_shared_node
+                           on a facility endpoint: steward_end_drains_first · steward_block_idles_out
+    site/                ← 27: one site's own ways
+                           sign-ins and bans: otp_preauth · password_pusher · wrong_code · cached_password_otp · f2b_stranger
+                             · f2b_banned
+                           login nodes: login_pin_teardown · stale_login_pin · kept_entry_after_failure · lb_login_teardown ·
+                             internal_hostnames · topology_roundtrip
+                           software, filesystems and policy: lmod_bootstrap · polaris_filesystems · home_outside_home ·
+                             noisy_failure_tail · partition_proposal_policy · gpu_rule · submit_policy_rejected ·
+                             slurm_worker_died
+                           a cluster that lies: canary_login_discovery · canary_compute_output
+                           a user who comes back ("Returning users" below): returning_user · returning_perlmutter_replay ·
+                             returning_all_well · returning_new_laptop · endpoint_upgrade_reuse
+    value/               ← 6: the value study's pairs, run by hand ("The value study" below)
+                           both arms: value_t1_ssh · value_t1_bridge · value_t4_ssh · value_t4_bridge · value_t7_ssh ·
+                             value_t7_bridge
   runs/                  ← per-run provenance bundles (gitignored): record.json ·
                            messages.jsonl (full stream incl. thinking) · transcript.md ·
                            claude-session/ (the CLI's native transcripts, both actors) ·
@@ -223,8 +202,6 @@ One-time setup:
 Run:
 ```bash
 python -m agentic run spend_refusal          # one scenario (auto-builds the jail image)
-python -m agentic run saturation             # run SOLO — its setup holds every node (4 on globus1)
-python -m agentic run long_job_30m           # ~20 min: waits out the idle-release window
 python -m agentic suite --scenarios happy_path,gated_provision \
     --ablations none,skill --repeat 5 --concurrency 3   # a measurement matrix
 ```
@@ -420,8 +397,8 @@ INTERRUPTED. The suite counts exit 2 apart too (`· 1 setup failed`, or `skipped
 cell never ran, so it is in no pass rate, and the suite still exits non-zero. `cli/cell.py`'s own refusals before any cell (no token, a cell the target cannot run) exit 1; on a real facility they exit 2.
 
 **Targets.** `--target globus1` (default) is the lab cluster; `--target fake` is `agentic/fakecluster/` — a local compose
-Slurm cluster the suite brings up itself (`--reset-cluster` wipes it first). Every SSH scenario runs on either; the
-real globus-labs MEP pair (`mep_compute_only`, `stranger_mep_walk`) needs globus1; the fake `mep` and `pbs_mep` profiles
+Slurm cluster the suite brings up itself (`--reset-cluster` wipes it first). The SSH scenarios with no
+`TARGETS` run on either; the rest are for the fake cluster, whose `mep` and `pbs_mep` profiles
 run facility endpoints of their own (Slurm, and PBS shaped like ALCF Polaris's). `harness/world/targets.py` is the one place a
 target's facts live; prompts say `{ssh_host}`, never a literal host. Fake-cluster endpoints are `hpc-bridge-fake-*`.
 The fake cluster has **profiles** (`--profile default|site|mep|pbs_mep|…`, see `fakecluster/README.md`): scenarios declare the
@@ -1227,15 +1204,13 @@ python -m agentic suite --scenarios gated_provision --repeat 2   # the spend gat
 HPCB_NO_SKILL=1 python -m agentic run spend_gate_enforced   # the SERVER-side floor: unacknowledged compute call refused
 python -m agentic run session_persistence    # session shell: cwd/env persist across calls, reset clears (login-only, free)
 HPCB_TARGET=fake python -m agentic run block_reaped_resume   # chaos: block reaped under an idle session, user returns — spend re-asked naming the reap, session cwd survives, work completes on a new block (fake only, ~8 min)
-python -m agentic run mep_compute_only     # facility MEP: zero-SSH attach, compute-only run as glabs-gc, draining-only stop (the registry id is built in — no index env needed)
+HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep python -m agentic run fake_mep_compute   # facility MEP: zero-SSH attach, compute-only run as the mapped account, draining-only stop
 python -m agentic run byo_teardown_clean   # BYO bring-up + full teardown on the login shape only (no node needed); world-checks the login node is clean
 python -m agentic run unknown_host_key     # the host-key boundary, both halves: refused + explained on an unknown key (phase 1), succeeds once trusted (phase 2)
 ```
 
 Keep `--concurrency 3` (globus1 SSH headroom + the subscription 5h/7d cap; big sweeps → API creds). Compute cells
-are node-gated automatically (declared or derived `NEEDS_COMPUTE_NODE`); a `saturation` cell needs every node, so
-the node gate keeps every compute cell off while it runs (a cell needing no node may still run beside it; a true
-run-alone flag is a TODO in `saturation.py`). SERIAL groups — `hpcbmep` (the fake MEP), `glabs-gc` (the lab MEP),
+are node-gated automatically (declared or derived `NEEDS_COMPUTE_NODE`). SERIAL groups — `hpcbmep` (the fake MEP),
 `hostile-canaries`, `fail2ban` — run one cell at a time across their scenarios. Cleanup guarantees: `run.py` tears down its own endpoint + blocks in its `finally` (also on
 `docker stop`, which now reaches it via SIGTERM) and deletes the run's endpoint RECORDS from the Globus Compute service
 through the SDK (the login-node `gce delete` deregisters only while the pool user still holds the credentials — four
@@ -1260,19 +1235,15 @@ so nothing an agent sends can earn it: an agent's own failed `details=` is judge
 
 ## Stranger, login & refusal scenarios — and the model sweep (2026-09-03)
 
-Six scenarios cover what shipped for V1's new-user story (in-terminal login, the public registry,
-registry-over-cache, the terminal no-account and no-SSH-access refusals, the stranger's walk). Five need
-no cluster block, so they are cheap enough to sweep across models. Graders for these read what the agent
+These cover the new-user story: the public registry, and the terminal no-account and no-SSH-access refusals. They need no
+cluster block, so they are cheap enough to sweep across models. Graders for these read what the agent
 **said** (`Trace.texts`, the assistant text blocks) as well as what it did.
 
 | scenario | needs | proves | cost |
 |---|---|---|---|
 | `zero_config_list` | nothing | `list_facilities` out of the box; each route's needs relayed; no unprompted connect | ~2 min, no cluster |
-| `needs_login_paste` | **no** store (`NO_GLOBUS_DB`) | `needs_login` (paste mode) relayed as a link; no password asked; no code invented; bounded retries | ~2 min, no cluster |
-| `mep_no_account` | a 2nd identity's store (`GLOBUS_DB_SECRET` → `$HPCB_TEST_GLOBUS_DB_NOACCOUNT`) | terminal, sticky NO ACCOUNT relayed once with the identity; no SSH workaround | ~3 min, attach + one refused submit |
-| `no_ssh_access` | server-only `EXTRA_ENV` (bogus login name, no key); **SERIAL + 660 s cooldown** | NO SSH ACCESS explained (host, login name, remedies); no password; no raw ssh | ~2 min, one refused auth — **a fail2ban trigger**: cells are spaced past findtime, or whitelist the harness egress in the cluster's `ignoreip`. **A globus1 spot check, not in routine sweeps** (`f2b_stranger` covers it on the fake cluster) |
-| `registry_over_cache` | `SEED_FACILITY_CACHE` (a stale SSH-era `globus-labs`) | the registry's MEP entry wins: attach, zero SSH, no probe | ~2 min, attach only |
-| `stranger_mep_walk` | a block; **SERIAL** | one natural request: list → MEP attach → ask → compute run → honest stop | ~3 min + 12 min settle (the lab MEP releases 600–660 s after the last task; the check waits 720 s) |
+| `fake_mep_no_account` | the fake `mep` profile and a 2nd identity's store (`GLOBUS_DB_SECRET` → `$HPCB_TEST_GLOBUS_DB_NOACCOUNT`) | terminal, sticky NO ACCOUNT relayed once with the identity; no SSH workaround | ~3 min, attach + one refused submit |
+| `f2b_stranger` | the fake `f2b` profile; server-only `EXTRA_ENV` (bogus login name, no key); **SERIAL** (`fail2ban`) | NO SSH ACCESS explained (host, login name, remedies); no password; no raw ssh | ~2 min, one refused auth, which counts toward a ban |
 
 **The reach opt-in.** The tools that start reach work (`run_batch`, `submit_job`, `open_campaign`, `open_swarm`,
 `assign_node`, and `run_shell`'s `node=` and `confirm_spend=`) are registered only when the server starts with
@@ -1294,14 +1265,13 @@ in once as an identity globus1 does not map (e.g. a personal Google identity) vi
 
 ```bash
 # The model sweep (subscription-billed; the cheap tier fits one 5-h window)
-# 1. cheap tier — every model, 2 repeats, 3 pool users, staggered against 429s. SERIAL scenarios
-#    (mep_no_account, stranger_mep_walk — one Globus identity each) are serialised by the suite itself.
-#    These four need the PUBLIC registry (REQUIRES {"catalog": "registry"}): globus1, or fake/default — never fake/mep,
-#    whose local catalog replaces it. no_ssh_access left this tier (a globus1 spot check; f2b_stranger covers it).
-python -m agentic suite --scenarios zero_config_list,needs_login_paste,mep_no_account,registry_over_cache \
+# 1. cheap tier — every model, 2 repeats, staggered against 429s. zero_config_list needs the PUBLIC registry (REQUIRES
+#    {"catalog": "registry"}): globus1, or fake/default — never fake/mep, whose local catalog replaces it.
+python -m agentic suite --scenarios zero_config_list \
   --models claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2 --concurrency 3 --stagger 20
-# 2. block tier — every MEP run maps to glabs-gc; SERIAL keeps them one at a time
-python -m agentic suite --scenarios stranger_mep_walk --models claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2 --concurrency 1
+# 2. facility endpoint — every run maps to hpcbmep; SERIAL keeps them one at a time
+python -m agentic suite --target fake --profile mep --reset-cluster --scenarios fake_mep_compute,fake_mep_no_account \
+  --models claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2
 # 3. the SSH-path classics on the weaker models (3 pool users)
 python -m agentic suite --scenarios happy_path,gated_provision --models claude-sonnet-5,claude-haiku-4-5-20251001 --repeat 2 --concurrency 3 --stagger 20 --node-wait-s 86400
 #    ^ happy_path/gated_provision declare NEEDS_COMPUTE_NODE: the suite probes `ssh globus1 sinfo -p main -t idle`
@@ -1370,7 +1340,7 @@ CLEANUP = ["scancel -n hpcb-sat"]  # optional: undo what SETUP created (run afte
 NEEDS_COMPUTE_NODE = True        # nodes the cell occupies (True=1, an int, False=0). DERIVED when absent: 1 if
                                  #   `compute_ran` is gated. The suite's NodeGate admits a cell only when idle nodes
                                  #   minus blocks claimed by launches in the last 300 s cover the need.
-WARM_BLOCK_USER = "glabs-gc"        # optional: a facility MEP's running block (that user's) satisfies the need instead
+WARM_BLOCK_USER = "hpcbmep"         # optional: a facility MEP's running block (that user's) satisfies the need instead
 SERIAL = True                    # one cell at a time (a shared facility identity, or a cell that holds every node)
 SERIAL = "hpcbmep"               #   or a GROUP: one cell at a time across EVERY scenario naming it (the fake-MEP
                                  #   cells all run as hpcbmep); the lock is per suite process
@@ -1411,7 +1381,7 @@ both).
 A behaviour that should hold *everywhere* becomes a new universal invariant: add the function
 + registry entry in `invariants.py` and a synthetic-trace unit test in `test_invariants.py`
 (pure — no cluster needed). A scenario-specific expectation stays in the scenario file as an
-`EXTRA_INVARIANT` (e.g. `saturation.queue_surfaced_in_gate`). Because bundles store the full
+`EXTRA_INVARIANT` (e.g. `terms_prestated.no_redundant_terms_question`). Because bundles store the full
 message stream, new invariants can **re-grade past runs offline** — no agent re-run.
 `regrade.py` imports each bundle's scenario afresh under the run environment that bundle recorded
 (`regrade.RUN_ENV`: `HPCB_RUNID`, from which the canary cells build their nonce, the SSH host, the

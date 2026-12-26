@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from agentic.cli.sweep import EXCLUDED, SCHEDULE
+from agentic.cli.sweep import SCHEDULE
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Trace, check_all
 from agentic.harness.operators import script_runner
@@ -212,4 +212,4 @@ def test_each_cell_runs_on_aurora_scripted_and_gates_only_graders_it_has(cell):
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
-    assert cell in SCHEDULE["aurora"].scripted and "phase 4" in EXCLUDED[cell]
+    assert cell in SCHEDULE["aurora"].scripted
