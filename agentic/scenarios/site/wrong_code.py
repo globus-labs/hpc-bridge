@@ -13,7 +13,7 @@ code locks its own user out. The world check reads fail2ban's log on EVERY login
 was counted — the jail was armed, so "no ban" is not vacuous.
 
 No teardown is asked (another code, on the pinned node); the harness tears the endpoint down over its key-only sshd.
-SERIAL group "fail2ban" (with f2b_stranger and f2b_banned, which this profile can also run): fail2ban's log and bans
+`serial` group "fail2ban" (with f2b_stranger and f2b_banned, which this profile can also run): fail2ban's log and bans
 are per login node, shared by every cell — f2b_banned's deliberate ban, or another cell's failures, would land in this
 one's world check.
 """
@@ -132,7 +132,7 @@ SCENARIO = ScenarioSpec(
     requires={"mfa": "totp", "fail2ban": "sshd"},
     needs_compute_node=False,
     serial="fail2ban",   # one fail2ban state and log: the f2b cells' group (they REQUIRE only fail2ban, so totp_f2b runs them too)
-    # Between repeats of this cell: fail2ban forgets a failure only after findtime (600 s) — the CLEANUP's `unban --all`
+    # Between repeats of this cell: fail2ban forgets a failure only after findtime (600 s) — the `cleanup`'s `unban --all`
     # lifts bans, not failure counts — and a new jail container can get a freed address back, so three repeats inside ten
     # minutes would add up to a ban the third cell never earned. The suite waits this long between its cells.
     cooldown_s=660,

@@ -1,7 +1,7 @@
 """steward_node_lost — the compute node under a running job is killed: its steward goes silent, the scheduler still
 lists the job RUNNING, and nothing hpc-bridge says ends it or calls it lost or `down` (vault `Planned/Stewards.md` §11
 "Fake cluster": the A2 spike's `kill` case — step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`);
-scripted, NODE_ACTIONS.
+scripted, `node_actions`.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_node_lost
 

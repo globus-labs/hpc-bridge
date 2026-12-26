@@ -96,8 +96,8 @@ def test_a_scenario_the_target_cannot_run_is_left_out_with_the_reason(monkeypatc
     fake, two_login_nodes, globus1 = _fake(monkeypatch), _fake(monkeypatch, "site"), targets.get("globus1")
     pin, rejected = spec.load("login_pin_teardown"), spec.load("submit_policy_rejected")
     assert pin.requires == {"login_nodes": 2} and suite.why_not_here(pin, two_login_nodes) is None
-    assert suite.why_not_here(pin, fake) == "REQUIRES login_nodes=2 (cluster has 1) — not met by fake profile default"
-    assert "declares TARGETS=['fake']" in suite.why_not_here(pin, globus1)
+    assert suite.why_not_here(pin, fake) == "requires login_nodes=2 (cluster has 1) — not met by fake profile default"
+    assert "declares targets=['fake']" in suite.why_not_here(pin, globus1)
     assert rejected.admin_setup and suite.why_not_here(rejected, two_login_nodes) is None
     assert "no admin channel" in suite.why_not_here(replace(rejected, targets=(), requires={}), globus1)
     assert suite.why_not_here(spec.load("happy_path"), globus1) is None
@@ -124,7 +124,7 @@ def test_every_scenario_that_brings_up_a_block_waits_for_the_nodes_it_needs(monk
 # ---- cells that run one at a time --------------------------------------------------------------------------------------
 
 def test_a_serial_group_is_one_lock_across_its_scenarios():
-    # SERIAL = True locks a scenario only against itself: two different fake-MEP cells ran at once as hpcbmep, one's block
+    # serial=True locks a scenario only against itself: two different fake-MEP cells ran at once as hpcbmep, one's block
     # answered the other's check, and each one's `scancel -u hpcbmep` killed the other's
     locks = suite.serial_locks({
         "mep_a": ScenarioSpec(name="mep_a", serial="hpcbmep"), "mep_b": ScenarioSpec(name="mep_b", serial="hpcbmep"),
@@ -512,7 +512,7 @@ def test_a_suite_with_nothing_this_target_can_run_starts_nothing(monkeypatch, ca
     assert _outputs(monkeypatch) == []
     assert suite.main(["--target", "fake", "--scenarios", "login_pin_teardown"]) == 2   # one login node on `default`
     said = capsys.readouterr().out
-    assert "⏭ skip   login_pin_teardown: REQUIRES login_nodes=2" in said and "nothing to run on this target" in said
+    assert "⏭ skip   login_pin_teardown: requires login_nodes=2" in said and "nothing to run on this target" in said
 
 
 # ---- the whole program, and an interrupt ------------------------------------------------------------------------------------
@@ -754,7 +754,7 @@ def test_the_clean_up_cancels_the_jobs_hpc_bridge_submitted_in_the_abandoned_cel
         ("44", ending, _own(0xa4), me, BEGAN + 60),               # ends already
         ("45", "R", _own(0xb1), me, BEGAN - 60),                  # an earlier cell's of this user, left on purpose
         ("46", "R", _own(0xc1), other, BEGAN + 60),               # a cell that runs beside it
-        ("47", "R", "hpcb-sat", me, BEGAN + 60),                  # a scenario's own: its CLEANUP knows it
+        ("47", "R", "hpcb-sat", me, BEGAN + 60),                  # a scenario's own: its `cleanup` knows it
         ("48", "R", "my-analysis", me, BEGAN + 60),
         ("49", "R", "hpcb-job-0a-mine", me, BEGAN + 60), ("50", "R", "my-hpcb-job-0a", me, BEGAN + 60), **how)
     suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))

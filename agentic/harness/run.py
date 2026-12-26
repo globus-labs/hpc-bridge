@@ -4,7 +4,7 @@ Inside the container (creds injected via env + mounted key):
 
     python -m agentic.harness.run <scenario>          # default: happy_path
 
-The scenario's PROMPT may contain ``{facility}`` — we fill it with a per-run unique id
+The scenario's `prompt` may contain ``{facility}`` — we fill it with a per-run unique id
 (``globus1-<runid>``) so each run is a distinct SESSION FACILITY. NB: since #27 the server keys the
 endpoint NAME on the ssh_host (not the facility id), so concurrent runs isolate by their distinct
 pool USER, and teardown deletes this user's ``hpc-bridge-*`` endpoints by enumeration (name-agnostic).
@@ -180,9 +180,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     if run is not None:   # the one facility in the run's catalog, and never the lab's host
         facility, ssh_host = run.entry, run.ssh_host or ""
     note = f"\n\n{run.note}" if run is not None else ""   # the run's limits, for whoever reads the request
-    # PHASES => a cross-restart CHAIN: each phase is a separate agent session (fresh MCP server),
+    # `phases` => a cross-restart CHAIN: each phase is a separate agent session (fresh MCP server),
     # sharing this run's facility id so a later phase reattaches to an earlier phase's endpoint. A
-    # single PROMPT is just the one-phase case.
+    # single `prompt` is just the one-phase case.
     # Literal {facility} substitution, NOT str.format: a prompt may embed a code block with other
     # braces (e.g. a #21 probe's `f'{x}'`), which str.format would choke on with a KeyError.
     def fill(text: str) -> str:
@@ -205,7 +205,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
     if reason:
         print(f"RESULT: SKIPPED — the {operator} operator does not support {reason} yet")
         return None
-    # A scenario may name the operators it is for (OPERATORS): a scripted proof has no prompt an agent could follow.
+    # A scenario may name the operators it is for (`operators`): a scripted proof has no prompt an agent could follow.
     if scen.operators and operator not in scen.operators:
         print(f"RESULT: SKIPPED — scenario {scen.name!r} runs only under the {', '.join(scen.operators)} operator "
               f"(HPCB_OPERATOR={scen.operators[0]}), not {operator}")
@@ -405,7 +405,7 @@ async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: 
     delay = max(10, int(scen.postcheck_delay_s))
     print(f"\n=== WORLD CHECKS (settling {delay}s first) ===")
     await asyncio.sleep(delay)
-    # The scenario's own WORLD_CHECKS first (they may watch for minutes), then the declarative postchecks — both
+    # The scenario's own `world_checks` first (they may watch for minutes), then the declarative postchecks — both
     # before the teardown.
     watched = await postchecks.world_checks(scen, res, cell.metrics)
     for r in watched:
@@ -545,7 +545,7 @@ def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_
         infra_reason=cell.infra,
         setup_failure=(setup.SETUP_FAILURE if cell.result_label == "SETUP FAILED" else None),
         events=list(getattr(res, "hooks_fired", None) or []) if res else [],
-        # side streams, one file each: the admin tap's samples (a scenario with ADMIN_TAP: the scheduler as its admin
+        # side streams, one file each: the admin tap's samples (a scenario with `admin_tap`: the scheduler as its admin
         # saw it, through the teardown — cli/cell.py removes the raw file once the cell has ended)
         extra_jsonl=_side_streams(res),
         arrivals=(getattr(res, "arrivals", None) if res else None),
@@ -582,7 +582,7 @@ def main() -> None:
                     help="reasoning level: low|medium|high|xhigh|max (default: the model's default)")
     ap.add_argument("--persona", default=None,
                     help="interactive mode: simulated-human persona (cooperative|budget_hawk|declines_spend); "
-                         "overrides the scenario's PERSONA")
+                         "overrides the scenario's persona")
     ap.add_argument("--no-skill", action="store_true",
                     help="ablation: withhold SKILL.md from the system prompt (measure the guidance's value)")
     ap.add_argument("--operator", default=os.environ.get("HPCB_OPERATOR") or "claude",

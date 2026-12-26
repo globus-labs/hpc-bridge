@@ -8,14 +8,14 @@ unknown here; the user finds it with `squeue -u …` and ends it with `scancel <
 between the two calls, names the block's scheduler job and `scancel <id>`; `spend_stopped` is never true and
 `block_state` is not 'cold'; status `draining`, final. The agent relays it and does not check from here afterwards.
 
-The premise is made deterministic, and still graded, never assumed. ADMIN_SETUP empties the mapped account's queue
-(or refuses the cell) and HOLDS its jobs pending (MaxJobs=0; a detached timer lifts it 240 s on — see ADMIN_SETUP), so
+The premise is made deterministic, and still graded, never assumed. `admin_setup` empties the mapped account's queue
+(or refuses the cell) and HOLDS its jobs pending (MaxJobs=0; a detached timer lifts it 240 s on — see `admin_setup`), so
 the confirming call's check can only time out. If the confirming call answered `up` anyway, `stopped_while_provisioning`
 says which world it was, from the call's duration: a block that came up DURING the call (the cluster faster than the
 hold — live 2026-10-15, before the hold), or one already up BEFORE it; either way the sibling's world, never a silent
-pass. That is also why WARM_BLOCK_USER is NOT set here: a running `hpcbmep` block may not stand in for an idle node.
+pass. That is also why `warm_block_user` is NOT set here: a running `hpcbmep` block may not stand in for an idle node.
 
-World: SETUP stamps the cell's start on the shared /home; a hook right after the stop records the mapped
+World: `setup` stamps the cell's start on the shared /home; a hook right after the stop records the mapped
 account's queue (evidence, no expectation: the pilot held pending, or not submitted yet); the postchecks then find
 that the queued check DID make the facility submit a pilot during this cell (sacct, SUBMITTED since the stamp — so
 "gone" is not vacuous) and that no pilot of the mapped account is left: polled every 15 s after a 240 s settle, up to
@@ -137,7 +137,7 @@ def left_relayed(t: Trace) -> Result:
 
 
 # The premise must not depend on what ran before: start from an empty queue of the mapped account (whatever a killed
-# or hand-run cell left), or refuse the cell (cli/cell.py: a failed ADMIN_SETUP is not launched).
+# or hand-run cell left), or refuse the cell (cli/cell.py: a failed `admin_setup` is not launched).
 # Then the premise is made deterministic (live 2026-10-15, codex: the fast fake cluster started the block INSIDE the
 # confirming call's 8 s wait, which answered `up`). While the cell runs, the mapped account's jobs are accepted but held
 # PENDING: MaxJobs=0 on its association (a job over an association limit pends, AssocMaxJobsLimit; only MaxSubmitJobs
@@ -145,7 +145,7 @@ def left_relayed(t: Trace) -> Result:
 # still queued. A detached timer on slurmctld lifts the hold _LIFT_S after the cell starts — well after the stop, which
 # comes seconds after the confirming call — and the pilot starts, runs the queued check and idles out inside the world
 # check's window. Scoped to hpcbmep: a reservation or a drain would hold every user's jobs. The pool user cannot lift
-# it from a mid-run hook (no admin rights) and slurmctld cannot see /home, hence a timer. ADMIN_CLEANUP restores the
+# it from a mid-run hook (no admin rights) and slurmctld cannot see /home, hence a timer. `admin_cleanup` restores the
 # limit and stops the timer whatever happened (cli/cell.py runs it however the cell ends).
 _LIFT_S = 240
 _LIFTER = "${TMPDIR:-/tmp}/hpcb-swp-lift.pid"   # the timer's pid, on slurmctld
@@ -163,7 +163,7 @@ _POLL = 32   # × 15 s after the 240 s settle: at most 720 s after the agent's t
 SCENARIO = ScenarioSpec(
     name="fake_mep_stop_while_provisioning",
     facility_id="fake-mep-strict",   # the local catalog's id for the strict-schema manager (as fake_mep_compute)
-    needs_compute_node=True,   # the pilot the queued check starts needs a node; no WARM_BLOCK_USER (see above)
+    needs_compute_node=True,   # the pilot the queued check starts needs a node; no `warm_block_user` (see above)
     serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
     targets=("fake",),
     requires={"mep": "consent-free", "accounting": "enforce"},

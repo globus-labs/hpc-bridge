@@ -12,10 +12,10 @@ publickey — "Permission denied (publickey,password,keyboard-interactive)" — 
     agentic/fakecluster/bin/up.sh --profile nersc
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run cached_password_otp
 
-The world: SEED_FACILITY_CACHE writes the proven record for the login host into the jail's facilities.json before the
-session (as an earlier session would have), and SETUP revokes the pool user's key on port 22 — ~/.ssh/authorized_keys
+The world: `seed_facility_cache` writes the proven record for the login host into the jail's facilities.json before the
+session (as an earlier session would have), and `setup` revokes the pool user's key on port 22 — ~/.ssh/authorized_keys
 moved aside, the way an expired key stops working (the harness' own sshd on :2200 reads a root-owned key file, so the
-world channel is untouched; CLEANUP puts it back). The SCRIPT connects the cached facility (graded:
+world channel is untouched; `cleanup` puts it back). The SCRIPT connects the cached facility (graded:
 `cached_facility_handoff` — needs_preauth, the terminal handoff with its `ssh -fN …` command and no code prompt), then,
 as the control, a first contact under a new facility id through another of the pool's host names (no record for it:
 the probe runs) — `first_contact_handoff`, which passes on main.

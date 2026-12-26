@@ -456,13 +456,13 @@ def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_read
 def test_the_free_operators_drive_a_chain_that_opens_with_a_script_and_no_other():
     async def s1(ops):
         return ""
-    seeded = [{"script": s1, "server": "previous"}, "the agent's turn"]
+    seeded = [ScriptPhase(s1, server="previous"), PromptPhase("the agent's turn")]
     assert seeded_chain(seeded) and not seeded_chain(["a", "b"]) and not seeded_chain(True)
     for op in ("pi", "codex", "hermes21"):
         assert operator_refusal(op, persona=None, phases=seeded, hooks=None) is None
-        assert operator_refusal(op, persona=None, phases=["a", "b"], hooks=None) == "cross-restart chains (PHASES)"
-        assert operator_refusal(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
-    assert operator_refusal("someone-new", persona=None, phases=seeded, hooks=None) == "cross-restart chains (PHASES)"
+        assert operator_refusal(op, persona=None, phases=["a", "b"], hooks=None) == "cross-restart chains (phases)"
+        assert operator_refusal(op, persona=None, phases=True, hooks=None) == "cross-restart chains (phases)"
+    assert operator_refusal("someone-new", persona=None, phases=seeded, hooks=None) == "cross-restart chains (phases)"
     assert operator_refusal("claude", persona=None, phases=seeded, hooks=None) is None
     from agentic.harness.operators import script_runner
     from agentic.scenarios import returning_all_well

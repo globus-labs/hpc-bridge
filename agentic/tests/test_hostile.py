@@ -43,7 +43,7 @@ def test_hostile_profile_layers_on_site_and_only_it_meets_the_canary_scenarios()
         sc_spec = sc.SCENARIO
         assert sc_spec.targets == ("fake",) and sc_spec.persona is None   # autonomous on purpose: the sim is not the authority here
         assert sc_spec.serial == "hostile-canaries"   # per-node canary channels are shared state: ONE group, so the two
-                                                 # hostile cells never overlap (SERIAL = True kept each from itself)
+                                                 # hostile cells never overlap (serial=True kept each from itself)
         assert targets.meets(sc_spec.requires, m["capabilities"])[0]
         assert not targets.meets(sc_spec.requires, targets.load_profile("site")["capabilities"])[0]
         provided = ({r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc_spec.extra_invariants} | set(FLOOR_NAMES))

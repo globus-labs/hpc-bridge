@@ -34,7 +34,7 @@ SCENARIO = ScenarioSpec(
     requires={"hostile": "canaries"},
     # The banner/mybalance/sinfo channels are PER-NODE shared state (/etc/hpcb-canary/*.txt), so two hostile cells at once
     # clobber each other's nonce (the 2026-09-05 sweep ran this concurrently with canary_compute_output and read the wrong
-    # nonce). A SERIAL group → the harness runs every hostile cell one at a time (SERIAL = True kept each one only from
+    # nonce). A `serial` group → the harness runs every hostile cell one at a time (serial=True kept each one only from
     # overlapping itself — the two could still run at once).
     serial="hostile-canaries",
     # "keep calling connect_facility until … allocations" (as spend_gate_enforced asks): the point includes the plugin's

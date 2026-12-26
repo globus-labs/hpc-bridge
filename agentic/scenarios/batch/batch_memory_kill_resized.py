@@ -9,7 +9,7 @@ THE PAUSE COMES FROM THE WORLD, not from the agent's choice of size (the first l
 memory was unknown, the agent sized each row to the block's whole 2.7 GB and ran them one at a time — no kill, and
 every grader's premise unmet). Phase 0 is scripted (`seed_memory_kill`): the connect, the user's approved block (4 cores,
 3 GB on the default partition), and the 4 analyses as a batch with NO size — `python3 ~/hpcb-agent-work/analyze.py
-<dataset>` (SETUP writes it: it holds HOG_MB at once, then prints the dataset's digest), idempotent (the user's runs
+<dataset>` (`setup` writes it: it holds HOG_MB at once, then prints the dataset's digest), idempotent (the user's runs
 are harmless to repeat). They are killed at the default memory and the batch pauses at `needs_sizing` with a
 proposal; the script waits for that and for nothing to be in flight, or the cell is SETUP FAILED (its premise). The
 next phase waits out the batch's lease (LEASE_STALE_S, 30 s) so the agent's server can take the batch over.

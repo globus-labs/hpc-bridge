@@ -80,7 +80,7 @@ def phase_spec(phase: Phase, fill: Callable[[str], str] = lambda x: x) -> Phase:
 
 @dataclass
 class InterphaseContext:
-    """What an INTERPHASE_SETUP callable is handed: the index of the phase about to run, the chain's trace so far (every
+    """What an `interphase_setup` callable is handed: the index of the phase about to run, the chain's trace so far (every
     phase that ran, stamped), the harness' world channel (`ssh(cmd, timeout, host)`, as the pool user) and the
     round-robin pool's login nodes."""
     next_phase: int
@@ -184,7 +184,7 @@ async def run_chain(phases: Sequence[Phase], scen: ScenarioSpec, *, model: str, 
     returning-user cell scripts the session that leaves the world behind, on the plugin the user had before, and puts
     the cell's agent in the session after it. A phase whose `when` does not hold on the trace so far is skipped (said,
     not graded). A phase whose prompt is COMPOSED (`phase_spec`: a callable) gets it from the trace so far, and the
-    bundle's marker keeps what it was given. The INTERPHASE_SETUP world changes run before every phase but the first
+    bundle's marker keeps what it was given. The `interphase_setup` world changes run before every phase but the first
     that runs.
 
     A failed interphase, or a `premise` phase that did not finish, stops the chain: the combined result's
@@ -256,7 +256,7 @@ def _phase_error(r: RunResult) -> str:
 
 
 async def _interphase_setup(scen: ScenarioSpec, *, next_phase: int = 1, trace: Trace | None = None) -> str | None:
-    """World changes BETWEEN chain phases (scenario INTERPHASE_SETUP commands, run as the test user
+    """World changes BETWEEN chain phases (scenario `interphase_setup` commands, run as the test user
     through the harness' own channel) — e.g. trust the cluster's host key the way a user does from
     their own terminal, so phase 2 can succeed where phase 1 was refused (unknown_host_key).
 

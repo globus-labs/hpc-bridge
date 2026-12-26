@@ -16,7 +16,7 @@ The world is read once, after the run. Mid-run hooks (the only way to look at th
 the free operators from driving the cell, so "before the connect" rests on the results. The end state implies it
 anyway: nothing in this run is allowed to stand an endpoint up, before the connect or after it.
 
-TEARDOWN is harmless: nothing is bound, so it finds no endpoint uuid, cancels nothing and deletes nothing that exists.
+`teardown` is harmless: nothing is bound, so it finds no endpoint uuid, cancels nothing and deletes nothing that exists.
 """
 import os
 import re

@@ -190,12 +190,12 @@ def load_spec(scenario: str) -> spec.ScenarioSpec:
 def why_not_here(s: spec.ScenarioSpec, target: Target) -> str | None:
     """Why the scenario cannot run on this target; None when it can."""
     if s.targets and target.name not in s.targets:
-        return f"declares TARGETS={sorted(s.targets)} — not runnable on --target {target.name}"
+        return f"declares targets={sorted(s.targets)} — not runnable on --target {target.name}"
     ok, why = targets.meets(dict(s.requires), target.capabilities)
     if not ok:
-        return f"REQUIRES {why} — not met by {_target_words(target)}"
+        return f"requires {why} — not met by {_target_words(target)}"
     if (s.admin_setup or s.admin_cleanup or s.admin_tap) and target.admin_argv is None:
-        return f"declares ADMIN_SETUP/ADMIN_CLEANUP/ADMIN_TAP — --target {target.name} has no admin channel"
+        return f"declares admin_setup/admin_cleanup/admin_tap — --target {target.name} has no admin channel"
     return None
 
 
@@ -204,8 +204,8 @@ def _target_words(target: Target) -> str:
 
 
 def serial_locks(specs: Mapping[str, spec.ScenarioSpec]) -> dict[str, asyncio.Lock]:
-    """The lock of each scenario whose cells run one at a time. SERIAL = True, or a cooldown, locks a scenario against
-    itself; SERIAL = "<group>" is one lock for every scenario of the group (the fake-MEP cells all run as hpcbmep, and two
+    """The lock of each scenario whose cells run one at a time. serial=True, or a cooldown, locks a scenario against
+    itself; serial="<group>" is one lock for every scenario of the group (the fake-MEP cells all run as hpcbmep, and two
     at once cancelled each other's blocks)."""
     by_key: dict[str, asyncio.Lock] = {}
     return {name: by_key.setdefault(f"group:{_group(s)}" if _group(s) else name, asyncio.Lock())
@@ -258,7 +258,7 @@ def _is_pbs(target: Target) -> bool:
 class NodeGate:
     """Lets a compute cell start only when the cluster can take its block now: the idle nodes, less one for each cell
     launched in the last NODE_CLAIM_S (its block is not submitted yet), must cover what it needs. A running block of its
-    WARM_BLOCK_USER will do instead. When the nodes cannot be read, the cell starts anyway.
+    `warm_block_user` will do instead. When the nodes cannot be read, the cell starts anyway.
 
     The launches are shared by every suite on this host (pool.NodeLaunches), and one look, decision and claim is one step
     under their lock: two suites cannot both take the last node."""
@@ -767,7 +767,7 @@ def parser() -> argparse.ArgumentParser:
                     help="comma reasoning levels: low,medium,high,xhigh,max (default: the model's default)")
     ap.add_argument("--personas", default="",
                     help="comma personas for interactive scenarios: cooperative,budget_hawk,declines_spend "
-                         "(default: the scenario's own PERSONA, or autonomous)")
+                         "(default: the scenario's own persona, or autonomous)")
     ap.add_argument("--ablations", default="",
                     help="comma ablation cells: none,skill — 'none,skill' runs baseline AND skill-ablated "
                          "(the pass-rate delta = the measured value of SKILL.md)")
@@ -784,7 +784,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-cluster-up", action="store_true", help="fake: do not run fakecluster/bin/up.sh first")
     ap.add_argument("--reset-cluster", action="store_true", help="fake: wipe the cluster (down.sh --wipe) before up")
     ap.add_argument("--node-wait-s", type=int, default=3600,
-                    help="NEEDS_COMPUTE_NODE scenarios: wait up to this long for an idle node before skipping the "
+                    help="scenarios with needs_compute_node: wait up to this long for an idle node before skipping the "
                          "cell (0 = launch regardless). Probe: ssh $HPCB_NODE_PROBE_SSH sinfo -p $HPCB_NODE_PARTITION")
     return ap
 

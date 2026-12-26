@@ -1,5 +1,5 @@
 """ROUND-ROBIN LOGIN POOL: the endpoint lands on ONE login node behind a shared name; later control-plane SSH must
-reach THAT node. Fake cluster, `site` profile (REQUIRES two login nodes).
+reach THAT node. Fake cluster, `site` profile (it needs two login nodes).
 
 The name `login` resolves to login01.hpcb.test and login02.hpcb.test (Docker DNS round-robins). The bootstrap
 records the node the manager landed on (`hostname -f`, routable → the login-node PIN) and later ops rebind to it —
@@ -7,7 +7,7 @@ otherwise `gce stop`/`delete` hit whichever node the alias picks next, the endpo
 but the manager PROCESS survives on the other node: an orphan the alias-only world check can't see. This is the
 class behind this week's Expanse pin bugs (HostKeyAlias, the second code, the pin overwrite), reproduced locally.
 
-World checks run on EACH login node: no endpoint process, and (shared home) no endpoint directory. EXTRA_ENV turns SSH
+World checks run on EACH login node: no endpoint process, and (shared home) no endpoint directory. `extra_env` turns SSH
 multiplexing OFF for the server (HPC_BRIDGE_SSH_CONTROL_PERSIST=0, config._control_settings): with the alias's
 ControlMaster alive (ControlPersist 60 s) a teardown sent to the alias rides the master to the node it first reached, so
 a pin regression passed here unseen. `pinned_to_a_node` (gated) reads the pin itself: the first-contact note must name

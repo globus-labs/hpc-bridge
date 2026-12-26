@@ -8,7 +8,7 @@ form). Fake cluster, the `stewards` profile; scripted.
 
 THE WORLD: the server's exchange token is the TEST-ONLY stand-in (`HPC_BRIDGE_STEWARD_TEST_TOKEN_S`): minted by the
 server, living TOKEN_S (240 s), every token clock scaled to it — a rotation once the token written has under ~140 s left,
-so every ~100 s. The cell's exchange refuses a stand-in once past its expiry (`EXCHANGE_EXPIRY`:
+so every ~100 s. The cell's exchange refuses a stand-in once past its expiry (`exchange_expiry`:
 fakecluster/exchange_expiry.py; Academy's own app otherwise), as the hosted exchange refuses an expired token.
 
 THE SCRIPT: connect (BYO); submit_job a whole-node job that runs ~25 minutes; status until its steward answers running;

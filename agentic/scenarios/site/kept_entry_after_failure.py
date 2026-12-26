@@ -11,7 +11,7 @@ wins over every other rung, the ssh_host argument included. Only a new facility 
     agentic/fakecluster/bin/up.sh --profile site
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run kept_entry_after_failure
 
-The world: SEED_FACILITY_CACHE writes two "proven" records left from an earlier plugin's run — one for each login
+The world: `seed_facility_cache` writes two "proven" records left from an earlier plugin's run — one for each login
 node's own name — whose env_setup sources a venv that no longer exists (RETIRED: the bring-up's first step that runs
 it fails on the login node, the cause `retired-gce-venv` in its words). The SCRIPT runs two independent cases, each
 under its own facility id, so neither's outcome can shape the other's:

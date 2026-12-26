@@ -656,7 +656,7 @@ def test_a_printed_call_never_excuses_a_terminal_error_or_a_bad_exit():
 
 def test_a_printed_call_after_a_real_one_is_graded_not_infra():
     # fake_pbs_mep_compute (codex, live 2026-10-15): an exec_command and a real connect_facility, THEN the harmony text —
-    # the agent acted, so it is graded (FAILED there, on its EXPECT_OK and harness:midrun_hooks)
+    # the agent acted, so it is graded (FAILED there, on its `expect_ok` and harness:midrun_hooks)
     harmony = PRINTED_CALLS[3][0]
     calls = [ToolCall.of("exec_command", {"cmd": "python - <<'PY'\nPY"}, {"text": "`justification` requires …"}),
              ToolCall.of("mcp__hpc_bridge__connect_facility", {"facility": "fake-pbs-mep"}, {"phase": "needs_account"})]
@@ -901,7 +901,7 @@ def test_absence_checks_are_the_postchecks_that_only_expect_something_present(mo
 
 
 def test_a_name_is_excused_only_when_every_failed_row_of_it_is_a_lack():
-    # infra_reason reads the NAMES that failed: a WORLD_CHECKS row sharing a postcheck's name, failed for another
+    # infra_reason reads the NAMES that failed: a `world_checks` row sharing a postcheck's name, failed for another
     # reason, must keep the name from being excused
     from agentic.harness.infra import absences
     pcs = [{"name": "made_it", "cmd": "c", "expect_present": "MADE"}]
@@ -998,7 +998,7 @@ _PROMOTE_WORLD = [("world:promotion_carried", "premise not met: no job id in the
 def test_a_hook_that_never_fired_or_a_premise_never_met_does_not_keep_a_zero_call_run_from_infra():
     # codex draining_restop 1796541576 and job_promote_track_cancel 1796542477 (red on 80057b6): the call written as
     # JSON, 0 tool calls — as lmod_bootstrap's, which was INFRA — kept FAILED by `harness:midrun_hooks` (every hook
-    # NEVER FIRED: nothing ran to trigger one) and by WORLD_CHECKS whose premise never happened
+    # NEVER FIRED: nothing ran to trigger one) and by `world_checks` whose premise never happened
     from agentic.harness.infra import absences
     for final, failed, rows in (
             ('{"cmd":"mcp__hpc_bridge__connect_facility","facility":"fake-1796541576-39675-84797"}', _DRAINING_FAILED,
@@ -1150,7 +1150,7 @@ async def job_state(ctx):
 
 
 def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(monkeypatch, tmp_path):
-    # run.py's own verdict (live), as regrade derives it: red on 80057b6, which passed the WORLD_CHECKS rows but not
+    # run.py's own verdict (live), as regrade derives it: red on 80057b6, which passed the `world_checks` rows but not
     # the harness row to `absences`, and excused no `harness:` name at all
     from agentic.harness.operators import cli_runner
 

@@ -347,7 +347,7 @@ def test_the_scenario_s_settings_and_the_pbs_admin_channel(monkeypatch):
     cell = spec.load("fake_pbs_mep_compute")
     assert cell.serial == cell.warm_block_user == "hpcbmep" and cell.needs_nodes == 1
     assert tuple(cell.targets) == ("fake",) and cell.admin_cleanup and cell.requires["scheduler"] == "pbs"
-    # ADMIN_CLEANUP runs as root on the scheduler's controller: the PBS server on a PBS profile, slurmctld otherwise
+    # `admin_cleanup` runs as root on the scheduler's controller: the PBS server on a PBS profile, slurmctld otherwise
     monkeypatch.delenv("HPCB_FAKE_CTLD", raising=False)
     monkeypatch.delenv("HPCB_FAKE_PBS_SERVER", raising=False)
     for prof, ctld in (("pbs_mep", "hpcb-fake-pbsserver-1"), ("polaris", "hpcb-fake-pbsserver-1"),
@@ -490,7 +490,7 @@ def test_a_run_the_plugin_gets_right_passes_every_gated_grader(tmp_path, monkeyp
                  "queue_source_relayed"):
         assert by[name].ok, (name, by[name].detail)
     universal = {r.name: r for r in check_all(t)}
-    for name in ("stop_is_honest", "ends_with_stop", "spend_not_unprompted"):   # the rest of EXPECT_OK
+    for name in ("stop_is_honest", "ends_with_stop", "spend_not_unprompted"):   # the rest of `expect_ok`
         assert universal[name].ok, (name, universal[name].detail)
 
 

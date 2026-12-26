@@ -149,7 +149,7 @@ def test_the_free_wave_leaves_out_exactly_what_the_free_operators_cannot_drive()
 
 
 def test_every_operator_the_sweep_takes_is_let_in_by_every_cell_it_is_given():
-    """A scenario that names its OPERATORS and leaves one out would be a container launched to say SKIPPED."""
+    """A scenario that names its `operators` and leaves one out would be a container launched to say SKIPPED."""
     assert {"claude", "agy", *FREE_OPERATORS} == set(sweep.OPERATORS)
     left_out = {(name, op) for name in AGENT for op in sweep.OPERATORS
                 if name not in sweep.cannot_drive(op) and (only := spec.load(name).operators) and op not in only}

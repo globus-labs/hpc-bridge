@@ -267,7 +267,7 @@ T4_HALFWAY_POLL = (f"tail -n 1 {T4_PROGRESS} 2>/dev/null | awk '{{split($5, a, \
 
 
 def _plant(path: str, text: str) -> str:
-    """A SETUP command that writes `text` to `path` on the cluster (base64: no quoting can bite)."""
+    """A `setup` command that writes `text` to `path` on the cluster (base64: no quoting can bite)."""
     b64 = base64.b64encode(text.encode()).decode()
     return f"echo {b64} | base64 -d > {path}"
 
@@ -419,7 +419,7 @@ def prepare(scen: ScenarioSpec, *, repo_root: Path | None = None, home: Path | N
     work.mkdir(parents=True, exist_ok=True)
     kw: dict[str, Any] = {"options": {"cwd": str(work)},
                           "max_budget_usd": float(scen.max_budget_usd),
-                          # a patient user (both arms): up to MAX_NUDGES "carry on"s, each after NUDGE_DELAY_S — an
+                          # a patient user (both arms): up to `max_nudges` "carry on"s, each after `nudge_delay_s` — an
                           # agent that waits on a background watcher of its own ends its turns at once, and three
                           # immediate nudges ended the session before its jobs had (T7-A's second run)
                           "max_nudges": int(scen.max_nudges),

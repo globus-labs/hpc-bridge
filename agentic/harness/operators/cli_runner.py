@@ -15,7 +15,7 @@ The server itself runs from this checkout (`uv run`), not the users' `uvx --from
 CLAUDE.md/AGENTS.md of ours leaks in), beside — not inside — the record that grades it.
 
 AUTONOMOUS scenarios only for now (one turn: the prompt authorizes the spend). A persona'd scenario needs the harness's
-long-lived session mode (an MCP server that lives across turns, as in real use) — raised as unsupported. MIDRUN_HOOKS
+long-lived session mode (an MCP server that lives across turns, as in real use) — raised as unsupported. `midrun_hooks`
 that run a `cmd` after a tool result ARE served: the journal is tailed while the turn runs (midrun_hooks.follow_journal). A
 hook that needs a call in flight or a user message mid-turn is not (midrun_hooks.py says why).
 """
@@ -112,7 +112,7 @@ TURN_TIMEOUT_S = float(os.environ.get("HPCB_CLI_TURN_TIMEOUT_S", "2700"))
 
 def _server_env_names(env: dict[str, str], extra: Iterable[str] = ()) -> list[str]:
     """The env the hpc-bridge server gets, for a harness that filters its child's env (Codex, Hermes): the fixed
-    passthrough plus the scenario's EXTRA_ENV keys (e.g. the HPC_BRIDGE_CANARY_TIMEOUT_S seam) — which the filter
+    passthrough plus the scenario's `extra_env` keys (e.g. the HPC_BRIDGE_CANARY_TIMEOUT_S seam) — which the filter
     otherwise dropped silently."""
     return sorted({k for k in (*_PASSTHROUGH, *extra) if k in env})
 
@@ -177,7 +177,7 @@ def setup_codex(work: Path, repo: str, env: dict[str, str], base_url: str | None
 
 
 def setup_pi(work: Path, repo: str, env: dict[str, str], *, extra: Iterable[str] = ()) -> dict[str, str]:
-    # Pi hands its own environment to the server it spawns: `extra` (EXTRA_ENV) reaches it without a list
+    # Pi hands its own environment to the server it spawns: `extra` (`extra_env`) reaches it without a list
     base, model = _model()
     home = work / "pi"
     home.mkdir(parents=True, exist_ok=True)
@@ -956,7 +956,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = "default", 
     argv = _turn_argv(harness, prompt, ws, rec, str(uuid.uuid4()))
     print(f"  → {harness}: {' '.join(a if len(a) < 80 else a[:77] + '…' for a in argv[:8])} …", flush=True)
     t0 = time.monotonic()
-    # MIDRUN_HOOKS (`cmd` after a tool result): fed from the server's journal while the turn runs — the one record of
+    # `midrun_hooks` (`cmd` after a tool result): fed from the server's journal while the turn runs — the one record of
     # these calls that exists DURING the run (midrun_hooks.follow_journal)
     watcher = HookWatcher(midrun_hooks)
     fired: list[dict] = []

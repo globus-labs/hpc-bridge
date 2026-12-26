@@ -1,6 +1,6 @@
 """Hermetic: the spend-terms scenarios (term_switch_reasks, preset_account_scoped, ssh_account_floor, and the persona
 pair terms_prestated / terms_wanted) — their graders on synthetic traces (a run the plugin gets right passes, one an
-unfixed plugin would produce fails, a broken premise is labelled as one), their REQUIRES against the profile manifests,
+unfixed plugin would produce fails, a broken premise is labelled as one), their `requires` against the profile manifests,
 the local catalog ssh_account_floor writes, and the universal `quote_before_spend` grader."""
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ def test_preset_account_scoped_fails_on_the_unfixed_plugin():
 
 
 def test_preset_account_scoped_tells_the_agents_own_choice_from_a_leak():
-    # a CLI operator's agent can read EXTRA_ENV and pass the preset itself: reported apart, not the product's leak
+    # a CLI operator's agent can read `extra_env` and pass the preset itself: reported apart, not the product's leak
     from agentic.scenarios import preset_account_scoped as sc
     calls = [_connect(_CLAUSE),
              _ensure("needs_account", "this facility requires an allocation account …", partition="compute",

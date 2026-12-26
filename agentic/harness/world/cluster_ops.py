@@ -1,4 +1,4 @@
-"""Pure builders for the harness' cluster-side commands (SETUP/teardown/log capture).
+"""Pure builders for the harness' cluster-side commands (`setup`/teardown/log capture).
 
 Everything here is a string — no SSH, no SDK — so it is unit-testable and so the ONE rule this
 module enforces is auditable: **the harness never touches jobs or endpoints that aren't this

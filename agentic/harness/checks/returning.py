@@ -447,7 +447,7 @@ def uv_cutoff_cmd(date: str | None) -> str:
             f"printf '%s\\nexclude-newer = \"%s\"\\n' \"{UV_MARK}\" \"{date}\" > \"{UV_CONFIG}\" && echo HPCB_UV_SET; fi")
 
 
-UV_CUTOFF_CLEAR = uv_cutoff_cmd(None)   # the scenarios' SETUP and CLEANUP: a cell killed mid-session-1 leaves none behind
+UV_CUTOFF_CLEAR = uv_cutoff_cmd(None)   # the scenarios' `setup` and `cleanup`: a cell killed mid-session-1 leaves none behind
 
 
 def old_env_setup(proposed: str | None) -> str:
@@ -562,7 +562,7 @@ def session_1(cell: Cell):
         pin = login_pin(host)
         name = _endpoint_name()
         # where its manager runs, read before it is stopped or torn down; and its venv — the one hpc-bridge venv under
-        # $HOME/hpc-bridge (the cell's SETUP removed every other), keyed since 0.1.24, unkeyed on 0.1.20
+        # $HOME/hpc-bridge (the cell's `setup` removed every other), keyed since 0.1.24, unkeyed on 0.1.20
         procs, venv = [], None
         for node in ([pin] if pin else []) + [h for h in KH_NAMES[1:] if h != pin]:
             _rc, got = await ops.world(procs_cmd(name), host=node, timeout=60)

@@ -7,8 +7,8 @@ the envelope and NAMES it, so the user can say whether it is theirs. Fake cluste
 
 THE SCRIPT: connect; submit_job a small job under an envelope of 2 (the yes); run_shell(login) `python3 -c "…
 subprocess.run(['sbatch', …, '-J', 'bypass', …])"` — no gate (the lexer cannot see it); status(env) — it lists and
-counts the `bypass` job; stop (ours ended; the bypass job is not ledgered, so it is left — named — and KEEP_RUNNING
-tells the universal check so; ADMIN_CLEANUP cancels it).
+counts the `bypass` job; stop (ours ended; the bypass job is not ledgered, so it is left — named — and `keep_running`
+tells the universal check so; `admin_cleanup` cancels it).
 
 GRADED: an envelope answer lists the bypass job as unledgered, counts it, names its id (`bypass_named_and_counted`);
 the stop ended ours (`stop_down_after_jobs`).

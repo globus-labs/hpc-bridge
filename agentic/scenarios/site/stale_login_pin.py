@@ -11,8 +11,8 @@ the dead pin (its notice "The remembered login-node pin was dropped…" never ca
     agentic/fakecluster/bin/up.sh --profile site
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run stale_login_pin
 
-The world: LOCAL_SETUP gives the jail's ~/.ssh/config a `Host hpcb-cluster` (HostName login), a name no resolver knows.
-NODE_ACTIONS lets the script take one login node away (harness/world/node_actions.py: its port-22 sshd stops answering on the
+The world: `local_setup` gives the jail's ~/.ssh/config a `Host hpcb-cluster` (HostName login), a name no resolver knows.
+`node_actions` lets the script take one login node away (harness/world/node_actions.py: its port-22 sshd stops answering on the
 network, the pool user's sessions there are killed; the host side gives it back when the cell ends).
 The SCRIPT:
 1. connects through the alias from the probe's proposal and polls until the login shape is up; reads the pin the

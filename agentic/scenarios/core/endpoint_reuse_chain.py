@@ -5,7 +5,7 @@ process connects twice. This proves the stronger, real-world case: a **fresh** h
 (a new agent session, a cold process) reattaches to an endpoint a *previous* session stood up —
 zero SSH, over the Globus web service. That's the "SSH-once across restarts" keystone.
 
-Mechanism (a harness CHAIN — see run.py `_run_chain`): two PHASES, each a SEPARATE agent session
+Mechanism (a harness CHAIN — see run.py `_run_chain`): two `phases`, each a SEPARATE agent session
 (hence a fresh MCP server = the "restart"), sharing this run's facility id + pool user with NO
 teardown between. Phase 1 stands the endpoint up FRESH; phase 2's cold server must find it online
 and reattach. Both phases run on the same container/cluster, so the endpoint persists between them;
@@ -46,7 +46,7 @@ def reuse_across_restart(t: Trace) -> Result:
     Phase 1 is judged loosely on purpose: when its first `connect(details=…)` fails, the retry already
     reads `reused=True` (the #39 shape, fixed in #72), so "first up-connect was fresh" would be a false
     negative. `reused=False` on the probe/failed connect is sufficient proof the endpoint was built by
-    this chain (per-run unique facility ids + TEARDOWN=delete rule out a leftover). Phase 2 gets the
+    this chain (per-run unique facility ids + teardown=delete rule out a leftover). Phase 2 gets the
     strict form: the reattach must be the first thing that works."""
     if t.n_phases < 2:
         return Result("reuse_across_restart", False,

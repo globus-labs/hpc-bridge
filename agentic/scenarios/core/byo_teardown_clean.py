@@ -4,7 +4,7 @@ idle node needed). Regression for the fresh-user walk of 2026-09-04: the first-c
 really deletes the endpoint and the token store hpc-bridge seeded — checked on the login node as the pool
 user BEFORE the harness' own cleanup, and asserted against what the tool CLAIMED.
 
-SETUP removes any pre-existing token store so the plugin has to seed one; "store gone after teardown" is
+`setup` removes any pre-existing token store so the plugin has to seed one; "store gone after teardown" is
 then a real assertion (the plugin wipes only what it seeded).
 """
 import os

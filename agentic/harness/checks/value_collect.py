@@ -22,7 +22,7 @@ it is the agent's or the product's word:
 The jail reads what this writes through the runs volume both mount: `<out>/ps.json` (every sample so far, one per login
 node per interval), `<out>/logs.json` (the two logs' lines for the pool user) and `<out>/sched.json`, each REPLACED by a
 rename every few samples and at the end — a file appended in place on the host (the raw `<out>/ps.jsonl`, kept for the
-bundle) can be seen minutes late through Docker Desktop's file sharing. cli/cell.py starts it for a scenario that declares `VALUE_COLLECT = True`
+bundle) can be seen minutes late through Docker Desktop's file sharing. cli/cell.py starts it for a scenario that declares `value_collect=True`
 and stops it on exit; it also ends itself when that cli/cell.py is gone.
 
 Stdlib only: it runs on the host's python3.

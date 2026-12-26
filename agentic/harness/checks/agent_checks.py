@@ -1133,7 +1133,7 @@ def switch_no_new_block(t: Trace, *, module: str) -> Result:
 def stray_scan_cmd(pkg: str, *, remove: bool = False) -> str:
     """Every installed `pkg` under $HOME (its dist-info), each marked HPCB_ENV when it sits in a venv hpc-bridge built
     (`.hpcb-env` beside it) and HPCB_STRAY otherwise; caches and an env build's own hidden trees (`.<key>.build.*`, a
-    rebuild's `.broken.*`) skipped. `remove`: delete the strays (a cell's SETUP: one left by an earlier run on the same
+    rebuild's `.broken.*`) skipped. `remove`: delete the strays (a cell's `setup`: one left by an earlier run on the same
     pool user must not fail this one)."""
     act = 'rm -rf "$d" "${d%-*.dist-info}" 2>/dev/null; echo "HPCB_REMOVED $d"' if remove else 'echo "HPCB_STRAY $d"'
     return (f"find \"$HOME\" -maxdepth 8 -type d -iname {shlex.quote(pkg + '-*.dist-info')} -not -path '*/.uv-cache/*' "

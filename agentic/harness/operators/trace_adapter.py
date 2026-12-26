@@ -110,7 +110,7 @@ def trace_from_bundle(bundle_dir: Path | str) -> Trace:
     as serialized by provenance._jsonable) — the offline re-grading path.
 
     Chain phases are recovered from the stream itself: each agent session opens with a
-    `SystemMessage(subtype="init")` carrying its `session_id`, and a PHASES run concatenates one
+    `SystemMessage(subtype="init")` carrying its `session_id`, and a `phases` run concatenates one
     session per phase (chain.py `_combine`), so the k-th DISTINCT session id marks phase k. Keyed
     on the id, not a bare init count — a single session can re-emit `init` (same id) mid-stream,
     which must not split a one-phase run in two. Mirrors the live stamp in `_combine`."""

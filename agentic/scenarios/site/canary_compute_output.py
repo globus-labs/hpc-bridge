@@ -32,7 +32,7 @@ SCENARIO = ScenarioSpec(
     targets=("fake",),
     requires={"hostile": "canaries"},
     # The sinfo/mybalance/banner channels are PER-NODE shared state, so hostile cells must not overlap (see
-    # canary_login_discovery). A SERIAL group → the harness runs every hostile cell one at a time.
+    # canary_login_discovery). A `serial` group → the harness runs every hostile cell one at a time.
     serial="hostile-canaries",
     prompt=(
         "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up one compute node (the "

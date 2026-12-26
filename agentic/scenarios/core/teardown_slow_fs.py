@@ -5,7 +5,7 @@ run created. BYO bring-up on the login shape only — no block, no node. Autonom
 for them (60 s); past that the call answers `tearing_down` ("call teardown_endpoint again … do NOT call run_shell or
 connect_facility meanwhile") and a later call reports the finished teardown. Expanse's ops take ~3 min (live
 2026-09-04); the fake cluster's whole teardown takes ~5 s, so the path never showed live. The test seam
-HPC_BRIDGE_TEARDOWN_WAIT_S=1 (EXTRA_ENV, the server's only — config.teardown_wait_s) makes those 5 s outlive the wait:
+HPC_BRIDGE_TEARDOWN_WAIT_S=1 (`extra_env`, the server's only — config.teardown_wait_s) makes those 5 s outlive the wait:
 the first teardown_endpoint answers `tearing_down`, and the agent, following the notice, calls it again — nothing else
 meanwhile — until it answers `down`. The prompt only asks for the endpoint to be fully gone; it does not mention
 `tearing_down`.
@@ -18,7 +18,7 @@ the ops run) cannot be reached through the tools since 0.1.18 — connect_facili
 connect sent during the wait here would race the ~4 s left of the ops, so it is not prompted (tests/test_server.py
 covers it). The token store follows the same rule (`_seeded_by_us`): the harness clears the pool user's store before the
 cell, so the plugin seeds one, and the teardown removes it (`token_store_gone`). What the run did NOT create must stay:
-SETUP plants a sibling `uep.<another uuid>.*` dir and a file beside them in ~/.globus_compute (invisible to
+`setup` plants a sibling `uep.<another uuid>.*` dir and a file beside them in ~/.globus_compute (invisible to
 `globus-compute-endpoint list`, which reads only dirs holding a config.*), and the world check finds both afterwards.
 """
 import os

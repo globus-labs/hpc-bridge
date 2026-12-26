@@ -87,7 +87,7 @@ def test_the_command_prints_the_pool_keys_default_for_a_shell(tmp_path):
 
 
 def test_every_ssh_scenario_names_the_login_host_by_token():
-    # a literal globus1 host in a PROMPT/PHASES/USER_GOAL would silently send a fake-target run to the lab cluster
+    # a literal globus1 host in a `prompt`/`phases`/`user_goal` would silently send a fake-target run to the lab cluster
     for s in map(spec.load, spec.discover()):
         assert "globus1.cs.uchicago.edu" not in str([s.prompt, s.user_goal, *s.phases]), s.name
 
@@ -101,7 +101,7 @@ def test_fake_profiles_load_and_requires_match(monkeypatch):
     monkeypatch.setenv("HPCB_FAKE_PROFILE", "default")
     d = targets.get("fake")
     assert d.nodes == 2 and d.capabilities["login_nodes"] == 1 and d.capabilities["balance_tool"] == "none"
-    # REQUIRES vocabulary against capabilities
+    # `requires` vocabulary against capabilities
     assert targets.meets({"login_nodes": 2}, t.capabilities) == (True, "")
     ok, why = targets.meets({"login_nodes": 2}, d.capabilities)
     assert not ok and "login_nodes" in why

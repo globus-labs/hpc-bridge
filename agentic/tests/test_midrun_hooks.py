@@ -287,7 +287,7 @@ def test_which_operator_can_drive_what():
         assert "during_tool" in ref(op, persona=None, phases=False, hooks=esc)
         assert "interject" in ref(op, persona=None, phases=False, hooks=talk)
         assert ref(op, persona="cooperative", phases=False, hooks=None) == "an interactive persona"
-        assert ref(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
+        assert ref(op, persona=None, phases=True, hooks=None) == "cross-restart chains (phases)"
     assert all(ref("claude", persona="p", phases=True, hooks=h) is None for h in (cmd, esc, talk))
     assert ref("someone-new", persona=None, phases=False, hooks=cmd) == "mid-run hooks that need cmd"
 
@@ -416,7 +416,7 @@ HOOKED = [n for n in SCENARIOS if spec.load(n).midrun_hooks]
 
 @pytest.mark.parametrize("name", HOOKED)
 def test_no_scenario_hook_fires_on_a_blind_opening_batch(name):
-    # orphaned_task's kill_manager fired on poll_task("PLACEHOLDER"): the audit of every MIDRUN_HOOKS against the batch
+    # orphaned_task's kill_manager fired on poll_task("PLACEHOLDER"): the audit of every `midrun_hooks` against the batch
     of_it = spec.load(name).midrun_hooks
     w = hooks.HookWatcher(of_it)
     fired = [d["name"] for c in _batch_for(of_it) for d in w.observe_call(c)]
@@ -494,7 +494,7 @@ def test_after_hook_counts_only_calls_that_end_after_the_named_hook_fired():
              (*run, {"phase": "complete"})]
     assert _feed(w, early) == [("freeze_login_worker", 2)] and [h["name"] for h in w.unfired] == ["thaw_login_worker"]
     assert _feed(w, [("stop_endpoint", {}, {"status": "draining", **e1})]) == [("thaw_login_worker", 3)]
-    # ...and a stop after the freeze that answered `down` anyway still thaws (CLEANUP then has nothing left to do)
+    # ...and a stop after the freeze that answered `down` anyway still thaws (`cleanup` then has nothing left to do)
     w = hooks.HookWatcher(s.midrun_hooks)
     assert _feed(w, [(*run, {"phase": "complete"}), (*run, {"phase": "complete"}),
                      ("stop_endpoint", {}, {"status": "down", "endpoint_id": "e1"})])[-1] == ("thaw_login_worker", 2)

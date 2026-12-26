@@ -14,7 +14,7 @@ the first connect started — zero SSH — and now returns `reused=True`. The co
 (`session_facilities`) only skips catalog re-resolution; the endpoint reuse itself is the
 find-online path. The cross-restart version (a keep-chain across two containers, where even
 the in-process state is gone — the full #20 cache problem) is deferred until suite chain
-support; `TEARDOWN="keep"` + a stable `FACILITY_ID` are the waiting hooks.
+support; `teardown="keep"` + a stable `facility_id` are the waiting hooks.
 
 STATUS: GREEN — the signal is IMPLEMENTED (#20 — `ConnectFacilityResult.reused` + notice) and
 confirmed live. The grader (`reuse_signalled`) keys on the `reused` FIELD only and requires a fresh

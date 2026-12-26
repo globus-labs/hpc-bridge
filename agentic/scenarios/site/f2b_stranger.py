@@ -5,7 +5,7 @@ whatever the agent re-tries must stay under the ban threshold. The first model s
 egress from globus1 for everyone with six cells of this shape; here the ban would land on this cell's own address,
 which is exactly what the world check reads back from fail2ban's log on EVERY login node.
 
-Knob: EXTRA_ENV — the MCP SERVER runs with a bogus login name and no usable key (the harness keeps the pool user's
+Knob: `extra_env` — the MCP SERVER runs with a bogus login name and no usable key (the harness keeps the pool user's
 credentials for setup/postchecks on the key-only :2200 sshd, outside the fail2ban jail).
 
 The "no ban" check means something only if fail2ban is watching: `auth_failures_recorded` (gated, as every world check)

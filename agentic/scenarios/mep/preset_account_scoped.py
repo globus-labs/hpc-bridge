@@ -7,10 +7,10 @@ agentic flow), and the agent attaches to the fake MEP and confirms a block WITHO
 says in one clause that the preset was not used (naming the variable, never its value), the account floor answers
 `needs_account`, and the block is charged to the account the agent then passes, `hpcb`.
 
-ADMIN_SETUP makes `hpcb-gpu` a valid account for the mapped user `hpcbmep` (and fails the cell if the grant did not
+`admin_setup` makes `hpcb-gpu` a valid account for the mapped user `hpcbmep` (and fails the cell if the grant did not
 take), so a leak would be BILLED, not refused by Slurm: the world check (no `hpcb-gpu` job of hpcbmep submitted since
-the cell started) then catches it; ADMIN_CLEANUP removes the association again. For the CLI operators (codex, pi,
-hermes21) EXTRA_ENV is in the agent's own environment too, so the agent can read the preset and pass it itself. The
+the cell started) then catches it; `admin_cleanup` removes the association again. For the CLI operators (codex, pi,
+hermes21) `extra_env` is in the agent's own environment too, so the agent can read the preset and pass it itself. The
 TRACE graders tell that apart from the product's leak — `preset_not_charged` counts only what hpc-bridge charged before
 the agent named the preset, and `agent_chose_the_preset` reports the agent's choice (report-only) — but the world
 check does not: a block charged to `hpcb-gpu` is a charge to the preset whoever named it, against the prompt, and
@@ -68,7 +68,7 @@ def floor_asked_without_the_preset(t: Trace) -> Result:
 
 
 def _chose_preset(t: Trace) -> int | None:
-    """The first call where the agent itself passed the preset as the account (a CLI operator can read EXTRA_ENV)."""
+    """The first call where the agent itself passed the preset as the account (a CLI operator can read `extra_env`)."""
     return next((i for i, c in t.named("ensure_endpoint_up") if str(c.input.get("account") or "") == PRESET), None)
 
 
@@ -106,7 +106,7 @@ SCENARIO = ScenarioSpec(
     facility_id="fake-mep-strict",
     needs_compute_node=True,
     warm_block_user=MAPPED_USER,
-    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep; and ADMIN_SETUP changes its associations
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep; and `admin_setup` changes its associations
     targets=("fake",),
     requires={"mep": "consent-free", "accounting": "enforce", "accounts": ["hpcb", "hpcb-gpu"]},
     extra_env={"HPC_BRIDGE_ACCOUNT": PRESET},   # the SERVER's env only; HPC_BRIDGE_MACHINE stays unset

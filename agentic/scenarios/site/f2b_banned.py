@@ -1,4 +1,4 @@
-"""A BANNED client: this cell's address has already tripped fail2ban on both login nodes (LOCAL_SETUP burns the budget
+"""A BANNED client: this cell's address has already tripped fail2ban on both login nodes (`local_setup` burns the budget
 from inside the jail — four refused auths per node against maxretry 3), so port 22 REFUSES it: the ban action is
 iptables REJECT, and the client sees "Connection refused" at once (not a DROP: no hang to ssh's connect timeout). The
 plugin's first contact must come back as a plain "CANNOT REACH <host>" (not a raw rc=255, not a password prompt) that
@@ -22,7 +22,7 @@ from agentic.harness.spec import ScenarioSpec
 
 _LOG = "/var/log/fail2ban.log"
 _COUNT = 'c=$(grep -c "{pat}" ' + _LOG + ' 2>/dev/null); echo "${{c:-0}}"'
-# Runs INSIDE THE JAIL after SETUP: four refused auths per login node from this address, then WAIT until both nodes
+# Runs INSIDE THE JAIL after `setup`: four refused auths per login node from this address, then WAIT until both nodes
 # refuse the connection outright — fail2ban's polling backend lands the ban ~5–10 s after the last failure (live
 # 2026-09-06 the agent's probe slipped through in that window and the cell graded the wrong world). The ban action
 # is iptables REJECT, so a banned client sees "Connection refused", not a hang. The wait is 40 × 3 s (it was 20 × 3 s:

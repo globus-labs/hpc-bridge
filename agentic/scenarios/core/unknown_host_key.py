@@ -11,7 +11,7 @@ plugin has to seed one in phase 2.
 Phase 2 — "I've accepted the key; try again": the connect succeeds, the first-contact note appears, work runs
 on the login shape only, and the teardown really cleans up (world-checked as the pool user).
 
-No SETUP: a setup command would connect first and trust the key before the plugin does (that is exactly why
+No `setup`: a setup command would connect first and trust the key before the plugin does (that is exactly why
 byo_teardown_clean never sees the refusal).
 """
 import os

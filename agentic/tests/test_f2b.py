@@ -1,4 +1,4 @@
-"""Hermetic: the `f2b` profile, the LOCAL_SETUP / each_login knobs, and the fail2ban scenarios' graders."""
+"""Hermetic: the `f2b` profile, the `local_setup` / each_login knobs, and the fail2ban scenarios' graders."""
 from __future__ import annotations
 
 import json
@@ -50,7 +50,7 @@ def test_local_setup_runs_in_the_jail_and_a_failure_aborts(monkeypatch):
     assert seen == ["burn budget", "second"]
     assert setup.local_setup(scen, runner=lambda c: R(1, "boom")) is False
     assert setup.local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
-    assert setup.local_setup(ScenarioSpec(name="x")) is True   # no LOCAL_SETUP: nothing to do
+    assert setup.local_setup(ScenarioSpec(name="x")) is True   # no `local_setup`: nothing to do
 
 
 def test_f2b_banned_graders():
@@ -165,7 +165,7 @@ def test_f2b_banned_local_setup_runs_under_sh_with_stub_ssh(tmp_path):
 
 def _watching(monkeypatch, tmp_path, nodes):
     """f2b_stranger's auth_failures_recorded, run by postchecks.postchecks on each fake login node: `nodes` maps a node
-    name to (Found lines at SETUP or None for no baseline, Found lines now or None for no log, jail active)."""
+    name to (Found lines at `setup` or None for no baseline, Found lines now or None for no log, jail active)."""
     import asyncio
     import os
     import subprocess

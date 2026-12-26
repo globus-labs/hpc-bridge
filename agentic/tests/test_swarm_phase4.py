@@ -268,7 +268,7 @@ def test_the_out_of_band_user_runs_the_confirm_command_and_reads_its_last_word(t
                                                                            "text": ""}
     assert asyncio.run(ops_with(lies).user_confirm(SID))["ok"] is False
     assert asyncio.run(ops_with("print('nothing')").user_confirm(SID))["ok"] is False
-    with pytest.raises(script_runner.ScriptAbort, match="SIGN_IN"):
+    with pytest.raises(script_runner.ScriptAbort, match="sign_in"):
         asyncio.run(ops_with(None).user_confirm(SID))
 
 

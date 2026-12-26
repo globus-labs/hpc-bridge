@@ -1,6 +1,6 @@
 """steward_no_exchange — the exchange is gone when the job starts: the job runs as it would with no steward, and its
 answers read as with stewards off (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `noexchange` case —
-step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, NODE_ACTIONS.
+step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, `node_actions`.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_no_exchange
 

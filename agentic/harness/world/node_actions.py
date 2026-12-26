@@ -6,7 +6,7 @@ returning user meets when the login node their endpoint was pinned to no longer 
 Only the HOST can act on a node (`docker exec` into its container, as root), while the SCRIPT runs in the jail, so the
 two halves meet in the runs volume both mount, as the admin tap's do (harness/world/admin_tap.py):
 - HOST — cli/cell.py starts `node_actions.py --req <runs>/.node-actions-<runid> …` in the background for a
-  scenario that declares `NODE_ACTIONS = True`, and stops it on exit. It answers each
+  scenario that declares `node_actions=True`, and stops it on exit. It answers each
   request line the jail appends to the request file — `{"id", "action", "host"}` — with a line in `<req>.done`
   (`{"id", "rc", "out"}`). It runs only the actions named in ACTIONS below, only on the run's own login nodes (the
   profile's `login_hosts`), in the container compose runs under that hostname. It UNDOES what it did when it stops
@@ -355,7 +355,7 @@ def main(argv: list[str]) -> int:
 # ---- the jail half --------------------------------------------------------------------------------------------------
 
 class NodeActions:
-    """What a SCRIPT asks the host with. Without a request file (no NODE_ACTIONS knob, not the fake target) every call
+    """What a SCRIPT asks the host with. Without a request file (no `node_actions` knob, not the fake target) every call
     answers rc 2, saying so: the script treats that as a premise unmet."""
 
     def __init__(self, req: Path | str | None) -> None:
@@ -368,7 +368,7 @@ class NodeActions:
     def run(self, action: str, host: str, *, arg: str | None = None, timeout_s: float = ACTION_TIMEOUT_S + 30,
             sleep: Callable[[float], None] = time.sleep) -> tuple[int, str]:
         if self.req is None:
-            return 2, f"no node-action channel (${ENV} unset: the scenario must declare NODE_ACTIONS, on the fake target)"
+            return 2, f"no node-action channel (${ENV} unset: the scenario must declare node_actions, on the fake target)"
         rid = len(_lines(self.req)) + 1
         row: dict[str, Any] = {"id": rid, "action": action, "host": host}
         if arg is not None:

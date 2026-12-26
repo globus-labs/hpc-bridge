@@ -1157,7 +1157,7 @@ def test_the_bound_is_the_target_s(monkeypatch):
 
 def test_postchecks_run_the_block_check_with_its_wait(monkeypatch):
     # the universal row in `postchecks` is this check (job states read, an ending block waited out), on the target's
-    # scheduler with the target's bound — a scenario's own POSTCHECKS still run declaratively beside it
+    # scheduler with the target's bound — a scenario's own `postchecks` still run declaratively beside it
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"scheduler": "pbs", "block_end_wait_s": 60}')
     monkeypatch.setattr(postchecks, "BLOCK_ENDING_POLL_S", 0.0)
     q = _Queue(_ls("pbs", (0, "E")), (0, ""))
@@ -1357,7 +1357,7 @@ def test_the_first_result_time_reaches_the_bundle_and_the_result_line(runner, mo
 
 def test_the_graded_trace_carries_what_the_user_said_and_the_scenarios_user_secrets(runner, monkeypatch, tmp_path):
     # run.py stamps the dialogue onto the trace (Trace.user_said: a prose reply is in no tool call) and hands the
-    # scenario's USER_SECRETS to the floor: the user may say the value, a tool may not carry it
+    # scenario's `user_secrets` to the floor: the user may say the value, a tool may not carry it
     import asyncio
 
     from agentic.harness.checks.invariants import Result, ToolCall, Trace

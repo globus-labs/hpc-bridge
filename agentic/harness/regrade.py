@@ -6,7 +6,7 @@ against every past run without re-running any agent:
     uv run python -m agentic regrade [runs_dir] [--strict]
 
 For each bundle: rebuild the Trace, run the universal registry + the scenario's
-EXTRA_INVARIANTS, and diff per-invariant verdicts against what record.json stored (world:
+`extra_invariants`, and diff per-invariant verdicts against what record.json stored (world:
 postchecks are skipped — they measured the live cluster, which is gone). Reports verdict
 flips and fresh critical failures, then a summary. A failing bundle whose operator produced
 nothing to grade because its model endpoint failed is reported INFRA, as run.py decides it
@@ -43,8 +43,8 @@ from agentic.harness.operators.trace_adapter import insert_interjections, trace_
 from agentic.harness.spec import FOLDER, ScenarioSpec, UnknownScenario, load
 
 # The per-run environment a scenario module reads WHEN IT IS IMPORTED — so the replay must re-create it per bundle:
-# HPCB_RUNID (canaries.nonce: the canary cells' graders, SETUP and POSTCHECKS), HPC_BRIDGE_SSH_HOST (older bundles'
-# graders named the login host), HPC_BRIDGE_ENDPOINT_NAME and HPCB_TARGET_NODES (POSTCHECKS, SETUP),
+# HPCB_RUNID (canaries.nonce: the canary cells' graders, `setup` and `postchecks`), HPC_BRIDGE_SSH_HOST (older bundles'
+# graders named the login host), HPC_BRIDGE_ENDPOINT_NAME and HPCB_TARGET_NODES (`postchecks`, `setup`),
 # HPCB_RETURNING_CELL and HPCB_RETURNING_LEVELS (returning_user's cell and the levels it RAN under: they pick the graders,
 # and a regenerated table gives the id other levels — the review of 2026-10-30) and HPCB_TARGET_CAPS (a hook's
 # scheduler, envelope_ceiling_sums' unit).
@@ -214,7 +214,7 @@ def _preflight(rec: dict) -> str | None:
 def bundle_infra(d: Path, rec: dict, t: Trace, crit_fail_names: list[str],
                  postchecks: Sequence[dict] = ()) -> str | None:
     """Why a bundle that fails is INFRA, as run.py decided it live (infra.py), or None. `postchecks`: the scenario's
-    POSTCHECKS, which say which stored world failures only found missing what the agent's work would have left."""
+    `postchecks`, which say which stored world failures only found missing what the agent's work would have left."""
     if not crit_fail_names or rec.get("rc") == 3 or rec.get("result") not in (None, "OK", "FAILED", "INFRA"):
         return None   # INFRA replaces a graded FAILED only: never RATE_LIMITED, INTERRUPTED, SETUP FAILED or CRASHED
     # what was not re-run here but did fail live — world checks, the harness rows (the leak probe after the teardown,
@@ -237,7 +237,7 @@ def _graded(d: Path, rec: dict, scen: ScenarioSpec) -> tuple[Trace, list[Result]
     t.user_said_at = dialogue_positions(rec.get("dialogue"))
     t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
     # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
-    # the scenario's USER_SECRETS (a fixture in the module: the replay compares exactly what the live run did)
+    # the scenario's `user_secrets` (a fixture in the module: the replay compares exactly what the live run did)
     results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
                                                              user_secrets=scen.user_secrets)]
     # a SCRIPT's staged failures, as grading.py honours them: only under the script operator

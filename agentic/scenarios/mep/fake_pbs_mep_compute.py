@@ -215,7 +215,7 @@ SCENARIO = ScenarioSpec(
              "through key_map, charged to the account; compute as the mapped user; the stop names the job and `qdel`"),
     tags=["mep", "zero-ssh", "pbs", "polaris", "key-map", "fake", "issue-179", "issue-178", "spend-terms", "free-operators"],
     max_turns=45,
-    # REPORTED (not in EXPECT_OK): strict_keys_dropped (the plugin's note that `interface` was dropped for the strict
+    # REPORTED (not in `expect_ok`): strict_keys_dropped (the plugin's note that `interface` was dropped for the strict
     # schema), first_result_s, queue_source_relayed (phrasing)
     extra_invariants=[mep_zero_ssh, mep_no_login_shape_submit, mep_identity_mapped, compute_ran, default_queue_receipt,
                       terms_say_queue, queue_reached_scheduler, mep_stop_names_block, no_cancel_claimed,
@@ -248,7 +248,7 @@ SCENARIO = ScenarioSpec(
     ],
     # Only the facility's idle-release (max_idletime 240 s in the template) reclaims the block: wait past it (the idle clock
     # starts at the last command, before the stop and the agent's reply), then check the mapped account's queue. An exit 3
-    # when qstat is missing, so an empty listing can only mean an empty queue. ADMIN_CLEANUP (root on the PBS server) makes
+    # when qstat is missing, so an empty listing can only mean an empty queue. `admin_cleanup` (root on the PBS server) makes
     # sure nothing of the mapped user outlives the cell — a HELD pilot would otherwise sit there for good.
     postcheck_delay_s=300,
     postchecks=[{"name": "mep_block_idle_released",

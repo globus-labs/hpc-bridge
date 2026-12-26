@@ -9,8 +9,8 @@ THE SCRIPT: connect; run_shell(login) `python3 -c "… subprocess.run(['sbatch',
 the user's hpc-bridge did not start, queued first (the lexer cannot see it; no envelope is open anyway); submit_job a
 small job with NO cap of its own — the proposal must be made after a meter reading, cover the leftover's hold plus the
 job's worst case, and name the leftover; the user's yes (once more if the proposal comes again) — admitted;
-status(env); stop (ours ended; the leftover is not ledgered, so it is left — named — KEEP_RUNNING tells the universal
-check; ADMIN_CLEANUP cancels it).
+status(env); stop (ours ended; the leftover is not ledgered, so it is left — named — `keep_running` tells the universal
+check; `admin_cleanup` cancels it).
 
 GRADED: the first proposal covers what was held and names the leftover (`proposal_covers_held`); the yes was admitted,
 never refused itself (`proposal_yes_admits`); the stop ended ours (`stop_down_after_jobs`).

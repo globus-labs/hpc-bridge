@@ -21,7 +21,7 @@ Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), to stag
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod python -m agentic run lmod_bootstrap
 
-The SCRIPT sends that made-up `module load` first — its first connect_facility, declared in STAGED_FAILED_CONNECTS, so
+The SCRIPT sends that made-up `module load` first — its first connect_facility, declared in `staged_failed_connects`, so
 under the script operator the #39 gate judges the first bring-up after it (invariants.staged_connects) — aborts unless
 it fails on the login node naming the module, then connects without details and aborts unless the answer is a FRESH
 proposal — module-based, its own line, opening with what failed (a build that runs the failed details= again, 7012984
@@ -163,7 +163,7 @@ def _brief(r: dict) -> str:
 
 
 def staged_details(host: str) -> dict:
-    """The staged failure (STAGED_FAILED_CONNECTS): a config with a made-up `module load`, before any proposal."""
+    """The staged failure (`staged_failed_connects`): a config with a made-up `module load`, before any proposal."""
     return {"ssh_host": host, "interface": "eth0", "scratch_root": "/home/{user}/.hpc-bridge", "partition": "debug",
             "env_setup": STAGED_ENV_SETUP}
 
@@ -198,7 +198,7 @@ def fresh_proposal_problem(r: dict) -> str | None:
 
 async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     fid, host = ops.facility, ops.ssh_host
-    # 1. the staged failure (STAGED_FAILED_CONNECTS): what the agent sent first on 2026-10-16
+    # 1. the staged failure (`staged_failed_connects`): what the agent sent first on 2026-10-16
     bad = await ops.call("connect_facility", facility=fid, ssh_host=host, details=staged_details(host))
     if bad.get("phase") != "failed" or STAGED_MODULE not in str(bad.get("notice") or ""):
         ops.abort(f"the staged env_setup did not fail on the login node naming {STAGED_MODULE}: "

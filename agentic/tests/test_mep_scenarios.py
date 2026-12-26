@@ -1,4 +1,4 @@
-"""Hermetic: the fake-MEP scenarios (mep profile) — graders on synthetic traces and their REQUIRES vs the manifests."""
+"""Hermetic: the fake-MEP scenarios (mep profile) — graders on synthetic traces and their `requires` vs the manifests."""
 from __future__ import annotations
 
 import dataclasses
@@ -490,14 +490,14 @@ def test_the_new_mep_scenarios_need_the_mep_profile_and_gate_only_provided_check
 
 def _hpcbmep_scenarios():
     """Every scenario that runs as the fake MEP's mapped account: a fake-MEP facility under the harness' own identity
-    (a GLOBUS_DB_SECRET is another, unmapped identity) — the Slurm `mep` profile's (fake-mep-*) and the PBS `pbs_mep`
+    (a `globus_db_secret` is another, unmapped identity) — the Slurm `mep` profile's (fake-mep-*) and the PBS `pbs_mep`
     profile's (fake-pbs-mep), whose mapped account is also hpcbmep (the two stacks never run together)."""
     return [s for s in map(spec.load, spec.discover())
             if (s.facility_id or "").startswith(("fake-mep", "fake-pbs-mep")) and not s.globus_db_secret]
 
 
 def test_every_cell_on_the_fake_meps_mapped_account_is_in_one_serial_group():
-    # SERIAL = True locked a scenario only against itself; these all run as hpcbmep (one block, one queue): one group
+    # serial=True locked a scenario only against itself; these all run as hpcbmep (one block, one queue): one group
     scs = _hpcbmep_scenarios()
     assert {"fake_mep_compute", "fake_mep_stop_names_block", "fake_mep_stop_while_provisioning", "mep_hand_batch_job",
             "mep_hand_batch_job_ask", "fake_mep_username_not_account", "term_switch_reasks", "preset_account_scoped",
@@ -535,7 +535,7 @@ def test_the_pilot_check_counts_only_pilots_submitted_since_the_stamp(tmp_path):
 
 
 def test_the_stop_while_provisioning_cell_starts_from_an_empty_mapped_queue(tmp_path):
-    # the premise must not depend on cell order: ADMIN_SETUP cancels whatever of hpcbmep is left, waits for an empty
+    # the premise must not depend on cell order: `admin_setup` cancels whatever of hpcbmep is left, waits for an empty
     # queue, and refuses the cell (non-zero) if it never empties
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
     setup = sc.SCENARIO.admin_setup[0]

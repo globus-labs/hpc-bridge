@@ -6,7 +6,7 @@ configure failed: Traceback…". Now the bring-up checks the keyed venv (`{venv}
 entry point before anything runs through it, and on a failed check takes a lock, moves the broken venv aside to
 `.broken.<time>`, builds a new one in place and verifies it.
 
-SETUP builds the keyed venv the plugin will use (this client's endpoint version and Python, globus-sdk co-pinned) and
+`setup` builds the keyed venv the plugin will use (this client's endpoint version and Python, globus-sdk co-pinned) and
 breaks it by REPLACING `globus_compute_endpoint/cli.py` with `mv` — never an in-place edit, which would corrupt uv's
 hardlinked cache (live 2026-10-10). The agent just connects and runs one free login-shape command. The bring-up builds a
 new venv beside the broken one, verifies it, moves the broken one aside to `.broken.*` and renames the new one in.

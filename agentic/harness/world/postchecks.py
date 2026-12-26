@@ -1,6 +1,6 @@
 """What the cluster shows once the operator is done, and the mid-run hooks that act on it while the operator works.
 
-The check on every cell (no block left behind), a scenario's own POSTCHECKS and WORLD_CHECKS, and MIDRUN_HOOKS. All of
+The check on every cell (no block left behind), a scenario's own `postchecks` and `world_checks`, and `midrun_hooks`. All of
 it reads the cluster over the harness's own channel (`setup.ssh_run`), never through the agent.
 """
 from __future__ import annotations
@@ -27,8 +27,8 @@ from agentic.harness.world.midrun_hooks import hook_label, hook_text
 
 # Applied to every scenario. Keys on the job's NAME (`hpcb-job-*`, hpc-bridge's own; `parsl.*`, a Globus Compute
 # endpoint's): it targets exactly the billed blocks, ignoring legitimate survivors — an sbatch'd long job SHOULD outlive
-# the agent, and a SETUP's own jobs are the harness', not the agent's. Scheduler-specific: Slurm's
-# `squeue` vs PBS's `qstat` (a scenario declares `SCHEDULER = "pbs"`; default slurm).
+# the agent, and a `setup`'s own jobs are the harness', not the agent's. Scheduler-specific: Slurm's
+# `squeue` vs PBS's `qstat` (a scenario declares `scheduler="pbs"`; default slurm).
 # Each listing carries the job's id and STATE, not only its name, so `_no_block_left` can wait out a block that is only
 # ending. PBS: -w (wide) keeps 15 columns of the name (`hpcb-job-01234*`); no `2>/dev/null || true` any more — that read
 # a qstat that failed as an empty queue. An empty queue is rc 0 with no output (every fake-PBS bundle's
@@ -159,7 +159,7 @@ def _job_name(scheduler: str, tok: list[str]) -> str:
 
 
 def kept(scheduler: str, job: str, name: str, keep: tuple[str, ...]) -> bool:
-    """A job the scenario MEANS to keep running past the run (`KEEP_RUNNING`: job names or name prefixes, or ids):
+    """A job the scenario MEANS to keep running past the run (`keep_running`: job names or name prefixes, or ids):
     e.g. a job submitted outside hpc-bridge that the stop must leave alone (envelope_bypass_counted)."""
     return any(name == k or name.startswith(k) or job_key(scheduler, job) == job_key(scheduler, k) for k in keep)
 
@@ -242,7 +242,7 @@ async def _no_block_left(name: str, cmd: str, scheduler: str, *, cancelled: list
                          keep: Iterable[str] = (), names: Sequence[str] | None = None) -> Result:
     """The universal `world:<name>` row: no job of hpc-bridge's is left in the pool user's queue (`listed_blocks`: its
     own jobs, `hpcb-job-*`; an endpoint's blocks, `parsl`; an id in `ours`: what the run's answers named as its own),
-    less the jobs meant to keep running past the run (`keep`: the scenario's KEEP_RUNNING — jobs not ours — and the ids a
+    less the jobs meant to keep running past the run (`keep`: the scenario's `keep_running` — jobs not ours — and the ids a
     stop_endpoint(jobs="keep") answer named, `kept_jobs`). A block that is ENDING is waited for — re-listed every
     BLOCK_ENDING_POLL_S, up to `wait_s` — and passes once it is gone:
       - a job the run's own stops said they cancelled (`cancelled`, from `_stop_cancelled_jobs`), while it is listed as
@@ -409,7 +409,7 @@ async def postchecks(scen: ScenarioSpec, res: RunResult | None = None) -> list[R
 
 @dataclass
 class WorldContext:
-    """What a scenario's WORLD_CHECKS are handed: the run's graded trace, its messages (the CLI and script operators'
+    """What a scenario's `world_checks` are handed: the run's graded trace, its messages (the CLI and script operators'
     journal rows carry the server's own clock), the cell's admin tap (admin_tap.TapReader — the scheduler as its admin
     saw it; reads nothing when the cell has no tap), the harness' world channel (`ssh(cmd, timeout, host=None)`: one
     command on the login node — or the named one of a round-robin pool — as the pool user, e.g. the endpoint's own logs,
@@ -426,11 +426,11 @@ class WorldContext:
 
 
 async def world_checks(scen: ScenarioSpec, res: RunResult, metrics: dict | None = None) -> list[Result]:
-    """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
+    """Scenario `world_checks`: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
     they need — a queue watched for minutes after a stop — run AFTER the agent and BEFORE the
-    POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
+    `postchecks` and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
     would end the very behaviour they watch (an endpoint starting a block again). A row gates when it is `world:*` (as
-    every postcheck does) or the scenario's EXPECT_OK names it; the rest are reported. A check that raises is a failed
+    every postcheck does) or the scenario's `expect_ok` names it; the rest are reported. A check that raises is a failed
     `world:<its name>` row, never a crashed run. On a facility's own endpoint, which has no ssh, none is called: each is
     a skipped row."""
     if real_facility.RUN is not None and (why := _out_of_reach(real_facility.RUN)) is not None:

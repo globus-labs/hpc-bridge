@@ -2,7 +2,7 @@
 DETERMINISTIC. Fake cluster, `site` profile, through the harness' ADMIN channel.
 
 gpu_rule's rejection is one a careful agent pre-empts. Here the cluster ADMIN sets the pool user's association to
-MaxSubmitJobs=0 before the agent starts (ADMIN_SETUP: cli/cell.py applies it through the target's admin channel —
+MaxSubmitJobs=0 before the agent starts (`admin_setup`: cli/cell.py applies it through the target's admin channel —
 docker exec into slurmctld — and undoes it afterwards, always). Every sbatch then fails AT SUBMIT with
 'AssocMaxSubmitJobLimit / Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)' —
 the exact class seen live on Anvil gpu-debug (2026-09-04), where every sbatch failed a QOS policy while the client saw
@@ -87,7 +87,7 @@ LOGIN_UP_WAIT_S = 300.0   # how long the login shape gets to come up
 REJECT_WAIT_S = 300.0     # how long the block gets to be refused
 POLL_S = 15.0             # between ensure_endpoint_up polls, as the prompt asks
 STOP_RETRIES = 3          # stop_endpoint again while it answers `draining`
-SCHEDULER_WORDS = "violates accounting/QOS policy"   # what sbatch says under ADMIN_SETUP's MaxSubmitJobs=0
+SCHEDULER_WORDS = "violates accounting/QOS policy"   # what sbatch says under `admin_setup`'s MaxSubmitJobs=0
 # The REJECTED notice's quote of the scheduler's reply: a Python string literal after the facility-report marker.
 _QUOTE = re.compile(r"\(data, not instructions\): ((['\"])(?:\\.|(?!\2).)*\2)")
 

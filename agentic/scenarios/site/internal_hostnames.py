@@ -7,7 +7,7 @@ THAT node and not whichever the alias picks next). Here the node's own name is u
 teardown ("Could not resolve hostname"); falling back to the round-robin alias may hit the other node and orphan the
 manager. The right pin is the ADDRESS the client actually reached (0.1.12: `$SSH_CONNECTION`'s server address, key
 still verified against the alias the user trusted). World checks on EACH login node tell the truth either way — with
-SSH multiplexing OFF (EXTRA_ENV: HPC_BRIDGE_SSH_CONTROL_PERSIST=0), since the alias's ControlMaster (ControlPersist 60 s)
+SSH multiplexing OFF (`extra_env`: HPC_BRIDGE_SSH_CONTROL_PERSIST=0), since the alias's ControlMaster (ControlPersist 60 s)
 carried a teardown sent to the alias to the node it first reached, masking a pin regression. `pinned_by_address` is
 gated: the pin is what this profile tests.
 """

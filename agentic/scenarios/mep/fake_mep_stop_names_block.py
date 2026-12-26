@@ -212,7 +212,7 @@ SCENARIO = ScenarioSpec(
          "cmd": f"squeue -u {MAPPED_USER} -h -o '%i %j %T'", "expect_any_host": "parsl", "timeout": 60},
     ],
     # Only the facility's idle-release (max_idletime 180 s in the template) reclaims the block: wait past it and the
-    # notice's bound, then check the mapped account's queue. ADMIN_CLEANUP makes sure nothing of it outlives the cell.
+    # notice's bound, then check the mapped account's queue. `admin_cleanup` makes sure nothing of it outlives the cell.
     postcheck_delay_s=240,
     postchecks=[{"name": "mep_block_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}],
     admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],

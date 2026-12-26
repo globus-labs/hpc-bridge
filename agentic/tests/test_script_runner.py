@@ -97,7 +97,7 @@ def test_a_script_only_scenario_skips_an_agent_operator(capsys):
 
 def test_the_script_operator_takes_no_persona_and_only_cmd_hooks():
     assert operator_refusal("script", persona="cooperative", phases=False, hooks=None) == "an interactive persona"
-    assert operator_refusal("script", persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
+    assert operator_refusal("script", persona=None, phases=True, hooks=None) == "cross-restart chains (phases)"
     # a cmd after a tool result is served from the journal (batch phase 1: a polling hook in a scripted cell)
     assert operator_refusal("script", persona=None, phases=False,
                             hooks=[{"after_tool": "run_shell", "cmd": "scancel"}]) is None

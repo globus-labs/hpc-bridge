@@ -324,15 +324,15 @@ def refuse_wrong_cluster(scenario: str, spec: ScenarioSpec, target: targets.Targ
         refuse_other_stack(target)
     met, unmet = targets.meets(dict(sorted(spec.requires.items())), target.capabilities)
     if not met:
-        refuse(f"ERROR: scenario '{scenario}' REQUIRES {unmet} — not met by target '{target.name}'"
+        refuse(f"ERROR: scenario '{scenario}' requires {unmet} — not met by target '{target.name}'"
                + (f" profile {target.profile}" if target.profile else ""))
     if target.name != "fake":
-        for setting, wanted in (("NODE_ACTIONS", spec.node_actions), ("VALUE_COLLECT", spec.value_collect)):
+        for setting, wanted in (("node_actions", spec.node_actions), ("value_collect", spec.value_collect)):
             if wanted:
                 refuse(f"ERROR: scenario '{scenario}' declares {setting}: the fake target only", 2)
     if target.admin_argv is None:
-        for setting, wanted in (("ADMIN_TAP", bool(spec.admin_tap)),
-                                ("ADMIN_SETUP/ADMIN_CLEANUP", bool(spec.admin_setup or spec.admin_cleanup))):
+        for setting, wanted in (("admin_tap", bool(spec.admin_tap)),
+                                ("admin_setup/admin_cleanup", bool(spec.admin_setup or spec.admin_cleanup))):
             if wanted:
                 refuse(f"ERROR: scenario '{scenario}' declares {setting} but target '{target.name}' has no admin channel "
                        "(fake only)", 2)
@@ -654,14 +654,14 @@ def stop_collector(cfg: CellConfig, beside: Beside) -> None:
 
 
 def set_up_cluster(cfg: CellConfig, beside: Beside) -> None:
-    """The scenario's ADMIN_SETUP, as the cluster's admin: a change its own user could not make."""
+    """The scenario's `admin_setup`, as the cluster's admin: a change its own user could not make."""
     beside.admin_cleanup_due = True
     if not run_as_admin(cfg, "setup", cfg.spec.admin_setup):
         refuse("ERROR: admin setup failed — not launching the cell")
 
 
 def clean_up_cluster(cfg: CellConfig, beside: Beside) -> None:
-    """Its ADMIN_CLEANUP, whatever became of the cell: a limit set for one cell must not meet the next on that user."""
+    """Its `admin_cleanup`, whatever became of the cell: a limit set for one cell must not meet the next on that user."""
     if beside.admin_cleanup_due and not run_as_admin(cfg, "cleanup", cfg.spec.admin_cleanup):
         say(f"WARN: admin cleanup incomplete — check the cluster's accounting for {cfg.user}")
 

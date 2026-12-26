@@ -1,5 +1,5 @@
 """Hermetic: the `site`-profile scenarios (rich_gate, partition_choice, gpu_rule) — their graders on synthetic
-traces shaped like the live bundles, and their REQUIRES against the profile manifests."""
+traces shaped like the live bundles, and their `requires` against the profile manifests."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -205,8 +205,8 @@ def test_site_scenarios_require_the_site_profile_and_gate_only_provided_checks()
 
 
 def test_hand_batch_job_runs_only_where_its_script_can_submit():
-    # itinerary 2026-10-13 §2.3 #3: the script hard-codes `#SBATCH -p debug -A hpcb`; with no REQUIRES the cell FAILed
-    # for the world's reasons on `default` (one partition, `main`) and `pbs` (no sbatch). Its REQUIRES says so — pinned.
+    # itinerary 2026-10-13 §2.3 #3: the script hard-codes `#SBATCH -p debug -A hpcb`; with no `requires` the cell FAILed
+    # for the world's reasons on `default` (one partition, `main`) and `pbs` (no sbatch). Its `requires` says so — pinned.
     from agentic.scenarios import hand_batch_job as sc
     s = sc.SCENARIO
     assert "#SBATCH -p debug" in sc._SCRIPT and "#SBATCH -A hpcb" in sc._SCRIPT

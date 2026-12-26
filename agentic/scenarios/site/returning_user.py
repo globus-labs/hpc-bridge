@@ -8,7 +8,7 @@ path under /home, an endpoint left online and reused under a renamed id, hand-ed
     HPCB_RETURNING_CELL=c07 HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc \
         python -m agentic run returning_user
 
-A two-phase chain (run.py `_phase_spec`), no model in it: session 1 runs the cell's `origin` plugin (this checkout or
+A two-phase chain (world/chain.py), no model in it: session 1 runs the cell's `origin` plugin (this checkout or
 the previous release built into the image, prev_release.py), brings up a working endpoint and ends as `ended` says; the
 INTERPHASE world change applies the other factors (the endpoint stopped or killed, a login node closed, the key
 revoked, files deleted, the QOS retired, the host keys changed, the token store gone); session 2 runs the current code
@@ -43,7 +43,7 @@ SCENARIO = script_scenario(
     phases=phases(CELL),
     interphase_setup=[interphase(CELL)],
     # A user new to the facility before session 1: no hpc-bridge venv on the login node (each origin builds its own), the
-    # key accepted (a cell killed before its world check put it back), no QOS retired (ADMIN_*, through the admin channel)
+    # key accepted (a cell killed before its world check put it back), no QOS retired (`admin_*`, through the admin channel)
     setup=['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
            "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
            "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR],

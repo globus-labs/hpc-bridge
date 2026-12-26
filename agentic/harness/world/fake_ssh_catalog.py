@@ -4,7 +4,7 @@ Expanse's entry (an SSH host, no facility endpoint, no allocation listing, `acco
 cluster otherwise only meets as a bring-your-own facility. The plugin's HPC_BRIDGE_CATALOG_FILE seam makes it the
 catalog for one cell; the `mep` profile's `hpcb-mep-catalog` does the same for its facility endpoints.
 
-Run INSIDE the jail (a scenario's LOCAL_SETUP), so the entry carries what only this cell knows: the endpoint name is
+Run INSIDE the jail (a scenario's `local_setup`), so the entry carries what only this cell knows: the endpoint name is
 this run's HPC_BRIDGE_ENDPOINT_NAME (the harness tears the endpoint down by that name — a catalog entry otherwise
 names its own), the login host is HPC_BRIDGE_SSH_HOST as the jail reaches it, and env_setup is hpc-bridge's own line at
 this client's endpoint version and Python (what discovery proposes; the venv is built over SSH at the bootstrap).

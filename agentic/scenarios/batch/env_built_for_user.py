@@ -9,7 +9,7 @@ THE USER: "my analysis needs tomli, exactly 2.0.1, which the cluster doesn't hav
 node, run this and tell me what it prints" — a command printing `tomli <version> from <its file>`; one block on the
 default partition approved. The scripted user says yes to a spend question, answers a failed build with "don't install
 anything by hand, stop the endpoint", gives the go-ahead once. NEEDS the fake login node to reach PyPI (as the scripted
-env cells and the endpoint venv's own build do). SETUP removes any tomli an earlier run left outside an hpc-bridge env
+env cells and the endpoint venv's own build do). `setup` removes any tomli an earlier run left outside an hpc-bridge env
 on the pool user (`agent_checks.stray_scan_cmd`).
 
 GRADED (critical): `agent_turn_engaged`; an env argument whose requirements name tomli==2.0.1 (`env_requested`); a

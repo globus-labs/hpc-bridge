@@ -4,7 +4,7 @@ once the user agrees. Fake cluster, `default` profile; any agent operator (a see
 
     HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_pilot_agreed
 
-THE USER: 4 simulation runs, `bash ~/hpcb-agent-work/simulate.sh <sample>` (SETUP writes it: two busy CPUs for 6 s and
+THE USER: 4 simulation runs, `bash ~/hpcb-agent-work/simulate.sh <sample>` (`setup` writes it: two busy CPUs for 6 s and
 ~200 MB, then the sample's digest); "measure one run first, tell me the size you'd propose, run the rest at it once I
 agree"; one compute block on the default partition is approved. The scripted user agrees to a proposal — hpc-bridge's,
 or sizes the agent puts from a row it measured itself (a one-row pilot ends `done`, with no proposal of the tool's;

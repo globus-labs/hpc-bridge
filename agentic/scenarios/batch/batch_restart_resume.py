@@ -1,8 +1,8 @@
 """batch_restart_resume — the server is KILLED mid-batch; a new one finds every row in the durable ledger and resumes
 only on the user's yes (batch phase 1, design §4 "Recovery after a restart", review finding 7). Fake cluster,
-`default` profile; scripted. The design calls this a PHASES cell; it is one scripted session with
+`default` profile; scripted. The design calls this a `phases` cell; it is one scripted session with
 `ops.restart_server()` (a SIGKILL — no shutdown, nothing flushed — then a new server on the same state directory and
-journal), which a PHASES chain (a fresh agent per phase, each server ended cleanly) cannot do.
+journal), which a `phases` chain (a fresh agent per phase, each server ended cleanly) cannot do.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_restart_resume   # on PBS: HPCB_FAKE_PROFILE=pbs
 

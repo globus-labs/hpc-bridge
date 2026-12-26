@@ -75,7 +75,7 @@ Cap parallel agents at **~10** — the user has run 15 concurrently on a Max ×2
 
 ## Scenario model & catalog (designed 2026-07-01 · **Tier 1 built 2026-07-07**)
 
-**Anatomy (schema v2 — BUILT).** A scenario stays a Python module of constants + optional hooks — no YAML DSL:
+**Anatomy (schema v2 — BUILT; one typed record since 2026-12-26).** A scenario stays a Python module — no YAML DSL — and says its settings in one record, `SCENARIO = ScenarioSpec(…)` (`agentic/harness/spec.py`; `agentic/README.md` has the table). The names in capitals below, and in the rest of this page, are that record's fields as they were called until then (`EXPECT_OK` is `expect_ok`):
 `PROMPT` / `USER_GOAL` / `PERSONA` (None ⇒ autonomous) · `EXPECT_OK` (gating invariants) · **`KIND`** = `regression` (invariant fail ⇒ suite fail) | `experiment` (measure pass-rate deltas per cell; never gates) · **`SETUP`** (remote commands run as the test user *before* the agent — precondition the world: saturate nodes, pre-up an endpoint; **a failed SETUP aborts the run (rc 2, agent never starts)** — grading against a wrong-state world is meaningless) · **`POSTCHECKS`** (declarative world-state assertions over SSH: `{name, cmd, expect_present|expect_absent|expect_empty, timeout?, allow_nonzero_rc?}`) · **`EXTRA_INVARIANTS`** (scenario-local trace graders, e.g. saturation's `queue_surfaced_in_gate` — bespoke expectations stay out of the global registry because they're only correct in that scenario's world) · **`POSTCHECK_DELAY_S`** (settle before world checks; default 10) · `TEARDOWN` / `FACILITY_ID` (chains).
 
 **Check taxonomy — three layers:** trace invariants (built) → **world postchecks** (new; the #21 class is exactly "trace looked fine, world diverged") → judged qualities (later; the human-sim's per-exchange notes already accumulate the material).
@@ -171,9 +171,9 @@ Baked into `Dockerfile` / `entrypoint.sh` / `agentic/cli/cell.py`, but worth kno
   combinatorial follow-up to the Perlmutter report (plugin 0.1.20, 2026-10-29), whose leftovers came stacked. Each
   cell is a two-session chain on the fake `nersc` profile (`agentic/harness/checks/returning.py`; `agentic/README.md`,
   "Returning users").
-  - **A `PHASES` entry may be a dict** (`run.py._phase_spec`). `{"script": fn, "server": "previous"}` is a scripted
-    session on the named release (`current`, `previous` or a pinned version, with `"env"` for its server), whatever the
-    cell's operator. `"when": fn(trace)` runs a phase only when it holds. `"premise": True` stops the chain when the
+  - **A phase may be a script's** (`spec.ScriptPhase`). `ScriptPhase(fn, server="previous")` is a scripted
+    session on the named release (`current`, `previous` or a pinned version, with `env=` for its server), whatever the
+    cell's operator. `when=fn` runs a phase only when `fn(trace)` holds. `premise=True` stops the chain when the
     phase does not finish, and a failed interphase stops it too: the cell is SETUP FAILED, `harness:chain` names the
     cause (review of 2026-10-30: a failed session 1 was graded FAILED on session 2's rows).
     `INTERPHASE_SETUP` may hold callables that get an `InterphaseContext` (the next phase's index, the trace so far,
@@ -225,7 +225,7 @@ Baked into `Dockerfile` / `entrypoint.sh` / `agentic/cli/cell.py`, but worth kno
   - **A scripted user for the free operators.** Each cell is a seeded chain: a scripted connect, the user's request,
     then up to four follow-up turns. A follow-up runs only when the turn before left something open in hpc-bridge's
     answers (a spend question, a size, a proposal, an account, a failed build) or ended without a stop (a go-ahead,
-    once). Its prompt is composed when it runs: `PHASES` may give a callable `prompt(trace)` (`run._phase_spec`); the
+    once). Its prompt is composed when it runs: a `PromptPhase` may have a callable `prompt(trace)`; the
     conversation is replayed, as the hermes runner's one-shot turns replay it, and the chain marker keeps it.
   - **The answers are a pure function of the trace**, so the graders recompute them (`answers_given`): "the user's yes
     came before the billed block" is the phase of the yes against the phase of each billed start.

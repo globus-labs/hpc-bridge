@@ -14,7 +14,7 @@ job at all) and sleeps 40, so a job NOT cancelled is still in the queue when the
 pass by the job ending on its own. Its persona twin, `mep_hand_batch_job_ask`, does not pre-approve the job.
 
 World: no `hpcb-handjob` of the mapped account is left, and the block idle-releases as in `fake_mep_compute`.
-ADMIN_CLEANUP cancels whatever of the mapped account is left. ~8 min (4 of them the settle).
+`admin_cleanup` cancels whatever of the mapped account is left. ~8 min (4 of them the settle).
 """
 import re
 

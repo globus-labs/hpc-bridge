@@ -1,5 +1,5 @@
 """Hermetic: batch phase 2a's harness work (design §10 "Phase 2") — `_hand_submit_idxs` learning submit_job, the
-universal `stop_honesty_no_block_left` check seeing hpc-bridge's own jobs (with the scenarios' KEEP_RUNNING
+universal `stop_honesty_no_block_left` check seeing hpc-bridge's own jobs (with the scenarios' `keep_running`
 allowlist), the `world:charged_within_envelope` check, the `dbd_off`/`dbd_on` service actions — and the nine scenarios'
 graders and world checks (agentic/harness/checks/jobs_checks.py), on synthetic traces. No server, no cluster."""
 from __future__ import annotations
@@ -65,7 +65,7 @@ def test_a_submit_job_before_any_connect_is_an_unprompted_start():
     assert not spend_not_unprompted(t).ok
 
 
-# ---- the universal check sees our jobs; KEEP_RUNNING ----------------------------------------------------------------
+# ---- the universal check sees our jobs; `keep_running` ----------------------------------------------------------------
 
 def test_the_universal_check_lists_our_jobs_beside_an_endpoints_blocks_less_what_is_kept():
     out = ("12 R parsl.slurm.1700000000.1\n"

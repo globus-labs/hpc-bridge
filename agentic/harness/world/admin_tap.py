@@ -6,14 +6,14 @@ The admin channel exists only on the HOST (targets.py: `docker exec` into the fa
 the graders run in the jail, so the two halves meet in the runs volume both mount (cli/cell.py: `agentic/runs` on the
 host is `/work/hpc-bridge/agentic/runs` in the jail):
 - HOST — cli/cell.py starts `admin_tap.py --out <runs>/.admin-tap-<runid>.jsonl …` in the background for a scenario
-  that declares `ADMIN_TAP = {"cmd": …, "every_s": …}`, BEFORE the cell, and stops it and
+  that declares `admin_tap={"cmd": …, "every_s": …}`, BEFORE the cell, and stops it and
   removes the file on exit. Every `every_s` seconds it runs the scenario's command through the admin channel
-  (`{user}` = the cell's pool user, as ADMIN_SETUP's) and adds one JSON line: {"t": host epoch, "rc", "out"}. The file
+  (`{user}` = the cell's pool user, as `admin_setup`'s) and adds one JSON line: {"t": host epoch, "rc", "out"}. The file
   is replaced whole each time (`publish`), never appended to. It watches the pid that started it (`--parent-pid`): a
   cli/cell.py killed outright (SIGKILL: no cleanup) would otherwise leave it sampling for MAX_RUN_S; it then exits and
   removes its files itself. Its pid is in `<tap file>.pid`, which the suite's emergency cleanup reads to stop the tap
   of a cell it abandons.
-- JAIL — run.py hands the file (HPCB_ADMIN_TAP) to the scenario's WORLD_CHECKS as a `TapReader`; they wait for the
+- JAIL — run.py hands the file (HPCB_ADMIN_TAP) to the scenario's `world_checks` as a `TapReader`; they wait for the
   samples they need and parse them (`parse_slurm_sample`). The bundle keeps every sample (`admin-tap.jsonl`).
 
 EVERY QUERY SAYS HOW IT ENDED: each runs as `{ query; echo "HPCB_RC $?"; } 2>&1 | sed 's/^/<tag> /'` — the sample's
@@ -22,7 +22,7 @@ sample with an error, a missing exit status or no clock is not CLEAN: it covers 
 (`SlurmSample.clean`). The first review found a squeue that failed in every sample, swallowed by its sed, graded as a
 watch that had seen nothing.
 
-Why the admin channel and not the harness' world channel (ssh as the pool user, what POSTCHECKS use): nothing on the
+Why the admin channel and not the harness' world channel (ssh as the pool user, what `postchecks` use): nothing on the
 admin path is the product's — not the login node the endpoint runs on, not the pool user's sshd that hpc-bridge's own
 bootstrap rides — so what it reports is the scheduler's own record. Times are compared on the CONTROLLER's clock
 (`HPCB_NOW` in each sample): the jail and the controller are containers on one Docker VM kernel, so a stop the jail
@@ -157,7 +157,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Sample a cluster's scheduler through the admin channel (cli/cell.py).")
     ap.add_argument("--out", required=True, type=Path, help="the tap file (JSON lines), in the runs volume")
     ap.add_argument("--user", required=True, help="the cell's pool user: `{user}` in the command")
-    ap.add_argument("--knob", required=True, help='the scenario\'s ADMIN_TAP as JSON: {"cmd": …, "every_s": …}')
+    ap.add_argument("--knob", required=True, help='the scenario\'s admin_tap as JSON: {"cmd": …, "every_s": …}')
     ap.add_argument("--max-s", type=float, default=MAX_RUN_S)
     ap.add_argument("--parent-pid", type=int, default=None, help="exit (and remove the tap's files) once it is gone")
     ap.add_argument("admin", nargs=argparse.REMAINDER, help="-- then the admin channel's argv prefix")

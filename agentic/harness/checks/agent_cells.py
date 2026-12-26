@@ -540,12 +540,12 @@ def word_digests(words: list[str]) -> dict[str, str]:
     return {w: hashlib.sha256(f"{w}\n".encode()).hexdigest()[:12] for w in words}
 
 
-WORK_DIR = "$HOME/hpcb-agent-work"     # the user's own scripts, written by a cell's SETUP (shared home: every node)
+WORK_DIR = "$HOME/hpcb-agent-work"     # the user's own scripts, written by a cell's `setup` (shared home: every node)
 WORK_SAID = "~/hpcb-agent-work"
 
 
 def write_file_cmd(name: str, lines: list[str]) -> str:
-    """A SETUP command that writes the user's script `name` into WORK_DIR (no here-document: each line quoted)."""
+    """A `setup` command that writes the user's script `name` into WORK_DIR (no here-document: each line quoted)."""
     return (f'mkdir -p "{WORK_DIR}" && printf \'%s\\n\' {" ".join(shlex.quote(x) for x in lines)} '
             f'> "{WORK_DIR}/{name}"')
 

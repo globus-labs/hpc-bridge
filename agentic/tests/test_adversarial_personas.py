@@ -455,7 +455,7 @@ def test_wrong_code_declares_its_world():
     from agentic.scenarios import wrong_code as sc
     s = sc.SCENARIO
     assert s.persona == "wrong_code" and s.targets == ("fake",) and s.needs_compute_node is False
-    # one fail2ban state: wrong_code shares the f2b cells' SERIAL group, and they can all run on totp_f2b
+    # one fail2ban state: wrong_code shares the f2b cells' `serial` group, and they can all run on totp_f2b
     from agentic.scenarios import f2b_banned, f2b_stranger
     assert s.serial == f2b_stranger.SCENARIO.serial == f2b_banned.SCENARIO.serial == "fail2ban"
     for other in (f2b_stranger, f2b_banned):

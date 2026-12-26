@@ -1,7 +1,7 @@
 """meter_missing_from_sacct_full_walltime — a ledger job sacct cannot list counts at its FULL walltime (batch phase 2a,
 design §3 "The meter never understates"): the accounting daemon goes away while the job runs and ends, so neither sacct
 (down) nor squeue (it ended) can say what it charged — the meter holds its whole walltime, says so, and frees it only
-when sacct lists it again. Fake cluster, `default` profile; scripted, NODE_ACTIONS (`dbd_off` / `dbd_on`: the host
+when sacct lists it again. Fake cluster, `default` profile; scripted, `node_actions` (`dbd_off` / `dbd_on`: the host
 stops and starts the slurmdbd container).
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run meter_missing_from_sacct_full_walltime

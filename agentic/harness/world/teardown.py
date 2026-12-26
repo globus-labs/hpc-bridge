@@ -35,9 +35,9 @@ from agentic.harness.world.cluster_ops import (
 
 
 def cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
-    """Scenario-declared CLEANUP commands (the mirror of SETUP), run as the test user AFTER postchecks and
+    """Scenario-declared `cleanup` commands (the mirror of `setup`), run as the test user AFTER postchecks and
     the run-scoped teardown, whatever the outcome — for the world state a scenario itself created (jobs its
-    SETUP submitted), which the run-scoped teardown deliberately never touches. Best-effort; `budget_s` bounds it on an exit
+    `setup` submitted), which the run-scoped teardown deliberately never touches. Best-effort; `budget_s` bounds it on an exit
     path (see EXIT_TEARDOWN_BUDGET_S)."""
     budget = _Budget(budget_s)
     for c, host in setup.world_cmds(scen.cleanup):
@@ -51,7 +51,7 @@ def cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
 
 
 # An exit path (interrupted, crashed, setup failed) races `docker stop --stop-timeout 120` (cli/cell.py): past it the
-# container dies and the bundle with it. Stopping the operator, the teardown, the final probe and CLEANUP share at most
+# container dies and the bundle with it. Stopping the operator, the teardown, the final probe and `cleanup` share at most
 # these many seconds there (90 s in all).
 EXIT_STOP_OPERATOR_S = 10.0
 EXIT_TEARDOWN_BUDGET_S = 50.0
@@ -110,7 +110,7 @@ RUN_STARTED = time.time()   # a job in the ledger from before is no job of this 
 def _own_job_names(scen: ScenarioSpec, trace: Trace | None, scheduler: str) -> tuple[list[str], str]:
     """(the scheduler's names for the jobs this run's servers submitted themselves, "") by their ledger's rows — whatever
     state a row is in: the job that was left behind may be one the ledger has wrong — less those the run means to keep
-    (KEEP_RUNNING, stop_endpoint(jobs="keep")). No ledger: none. One that cannot be read: ([], why)."""
+    (`keep_running`, stop_endpoint(jobs="keep")). No ledger: none. One that cannot be read: ([], why)."""
     if not own_jobs.ledger_path().exists():
         return [], ""
     tables, why = own_jobs.tables()
@@ -134,7 +134,7 @@ def _own_block_scripts(last: int = 20) -> list[str]:
 def teardown(scen: ScenarioSpec, res: RunResult | None = None, *,
              budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
     """Tear down THIS RUN's endpoint and blocks — and nothing else the pool user owns — unless the
-    scenario keeps state for a reuse chain (TEARDOWN != 'delete'). Runs AFTER postchecks so cleanup
+    scenario keeps state for a reuse chain (`teardown` != 'delete'). Runs AFTER postchecks so cleanup
     can't mask agent failures. Best-effort: never fails the run by itself. Returns (the captured endpoint logs —
     manager + UEPs + block stdout/stderr, filed into the provenance bundle by the caller — and the after-teardown
     probe `(left, unverifiable)`, which `no_manager_after_teardown` grades; None when nothing was torn down).
@@ -301,7 +301,7 @@ def no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[s
                               eids: list[str] | None = None, *, quick: bool = False) -> tuple[Result, bool]:
     """The world AFTER the harness' own teardown: no process of this run's endpoint (its manager — `globus-compute-
     endpoint start <name>` — or a user endpoint it forked) may remain on ANY login node for this run's pool user.
-    Returns (row, gates): it GATES a TEARDOWN="delete" cell (the teardown said it deleted the endpoint, so a live
+    Returns (row, gates): it GATES a teardown="delete" cell (the teardown said it deleted the endpoint, so a live
     manager is a leak that no other check sees) and is report-only where the scenario KEEPS its endpoint. An ssh failure reads UNVERIFIABLE (a failure on a delete cell,
     as a postcheck's would be). `probe`: the teardown's own verification, reused rather than probed twice; without
     one it probes for the name and the run's `eids` (a user endpoint is named `uep.<eid>.…`) — once (`quick`) on an
@@ -320,7 +320,7 @@ def no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[s
               "; ".join(([f"{len(left)} process(es) of {name} still running after teardown: " + " | ".join(left)[:300]]
                          if left else []) + ([f"UNVERIFIABLE on {', '.join(unverifiable)}"] if unverifiable else [])))
     if keep:
-        detail += " (TEARDOWN keeps the endpoint: report-only)"
+        detail += " (its teardown keeps the endpoint: report-only)"
     return Result(NO_MANAGER_AFTER_TEARDOWN, ok, detail), not keep
 
 

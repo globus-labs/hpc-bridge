@@ -1,6 +1,6 @@
-"""Mid-run hooks (a scenario's MIDRUN_HOOKS): act on the world, or on the agent's session, at a chosen point of a run.
+"""Mid-run hooks (a scenario's `midrun_hooks`): act on the world, or on the agent's session, at a chosen point of a run.
 
-The harness has no other channel into a run between SETUP and POSTCHECKS, so a dead endpoint under a polled task, a
+The harness has no other channel into a run between `setup` and `postchecks`, so a dead endpoint under a polled task, a
 stop that must come back `draining`, a reaped block or an Esc in the middle of a tool call could never be provoked on
 purpose (review 2026-09-05, N6–N8; itinerary 2026-10-13, §2.1).
 
@@ -472,12 +472,12 @@ def seeded_chain(phases: Any) -> bool:
 
 def operator_refusal(operator: str, *, persona: str | None, phases: Any, hooks: Iterable[dict] | None) -> str | None:
     """Why `operator` cannot drive a scenario (a SKIPPED cell, not a vacuous grade) — None when it can. `phases`: the
-    scenario's PHASES (or a bool, as before: a plain chain)."""
+    scenario's `phases` (or a bool, as before: a plain chain)."""
     hooks = list(hooks or [])
     if operator in NO_USER_OPERATORS and persona:
         return "an interactive persona"
     if operator not in CHAIN_OPERATORS and phases and not (operator in NO_USER_OPERATORS and seeded_chain(phases)):
-        return "cross-restart chains (PHASES)"
+        return "cross-restart chains (phases)"
     missing = unsupported_hook_needs(operator, hooks)
     if missing:
         return f"mid-run hooks that need {', '.join(sorted(missing))}"
@@ -508,7 +508,7 @@ HookRunner = Callable[[dict], Awaitable[dict | None]]   # postchecks.py's `run_h
 
 
 class HookWatcher:
-    """Decides when MIDRUN_HOOKS are due, from the calls of a run. Pure: the caller acts on what it returns.
+    """Decides when `midrun_hooks` are due, from the calls of a run. Pure: the caller acts on what it returns.
 
     Two feeds. `observe(msg)` reads the Claude SDK's message stream: a ToolUseBlock is a call STARTING, a
     ToolResultBlock its END. `observe_call(name, input, result)` takes a call that has already ENDED — a journal row

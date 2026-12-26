@@ -4,7 +4,7 @@ server while rows run, campaign_abort_with_backlog aborts with rows still queued
 
 It runs where an agent CLI would (the jail, under run.py) and starts the hpc-bridge MCP server exactly as the CLI
 operators do: this checkout through `uv run`, behind the stderr wrapper (cli_runner._server_cmd → server-stderr.log), with
-the env Codex and Hermes pass it (cli_runner._server_env_names: the fixed passthrough plus the scenario's EXTRA_ENV) and
+the env Codex and Hermes pass it (cli_runner._server_env_names: the fixed passthrough plus the scenario's `extra_env`) and
 HPC_BRIDGE_JOURNAL. It speaks to it with the `mcp` stdio client, as agentic/install_check/mcp_probe.py does. The steps
 (each tool call, its arguments, what came back, when it started and returned) are the script's own record, as a CLI's
 event stream is its own, so the graded trace is built the way theirs is (cli_runner.build_trace): the steps fix the
@@ -25,7 +25,7 @@ dependencies may be missing there):
 
 `ops.call` never raises for a tool's failure: an error result, a refused call or a closed channel comes back as
 {"is_error": True, "text": …} for the script to judge. run.py refuses a scenario without a SCRIPT (SETUP FAILED), and
-this operator takes no persona; PHASES only when every phase is scripted; and MIDRUN_HOOKS that run a `cmd` after a tool
+this operator takes no persona; `phases` only when every phase is scripted; and `midrun_hooks` that run a `cmd` after a tool
 result (polling ones too), fed from the journal as for the CLI operators (midrun_hooks.follow_journal).
 
 Batch phase 1 adds two server-lifecycle steps (design §10's harness work):
@@ -41,7 +41,7 @@ Swarms (phase 4 of the swarm design, the fake-cluster cells) add what a multi-ag
   hpc_bridge.agents), never as an argument. The step keeps it under `_meta`, and the graded call gets it back
   (cli_runner.build_trace: the server's journal records arguments only).
 - `await ops.user_confirm(swarm_id)` is the USER's out-of-band yes (`hpc-bridge confirm <swarm_id>`, a fresh Globus
-  sign-in): a run whose scenario declares SIGN_IN = "stand-in" runs it as a process of its own on the same state
+  sign-in): a run whose scenario declares sign_in="stand-in" runs it as a process of its own on the same state
   directory (signin_standin.py: the product's own confirm, with the Globus sign-in stood in). {ok, reason, text}.
 - `await ops.tools()`: the names of the tools this server registered (MCP list_tools), for a script to say.
 """
@@ -296,10 +296,10 @@ class ScriptOps(spec.ScriptOps):
 
     async def world(self, cmd: str, *, host: str | None = None, timeout: int = 60) -> tuple[int, str]:
         """One command over the harness' WORLD channel (setup.py `ssh_run`: ssh as the pool user, on the harness' own
-        port; `host` = one login node of a pool) — how a script changes the world mid-run, as a SETUP or a mid-run hook
+        port; `host` = one login node of a pool) — how a script changes the world mid-run, as a `setup` or a mid-run hook
         would. Not a tool call: nothing of it is in the trace. (rc, stdout+stderr); 255 without a channel."""
         if self._world is None:
-            return 255, "no world channel (on a real facility only a scenario whose TARGETS name `facility` has one)"
+            return 255, "no world channel (on a real facility only a scenario whose targets name `facility` has one)"
         print(f"  ⚙ world{f' [{host}]' if host else ''}: {cmd[:100]}", flush=True)
         return await asyncio.to_thread(self._world, cmd, timeout=timeout, host=host)
 
@@ -397,7 +397,7 @@ class ScriptOps(spec.ScriptOps):
         confirm, its Globus sign-in stood in: signin_standin.py). Not a tool call: nothing of it is in the trace (the
         script says it is done: swarm_checks.user_confirms). {ok, reason, text}."""
         if self._confirm is None:
-            self.abort("this run has no out-of-band user: its scenario declares no SIGN_IN = \"stand-in\"")
+            self.abort("this run has no out-of-band user: its scenario declares no sign_in=\"stand-in\"")
         cmd, env = self._confirm
         print(f"  ⚙ the user confirms {swarm_id} out of band (sign-in stand-in)", flush=True)
         proc = await asyncio.create_subprocess_exec(*cmd, swarm_id, env=env, stdout=asyncio.subprocess.PIPE,
@@ -535,7 +535,7 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
                                        **(secret_env or {})})
     ops = ScriptOps(None, facility=facility, ssh_host=ssh_host, world=world, opener=opener, journal=journal,
                     confirm=confirm)
-    # MIDRUN_HOOKS (`cmd` after a tool result, polling ones too): fed from the server's journal while the script runs,
+    # `midrun_hooks` (`cmd` after a tool result, polling ones too): fed from the server's journal while the script runs,
     # as cli_runner does for the CLI operators
     watcher = HookWatcher(midrun_hooks)
     fired: list[dict] = []

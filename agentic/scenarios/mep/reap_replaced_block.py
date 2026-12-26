@@ -220,7 +220,7 @@ def reconfirmed_then_ran(t: Trace) -> Result:
 def replacement_found_by(t: Trace) -> Result:
     """REPORT-ONLY: how the first command after the cancel was kept off the replacement — `guard` (refused there: the
     wrong-block guard fired), `lost` (it failed with the dying block's worker), or `check` (held for a check first).
-    Not in EXPECT_OK: which one happens is timing the script does not control."""
+    Not in `expect_ok`: which one happens is timing the script does not control."""
     name = "replacement_found_by"
     at = _cancelled(t)
     end = next((r for c in t.calls[at:] if _on_compute(c) and (r := _res(c)).get("phase") != "running"),

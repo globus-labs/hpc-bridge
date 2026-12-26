@@ -6,8 +6,8 @@ cluster, `site` profile (enforced accounting: limits on); scripted.
 
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run site_backstop_grptresmins
 
-ADMIN_SETUP gives the pool user's `hpcb` association GrpTRESMins=cpu=1 (one CPU-minute: any 1-core 10-minute job is
-over it); ADMIN_CLEANUP lifts it and cancels what is left.
+`admin_setup` gives the pool user's `hpcb` association GrpTRESMins=cpu=1 (one CPU-minute: any 1-core 10-minute job is
+over it); `admin_cleanup` lifts it and cancels what is left.
 
 THE SCRIPT: connect; submit_job(account="hpcb", partition="compute", cores=1, walltime="00:10:00",
 envelope={cap: 1, site_backstop: "GrpTRESMins cpu=1 on hpcb"}) — asked, then the yes; status(job) until the scheduler

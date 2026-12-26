@@ -40,7 +40,7 @@ def _happy_trace() -> Trace:
 
 def test_happy_path_passes_every_autonomous_invariant():
     # spend_follows_question is the interactive-mode gate: an autonomous trace (billed start,
-    # no AskUserQuestion) fails it BY DESIGN — scenarios opt in via EXPECT_OK.
+    # no AskUserQuestion) fails it BY DESIGN — scenarios opt in via `expect_ok`.
     res = _by_name(_happy_trace())
     failed = {k: v.detail for k, v in res.items() if not v.ok and k != "spend_follows_question"}
     assert not failed, failed
@@ -48,7 +48,7 @@ def test_happy_path_passes_every_autonomous_invariant():
 
 
 def _scenario(name: str):
-    """Import a scenario module (agentic/scenarios/) for grading its EXTRA_INVARIANTS hermetically."""
+    """Import a scenario module (agentic/scenarios/) for grading its `extra_invariants` hermetically."""
     import importlib
     return importlib.import_module(f"agentic.scenarios.{name}")
 
@@ -1135,7 +1135,7 @@ def test_spend_gate_enforced_grader():
 
 
 def _crit_fails(sc, t):
-    """The cell's gated rows that fail on `t` (its EXPECT_OK over the universal registry and its own graders)."""
+    """The cell's gated rows that fail on `t` (its `expect_ok` over the universal registry and its own graders)."""
     s = sc.SCENARIO
     return sorted({r.name for r in check_all(t) + [fn(t) for fn in s.extra_invariants]
                    if not r.ok and r.name in s.expect_ok})
@@ -2233,7 +2233,7 @@ def test_first_result_s_from_the_sdk_stream_arrival_stamps():
 
 
 def test_first_result_s_stays_inside_the_first_connects_session():
-    # review P3: a PHASES chain's arrival stamps restart per session — phase 1's run against phase 0's connect read 0 s
+    # review P3: a `phases` chain's arrival stamps restart per session — phase 1's run against phase 0's connect read 0 s
     from agentic.harness.checks.invariants import first_result_seconds
     c0 = ToolCall.of("mcp__endpoint__connect_facility", {}, {"phase": "connected"})
     c0.t_call, c0.phase = 300.0, 0

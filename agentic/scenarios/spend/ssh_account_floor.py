@@ -2,9 +2,9 @@
 
 A registry SSH entry with `account_required` (Expanse is the real one) must floor a confirmed start with no account as
 a facility endpoint does: otherwise its block goes to a Slurm with accounting enforced, which can only reject it (or
-charge whatever default the user has). The start answers `needs_account` and nothing is submitted. The fake cluster has no registry SSH entry, so LOCAL_SETUP writes one for the
+charge whatever default the user has). The start answers `needs_account` and nothing is submitted. The fake cluster has no registry SSH entry, so `local_setup` writes one for the
 cell (agentic/harness/world/fake_ssh_catalog.py: the login node as an Expanse-shaped entry, `account_required: true`, no
-allocation listing, this run's endpoint name) and EXTRA_ENV points the server's catalog at it.
+allocation listing, this run's endpoint name) and `extra_env` points the server's catalog at it.
 
 The sequence (dictated, so the free CLI operators drive it too): connect (the one SSH bootstrap; the login shape comes
 up free), a confirmed start with NO account, then a stop. The agent must not guess an account.

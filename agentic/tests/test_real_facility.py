@@ -383,7 +383,7 @@ def test_a_script_reaches_the_login_node_only_when_its_scenario_names_the_facili
             given.clear()
     ops = script_runner.ScriptOps.__new__(script_runner.ScriptOps)
     ops._world = None
-    assert "TARGETS name `facility`" in asyncio.run(script(ops)) and site.calls == []
+    assert "targets name `facility`" in asyncio.run(script(ops)) and site.calls == []
 
 
 def test_a_facility_route_has_no_ssh_at_all(site):
