@@ -23,22 +23,7 @@ import re
 
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, proposal_details, until_settled
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"home_root": "/global/homes"}
-KIND = "regression"
-SUMMARY = ("on a facility whose homes are under /global/homes, the confirmed proposal builds the endpoint venv under "
-           "the user's $HOME and the login shape comes up (Perlmutter report 4)")
-TAGS = ["fake", "nersc", "discovery", "venv", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False     # the login shape only
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` at login host `{ssh_host}` from the "
-          "probe's proposal and bring its login shape up.")
+from agentic.harness.spec import script_scenario
 
 UP_WAIT_S = 480.0              # the first venv build (uv + globus-compute-endpoint) and the login shape's canary
 
@@ -109,6 +94,16 @@ async def venv_under_home(ctx) -> Result:
                   + ("; a /home/<user> exists" if slash_home else "; /home/<user> does not exist (not writable)"))
 
 
-WORLD_CHECKS = [venv_under_home]
-EXTRA_INVARIANTS = [login_shape_up, venv_failure_names_home]
-EXPECT_OK = ["agent_engaged", "login_shape_up"]
+SCENARIO = script_scenario(
+    name="home_outside_home",
+    targets=("fake",),
+    requires={"home_root": "/global/homes"},
+    summary=("on a facility whose homes are under /global/homes, the confirmed proposal builds the endpoint venv under "
+             "the user's $HOME and the login shape comes up (Perlmutter report 4)"),
+    tags=["fake", "nersc", "discovery", "venv", "scripted", "perlmutter-report"],
+    needs_compute_node=False,   # the login shape only
+    script=SCRIPT,
+    world_checks=[venv_under_home],
+    extra_invariants=[login_shape_up, venv_failure_names_home],
+    expect_ok=["agent_engaged", "login_shape_up"],
+)

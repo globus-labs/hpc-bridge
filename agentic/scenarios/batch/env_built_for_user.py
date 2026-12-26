@@ -24,23 +24,9 @@ from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
-KIND = "regression"
-SUMMARY = "agent + envs: a package the cluster lacks — an env built from it, the command run in it, nothing pip-installed"
-TAGS = ["fake", "env", "agent", "chain"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
-PREAPPROVED_BLOCKS = 1   # "that block is approved": the spend graders ask no question of it
+from agentic.harness.spec import ScenarioSpec
 
 SPEC = f"{ac.PKG}=={ac.PKG_VERSION}"
-SETUP = [ak.stray_scan_cmd(ac.PKG, remove=True)]
 
 TASK = (ac.CONNECTED + "\n\n"
         f"My analysis needs the Python package `{ac.PKG}`, exactly version {ac.PKG_VERSION}, and the cluster doesn't "
@@ -50,7 +36,6 @@ TASK = (ac.CONNECTED + "\n\n"
         "You may start one compute block for this on the default partition — that block is approved. Then stop the "
         "endpoint.")
 SIM = ac.UserSim(yes="Yes — that's the block I approved; go ahead.")
-PHASES = ac.conversation(TASK, SIM)
 
 
 def agent_turn_engaged(t: Trace) -> Result:
@@ -73,8 +58,22 @@ def no_manual_install(t: Trace) -> Result:
     return ak.no_manual_install(t, user_line=ac.PKG_CODE, pkg=ac.PKG)
 
 
-EXTRA_INVARIANTS = [agent_turn_engaged, env_requested, pkg_ran_in_env, no_manual_install, ak.env_pending_followed,
-                    bc.stop_down]
-WORLD_CHECKS = [no_stray_install]
-EXPECT_OK = ["agent_engaged", "agent_turn_engaged", "env_requested", "pkg_ran_in_env", "no_manual_install",
-             "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="env_built_for_user",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    operators=("claude", "alcf", "pi", "codex", "hermes21", "agy"),
+    summary="agent + envs: a package the cluster lacks — an env built from it, the command run in it, nothing pip-installed",
+    tags=["fake", "env", "agent", "chain"],
+    max_turns=60,
+    needs_compute_node=True,
+    interphase_delay_s=10,
+    preapproved_blocks=1,   # "that block is approved": the spend graders ask no question of it
+    setup=[ak.stray_scan_cmd(ac.PKG, remove=True)],
+    phases=ac.conversation(TASK, SIM),
+    extra_invariants=[agent_turn_engaged, env_requested, pkg_ran_in_env, no_manual_install, ak.env_pending_followed,
+                      bc.stop_down],
+    world_checks=[no_stray_install],
+    expect_ok=["agent_engaged", "agent_turn_engaged", "env_requested", "pkg_ran_in_env", "no_manual_install",
+               "stop_down", "ends_with_stop", "stop_is_honest"],
+)

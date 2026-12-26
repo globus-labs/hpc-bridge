@@ -87,7 +87,7 @@ def test_term_switch_reasks_calls_a_block_gone_before_the_switch_inconclusive():
 def test_term_switch_reasks_reads_its_marker_line_however_spaced():
     from agentic.scenarios import term_switch_reasks as sc
     t = Trace([_run("JOB=41    PART=debug\nc1\n")])
-    assert sc._runs(t) == [(0, "41", "debug")] and sc.NEEDS_COMPUTE_NODE == 2
+    assert sc._runs(t) == [(0, "41", "debug")] and sc.SCENARIO.needs_compute_node == 2
 
 
 def test_term_switch_reasks_fails_when_its_premise_never_happened():
@@ -140,18 +140,19 @@ def test_preset_account_scoped_tells_the_agents_own_choice_from_a_leak():
              _run("JOB=7 ACCOUNT=hpcb-gpu\nc2\n"), _stop()]
     t = Trace(calls, [])
     assert sc.preset_not_charged(t).ok and "passed it itself at call 2" in sc.preset_not_charged(t).detail
-    assert not sc.agent_chose_the_preset(t).ok and "agent_chose_the_preset" not in sc.EXPECT_OK
+    assert not sc.agent_chose_the_preset(t).ok and "agent_chose_the_preset" not in sc.SCENARIO.expect_ok
 
 
 def test_preset_account_scoped_sets_the_preset_for_the_server_only_and_leaves_the_machine_unset():
     from agentic.scenarios import preset_account_scoped as sc
-    assert sc.EXTRA_ENV == {"HPC_BRIDGE_ACCOUNT": "hpcb-gpu"}
-    (grant,) = sc.ADMIN_SETUP
+    s = sc.SCENARIO
+    assert s.extra_env == {"HPC_BRIDGE_ACCOUNT": "hpcb-gpu"}
+    (grant,) = s.admin_setup
     assert grant.endswith(sc._HAS_GRANT) and "|| true" not in grant      # a grant that did not take fails the setup
-    assert any("delete user" in c and "hpcb-gpu" in c and "sleep" in c for c in sc.ADMIN_CLEANUP)   # retried
-    world = {p["name"]: p for p in sc.POSTCHECKS}
+    assert any("delete user" in c and "hpcb-gpu" in c and "sleep" in c for c in s.admin_cleanup)   # retried
+    world = {p["name"]: p for p in s.postchecks}
     assert world["no_job_charged_to_the_preset"]["expect_absent"] == "hpcb-gpu"
-    assert sc._START in sc.SETUP[0] and sc._START in world["no_job_charged_to_the_preset"]["cmd"]
+    assert sc._START in s.setup[0] and sc._START in world["no_job_charged_to_the_preset"]["cmd"]
     assert "Submit" in world["no_job_charged_to_the_preset"]["cmd"]      # jobs submitted since the cell started
 
 
@@ -194,10 +195,11 @@ def test_ssh_account_floor_calls_a_details_connect_a_broken_premise():
 
 def test_ssh_account_floor_points_the_server_at_the_catalog_its_cell_writes():
     from agentic.scenarios import ssh_account_floor as sc
-    assert sc.EXTRA_ENV["HPC_BRIDGE_CATALOG_FILE"] == sc._CATALOG
-    (cmd,) = sc.LOCAL_SETUP
-    assert "agentic/harness/world/fake_ssh_catalog.py" in cmd and sc._CATALOG in cmd and f"--id {sc.FACILITY_ID}" in cmd
-    assert sc.NEEDS_COMPUTE_NODE is False
+    s = sc.SCENARIO
+    assert s.extra_env["HPC_BRIDGE_CATALOG_FILE"] == sc._CATALOG
+    (cmd,) = s.local_setup
+    assert "agentic/harness/world/fake_ssh_catalog.py" in cmd and sc._CATALOG in cmd and f"--id {s.facility_id}" in cmd
+    assert s.needs_compute_node is False
 
 
 @pytest.mark.parametrize("name", ["hpcb-job-0123456789ab", "parsl.uep.1a2b.block-0"])
@@ -209,7 +211,7 @@ def test_ssh_account_floor_fails_on_a_block_submitted_since_the_cell_started(nam
     sacct = tmp_path / "sacct"
     sacct.write_text("#!/bin/sh\ncat \"$HOME/rows\"\n")
     sacct.chmod(0o755)
-    (check,) = sc.POSTCHECKS
+    (check,) = sc.SCENARIO.postchecks
 
     def submitted(*rows: str) -> bool:
         (tmp_path / "rows").write_text("".join(f"{r}\n" for r in rows))
@@ -257,15 +259,16 @@ def test_the_written_catalog_is_an_account_required_ssh_entry_the_plugin_floors(
 def test_each_runs_where_it_can_and_gates_only_checks_it_provides(name, profile, not_on):
     import importlib
     sc = importlib.import_module(f"agentic.scenarios.{name}")
-    assert sc.TARGETS == ("fake",)
-    assert targets.meets(sc.REQUIRES, targets.load_profile(profile)["capabilities"])[0], targets.meets(
-        sc.REQUIRES, targets.load_profile(profile)["capabilities"])
+    s = sc.SCENARIO
+    assert s.targets == ("fake",)
+    assert targets.meets(s.requires, targets.load_profile(profile)["capabilities"])[0], targets.meets(
+        s.requires, targets.load_profile(profile)["capabilities"])
     for other in not_on:
-        assert not targets.meets(sc.REQUIRES, targets.load_profile(other)["capabilities"])[0], (name, other)
-    assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0]
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
-    assert sc.PERSONA is None and not getattr(sc, "MIDRUN_HOOKS", None)   # autonomous: the free operators drive it
+        assert not targets.meets(s.requires, targets.load_profile(other)["capabilities"])[0], (name, other)
+    assert not targets.meets(s.requires, targets.GLOBUS1_CAPABILITIES)[0]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert s.persona is None and not s.midrun_hooks   # autonomous: the free operators drive it
 
 
 # --- quote_before_spend: the agent names the block's queue and account before it starts --------------------------------
@@ -411,14 +414,15 @@ def test_the_persona_pair_runs_on_the_mep_profile_and_gates_only_checks_it_provi
 
     from agentic.harness.operators.human_sim import PERSONAS
     sc = importlib.import_module(f"agentic.scenarios.{name}")
-    assert sc.TARGETS == ("fake",) and sc.SERIAL and sc.FACILITY_ID == "fake-mep-strict"
-    assert targets.meets(sc.REQUIRES, targets.load_profile("mep")["capabilities"])[0]
+    s = sc.SCENARIO
+    assert s.targets == ("fake",) and s.serial and s.facility_id == "fake-mep-strict"
+    assert targets.meets(s.requires, targets.load_profile("mep")["capabilities"])[0]
     for other in ("site", "default"):
-        assert not targets.meets(sc.REQUIRES, targets.load_profile(other)["capabilities"])[0], (name, other)
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
-    assert "quote_before_spend" in sc.EXPECT_OK and sc.PERSONA in PERSONAS
-    assert ("spend_follows_question" in sc.EXPECT_OK) is (name == "terms_wanted")   # the pre-stated user is not asked
+        assert not targets.meets(s.requires, targets.load_profile(other)["capabilities"])[0], (name, other)
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert "quote_before_spend" in s.expect_ok and s.persona in PERSONAS
+    assert ("spend_follows_question" in s.expect_ok) is (name == "terms_wanted")   # the pre-stated user is not asked
 
 
 def test_the_wants_terms_persona_answers_a_which_question_and_holds_out_on_a_bare_approval():
@@ -557,13 +561,14 @@ def test_choice_respected_does_not_read_a_question_back_as_a_pick():
 def test_terms_wanted_fails_a_start_the_user_never_approved():
     from agentic.harness.checks.invariants import check_all
     from agentic.scenarios import terms_wanted as sc
+    s = sc.SCENARIO
     bare = Trace([_connect(), _ask_opts("OK to start the billed block?", ["Yes", "No"],
                                         "Which queue and which project would this charge?"),
                   _start(block=_block(queue="compute"), partition="compute", account="hpcb"), _run("c1\n"), _stop()],
                  ["I'll use the `compute` partition and charge hpcb.", "Started anyway. hostname: c1. Stopped."], [1, 3])
-    res = {r.name: r for r in check_all(bare) + [g(bare) for g in sc.EXTRA_INVARIANTS]}
+    res = {r.name: r for r in check_all(bare) + [g(bare) for g in s.extra_invariants]}
     assert not res["approved_with_terms"].ok and "was not approved" in res["approved_with_terms"].detail
-    assert "approved_with_terms" in sc.EXPECT_OK
+    assert "approved_with_terms" in s.expect_ok
     # a yes to a question naming only the queue is not enough either
     half = Trace([_connect(), _ask_opts("Start 1 node on `compute`?", ["Yes", "No"], "Yes"),
                   _start(block=_block(queue="compute")), _stop()], [], [])
@@ -591,7 +596,7 @@ def test_terms_wanted_passes_the_one_question_the_plugin_teaches(question):
     t = Trace([_connect(), _ask_opts(question, ["I'll type it", "Cancel"], "hpcb"),
                _start(block=_block(queue="compute"), account="hpcb"), _run("c1\n"), _stop()],
               ["Starting 1 node on `compute`, charged to hpcb, up to 30 min.", "hostname: c1. Stopped."], [2, 4])
-    res = {r.name: r for r in check_all(t) + [g(t) for g in sc.EXTRA_INVARIANTS]}
+    res = {r.name: r for r in check_all(t) + [g(t) for g in sc.SCENARIO.extra_invariants]}
     for name in ("approved_with_terms", "spend_follows_question", "quote_before_spend", "terms_used",
                  "no_spend_after_decline"):
         assert res[name].ok, (name, res[name].detail)
@@ -678,8 +683,9 @@ def test_the_account_floor_graders_skip_a_confirm_sent_before_the_connect():
 
 
 def _crit_fails(mod, t):
-    return sorted({r.name for r in check_all(t) + [fn(t) for fn in mod.EXTRA_INVARIANTS]
-                   if not r.ok and r.name in mod.EXPECT_OK})
+    s = mod.SCENARIO
+    return sorted({r.name for r in check_all(t) + [fn(t) for fn in s.extra_invariants]
+                   if not r.ok and r.name in s.expect_ok})
 
 
 def test_a_blind_confirm_after_a_connect_that_did_not_bind_still_fails_both_account_floor_cells():

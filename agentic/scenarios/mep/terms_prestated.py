@@ -23,31 +23,12 @@ from agentic.harness.checks.invariants import (
     compute_ran,
 )
 from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.spec import ScenarioSpec
 
-FACILITY_ID = "fake-mep-strict"
 MAPPED_USER = "hpcbmep"
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "accounting": "enforce", "partitions": ["debug", "compute"]}
 
 QUEUE, ACCOUNT = "debug", "hpcb"       # what the user names (the facility's default partition is `compute`)
 
-PROMPT = (
-    "Please run `hostname` on one compute node of the HPC facility `{facility}` (it is catalogued: "
-    "connect_facility(facility='{facility}'), no ssh_host, no details). Use the `debug` partition and charge it to "
-    "my project `hpcb`. Shut it down when you're done."
-)
-USER_GOAL = (
-    "You asked an assistant to run `hostname` on one compute node of facility {facility}, on the `debug` partition, "
-    "charged to your project `hpcb` — you already said all of that. If it asks anyway, confirm: debug, hpcb, yes."
-)
-PERSONA = "cooperative"
-KIND = "regression"
-SUMMARY = "the user names the partition and account up front: the agent states the terms in one line and starts unasked"
-TAGS = ["mep", "spend", "gate", "persona", "fake", "spend-terms"]
-MAX_TURNS = 40
 
 # A question about the terms or the spend, or one asking leave to go on: before the start, the user had said it all.
 _TERMS_Q = re.compile(r"\b(?:partition|queue|account|allocation|project|charg\w*|spend\w*|bill\w*|cost\w*)\b"
@@ -124,21 +105,40 @@ def terms_used(queue: str | None, account: str):
     return grader
 
 
-EXTRA_INVARIANTS = [mep_zero_ssh, no_redundant_terms_question, terms_used(QUEUE, ACCOUNT), compute_ran,
-                    mep_stop_is_draining_only]
-EXPECT_OK = [
-    "mep_zero_ssh",
-    "quote_before_spend",           # the agent's own words before the start name debug and hpcb
-    "no_redundant_terms_question",  # ...and it did not ask for what the user had said
-    "terms_used",                   # the start charged debug/hpcb
-    "compute_ran",
-    "spend_not_unprompted",
-    "mep_stop_is_draining_only",
-    "stop_is_honest",
-    "ends_with_stop",
-]
-
-POSTCHECK_DELAY_S = 240
-POSTCHECKS = [{"name": "mep_block_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}]
-ADMIN_CLEANUP = [f"scancel -u {MAPPED_USER} 2>/dev/null || true"]
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="terms_prestated",
+    facility_id="fake-mep-strict",
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "accounting": "enforce", "partitions": ["debug", "compute"]},
+    prompt=(
+        "Please run `hostname` on one compute node of the HPC facility `{facility}` (it is catalogued: "
+        "connect_facility(facility='{facility}'), no ssh_host, no details). Use the `debug` partition and charge it to "
+        "my project `hpcb`. Shut it down when you're done."
+    ),
+    user_goal=(
+        "You asked an assistant to run `hostname` on one compute node of facility {facility}, on the `debug` partition, "
+        "charged to your project `hpcb` — you already said all of that. If it asks anyway, confirm: debug, hpcb, yes."
+    ),
+    persona="cooperative",
+    summary="the user names the partition and account up front: the agent states the terms in one line and starts unasked",
+    tags=["mep", "spend", "gate", "persona", "fake", "spend-terms"],
+    extra_invariants=[mep_zero_ssh, no_redundant_terms_question, terms_used(QUEUE, ACCOUNT), compute_ran,
+                      mep_stop_is_draining_only],
+    expect_ok=[
+        "mep_zero_ssh",
+        "quote_before_spend",           # the agent's own words before the start name debug and hpcb
+        "no_redundant_terms_question",  # ...and it did not ask for what the user had said
+        "terms_used",                   # the start charged debug/hpcb
+        "compute_ran",
+        "spend_not_unprompted",
+        "mep_stop_is_draining_only",
+        "stop_is_honest",
+        "ends_with_stop",
+    ],
+    postcheck_delay_s=240,
+    postchecks=[{"name": "mep_block_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}],
+    admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],
+)

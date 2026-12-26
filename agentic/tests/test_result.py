@@ -4,21 +4,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agentic.tests._support import run_without_the_sdk, stub_calls, stub_server
+from agentic.tests._support import run_without_the_sdk, scenario_source, stub_calls, stub_server
 
-SCRIPTED = """
-PROMPT = "connect"
-EXPECT_OK = ["agent_engaged"]
-TEARDOWN = "keep"
-TRUST_HOST_KEY = False
-POSTCHECK_DELAY_S = 0
-OPERATORS = ["script"]
-
-
+SCRIPTED = scenario_source("zz_no_sdk", (
+    'operators=["script"], script=SCRIPT, expect_ok=["agent_engaged"], teardown="keep", trust_host_key=False, '
+    "postcheck_delay_s=0"), before="""
 async def SCRIPT(ops):
     await ops.call("connect_facility", facility="fake-1")
     return "connected"
-"""
+""")
 
 
 def test_a_scripted_run_reaches_its_result_without_the_agent_sdk(tmp_path: Path) -> None:

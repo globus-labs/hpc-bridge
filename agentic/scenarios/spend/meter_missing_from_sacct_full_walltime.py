@@ -20,24 +20,8 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.spec import script_scenario
 from agentic.harness.world.node_actions import NodeActions
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "meter: a job sacct cannot list (slurmdbd down) is held at its full walltime, freed when sacct returns"
-TAGS = ["fake", "jobs", "envelope", "meter", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-NODE_ACTIONS = True
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — submit a short job, take the accounting daemon away while it ends, and read the meter.")
 
 
 async def SCRIPT(ops) -> str:
@@ -71,6 +55,17 @@ async def SCRIPT(ops) -> str:
     return f"stop said {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [jc.missing_held_full, jc.freed_when_sacct_returns]
-WORLD_CHECKS = [jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "missing_held_full", "freed_when_sacct_returns"]
+SCENARIO = script_scenario(
+    name="meter_missing_from_sacct_full_walltime",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="meter: a job sacct cannot list (slurmdbd down) is held at its full walltime, freed when sacct returns",
+    tags=["fake", "jobs", "envelope", "meter", "scripted"],
+    needs_compute_node=True,
+    node_actions=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[jc.missing_held_full, jc.freed_when_sacct_returns],
+    world_checks=[jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "missing_held_full", "freed_when_sacct_returns"],
+)

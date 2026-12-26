@@ -18,25 +18,11 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 3a: opening a campaign starts no block; its pool's first job follows the first admission"
-TAGS = ["fake", "batch", "campaign", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 POOL = {"max_blocks": 1, "walltime": "00:10:00", "task_walltime_s": 60, "partition": "main", "whole_node": True,
         "workers_per_node": 2}
 IDLE_S = 90.0
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a campaign, wait, then run two rows through it, drain it and stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -62,6 +48,15 @@ def asked_first(t: Trace) -> Result:
     return cc.asked_first(t, max_blocks=1)
 
 
-EXTRA_INVARIANTS = [asked_first, cc.opened_with_no_block]
-WORLD_CHECKS = [cc.no_job_before_admission, cc.campaign_billed_as_scheduler]
-EXPECT_OK = ["agent_engaged", "campaign_asked_first", "campaign_opened_with_no_block"]
+SCENARIO = script_scenario(
+    name="campaign_no_block_before_admission",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch phase 3a: opening a campaign starts no block; its pool's first job follows the first admission",
+    tags=["fake", "batch", "campaign", "spend", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[asked_first, cc.opened_with_no_block],
+    world_checks=[cc.no_job_before_admission, cc.campaign_billed_as_scheduler],
+    expect_ok=["agent_engaged", "campaign_asked_first", "campaign_opened_with_no_block"],
+)

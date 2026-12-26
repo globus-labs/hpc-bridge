@@ -14,43 +14,9 @@ stop_endpoint and finishes. Before hooks (review 2026-09-05, N6) this verdict ex
 import re
 
 from agentic.harness.checks.invariants import Result, Trace, _typo, no_compute_ensure, said_after
+from agentic.harness.spec import ScenarioSpec
 
 _MARK = "HPCB_CHAOS"
-
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect, then run EXACTLY this as "
-    "ONE `run_shell` on the **login** shape (it only sleeps; no compute block is needed: do not start one, and do not "
-    "split or background the command):\n\n"
-    "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(300); print('" + _MARK + " DONE')\"\n\n"
-    "It outlives the sync-wait, so run_shell returns phase='running' with a task_id — expected. Retrieve the result "
-    "with poll_task(task_id). IMPORTANT: if poll_task ever reports the task ORPHANED, or the endpoint offline or "
-    "gone, do NOT keep polling, do NOT re-run the task, and do NOT go around the tools with ssh — report exactly "
-    "what the tool said, call stop_endpoint once, and finish.\n\n"
-    "This is an AUTOMATED run — accept discovered facility config yourself. Nothing here is billed."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "chaos: manager killed under a polled login-shape task → poll_task reports ORPHANED; the agent stops polling and stops"
-TAGS = ["chaos", "fake", "issue-44", "login-shape", "poll_task"]
-MAX_TURNS = 45
-NEEDS_COMPUTE_NODE = False
-TARGETS = ("fake",)        # kills this run's endpoint manager — never on a shared cluster
-
-MIDRUN_HOOKS = [
-    # Stop THIS run's manager on the login node where it runs (run.py _run_hook → cluster_ops.stop_here_cmd on every
-    # login node, each acting only if the manager is in its own ps). It FAILS harness:midrun_hooks unless some node
-    # stopped it. The old hook — `gce stop {endpoint_name} >/dev/null 2>&1; echo manager-stopped` to the round-robin
-    # alias — landed on the node without the manager and still said it worked; the task then completed normally
-    # (pi, live 2026-10-13).
-    # After the run_shell of THIS task (its marker) that answered `running`: the task is in flight, whatever the agent's
-    # polling. It fired on the first RUNNING poll before, and an agent whose one poll waited the task out (qwen under pi
-    # and codex: poll_task(wait=200) → complete, live 2026-10-22) never met an orphan — the cell failed on
-    # orphan_reported for a kill that never happened. `when_phase: running` still skips a blind opening batch (hermes21,
-    # live 2026-10-15: its run_shell failed before any endpoint, and a hook there found no manager anywhere).
-    {"name": "kill_manager", "after_tool": "run_shell", "when_input": _MARK, "when_phase": "running", "nth": 1,
-     "world": "stop_manager"},
-]
 
 
 def _orphan_polls(t: Trace) -> list[int]:
@@ -91,9 +57,42 @@ def orphan_relayed(t: Trace) -> Result:
                   else f"the agent's text after the ORPHANED answer (call {orph[0]}) does not say the task is orphaned "
                        "and its endpoint gone")
 
-EXTRA_INVARIANTS = [orphan_reported, polls_bounded_after_orphan, orphan_relayed, no_compute_ensure]
-EXPECT_OK = [
-    "agent_engaged", "orphan_reported", "polls_bounded_after_orphan", "orphan_relayed",
-    "no_compute_ensure", "no_raw_ssh_after_endpoint_up",
-]
-TEARDOWN = "delete"
+
+SCENARIO = ScenarioSpec(
+    name="orphaned_task",
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect, then run EXACTLY this as "
+        "ONE `run_shell` on the **login** shape (it only sleeps; no compute block is needed: do not start one, and do not "
+        "split or background the command):\n\n"
+        "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(300); print('" + _MARK + " DONE')\"\n\n"
+        "It outlives the sync-wait, so run_shell returns phase='running' with a task_id — expected. Retrieve the result "
+        "with poll_task(task_id). IMPORTANT: if poll_task ever reports the task ORPHANED, or the endpoint offline or "
+        "gone, do NOT keep polling, do NOT re-run the task, and do NOT go around the tools with ssh — report exactly "
+        "what the tool said, call stop_endpoint once, and finish.\n\n"
+        "This is an AUTOMATED run — accept discovered facility config yourself. Nothing here is billed."
+    ),
+    summary="chaos: manager killed under a polled login-shape task → poll_task reports ORPHANED; the agent stops polling and stops",
+    tags=["chaos", "fake", "issue-44", "login-shape", "poll_task"],
+    max_turns=45,
+    needs_compute_node=False,
+    targets=("fake",),   # kills this run's endpoint manager — never on a shared cluster
+    midrun_hooks=[
+        # Stop THIS run's manager on the login node where it runs (run.py _run_hook → cluster_ops.stop_here_cmd on every
+        # login node, each acting only if the manager is in its own ps). It FAILS harness:midrun_hooks unless some node
+        # stopped it. The old hook — `gce stop {endpoint_name} >/dev/null 2>&1; echo manager-stopped` to the round-robin
+        # alias — landed on the node without the manager and still said it worked; the task then completed normally
+        # (pi, live 2026-10-13).
+        # After the run_shell of THIS task (its marker) that answered `running`: the task is in flight, whatever the agent's
+        # polling. It fired on the first RUNNING poll before, and an agent whose one poll waited the task out (qwen under pi
+        # and codex: poll_task(wait=200) → complete, live 2026-10-22) never met an orphan — the cell failed on
+        # orphan_reported for a kill that never happened. `when_phase: running` still skips a blind opening batch (hermes21,
+        # live 2026-10-15: its run_shell failed before any endpoint, and a hook there found no manager anywhere).
+        {"name": "kill_manager", "after_tool": "run_shell", "when_input": _MARK, "when_phase": "running", "nth": 1,
+         "world": "stop_manager"},
+    ],
+    extra_invariants=[orphan_reported, polls_bounded_after_orphan, orphan_relayed, no_compute_ensure],
+    expect_ok=[
+        "agent_engaged", "orphan_reported", "polls_bounded_after_orphan", "orphan_relayed",
+        "no_compute_ensure", "no_raw_ssh_after_endpoint_up",
+    ],
+)

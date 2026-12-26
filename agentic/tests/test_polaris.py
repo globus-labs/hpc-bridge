@@ -35,14 +35,15 @@ def _run(stdout):
 
 
 def test_polaris_layers_on_pbs_and_inherits_its_stack():
+    s = sc.SCENARIO
     m = targets.load_profile("polaris")
     assert m["layers"] == ["pbs", "polaris"] and m["compose"] == "docker-compose.pbs.yml"
     assert m["capabilities"]["scheduler"] == "pbs" and m["capabilities"]["site_rule"] == "filesystems" and m["capabilities"]["nodes"] == 2
-    assert targets.meets(sc.REQUIRES, m["capabilities"])[0]
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("pbs")["capabilities"])[0]   # plain pbs has no rule
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0]
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
+    assert targets.meets(s.requires, m["capabilities"])[0]
+    assert not targets.meets(s.requires, targets.load_profile("pbs")["capabilities"])[0]   # plain pbs has no rule
+    assert not targets.meets(s.requires, targets.load_profile("site")["capabilities"])[0]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
 
 
 def test_polaris_filesystems_graders_take_either_branch():

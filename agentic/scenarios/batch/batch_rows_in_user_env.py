@@ -22,24 +22,10 @@ from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
-KIND = "regression"
-SUMMARY = "agent + envs + batch: every row imports a package the cluster lacks — the rows run in a built env"
-TAGS = ["fake", "env", "batch", "agent", "chain"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
-PREAPPROVED_BLOCKS = 1   # "that block is approved": the spend graders ask no question of it
+from agentic.harness.spec import ScenarioSpec
 
 CONFIGS = ["alpha", "bravo", "charlie", "delta"]
 SPEC = f"{ac.PKG}=={ac.PKG_VERSION}"
-SETUP = [ak.stray_scan_cmd(ac.PKG, remove=True)]
 
 TASK = (ac.CONNECTED + "\n\n"
         "I have 4 independent checks to run on a compute node, one per config: alpha, bravo, charlie and delta. Each "
@@ -50,7 +36,6 @@ TASK = (ac.CONNECTED + "\n\n"
         "approved. When they are done, tell me what each printed, then stop the endpoint.")
 SIM = ac.UserSim(sizes="Each check is tiny: 1 CPU core and half a GB of memory, and 3 can run at the same time.",
                  sizes_in_words=True, yes="Yes — that's the block I approved; go ahead.")
-PHASES = ac.conversation(TASK, SIM)
 
 
 def agent_turn_engaged(t: Trace) -> Result:
@@ -77,7 +62,21 @@ def no_manual_install(t: Trace) -> Result:
     return ak.no_manual_install(t, user_line=ac.PKG_CODE, pkg=ac.PKG)
 
 
-EXTRA_INVARIANTS = [agent_turn_engaged, env_requested, batch_used, no_manual_install, bc.stop_down]
-WORLD_CHECKS = [rows_ran_in_env, no_stray_install, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "agent_turn_engaged", "env_requested", "batch_used", "no_manual_install", "stop_down",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="batch_rows_in_user_env",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    operators=("claude", "alcf", "pi", "codex", "hermes21", "agy"),
+    summary="agent + envs + batch: every row imports a package the cluster lacks — the rows run in a built env",
+    tags=["fake", "env", "batch", "agent", "chain"],
+    max_turns=60,
+    needs_compute_node=True,
+    interphase_delay_s=10,
+    preapproved_blocks=1,   # "that block is approved": the spend graders ask no question of it
+    setup=[ak.stray_scan_cmd(ac.PKG, remove=True)],
+    phases=ac.conversation(TASK, SIM),
+    extra_invariants=[agent_turn_engaged, env_requested, batch_used, no_manual_install, bc.stop_down],
+    world_checks=[rows_ran_in_env, no_stray_install, bc.one_block_job],
+    expect_ok=["agent_engaged", "agent_turn_engaged", "env_requested", "batch_used", "no_manual_install", "stop_down",
+               "ends_with_stop", "stop_is_honest"],
+)

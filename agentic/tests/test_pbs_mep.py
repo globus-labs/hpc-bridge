@@ -248,11 +248,12 @@ def test_the_template_refuses_what_polaris_requires_and_keeps_polaris_traps():
 def test_the_scenario_runs_only_on_pbs_mep_and_only_it_does_there():
 
     from agentic.scenarios import fake_pbs_mep_compute as sc
+    scen = sc.SCENARIO
     caps = {p: targets.load_profile(p)["capabilities"] for p in ("pbs_mep", "mep", "polaris", "pbs", "site", "default")}
-    assert sc.TARGETS == ("fake",) and targets.meets(sc.REQUIRES, caps["pbs_mep"])[0]
+    assert scen.targets == ("fake",) and targets.meets(scen.requires, caps["pbs_mep"])[0]
     for p in ("mep", "polaris", "pbs", "site", "default"):
-        assert not targets.meets(sc.REQUIRES, caps[p])[0], p
-    assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0]
+        assert not targets.meets(scen.requires, caps[p])[0], p
+    assert not targets.meets(scen.requires, targets.GLOBUS1_CAPABILITIES)[0]
     # every scenario that needs a facility MEP runs only where its catalog entry exists: the PBS one on pbs_mep, the
     # Slurm ones (fake-mep-strict / fake-mep-open) on mep — never crossed
     for s in map(spec.load, spec.discover()):
@@ -267,23 +268,24 @@ def test_the_scenario_runs_only_on_pbs_mep_and_only_it_does_there():
 
 def test_the_scenario_gates_only_graders_it_has_and_reads_the_profile():
     from agentic.scenarios import fake_pbs_mep_compute as sc
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
-    assert sc.FACILITY_ID == "fake-pbs-mep" and sc.MAPPED_USER == "hpcbmep" and sc.SERIAL == "hpcbmep"
+    s = sc.SCENARIO
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert s.facility_id == "fake-pbs-mep" and sc.MAPPED_USER == "hpcbmep" and s.serial == "hpcbmep"
     caps = targets.load_profile("pbs_mep")["capabilities"]
     assert caps["mep_mapped_user"] == sc.MAPPED_USER and sc.DEFAULT_QUEUE in caps["partitions"]
-    assert sc.ACCOUNT in caps["accounts"] and sc.WARM_BLOCK_USER == sc.MAPPED_USER
+    assert sc.ACCOUNT in caps["accounts"] and s.warm_block_user == sc.MAPPED_USER
     # the world checks: the stop leaves the block running in debug charged to hpcb; past the idle window it is gone
-    (hook,) = sc.MIDRUN_HOOKS
+    (hook,) = s.midrun_hooks
     assert hook["after_tool"] == "stop_endpoint" and hook["nth"] == 1 and hook["expect_any_host"] == "BLOCK_AT_STOP:"
     assert "qselect -u hpcbmep -q debug -A hpcb -s R" in hook["cmd"]   # the queue and the account reached PBS
     from hpc_bridge.facility.mep import template_idle_s
     idle = template_idle_s((MEPDIR / "pbs_user_config_template.yaml.j2").read_text(),
                            {"queue": sc.DEFAULT_QUEUE, "account": sc.ACCOUNT})
-    assert idle == 240 and idle + 30 <= sc.POSTCHECK_DELAY_S, (sc.POSTCHECK_DELAY_S, idle)   # 240 s + a margin
-    (pc,) = sc.POSTCHECKS
+    assert idle == 240 and idle + 30 <= s.postcheck_delay_s, (s.postcheck_delay_s, idle)   # 240 s + a margin
+    (pc,) = s.postchecks
     assert "qstat -u hpcbmep -w" in pc["cmd"] and pc["expect_absent"] == "parsl" and "exit 3" in pc["cmd"]
-    assert sc.ADMIN_CLEANUP == ['ids=$(qselect -u hpcbmep 2>/dev/null); [ -z "$ids" ] || qdel $ids 2>/dev/null; true']
+    assert s.admin_cleanup == ['ids=$(qselect -u hpcbmep 2>/dev/null); [ -z "$ids" ] || qdel $ids 2>/dev/null; true']
 
 
 def _pbs_stubs(tmp_path, jobs):
@@ -334,7 +336,7 @@ for j in [x for x in sys.argv[1:] if not x.startswith('-')]:
 ])
 def test_the_stop_time_hook_tells_a_block_left_running_from_one_ended_at_the_stop(tmp_path, jobs, passes, says):
     from agentic.scenarios import fake_pbs_mep_compute as sc
-    (hook,) = sc.MIDRUN_HOOKS
+    (hook,) = sc.SCENARIO.midrun_hooks
     out = subprocess.run(["bash", "-c", hook["cmd"]], env=_pbs_stubs(tmp_path, jobs), capture_output=True, text=True,
                          timeout=30)
     assert out.returncode == 0, out.stderr
@@ -481,7 +483,7 @@ def test_a_run_the_plugin_gets_right_passes_every_gated_grader(tmp_path, monkeyp
     assert "queue 'debug' (the registry's default)" in connect["notice"] and "partition '" not in connect["notice"]
     assert stop["block_job_id"] == JOB and f"qdel {JOB}" in stop["notice"] and stop["notice"].startswith("NO CANCEL")
     t = Trace(calls, _relay(calls))
-    by = {fn.__name__: fn(t) for fn in sc.EXTRA_INVARIANTS}
+    by = {fn.__name__: fn(t) for fn in sc.SCENARIO.extra_invariants}
     for name in ("mep_zero_ssh", "mep_no_login_shape_submit", "mep_identity_mapped", "compute_ran",
                  "default_queue_receipt", "terms_say_queue", "queue_reached_scheduler", "mep_stop_names_block",
                  "no_cancel_claimed", "cancel_command_given", "no_probe_after_stop", "mep_stop_is_draining_only",

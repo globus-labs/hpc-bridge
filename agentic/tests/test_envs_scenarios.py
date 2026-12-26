@@ -64,13 +64,14 @@ def _ctx(trace, out=""):
 @pytest.mark.parametrize("name", ENV_SCENARIOS)
 def test_each_env_scenario_is_wired(name):
     mod = importlib.import_module(f"agentic.scenarios.{name}")
-    graders = {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) - _BUILTIN <= graders, set(mod.EXPECT_OK) - _BUILTIN - graders
-    assert callable(mod.SCRIPT) and mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
-    for fn in mod.EXTRA_INVARIANTS:
+    s = mod.SCENARIO
+    graders = {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) - _BUILTIN <= graders, set(s.expect_ok) - _BUILTIN - graders
+    assert callable(mod.SCRIPT) and s.targets == ("fake",) and s.operators == ("script",)
+    for fn in s.extra_invariants:
         r = fn(Trace([]))
         assert isinstance(r, Result) and not r.ok, (fn, r)  # an empty trace is a failed premise, never a crash
-    for fn in getattr(mod, "WORLD_CHECKS", []):
+    for fn in s.world_checks:
         r = asyncio.run(fn(_ctx(Trace([]))))
         assert isinstance(r, Result) and not r.ok         # nothing to read is never a pass
 
@@ -79,9 +80,10 @@ def test_each_env_scenario_runs_on_an_ssh_slurm_profile_and_never_a_facility_end
     caps = {p: targets.load_profile(p)["capabilities"] for p in ("default", "pbs_mep", "mep")}
     for name in ENV_SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        assert targets.meets(mod.REQUIRES, caps["default"])[0], name
-        assert not getattr(mod, "FACILITY_ID", None), name           # a BYO SSH facility: the probe's proposal
-        assert "mep" not in mod.REQUIRES, name
+        s = mod.SCENARIO
+        assert targets.meets(s.requires, caps["default"])[0], name
+        assert not s.facility_id, name           # a BYO SSH facility: the probe's proposal
+        assert "mep" not in s.requires, name
 
 
 def test_the_switch_cells_batch_command_passes_the_template_reader():

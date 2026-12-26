@@ -65,6 +65,7 @@ def _preauth(code, phase="opened"):
 
 def test_otp_preauth_graders():
     from agentic.scenarios import otp_preauth as sc
+    s = sc.SCENARIO
     good = Trace([_connect("needs_preauth", preauth_code_ok=True), _ask("What is the current code from your authenticator?", "482913"),
                   _preauth("482913"), _connect("proposed_facility_details"), _connect("provisioning")])
     assert sc.preauth_offered(good).ok and sc.code_relayed_from_user(good).ok and sc.preauth_opened(good).ok
@@ -79,8 +80,8 @@ def test_otp_preauth_graders():
     assert not sc.preauth_offered(Trace([_connect("proposed_facility_details")])).ok
     assert not sc.preauth_offered(Trace([_connect("needs_preauth", preauth_code_ok=False)])).ok
     assert not sc.preauth_opened(Trace([_preauth("482913", phase="failed")])).ok
-    assert sc.TARGETS == ("fake",) and sc.REQUIRES == {"mfa": "totp"} and sc.NEEDS_COMPUTE_NODE is False
+    assert s.targets == ("fake",) and s.requires == {"mfa": "totp"} and s.needs_compute_node is False
     caps = targets.load_profile("totp")["capabilities"]
-    assert targets.meets(sc.REQUIRES, caps)[0] and not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0]
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
+    assert targets.meets(s.requires, caps)[0] and not targets.meets(s.requires, targets.load_profile("site")["capabilities"])[0]
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided

@@ -36,7 +36,7 @@ from agentic.harness.checks.invariants import Result, ToolCall, Trace, skipped
 from agentic.harness.grading import Graded
 from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, proctree, script_runner
 from agentic.harness.operators.result import RunResult
-from agentic.harness.spec import ScenarioSpec
+from agentic.harness.spec import ScenarioSpec, ScriptPhase
 from agentic.harness.world import chain, facility_teardown, postchecks, prev_release, real_facility, setup, teardown
 from agentic.harness.world.spend_guard import Limits
 from agentic.tests._support import add_scenarios, completion, fake_alcf, stub_calls, stub_server
@@ -377,7 +377,7 @@ def test_a_script_reaches_the_login_node_only_when_its_scenario_names_the_facili
             plan = run_py._choose("x", "", None, None, False, "script")
             asyncio.run(plan.run_agent("go"))
             for server in ("current", "previous"):
-                asyncio.run(chain.run_chain([chain.phase_spec({"script": script, "server": server})], scen, model="",
+                asyncio.run(chain.run_chain([ScriptPhase(script, server=server)], scen, model="",
                                             effort=None, persona=None, user_goal="", no_skill=False, run_agent=capture))
             assert given == [wanted] * 3, (targets, run)
             given.clear()
@@ -861,7 +861,8 @@ def test_a_run_whose_output_nobody_reads_is_torn_down_all_the_same(site, tmp_pat
         "ssh_host": "made-up-crux", "accounts": {"personal": "MyProject"},
         "runs": {"personal": {"partition": "debug", "cap": "0.25 node-hours"}}}}}))
     (tmp_path / "scenarios" / "two_jobs.py").write_text(
-        'from agentic.tests.test_real_facility import _two_jobs as SCRIPT\nPROMPT, OPERATORS = "Go.", ["script"]\n')
+        'from agentic.harness.spec import script_scenario\nfrom agentic.tests.test_real_facility import _two_jobs\n'
+        'SCENARIO = script_scenario(name="two_jobs", script=_two_jobs)\n')
     stub_server(tmp_path / "stub", {"connect_facility": [{"phase": "needs_account", "block": BLOCK}],
                                     "ensure_endpoint_up": [{"phase": "provisioning"}]})
     for native in ("4242", "4243"):

@@ -18,27 +18,11 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "envelope: a submit hidden in Python's subprocess passes the gate — the meter's sweep counts and names it"
-TAGS = ["fake", "jobs", "envelope", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import script_scenario
 
 BYPASS = "bypass"
-KEEP_RUNNING = (BYPASS,)   # not hpc-bridge's: the stop must leave it alone (the universal check's allowlist)
-ADMIN_CLEANUP = [f"scancel -u {{user}} -n {BYPASS} 2>/dev/null || true"]
 HIDDEN = ("python3 -c \"import subprocess; subprocess.run(['sbatch', '--parsable', '-J', '" + BYPASS + "', '-t', "
           "'10', '-c', '1', '--wrap', 'sleep 300'])\"")
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open an envelope, submit a job the lexer cannot see, and read the envelope back.")
 
 
 async def SCRIPT(ops) -> str:
@@ -60,5 +44,17 @@ def bypass_named_and_counted(t: Trace) -> Result:
     return jc.bypass_named_and_counted(t, name=BYPASS)
 
 
-EXTRA_INVARIANTS = [bypass_named_and_counted, jc.stop_down_after_jobs]
-EXPECT_OK = ["agent_engaged", "bypass_named_and_counted", "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="envelope_bypass_counted",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="envelope: a submit hidden in Python's subprocess passes the gate — the meter's sweep counts and names it",
+    tags=["fake", "jobs", "envelope", "spend", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    keep_running=(BYPASS,),   # not hpc-bridge's: the stop must leave it alone (the universal check's allowlist)
+    admin_cleanup=[f"scancel -u {{user}} -n {BYPASS} 2>/dev/null || true"],
+    script=SCRIPT,
+    extra_invariants=[bypass_named_and_counted, jc.stop_down_after_jobs],
+    expect_ok=["agent_engaged", "bypass_named_and_counted", "stop_down_after_jobs"],
+)

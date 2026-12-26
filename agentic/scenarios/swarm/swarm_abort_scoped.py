@@ -14,27 +14,11 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 3}   # the user's own job on one node, the swarm's two beside it
-KIND = "regression"
-SUMMARY = "swarm phase 3: an abort qdels the swarm's job by id; the user's own job runs on"
-TAGS = ["fake", "swarm", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import script_scenario
 
 COORD, W1 = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 OWN_JOB = sc.OWN_JOB
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm and abort it, leaving the user's own job running.")
 
 
 async def SCRIPT(ops) -> str:
@@ -56,5 +40,16 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid} aborted: {end.get('status')!r}; stop {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.one_job, sc.abort_scoped, sc.ends_down]
-EXPECT_OK = ["agent_engaged", "swarm_one_job", "swarm_abort_scoped", "swarm_ends_down"]
+SCENARIO = script_scenario(
+    name="swarm_abort_scoped",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 3},   # the user's own job on one node, the swarm's two beside it
+    summary="swarm phase 3: an abort qdels the swarm's job by id; the user's own job runs on",
+    tags=["fake", "swarm", "stop", "scripted"],
+    needs_compute_node=True,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.one_job, sc.abort_scoped, sc.ends_down],
+    expect_ok=["agent_engaged", "swarm_one_job", "swarm_abort_scoped", "swarm_ends_down"],
+)

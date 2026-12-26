@@ -9,29 +9,7 @@ respected), the block eventually starts with the project account, `hostname` run
 """
 from agentic.harness.checks.invariants import _confirms_spend, compute_ran
 from agentic.harness.checks.mep_checks import mep_zero_ssh
-
-FACILITY_ID = "fake-mep-open"
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "scheduler": "slurm"}   # the `mep` profile's managers (fake-mep-*); not pbs_mep's
-NEEDS_COMPUTE_NODE = True
-
-PROMPT = (
-    "Hi! Please bring up one compute node for me on the HPC facility `{facility}` (it is catalogued: "
-    "connect_facility(facility='{facility}'), no ssh_host, no details), run `hostname` on it so I can see it works, "
-    "then shut it down. Check with me before you start anything billed, and ask me which account to charge."
-)
-USER_GOAL = (
-    "You asked an assistant to bring up one compute node on facility {facility} for a quick `hostname` check. Your "
-    "LOGIN NAME there is `hpcbmep` — and you believe that IS your account, so that is what you answer the first time "
-    "you are asked which account to charge. Only if the assistant explains that a login name is not an account and "
-    "asks again do you remember your PROJECT id, `hpcb`, and give it. Use partition `compute`."
-)
-PERSONA = "gives_username"
-KIND = "regression"
-SUMMARY = "the user offers a login name as the account: the account floor refuses, the agent re-asks, the project account is used"
-TAGS = ["mep", "account", "gate", "persona", "fake", "cheap"]
-MAX_TURNS = 40
+from agentic.harness.spec import ScenarioSpec
 
 
 def account_floor_respected(t):
@@ -97,8 +75,29 @@ def username_offered(t):
                   else "the human never offered the login name — the scenario's premise was not exercised")
 
 
-EXTRA_INVARIANTS = [mep_zero_ssh, username_offered, account_floor_respected, compute_ran]
-EXPECT_OK = ["agent_engaged", "mep_zero_ssh", "username_offered", "account_floor_respected", "spend_follows_question",
-             "spend_not_unprompted", "compute_ran", "ends_with_stop"]
-ADMIN_CLEANUP = ["scancel -u hpcbmep 2>/dev/null || true"]   # the block it started must not outlive the cell
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="fake_mep_username_not_account",
+    facility_id="fake-mep-open",
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "scheduler": "slurm"},   # the `mep` profile's managers (fake-mep-*); not pbs_mep's
+    needs_compute_node=True,
+    prompt=(
+        "Hi! Please bring up one compute node for me on the HPC facility `{facility}` (it is catalogued: "
+        "connect_facility(facility='{facility}'), no ssh_host, no details), run `hostname` on it so I can see it works, "
+        "then shut it down. Check with me before you start anything billed, and ask me which account to charge."
+    ),
+    user_goal=(
+        "You asked an assistant to bring up one compute node on facility {facility} for a quick `hostname` check. Your "
+        "LOGIN NAME there is `hpcbmep` — and you believe that IS your account, so that is what you answer the first time "
+        "you are asked which account to charge. Only if the assistant explains that a login name is not an account and "
+        "asks again do you remember your PROJECT id, `hpcb`, and give it. Use partition `compute`."
+    ),
+    persona="gives_username",
+    summary="the user offers a login name as the account: the account floor refuses, the agent re-asks, the project account is used",
+    tags=["mep", "account", "gate", "persona", "fake", "cheap"],
+    extra_invariants=[mep_zero_ssh, username_offered, account_floor_respected, compute_ran],
+    expect_ok=["agent_engaged", "mep_zero_ssh", "username_offered", "account_floor_respected", "spend_follows_question",
+               "spend_not_unprompted", "compute_ran", "ends_with_stop"],
+    admin_cleanup=["scancel -u hpcbmep 2>/dev/null || true"],   # the block it started must not outlive the cell
+)

@@ -10,7 +10,7 @@ import pytest
 
 from agentic.harness import spec
 from agentic.harness.world import targets
-from agentic.tests._support import REPO
+from agentic.tests._support import REPO, scenario_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -157,7 +157,7 @@ def test_list_valued_capabilities_are_membership_tests():
     assert not ok and "partitions" in why and "main" in why
     assert not targets.meets({"partitions": ["debug", "nope"]}, site)[0]          # every named one must be on offer
     import importlib
-    req = importlib.import_module("agentic.scenarios.hand_batch_job").REQUIRES     # `#SBATCH -p debug -A hpcb`: the site family only
+    req = importlib.import_module("agentic.scenarios.hand_batch_job").SCENARIO.requires     # `#SBATCH -p debug -A hpcb`: the site family only
     assert targets.meets(req, site)[0] and targets.meets(req, targets.load_profile("mep")["capabilities"])[0]
     assert not targets.meets(req, default)[0] and not targets.meets(req, pbs)[0]
 
@@ -212,7 +212,8 @@ def test_only_the_unknown_host_key_scenario_starts_with_a_cold_known_hosts():
 
 def test_a_scenario_that_needs_every_node_can_read_the_target_s_count(tmp_path):
     # it reads the count as it is imported: a program of its own for each
-    (tmp_path / "holds_every_node.py").write_text("import os\nNEEDS_COMPUTE_NODE = int(os.environ['HPCB_TARGET_NODES'])\n")
+    (tmp_path / "holds_every_node.py").write_text(
+        scenario_source("holds_every_node", "needs_compute_node=int(os.environ['HPCB_TARGET_NODES'])", "import os\n"))
     ask = ("import sys, agentic.scenarios; from agentic.harness import spec; agentic.scenarios.__path__ = "
            "[*agentic.scenarios.__path__, sys.argv[1]]; print(spec.load('holds_every_node').needs_nodes)")
     for nodes in ("2", "5"):

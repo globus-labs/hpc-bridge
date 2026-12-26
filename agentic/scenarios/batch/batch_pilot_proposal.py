@@ -19,18 +19,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch row sizing: pilot=1 runs one row alone, proposes cores 2 and ~0.25-0.5 GB, the rest run at that size"
-TAGS = ["fake", "batch", "sizing", "pilot", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 N_ROWS = 3
 TASK_WALLTIME_S = 120
@@ -38,9 +27,6 @@ WORK = ("timeout 6 yes > /dev/null & timeout 6 yes > /dev/null & "
         "python3 -c 'import time; b = b\"x\" * (200 << 20); time.sleep(6)' & wait")
 COMMAND = WORK + "; echo row {n} done"
 ROWS = [{"n": i} for i in range(N_ROWS)]
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, pilot one row of a batch, resume at the proposed size, collect, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -79,7 +65,16 @@ def batch_done(t: Trace) -> Result:
     return sc.batch_done(t, rows=N_ROWS)
 
 
-EXTRA_INVARIANTS = [pilot_proposed, pilot_ran_alone, batch_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "pilot_proposed", "pilot_ran_alone", "batch_done", "one_confirmation", "stop_down",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_pilot_proposal",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch row sizing: pilot=1 runs one row alone, proposes cores 2 and ~0.25-0.5 GB, the rest run at that size",
+    tags=["fake", "batch", "sizing", "pilot", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[pilot_proposed, pilot_ran_alone, batch_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[bc.one_block_job],
+    expect_ok=["agent_engaged", "pilot_proposed", "pilot_ran_alone", "batch_done", "one_confirmation", "stop_down",
+               "ends_with_stop", "stop_is_honest"],
+)

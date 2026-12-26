@@ -56,7 +56,7 @@ def test_every_cluster_profile_is_swept_and_can_run_what_the_sweep_puts_on_it(mo
 
 def test_a_scripted_cell_has_a_script_for_every_session_and_an_agent_cell_is_for_a_model():
     for s in map(spec.load, SCRIPTED):
-        assert s.script or (s.phases and all(isinstance(p, spec.ScriptPhase) for p in map(spec.as_phase, s.phases))), s.name
+        assert s.script or (s.phases and all(isinstance(p, spec.ScriptPhase) for p in s.phases)), s.name
     assert not [name for name in AGENT if spec.load(name).scripted]
 
 

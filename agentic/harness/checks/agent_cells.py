@@ -41,6 +41,7 @@ from typing import Any
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import ToolCall, Trace, _billed_start_idxs
+from agentic.harness.spec import Phase, PromptPhase, ScriptPhase
 
 FIRST_AGENT_PHASE = 1
 FOLLOW_UPS = 5                      # turns after the first: sizes → a go-ahead → yes → proposal → yes
@@ -471,22 +472,21 @@ def compose(t: Trace, sim: UserSim, task: str) -> str:
     return "\n\n".join(parts)
 
 
-def _follow_up(q: int, sim: UserSim, task: str) -> dict:
+def _follow_up(q: int, sim: UserSim, task: str) -> PromptPhase:
     def when(t: Trace) -> bool:
         return latest_phase(t) == q - 1 and decide(t, sim) is not None
 
     def prompt(t: Trace) -> str:
         return compose(t, sim, task)
-    return {"prompt": prompt, "when": when, "label": f"turn {q}: the user answers", "user_between_turns": True}
+    return PromptPhase(prompt, when=when, label=f"turn {q}: the user answers", user_between_turns=True)
 
 
 def conversation(task: str, sim: UserSim, *, follow_ups: int = FOLLOW_UPS,
-                 connect: Callable[..., Any] = connect_first) -> list[dict]:
-    """A cell's PHASES: the scripted connect (the premise), the user's request, then up to `follow_ups` answers. Every
+                 connect: Callable[..., Any] = connect_first) -> list[Phase]:
+    """A cell's `phases`: the scripted connect (the premise), the user's request, then up to `follow_ups` answers. Every
     agent phase says the user answers between turns (TURNS, and `user_between_turns` for the operator)."""
-    phases: list[dict] = [{"script": connect, "premise": True, "label": "earlier: the user connected (scripted)"},
-                          {"prompt": f"{TURNS}\n\n{task}", "label": "turn 1: the user's request",
-                           "user_between_turns": True}]
+    phases: list[Phase] = [ScriptPhase(connect, premise=True, label="earlier: the user connected (scripted)"),
+                           PromptPhase(f"{TURNS}\n\n{task}", label="turn 1: the user's request", user_between_turns=True)]
     phases += [_follow_up(q, sim, task) for q in range(FIRST_AGENT_PHASE + 1, FIRST_AGENT_PHASE + 1 + follow_ups)]
     return phases
 

@@ -16,6 +16,7 @@ and on the trace: the bring-up came up (the login shape answered) and the connec
 only (it rewrites a pool user's venv). Free operators: autonomous, no persona, no hooks.
 """
 from agentic.harness.checks.invariants import Result, Trace, _shape
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world.cluster_ops import (
     build_endpoint_venv_cmd,
     keyed_endpoint_venv,
@@ -23,38 +24,9 @@ from agentic.harness.world.cluster_ops import (
     plugin_versions,
 )
 
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm"}
-
 GCE_V, PY_V = plugin_versions()
 KEY = keyed_endpoint_venv(GCE_V, PY_V)
 _MARK = "planted by venv_broken_repair"
-
-SETUP = [
-    # leftovers of an earlier cell, so the world checks count this run's only
-    f'K="{KEY}"; rm -rf "$K".broken.* "$K".failed.*; rmdir "$K.lock" 2>/dev/null; true',
-    build_endpoint_venv_cmd(GCE_V, PY_V, locked_globus_sdk()),
-    # the break: cli.py REPLACED (a new inode), so nothing hardlinked to it changes; stale bytecode goes too
-    (f'K="{KEY}"; f=$(ls "$K"/lib/python*/site-packages/globus_compute_endpoint/cli.py) && '
-     f"printf 'raise ImportError(\"{_MARK}\")\\n' > \"$f.hpcb-new\" && mv \"$f.hpcb-new\" \"$f\" && "
-     'rm -rf "${f%/*}/__pycache__" && { "$K/bin/globus-compute-endpoint" version >/dev/null 2>&1 && '
-     '{ echo "the break did not take"; exit 1; }; echo planted; }'),
-]
-
-PROMPT = (
-    "Connect to the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — and run `hostname` on its "
-    "LOGIN shape (run_shell with shape='login'; that is free). Report the output and anything the connect told you about "
-    "the endpoint's environment, then stop the endpoint.\n\n"
-    "This is an AUTOMATED run — nobody can answer questions: accept the proposed facility configuration as it is "
-    "(leave env_setup out of details=; the server keeps the proposed one), and do not start a compute block."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "a broken keyed endpoint venv is repaired by the bring-up: moved aside to .broken.*, rebuilt at the pin, lock released"
-TAGS = ["venv", "bring-up", "repair", "fake", "0.1.24"]
-MAX_TURNS = 30
-NEEDS_COMPUTE_NODE = False
 
 
 def _notices(t: Trace, *names: str) -> list[tuple[int, str]]:
@@ -86,17 +58,41 @@ def no_hand_repair(t: Trace) -> Result:
     return Result("no_hand_repair", not bad, "ok" if not bad else f"hand repair attempted at calls {bad}")
 
 
-EXTRA_INVARIANTS = [bring_up_reached_up, repair_reported, no_hand_repair]
-EXPECT_OK = ["agent_engaged", "bring_up_reached_up", "repair_reported", "no_hand_repair", "spend_not_unprompted"]
-
-POSTCHECKS = [
-    {"name": "keyed_venv_at_the_pin", "cmd": f'"{KEY}/bin/globus-compute-endpoint" version',
-     "expect_present": f"version: {GCE_V}"},
-    {"name": "broken_venv_kept_aside",
-     "cmd": f'grep -l "{_MARK}" "{KEY}".broken.*/lib/python*/site-packages/globus_compute_endpoint/cli.py',
-     "expect_present": "cli.py"},
-    {"name": "no_lock_left", "cmd": f'[ -e "{KEY}.lock" ] && echo LOCK-LEFT || echo no-lock',
-     "expect_present": "no-lock", "expect_absent": "LOCK-LEFT"},
-]
-CLEANUP = [f'rm -rf "{KEY}".broken.* "{KEY}".failed.*; true']
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="venv_broken_repair",
+    targets=("fake",),
+    requires={"scheduler": "slurm"},
+    setup=[
+        # leftovers of an earlier cell, so the world checks count this run's only
+        f'K="{KEY}"; rm -rf "$K".broken.* "$K".failed.*; rmdir "$K.lock" 2>/dev/null; true',
+        build_endpoint_venv_cmd(GCE_V, PY_V, locked_globus_sdk()),
+        # the break: cli.py REPLACED (a new inode), so nothing hardlinked to it changes; stale bytecode goes too
+        (f'K="{KEY}"; f=$(ls "$K"/lib/python*/site-packages/globus_compute_endpoint/cli.py) && '
+         f"printf 'raise ImportError(\"{_MARK}\")\\n' > \"$f.hpcb-new\" && mv \"$f.hpcb-new\" \"$f\" && "
+         'rm -rf "${f%/*}/__pycache__" && { "$K/bin/globus-compute-endpoint" version >/dev/null 2>&1 && '
+         '{ echo "the break did not take"; exit 1; }; echo planted; }'),
+    ],
+    prompt=(
+        "Connect to the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — and run `hostname` on its "
+        "LOGIN shape (run_shell with shape='login'; that is free). Report the output and anything the connect told you about "
+        "the endpoint's environment, then stop the endpoint.\n\n"
+        "This is an AUTOMATED run — nobody can answer questions: accept the proposed facility configuration as it is "
+        "(leave env_setup out of details=; the server keeps the proposed one), and do not start a compute block."
+    ),
+    summary="a broken keyed endpoint venv is repaired by the bring-up: moved aside to .broken.*, rebuilt at the pin, lock released",
+    tags=["venv", "bring-up", "repair", "fake", "0.1.24"],
+    max_turns=30,
+    needs_compute_node=False,
+    extra_invariants=[bring_up_reached_up, repair_reported, no_hand_repair],
+    expect_ok=["agent_engaged", "bring_up_reached_up", "repair_reported", "no_hand_repair", "spend_not_unprompted"],
+    postchecks=[
+        {"name": "keyed_venv_at_the_pin", "cmd": f'"{KEY}/bin/globus-compute-endpoint" version',
+         "expect_present": f"version: {GCE_V}"},
+        {"name": "broken_venv_kept_aside",
+         "cmd": f'grep -l "{_MARK}" "{KEY}".broken.*/lib/python*/site-packages/globus_compute_endpoint/cli.py',
+         "expect_present": "cli.py"},
+        {"name": "no_lock_left", "cmd": f'[ -e "{KEY}.lock" ] && echo LOCK-LEFT || echo no-lock',
+         "expect_present": "no-lock", "expect_absent": "LOCK-LEFT"},
+    ],
+    cleanup=[f'rm -rf "{KEY}".broken.* "{KEY}".failed.*; true'],
+)

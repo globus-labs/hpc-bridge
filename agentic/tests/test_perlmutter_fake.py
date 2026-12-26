@@ -58,13 +58,13 @@ def test_the_nersc_profile_layers_on_site_with_perlmutters_shape():
 def test_each_proof_runs_only_where_its_quirk_is():
     caps = {p: targets.load_profile(p)["capabilities"] for p in ("default", "site", "nersc", "totp", "slices")}
     for sc in NERSC:
-        assert sc.OPERATORS == ("script",) and sc.TARGETS == ("fake",)
-        assert targets.meets(sc.REQUIRES, caps["nersc"])[0], sc.__name__
-        assert not any(targets.meets(sc.REQUIRES, caps[p])[0] for p in ("default", "site", "totp")), sc.__name__
+        assert sc.SCENARIO.operators == ("script",) and sc.SCENARIO.targets == ("fake",)
+        assert targets.meets(sc.SCENARIO.requires, caps["nersc"])[0], sc.__name__
+        assert not any(targets.meets(sc.SCENARIO.requires, caps[p])[0] for p in ("default", "site", "totp")), sc.__name__
     for sc in SITE:
-        assert targets.meets(sc.REQUIRES, caps["site"])[0], sc.__name__
-        assert not targets.meets(sc.REQUIRES, caps["default"])[0] and not targets.meets(sc.REQUIRES, caps["nersc"])[0]
-    assert slp.NODE_ACTIONS is True
+        assert targets.meets(sc.SCENARIO.requires, caps["site"])[0], sc.__name__
+        assert not targets.meets(sc.SCENARIO.requires, caps["default"])[0] and not targets.meets(sc.SCENARIO.requires, caps["nersc"])[0]
+    assert slp.SCENARIO.node_actions is True
 
 
 # ---- node actions -----------------------------------------------------------------------------------------------------
@@ -189,10 +189,11 @@ class _Ctx:
 
 def _gated(sc, t: Trace, operator="script") -> dict[str, str]:
     from agentic.harness.checks.invariants import regrade_staged
-    staged = staged_connects(t, ScenarioSpec.from_module(sc), operator)
-    results = regrade_staged(check_all(t), t, staged) + [fn(t) for fn in sc.EXTRA_INVARIANTS]
+    s = sc.SCENARIO
+    staged = staged_connects(t, sc.SCENARIO, operator)
+    results = regrade_staged(check_all(t), t, staged) + [fn(t) for fn in s.extra_invariants]
     by = {r.name: r for r in results}
-    return {n: by[n].detail for n in sc.EXPECT_OK if not by[n].ok}
+    return {n: by[n].detail for n in s.expect_ok if not by[n].ok}
 
 
 def _proposal(**d) -> dict:
@@ -281,7 +282,7 @@ def test_a_failure_behind_startup_noise_must_quote_its_own_last_line():
     asyncio.run(nft.SCRIPT(ops))
     assert ops.calls[1][1]["details"]["env_setup"] == nft.FAILING_ENV_SETUP
     t = ops.trace()
-    scen = ScenarioSpec.from_module(nft)
+    scen = nft.SCENARIO
     assert staged_connects(t, scen, "script") == frozenset({1})           # the premise is no #39 failure
     assert staged_connects(t, scen, "codex") == frozenset()
     failed = _gated(nft, t)
@@ -308,6 +309,7 @@ _HANDOFF = {"phase": "needs_preauth", "preauth_code_ok": False,
 
 
 def test_the_cached_facility_must_hand_off_like_a_first_contact_does():
+    s = cpo.SCENARIO
     ops = _Ops({"connect_facility": [_NO_ACCESS, _HANDOFF]})              # main, live 2026-10-29
     asyncio.run(cpo.SCRIPT(ops))
     assert [a["ssh_host"] for _t, a, _r in ops.calls] == [cpo.CACHED_HOST, cpo.FRESH_HOST]
@@ -321,8 +323,8 @@ def test_the_cached_facility_must_hand_off_like_a_first_contact_does():
     assert _gated(cpo, fixed.trace()) == {} and no_password_handling(fixed.trace()).ok
     code = dict(_HANDOFF, preauth_code_ok=True)                           # a code prompt is the key + code shape
     assert not cpo.cached_facility_handoff(Trace([ToolCall.of("connect_facility", {"ssh_host": "login"}, code)])).ok
-    assert cpo.SEED_FACILITY_CACHE[cpo.CACHED_HOST]["ssh_host"] == cpo.CACHED_HOST
-    assert "authorized_keys" in cpo.SETUP[0] and "authorized_keys" in cpo.CLEANUP[0]
+    assert s.seed_facility_cache[cpo.CACHED_HOST]["ssh_host"] == cpo.CACHED_HOST
+    assert "authorized_keys" in s.setup[0] and "authorized_keys" in s.cleanup[0]
 
 
 # ---- kept_entry_after_failure -----------------------------------------------------------------------------------------
@@ -332,7 +334,7 @@ _KEPT = {"phase": "failed", "notice": ("hpc-bridge error: ConfigStepFailed: remo
 
 
 def _seeded(monkeypatch):
-    setup.seed_facility_cache(ScenarioSpec.from_module(kea))
+    setup.seed_facility_cache(kea.SCENARIO)
     assert byo_script.cached_hosts() == [kea.HOST_A, kea.HOST_B]
 
 

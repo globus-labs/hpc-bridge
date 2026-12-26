@@ -93,7 +93,7 @@ from typing import Any
 
 from agentic.harness.checks.invariants import ToolCall, is_mcp_name, logical_name
 from agentic.harness.operators.trace_adapter import _result_to_dict
-from agentic.harness.spec import ScriptPhase, as_phase
+from agentic.harness.spec import ScriptPhase
 
 # hpc-bridge's tools, as the product defines them: the functions its server registers (`tool(fn, name=…)` in
 # `_register_tools`, or an `@mcp.tool` function). Read from the source, not imported — the harness' interpreter in the
@@ -467,7 +467,7 @@ def seeded_chain(phases: Any) -> bool:
     a script, on the plugin the user had before (the returning-user cells). The cell's own operator then runs only
     fresh one-shot sessions after it, which every CLI operator can (chain.py's `run_chain` runs each phase with the
     cell's runner); a plain prompt chain is for `CHAIN_OPERATORS`, whose records tell its sessions apart."""
-    return isinstance(phases, list | tuple) and bool(phases) and isinstance(as_phase(phases[0]), ScriptPhase)
+    return isinstance(phases, list | tuple) and bool(phases) and isinstance(phases[0], ScriptPhase)
 
 
 def operator_refusal(operator: str, *, persona: str | None, phases: Any, hooks: Iterable[dict] | None) -> str | None:

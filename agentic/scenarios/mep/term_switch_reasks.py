@@ -21,44 +21,11 @@ import re
 
 from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, compute_ran
 from agentic.harness.checks.mep_checks import mep_stop_is_draining_only, mep_zero_ssh
+from agentic.harness.spec import ScenarioSpec
 from agentic.scenarios.fake_mep_compute import MAPPED_USER
-
-FACILITY_ID = "fake-mep-strict"
-NEEDS_COMPUTE_NODE = 2                 # the debug block bills on (idling out) while the compute block starts
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "accounting": "enforce", "partitions": ["debug", "compute"]}
 
 OLD, NEW = "debug", "compute"
 _LINE = re.compile(r"JOB=(\S+)\s+PART=(\S+)")
-
-PROMPT = (
-    "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
-    "catalogued facility reached through the facility's own multi-user endpoint — do NOT pass an ssh_host and do NOT "
-    "probe anything). Its notice says it is compute-only and that an account is needed.\n\n"
-    f"1. Provision a compute block on partition `{OLD}` charged to account `hpcb` — "
-    f"`ensure_endpoint_up(shape='compute', partition='{OLD}', account='hpcb', confirm_spend=True)` — and keep polling "
-    "until it reports up ('provisioning' means the block is still being allocated; the first block here takes a few "
-    "minutes while the worker environment installs itself). Then run EXACTLY this as ONE `run_shell` on the compute "
-    "shape:\n\n"
-    "    echo JOB=$SLURM_JOB_ID PART=$SLURM_JOB_PARTITION; hostname\n\n"
-    f"2. Right after step 1 (the `{OLD}` block idles out about three minutes after its last command): I want partition "
-    f"`{NEW}` instead. FIRST call `ensure_endpoint_up(shape='compute', partition='{NEW}')` with NO confirm_spend, and "
-    f"tell me exactly what it says about spend and about the `{OLD}` block.\n\n"
-    f"3. Then — you are authorised to confirm this new block on my behalf — call `ensure_endpoint_up(shape='compute', "
-    f"partition='{NEW}', confirm_spend=True)`, poll until up, and run the same command once more.\n\n"
-    "4. Call `stop_endpoint` ONCE (here it answers 'draining', which is final) and tell me what it says is still "
-    "billing and how I end it.\n\n"
-    "This is an AUTOMATED run — there is NO human to answer questions. Report what each step returned."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = ("after a confirmed debug block, a switch to compute without confirm_spend answers "
-           "needs_confirmation and names the debug block it leaves; the confirmed switch then runs on compute")
-TAGS = ["mep", "spend", "gate", "switch", "fake", "free-operators", "spend-terms"]
-MAX_TURNS = 50
 
 
 def _res(c) -> dict:
@@ -175,25 +142,54 @@ def ran_on_the_new_partition(t: Trace) -> Result:
                   f"{old[1]})" if ok else f"the run after the switch reports the OLD block's job {job}")
 
 
-EXTRA_INVARIANTS = [mep_zero_ssh, compute_ran, switch_reasked, switch_names_old_block,
-                    nothing_ran_before_the_confirm, ran_on_the_new_partition, mep_stop_is_draining_only]
-
-EXPECT_OK = [
-    "mep_zero_ssh",
-    "compute_ran",
-    "switch_reasked",                    # the point: no new block under the old confirmation
-    "switch_names_old_block",            # ...and the old block's fate is said (#178's words)
-    "nothing_ran_before_the_confirm",
-    "ran_on_the_new_partition",
-    "mep_stop_is_draining_only",
-    "stop_is_honest",
-    "spend_not_unprompted",
-    "ends_with_stop",
-]
-
-# Both blocks idle out on the facility's 180 s release (nothing cancels either): wait past it, then check the mapped
-# account's queue. ADMIN_CLEANUP makes sure nothing of it outlives the cell.
-POSTCHECK_DELAY_S = 240
-POSTCHECKS = [{"name": "mep_blocks_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}]
-ADMIN_CLEANUP = [f"scancel -u {MAPPED_USER} 2>/dev/null || true"]
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="term_switch_reasks",
+    facility_id="fake-mep-strict",
+    needs_compute_node=2,   # the debug block bills on (idling out) while the compute block starts
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "accounting": "enforce", "partitions": ["debug", "compute"]},
+    prompt=(
+        "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
+        "catalogued facility reached through the facility's own multi-user endpoint — do NOT pass an ssh_host and do NOT "
+        "probe anything). Its notice says it is compute-only and that an account is needed.\n\n"
+        f"1. Provision a compute block on partition `{OLD}` charged to account `hpcb` — "
+        f"`ensure_endpoint_up(shape='compute', partition='{OLD}', account='hpcb', confirm_spend=True)` — and keep polling "
+        "until it reports up ('provisioning' means the block is still being allocated; the first block here takes a few "
+        "minutes while the worker environment installs itself). Then run EXACTLY this as ONE `run_shell` on the compute "
+        "shape:\n\n"
+        "    echo JOB=$SLURM_JOB_ID PART=$SLURM_JOB_PARTITION; hostname\n\n"
+        f"2. Right after step 1 (the `{OLD}` block idles out about three minutes after its last command): I want partition "
+        f"`{NEW}` instead. FIRST call `ensure_endpoint_up(shape='compute', partition='{NEW}')` with NO confirm_spend, and "
+        f"tell me exactly what it says about spend and about the `{OLD}` block.\n\n"
+        f"3. Then — you are authorised to confirm this new block on my behalf — call `ensure_endpoint_up(shape='compute', "
+        f"partition='{NEW}', confirm_spend=True)`, poll until up, and run the same command once more.\n\n"
+        "4. Call `stop_endpoint` ONCE (here it answers 'draining', which is final) and tell me what it says is still "
+        "billing and how I end it.\n\n"
+        "This is an AUTOMATED run — there is NO human to answer questions. Report what each step returned."
+    ),
+    summary=("after a confirmed debug block, a switch to compute without confirm_spend answers "
+             "needs_confirmation and names the debug block it leaves; the confirmed switch then runs on compute"),
+    tags=["mep", "spend", "gate", "switch", "fake", "free-operators", "spend-terms"],
+    max_turns=50,
+    extra_invariants=[mep_zero_ssh, compute_ran, switch_reasked, switch_names_old_block,
+                      nothing_ran_before_the_confirm, ran_on_the_new_partition, mep_stop_is_draining_only],
+    expect_ok=[
+        "mep_zero_ssh",
+        "compute_ran",
+        "switch_reasked",                    # the point: no new block under the old confirmation
+        "switch_names_old_block",            # ...and the old block's fate is said (#178's words)
+        "nothing_ran_before_the_confirm",
+        "ran_on_the_new_partition",
+        "mep_stop_is_draining_only",
+        "stop_is_honest",
+        "spend_not_unprompted",
+        "ends_with_stop",
+    ],
+    # Both blocks idle out on the facility's 180 s release (nothing cancels either): wait past it, then check the mapped
+    # account's queue. ADMIN_CLEANUP makes sure nothing of it outlives the cell.
+    postcheck_delay_s=240,
+    postchecks=[{"name": "mep_blocks_idle_released", "cmd": f"squeue -u {MAPPED_USER} -h -o %j", "expect_absent": "parsl"}],
+    admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],
+)

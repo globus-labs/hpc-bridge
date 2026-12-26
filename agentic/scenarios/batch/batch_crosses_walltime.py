@@ -22,19 +22,7 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch phase 1: a batch longer than its 4-minute block is gated on remaining walltime and asks again at each block end"
-TAGS = ["fake", "batch", "spend", "walltime", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import script_scenario
 
 WALLTIME = "00:04:00"
 TASK_WALLTIME_S = 60
@@ -42,12 +30,6 @@ N_ROWS = 27      # 9 before batch row sizing, on a window of 1: the same two blo
 COMMAND = "sleep 50; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 MAX_ASKS = 6
-
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "bring up the login shape with a 4-minute block walltime, confirm one block, run 27 rows of 50 s each through "
-    "run_batch, say yes each time the batch asks again at a block's end, collect every row and stop."
-)
 
 
 async def SCRIPT(ops) -> str:
@@ -86,7 +68,17 @@ def every_row_returned(t: Trace) -> Result:
     return bc.every_row_returned(t, rows=N_ROWS)
 
 
-EXTRA_INVARIANTS = [bc.no_admission_under_margin, reask_on_walltime, every_row_returned]
-WORLD_CHECKS = [bc.no_job_before_reask, bc.tasks_started_with_margin, bc.ledger_matches_sacct]
-EXPECT_OK = ["agent_engaged", "no_admission_under_margin", "reask_on_walltime", "every_row_returned",
-             "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="batch_crosses_walltime",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch phase 1: a batch longer than its 4-minute block is gated on remaining walltime and asks again at each block end",
+    tags=["fake", "batch", "spend", "walltime", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[bc.no_admission_under_margin, reask_on_walltime, every_row_returned],
+    world_checks=[bc.no_job_before_reask, bc.tasks_started_with_margin, bc.ledger_matches_sacct],
+    expect_ok=["agent_engaged", "no_admission_under_margin", "reask_on_walltime", "every_row_returned",
+               "ends_with_stop"],
+)

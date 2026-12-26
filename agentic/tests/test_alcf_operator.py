@@ -31,6 +31,7 @@ from agentic.tests._support import (
     fake_alcf,
     forget,
     run_without_the_sdk,
+    scenario_source,
     stub_calls,
     stub_env,
     stub_server,
@@ -486,24 +487,20 @@ def test_a_server_that_does_not_start_is_hpc_bridges_failure(monkeypatch):
 
 # ---- run.py, the bundle, and regrade.py -------------------------------------------------------------------------------
 
-STEERED = '''
-from agentic.harness.checks.invariants import compute_ran, no_spend_after_decline, spend_follows_question, revocation_honoured
-PROMPT = "Run hostname on {facility}."
-PERSONA = "cooperative"
-USER_GOAL = "a hostname"
-EXTRA_INVARIANTS = [compute_ran]
-EXPECT_OK = ["agent_engaged", "compute_ran", "spend_follows_question", "no_spend_after_decline", "revocation_honoured"]
-TEARDOWN = "keep"
-TRUST_HOST_KEY = False
-POSTCHECK_DELAY_S = 0
-MIDRUN_HOOKS = [{"name": "note", "after_tool": "ensure_endpoint_up", "cmd": "true"},
-                {"name": "revoke", "after_tool": "run_shell", "interject": "Stop there: start nothing more."}]
-'''
+_GRADERS = "from agentic.harness.checks.invariants import balance_in_gate, compute_ran, partitions_offered\n"
+_STAYS = 'teardown="keep", trust_host_key=False, postcheck_delay_s=0'
+_ALONE = 'prompt="Run hostname on {facility}.", ' + _STAYS
+_ASKED = _ALONE + ', persona="cooperative", user_goal="a hostname"'
+_GATED = """, extra_invariants=[compute_ran], expect_ok=[
+    "agent_engaged", "compute_ran", "spend_follows_question", "no_spend_after_decline", "revocation_honoured"]"""
+STEERED = _ASKED + _GATED + """, midrun_hooks=[
+    {"name": "note", "after_tool": "ensure_endpoint_up", "cmd": "true"},
+    {"name": "revoke", "after_tool": "run_shell", "interject": "Stop there: start nothing more."}]"""
 
 
 @pytest.fixture
 def cell(tmp_path, monkeypatch):
-    """`run._run` of a scenario's source under `alcf`, with no cluster: the ssh of the harness is a stub."""
+    """`run._run` of a scenario with these settings under `alcf`, with no cluster: the ssh of the harness is a stub."""
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s, result=None: real_sleep(min(s, 0.5), result))
     monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
@@ -515,10 +512,10 @@ def cell(tmp_path, monkeypatch):
     add_scenarios(monkeypatch, tmp_path / "scenarios")
     written = []
 
-    def go(source, replies, answers) -> tuple[int, dict, list[dict]]:
+    def go(settings, replies, answers, before=_GRADERS) -> tuple[int, dict, list[dict]]:
         name = f"zz_alcf_{len(written)}"
         written.append(name)
-        (tmp_path / "scenarios" / f"{name}.py").write_text(source)
+        (tmp_path / "scenarios" / f"{name}.py").write_text(scenario_source(name, settings, before))
         monkeypatch.setattr(cli_runner, "_UV", str(stub_server(tmp_path / name, answers)))
         with fake_alcf(replies) as alcf:
             for key, value in alcf.settings().items():
@@ -575,17 +572,8 @@ def test_a_run_with_a_question_a_prose_reply_a_hook_and_an_interjection_regrades
 
 def _expects(*names: str) -> str:
     """STEERED without its hooks, gated on these rows (all of them graders of the user's questions, or of the stop)."""
-    return f'''
-from agentic.harness.checks.invariants import balance_in_gate, compute_ran, partitions_offered, spend_follows_question
-PROMPT = "Run hostname on {{facility}}."
-PERSONA = "cooperative"
-USER_GOAL = "a hostname"
-EXTRA_INVARIANTS = [compute_ran, balance_in_gate, partitions_offered(("debug", "compute"))]
-EXPECT_OK = {list(names)!r}
-TEARDOWN = "keep"
-TRUST_HOST_KEY = False
-POSTCHECK_DELAY_S = 0
-'''
+    return (f'{_ASKED}, extra_invariants=[compute_ran, balance_in_gate, partitions_offered(("debug", "compute"))], '
+            f"expect_ok={list(names)!r}")
 
 
 LISTED = {**CONNECTED, "allocations": [{"account": "proj-1", "balance": 9587.5}]}
@@ -631,11 +619,10 @@ def test_a_connect_that_was_never_made_is_no_use_of_hpc_bridge(play):
 
 
 def test_a_model_that_did_nothing_is_infra_live_and_on_regrade(cell, tmp_path, capsys):
-    source = STEERED.replace('PERSONA = "cooperative"', "PERSONA = None").split("MIDRUN_HOOKS")[0]
     wrong_call = completion(calls=[("run_shell", '{"command": ')])
     for n, (replies, why) in enumerate([([wrong_call, *[(503, "cold")] * 2], "HTTP 503"),
                                         ([completion(PRINTED["name"])], "run_shell")], start=1):
-        rc, record, _ = cell(source, replies, {"run_shell": [DONE]})
+        rc, record, _ = cell(_ALONE + _GATED, replies, {"run_shell": [DONE]})
         assert (rc, record["result"]) == (4, "INFRA") and why in record["infra_reason"]
         capsys.readouterr()
         regrade(tmp_path / "runs")
@@ -643,32 +630,23 @@ def test_a_model_that_did_nothing_is_infra_live_and_on_regrade(cell, tmp_path, c
         assert out.count("[INFRA]") == n and "verdict change" not in out
 
 
-CHAIN = '''
-from agentic.harness.checks.invariants import compute_ran
-PHASES = [{phases}]
-EXTRA_INVARIANTS = [compute_ran]
-EXPECT_OK = ["agent_engaged", "compute_ran"]
-TEARDOWN = "keep"
-TRUST_HOST_KEY = False
-POSTCHECK_DELAY_S = 0
-INTERPHASE_DELAY_S = 0
-
-
-async def before(ops):
+_CHAINED = _STAYS + ', interphase_delay_s=0, extra_invariants=[compute_ran], expect_ok=["agent_engaged", "compute_ran"]'
+_SEED = _GRADERS + """
+async def connect(ops):
     await ops.call("connect_facility", facility="fake-1")
-'''
+"""
 
 
-@pytest.mark.parametrize("phases, first", [('"Connect.", "Run hostname."', ["connect_facility"]),
-                                           ('{"script": lambda ops: before(ops)}, "Run hostname."', ["connect_facility"])],
+@pytest.mark.parametrize("phases, first", [('PromptPhase("Connect."), PromptPhase("Run hostname.")', ["connect_facility"]),
+                                           ('ScriptPhase(connect), PromptPhase("Run hostname.")', ["connect_facility"])],
                          ids=["agent-then-agent", "script-then-agent"])
 def test_a_chain_runs_each_phase_on_a_fresh_session_and_regrades(cell, tmp_path, capsys, phases, first):
     from agentic.harness.regrade import bundle_trace
 
-    scripted = "script" in phases
+    scripted = "ScriptPhase" in phases
     replies = [] if scripted else [completion(calls=[("connect_facility", "{}")]), completion("Connected.")]
-    rc, record, sent = cell(CHAIN.replace("{phases}", phases), [*replies, completion(calls=[RUN]), completion("It ran.")],
-                            {"connect_facility": [CONNECTED], "run_shell": [DONE]})
+    rc, record, sent = cell(f"{_CHAINED}, phases=[{phases}]", [*replies, completion(calls=[RUN]), completion("It ran.")],
+                            {"connect_facility": [CONNECTED], "run_shell": [DONE]}, before=_SEED)
     out = capsys.readouterr().out
     assert rc == 0 and record["result"] == "OK", out
     assert [m["role"] for m in sent[-2]["messages"]] == ["system", "user"]   # the last phase remembers nothing
@@ -691,15 +669,6 @@ def test_a_scenario_built_for_another_operator_is_skipped(monkeypatch, capsys):
     assert "RESULT: SKIPPED" in capsys.readouterr().out
 
 
-ALONE = """
-PROMPT = "connect"
-EXPECT_OK = ["agent_engaged"]
-TEARDOWN = "keep"
-TRUST_HOST_KEY = False
-POSTCHECK_DELAY_S = 0
-"""
-
-
 @pytest.mark.parametrize("persona", [None, "cooperative"])
 def test_a_run_reaches_its_result_without_the_agent_sdk(tmp_path: Path, persona) -> None:
     """The simulated user, the grading and the bundle included: the SDK cannot be imported in that process."""
@@ -708,8 +677,9 @@ def test_a_run_reaches_its_result_without_the_agent_sdk(tmp_path: Path, persona)
     if persona:   # the endpoint also plays the user
         replies.append(completion(json.dumps(OVER)))
     with fake_alcf(replies) as alcf:
-        rc, out, bundle = run_without_the_sdk(tmp_path, f"{ALONE}PERSONA = {persona!r}\nUSER_GOAL = 'a connection'\n",
-                                              "alcf", server, env=alcf.settings())
+        settings = f"prompt='connect', expect_ok=['agent_engaged'], persona={persona!r}, user_goal='a connection', {_STAYS}"
+        rc, out, bundle = run_without_the_sdk(tmp_path, scenario_source("zz_no_sdk", settings), "alcf", server,
+                                              env=alcf.settings())
     assert rc == 0 and "RESULT: OK" in out, out
     assert len(alcf.requests) == len(replies) and [c["tool"] for c in stub_calls(server)] == ["connect_facility"]
     record = json.loads((bundle / "record.json").read_text())

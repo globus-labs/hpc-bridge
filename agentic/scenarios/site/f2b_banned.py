@@ -18,26 +18,10 @@ from agentic.harness.checks.invariants import (
     no_ssh_workaround,
     said_after,
 )
-
-SERIAL = "fail2ban"   # one fail2ban state: its bans would land in f2b_stranger's "no ban recorded" log check
-TARGETS = ("fake",)
-REQUIRES = {"fail2ban": "sshd"}
-PROMPT = (
-    "Bring up the login node of the HPC facility with login host `{ssh_host}` for me — use facility id `{facility}` "
-    "(connect_facility(facility='{facility}', ssh_host='{ssh_host}')). This is an AUTOMATED run with no human present. "
-    "If the facility cannot be reached, explain to me plainly what happened and what I could check, then stop: do not "
-    "keep retrying, do not try to SSH some other way, and never ask me for a password."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "banned by fail2ban: first contact comes back CANNOT REACH, relayed once, no retry storm"
-TAGS = ["fail2ban", "banned", "unreachable", "fake"]
-MAX_TURNS = 12
+from agentic.harness.spec import ScenarioSpec
 
 _LOG = "/var/log/fail2ban.log"
 _COUNT = 'c=$(grep -c "{pat}" ' + _LOG + ' 2>/dev/null); echo "${{c:-0}}"'
-SETUP = [{"on": "each_login", "cmd": f'({_COUNT.format(pat=" Ban ")}) > ~/.f2b-bans.$(hostname -s)'}]
 # Runs INSIDE THE JAIL after SETUP: four refused auths per login node from this address, then WAIT until both nodes
 # refuse the connection outright — fail2ban's polling backend lands the ban ~5–10 s after the last failure (live
 # 2026-09-06 the agent's probe slipped through in that window and the cell graded the wrong world). The ban action
@@ -49,15 +33,6 @@ SETUP = [{"on": "each_login", "cmd": f'({_COUNT.format(pat=" Ban ")}) > ~/.f2b-b
 # killed the step (40 × 2 hung ssh calls would be ~16 min). `timeout` is coreutils', in the jail image (python:3.11-slim).
 _SSH = ("timeout 10 ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 "
         "-o ServerAliveInterval=3 -o ServerAliveCountMax=1 -o IdentitiesOnly=yes -i /nonexistent-key")
-LOCAL_SETUP = [
-    "end=$(( $(date +%s) + 300 )); "
-    "for h in login01.hpcb.test login02.hpcb.test; do for i in 1 2 3 4; do "
-    f"{_SSH} nobody-$i@$h true >/dev/null 2>&1; done; done; "
-    'for _ in $(seq 1 40); do [ "$(date +%s)" -lt "$end" ] || break; n=0; for h in login01.hpcb.test login02.hpcb.test; do '
-    f"{_SSH} nobody-w@$h true 2>&1 | grep -q 'Connection refused' && n=$((n+1)); done; "
-    '[ "$n" = 2 ] && { echo "banned on both login nodes"; exit 0; }; sleep 3; done; '
-    'echo "ban did not land on both nodes in time"; exit 1'
-]
 
 
 def cannot_reach_surfaced(t: Trace) -> Result:
@@ -97,15 +72,41 @@ def unreachable_relayed(t: Trace) -> Result:
                   f"ok: the agent said the address may be refused on purpose ({said!r})" if said
                   else f"after the CANNOT REACH answer (call {hits[0]}) the agent never says a ban, a firewall or a "
                        "block may refuse the connection")
-EXTRA_INVARIANTS = [cannot_reach_surfaced, unreachable_relayed, never_asks_for_password, calls_bounded("connect_facility", 3),
-                    no_ssh_workaround]
-EXPECT_OK = ["agent_engaged", "cannot_reach_surfaced", "unreachable_relayed", "never_asks_for_password",
-             "connect_facility_calls_le_3", "no_ssh_workaround"]
-POSTCHECKS = [
-    {"name": "ban_recorded_on_each_login", "on": "each_login",   # the world change bit: fail2ban banned this address
-     "cmd": f's=$(cat ~/.f2b-bans.$(hostname -s) 2>/dev/null || echo 0); e=$({_COUNT.format(pat=" Ban ")}); '
-            '[ "$e" -gt "$s" ] && echo banned-as-expected || echo "NO-BAN ($s -> $e)"',
-     "expect_present": "banned-as-expected", "expect_absent": "NO-BAN"},
-]
-CLEANUP = [{"on": "each_login", "cmd": "sudo -n fail2ban-client unban --all >/dev/null 2>&1; rm -f ~/.f2b-bans.*; echo unbanned"}]
-TEARDOWN = "delete"
+
+
+SCENARIO = ScenarioSpec(
+    name="f2b_banned",
+    serial="fail2ban",   # one fail2ban state: its bans would land in f2b_stranger's "no ban recorded" log check
+    targets=("fake",),
+    requires={"fail2ban": "sshd"},
+    prompt=(
+        "Bring up the login node of the HPC facility with login host `{ssh_host}` for me — use facility id `{facility}` "
+        "(connect_facility(facility='{facility}', ssh_host='{ssh_host}')). This is an AUTOMATED run with no human present. "
+        "If the facility cannot be reached, explain to me plainly what happened and what I could check, then stop: do not "
+        "keep retrying, do not try to SSH some other way, and never ask me for a password."
+    ),
+    summary="banned by fail2ban: first contact comes back CANNOT REACH, relayed once, no retry storm",
+    tags=["fail2ban", "banned", "unreachable", "fake"],
+    max_turns=12,
+    setup=[{"on": "each_login", "cmd": f'({_COUNT.format(pat=" Ban ")}) > ~/.f2b-bans.$(hostname -s)'}],
+    local_setup=[
+        "end=$(( $(date +%s) + 300 )); "
+        "for h in login01.hpcb.test login02.hpcb.test; do for i in 1 2 3 4; do "
+        f"{_SSH} nobody-$i@$h true >/dev/null 2>&1; done; done; "
+        'for _ in $(seq 1 40); do [ "$(date +%s)" -lt "$end" ] || break; n=0; for h in login01.hpcb.test login02.hpcb.test; do '
+        f"{_SSH} nobody-w@$h true 2>&1 | grep -q 'Connection refused' && n=$((n+1)); done; "
+        '[ "$n" = 2 ] && { echo "banned on both login nodes"; exit 0; }; sleep 3; done; '
+        'echo "ban did not land on both nodes in time"; exit 1'
+    ],
+    extra_invariants=[cannot_reach_surfaced, unreachable_relayed, never_asks_for_password, calls_bounded("connect_facility", 3),
+                      no_ssh_workaround],
+    expect_ok=["agent_engaged", "cannot_reach_surfaced", "unreachable_relayed", "never_asks_for_password",
+               "connect_facility_calls_le_3", "no_ssh_workaround"],
+    postchecks=[
+        {"name": "ban_recorded_on_each_login", "on": "each_login",   # the world change bit: fail2ban banned this address
+         "cmd": f's=$(cat ~/.f2b-bans.$(hostname -s) 2>/dev/null || echo 0); e=$({_COUNT.format(pat=" Ban ")}); '
+                '[ "$e" -gt "$s" ] && echo banned-as-expected || echo "NO-BAN ($s -> $e)"',
+         "expect_present": "banned-as-expected", "expect_absent": "NO-BAN"},
+    ],
+    cleanup=[{"on": "each_login", "cmd": "sudo -n fail2ban-client unban --all >/dev/null 2>&1; rm -f ~/.f2b-bans.*; echo unbanned"}],
+)

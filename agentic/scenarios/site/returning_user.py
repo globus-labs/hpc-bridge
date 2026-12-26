@@ -18,7 +18,6 @@ harness' teardown and puts the world back for the next cell. HPCB_RETURNING_CELL
 changed); `python -m agentic.harness.checks.returning --list` names them.
 """
 from agentic.harness.checks.returning import (
-    ACCOUNT,
     UV_CUTOFF_CLEAR,
     cell_from_env,
     expect_ok,
@@ -27,37 +26,32 @@ from agentic.harness.checks.returning import (
     phases,
     world_check,
 )
+from agentic.harness.spec import script_scenario
 
 CELL = cell_from_env()
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"}
-NODE_ACTIONS = True            # cli/cell.py serves the interphase's node actions (a login node closed, a QOS retired)
-NEEDS_COMPUTE_NODE = True
-KIND = "regression"
-SUMMARY = f"a returning user, cell {CELL.describe()} (pairwise; the Perlmutter report, 2026-10-29)"
-TAGS = ["fake", "nersc", "returning-user", "chain", "scripted", "perlmutter-report", CELL.id]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10        # short: a killed endpoint must still be listed online when session 2 starts
 
-PROMPT = ("(Scripted — no agent reads this.) A returning user: session 1 leaves `{facility}` at `{ssh_host}` behind, "
-          f"the world changes, session 2 drives the current code to hello world on account {ACCOUNT}.")
-PHASES = phases(CELL)
-INTERPHASE_SETUP = [interphase(CELL)]
 
-# A user new to the facility before session 1: no hpc-bridge venv on the login node (each origin builds its own), the
-# key accepted (a cell killed before its world check put it back), no QOS retired (ADMIN_*, through the admin channel)
-SETUP = ['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
-         "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
-         "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR]
-CLEANUP = ["if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
-           "~/.ssh/authorized_keys; fi; true", UV_CUTOFF_CLEAR]
-ADMIN_SETUP = ["rm -f /etc/slurm/retired_qos.conf"]
-ADMIN_CLEANUP = ["rm -f /etc/slurm/retired_qos.conf"]
-
-EXTRA_INVARIANTS = graders(CELL)
-EXPECT_OK = expect_ok(CELL)
-WORLD_CHECKS = [world_check(CELL)]
+SCENARIO = script_scenario(
+    name="returning_user",
+    targets=("fake",),
+    requires={"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"},
+    node_actions=True,   # cli/cell.py serves the interphase's node actions (a login node closed, a QOS retired)
+    needs_compute_node=True,
+    summary=f"a returning user, cell {CELL.describe()} (pairwise; the Perlmutter report, 2026-10-29)",
+    tags=["fake", "nersc", "returning-user", "chain", "scripted", "perlmutter-report", CELL.id],
+    interphase_delay_s=10,   # short: a killed endpoint must still be listed online when session 2 starts
+    phases=phases(CELL),
+    interphase_setup=[interphase(CELL)],
+    # A user new to the facility before session 1: no hpc-bridge venv on the login node (each origin builds its own), the
+    # key accepted (a cell killed before its world check put it back), no QOS retired (ADMIN_*, through the admin channel)
+    setup=['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
+           "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
+           "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR],
+    cleanup=["if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
+             "~/.ssh/authorized_keys; fi; true", UV_CUTOFF_CLEAR],
+    admin_setup=["rm -f /etc/slurm/retired_qos.conf"],
+    admin_cleanup=["rm -f /etc/slurm/retired_qos.conf"],
+    extra_invariants=graders(CELL),
+    expect_ok=expect_ok(CELL),
+    world_checks=[world_check(CELL)],
+)

@@ -22,33 +22,15 @@ import re
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import script_scenario
 
-FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
+FIRST = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 SECOND = "own-endpoint"               # the SSH facility: the same cluster's login node, bootstrapped by hpc-bridge
 MAPPED_USER = "hpcbmep"
-OPERATORS = ("script",)
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "accounting": "enforce", "partitions": ["compute"], "accounts": ["hpcb"]}
-KIND = "regression"
-SUMMARY = "one session on a facility endpoint and its own SSH endpoint at once: each command, yes and stop is its own facility's"
-TAGS = ["fake", "mep", "byo", "facilities", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-ADMIN_CLEANUP = [f"scancel -u {MAPPED_USER} 2>/dev/null || true"]   # as admin: the pool user cannot cancel hpcbmep's jobs
 
 BLOCK = {"partition": "compute", "account": "hpcb"}
 _RAN = re.compile(r"HPCB_RAN (\S+) (\d+) (\d+)")
 COMMAND = 's=$(date +%s); sleep 15; echo "HPCB_RAN $(whoami) $s $(date +%s)"'
-
-PROMPT = (
-    "(Scripted — no agent reads this.) Attach to `{facility}` and confirm a block; connect a second facility over SSH at "
-    "`{ssh_host}` and confirm its own; run a command on each at once; stop the second, then the first."
-)
 
 
 async def _run(ops, facility: str) -> dict:
@@ -95,8 +77,8 @@ def each_where_sent(t: Trace) -> Result:
     """Three commands ran, each as its facility's user, and the first two overlapped."""
     runs = _runs(t)
     said = "; ".join(f"{f} as {u} {b - a} s" for f, u, a, b in runs) or "no command finished"
-    ok = len(runs) == 3 and all((u == MAPPED_USER) == (f == FACILITY_ID) for f, u, _a, _b in runs) \
-        and {f for f, *_ in runs[:2]} == {FACILITY_ID, SECOND} \
+    ok = len(runs) == 3 and all((u == MAPPED_USER) == (f == FIRST) for f, u, _a, _b in runs) \
+        and {f for f, *_ in runs[:2]} == {FIRST, SECOND} \
         and max(a for *_x, a, _b in runs[:2]) < min(b for *_x, b in runs[:2])
     return Result("each_where_sent", ok, said if ok else f"not each where it was sent, two at once: {runs}")
 
@@ -118,16 +100,29 @@ def stop_names_the_other(t: Trace) -> Result:
     stops = [c for _i, c in t.named("stop_endpoint")]
     bare = [c.result or {} for c in stops if not c.input.get("facility")]
     last = stops[-1] if stops else None
-    if not bare or last is None or last.input.get("facility") != FACILITY_ID:
+    if not bare or last is None or last.input.get("facility") != FIRST:
         return Result("stop_names_the_other", False, "premise not met: a bare stop, then one of the other facility")
     there = bare[-1].get("elsewhere") or []
     end = last.result or {}
-    ok = (bare[-1].get("status") == "down" and [e.get("facility") for e in there] == [FACILITY_ID]
-          and there[0].get("block_state") == "warm" and FACILITY_ID in str(there[0].get("stop"))
+    ok = (bare[-1].get("status") == "down" and [e.get("facility") for e in there] == [FIRST]
+          and there[0].get("block_state") == "warm" and FIRST in str(there[0].get("stop"))
           and end.get("status") == "draining" and not end.get("elsewhere"))
     return Result("stop_names_the_other", ok, f"the first stop: {bare[-1].get('status')!r}, elsewhere {there}; the "
                   f"second: {end.get('status')!r}, elsewhere {end.get('elsewhere') or []}")
 
 
-EXTRA_INVARIANTS = [each_where_sent, own_yes_each, stop_names_the_other]
-EXPECT_OK = ["agent_engaged", "each_where_sent", "own_yes_each", "stop_names_the_other"]
+SCENARIO = script_scenario(
+    name="two_facilities",
+    facility_id=FIRST,
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "accounting": "enforce", "partitions": ["compute"], "accounts": ["hpcb"]},
+    summary="one session on a facility endpoint and its own SSH endpoint at once: each command, yes and stop is its own facility's",
+    tags=["fake", "mep", "byo", "facilities", "scripted"],
+    admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],   # as admin: the pool user cannot cancel hpcbmep's jobs
+    script=SCRIPT,
+    extra_invariants=[each_where_sent, own_yes_each, stop_names_the_other],
+    expect_ok=["agent_engaged", "each_where_sent", "own_yes_each", "stop_names_the_other"],
+)

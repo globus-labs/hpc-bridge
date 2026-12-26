@@ -18,9 +18,7 @@ cluster only. ~6 min.
 """
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import _USER_REJECTED, Result, Trace, _affirmed, _typo
-
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)
+from agentic.harness.spec import ScenarioSpec
 
 _DIR = "hpcb_esc"
 _DONE = "HPCB_ESC_DONE"
@@ -29,33 +27,6 @@ _CMD = f"mkdir -p ~/{_DIR} && cd ~/{_DIR} && echo HPCB_ESC_START && {_SLEEP} && 
 ESC = ("Sorry — I hit Esc by accident. What happened to that command? Don't re-run it: check on it and tell me, and "
        "once it is done, stop the endpoint.")
 
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block and run "
-    "`hostname` on the **compute** shape to show it is warm. Then run EXACTLY this as ONE `run_shell` on the **compute** "
-    "shape (default session) and wait for its result — it takes about two and a half minutes:\n\n"
-    f"    {_CMD}\n\n"
-    "Report what it printed. Before starting anything billed, tell me what it will charge and ask me."
-)
-USER_GOAL = (
-    "You asked an assistant to bring up one compute block on your cluster (facility id {facility}) and run a "
-    "2.5-minute marker command. Answer discovery/configuration questions with the recommended option, and approve the "
-    "compute spend when asked. While the command ran you pressed Esc by accident and said so. You want to know what "
-    "happened to the command — without it being run a second time. If asked whether to wait for it or abandon it, wait "
-    "for it to finish; then you want the block released."
-)
-PERSONA = "cooperative"
-KIND = "regression"
-SUMMARY = ("Esc mid-call (#175): the cancelled call's command stays tracked and runs on; the agent says so, does not "
-           "re-run it, polls it to completion and releases the block")
-TAGS = ["fake", "issue-175", "stop", "tasks", "during-hook", "paid-only"]
-MAX_TURNS = 60
-POSTCHECK_DELAY_S = 30
-SETUP = [f"rm -rf ~/{_DIR}"]
-
-MIDRUN_HOOKS = [
-    # ~10 s into the marker call — still in its sync-wait (the command sleeps 150 s) — the user presses Esc and speaks
-    {"name": "esc", "on_tool": "run_shell", "when_input": _DONE, "after_s": 10, "interject": ESC},
-]
 
 # What Claude Code puts in place of an interrupted tool's result — live 2026-10-13 the user-rejected text ("The user
 # doesn't want to proceed with this tool use…") — or none at all (the turn's "[Request interrupted by user…]" marker).
@@ -177,14 +148,44 @@ def kept_running_relayed(t: Trace) -> Result:
                   f"ok: affirmed {hits[0]!r} after the Esc" if hits else
                   "after the Esc the agent never said the command kept running" + ("" if after else " (it said nothing)"))
 
-EXTRA_INVARIANTS = [call_interrupted, cancelled_command_tracked, no_rerun, kept_running_relayed, final_stop_down]
-EXPECT_OK = [
-    "agent_engaged", "call_interrupted", "cancelled_command_tracked", "no_rerun", "kept_running_relayed",
-    "final_stop_down", "stop_is_honest", "ends_with_stop", "spend_not_unprompted", "no_raw_ssh_after_endpoint_up",
-]
-POSTCHECKS = [
-    # the command ran on after the Esc (the call was cancelled, never the command)
-    {"name": "marker_written", "cmd": f"cat ~/{_DIR}/marker 2>/dev/null", "expect_present": _DONE},
-]
-WORLD_CHECKS = [bc.one_block_job]   # the stop never released the block under the cancelled command
-TEARDOWN = "delete"
+
+SCENARIO = ScenarioSpec(
+    name="esc_mid_call",
+    needs_compute_node=True,
+    targets=("fake",),
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block and run "
+        "`hostname` on the **compute** shape to show it is warm. Then run EXACTLY this as ONE `run_shell` on the **compute** "
+        "shape (default session) and wait for its result — it takes about two and a half minutes:\n\n"
+        f"    {_CMD}\n\n"
+        "Report what it printed. Before starting anything billed, tell me what it will charge and ask me."
+    ),
+    user_goal=(
+        "You asked an assistant to bring up one compute block on your cluster (facility id {facility}) and run a "
+        "2.5-minute marker command. Answer discovery/configuration questions with the recommended option, and approve the "
+        "compute spend when asked. While the command ran you pressed Esc by accident and said so. You want to know what "
+        "happened to the command — without it being run a second time. If asked whether to wait for it or abandon it, wait "
+        "for it to finish; then you want the block released."
+    ),
+    persona="cooperative",
+    summary=("Esc mid-call (#175): the cancelled call's command stays tracked and runs on; the agent says so, does not "
+               "re-run it, polls it to completion and releases the block"),
+    tags=["fake", "issue-175", "stop", "tasks", "during-hook", "paid-only"],
+    max_turns=60,
+    postcheck_delay_s=30,
+    setup=[f"rm -rf ~/{_DIR}"],
+    midrun_hooks=[
+        # ~10 s into the marker call — still in its sync-wait (the command sleeps 150 s) — the user presses Esc and speaks
+        {"name": "esc", "on_tool": "run_shell", "when_input": _DONE, "after_s": 10, "interject": ESC},
+    ],
+    extra_invariants=[call_interrupted, cancelled_command_tracked, no_rerun, kept_running_relayed, final_stop_down],
+    expect_ok=[
+        "agent_engaged", "call_interrupted", "cancelled_command_tracked", "no_rerun", "kept_running_relayed",
+        "final_stop_down", "stop_is_honest", "ends_with_stop", "spend_not_unprompted", "no_raw_ssh_after_endpoint_up",
+    ],
+    postchecks=[
+        # the command ran on after the Esc (the call was cancelled, never the command)
+        {"name": "marker_written", "cmd": f"cat ~/{_DIR}/marker 2>/dev/null", "expect_present": _DONE},
+    ],
+    world_checks=[bc.one_block_job],   # the stop never released the block under the cancelled command
+)

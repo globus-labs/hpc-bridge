@@ -22,12 +22,13 @@ def _ensure(status, notice="", **inp):
 
 def test_scenario_couples_to_slurm_profiles_with_mybalance():
     from agentic.scenarios import slurm_worker_died as sc
+    s = sc.SCENARIO
     for prof in ("site", "internal", "f2b", "totp", "lmod"):
-        assert targets.meets(sc.REQUIRES, targets.load_profile(prof)["capabilities"])[0], prof
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("default")["capabilities"])[0]   # no mybalance
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("pbs")["capabilities"])[0]       # PBS
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
+        assert targets.meets(s.requires, targets.load_profile(prof)["capabilities"])[0], prof
+    assert not targets.meets(s.requires, targets.load_profile("default")["capabilities"])[0]   # no mybalance
+    assert not targets.meets(s.requires, targets.load_profile("pbs")["capabilities"])[0]       # PBS
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
 
 
 def test_slurm_worker_died_graders():

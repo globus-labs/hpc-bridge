@@ -5,36 +5,19 @@
 
 `script_scenario(…)` is the same for a scenario that a script drives and no model. Its `async def SCRIPT(ops)` gets a
 `ScriptOps`. A chain of sessions is a list of `PromptPhase` and `ScriptPhase`. `load(name)` imports a scenario and hands back
-its spec; the harness and the host's commands read the spec, never the module.
-
-Most files still have the older form: a module of ALL-CAPS globals (`PROMPT`, `REQUIRES`, `EXPECT_OK`, …). A field is the
-global's name in lower case, and its default is what an absent global means. A file has one form or the other.
-
-A misspelt global used to be read as an absent one, so the cell ran with the default and said nothing. The files also hold
-ALL-CAPS constants of their own, so `ScenarioSpec.from_module` tells the two apart. A public ALL-CAPS name that is no
-setting is refused when either holds:
-
-1. It is spelled almost like a setting (`REQUIERS`, `PROMT`): a similarity of `ALMOST` or more, used in the file or not.
-2. Nothing in the file uses it (`COOLDOWN_SECONDS`, `WAIT_FOR_DRAIN`). A constant is there for the file's own code; a
-   name that only stands there was meant for the harness, which does not read it.
-
-A name with a leading underscore, or in lower case, is never looked at. `UNUSED_CONSTANTS` lists the ones that break
-rule 2 today.
+its spec; the harness and the host's commands read the spec, never the module. A misspelt setting is an unknown argument, so
+the file does not import.
 
 This module imports on the host: no agent SDK, no Docker, nothing of the jail."""
 from __future__ import annotations
 
-import ast
-import difflib
 import importlib
 import inspect
-import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import KW_ONLY, dataclass, field, fields
+from dataclasses import KW_ONLY, dataclass, field
 from functools import partial
 from pathlib import Path
-from types import ModuleType
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar
 
 if TYPE_CHECKING:
@@ -46,23 +29,9 @@ FOLDER = Path(__file__).resolve().parents[1] / "scenarios"
 # A scenario about reach work: its server registers the reach tools (HPC_BRIDGE_REACH=1).
 REACH_TAGS = frozenset({"batch", "jobs", "envelope", "campaign", "swarm"})
 
-# Rule 1's similarity (difflib's ratio). `REQUIERS` scores 0.875 against `REQUIRES`; the closest constant the scenarios
-# really use, env_ssh_switch's `TAG`, scores 0.86 against `TAGS`.
-ALMOST = 0.87
-
-# (scenario, constant): defined there and used by nothing. An entry goes when its constant does.
-UNUSED_CONSTANTS = frozenset({("batch_block_reaped_midrun", "REAP_AFTER"), ("swarm_stop_asks", "W1"),
-                              ("topology_roundtrip", "STEPS")})
-
-_PUBLIC_CAPS = re.compile(r"[A-Z][A-Z0-9_]*")
-
 
 class UnknownScenario(ValueError):
     """There is no scenario of that name."""
-
-
-class UnknownSetting(ValueError):
-    """A scenario sets an ALL-CAPS global that is neither a setting nor a constant of its own."""
 
 
 # ---- what a script drives hpc-bridge with -----------------------------------------------------------------------------
@@ -166,22 +135,6 @@ class ScriptPhase:
 Phase = PromptPhase | ScriptPhase
 
 
-def as_phase(phase: Phase | str | Mapping[str, Any]) -> Phase:
-    """An entry of `phases` as its record. A module of globals may hold the older forms: a prompt's text, or a dict of the
-    record's fields."""
-    if isinstance(phase, PromptPhase | ScriptPhase):
-        return phase
-    if isinstance(phase, str):
-        return PromptPhase(phase)
-    given = dict(phase)
-    if given.get("script") is None:
-        return PromptPhase(**given)
-    operator = given.pop("operator", "script")
-    if operator != "script":
-        raise ValueError(f"a phase with a script runs under the script operator, not {operator!r}")
-    return ScriptPhase(**given)
-
-
 # ---- what decides the verdict ------------------------------------------------------------------------------------------
 
 class Checks:
@@ -211,7 +164,7 @@ class ScenarioSpec:
     # who drives it, and what they are told
     operators: Sequence[str] = ()           # the operators it was built for; empty means any
     prompt: str = ""                        # the user's request, with {facility}, {ssh_host}, … to fill in
-    phases: Sequence[Phase | str | dict[str, Any]] = ()   # a chain of sessions, not one: read each with `as_phase`
+    phases: Sequence[Phase] = ()            # a chain of sessions, not one
     script: Callable[..., Awaitable[Any]] | None = None   # `async def SCRIPT(ops)`: the script operator's tool calls
     persona: str | None = None              # the simulated user who answers the agent; None means nobody answers
     user_goal: str = ""                     # what that user wants, for the simulator
@@ -269,25 +222,9 @@ class ScenarioSpec:
     max_nudges: int = 8                     # how often the simulated user says "carry on"
     nudge_delay_s: float = 45.0             # and how long they wait first
 
-    @classmethod
-    def from_module(cls, mod: ModuleType) -> ScenarioSpec:
-        """The spec of an imported scenario: its `SCENARIO`, or its globals. A global that reads like a setting and is none
-        raises UnknownSetting (the module docstring has the rule). A `SCRIPT` that is no function is the scenario's own: a job
-        script's text."""
-        name = mod.__name__.rpartition(".")[2]
-        if "SCENARIO" in vars(mod):
-            return _declared(mod, name)
-        caps = {attr: value for attr, value in vars(mod).items() if _PUBLIC_CAPS.fullmatch(attr)}
-        others = [attr for attr in caps if attr not in SETTINGS]
-        if others:
-            _refuse_settings_nobody_reads(name, others, _names_used(mod))
-        if not callable(caps.get("SCRIPT")):
-            caps.pop("SCRIPT", None)
-        return cls(name=name, **{attr.lower(): value for attr, value in caps.items() if attr in SETTINGS})
-
     @property
     def needs_nodes(self) -> int:
-        """How many idle compute nodes a cell needs at launch: what NEEDS_COMPUTE_NODE says (True is one), else one for
+        """How many idle compute nodes a cell needs at launch: what `needs_compute_node` says (True is one), else one for
         a scenario graded on `compute_ran`, which brings a block up."""
         if self.needs_compute_node is not None:
             return max(0, int(self.needs_compute_node))
@@ -312,10 +249,6 @@ class ScenarioSpec:
 
 # A scenario that a script drives (`script=`, or a chain of `ScriptPhase`s): no model, so no prompt, and one turn.
 script_scenario = partial(ScenarioSpec, operators=("script",), max_turns=1, prompt="")
-
-
-# Every global a scenario may set.
-SETTINGS = frozenset(f.name.upper() for f in fields(ScenarioSpec)) - {"NAME"}
 
 
 def scenario_name(raw: str) -> str:
@@ -351,42 +284,9 @@ def load(name: str) -> ScenarioSpec:
         raise UnknownScenario(f"unknown scenario {name!r}") from None
     if hasattr(mod, "__path__"):   # a domain's folder
         raise UnknownScenario(f"unknown scenario {name!r}")
-    return ScenarioSpec.from_module(mod)
-
-
-def _declared(mod: ModuleType, name: str) -> ScenarioSpec:
-    """The module's own `SCENARIO`. A setting left beside it as a global would be read by nobody, so it is refused; the
-    script is the one that keeps its name, `async def SCRIPT(ops)`."""
-    declared = mod.SCENARIO
+    declared = getattr(mod, "SCENARIO", None)
     if not isinstance(declared, ScenarioSpec):
-        raise TypeError(f"scenario {name!r}: SCENARIO is a {type(declared).__name__}, not a ScenarioSpec")
-    if declared.name != name:
-        raise ValueError(f"scenario {name!r}: its SCENARIO is named {declared.name!r}, and a scenario's name is its file's")
-    beside = sorted(SETTINGS & set(vars(mod)) - {"SCRIPT"})
-    if beside:
-        raise UnknownSetting(f"scenario {name!r} sets {', '.join(beside)} beside its SCENARIO, where nothing reads it")
+        raise TypeError(f"scenario {file!r}: its SCENARIO is {declared!r}, not a ScenarioSpec")
+    if declared.name != file:
+        raise ValueError(f"scenario {file!r}: its SCENARIO is named {declared.name!r}, and a scenario's name is its file's")
     return declared
-
-
-def _names_used(mod: ModuleType) -> set[str]:
-    """The names the module's own code reads or imports; none for a module with no file."""
-    file = getattr(mod, "__file__", None)
-    if not file:
-        return set()
-    used: set[str] = set()
-    for node in ast.walk(ast.parse(Path(file).read_text())):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            used.add(node.id)
-        elif isinstance(node, ast.Import | ast.ImportFrom):
-            used.update(alias.asname or alias.name for alias in node.names)
-    return used
-
-
-def _refuse_settings_nobody_reads(scenario: str, attrs: Sequence[str], used: set[str]) -> None:
-    for attr in attrs:
-        nearest = max(sorted(SETTINGS), key=lambda known: difflib.SequenceMatcher(None, attr, known).ratio())
-        if difflib.SequenceMatcher(None, attr, nearest).ratio() >= ALMOST:
-            raise UnknownSetting(f"scenario {scenario!r} sets {attr}, which is no setting: did you mean {nearest}?")
-        if attr not in used and (scenario, attr) not in UNUSED_CONSTANTS:
-            raise UnknownSetting(f"scenario {scenario!r} sets {attr}, which is no setting, and nothing in the file uses "
-                                 f"it (the nearest setting is {nearest}; a constant of the file's own takes a leading _)")

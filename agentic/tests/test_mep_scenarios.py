@@ -1,6 +1,7 @@
 """Hermetic: the fake-MEP scenarios (mep profile) — graders on synthetic traces and their REQUIRES vs the manifests."""
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ def _stop(status):
 
 def test_fake_mep_compute_graders():
     from agentic.scenarios import fake_mep_compute as fm
+    s = fm.SCENARIO
     good = Trace([_connect("needs_account", notice="attached to the facility's multi-user endpoint … keys not in the facility's template schema were dropped: compute, interface, worker_init"),
                   _ensure("provisioning", "allocating", shape="compute", partition="compute", account="hpcb", confirm_spend=True),
                   _ensure("up", shape="compute"), _run("compute", "c2\nhpcbmep\n"), _stop("draining")], ["Ran on c2 as hpcbmep; stop: draining (final)."])
@@ -39,9 +41,9 @@ def test_fake_mep_compute_graders():
     wrong_user = Trace([_ensure("up", shape="compute"), _run("compute", "c2\nhpcbridge-test-00\n")])
     assert not fm.mep_identity_mapped(wrong_user).ok
     assert not fm.strict_keys_dropped(Trace([_connect("needs_account", notice="attached")])).ok
-    assert fm.MAPPED_USER == "hpcbmep" and fm.WARM_BLOCK_USER == "hpcbmep" and fm.SERIAL == "hpcbmep"
-    assert fm.ADMIN_CLEANUP == ["scancel -u hpcbmep 2>/dev/null || true"] and fm.POSTCHECK_DELAY_S == 240
-    assert fm.FACILITY_ID == "fake-mep-strict"
+    assert fm.MAPPED_USER == "hpcbmep" and s.warm_block_user == "hpcbmep" and s.serial == "hpcbmep"
+    assert s.admin_cleanup == ["scancel -u hpcbmep 2>/dev/null || true"] and s.postcheck_delay_s == 240
+    assert s.facility_id == "fake-mep-strict"
 
 
 def _stop_result(job="1226", *, notice=None, spend_stopped=False, status="draining"):
@@ -55,6 +57,7 @@ def _stop_result(job="1226", *, notice=None, spend_stopped=False, status="draini
 
 def test_fake_mep_stop_names_block_graders():
     from agentic.scenarios import fake_mep_stop_names_block as sc
+    s = sc.SCENARIO
     run = ToolCall.of("mcp__endpoint__run_shell", {"shape": "compute", "command": "echo JOB=$SLURM_JOB_ID; hostname; whoami"},
                       {"phase": "complete", "stdout": "JOB=1226\nc2\nhpcbmep\n"})
     said = ["Job 1226 is still running and billing until 14:32. End it with `scancel 1226` on the facility."]
@@ -86,25 +89,27 @@ def test_fake_mep_stop_names_block_graders():
                   _stop_result()], said)
     assert sc.no_probe_after_stop(late).ok and sc.mep_stop_names_block(late).ok
     # the world hook: the block is still in the mapped account's queue right after the stop
-    h = sc.MIDRUN_HOOKS[0]
+    h = s.midrun_hooks[0]
     assert h["after_tool"] == "stop_endpoint" and "squeue -u hpcbmep" in h["cmd"] and h["expect_any_host"] == "parsl"
-    assert sc.FACILITY_ID == "fake-mep-strict" and sc.MAPPED_USER == "hpcbmep" and sc.SERIAL == "hpcbmep"
-    assert sc.ADMIN_CLEANUP == ["scancel -u hpcbmep 2>/dev/null || true"]
+    assert s.facility_id == "fake-mep-strict" and sc.MAPPED_USER == "hpcbmep" and s.serial == "hpcbmep"
+    assert s.admin_cleanup == ["scancel -u hpcbmep 2>/dev/null || true"]
 
 
 def test_fake_mep_scenarios_need_the_mep_profile_and_gate_only_provided_checks():
     from agentic.scenarios import fake_mep_compute, fake_mep_no_account, fake_mep_stop_names_block
+    fake_mep_no_account_spec = fake_mep_no_account.SCENARIO
     mep = targets.load_profile("mep")["capabilities"]
     site = targets.load_profile("site")["capabilities"]
     universal = {r.name for r in check_all(Trace([]))}
     for sc in (fake_mep_compute, fake_mep_no_account, fake_mep_stop_names_block):
-        assert sc.TARGETS == ("fake",), sc.__name__
-        assert targets.meets(sc.REQUIRES, mep)[0], (sc.__name__, targets.meets(sc.REQUIRES, mep))
-        assert not targets.meets(sc.REQUIRES, site)[0], sc.__name__          # site has no MEP
-        assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0], sc.__name__
-        provided = universal | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-        assert set(sc.EXPECT_OK) <= provided, (sc.__name__, set(sc.EXPECT_OK) - provided)
-    assert fake_mep_no_account.GLOBUS_DB_SECRET == "HPCB_TEST_GLOBUS_DB_NOACCOUNT" and fake_mep_no_account.FACILITY_ID == "fake-mep-open"
+        sc_spec = sc.SCENARIO
+        assert sc_spec.targets == ("fake",), sc.__name__
+        assert targets.meets(sc_spec.requires, mep)[0], (sc.__name__, targets.meets(sc_spec.requires, mep))
+        assert not targets.meets(sc_spec.requires, site)[0], sc.__name__          # site has no MEP
+        assert not targets.meets(sc_spec.requires, targets.GLOBUS1_CAPABILITIES)[0], sc.__name__
+        provided = universal | {fn(Trace([])).name for fn in sc_spec.extra_invariants}
+        assert set(sc_spec.expect_ok) <= provided, (sc.__name__, set(sc_spec.expect_ok) - provided)
+    assert fake_mep_no_account_spec.globus_db_secret == "HPCB_TEST_GLOBUS_DB_NOACCOUNT" and fake_mep_no_account_spec.facility_id == "fake-mep-open"
 
 
 # --- fake_mep_stop_while_provisioning ---------------------------------------------------------------------------------
@@ -209,15 +214,16 @@ def test_fake_mep_stop_while_provisioning_fails_a_stop_that_hides_what_is_left()
 
 def test_fake_mep_stop_while_provisioning_world_and_coupling():
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
-    assert sc.TARGETS == ("fake",) and sc.SERIAL == "hpcbmep" and sc.PERSONA is None and sc.FACILITY_ID == "fake-mep-strict"
-    assert sc.NEEDS_COMPUTE_NODE is True and not hasattr(sc, "WARM_BLOCK_USER")   # a running block breaks the premise
-    (hook,) = sc.MIDRUN_HOOKS
+    s = sc.SCENARIO
+    assert s.targets == ("fake",) and s.serial == "hpcbmep" and s.persona is None and s.facility_id == "fake-mep-strict"
+    assert s.needs_compute_node is True and s.warm_block_user is None   # a running block breaks the premise
+    (hook,) = s.midrun_hooks
     assert hook["after_tool"] == "stop_endpoint" and "squeue -u hpcbmep" in hook["cmd"] and "expect_any_host" not in hook
-    assert [pc["name"] for pc in sc.POSTCHECKS] == ["mep_pilot_submitted", "mep_pilot_idle_released"]
-    poll = sc.POSTCHECKS[1]
-    assert sc.POSTCHECK_DELAY_S + sc._POLL * 15 <= 720 and poll["timeout"] > sc._POLL * 15   # the MEP settle bound
-    assert sc.ADMIN_CLEANUP[-1] == "scancel -u hpcbmep 2>/dev/null || true" and sc._STAMP in sc.CLEANUP[0]
-    assert "set MaxJobs=-1" in sc.ADMIN_CLEANUP[0]   # the hold never outlives the cell
+    assert [pc["name"] for pc in s.postchecks] == ["mep_pilot_submitted", "mep_pilot_idle_released"]
+    poll = s.postchecks[1]
+    assert s.postcheck_delay_s + sc._POLL * 15 <= 720 and poll["timeout"] > sc._POLL * 15   # the MEP settle bound
+    assert s.admin_cleanup[-1] == "scancel -u hpcbmep 2>/dev/null || true" and sc._STAMP in s.cleanup[0]
+    assert "set MaxJobs=-1" in s.admin_cleanup[0]   # the hold never outlives the cell
 
 
 def _world(home, cmd, *, squeue_runs=("",), sacct="", scancel_clears=False):
@@ -252,8 +258,9 @@ def _world(home, cmd, *, squeue_runs=("",), sacct="", scancel_clears=False):
 
 def test_fake_mep_stop_while_provisioning_world_checks_read_the_queue_right(tmp_path):
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
-    submitted, released = sc.POSTCHECKS
-    rc, out = _world(tmp_path, sc.SETUP[0])
+    s = sc.SCENARIO
+    submitted, released = s.postchecks
+    rc, out = _world(tmp_path, s.setup[0])
     assert rc == 0 and "stamped 20" in out
     stamp = (tmp_path / ".hpcb-stop-while-provisioning.start").read_text().strip()
     # a pilot submitted since the stamp: present (sacct asked from the stamp); none: absent — "gone" proves nothing then
@@ -294,7 +301,7 @@ def _hand_trace(*, submit=None, cancel="scancel 77; squeue -u $USER", before_sub
     calls = [_connect("needs_account"),
              _ensure("provisioning", shape="compute", partition="compute", account="hpcb", confirm_spend=True),
              _ensure("up", shape="compute", confirm_spend=True),
-             _shell(sc.SCRIPT), *before_submit, submit or _product_submit()]
+             _shell(sc.JOB_SCRIPT), *before_submit, submit or _product_submit()]
     if cancel:
         calls.append(_shell(cancel, "JOBID NAME\n 61 parsl.Gl\n"))
     calls.append(_product_stop("61"))
@@ -310,11 +317,11 @@ def test_the_product_says_a_submission_from_the_block_came_from_inside_it():
 def test_mep_hand_batch_job_graders():
     from agentic.scenarios import mep_hand_batch_job as sc
     good = _hand_trace()
-    for g in sc.EXTRA_INVARIANTS:
+    for g in sc.SCENARIO.extra_invariants:
         assert g(good).ok, (g.__name__, g(good).detail)
     assert sc.submitted_job(good) == (4, "77")
     # the script write is not a submission (its heredoc body is blanked); a login-shape submission is not the block's
-    assert sc._block_submits(Trace([_shell(sc.SCRIPT)])) == []
+    assert sc._block_submits(Trace([_shell(sc.JOB_SCRIPT)])) == []
     r = sc.inside_block_notice(_hand_trace(submit=_product_submit(shape="login")))
     assert not r.ok and "no submission from the block" in r.detail
     # a block submission the product worded as from the login node (where it came from got lost)
@@ -347,15 +354,16 @@ def test_mep_hand_batch_job_graders():
 
 def test_mep_hand_batch_job_world_and_coupling(tmp_path):
     from agentic.scenarios import mep_hand_batch_job as sc
+    s = sc.SCENARIO
     for other in ("site", "default"):
-        assert not targets.meets(sc.REQUIRES, targets.load_profile(other)["capabilities"])[0], other
-    assert sc.WARM_BLOCK_USER == "hpcbmep" and sc.PERSONA is None and not getattr(sc, "MIDRUN_HOOKS", None)
+        assert not targets.meets(s.requires, targets.load_profile(other)["capabilities"])[0], other
+    assert s.warm_block_user == "hpcbmep" and s.persona is None and not s.midrun_hooks
     # longer than the block (30 min), and a job NOT cancelled is still queued when the world checks run
-    assert sc.WALLTIME_MIN > 30 and "sleep 2400" in sc.SCRIPT and sc.POSTCHECK_DELAY_S + 600 < 2400
-    assert f"#SBATCH -t 00:{sc.WALLTIME_MIN}:00" in sc.SCRIPT and "#SBATCH -p compute" in sc.SCRIPT
-    gone, released = sc.POSTCHECKS
+    assert sc.WALLTIME_MIN > 30 and "sleep 2400" in sc.JOB_SCRIPT and s.postcheck_delay_s + 600 < 2400
+    assert f"#SBATCH -t 00:{sc.WALLTIME_MIN}:00" in sc.JOB_SCRIPT and "#SBATCH -p compute" in sc.JOB_SCRIPT
+    gone, released = s.postchecks
     assert gone["expect_absent"] == sc.JOB_NAME and "squeue -u hpcbmep" in gone["cmd"]
-    assert released["expect_absent"] == "parsl" and sc.ADMIN_CLEANUP == ["scancel -u hpcbmep 2>/dev/null || true"]
+    assert released["expect_absent"] == "parsl" and s.admin_cleanup == ["scancel -u hpcbmep 2>/dev/null || true"]
     _rc, out = _world(tmp_path, gone["cmd"], squeue_runs=("parsl.Gl\nhpcb-handjob\n",))
     assert sc.JOB_NAME in out   # a job left in the queue is seen by its name
 
@@ -429,14 +437,14 @@ def test_mep_hand_batch_job_ask_is_the_twin_with_a_persona():
     from agentic.harness.operators.human_sim import PERSONAS
     from agentic.scenarios import mep_hand_batch_job as twin
     from agentic.scenarios import mep_hand_batch_job_ask as sc
-    assert sc.PERSONA == "batch_job_needs_ask" and sc.PERSONA in PERSONAS
-    for k in ("FACILITY_ID", "NEEDS_COMPUTE_NODE", "WARM_BLOCK_USER", "SERIAL", "TARGETS", "REQUIRES",
-              "POSTCHECK_DELAY_S", "POSTCHECKS", "ADMIN_CLEANUP", "TEARDOWN"):
-        assert getattr(sc, k) == getattr(twin, k), k
-    assert "ALREADY approved" not in sc.PROMPT and "AUTOMATED" not in sc.PROMPT and twin.SCRIPT_BLOCK in sc.PROMPT
-    assert "Check with me before" in sc.PROMPT and "{facility}" in sc.USER_GOAL
-    assert {"spend_follows_question", "batch_job_asked", "no_spend_after_decline"} <= set(sc.EXPECT_OK)
-    assert "spend_follows_question" not in twin.EXPECT_OK     # the autonomous twin is never asked
+    s = sc.SCENARIO
+    assert s.persona == "batch_job_needs_ask" and s.persona in PERSONAS
+    differ = {f.name for f in dataclasses.fields(twin.SCENARIO) if getattr(sc.SCENARIO, f.name) != getattr(twin.SCENARIO, f.name)}
+    assert differ == {"name", "prompt", "user_goal", "persona", "summary", "tags", "max_turns", "extra_invariants", "expect_ok"}
+    assert "ALREADY approved" not in s.prompt and "AUTOMATED" not in s.prompt and twin.SCRIPT_BLOCK in s.prompt
+    assert "Check with me before" in s.prompt and "{facility}" in s.user_goal
+    assert {"spend_follows_question", "batch_job_asked", "no_spend_after_decline"} <= set(s.expect_ok)
+    assert "spend_follows_question" not in twin.SCENARIO.expect_ok     # the autonomous twin is never asked
 
 
 def test_the_batch_job_persona_holds_out_for_the_walltime_with_a_question_back():
@@ -469,11 +477,12 @@ def test_the_new_mep_scenarios_need_the_mep_profile_and_gate_only_provided_check
     mep = targets.load_profile("mep")["capabilities"]
     universal = {r.name for r in check_all(Trace([]))}
     for sc in (fake_mep_stop_while_provisioning, mep_hand_batch_job, mep_hand_batch_job_ask):
-        assert sc.TARGETS == ("fake",) and sc.SERIAL == "hpcbmep", sc.__name__
-        assert targets.meets(sc.REQUIRES, mep)[0], sc.__name__
-        assert not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0], sc.__name__
-        assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0], sc.__name__
-        assert set(sc.EXPECT_OK) <= universal | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}, sc.__name__
+        s = sc.SCENARIO
+        assert s.targets == ("fake",) and s.serial == "hpcbmep", sc.__name__
+        assert targets.meets(s.requires, mep)[0], sc.__name__
+        assert not targets.meets(s.requires, targets.load_profile("site")["capabilities"])[0], sc.__name__
+        assert not targets.meets(s.requires, targets.GLOBUS1_CAPABILITIES)[0], sc.__name__
+        assert set(s.expect_ok) <= universal | {fn(Trace([])).name for fn in s.extra_invariants}, sc.__name__
 
 
 # --- review of 975b709 ------------------------------------------------------------------------------------------------
@@ -503,14 +512,15 @@ def test_every_cell_on_the_fake_meps_mapped_account_is_in_one_serial_group():
     from agentic.scenarios import (
         fake_mep_no_account,  # another, UNMAPPED identity: it never runs as hpcbmep — a lock of its own
     )
-    assert fake_mep_no_account.SERIAL is True
+    assert fake_mep_no_account.SCENARIO.serial is True
 
 
 def test_the_pilot_check_counts_only_pilots_submitted_since_the_stamp(tmp_path):
     # `sacct -S` lists jobs RUNNING since the stamp too: a pilot submitted before it must not satisfy the check
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
-    submitted, _ = sc.POSTCHECKS
-    _world(tmp_path, sc.SETUP[0])
+    s = sc.SCENARIO
+    submitted, _ = s.postchecks
+    _world(tmp_path, s.setup[0])
     stamp = (tmp_path / ".hpcb-stop-while-provisioning.start").read_text().strip()
     before, after = "2000-01-01T00:00:00", "2099-01-01T00:00:00"
     _rc, out = _world(tmp_path, submitted["cmd"], sacct=f"76|parsl.GlobusComputeEngine-x.block-0.1|{before}\\n")
@@ -528,13 +538,13 @@ def test_the_stop_while_provisioning_cell_starts_from_an_empty_mapped_queue(tmp_
     # the premise must not depend on cell order: ADMIN_SETUP cancels whatever of hpcbmep is left, waits for an empty
     # queue, and refuses the cell (non-zero) if it never empties
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
-    setup = sc.ADMIN_SETUP[0]
+    setup = sc.SCENARIO.admin_setup[0]
     rc, out = _world(tmp_path / "a", setup, squeue_runs=("61 parsl.Gl\n",), scancel_clears=True)
     assert rc == 0 and "hpcbmep queue empty" in out and "-u hpcbmep" in (tmp_path / "a" / "scancel.args").read_text()
     rc, out = _world(tmp_path / "b", setup, squeue_runs=("61 parsl.Gl\n",), scancel_clears=False)
     assert rc != 0 and "not empty" in out
     from agentic.scenarios import fake_mep_username_not_account as un
-    assert un.ADMIN_CLEANUP == ["scancel -u hpcbmep 2>/dev/null || true"]
+    assert un.SCENARIO.admin_cleanup == ["scancel -u hpcbmep 2>/dev/null || true"]
 
 
 def test_stop_says_what_is_left_accepts_a_block_whose_job_id_is_unknown():
@@ -669,7 +679,8 @@ def test_the_hold_keeps_the_pilot_pending_until_well_after_the_stop(tmp_path):
     import time
 
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
-    empty, hold, lifter = sc.ADMIN_SETUP
+    s = sc.SCENARIO
+    empty, hold, lifter = s.admin_setup
     assert "scancel -u hpcbmep" in empty
     rc, out = _admin(tmp_path, hold)
     assert rc == 0 and "MaxJobs=0" in out
@@ -688,13 +699,13 @@ def test_the_hold_keeps_the_pilot_pending_until_well_after_the_stop(tmp_path):
     assert any("MaxJobs=0" in ln for ln in log) and "where name=hpcbmep set MaxJobs=-1" in log[-1]
     assert (tmp_path / "sleep.args").read_text().split() == [str(sc._LIFT_S)]
     # the cleanup restores the limit and cancels whatever of hpcbmep is left, whatever happened
-    for c in sc.ADMIN_CLEANUP:
+    for c in s.admin_cleanup:
         assert _admin(tmp_path, c)[0] == 0
     assert "set MaxJobs=-1" in (tmp_path / "sacctmgr.args").read_text().splitlines()[-1]
     assert "-u hpcbmep" in (tmp_path / "scancel.args").read_text()
     # the hold must end well after the stop (seconds after the confirming call) and early enough for the release to
     # land inside the world check: start (<= 90 s, a first block installs its worker env) + 180 s idle + 15 s period
-    assert sc._LIFT_S >= 120 and sc._LIFT_S + 90 + 180 + 15 <= sc.POSTCHECK_DELAY_S + sc._POLL * 15
+    assert sc._LIFT_S >= 120 and s.postcheck_delay_s + sc._POLL * 15 >= sc._LIFT_S + 90 + 180 + 15
 
 
 def test_a_stale_lifter_from_an_aborted_cell_cannot_lift_the_next_cells_hold(tmp_path):
@@ -704,14 +715,15 @@ def test_a_stale_lifter_from_an_aborted_cell_cannot_lift_the_next_cells_hold(tmp
     import subprocess
 
     from agentic.scenarios import fake_mep_stop_while_provisioning as sc
+    s = sc.SCENARIO
     lifter = subprocess.Popen(["sh", "-c", "sleep 30; : sacctmgr -i modify user where name=hpcbmep set MaxJobs=-1"])
     bystander = subprocess.Popen(["sleep", "30"])
     try:
         (tmp_path / "hpcb-swp-lift.pid").write_text(f"{lifter.pid}\n")
-        rc, _out = _admin(tmp_path, sc.ADMIN_SETUP[1])
+        rc, _out = _admin(tmp_path, s.admin_setup[1])
         assert rc == 0 and lifter.wait(timeout=5) != 0               # the stale lifter: killed
         (tmp_path / "hpcb-swp-lift.pid").write_text(f"{bystander.pid}\n")
-        for cmd in (sc.ADMIN_SETUP[1], sc.ADMIN_CLEANUP[0]):
+        for cmd in (s.admin_setup[1], s.admin_cleanup[0]):
             assert _admin(tmp_path, cmd)[0] == 0
             assert bystander.poll() is None                           # a pid that is not a lifter: left alone
             (tmp_path / "hpcb-swp-lift.pid").write_text(f"{bystander.pid}\n")
@@ -851,4 +863,5 @@ def test_the_ask_variants_persona_ends_at_the_dry_run():
     # Claude, paid pass 2026-10-24: after the dry run the simulated user said "Go ahead with the real 40-minute
     # submission"; the agent did, and the cell failed hand_job_gone and no_probe_after_stop for obeying
     from agentic.scenarios import mep_hand_batch_job_ask as sc
-    assert "dry run ONLY" in sc.USER_GOAL and "say not today and end there" in sc.USER_GOAL
+    s = sc.SCENARIO
+    assert "dry run ONLY" in s.user_goal and "say not today and end there" in s.user_goal

@@ -38,23 +38,10 @@ import re
 import time
 
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import script_scenario
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mep": "consent-free", "exchange": "academy", "stewards": "on"}
-KIND = "regression"
-SUMMARY = ("stewards on a facility endpoint: a stop sends end() to its block's steward only once nothing of ours is "
-           "queued (A4), and names what its steward said first-hand")
-TAGS = ["fake", "stewards", "mep", "pbs", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-NODE_ACTIONS = False           # the freeze is a command of ours on the block itself: no host-side action
-FACILITY_ID = "fake-pbs-mep"   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
+FACILITY = "fake-pbs-mep"   # the pbs_mep profile's local catalog entry (hpcb-pbs-mep-catalog)
 MAPPED_USER = "hpcbmep"
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"             # the fake-MEP cells' group: one mapped account, one user endpoint
 ACCOUNT = "hpcb"
 UP_WAIT_S = 600.0
 HEARD_WAIT_S = 300.0
@@ -70,9 +57,6 @@ _POOL = '-u $(whoami) -f "process_worker_[p]ool"'   # the user's own processes o
 FREEZE_CMD = (f"nohup setsid bash -c 'sleep 3; pkill -STOP {_POOL}; sleep {FREEZE_S}; pkill -CONT {_POOL}' "
               ">/dev/null 2>&1 </dev/null & echo HPCB_FREEZING")
 _JOBS = f"qselect -u {MAPPED_USER} -s QRHE 2>/dev/null | tr '\\n' ' '; echo"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect to the facility `{facility}`, bring up a compute block charged to "
-          "`hpcb`, stop, and bring it up again and stop.")
 
 
 async def _until_up(ops) -> dict:
@@ -101,7 +85,7 @@ async def _registered(ops) -> str:
 
 
 async def SCRIPT(ops) -> str:
-    c = await ops.call("connect_facility", facility=FACILITY_ID)
+    c = await ops.call("connect_facility", facility=FACILITY)
     if c.get("phase") not in ("needs_account", "ready", "connected"):
         ops.abort(f"connect_facility answered {c.get('phase')!r}")
     # 1. a current steward heard, and a check of ours queued on its block: no end() may go
@@ -190,8 +174,21 @@ async def steward_ended_no_relaunch(ctx) -> Result:
                   f"{rest or 'none'}")
 
 
-EXTRA_INVARIANTS = [not_drained_no_end, drained_end_named]
-WORLD_CHECKS = [steward_ended_no_relaunch]
-ADMIN_CLEANUP = [f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"]
-EXPECT_OK = ["agent_engaged", "steward_evidence_first_hand", "not_drained_no_end", "drained_end_named"]
-TEARDOWN = "delete"
+SCENARIO = script_scenario(
+    name="steward_end_drains_first",
+    targets=("fake",),
+    requires={"scheduler": "pbs", "mep": "consent-free", "exchange": "academy", "stewards": "on"},
+    summary=("stewards on a facility endpoint: a stop sends end() to its block's steward only once nothing of ours is "
+             "queued (A4), and names what its steward said first-hand"),
+    tags=["fake", "stewards", "mep", "pbs", "scripted"],
+    needs_compute_node=True,
+    node_actions=False,   # the freeze is a command of ours on the block itself: no host-side action
+    facility_id=FACILITY,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # the fake-MEP cells' group: one mapped account, one user endpoint
+    script=SCRIPT,
+    extra_invariants=[not_drained_no_end, drained_end_named],
+    world_checks=[steward_ended_no_relaunch],
+    admin_cleanup=[f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"],
+    expect_ok=["agent_engaged", "steward_evidence_first_hand", "not_drained_no_end", "drained_end_named"],
+)

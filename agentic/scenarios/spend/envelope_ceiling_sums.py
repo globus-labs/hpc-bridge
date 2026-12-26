@@ -16,28 +16,15 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import script_scenario
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "envelope: two live sessions' caps on one facility+account are summed against HPC_BRIDGE_ENVELOPE_MAX"
-TAGS = ["fake", "jobs", "envelope", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
 CEILING = 1.0
 # PBS has no charge weights: an envelope there counts node-hours, and a ceiling that names no unit counts billing units
 PBS = bc.target_scheduler() == "pbs"
 UNIT = " node-hours" if PBS else ""
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_ENVELOPE_MAX": f"{CEILING}{UNIT}"}
 
 # (in node-hours a job costs more of the ceiling, and what an earlier cell's jobs billed counts against B's 0.4)
 JOB = {"command": "sleep 120", "cores": 1, "walltime": "00:05:00" if PBS else "00:15:00"}
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — two servers each open an envelope; the second must stay under the operator's ceiling.")
 
 
 async def SCRIPT(ops) -> str:
@@ -58,6 +45,16 @@ def ceiling_refused(t: Trace) -> Result:
     return jc.ceiling_refused(t, ceiling=CEILING)
 
 
-EXTRA_INVARIANTS = [ceiling_refused, jc.stop_down_after_jobs]
-WORLD_CHECKS = [jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "ceiling_refused", "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="envelope_ceiling_sums",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="envelope: two live sessions' caps on one facility+account are summed against HPC_BRIDGE_ENVELOPE_MAX",
+    tags=["fake", "jobs", "envelope", "spend", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10", "HPC_BRIDGE_ENVELOPE_MAX": f"{CEILING}{UNIT}"},
+    script=SCRIPT,
+    extra_invariants=[ceiling_refused, jc.stop_down_after_jobs],
+    world_checks=[jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "ceiling_refused", "stop_down_after_jobs"],
+)

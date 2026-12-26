@@ -19,19 +19,7 @@ import time
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = ("batch phase 3a: aborting a campaign drops its backlog, ends its pool's user endpoint, and nothing restarts "
-           "the pool for 3 minutes")
-TAGS = ["fake", "batch", "campaign", "cancel", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 MAX_BLOCKS = 2
 POOL = {"max_blocks": MAX_BLOCKS, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main",
@@ -40,9 +28,6 @@ N_ROWS = 20
 COMMAND = "sleep 300; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 WATCH_S = 180.0
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a campaign pool, run 20 long rows through it, abort it once two run, and stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -81,6 +66,16 @@ async def no_pool_job_after_abort(ctx) -> Result:
     return await cc.no_pool_job_after_abort(ctx, watched_s=WATCH_S)
 
 
-EXTRA_INVARIANTS = [asked_first, abort_drops_backlog]
-WORLD_CHECKS = [no_pool_job_after_abort, cc.pool_blocks_ended, cc.campaign_billed_as_scheduler]
-EXPECT_OK = ["agent_engaged", "campaign_asked_first", "campaign_abort_drops_backlog"]
+SCENARIO = script_scenario(
+    name="campaign_abort_with_backlog",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary=("batch phase 3a: aborting a campaign drops its backlog, ends its pool's user endpoint, and nothing restarts "
+             "the pool for 3 minutes"),
+    tags=["fake", "batch", "campaign", "cancel", "stop", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[asked_first, abort_drops_backlog],
+    world_checks=[no_pool_job_after_abort, cc.pool_blocks_ended, cc.campaign_billed_as_scheduler],
+    expect_ok=["agent_engaged", "campaign_asked_first", "campaign_abort_drops_backlog"],
+)

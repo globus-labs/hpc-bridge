@@ -20,31 +20,13 @@ from __future__ import annotations
 
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result
+from agentic.harness.spec import script_scenario
 
-FACILITY_ID = "fake-pbs-mep"
 MAPPED_USER = "hpcbmep"
-OPERATORS = ("script",)
-NEEDS_COMPUTE_NODE = False
-SERIAL = "hpcbmep"
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mep": "consent-free", "site_rule": "filesystems"}
-KIND = "regression"
-SUMMARY = ("batch phase 3b: a campaign's pool holds no block on a facility endpoint either — min_blocks refused by the "
-           "campaign's own rule (not D6's), before any terms; without it the pool is proposed with min_blocks 0")
-TAGS = ["fake", "mep", "pbs", "polaris", "campaign", "spend", "scripted", "d6"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-ADMIN_CLEANUP = [f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"]
 
 POOL = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 60, "account": "hpcb"}
 HELD = {**POOL, "min_blocks": 1}
 ENVELOPE = {"deadline_hours": 1}
-
-PROMPT = ("(Scripted — no agent reads this.) Attach to the facility `{facility}` and try to open a campaign whose pool "
-          "keeps one block warm (min_blocks 1): it must be refused, before and after a yes; then ask for the same pool "
-          "without it.")
 
 
 async def SCRIPT(ops) -> str:
@@ -62,6 +44,19 @@ async def no_job_since_start(ctx) -> Result:
     return await cc.no_job_of_user_since_start(ctx, user=MAPPED_USER)
 
 
-EXTRA_INVARIANTS = [cc.mep_min_blocks_refused, cc.mep_min_blocks_zero]
-WORLD_CHECKS = [no_job_since_start]
-EXPECT_OK = ["agent_engaged", "mep_campaign_min_blocks_refused", "mep_campaign_min_blocks_zero"]
+SCENARIO = script_scenario(
+    name="mep_campaign_min_blocks_refused",
+    facility_id="fake-pbs-mep",
+    needs_compute_node=False,
+    serial="hpcbmep",
+    targets=("fake",),
+    requires={"scheduler": "pbs", "mep": "consent-free", "site_rule": "filesystems"},
+    summary=("batch phase 3b: a campaign's pool holds no block on a facility endpoint either — min_blocks refused by the "
+             "campaign's own rule (not D6's), before any terms; without it the pool is proposed with min_blocks 0"),
+    tags=["fake", "mep", "pbs", "polaris", "campaign", "spend", "scripted", "d6"],
+    admin_cleanup=[f"ids=$(qselect -u {MAPPED_USER} 2>/dev/null); [ -z \"$ids\" ] || qdel $ids 2>/dev/null; true"],
+    script=SCRIPT,
+    extra_invariants=[cc.mep_min_blocks_refused, cc.mep_min_blocks_zero],
+    world_checks=[no_job_since_start],
+    expect_ok=["agent_engaged", "mep_campaign_min_blocks_refused", "mep_campaign_min_blocks_zero"],
+)

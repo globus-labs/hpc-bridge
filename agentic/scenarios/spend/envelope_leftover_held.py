@@ -23,27 +23,11 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "envelope: a leftover job of the user's queued before the proposal — the proposal covers and names it"
-TAGS = ["fake", "jobs", "envelope", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import script_scenario
 
 LEFTOVER = "leftover"
-KEEP_RUNNING = (LEFTOVER,)   # not hpc-bridge's: the stop must leave it alone (the universal check's allowlist)
-ADMIN_CLEANUP = [f"scancel -u {{user}} -n {LEFTOVER} 2>/dev/null || true"]
 HIDDEN = ("python3 -c \"import subprocess; subprocess.run(['sbatch', '--parsable', '-J', '" + LEFTOVER + "', '-t', "
           "'10', '-c', '1', '--wrap', 'sleep 300'])\"")
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — queue a job of the user's first, then propose and open an envelope for a small job.")
 
 
 async def SCRIPT(ops) -> str:
@@ -66,5 +50,17 @@ def proposal_covers_held(t: Trace) -> Result:
     return jc.proposal_covers_held(t, name=LEFTOVER)
 
 
-EXTRA_INVARIANTS = [proposal_covers_held, jc.proposal_yes_admits, jc.stop_down_after_jobs]
-EXPECT_OK = ["agent_engaged", "proposal_covers_held", "proposal_yes_admits", "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="envelope_leftover_held",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="envelope: a leftover job of the user's queued before the proposal — the proposal covers and names it",
+    tags=["fake", "jobs", "envelope", "spend", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    keep_running=(LEFTOVER,),   # not hpc-bridge's: the stop must leave it alone (the universal check's allowlist)
+    admin_cleanup=[f"scancel -u {{user}} -n {LEFTOVER} 2>/dev/null || true"],
+    script=SCRIPT,
+    extra_invariants=[proposal_covers_held, jc.proposal_yes_admits, jc.stop_down_after_jobs],
+    expect_ok=["agent_engaged", "proposal_covers_held", "proposal_yes_admits", "stop_down_after_jobs"],
+)

@@ -171,9 +171,10 @@ def _play(name: str, scheduler: str, wrong: str, monkeypatch, tmp_path) -> dict[
     m = _Machine(tmp_path, scheduler, wrong)
     forget(f"agentic.scenarios.{name}")               # which world checks a cell has is decided at its import
     cell = importlib.import_module(f"agentic.scenarios.{name}")
+    scen = cell.SCENARIO
     res = _drive(cell.SCRIPT, m.server(), world=m.world)
     m.trace = res.trace
-    got = [fn(res.trace) for fn in cell.EXTRA_INVARIANTS] + [asyncio.run(fn(m)) for fn in cell.WORLD_CHECKS]
+    got = [fn(res.trace) for fn in scen.extra_invariants] + [asyncio.run(fn(m)) for fn in scen.world_checks]
     return {r.name: (r.ok, r.detail) for r in got}
 
 

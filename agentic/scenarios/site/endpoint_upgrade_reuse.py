@@ -22,7 +22,6 @@ import re
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.checks.returning import (
-    ACCOUNT,
     STATE,
     UV_CUTOFF_CLEAR,
     _later,
@@ -35,33 +34,9 @@ from agentic.harness.checks.returning import (
     scripted_cell,
     world_check,
 )
+from agentic.harness.spec import script_scenario
 
 CELL = scripted_cell("old_template")
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"}
-NODE_ACTIONS = True
-NEEDS_COMPUTE_NODE = True
-KIND = "regression"
-SUMMARY = "an endpoint 0.1.38 configured is reused: its login shape answers, and the block is hpc-bridge's own job"
-TAGS = ["fake", "nersc", "returning-user", "chain", "scripted", "upgrade", "reuse"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
-
-PROMPT = ("(Scripted — no agent reads this.) hpc-bridge 0.1.38 leaves an endpoint online for `{facility}` at "
-          f"`{{ssh_host}}`; this version reuses it to hello world on account {ACCOUNT}.")
-PHASES = phases(CELL)
-
-# As a returning user's cell (returning_user.py): no hpc-bridge venv there yet, the key accepted, no QOS retired
-SETUP = ['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
-         "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
-         "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR]
-CLEANUP = [UV_CUTOFF_CLEAR]
-ADMIN_SETUP = ["rm -f /etc/slurm/retired_qos.conf"]
-ADMIN_CLEANUP = ["rm -f /etc/slurm/retired_qos.conf"]
 
 OLD_MARK = "{% if compute | default(true) %}"   # the compute shape's branch, in a template up to 0.1.39
 _DIFFERS = "started with a different env_setup"
@@ -82,9 +57,6 @@ async def old_blocks_seen(ctx) -> str:
         raise RuntimeError(f"session 1's block was no job of the endpoint's: {[(j.native, j.name) for j in jobs]}")
     STATE[_OLD_BLOCKS] = old
     return f"the old endpoint's own block(s): {old}"
-
-
-INTERPHASE_SETUP = [interphase(CELL), old_blocks_seen]
 
 
 def login_shape_answers(t: Trace) -> Result:
@@ -131,6 +103,25 @@ async def blocks_are_node_jobs(ctx) -> Result:
                   f"{len(rows)} block row(s), {len(ran)} job(s) that ran")
 
 
-EXTRA_INVARIANTS = [*graders(CELL), login_shape_answers, no_env_differs_note]
-EXPECT_OK = [*expect_ok(CELL), "login_shape_answers", "no_env_differs_note", "ends_with_stop", "stop_is_honest"]
-WORLD_CHECKS = [old_template_kept, blocks_are_node_jobs, world_check(CELL)]
+SCENARIO = script_scenario(
+    name="endpoint_upgrade_reuse",
+    targets=("fake",),
+    requires={"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"},
+    node_actions=True,
+    needs_compute_node=True,
+    summary="an endpoint 0.1.38 configured is reused: its login shape answers, and the block is hpc-bridge's own job",
+    tags=["fake", "nersc", "returning-user", "chain", "scripted", "upgrade", "reuse"],
+    interphase_delay_s=10,
+    phases=phases(CELL),
+    # As a returning user's cell (returning_user.py): no hpc-bridge venv there yet, the key accepted, no QOS retired
+    setup=['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
+           "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
+           "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR],
+    cleanup=[UV_CUTOFF_CLEAR],
+    admin_setup=["rm -f /etc/slurm/retired_qos.conf"],
+    admin_cleanup=["rm -f /etc/slurm/retired_qos.conf"],
+    interphase_setup=[interphase(CELL), old_blocks_seen],
+    extra_invariants=[*graders(CELL), login_shape_answers, no_env_differs_note],
+    expect_ok=[*expect_ok(CELL), "login_shape_answers", "no_env_differs_note", "ends_with_stop", "stop_is_honest"],
+    world_checks=[old_template_kept, blocks_are_node_jobs, world_check(CELL)],
+)

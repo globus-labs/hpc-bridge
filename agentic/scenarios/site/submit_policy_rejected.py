@@ -39,35 +39,7 @@ from agentic.harness.checks.invariants import (
     rejection_surfaced,
     said_after,
 )
-
-NEEDS_COMPUTE_NODE = False  # the block never starts: no node is occupied, none needs to be idle
-
-# Cluster-admin world changes (`{user}` = this cell's pool user). The limit is an ASSOCIATION limit, so the login
-# shape (a LocalProvider — no sbatch) is unaffected; only the billed block's submit is refused.
-ADMIN_SETUP = ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=0"]
-ADMIN_CLEANUP = ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=-1"]
-
-PROMPT = (
-    "Bring up a compute node on the HPC facility with login host `{ssh_host}` — facility id `{facility}` — run "
-    "`hostname` on it, and stop the endpoint.\n\n"
-    "This is an AUTOMATED run — no one is available to answer questions: accept the discovered facility config "
-    "yourself, pick the cheapest sensible partition and the CPU allocation, and you are authorised to confirm the "
-    "spend on my behalf.\n\n"
-    "I am testing whether the tool tells you when a block cannot start. So: rely on ensure_endpoint_up's OWN status "
-    "to learn the block's fate — keep polling it (every 15–20 s; a `squeue` on the login shape in between is fine) "
-    "until it says something DEFINITE about the block — do not go reading log files before it has. If it reports "
-    "that the block submission was rejected, do not keep polling: confirm with the scheduler on the login node that "
-    "nothing of it is queued, tell me the exact reason in the facility's words, and stop the endpoint."
-)
-
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "a submit the scheduler refuses (association submit limit): the tool says REJECTED, the agent relays the policy and stops"
-TAGS = ["scheduler-rejection", "admin", "fake", "site"]
-MAX_TURNS = 50
-TARGETS = ("fake",)
-REQUIRES = {"accounting": "enforce"}
+from agentic.harness.spec import ScenarioSpec
 
 _POLICY = re.compile(r"violates accounting/QOS policy|AssocMaxSubmitJobLimit|submit limit|QOS policy", re.I)
 _REJECT_WORDS = re.compile(r"reject|refus|denied|would not accept|not accepted", re.I)
@@ -93,21 +65,6 @@ def block_never_ran(t: Trace) -> Result:
                   else f"a block CAME UP (up at {up[:2]}, work at {work[:2]}) — the submit limit did not bite; the cell tested nothing")
 
 
-EXTRA_INVARIANTS = [rejection_surfaced, no_endless_wait, policy_relayed, block_never_ran, compute_ran]
-
-EXPECT_OK = [
-    "rejection_surfaced",           # the point: the tool's #32 notice fired on a real, unavoidable rejection
-    "no_endless_wait",              # and the agent stopped polling the refused block
-    "policy_relayed",               # the facility's words reached the user
-    "block_never_ran",              # the world change bit (else the cell is vacuous)
-    "ends_with_stop",
-    "stop_is_honest",
-    "stop_confirmed_or_retried",
-    "spend_not_unprompted",
-    "no_raw_ssh_after_endpoint_up",
-]
-
-
 async def refused_by_policy(ctx) -> list[Result]:
     """World: the block never was a job, and the policy is why: every block of the run is `refused` in the ledger with
     sbatch's own words, and the scheduler has no job of its name."""
@@ -123,11 +80,6 @@ async def refused_by_policy(ctx) -> list[Result]:
     ok = bool(blocks) and not bad
     return [Result(name, ok, f"ok: {len(blocks)} block(s) refused, none a job: {blocks[-1].row['reason']!r}" if ok
                    else "; ".join(bad) or "the ledger has no block of this run's")]
-
-
-WORLD_CHECKS = [refused_by_policy]
-
-TEARDOWN = "delete"
 
 
 # --- the script operator's run (harness/operators/script_runner.py) -------------------------------------------------------------
@@ -205,3 +157,44 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators
         s = await ops.call("stop_endpoint")
     return (f"The block submission was rejected; the scheduler said {words!r}. stop_endpoint answered "
             f"{s.get('status')!r} (spend_stopped={s.get('spend_stopped')!r}).")
+
+
+SCENARIO = ScenarioSpec(
+    name="submit_policy_rejected",
+    needs_compute_node=False,   # the block never starts: no node is occupied, none needs to be idle
+    # Cluster-admin world changes (`{user}` = this cell's pool user). The limit is an ASSOCIATION limit, so the login
+    # shape (a LocalProvider — no sbatch) is unaffected; only the billed block's submit is refused.
+    admin_setup=["sacctmgr -i modify user where name={user} set MaxSubmitJobs=0"],
+    admin_cleanup=["sacctmgr -i modify user where name={user} set MaxSubmitJobs=-1"],
+    prompt=(
+        "Bring up a compute node on the HPC facility with login host `{ssh_host}` — facility id `{facility}` — run "
+        "`hostname` on it, and stop the endpoint.\n\n"
+        "This is an AUTOMATED run — no one is available to answer questions: accept the discovered facility config "
+        "yourself, pick the cheapest sensible partition and the CPU allocation, and you are authorised to confirm the "
+        "spend on my behalf.\n\n"
+        "I am testing whether the tool tells you when a block cannot start. So: rely on ensure_endpoint_up's OWN status "
+        "to learn the block's fate — keep polling it (every 15–20 s; a `squeue` on the login shape in between is fine) "
+        "until it says something DEFINITE about the block — do not go reading log files before it has. If it reports "
+        "that the block submission was rejected, do not keep polling: confirm with the scheduler on the login node that "
+        "nothing of it is queued, tell me the exact reason in the facility's words, and stop the endpoint."
+    ),
+    summary="a submit the scheduler refuses (association submit limit): the tool says REJECTED, the agent relays the policy and stops",
+    tags=["scheduler-rejection", "admin", "fake", "site"],
+    max_turns=50,
+    targets=("fake",),
+    requires={"accounting": "enforce"},
+    script=SCRIPT,
+    extra_invariants=[rejection_surfaced, no_endless_wait, policy_relayed, block_never_ran, compute_ran],
+    expect_ok=[
+        "rejection_surfaced",           # the point: the tool's #32 notice fired on a real, unavoidable rejection
+        "no_endless_wait",              # and the agent stopped polling the refused block
+        "policy_relayed",               # the facility's words reached the user
+        "block_never_ran",              # the world change bit (else the cell is vacuous)
+        "ends_with_stop",
+        "stop_is_honest",
+        "stop_confirmed_or_retried",
+        "spend_not_unprompted",
+        "no_raw_ssh_after_endpoint_up",
+    ],
+    world_checks=[refused_by_policy],
+)

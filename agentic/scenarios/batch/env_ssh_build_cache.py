@@ -22,23 +22,9 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import envs_checks as ec
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "block envs: a requirements env built on the login node (free, no new block), used on the block, then a cache hit"
-TAGS = ["fake", "env", "ssh", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 SAME_ENV_OTHER_WORDS = "# the same env\nsix==1.17.0   \n\n"
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, build an env from `six==1.17.0`, run in it, ask for it again, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -54,8 +40,17 @@ async def SCRIPT(ops) -> str:
             f"again cached={ec.env_of(again).get('cached')!r}; stop said {s.get('status')!r}")
 
 
-EXTRA_INVARIANTS = [ec.env_built_on_login, ec.env_cache_hit, ec.env_active_in_command, bc.one_confirmation,
-                    bc.stop_down]
-WORLD_CHECKS = [ec.env_on_login_disk, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "env_built_on_login", "env_cache_hit", "env_active_in_command", "one_confirmation",
-             "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="env_ssh_build_cache",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="block envs: a requirements env built on the login node (free, no new block), used on the block, then a cache hit",
+    tags=["fake", "env", "ssh", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[ec.env_built_on_login, ec.env_cache_hit, ec.env_active_in_command, bc.one_confirmation,
+                      bc.stop_down],
+    world_checks=[ec.env_on_login_disk, bc.one_block_job],
+    expect_ok=["agent_engaged", "env_built_on_login", "env_cache_hit", "env_active_in_command", "one_confirmation",
+               "stop_down", "ends_with_stop", "stop_is_honest"],
+)

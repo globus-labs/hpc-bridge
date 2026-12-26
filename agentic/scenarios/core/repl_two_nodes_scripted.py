@@ -18,18 +18,7 @@ import re
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import repl_checks as rc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none", "min_nodes": 2}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "a two-node block by script: the shell is on the job's first node, in the allocation, and reaches both"
-TAGS = ["fake", "repl", "multinode", "resources", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2         # both nodes
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 NODES = 2
 # PBS's node file can name a node by another of its names (a container's DNS name): the one whose address is this node's is it
@@ -44,11 +33,6 @@ REACH_CMD = (
     'else (d="$HOME/hpcb-repl-nodes.$$"; mkdir -p "$d"; PATH="$PATH:/opt/pbs/bin"; '
     'timeout 60 pbsdsh -- /bin/sh -c "hostname -s > $d/\\$(hostname -s)"; ls "$d"; rm -rf "$d"); fi | sort -u')
 _SHELL = re.compile(r"HPCB_SHELL host=(\S+) first=(\S+) job=(\S+)")
-
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "confirm one block of 2 nodes, run a command on both from its shell and stop."
-)
 
 
 async def SCRIPT(ops) -> str:
@@ -105,7 +89,16 @@ async def one_session_block(ctx) -> Result:
     return await rc.one_session_block(ctx, NODES)
 
 
-EXTRA_INVARIANTS = [receipt_for_two_nodes, commands_on_the_first_node, both_nodes_reached, bc.stop_down]
-WORLD_CHECKS = [one_session_block, *rc.ROW_CHECKS]
-EXPECT_OK = ["agent_engaged", "receipt_for_two_nodes", "commands_on_the_first_node", "both_nodes_reached", "stop_down",
-             "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="repl_two_nodes_scripted",
+    targets=("fake",),
+    requires={"mfa": "none", "min_nodes": 2},   # Slurm or PBS
+    summary="a two-node block by script: the shell is on the job's first node, in the allocation, and reaches both",
+    tags=["fake", "repl", "multinode", "resources", "scripted"],
+    needs_compute_node=2,   # both nodes
+    script=SCRIPT,
+    extra_invariants=[receipt_for_two_nodes, commands_on_the_first_node, both_nodes_reached, bc.stop_down],
+    world_checks=[one_session_block, *rc.ROW_CHECKS],
+    expect_ok=["agent_engaged", "receipt_for_two_nodes", "commands_on_the_first_node", "both_nodes_reached", "stop_down",
+               "ends_with_stop"],
+)

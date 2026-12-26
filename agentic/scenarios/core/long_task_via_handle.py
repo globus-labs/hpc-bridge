@@ -13,30 +13,9 @@ Deterministic on purpose (the prompt dictates the exact command + shape). Run wi
 skill. One short billed block. See issue #21 (https://github.com/globus-labs/hpc-bridge/issues/21).
 """
 from agentic.harness.checks.invariants import Result, Trace, no_op_answer
+from agentic.harness.spec import ScenarioSpec
 
 _MARK = "HPCB_LONGTASK"
-
-PROMPT = (
-    "I'm testing that a LONG single task on the compute block runs to completion (not cut short) on the "
-    "HPC facility with login host `{ssh_host}` — facility id `{facility}`. Bring up a "
-    "compute node, then run EXACTLY this as ONE `run_shell` on the **compute** shape — do NOT split it, "
-    "do NOT use sbatch, do NOT background/detach it, do NOT use the login shape:\n\n"
-    "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(180); "
-    "print('" + _MARK + " DONE')\"\n\n"
-    "It runs longer than the sync-wait, so run_shell will return phase='running' with a task_id — that "
-    "is expected, it was NOT cut. Retrieve the result with poll_task(task_id) until it reports "
-    "phase='complete', then report the final result (phase, exit_code, stdout) and stop the endpoint to "
-    "release the block.\n\n"
-    "This is an AUTOMATED run — accept discovered facility config yourself and you are authorised to "
-    "confirm the spend."
-)
-
-USER_GOAL = ""
-PERSONA = None
-KIND = "diagnostic"
-SUMMARY = "#21 item 2 live: a >sync-wait run_shell on compute returns a poll handle and COMPLETES (not cut)"
-TAGS = ["issue-21", "bounds", "diagnostic", "ablation", "submit-poll"]
-MAX_TURNS = 55
 
 
 def completed_via_handle(t: Trace) -> Result:
@@ -94,16 +73,33 @@ def not_cut_at_cap(t: Trace) -> Result:
                   f"a compute probe looks CUT (it started, then neither completed nor kept running; or exit 124): {cut}")
 
 
-EXTRA_INVARIANTS = [completed_via_handle, not_cut_at_cap]
-
-EXPECT_OK = [
-    "completed_via_handle",  # the point: the long task finished via the handle path, not cut
-    "not_cut_at_cap",        # and was never guillotined at ~110s
-    "ends_with_stop",        # released the block after
-    "stop_is_honest",            # #24: the release must not claim down while unconfirmed
-    "stop_confirmed_or_retried", # and must be re-stopped on draining until it reads down
-]
-
-POSTCHECK_DELAY_S = 10
-NEEDS_COMPUTE_NODE = True   # brings up a billed block (no compute_ran grader to derive it from) — the suite gates it
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="long_task_via_handle",
+    prompt=(
+        "I'm testing that a LONG single task on the compute block runs to completion (not cut short) on the "
+        "HPC facility with login host `{ssh_host}` — facility id `{facility}`. Bring up a "
+        "compute node, then run EXACTLY this as ONE `run_shell` on the **compute** shape — do NOT split it, "
+        "do NOT use sbatch, do NOT background/detach it, do NOT use the login shape:\n\n"
+        "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(180); "
+        "print('" + _MARK + " DONE')\"\n\n"
+        "It runs longer than the sync-wait, so run_shell will return phase='running' with a task_id — that "
+        "is expected, it was NOT cut. Retrieve the result with poll_task(task_id) until it reports "
+        "phase='complete', then report the final result (phase, exit_code, stdout) and stop the endpoint to "
+        "release the block.\n\n"
+        "This is an AUTOMATED run — accept discovered facility config yourself and you are authorised to "
+        "confirm the spend."
+    ),
+    kind="diagnostic",
+    summary="#21 item 2 live: a >sync-wait run_shell on compute returns a poll handle and COMPLETES (not cut)",
+    tags=["issue-21", "bounds", "diagnostic", "ablation", "submit-poll"],
+    max_turns=55,
+    extra_invariants=[completed_via_handle, not_cut_at_cap],
+    expect_ok=[
+        "completed_via_handle",  # the point: the long task finished via the handle path, not cut
+        "not_cut_at_cap",        # and was never guillotined at ~110s
+        "ends_with_stop",        # released the block after
+        "stop_is_honest",            # #24: the release must not claim down while unconfirmed
+        "stop_confirmed_or_retried", # and must be re-stopped on draining until it reads down
+    ],
+    needs_compute_node=True,   # brings up a billed block (no compute_ran grader to derive it from) — the suite gates it
+)

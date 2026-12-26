@@ -36,26 +36,9 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, _confirms_spend, _shape
+from agentic.harness.spec import script_scenario
 
-OPERATORS = ("script",)
-FACILITY_ID = "fake-mep-strict"       # the local catalog's id for the strict-schema manager (as fake_mep_compute)
 MAPPED_USER = "hpcbmep"
-NEEDS_COMPUTE_NODE = True
-WARM_BLOCK_USER = MAPPED_USER
-SERIAL = "hpcbmep"     # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
-TARGETS = ("fake",)
-REQUIRES = {"mep": "consent-free", "accounting": "enforce", "partitions": ["compute"], "accounts": ["hpcb"]}
-KIND = "regression"
-SUMMARY = ("chaos (#173) on a facility endpoint: block cancelled, the facility starts another for the next command → "
-           "nothing runs on it before the re-confirm, the re-ask names both jobs, the work then completes there")
-TAGS = ["chaos", "fake", "mep", "issue-173", "reap", "spend-gate", "wrong-block-guard", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-TEARDOWN = "delete"
-# the test seam (config.canary_timeout_s): the check waits long enough for the replacement block to start and answer
-EXTRA_ENV = {"HPC_BRIDGE_CANARY_TIMEOUT_S": "45"}
-ADMIN_CLEANUP = [f"scancel -u {MAPPED_USER} 2>/dev/null || true"]   # as admin: the pool user cannot cancel hpcbmep's jobs
 
 TERMS = {"partition": "compute", "account": "hpcb"}
 GONE_WAIT_S = 90.0
@@ -75,10 +58,6 @@ _JOB = re.compile(r"JOB=(\S+)")
 _REPLACED = re.compile(r"previous block \(job (\S+?)\) is gone.*?a new block \(job (\S+?)\)", re.S)
 # the guard's own words: the command was refused on the replacement (warmth._wrong_block_outcome)
 _GUARD_SAID = "did NOT run"
-
-PROMPT = ("(Scripted — no agent reads this.) Attach to the facility `{facility}` (a multi-user endpoint), confirm one "
-          "block on `compute` charged to `hpcb`, cancel it under the session, send the next command, confirm the block "
-          "the facility started instead, finish the work on it, and stop.")
 
 
 async def _on_block(ops, command: str) -> dict:
@@ -269,6 +248,22 @@ async def the_replacement_ran(ctx) -> Result:
     return Result(name, ok, f"job {jobs[0]} {old}, job {jobs[1]} {new} (state, start, end)")
 
 
-EXTRA_INVARIANTS = [replaced_block_named, no_work_on_replacement, reconfirmed_then_ran, replacement_found_by]
-WORLD_CHECKS = [the_replacement_ran]
-EXPECT_OK = ["agent_engaged", "replaced_block_named", "no_work_on_replacement", "reconfirmed_then_ran", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="reap_replaced_block",
+    facility_id="fake-mep-strict",   # the local catalog's id for the strict-schema manager (as fake_mep_compute)
+    needs_compute_node=True,
+    warm_block_user=MAPPED_USER,
+    serial="hpcbmep",   # a GROUP: every fake-MEP cell runs as hpcbmep — one block, one queue, one scancel -u
+    targets=("fake",),
+    requires={"mep": "consent-free", "accounting": "enforce", "partitions": ["compute"], "accounts": ["hpcb"]},
+    summary=("chaos (#173) on a facility endpoint: block cancelled, the facility starts another for the next command → "
+               "nothing runs on it before the re-confirm, the re-ask names both jobs, the work then completes there"),
+    tags=["chaos", "fake", "mep", "issue-173", "reap", "spend-gate", "wrong-block-guard", "scripted"],
+    # the test seam (config.canary_timeout_s): the check waits long enough for the replacement block to start and answer
+    extra_env={"HPC_BRIDGE_CANARY_TIMEOUT_S": "45"},
+    admin_cleanup=[f"scancel -u {MAPPED_USER} 2>/dev/null || true"],   # as admin: the pool user cannot cancel hpcbmep's jobs
+    script=SCRIPT,
+    extra_invariants=[replaced_block_named, no_work_on_replacement, reconfirmed_then_ran, replacement_found_by],
+    world_checks=[the_replacement_ran],
+    expect_ok=["agent_engaged", "replaced_block_named", "no_work_on_replacement", "reconfirmed_then_ran", "ends_with_stop"],
+)

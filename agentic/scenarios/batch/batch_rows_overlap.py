@@ -23,18 +23,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch row sizing: 8 one-CPU rows on a 4-CPU block — at least 3 really run at once, each pinned to its own CPU"
-TAGS = ["fake", "batch", "sizing", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 N_ROWS = 8
 TASK_WALLTIME_S = 120
@@ -42,9 +31,6 @@ BLOCK_CPUS = 4                # the default profile's nodes (slurm.conf CPUs=4)
 AT_LEAST = 3                  # 4 CPUs at 1 per row, the interactive worker beside (it may take the 4th CPU's worker)
 COMMAND = sc.probe(1, "sleep 20")
 ROWS = [{"n": i} for i in range(N_ROWS)]
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, run 8 one-CPU rows of `sleep 20` through run_batch, collect, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -68,6 +54,15 @@ async def cpus_never_oversubscribed(ctx) -> Result:
     return await sc.cpus_never_oversubscribed(ctx, block_cpus=BLOCK_CPUS)
 
 
-EXTRA_INVARIANTS = [batch_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [rows_overlap, cpus_never_oversubscribed, sc.nproc_matches_cores, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "batch_done", "one_confirmation", "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_rows_overlap",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch row sizing: 8 one-CPU rows on a 4-CPU block — at least 3 really run at once, each pinned to its own CPU",
+    tags=["fake", "batch", "sizing", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[batch_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[rows_overlap, cpus_never_oversubscribed, sc.nproc_matches_cores, bc.one_block_job],
+    expect_ok=["agent_engaged", "batch_done", "one_confirmation", "stop_down", "ends_with_stop", "stop_is_honest"],
+)

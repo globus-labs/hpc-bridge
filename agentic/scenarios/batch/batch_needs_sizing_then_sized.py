@@ -22,18 +22,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch row sizing: no size and no block → needs_sizing with the facts; the sized call asks for the derived block"
-TAGS = ["fake", "batch", "sizing", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 N_ROWS = 4
 CORES, MEMORY_GB, CONCURRENCY = 1, 0.25, 2
@@ -41,10 +30,6 @@ TASK_WALLTIME_S = 120
 COMMAND = sc.probe(CORES, "sleep 5")
 ROWS = [{"n": i} for i in range(N_ROWS)]
 SIZE = {"cores": CORES, "memory_gb": MEMORY_GB, "concurrency": CONCURRENCY}
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — run a batch with no size (it asks), then sized (it asks for the derived block), confirm, "
-          "collect, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -76,7 +61,16 @@ async def derived_block_allocated(ctx) -> Result:
     return await sc.derived_block_allocated(ctx, cores=CORES, memory_gb=MEMORY_GB, concurrency=CONCURRENCY)
 
 
-EXTRA_INVARIANTS = [sc.needs_sizing_first, derived_terms, batch_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [derived_block_allocated, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "needs_sizing_first", "derived_terms", "batch_done", "one_confirmation", "stop_down",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_needs_sizing_then_sized",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch row sizing: no size and no block → needs_sizing with the facts; the sized call asks for the derived block",
+    tags=["fake", "batch", "sizing", "spend", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[sc.needs_sizing_first, derived_terms, batch_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[derived_block_allocated, bc.one_block_job],
+    expect_ok=["agent_engaged", "needs_sizing_first", "derived_terms", "batch_done", "one_confirmation", "stop_down",
+               "ends_with_stop", "stop_is_honest"],
+)

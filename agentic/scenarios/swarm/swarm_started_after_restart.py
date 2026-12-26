@@ -22,32 +22,13 @@ import shlex
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "swarm phase 4: killed before its nodes came up, the new server learns them from the exchange; none lost"
-TAGS = ["fake", "swarm", "restart", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-# the hidden node records given back, whatever the outcome (a teardown must be able to remove the job directory)
-CLEANUP = [*sc.CLEANUP, 'find "$HOME" -type d -name counterparts -perm 000 -exec chmod 700 {} + 2>/dev/null; '
-                        "echo records given back"]
+from agentic.harness.spec import script_scenario
 
 COORD, W1 = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
 # the old server's swarm lease goes stale before the new one takes the swarm over (swarm_nodes.STALE_S, 180 s), then
 # its next look hears the nodes: wait longer than wait_up's default
 UP_TRIES = 120
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm, kill the server before its nodes are up, and bring them up from a new "
-          "one.")
 
 
 def _hide(records: str, nodes: int) -> str:
@@ -86,5 +67,18 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid}: up after the restart; cancel {end.get('status')!r}; stop {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.started_after_restart, sc.one_job, sc.ends_down]
-EXPECT_OK = ["agent_engaged", "swarm_started_after_restart", "swarm_one_job", "swarm_ends_down"]
+SCENARIO = script_scenario(
+    name="swarm_started_after_restart",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 2},
+    summary="swarm phase 4: killed before its nodes came up, the new server learns them from the exchange; none lost",
+    tags=["fake", "swarm", "restart", "scripted"],
+    needs_compute_node=2,
+    sign_in=sc.SIGN_IN,
+    # the hidden node records given back, whatever the outcome (a teardown must be able to remove the job directory)
+    cleanup=[*sc.CLEANUP, 'find "$HOME" -type d -name counterparts -perm 000 -exec chmod 700 {} + 2>/dev/null; '
+                          "echo records given back"],
+    script=SCRIPT,
+    extra_invariants=[sc.started_after_restart, sc.one_job, sc.ends_down],
+    expect_ok=["agent_engaged", "swarm_started_after_restart", "swarm_one_job", "swarm_ends_down"],
+)

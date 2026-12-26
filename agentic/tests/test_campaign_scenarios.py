@@ -160,6 +160,7 @@ def test_scoped_abort_fails_what_it_guards():
 def test_with_no_open_campaign_the_script_stops_saying_so_and_no_gated_grader_passes(name, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module(f"agentic.scenarios.{name}")
+    s = mod.SCENARIO
     _fast(monkeypatch, mod)
     res = _drive(mod.SCRIPT, _Server({
         "connect_facility": _connect_answers(),
@@ -168,8 +169,8 @@ def test_with_no_open_campaign_the_script_stops_saying_so_and_no_gated_grader_pa
         "open_campaign": lambda a: {"text": "Unknown tool: open_campaign"},   # FastMCP 1.30's answer: plain text
     }))
     assert res.final.is_error and "open_campaign is not a tool on this server" in res.final.result, res.final.result
-    rows = {r.name: r for r in (fn(res.trace) for fn in mod.EXTRA_INVARIANTS)}
-    gated = [n for n in mod.EXPECT_OK if n in rows]
+    rows = {r.name: r for r in (fn(res.trace) for fn in s.extra_invariants)}
+    gated = [n for n in s.expect_ok if n in rows]
     assert gated and all(not rows[n].ok for n in gated), {n: rows[n].detail for n in gated}
 
 
@@ -284,9 +285,10 @@ def test_the_cells_run_on_default_and_gate_only_graders_they_have():
     caps = targets.load_profile("default")["capabilities"]
     for name in SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",), name
-        assert targets.meets(mod.REQUIRES, caps)[0], name
-        provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-        assert set(mod.EXPECT_OK) <= provided, (name, set(mod.EXPECT_OK) - provided)
-        assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
-        assert all(callable(fn) for fn in getattr(mod, "WORLD_CHECKS", []))
+        s = mod.SCENARIO
+        assert s.targets == ("fake",) and s.operators == ("script",), name
+        assert targets.meets(s.requires, caps)[0], name
+        provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+        assert set(s.expect_ok) <= provided, (name, set(s.expect_ok) - provided)
+        assert hooks.hook_problems(s.midrun_hooks) == []
+        assert all(callable(fn) for fn in s.world_checks)

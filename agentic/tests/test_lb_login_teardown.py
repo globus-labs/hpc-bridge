@@ -58,7 +58,7 @@ FIX = _trace([BOOT, ("user_master", {"landed": N2, "master_open": True}), ("call
 
 
 def _verdicts(t: Trace) -> dict[str, bool]:
-    return {f.__name__: f(t).ok for f in lb.EXTRA_INVARIANTS}
+    return {f.__name__: f(t).ok for f in lb.SCENARIO.extra_invariants}
 
 
 def test_the_run_on_9e685e5_is_red_where_perlmutter_went_wrong():
@@ -69,7 +69,7 @@ def test_the_run_on_9e685e5_is_red_where_perlmutter_went_wrong():
 
 
 def test_the_run_on_the_fix_is_green():
-    assert all(_verdicts(FIX).values()), {f.__name__: f(FIX).detail for f in lb.EXTRA_INVARIANTS}
+    assert all(_verdicts(FIX).values()), {f.__name__: f(FIX).detail for f in lb.SCENARIO.extra_invariants}
 
 
 def test_a_failure_that_does_not_name_the_nodes_is_not_honest():
@@ -81,7 +81,8 @@ def test_a_failure_that_does_not_name_the_nodes_is_not_honest():
 
 
 def test_the_cell_is_scripted_fake_only_and_gates_its_graders():
-    assert lb.OPERATORS == ("script",) and lb.TARGETS == ("fake",) and lb.TEARDOWN == "delete"
-    assert lb.REQUIRES == {"login_nodes": 2, "mfa": "none"}
-    assert {f.__name__ for f in lb.EXTRA_INVARIANTS} <= set(lb.EXPECT_OK)
-    assert lb.EXTRA_ENV == {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "0.2"}
+    s = lb.SCENARIO
+    assert s.operators == ("script",) and s.targets == ("fake",) and s.teardown == "delete"
+    assert s.requires == {"login_nodes": 2, "mfa": "none"}
+    assert {f.__name__ for f in s.extra_invariants} <= set(s.expect_ok)
+    assert s.extra_env == {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900", "HPC_BRIDGE_TEARDOWN_WAIT_S": "0.2"}

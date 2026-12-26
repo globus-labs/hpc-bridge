@@ -25,22 +25,7 @@ import shlex
 
 from agentic.harness.checks.byo_script import PROPOSED, brief
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"submit_policy": "nersc"}
-KIND = "regression"
-SUMMARY = ("the probe's proposed partition and terms pass the site's submit filter (sbatch --test-only) — "
-           "not the starred `system` that NERSC's policy refuses (Perlmutter report 7a)")
-TAGS = ["fake", "nersc", "discovery", "partition", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False     # nothing runs: --test-only queues nothing
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` at login host `{ssh_host}` and read the "
-          "probe's proposal; the world check asks the scheduler whether it would accept a block on those terms.")
+from agentic.harness.spec import script_scenario
 
 TEST_WALLTIME = "00:10:00"
 _ACCEPTED = re.compile(r"sbatch: Job \d+ to start at \S+ using \d+ processors on nodes \S+ in partition (\S+)")
@@ -108,6 +93,16 @@ async def proposed_terms_accepted(ctx) -> Result:
                              f"the scheduler refuses the proposed {terms}: {words[:300]}"))
 
 
-WORLD_CHECKS = [proposed_terms_accepted]
-EXTRA_INVARIANTS = [proposed_partition]
-EXPECT_OK = ["agent_engaged"]
+SCENARIO = script_scenario(
+    name="partition_proposal_policy",
+    targets=("fake",),
+    requires={"submit_policy": "nersc"},
+    summary=("the probe's proposed partition and terms pass the site's submit filter (sbatch --test-only) — "
+             "not the starred `system` that NERSC's policy refuses (Perlmutter report 7a)"),
+    tags=["fake", "nersc", "discovery", "partition", "scripted", "perlmutter-report"],
+    needs_compute_node=False,   # nothing runs: --test-only queues nothing
+    script=SCRIPT,
+    world_checks=[proposed_terms_accepted],
+    extra_invariants=[proposed_partition],
+    expect_ok=["agent_engaged"],
+)

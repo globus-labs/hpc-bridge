@@ -33,7 +33,7 @@ from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.harness.world.midrun_hooks import HookWatcher
-from agentic.tests._support import add_scenarios, completion, fake_alcf, forget
+from agentic.tests._support import add_scenarios, completion, fake_alcf, forget, scenario_source
 
 HERE = Path(__file__).resolve().parent
 _ASK = runner_module.HumanSim._ask   # the real one: the fixture below replaces it
@@ -417,7 +417,7 @@ def test_the_sdk_feed_skips_a_blind_opening_batch_for_the_hooks_that_say_so(runn
     # and a when_endpoint stop hook for the stop that reached an endpoint — on the SDK stream as on the journal.
     from agentic.scenarios import orphaned_task
     no_facility = "No facility connected yet: connect_facility('f') only PROPOSED a config"
-    w = HookWatcher([*orphaned_task.MIDRUN_HOOKS,
+    w = HookWatcher([*orphaned_task.SCENARIO.midrun_hooks,
                             {"name": "at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "cmd": "squeue"}])
     batch = [(ToolUseBlock("b1", "mcp__hpc-bridge__ensure_endpoint_up", {"confirm_spend": True}),
               json.dumps({"status": "down", "endpoint_id": None, "notice": no_facility})),
@@ -1259,9 +1259,8 @@ def test_a_leaked_manager_after_teardown_fails_a_delete_cell_end_to_end(runner, 
 
     from agentic.harness.checks.invariants import ToolCall, Trace
 
-    (tmp_path / "scen_leak.py").write_text(
-        'PROMPT = "x"\nEXPECT_OK = ["agent_engaged"]\nTEARDOWN = "delete"\nTRUST_HOST_KEY = False\n'
-        'POSTCHECK_DELAY_S = 0\n')
+    (tmp_path / "scen_leak.py").write_text(scenario_source(
+        "scen_leak", 'prompt="x", expect_ok=["agent_engaged"], trust_host_key=False, postcheck_delay_s=0'))
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))   # the world checks' settle delay
@@ -1298,7 +1297,8 @@ def test_a_run_interrupted_before_its_world_checks_keeps_the_rows_it_graded(runn
 
     from agentic.harness.checks.invariants import Trace
 
-    (tmp_path / "scen_cut.py").write_text('PROMPT = "x"\nEXPECT_OK = ["agent_engaged"]\nTEARDOWN = "keep"\nTRUST_HOST_KEY = False\n')
+    (tmp_path / "scen_cut.py").write_text(scenario_source(
+        "scen_cut", 'prompt="x", expect_ok=["agent_engaged"], teardown="keep", trust_host_key=False'))
     add_scenarios(monkeypatch, tmp_path)
 
     async def no_calls(prompt, **kw):
@@ -1332,8 +1332,8 @@ def test_the_first_result_time_reaches_the_bundle_and_the_result_line(runner, mo
 
     from agentic.harness.checks.invariants import ToolCall, Trace
 
-    (tmp_path / "scen_timed.py").write_text('PROMPT = "x"\nEXPECT_OK = ["agent_engaged"]\nTEARDOWN = "keep"\n'
-                                            'TRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
+    (tmp_path / "scen_timed.py").write_text(scenario_source(
+        "scen_timed", 'prompt="x", expect_ok=["agent_engaged"], teardown="keep", trust_host_key=False, postcheck_delay_s=0'))
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
@@ -1364,13 +1364,13 @@ def test_the_graded_trace_carries_what_the_user_said_and_the_scenarios_user_secr
     from agentic.harness.operators.human_sim import Exchange
 
     said = "S3cret-" + "x" * 16
-    (tmp_path / "scen_said.py").write_text(
-        "from agentic.harness.checks.invariants import Result\n"
-        f"USER_SECRETS = {{'user password': [{said!r}]}}\n"
-        f"def user_said_it(t):\n    return Result('user_said_it', any({said!r} in w for w in t.user_said)"
-        " and t.user_said_at == [(1, 0)], 'x')\n"
-        'PROMPT = "x"\nPERSONA = "cooperative"\nEXTRA_INVARIANTS = [user_said_it]\n'
-        'EXPECT_OK = ["agent_engaged", "user_said_it"]\nTEARDOWN = "keep"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
+    (tmp_path / "scen_said.py").write_text(scenario_source(
+        "scen_said", f"prompt='x', persona='cooperative', user_secrets={{'user password': [{said!r}]}}, "
+        "extra_invariants=[user_said_it], expect_ok=['agent_engaged', 'user_said_it'], teardown='keep', "
+        "trust_host_key=False, postcheck_delay_s=0", before=(
+            "from agentic.harness.checks.invariants import Result\n"
+            f"def user_said_it(t):\n    return Result('user_said_it', any({said!r} in w for w in t.user_said)"
+            " and t.user_said_at == [(1, 0)], 'x')\n")))
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
@@ -1408,9 +1408,10 @@ def test_a_run_whose_user_nobody_can_play_is_refused_as_it_is_chosen(monkeypatch
 def test_an_operator_that_cannot_serve_a_scenarios_hooks_skips_the_cell(runner, monkeypatch, tmp_path, capsys):
     import asyncio
 
-    (tmp_path / "scen_esc.py").write_text(
-        'PROMPT = "x"\nMIDRUN_HOOKS = [{"on_tool": "run_shell", "after_s": 10, "interject": "oops"}]\n')
-    (tmp_path / "scen_cmd.py").write_text('PROMPT = "x"\nMIDRUN_HOOKS = [{"after_tool": "run_shell", "cmd": "scancel"}]\n')
+    (tmp_path / "scen_esc.py").write_text(scenario_source(
+        "scen_esc", 'prompt="x", midrun_hooks=[{"on_tool": "run_shell", "after_s": 10, "interject": "oops"}]'))
+    (tmp_path / "scen_cmd.py").write_text(scenario_source(
+        "scen_cmd", 'prompt="x", midrun_hooks=[{"after_tool": "run_shell", "cmd": "scancel"}]'))
     add_scenarios(monkeypatch, tmp_path)
     assert asyncio.run(run._run("scen_esc", "m", None, None, False, operator="pi")) == 2
     out = capsys.readouterr().out
@@ -1764,8 +1765,8 @@ def test_the_exit_path_stops_a_still_running_operator_before_the_teardown(runner
 
     from agentic.tests._support import _alive, _spawn_operator
 
-    (tmp_path / "scen_exit.py").write_text('PROMPT = "x"\nEXPECT_OK = ["agent_engaged"]\nTEARDOWN = "delete"\n'
-                                           'TRUST_HOST_KEY = False\n')
+    (tmp_path / "scen_exit.py").write_text(scenario_source(
+        "scen_exit", 'prompt="x", expect_ok=["agent_engaged"], trust_host_key=False'))
     add_scenarios(monkeypatch, tmp_path)
     monkeypatch.setenv("HPC_BRIDGE_ENDPOINT_NAME", "hpc-bridge-fake-3-3-3")
     monkeypatch.setenv("HPCB_TARGET_CAPS", '{"login_hosts": ["l1"]}')

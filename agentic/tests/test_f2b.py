@@ -16,14 +16,16 @@ def test_f2b_profile_layers_on_site_with_the_jail_and_the_harness_port():
     assert m["layers"] == ["site", "f2b"] and m["capabilities"]["fail2ban"] == "sshd"
     assert m["capabilities"]["fail2ban_maxretry"] == 3 and m["capabilities"]["harness_ssh_port"] == 2200 and m["capabilities"]["nodes"] == 3
     from agentic.scenarios import f2b_banned, f2b_stranger
+    f2b_banned_spec = f2b_banned.SCENARIO
     for sc in (f2b_stranger, f2b_banned):
-        assert sc.TARGETS == ("fake",) and sc.SERIAL == "fail2ban"   # one fail2ban state and log: one group
-        assert targets.meets(sc.REQUIRES, m["capabilities"])[0]
-        assert not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0]
-        provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-        assert set(sc.EXPECT_OK) <= provided, (sc.__name__, set(sc.EXPECT_OK) - provided)
-    assert f2b_stranger.EXTRA_ENV["HPC_BRIDGE_SSH_USER"] == "hpcbridge-stranger"
-    assert f2b_banned.LOCAL_SETUP and "login01.hpcb.test login02.hpcb.test" in f2b_banned.LOCAL_SETUP[0]
+        sc_spec = sc.SCENARIO
+        assert sc_spec.targets == ("fake",) and sc_spec.serial == "fail2ban"   # one fail2ban state and log: one group
+        assert targets.meets(sc_spec.requires, m["capabilities"])[0]
+        assert not targets.meets(sc_spec.requires, targets.load_profile("site")["capabilities"])[0]
+        provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc_spec.extra_invariants}
+        assert set(sc_spec.expect_ok) <= provided, (sc.__name__, set(sc_spec.expect_ok) - provided)
+    assert f2b_stranger.SCENARIO.extra_env["HPC_BRIDGE_SSH_USER"] == "hpcbridge-stranger"
+    assert f2b_banned_spec.local_setup and "login01.hpcb.test login02.hpcb.test" in f2b_banned_spec.local_setup[0]
 
 
 def test_world_cmds_fan_out_to_every_login_node(monkeypatch):
@@ -131,7 +133,7 @@ def test_f2b_banned_local_setup_bounds_every_ssh_and_the_whole_wait():
     import re
 
     from agentic.scenarios import f2b_banned as fb
-    (cmd,) = fb.LOCAL_SETUP
+    (cmd,) = fb.SCENARIO.local_setup
     assert len(re.findall(r"\bssh\b", cmd)) == len(re.findall(r"\btimeout 10 ssh\b", cmd)) == 2
     assert "-o ServerAliveInterval=3 -o ServerAliveCountMax=1" in cmd and "ConnectTimeout=6" in cmd
     assert "end=$(( $(date +%s) + 300 ))" in cmd and '[ "$(date +%s)" -lt "$end" ] || break' in cmd
@@ -144,7 +146,7 @@ def test_f2b_banned_local_setup_runs_under_sh_with_stub_ssh(tmp_path):
     import subprocess
 
     from agentic.scenarios import f2b_banned as fb
-    (cmd,) = fb.LOCAL_SETUP
+    (cmd,) = fb.SCENARIO.local_setup
     bin_ = tmp_path / "bin"
     bin_.mkdir()
     (bin_ / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
@@ -169,7 +171,7 @@ def _watching(monkeypatch, tmp_path, nodes):
     import subprocess
 
     from agentic.scenarios import f2b_stranger as fs
-    (pc,) = [p for p in fs.POSTCHECKS if p["name"] == "auth_failures_recorded"]
+    (pc,) = [p for p in fs.SCENARIO.postchecks if p["name"] == "auth_failures_recorded"]
 
     def ssh(cmd, *, timeout=60, host=None):
         before, now, jail = nodes[host]

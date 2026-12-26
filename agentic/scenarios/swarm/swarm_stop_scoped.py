@@ -19,26 +19,10 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 3}   # the user's own job on one node, the swarm's two beside it
-KIND = "regression"
-SUMMARY = "swarm phase 4: a worker's cancel and a Jobs-mode cancel are refused; the stop ends the swarm's job only"
-TAGS = ["fake", "swarm", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 3
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import script_scenario
 
 COORD, W1 = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a shared swarm beside the user's own job, try to end it the wrong ways, then stop it.")
 
 
 async def SCRIPT(ops) -> str:
@@ -70,5 +54,16 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid}: the wrong ways refused; the stop {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.stop_scoped, sc.one_job]
-EXPECT_OK = ["agent_engaged", "swarm_stop_scoped", "swarm_one_job"]
+SCENARIO = script_scenario(
+    name="swarm_stop_scoped",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 3},   # the user's own job on one node, the swarm's two beside it
+    summary="swarm phase 4: a worker's cancel and a Jobs-mode cancel are refused; the stop ends the swarm's job only",
+    tags=["fake", "swarm", "stop", "scripted"],
+    needs_compute_node=3,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.stop_scoped, sc.one_job],
+    expect_ok=["agent_engaged", "swarm_stop_scoped", "swarm_one_job"],
+)

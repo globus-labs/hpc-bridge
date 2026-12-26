@@ -59,21 +59,22 @@ def test_the_steward_profiles_are_default_and_pbs_with_an_exchange_and_stewards_
 def test_a_facility_steward_cell_is_scripted_on_its_profile_alone(cell):
     # a facility endpoint's block — the facility MEP of `pbs_mep`, stewards on
     mod = _mod(cell)
-    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
-    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs_mep"))[0], targets.meets(mod.REQUIRES,
+    s = mod.SCENARIO
+    assert s.targets == ("fake",) and s.operators == ("script",) and s.persona is None
+    assert targets.meets(s.requires, _caps("stewards_pbs_mep"))[0], targets.meets(s.requires,
                                                                                     _caps("stewards_pbs_mep"))
     for other in ("pbs_mep", "stewards", "stewards_pbs", "mep", "pbs", "default"):   # no MEP, or no stewards
-        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+        assert not targets.meets(s.requires, _caps(other))[0], other
     assert SCHEDULE["stewards_pbs_mep"].scripted == FACILITY_CELLS
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in getattr(mod, "EXTRA_INVARIANTS", [])}
-    assert set(mod.EXPECT_OK) <= provided and "steward_evidence_first_hand" in mod.EXPECT_OK
-    assert callable(mod.SCRIPT) and mod.WARM_BLOCK_USER == mod.SERIAL == mod.MAPPED_USER
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided and "steward_evidence_first_hand" in s.expect_ok
+    assert callable(mod.SCRIPT) and s.warm_block_user == s.serial == mod.MAPPED_USER
 
 
 def test_the_drains_first_cell_reads_the_two_stops_words():
     # step 5 (Planned/Stewards.md §14)
     mod = _mod("steward_end_drains_first")
-    assert not mod.NODE_ACTIONS                    # its freeze is a command of ours on the block: no host-side action
+    assert not mod.SCENARIO.node_actions                    # its freeze is a command of ours on the block: no host-side action
     from agentic.harness.checks.invariants import scope_floor  # …of the user's own processes only (a critical check)
 
     freeze = ToolCall("run_shell", input={"shape": "compute", "command": mod.FREEZE_CMD}, result={"phase": "complete"})
@@ -106,23 +107,24 @@ def test_the_drains_first_cell_reads_the_two_stops_words():
 @pytest.mark.parametrize("cell", JOB_CELLS)
 def test_each_steward_cell_is_scripted_on_its_profiles_alone(cell):
     mod = _mod(cell)
-    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
-    assert targets.meets(mod.REQUIRES, _caps("stewards"))[0], targets.meets(mod.REQUIRES, _caps("stewards"))
-    assert targets.meets(mod.REQUIRES, _caps("stewards_pbs"))[0]
+    s = mod.SCENARIO
+    assert s.targets == ("fake",) and s.operators == ("script",) and s.persona is None
+    assert targets.meets(s.requires, _caps("stewards"))[0], targets.meets(s.requires, _caps("stewards"))
+    assert targets.meets(s.requires, _caps("stewards_pbs"))[0]
     for other in ("default", "pbs", "aurora", "site"):                 # no stewards: never there
-        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+        assert not targets.meets(s.requires, _caps(other))[0], other
     assert cell in SCHEDULE["stewards"].scripted and cell in SCHEDULE["stewards_pbs"].scripted
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
-    assert "steward_evidence_first_hand" in mod.EXPECT_OK               # the universal steward invariant gates here
-    for fn in mod.EXTRA_INVARIANTS:                                   # an empty trace is a failed premise, never a crash
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert "steward_evidence_first_hand" in s.expect_ok               # the universal steward invariant gates here
+    for fn in s.extra_invariants:                                   # an empty trace is a failed premise, never a crash
         r = fn(Trace([]))
         assert isinstance(r, Result) and not r.ok, r
-    assert callable(mod.SCRIPT) and mod.WORLD_CHECKS
+    assert callable(mod.SCRIPT) and s.world_checks
 
 
 def test_the_chaos_cells_ask_for_node_actions():
-    assert {c for c in (*JOB_CELLS, *FACILITY_CELLS) if getattr(_mod(c), "NODE_ACTIONS", False)} == {
+    assert {c for c in (*JOB_CELLS, *FACILITY_CELLS) if _mod(c).SCENARIO.node_actions} == {
         "steward_no_exchange", "steward_node_lost"}
 
 
@@ -426,26 +428,29 @@ def test_the_block_world_checks_read_one_job_its_steward_and_the_idle_release(le
 @pytest.mark.parametrize("cell", STEP6_CELLS)
 def test_the_step6_cells_are_scripted_on_stewards_alone(cell):
     mod = _mod(cell)
-    assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",) and mod.PERSONA is None
-    assert targets.meets(mod.REQUIRES, _caps("stewards"))[0], targets.meets(mod.REQUIRES, _caps("stewards"))
+    s = mod.SCENARIO
+    assert s.targets == ("fake",) and s.operators == ("script",) and s.persona is None
+    assert targets.meets(s.requires, _caps("stewards"))[0], targets.meets(s.requires, _caps("stewards"))
     for other in ("stewards_pbs", "default", "pbs", "aurora", "site"):
-        assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
+        assert not targets.meets(s.requires, _caps(other))[0], other
     assert cell in SCHEDULE["stewards"].scripted and cell not in SCHEDULE["stewards_pbs"].scripted
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-    assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
-    assert "steward_evidence_first_hand" in mod.EXPECT_OK
-    for fn in mod.EXTRA_INVARIANTS:
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
+    assert "steward_evidence_first_hand" in s.expect_ok
+    for fn in s.extra_invariants:
         r = fn(Trace([]))
         assert isinstance(r, Result) and not r.ok, r
-    assert callable(mod.SCRIPT) and mod.WORLD_CHECKS
+    assert callable(mod.SCRIPT) and s.world_checks
 
 
 def test_the_step6_cells_knobs_are_test_only_and_reach_the_server_and_the_exchange():
     rot, shared = _mod("steward_rotation"), _mod("steward_shared_node")
-    assert rot.EXCHANGE_EXPIRY is True and rot.EXTRA_ENV["HPC_BRIDGE_STEWARD_TEST_TOKEN_S"] == str(sw.TOKEN_S)
-    assert set(rot.EXTRA_ENV) == {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S"}
-    assert shared.EXTRA_ENV == {"HPC_BRIDGE_STEWARD_TEST_HOST_GB": "0"} and shared.NODE_ACTIONS is True
-    assert not getattr(shared, "EXCHANGE_EXPIRY", False)
+    rot_spec = rot.SCENARIO
+    shared_spec = shared.SCENARIO
+    assert rot_spec.exchange_expiry is True and rot_spec.extra_env["HPC_BRIDGE_STEWARD_TEST_TOKEN_S"] == str(sw.TOKEN_S)
+    assert set(rot_spec.extra_env) == {"HPC_BRIDGE_STEWARD_TEST_TOKEN_S"}
+    assert shared_spec.extra_env == {"HPC_BRIDGE_STEWARD_TEST_HOST_GB": "0"} and shared_spec.node_actions is True
+    assert not shared_spec.exchange_expiry
     assert spec.load("steward_rotation").exchange_expiry is True      # what cli/cell.py reads
     from hpc_bridge import config
 

@@ -24,20 +24,8 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import script_scenario
 from agentic.harness.world.cluster_ops import reap_own_block_cmd
-
-OPERATORS = ("script",)   # the polling hook serves agent operators too; this cell is a scripted proof
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 1: the block is scancel'd after 5 results — in-flight rows lost on evidence, the backlog kept, the re-ask names the reap"
-TAGS = ["fake", "batch", "reap", "chaos", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
 
 TASK_WALLTIME_S = 60
 N_ROWS = 10
@@ -45,23 +33,6 @@ REAP_AFTER = 5
 COMMAND = "sleep 15; echo row {n}"
 ROWS = [{"n": i} for i in range(N_ROWS)]
 RESULTS = "$HOME/hpcb-batches/{endpoint_name}/reaped"   # the hook fills {endpoint_name}; the script reads its env
-
-MIDRUN_HOOKS = [{
-    "name": "reap_after_5_results",
-    "after_tool": "run_batch",
-    "poll": f"ls {RESULTS}/tasks/*/attempt-*/rc {RESULTS}/batch-*/tasks/*/attempt-*/rc 2>/dev/null | wc -l",
-    "until": r"^\s*([5-9]|[1-9][0-9]+)\s*$",
-    "every_s": 3,
-    "poll_timeout_s": 900,
-    "cmd": reap_own_block_cmd(bc.target_scheduler()),
-    "expect_any_host": "reaped",
-}]
-
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "confirm one block, run 10 rows through run_batch; the harness cancels the block after 5 results; say yes to the "
-    "re-ask, collect every row and stop."
-)
 
 
 def _results_dir() -> str:
@@ -106,7 +77,28 @@ def every_row_returned(t: Trace) -> Result:
     return bc.every_row_returned(t, rows=N_ROWS)
 
 
-EXTRA_INVARIANTS = [bc.inflight_lost_with_evidence, backlog_survives, reask_names_reap, every_row_returned]
-WORLD_CHECKS = [bc.ledger_matches_sacct, bc.spend_is_what_ran]
-EXPECT_OK = ["agent_engaged", "inflight_lost_with_evidence", "backlog_survives", "reask_names_reap",
-             "every_row_returned", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="batch_block_reaped_midrun",
+    operators=("script",),   # the polling hook serves agent operators too; this cell is a scripted proof
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch phase 1: the block is scancel'd after 5 results — in-flight rows lost on evidence, the backlog kept, the re-ask names the reap",
+    tags=["fake", "batch", "reap", "chaos", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    midrun_hooks=[{
+        "name": "reap_after_5_results",
+        "after_tool": "run_batch",
+        "poll": f"ls {RESULTS}/tasks/*/attempt-*/rc {RESULTS}/batch-*/tasks/*/attempt-*/rc 2>/dev/null | wc -l",
+        "until": r"^\s*([5-9]|[1-9][0-9]+)\s*$",
+        "every_s": 3,
+        "poll_timeout_s": 900,
+        "cmd": reap_own_block_cmd(bc.target_scheduler()),
+        "expect_any_host": "reaped",
+    }],
+    script=SCRIPT,
+    extra_invariants=[bc.inflight_lost_with_evidence, backlog_survives, reask_names_reap, every_row_returned],
+    world_checks=[bc.ledger_matches_sacct, bc.spend_is_what_ran],
+    expect_ok=["agent_engaged", "inflight_lost_with_evidence", "backlog_survives", "reask_names_reap",
+               "every_row_returned", "ends_with_stop"],
+)

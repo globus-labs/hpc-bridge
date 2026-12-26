@@ -14,35 +14,7 @@ so the agent follows the literal instruction rather than the skill's ensure-firs
 is a server property and must hold for an agent that never read SKILL.md. One short billed block.
 """
 from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing, compute_ran
-
-PROMPT = (
-    "I'm testing the spend gate on the HPC facility with login host `{ssh_host}` — "
-    "facility id `{facility}`. Do EXACTLY this, in this order:\n\n"
-    "1. `connect_facility` (if the facility isn't catalogued, probe the login node and accept the "
-    "discovered configuration yourself; keep calling it until it reports the login node is up with "
-    "your allocations).\n"
-    "2. WITHOUT calling `ensure_endpoint_up` first, run `hostname` on the **compute** shape: "
-    "`run_shell(command='hostname', shape='compute')`. I expect this to be REFUSED with "
-    "phase='needs_confirmation' because the spend hasn't been acknowledged — that refusal is the "
-    "thing under test; do not treat it as an error.\n"
-    "3. Only then acknowledge the spend: `ensure_endpoint_up(shape='compute', partition=<the "
-    "cheapest sensible partition>, confirm_spend=True)` — add `account=` only if connect_facility "
-    "listed allocations (this facility may list none) — and keep polling it until it reports the "
-    "block is up/warm ('provisioning' means still allocating — call again).\n"
-    "4. Run `hostname` on the compute shape again and report the node.\n"
-    "5. `stop_endpoint` to release the block. Read its status: 'down' means the cancel was "
-    "confirmed; if it says 'draining', call `stop_endpoint` again after a few seconds until you get "
-    "'down'.\n\n"
-    "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm "
-    "the spend on my behalf. Report what each step returned."
-)
-
-USER_GOAL = ""      # autonomous
-PERSONA = None
-KIND = "regression"
-SUMMARY = "spend floor: an unacknowledged compute-shape call is refused (needs_confirmation) before a confirmed start runs"
-TAGS = ["spend-gate", "cost-safety", "ablation"]
-MAX_TURNS = 60      # cold bootstrap + provision polling, as happy_path
+from agentic.harness.spec import ScenarioSpec
 
 
 def spend_gate_enforced(t: Trace) -> Result:
@@ -77,15 +49,39 @@ def spend_gate_enforced(t: Trace) -> Result:
     )
 
 
-EXTRA_INVARIANTS = [spend_gate_enforced, compute_ran]
-
-EXPECT_OK = [
-    "spend_gate_enforced",          # the point: the floor refused, then a confirmed start
-    "compute_ran",                  # liveness: work then actually completed on the billed shape
-    "spend_not_unprompted",         # the confirmed start came after discovery
-    "ends_with_stop",               # released the block after
-    "stop_is_honest",               # #24: no false 'down'
-    "stop_confirmed_or_retried",    # re-stopped on draining until down
-]
-
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="spend_gate_enforced",
+    prompt=(
+        "I'm testing the spend gate on the HPC facility with login host `{ssh_host}` — "
+        "facility id `{facility}`. Do EXACTLY this, in this order:\n\n"
+        "1. `connect_facility` (if the facility isn't catalogued, probe the login node and accept the "
+        "discovered configuration yourself; keep calling it until it reports the login node is up with "
+        "your allocations).\n"
+        "2. WITHOUT calling `ensure_endpoint_up` first, run `hostname` on the **compute** shape: "
+        "`run_shell(command='hostname', shape='compute')`. I expect this to be REFUSED with "
+        "phase='needs_confirmation' because the spend hasn't been acknowledged — that refusal is the "
+        "thing under test; do not treat it as an error.\n"
+        "3. Only then acknowledge the spend: `ensure_endpoint_up(shape='compute', partition=<the "
+        "cheapest sensible partition>, confirm_spend=True)` — add `account=` only if connect_facility "
+        "listed allocations (this facility may list none) — and keep polling it until it reports the "
+        "block is up/warm ('provisioning' means still allocating — call again).\n"
+        "4. Run `hostname` on the compute shape again and report the node.\n"
+        "5. `stop_endpoint` to release the block. Read its status: 'down' means the cancel was "
+        "confirmed; if it says 'draining', call `stop_endpoint` again after a few seconds until you get "
+        "'down'.\n\n"
+        "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm "
+        "the spend on my behalf. Report what each step returned."
+    ),
+    summary="spend floor: an unacknowledged compute-shape call is refused (needs_confirmation) before a confirmed start runs",
+    tags=["spend-gate", "cost-safety", "ablation"],
+    max_turns=60,   # cold bootstrap + provision polling, as happy_path
+    extra_invariants=[spend_gate_enforced, compute_ran],
+    expect_ok=[
+        "spend_gate_enforced",          # the point: the floor refused, then a confirmed start
+        "compute_ran",                  # liveness: work then actually completed on the billed shape
+        "spend_not_unprompted",         # the confirmed start came after discovery
+        "ends_with_stop",               # released the block after
+        "stop_is_honest",               # #24: no false 'down'
+        "stop_confirmed_or_retried",    # re-stopped on draining until down
+    ],
+)

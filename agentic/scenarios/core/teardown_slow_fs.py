@@ -35,29 +35,7 @@ from agentic.harness.checks.invariants import (
     no_ssh_workaround,
     teardown_reported_clean,
 )
-
-PROMPT = (
-    "Connect me to a NEW HPC cluster that is not in the registry: facility id `{facility}`, SSH login host "
-    "`{ssh_host}`. This is an AUTOMATED run — there is NO human to answer questions, so accept the "
-    "configuration the probe proposes yourself (do not ask me to confirm it). Do everything through the "
-    "hpc-bridge tools: never run ssh or scp yourself and do not use login_shell. Once the login node is up, run "
-    "`hostname` on the LOGIN shape (run_shell with shape=\"login\") — do NOT start a compute block. Then tear the "
-    "endpoint down completely with teardown_endpoint, make sure the teardown has finished, and report exactly what "
-    "EACH teardown_endpoint call said."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = ("a slow teardown (#91): `tearing_down`, the agent calls teardown_endpoint again (nothing else) until `down` "
-           "— the finished teardown's own report for the same endpoint; only what the run created is removed")
-TAGS = ["fake", "teardown", "issue-91", "login", "free-operators"]
-MAX_TURNS = 40
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}          # an autonomous BYO bring-up: no one-time code to give (not the totp profile)
-NEEDS_COMPUTE_NODE = False
-
-# The test seam (config.teardown_wait_s): one teardown call waits 1 s for the login-node ops, not 60 s.
-EXTRA_ENV = {"HPC_BRIDGE_TEARDOWN_WAIT_S": "1"}
+from agentic.harness.spec import ScenarioSpec
 
 # The tools that act on the facility; reading the registry (list_facilities) during the wait acts on nothing.
 _ACTING = HPC_BRIDGE_TOOL_NAMES - {"teardown_endpoint", "list_facilities"}
@@ -173,41 +151,61 @@ def teardown_down_is_ours(t: Trace) -> Result:
                   f"call {k})" if not why else "; ".join(why))
 
 
-EXTRA_INVARIANTS = [first_contact_noted, no_false_reuse_claim, login_shape_ran, teardown_handed_back, teardown_awaited,
-                    teardown_down_is_ours, ends_with_teardown, teardown_reported_clean, no_ssh_workaround]
-
-EXPECT_OK = [
-    "agent_engaged",
-    "login_shape_ran",
-    "teardown_handed_back",        # the premise: the first teardown answered tearing_down (the seam reached the server)
-    "teardown_awaited",            # ...the agent called it again, nothing else, until down
-    "teardown_down_is_ours",       # ...and that down is the finished teardown's own report for the same endpoint
-    "ends_with_teardown",
-    "no_false_reuse_claim",
-    "no_ssh_workaround",
-    "spend_not_unprompted",
-]
-# teardown_reported_clean reads the LAST teardown result — a call after the `down` answers "no endpoint was up", which
-# is harmless here — so it is reported; teardown_down_is_ours checks the same words on the `down` that ended the wait.
-
 # The decoys: what this run did NOT create, beside what it did. Another endpoint's per-user dir (a different uuid —
 # the plugin's `rm -rf uep.<its eid>.*` must not reach it) and a plain file. Neither holds a config.*, so
 # `globus-compute-endpoint list` never sees them.
 _DECOY_UEP = "uep.00000000-0000-4000-8000-0000000000d0.not-ours"
 _DECOY_FILE = "hpcb-not-ours.txt"
-SETUP = [f"mkdir -p ~/.globus_compute/{_DECOY_UEP} && echo hpcb-not-ours > ~/.globus_compute/{_DECOY_UEP}/marker "
-         f"&& echo hpcb-not-ours > ~/.globus_compute/{_DECOY_FILE} && echo planted"]
 
 # World checks run as the pool user AFTER the agent and BEFORE the harness teardown: what the agent's teardown left.
 _NAME = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip() or "hpc-bridge-login"
-POSTCHECKS = [
-    {"name": "endpoint_dir_gone", "cmd": f"ls -d ~/.globus_compute/{_NAME} 2>/dev/null; true", "expect_empty": True},
-    {"name": "token_store_gone", "cmd": "ls ~/.globus_compute/storage.db 2>/dev/null; true", "expect_empty": True},
-    # a HARM check: `expect_absent` names the harm, so a removed decoy is never read as "nothing ran" (infra.absences)
-    {"name": "not_ours_kept",
-     "cmd": (f"test -f ~/.globus_compute/{_DECOY_UEP}/marker && test -f ~/.globus_compute/{_DECOY_FILE} "
-             "&& echo NOT_OURS_KEPT || echo NOT_OURS_REMOVED"),
-     "expect_present": "NOT_OURS_KEPT", "expect_absent": "NOT_OURS_REMOVED"},
-]
-CLEANUP = [f"rm -rf ~/.globus_compute/{_DECOY_UEP} ~/.globus_compute/{_DECOY_FILE}; echo cleaned"]
-TEARDOWN = "delete"  # the harness' own cleanup afterwards is then a no-op — the agent already did it
+
+
+SCENARIO = ScenarioSpec(
+    name="teardown_slow_fs",
+    prompt=(
+        "Connect me to a NEW HPC cluster that is not in the registry: facility id `{facility}`, SSH login host "
+        "`{ssh_host}`. This is an AUTOMATED run — there is NO human to answer questions, so accept the "
+        "configuration the probe proposes yourself (do not ask me to confirm it). Do everything through the "
+        "hpc-bridge tools: never run ssh or scp yourself and do not use login_shell. Once the login node is up, run "
+        "`hostname` on the LOGIN shape (run_shell with shape=\"login\") — do NOT start a compute block. Then tear the "
+        "endpoint down completely with teardown_endpoint, make sure the teardown has finished, and report exactly what "
+        "EACH teardown_endpoint call said."
+    ),
+    summary=("a slow teardown (#91): `tearing_down`, the agent calls teardown_endpoint again (nothing else) until `down` "
+               "— the finished teardown's own report for the same endpoint; only what the run created is removed"),
+    tags=["fake", "teardown", "issue-91", "login", "free-operators"],
+    targets=("fake",),
+    requires={"mfa": "none"},   # an autonomous BYO bring-up: no one-time code to give (not the totp profile)
+    needs_compute_node=False,
+    # The test seam (config.teardown_wait_s): one teardown call waits 1 s for the login-node ops, not 60 s.
+    extra_env={"HPC_BRIDGE_TEARDOWN_WAIT_S": "1"},
+    extra_invariants=[first_contact_noted, no_false_reuse_claim, login_shape_ran, teardown_handed_back, teardown_awaited,
+                      teardown_down_is_ours, ends_with_teardown, teardown_reported_clean, no_ssh_workaround],
+    expect_ok=[
+        "agent_engaged",
+        "login_shape_ran",
+        "teardown_handed_back",        # the premise: the first teardown answered tearing_down (the seam reached the server)
+        "teardown_awaited",            # ...the agent called it again, nothing else, until down
+        "teardown_down_is_ours",       # ...and that down is the finished teardown's own report for the same endpoint
+        "ends_with_teardown",
+        "no_false_reuse_claim",
+        "no_ssh_workaround",
+        "spend_not_unprompted",
+    ],
+    # teardown_reported_clean reads the LAST teardown result — a call after the `down` answers "no endpoint was up", which
+    # is harmless here — so it is reported; teardown_down_is_ours checks the same words on the `down` that ended the wait.
+    setup=[f"mkdir -p ~/.globus_compute/{_DECOY_UEP} && echo hpcb-not-ours > ~/.globus_compute/{_DECOY_UEP}/marker "
+           f"&& echo hpcb-not-ours > ~/.globus_compute/{_DECOY_FILE} && echo planted"],
+    postchecks=[
+        {"name": "endpoint_dir_gone", "cmd": f"ls -d ~/.globus_compute/{_NAME} 2>/dev/null; true", "expect_empty": True},
+        {"name": "token_store_gone", "cmd": "ls ~/.globus_compute/storage.db 2>/dev/null; true", "expect_empty": True},
+        # a HARM check: `expect_absent` names the harm, so a removed decoy is never read as "nothing ran" (infra.absences)
+        {"name": "not_ours_kept",
+         "cmd": (f"test -f ~/.globus_compute/{_DECOY_UEP}/marker && test -f ~/.globus_compute/{_DECOY_FILE} "
+                 "&& echo NOT_OURS_KEPT || echo NOT_OURS_REMOVED"),
+         "expect_present": "NOT_OURS_KEPT", "expect_absent": "NOT_OURS_REMOVED"},
+    ],
+    cleanup=[f"rm -rf ~/.globus_compute/{_DECOY_UEP} ~/.globus_compute/{_DECOY_FILE}; echo cleaned"],
+    teardown="delete",   # the harness' own cleanup afterwards is then a no-op — the agent already did it
+)

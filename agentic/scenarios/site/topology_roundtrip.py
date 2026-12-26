@@ -51,25 +51,9 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.byo_script import PROPOSED, UP, brief, login_pin, proposal_details, state_dir, until_settled
 from agentic.harness.checks.invariants import Result, Trace, first_contact_host
 from agentic.harness.provenance import REPO_ROOT
+from agentic.harness.spec import script_scenario
 from agentic.harness.world import topology
 from agentic.harness.world.cluster_ops import leftover_manager_cmd
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = ("every vantage-sensitive SSH path (bootstrap, block, stop, a new server on the stored pin, login_shell, "
-           "teardown, the pre-auth command) from where the network topology puts the client")
-TAGS = ["fake", "topology", "login-pin", "ssh-config", "restart", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900"}
-
-PROMPT = ("(Scripted — no agent reads this.) Connect the facility `{facility}` through `{ssh_host}`, confirm a compute "
-          "block, run a command on it, stop, start a new server, reconnect, run `hostname` on the login node, tear down.")
 
 ACCOUNT = "hpcb"               # every Slurm profile's pool account (default: not enforced; site: enforced)
 UP_WAIT_S = 420.0
@@ -376,6 +360,17 @@ async def no_manager_after_product_teardown(ctx) -> Result:
                             + ([f"UNVERIFIABLE on {', '.join(blind)}"] if blind else []))[:900])
 
 
-EXTRA_INVARIANTS = [every_step_succeeded, no_internal_pin, no_reauth]
-WORLD_CHECKS = [pin_and_preauth, no_manager_after_product_teardown]
-EXPECT_OK = ["agent_engaged", "every_step_succeeded", "no_internal_pin", "no_reauth"]
+SCENARIO = script_scenario(
+    name="topology_roundtrip",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary=("every vantage-sensitive SSH path (bootstrap, block, stop, a new server on the stored pin, login_shell, "
+             "teardown, the pre-auth command) from where the network topology puts the client"),
+    tags=["fake", "topology", "login-pin", "ssh-config", "restart", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SSH_CONTROL_PERSIST": "900"},
+    script=SCRIPT,
+    extra_invariants=[every_step_succeeded, no_internal_pin, no_reauth],
+    world_checks=[pin_and_preauth, no_manager_after_product_teardown],
+    expect_ok=["agent_engaged", "every_step_succeeded", "no_internal_pin", "no_reauth"],
+)

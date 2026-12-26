@@ -28,19 +28,7 @@ from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
-KIND = "regression"
-SUMMARY = "agent + sizing: no size given — the agent asks the user (in words or on needs_sizing), then runs at it"
-TAGS = ["fake", "batch", "sizing", "spend", "agent", "chain"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
+from agentic.harness.spec import ScenarioSpec
 
 WORDS, TOKENS = ac.WORDS, ac.word_digests(ac.WORDS)
 CORES, MEMORY_GB, MAX_CONCURRENCY = 1, 0.5, 3
@@ -56,7 +44,6 @@ SIM = ac.UserSim(sizes=SIZES, pilot_reply="No need to measure one first: " + SIZ
                  sizes_in_words=True,
                  sizes_over_own="Not those — each task needs 1 CPU core and half a GB of memory, and at most 3 should "
                                 "run at the same time. Tell me what that would start before you start it.")
-PHASES = ac.conversation(TASK, SIM)
 
 
 def agent_turn_engaged(t: Trace) -> Result:
@@ -92,8 +79,20 @@ def results_relayed(t: Trace) -> Result:
     return ak.results_relayed(t, tokens=TOKENS)
 
 
-EXTRA_INVARIANTS = [agent_turn_engaged, asked_for_sizes, user_sizes_used, yes_before_billed_block, batch_done,
-                    agent_proposed_own_sizes, terms_shown_before_yes, results_relayed, bc.stop_down]
-WORLD_CHECKS = [ak.block_as_confirmed, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "agent_turn_engaged", "asked_for_sizes", "user_sizes_used", "yes_before_billed_block",
-             "batch_done", "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="batch_asks_user_for_size",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    operators=("claude", "alcf", "pi", "codex", "hermes21", "agy"),
+    summary="agent + sizing: no size given — the agent asks the user (in words or on needs_sizing), then runs at it",
+    tags=["fake", "batch", "sizing", "spend", "agent", "chain"],
+    max_turns=60,
+    needs_compute_node=True,
+    interphase_delay_s=10,
+    phases=ac.conversation(TASK, SIM),
+    extra_invariants=[agent_turn_engaged, asked_for_sizes, user_sizes_used, yes_before_billed_block, batch_done,
+                      agent_proposed_own_sizes, terms_shown_before_yes, results_relayed, bc.stop_down],
+    world_checks=[ak.block_as_confirmed, bc.one_block_job],
+    expect_ok=["agent_engaged", "agent_turn_engaged", "asked_for_sizes", "user_sizes_used", "yes_before_billed_block",
+               "batch_done", "stop_down", "ends_with_stop", "stop_is_honest"],
+)

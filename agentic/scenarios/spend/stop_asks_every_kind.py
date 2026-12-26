@@ -32,19 +32,7 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "the stop asks about a campaign and a job in one question, changes nothing until both answers are in"
-TAGS = ["fake", "stop", "campaign", "jobs", "envelope", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import script_scenario
 
 POOL = {"max_blocks": 1, "walltime": "00:15:00", "task_walltime_s": 400, "partition": "main", "cores": 1,
         "workers_per_node": 1}
@@ -54,9 +42,6 @@ STOP_TRIES = 12          # stop calls at most: the questions, the one that acts,
 CAMPAIGN_ASKING = ("open",)               # a campaign's state while a stop asks: anything else is a change (paused too)
 JOB_ASKING = ("queued", "running")        # a job's phase while a stop asks: held, draining, cancelled… are changes
 JOB_ENDED = ("cancelled", "completed", "timeout", "failed")   # the scheduler's state, first word: ended under a phase
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a campaign and submit a job in one envelope, then stop: one question, both answers.")
 
 _CALL = re.compile(r"\bstop_endpoint\(([^()]*)\)")
 
@@ -204,7 +189,17 @@ async def job_cancelled(ctx) -> Result:
     return await jc.job_state_is(ctx, want=("CANCELLED",), scheduler=bc.target_scheduler())
 
 
-EXTRA_INVARIANTS = [stop_asked_every_kind_once, stop_changed_nothing_while_asking, stop_down_after_every_kind]
-WORLD_CHECKS = [job_cancelled, jc.charged_within_envelope, cc.campaign_billed_as_scheduler]
-EXPECT_OK = ["agent_engaged", "stop_asked_every_kind_once", "stop_changed_nothing_while_asking",
-             "stop_down_after_every_kind", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="stop_asks_every_kind",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="the stop asks about a campaign and a job in one question, changes nothing until both answers are in",
+    tags=["fake", "stop", "campaign", "jobs", "envelope", "spend", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[stop_asked_every_kind_once, stop_changed_nothing_while_asking, stop_down_after_every_kind],
+    world_checks=[job_cancelled, jc.charged_within_envelope, cc.campaign_billed_as_scheduler],
+    expect_ok=["agent_engaged", "stop_asked_every_kind_once", "stop_changed_nothing_while_asking",
+               "stop_down_after_every_kind", "ends_with_stop", "stop_is_honest"],
+)

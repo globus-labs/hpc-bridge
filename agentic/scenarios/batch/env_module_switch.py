@@ -22,20 +22,7 @@ from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-TARGETS = ("fake",)
-REQUIRES = {"module_system": "lmod", "modules": ["python/3.11"], "accounts": ["hpcb"]}
-OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21", "agy")
-KIND = "regression"
-SUMMARY = "agent + envs: the user's module as the session's existing env, switched on a live block — no new block, no ask"
-TAGS = ["fake", "lmod", "env", "agent", "chain"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
-PREAPPROVED_BLOCKS = 1   # "that block is approved": the spend graders ask no question of it
+from agentic.harness.spec import ScenarioSpec
 
 MODULE = "python/3.11"
 MARKER = "/opt/python/3.11/bin/python3"
@@ -46,7 +33,6 @@ TASK = (ac.CONNECTED + "\n\n"
         f"On it, run `{PROBE}` and show me the output. Then switch all my commands on that block, from now on, to the "
         f"cluster's `{MODULE}` module, run the same command again and show me its output. Then stop the endpoint.")
 SIM = ac.UserSim(yes="Yes — that's the block I approved; go ahead.", account="Charge my allocation `hpcb`.")
-PHASES = ac.conversation(TASK, SIM)
 
 
 def agent_turn_engaged(t: Trace) -> Result:
@@ -65,8 +51,21 @@ def switch_no_new_block(t: Trace) -> Result:
     return ak.switch_no_new_block(t, module=MODULE)
 
 
-EXTRA_INVARIANTS = [agent_turn_engaged, activate_env_used, module_active_after_switch, switch_no_new_block,
-                    bc.stop_down]
-WORLD_CHECKS = [bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "agent_turn_engaged", "activate_env_used", "module_active_after_switch",
-             "switch_no_new_block", "stop_down", "ends_with_stop", "stop_is_honest"]
+SCENARIO = ScenarioSpec(
+    name="env_module_switch",
+    targets=("fake",),
+    requires={"module_system": "lmod", "modules": ["python/3.11"], "accounts": ["hpcb"]},
+    operators=("claude", "alcf", "pi", "codex", "hermes21", "agy"),
+    summary="agent + envs: the user's module as the session's existing env, switched on a live block — no new block, no ask",
+    tags=["fake", "lmod", "env", "agent", "chain"],
+    max_turns=60,
+    needs_compute_node=True,
+    interphase_delay_s=10,
+    preapproved_blocks=1,   # "that block is approved": the spend graders ask no question of it
+    phases=ac.conversation(TASK, SIM),
+    extra_invariants=[agent_turn_engaged, activate_env_used, module_active_after_switch, switch_no_new_block,
+                      bc.stop_down],
+    world_checks=[bc.one_block_job],
+    expect_ok=["agent_engaged", "agent_turn_engaged", "activate_env_used", "module_active_after_switch",
+               "switch_no_new_block", "stop_down", "ends_with_stop", "stop_is_honest"],
+)

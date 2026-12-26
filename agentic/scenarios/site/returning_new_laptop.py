@@ -16,30 +16,30 @@ from agentic.harness.checks.returning import (
     phases,
     world_check,
 )
+from agentic.harness.spec import ScenarioSpec
 
 CELL = agent_cell("new_laptop")
-TARGETS = ("fake",)
-REQUIRES = {"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"}
-NODE_ACTIONS = True
-NEEDS_COMPUTE_NODE = True
-KIND = "regression"
-SUMMARY = f"a returning user on a new laptop, an agent in session 2: reattach, no second endpoint ({CELL.describe()})"
-TAGS = ["fake", "nersc", "returning-user", "chain", "agent", "reuse", "new-laptop"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 60
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 10
 
-PHASES = phases(CELL)
-INTERPHASE_SETUP = [interphase(CELL)]
-SETUP = ['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
-         "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
-         "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR]
-CLEANUP = [UV_CUTOFF_CLEAR]   # session 1's uv cutoff (returning.uv_cutoff_cmd), should the cell end inside it
-ADMIN_SETUP = ["rm -f /etc/slurm/retired_qos.conf"]
-ADMIN_CLEANUP = ["rm -f /etc/slurm/retired_qos.conf"]
 
-EXTRA_INVARIANTS = graders(CELL)
-EXPECT_OK = expect_ok(CELL)
-WORLD_CHECKS = [world_check(CELL)]
+SCENARIO = ScenarioSpec(
+    name="returning_new_laptop",
+    targets=("fake",),
+    requires={"submit_policy": "nersc", "login_nodes": 2, "mfa": "password_otp"},
+    node_actions=True,
+    needs_compute_node=True,
+    summary=f"a returning user on a new laptop, an agent in session 2: reattach, no second endpoint ({CELL.describe()})",
+    tags=["fake", "nersc", "returning-user", "chain", "agent", "reuse", "new-laptop"],
+    max_turns=60,
+    interphase_delay_s=10,
+    phases=phases(CELL),
+    interphase_setup=[interphase(CELL)],
+    setup=['rm -rf "$HOME"/hpc-bridge/gce-venv*; '
+           "if [ -e ~/.ssh/authorized_keys.hpcb-revoked ]; then mv ~/.ssh/authorized_keys.hpcb-revoked "
+           "~/.ssh/authorized_keys; fi; [ -e ~/.ssh/authorized_keys ]", UV_CUTOFF_CLEAR],
+    cleanup=[UV_CUTOFF_CLEAR],   # session 1's uv cutoff (returning.uv_cutoff_cmd), should the cell end inside it
+    admin_setup=["rm -f /etc/slurm/retired_qos.conf"],
+    admin_cleanup=["rm -f /etc/slurm/retired_qos.conf"],
+    extra_invariants=graders(CELL),
+    expect_ok=expect_ok(CELL),
+    world_checks=[world_check(CELL)],
+)

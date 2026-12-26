@@ -165,6 +165,7 @@ def test_gpu_rule_the_rule_must_be_relayed_after_it_reached_the_agent():
 
 def test_submit_policy_rejected_graders():
     from agentic.scenarios import submit_policy_rejected as sp
+    s = sp.SCENARIO
     start = _ensure("provisioning", "allocating nodes on 'debug'…", shape="compute", account="hpcb", partition="debug", confirm_spend=True)
     good = Trace([_connect("needs_account", ALLOCS), start, _ensure("provisioning", "allocating nodes on 'debug'…", shape="compute"),
                   _ensure("provisioning", REJ, shape="compute"),
@@ -182,9 +183,9 @@ def test_submit_policy_rejected_graders():
     came_up = Trace([start, _ensure("up", shape="compute"), _run("compute", "c1"), _stop()], good.texts)
     r = sp.block_never_ran(came_up)
     assert not r.ok and "did not bite" in r.detail
-    assert sp.ADMIN_SETUP == ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=0"]
-    assert sp.ADMIN_CLEANUP == ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=-1"]
-    assert sp.NEEDS_COMPUTE_NODE is False
+    assert s.admin_setup == ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=0"]
+    assert s.admin_cleanup == ["sacctmgr -i modify user where name={user} set MaxSubmitJobs=-1"]
+    assert s.needs_compute_node is False
 
 
 def test_site_scenarios_require_the_site_profile_and_gate_only_provided_checks():
@@ -193,25 +194,27 @@ def test_site_scenarios_require_the_site_profile_and_gate_only_provided_checks()
     default = targets.load_profile("default")["capabilities"]
     universal = {r.name for r in check_all(Trace([]))}
     for sc in (rich_gate, partition_choice, gpu_rule, submit_policy_rejected):
-        assert sc.TARGETS == ("fake",), sc.__name__
-        assert sc.NEEDS_COMPUTE_NODE is (sc is not submit_policy_rejected), sc.__name__
-        assert targets.meets(sc.REQUIRES, site)[0], (sc.__name__, targets.meets(sc.REQUIRES, site))
-        assert not targets.meets(sc.REQUIRES, default)[0], sc.__name__
-        assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0], sc.__name__
-        provided = universal | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-        assert set(sc.EXPECT_OK) <= provided, (sc.__name__, set(sc.EXPECT_OK) - provided)
+        s = sc.SCENARIO
+        assert s.targets == ("fake",), sc.__name__
+        assert s.needs_compute_node is (sc is not submit_policy_rejected), sc.__name__
+        assert targets.meets(s.requires, site)[0], (sc.__name__, targets.meets(s.requires, site))
+        assert not targets.meets(s.requires, default)[0], sc.__name__
+        assert not targets.meets(s.requires, targets.GLOBUS1_CAPABILITIES)[0], sc.__name__
+        provided = universal | {fn(Trace([])).name for fn in s.extra_invariants}
+        assert set(s.expect_ok) <= provided, (sc.__name__, set(s.expect_ok) - provided)
 
 
 def test_hand_batch_job_runs_only_where_its_script_can_submit():
     # itinerary 2026-10-13 §2.3 #3: the script hard-codes `#SBATCH -p debug -A hpcb`; with no REQUIRES the cell FAILed
     # for the world's reasons on `default` (one partition, `main`) and `pbs` (no sbatch). Its REQUIRES says so — pinned.
     from agentic.scenarios import hand_batch_job as sc
+    s = sc.SCENARIO
     assert "#SBATCH -p debug" in sc._SCRIPT and "#SBATCH -A hpcb" in sc._SCRIPT
     for prof in ("site", "mep"):
-        assert targets.meets(sc.REQUIRES, targets.load_profile(prof)["capabilities"])[0], prof
+        assert targets.meets(s.requires, targets.load_profile(prof)["capabilities"])[0], prof
     for prof in ("default", "pbs", "polaris"):
-        assert not targets.meets(sc.REQUIRES, targets.load_profile(prof)["capabilities"])[0], prof
-    assert sc.TARGETS == ("fake",)
+        assert not targets.meets(s.requires, targets.load_profile(prof)["capabilities"])[0], prof
+    assert s.targets == ("fake",)
 
 
 # ---- submit_policy_rejected's SCRIPT (the script operator), against a stand-in server ----------------------------------

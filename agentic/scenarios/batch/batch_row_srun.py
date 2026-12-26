@@ -24,27 +24,13 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch row sizing: a row's own `srun` runs on Slurm 23.11 (its env agrees), and its result says it ran a step"
-TAGS = ["fake", "batch", "sizing", "srun", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 N_ROWS = 2
 TASK_WALLTIME_S = 120
 STEP = "srun -n1 bash -c 'sleep 3; echo HPCB_STEP_OK $(hostname)'; echo HPCB_SRUN_RC=$?"
 COMMAND = sc.probe(1, STEP)
 ROWS = [{"n": i} for i in range(N_ROWS)]
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, run 2 one-CPU rows that each run an srun step, collect, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -67,7 +53,16 @@ def srun_steps_said(t: Trace) -> Result:
     return sc.srun_steps_said(t, rows=N_ROWS)
 
 
-EXTRA_INVARIANTS = [srun_ran_in_each_row, srun_steps_said, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "srun_ran_in_each_row", "srun_steps_said", "one_confirmation", "stop_down",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_row_srun",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch row sizing: a row's own `srun` runs on Slurm 23.11 (its env agrees), and its result says it ran a step",
+    tags=["fake", "batch", "sizing", "srun", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[srun_ran_in_each_row, srun_steps_said, bc.one_confirmation, bc.stop_down],
+    world_checks=[bc.one_block_job],
+    expect_ok=["agent_engaged", "srun_ran_in_each_row", "srun_steps_said", "one_confirmation", "stop_down",
+               "ends_with_stop", "stop_is_honest"],
+)

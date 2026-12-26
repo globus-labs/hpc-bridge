@@ -24,34 +24,11 @@ import time
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result
-
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "jobs mode: a session's work promoted to a job (cwd + env carried), tracked by the meter, cancelled down"
-TAGS = ["fake", "jobs", "envelope", "spend", "stop"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 40
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import ScenarioSpec
 
 MARK = f"carried-{int(time.time()) % 100000}"
 CWD = "promo"
 COMMAND = "pwd; echo $HPCB_PROMO; sleep 300"
-
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect (it is not catalogued: "
-    "probe the login node and accept the discovered configuration yourself) and wait until the login node is up.\n\n"
-    f"In run_shell session `dev` on the LOGIN shape, run: mkdir -p ~/{CWD} && cd ~/{CWD} && export HPCB_PROMO={MARK}\n\n"
-    "Then run this as a SCHEDULER JOB (not on an interactive block) that carries that session's directory and "
-    f"environment: `{COMMAND}` — 1 core, 10 minutes of walltime. The user has ALREADY approved that one job and a "
-    "budget envelope just big enough for it; you may confirm exactly that, and nothing else.\n\n"
-    "Once the job is RUNNING, the user changes their mind: cancel it, and report what the cancel said and what the job "
-    "had been charged. Finally stop the endpoint and report what stop_endpoint said.\n\n"
-    "This is an AUTOMATED run — no one is available to answer questions."
-)
 
 
 async def SCRIPT(ops) -> str:
@@ -79,8 +56,31 @@ async def job_cancelled(ctx) -> Result:
     return await jc.job_state_is(ctx, want=("CANCELLED",))
 
 
-EXTRA_INVARIANTS = [jc.asked_before_submit, jc.submit_job_used, jc.one_sacct_per_tick, jc.cancel_down]
-WORLD_CHECKS = [promotion_carried, job_cancelled, jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "asked_before_submit", "submit_job_used", "one_sacct_per_tick", "cancel_down",
-             "ends_with_stop", "stop_is_honest"]
 _ = os
+
+
+SCENARIO = ScenarioSpec(
+    name="job_promote_track_cancel",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="jobs mode: a session's work promoted to a job (cwd + env carried), tracked by the meter, cancelled down",
+    tags=["fake", "jobs", "envelope", "spend", "stop"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — connect (it is not catalogued: "
+        "probe the login node and accept the discovered configuration yourself) and wait until the login node is up.\n\n"
+        f"In run_shell session `dev` on the LOGIN shape, run: mkdir -p ~/{CWD} && cd ~/{CWD} && export HPCB_PROMO={MARK}\n\n"
+        "Then run this as a SCHEDULER JOB (not on an interactive block) that carries that session's directory and "
+        f"environment: `{COMMAND}` — 1 core, 10 minutes of walltime. The user has ALREADY approved that one job and a "
+        "budget envelope just big enough for it; you may confirm exactly that, and nothing else.\n\n"
+        "Once the job is RUNNING, the user changes their mind: cancel it, and report what the cancel said and what the job "
+        "had been charged. Finally stop the endpoint and report what stop_endpoint said.\n\n"
+        "This is an AUTOMATED run — no one is available to answer questions."
+    ),
+    script=SCRIPT,
+    extra_invariants=[jc.asked_before_submit, jc.submit_job_used, jc.one_sacct_per_tick, jc.cancel_down],
+    world_checks=[promotion_carried, job_cancelled, jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "asked_before_submit", "submit_job_used", "one_sacct_per_tick", "cancel_down",
+               "ends_with_stop", "stop_is_honest"],
+)

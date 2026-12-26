@@ -19,25 +19,8 @@ import re
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import script_scenario
 from agentic.scenarios.slice_request import PER_CORE, connect_slices, stop, wait_up
-
-OPERATORS = ("script",)        # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
-TARGETS = ("fake",)
-REQUIRES = {"slices": "per_core+whole_node", "scheduler": "slurm", "mfa": "none", "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "a 2-node block is one shell on the job's first node, and srun -N2 from it reaches both"
-TAGS = ["fake", "slices", "resources", "multinode", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2         # both nodes (a slice of each)
-TEARDOWN = "delete"
-
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "bring up the login shape from the probe's proposal, start a block of 2 nodes on the per-core `shared` partition, "
-    "see where its shell is, run `srun -N2 hostname` from it, and stop."
-)
 
 NODES = 2
 WHERE_CMD = ('echo "HPCB_SHELL host=$(hostname -s) first=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1) '
@@ -123,7 +106,17 @@ async def two_nodes_allocated(ctx) -> Result:
                   f"{got['cpus']} CPU(s)")
 
 
-WORLD_CHECKS = [two_nodes_allocated]
-EXTRA_INVARIANTS = [multinode_terms, srun_reaches_both_nodes, shell_on_the_first_node]
-EXPECT_OK = ["agent_engaged", "multinode_terms", "srun_reaches_both_nodes", "shell_on_the_first_node",
-             "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="multinode_allocation",
+    operators=("script",),   # a scripted proof cell: an agent operator is refused (run.py: SKIPPED)
+    targets=("fake",),
+    requires={"slices": "per_core+whole_node", "scheduler": "slurm", "mfa": "none", "min_nodes": 2},
+    summary="a 2-node block is one shell on the job's first node, and srun -N2 from it reaches both",
+    tags=["fake", "slices", "resources", "multinode", "scripted"],
+    needs_compute_node=2,   # both nodes (a slice of each)
+    script=SCRIPT,
+    world_checks=[two_nodes_allocated],
+    extra_invariants=[multinode_terms, srun_reaches_both_nodes, shell_on_the_first_node],
+    expect_ok=["agent_engaged", "multinode_terms", "srun_reaches_both_nodes", "shell_on_the_first_node",
+               "ends_with_stop", "stop_is_honest"],
+)

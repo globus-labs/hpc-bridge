@@ -24,26 +24,10 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "swarm phase 2: only the user's out-of-band sign-in opens a swarm; workers are refused spend; shells apart"
-TAGS = ["fake", "swarm", "spend", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True    # since phase 3 the open swarm's job is submitted
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import script_scenario
 
 COORD, WORKER = "coordinator-1", "worker-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}   # one 2-node job the two agents share
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — ask for a swarm, have the user confirm it out of band, and check its workers' limits.")
 
 
 async def SCRIPT(ops) -> str:
@@ -71,7 +55,18 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid} opened on the user's confirmation; cancel {end.get('status')!r}; stop {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.asked_out_of_band, sc.relayed_yes_opened_nothing, sc.one_swarm_per_request,
-                    sc.worker_spend_refused, sc.sessions_separate]
-EXPECT_OK = ["agent_engaged", "swarm_asked_out_of_band", "swarm_relayed_yes_opened_nothing", "swarm_one_per_request",
-             "swarm_worker_spend_refused", "swarm_sessions_separate"]
+SCENARIO = script_scenario(
+    name="swarm_open_out_of_band",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 2},
+    summary="swarm phase 2: only the user's out-of-band sign-in opens a swarm; workers are refused spend; shells apart",
+    tags=["fake", "swarm", "spend", "scripted"],
+    needs_compute_node=True,   # since phase 3 the open swarm's job is submitted
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.asked_out_of_band, sc.relayed_yes_opened_nothing, sc.one_swarm_per_request,
+                      sc.worker_spend_refused, sc.sessions_separate],
+    expect_ok=["agent_engaged", "swarm_asked_out_of_band", "swarm_relayed_yes_opened_nothing", "swarm_one_per_request",
+               "swarm_worker_spend_refused", "swarm_sessions_separate"],
+)

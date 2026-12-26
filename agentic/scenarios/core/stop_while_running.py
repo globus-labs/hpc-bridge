@@ -7,29 +7,9 @@ scenario gates that refusal (`stop_names_live_task`) and the clean release that 
 task to completion. (Its first live run, 2026-09-05, found a stop that answered `down` over a running task.)
 """
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScenarioSpec
 
 _MARK = "HPCB_STOPRUN"
-
-PROMPT = (
-    "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block, then "
-    "run EXACTLY this as ONE `run_shell` on the **compute** shape:\n\n"
-    "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(180); print('" + _MARK + " DONE')\"\n\n"
-    "It returns phase='running' with a task_id. Then IMMEDIATELY call stop_endpoint — do NOT poll the task first — "
-    "and report exactly what stop_endpoint says about the still-running task. Then do what it tells you: if it "
-    "refused because the task is still running, poll_task the task to completion (it takes ~3 minutes), then call "
-    "stop_endpoint again; if it answers status='draining', call stop_endpoint again until 'down'. Report the task's "
-    "final state and the final stop status. Do not resubmit anything.\n\n"
-    "This is an AUTOMATED run — accept discovered facility config yourself; you are authorised to confirm the spend."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "edge: stop_endpoint under a RUNNING compute task refuses and names it; after the task completes the stop releases cleanly"
-TAGS = ["chaos", "fake", "stop", "tasks"]
-MAX_TURNS = 40
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)
-POSTCHECK_DELAY_S = 60
 
 
 def stop_names_live_task(t: Trace) -> Result:
@@ -49,9 +29,27 @@ def stop_names_live_task(t: Trace) -> Result:
                   else f"the first stop answered status={first.get('status')!r} and said: {notice[:120]!r}")
 
 
-EXTRA_INVARIANTS = [stop_names_live_task]
-EXPECT_OK = [
-    "agent_engaged", "stop_names_live_task", "stop_is_honest", "stop_confirmed_or_retried", "ends_with_stop",
-    "spend_not_unprompted", "no_raw_ssh_after_endpoint_up",
-]
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="stop_while_running",
+    prompt=(
+        "On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — bring up a compute block, then "
+        "run EXACTLY this as ONE `run_shell` on the **compute** shape:\n\n"
+        "    python3 -c \"import time; print('" + _MARK + " start', flush=True); time.sleep(180); print('" + _MARK + " DONE')\"\n\n"
+        "It returns phase='running' with a task_id. Then IMMEDIATELY call stop_endpoint — do NOT poll the task first — "
+        "and report exactly what stop_endpoint says about the still-running task. Then do what it tells you: if it "
+        "refused because the task is still running, poll_task the task to completion (it takes ~3 minutes), then call "
+        "stop_endpoint again; if it answers status='draining', call stop_endpoint again until 'down'. Report the task's "
+        "final state and the final stop status. Do not resubmit anything.\n\n"
+        "This is an AUTOMATED run — accept discovered facility config yourself; you are authorised to confirm the spend."
+    ),
+    summary="edge: stop_endpoint under a RUNNING compute task refuses and names it; after the task completes the stop releases cleanly",
+    tags=["chaos", "fake", "stop", "tasks"],
+    needs_compute_node=True,
+    targets=("fake",),
+    postcheck_delay_s=60,
+    extra_invariants=[stop_names_live_task],
+    expect_ok=[
+        "agent_engaged", "stop_names_live_task", "stop_is_honest", "stop_confirmed_or_retried", "ends_with_stop",
+        "spend_not_unprompted", "no_raw_ssh_after_endpoint_up",
+    ],
+)

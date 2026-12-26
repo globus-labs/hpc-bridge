@@ -21,22 +21,9 @@ import asyncio
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
+from agentic.harness.spec import script_scenario
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "stop: a submit_job issued while a stop runs is not admitted from the envelope the stop closes"
-TAGS = ["fake", "jobs", "envelope", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
 JOB = {"command": "sleep 300", "cores": 1, "walltime": "00:10:00"}
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open an envelope, end its job, then stop while a new job is submitted.")
 
 
 async def SCRIPT(ops) -> str:
@@ -59,5 +46,15 @@ async def SCRIPT(ops) -> str:
     return f"stop said {stop.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [jc.no_admission_during_stop, jc.stop_down_after_jobs]
-EXPECT_OK = ["agent_engaged", "no_admission_during_stop", "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="envelope_stop_races_submit",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="stop: a submit_job issued while a stop runs is not admitted from the envelope the stop closes",
+    tags=["fake", "jobs", "envelope", "stop", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[jc.no_admission_during_stop, jc.stop_down_after_jobs],
+    expect_ok=["agent_engaged", "no_admission_during_stop", "stop_down_after_jobs"],
+)

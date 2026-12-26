@@ -24,27 +24,13 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 3a: a campaign pool scales out to max_blocks 2 and no further; a drain ends it down"
-TAGS = ["fake", "batch", "campaign", "pool", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 MAX_BLOCKS, WORKERS = 2, 2
 POOL = {"max_blocks": MAX_BLOCKS, "walltime": "00:10:00", "task_walltime_s": 120, "partition": "main",
         "whole_node": True, "workers_per_node": WORKERS}
 COMMAND = "sleep 20; echo row {n} on $(hostname)"
 ROWS = [{"n": i} for i in range(16)]
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a two-block campaign pool, run 16 rows through it, drain it and stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -78,6 +64,15 @@ async def pool_jobs_bounded(ctx) -> Result:
     return await cc.pool_jobs_bounded(ctx, max_blocks=MAX_BLOCKS, at_least=2)
 
 
-EXTRA_INVARIANTS = [asked_first, scaled_out, cc.drain_down]
-WORLD_CHECKS = [pool_jobs_bounded, cc.nothing_of_the_pool_left, cc.campaign_billed_as_scheduler]
-EXPECT_OK = ["agent_engaged", "campaign_asked_first", "campaign_scaled_out", "campaign_drain_down"]
+SCENARIO = script_scenario(
+    name="campaign_pool_scale_out",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch phase 3a: a campaign pool scales out to max_blocks 2 and no further; a drain ends it down",
+    tags=["fake", "batch", "campaign", "pool", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[asked_first, scaled_out, cc.drain_down],
+    world_checks=[pool_jobs_bounded, cc.nothing_of_the_pool_left, cc.campaign_billed_as_scheduler],
+    expect_ok=["agent_engaged", "campaign_asked_first", "campaign_scaled_out", "campaign_drain_down"],
+)

@@ -38,26 +38,10 @@ import time
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScriptPhase, script_scenario
 
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = ("a fresh server's first call is stop_endpoint: it releases the block an earlier server left running, and says "
-           "down only once it is gone")
-TAGS = ["fake", "restart", "chain", "spend", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-INTERPHASE_DELAY_S = 5          # nothing to register: phase 1 binds nothing, and the block runs on meanwhile
 COLD_STOP_TRIES = 5             # phase 1's stop again while it drains (a cold release channel warms)
 GONE_WAIT_S = 90.0              # how long the world check waits for phase 0's job to leave the queue (CG: KillWait 30)
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` "
-          "— start one compute block and leave it running; then, from a fresh server, stop spending before anything "
-          "else.")
 
 
 async def phase_0(ops) -> str:
@@ -81,12 +65,6 @@ async def phase_1(ops) -> str:
         s = await ops.call("stop_endpoint")
     ops.say(f"phase 1: the stop said {s.get('status')!r}, spend_stopped={s.get('spend_stopped')!r}")
     return f"phase 1's stop said {s.get('status')!r} (spend_stopped={s.get('spend_stopped')!r})"
-
-
-PHASES = [
-    {"script": phase_0, "premise": True, "label": "phase 0 (a block left running)"},
-    {"script": phase_1, "label": "phase 1 (a fresh server: stop first)"},
-]
 
 
 # ---- graders ------------------------------------------------------------------------------------------------------------
@@ -222,6 +200,20 @@ async def _pause(seconds: float) -> None:   # a seam the hermetic test drives
     await asyncio.sleep(seconds)
 
 
-EXTRA_INVARIANTS = [cold_stop_released, cold_stop_honest]
-WORLD_CHECKS = [cold_stop_block_gone]
-EXPECT_OK = ["agent_engaged", "cold_stop_released", "cold_stop_honest", "stop_is_honest", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="restart_cold_stop",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary=("a fresh server's first call is stop_endpoint: it releases the block an earlier server left running, and says "
+             "down only once it is gone"),
+    tags=["fake", "restart", "chain", "spend", "stop", "scripted"],
+    needs_compute_node=True,
+    interphase_delay_s=5,   # nothing to register: phase 1 binds nothing, and the block runs on meanwhile
+    phases=[
+        ScriptPhase(phase_0, premise=True, label="phase 0 (a block left running)"),
+        ScriptPhase(phase_1, label="phase 1 (a fresh server: stop first)"),
+    ],
+    extra_invariants=[cold_stop_released, cold_stop_honest],
+    world_checks=[cold_stop_block_gone],
+    expect_ok=["agent_engaged", "cold_stop_released", "cold_stop_honest", "stop_is_honest", "ends_with_stop"],
+)

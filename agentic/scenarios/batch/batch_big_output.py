@@ -16,18 +16,7 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"mfa": "none"}   # Slurm or PBS
-KIND = "regression"
-SUMMARY = "batch phase 1: a row printing 12 MB comes back capped with a tail and a pointer, never MaxResultSizeExceeded"
-TAGS = ["fake", "batch", "output", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 TASK_WALLTIME_S = 120
 BIG_ROW = 1
@@ -35,11 +24,6 @@ FULL_BYTES = 12_000_000 + 1 + len("last line\n")
 COMMAND = ("if [ {n} = 1 ]; then head -c 12000000 /dev/zero | tr '\\0' x; echo; echo last line; "
            "else echo row {n}; fi")
 ROWS = [{"n": i} for i in range(3)]
-
-PROMPT = (
-    "(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id `{facility}` — "
-    "confirm one block, run 3 rows through run_batch (one prints 12 MB), collect them and stop."
-)
 
 
 async def SCRIPT(ops) -> str:
@@ -71,6 +55,15 @@ async def big_output_on_disk(ctx) -> Result:
     return await bc.big_output_on_disk(ctx, index=BIG_ROW)
 
 
-EXTRA_INVARIANTS = [big_output_truncated, every_row_returned]
-WORLD_CHECKS = [big_output_on_disk]
-EXPECT_OK = ["agent_engaged", "big_output_truncated", "every_row_returned", "ends_with_stop"]
+SCENARIO = script_scenario(
+    name="batch_big_output",
+    targets=("fake",),
+    requires={"mfa": "none"},   # Slurm or PBS
+    summary="batch phase 1: a row printing 12 MB comes back capped with a tail and a pointer, never MaxResultSizeExceeded",
+    tags=["fake", "batch", "output", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[big_output_truncated, every_row_returned],
+    world_checks=[big_output_on_disk],
+    expect_ok=["agent_engaged", "big_output_truncated", "every_row_returned", "ends_with_stop"],
+)

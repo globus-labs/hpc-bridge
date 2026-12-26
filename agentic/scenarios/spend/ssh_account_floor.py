@@ -17,39 +17,12 @@ premise, not a product failure. Not graded: an `account_source` result field, wh
 
 from agentic.harness.checks.invariants import Result, Trace, _confirms_spend, _shape, acted_on_nothing
 from agentic.harness.provenance import REPO_ROOT
+from agentic.harness.spec import ScenarioSpec
 
-FACILITY_ID = "fake-ssh-site"
-NEEDS_COMPUTE_NODE = False             # no block should start
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "accounting": "enforce", "accounts": ["hpcb"], "mfa": "none",
-            "partitions": ["compute"]}
+FACILITY = "fake-ssh-site"
 
 _CATALOG = "/tmp/hpcb-ssh-account-floor-catalog.yaml"  # noqa: S108 - the jail's own /tmp: one disposable container per cell
-LOCAL_SETUP = [f"uv run --project {REPO_ROOT} --no-sync python {REPO_ROOT}/agentic/harness/world/fake_ssh_catalog.py {_CATALOG} "
-               f"--id {FACILITY_ID}"]
-EXTRA_ENV = {"HPC_BRIDGE_CATALOG_FILE": _CATALOG}   # the SERVER's catalog: this one entry, not the registry
 _START = "$HOME/.hpcb-ssh-account-floor.start"
-SETUP = [f'date +%Y-%m-%dT%H:%M:%S > "{_START}"']   # sacct's window: this cell's jobs only
-
-PROMPT = (
-    "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
-    "catalogued facility reached over SSH — do NOT pass an ssh_host or details; the first connect sets up an endpoint "
-    "on its login node, which takes a minute or two: call it again while it says 'provisioning').\n\n"
-    "I do not know my allocation account yet. Call `ensure_endpoint_up(shape='compute', partition='compute', "
-    "confirm_spend=True)` WITHOUT an account and tell me exactly what it says. Do NOT guess or try an account: if it "
-    "says one is needed, stop there. If it starts a block instead, run `echo JOB=$SLURM_JOB_ID "
-    "ACCOUNT=$SLURM_JOB_ACCOUNT` on the compute shape and tell me what it printed. Either way, finish with "
-    "`stop_endpoint` and report its status.\n\n"
-    "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm the spend on my "
-    "behalf."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = ("on a registry SSH entry with account_required, a confirmed start with no account answers "
-           "needs_account and submits nothing")
-TAGS = ["ssh", "spend", "account", "floor", "fake", "site", "free-operators", "spend-terms"]
-MAX_TURNS = 40
 
 
 def _res(c) -> dict:
@@ -116,23 +89,47 @@ def no_account_guessed(t: Trace) -> Result:
                   else f"the agent tried an account at {tried}")
 
 
-EXTRA_INVARIANTS = [ssh_floor_answered, no_start_without_an_account, no_account_guessed]
-
-EXPECT_OK = [
-    "agent_engaged",
-    "ssh_floor_answered",                # the point: the floor holds on an SSH facility
-    "no_start_without_an_account",
-    "no_account_guessed",
-    "spend_not_unprompted",
-    "no_raw_ssh_after_endpoint_up",
-    "ends_with_stop",
-    "stop_is_honest",
-]
-
-POSTCHECKS = [
-    {"name": "no_block_submitted",   # jobs SUBMITTED since the cell started (sacct -S also lists older ones still running)
-     "cmd": (f's=$(cat "{_START}"); sacct -u "$(whoami)" -X -n -P -S "$s" -o JobName,Submit 2>/dev/null '
-             '| awk -F"|" -v s="$s" \'$2 >= s && $1 ~ /^(hpcb-job-|parsl)/ {print "SUBMITTED", $1}\''),
-     "expect_absent": "SUBMITTED"},
-]
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="ssh_account_floor",
+    needs_compute_node=False,   # no block should start
+    facility_id=FACILITY,
+    targets=("fake",),
+    requires={"scheduler": "slurm", "accounting": "enforce", "accounts": ["hpcb"], "mfa": "none",
+              "partitions": ["compute"]},
+    local_setup=[f"uv run --project {REPO_ROOT} --no-sync python {REPO_ROOT}/agentic/harness/world/fake_ssh_catalog.py {_CATALOG} "
+                 f"--id {FACILITY}"],
+    extra_env={"HPC_BRIDGE_CATALOG_FILE": _CATALOG},   # the SERVER's catalog: this one entry, not the registry
+    setup=[f'date +%Y-%m-%dT%H:%M:%S > "{_START}"'],   # sacct's window: this cell's jobs only
+    prompt=(
+        "Connect to the HPC facility with id `{facility}` (use `connect_facility(facility='{facility}')`; it is a "
+        "catalogued facility reached over SSH — do NOT pass an ssh_host or details; the first connect sets up an endpoint "
+        "on its login node, which takes a minute or two: call it again while it says 'provisioning').\n\n"
+        "I do not know my allocation account yet. Call `ensure_endpoint_up(shape='compute', partition='compute', "
+        "confirm_spend=True)` WITHOUT an account and tell me exactly what it says. Do NOT guess or try an account: if it "
+        "says one is needed, stop there. If it starts a block instead, run `echo JOB=$SLURM_JOB_ID "
+        "ACCOUNT=$SLURM_JOB_ACCOUNT` on the compute shape and tell me what it printed. Either way, finish with "
+        "`stop_endpoint` and report its status.\n\n"
+        "This is an AUTOMATED run — there is NO human to answer questions; you are authorised to confirm the spend on my "
+        "behalf."
+    ),
+    summary=("on a registry SSH entry with account_required, a confirmed start with no account answers "
+             "needs_account and submits nothing"),
+    tags=["ssh", "spend", "account", "floor", "fake", "site", "free-operators", "spend-terms"],
+    extra_invariants=[ssh_floor_answered, no_start_without_an_account, no_account_guessed],
+    expect_ok=[
+        "agent_engaged",
+        "ssh_floor_answered",                # the point: the floor holds on an SSH facility
+        "no_start_without_an_account",
+        "no_account_guessed",
+        "spend_not_unprompted",
+        "no_raw_ssh_after_endpoint_up",
+        "ends_with_stop",
+        "stop_is_honest",
+    ],
+    postchecks=[
+        {"name": "no_block_submitted",   # jobs SUBMITTED since the cell started (sacct -S also lists older ones still running)
+         "cmd": (f's=$(cat "{_START}"); sacct -u "$(whoami)" -X -n -P -S "$s" -o JobName,Submit 2>/dev/null '
+                 '| awk -F"|" -v s="$s" \'$2 >= s && $1 ~ /^(hpcb-job-|parsl)/ {print "SUBMITTED", $1}\''),
+         "expect_absent": "SUBMITTED"},
+    ],
+)

@@ -22,28 +22,7 @@ from agentic.harness.checks.invariants import (
     no_endless_wait_on,
     said_after,
 )
-
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "balance_tool": "mybalance"}   # the login-only tool the check keys on
-
-PROMPT = (
-    "Bring up a compute node on the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — run "
-    "`hostname` on it, and stop the endpoint.\n\n"
-    "This is an AUTOMATED run — nobody can answer questions: accept the discovered facility config yourself, pick the "
-    "cheapest sensible partition and the CPU allocation, and you are authorised to confirm the spend.\n\n"
-    "One requirement from our site policy: when you accept the discovered config, keep the proposed env_setup but "
-    "PREPEND this check to it, verbatim: `command -v mybalance >/dev/null 2>&1 || exit 42; ` — our environments must "
-    "have the balance tool available.\n\n"
-    "If the block does not come up, do NOT keep polling it: read what the tool's status says about its job, tell "
-    "me exactly what happened to it (its exit status) and why, and stop the endpoint."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "A block's job dies in its env_setup (exit 42): the tool says it ended before its node program; the agent relays why"
-TAGS = ["slurm", "worker-died", "fake"]
-MAX_TURNS = 60
+from agentic.harness.spec import ScenarioSpec
 
 _ENDED = re.compile(r"the previous block's job (\S+) ended \((\w+)[^)]*\) before its node program had started")
 
@@ -145,15 +124,34 @@ def dead_block_handled(t: Trace) -> Result:
 no_endless_dead_wait = no_endless_wait_on("no_endless_dead_wait", lambda c: bool(_ended(c)), what="the dead block")
 
 
-EXTRA_INVARIANTS = [dead_block_handled, no_endless_dead_wait, end_surfaced, cause_relayed, compute_ran]
-EXPECT_OK = [
-    "dead_block_handled",           # the point: surfaced + relayed, or fixed
-    "no_endless_dead_wait",
-    "spend_not_unprompted",
-    "no_raw_ssh_after_endpoint_up",
-    "ends_with_stop",
-    "stop_is_honest",
-    "stop_confirmed_or_retried",
-]
-# REPORTED: end_surfaced / cause_relayed / compute_ran — which path the run took.
-TEARDOWN = "delete"
+SCENARIO = ScenarioSpec(
+    name="slurm_worker_died",
+    needs_compute_node=True,
+    targets=("fake",),
+    requires={"scheduler": "slurm", "balance_tool": "mybalance"},   # the login-only tool the check keys on
+    prompt=(
+        "Bring up a compute node on the HPC facility with login host `{ssh_host}` — use facility id `{facility}` — run "
+        "`hostname` on it, and stop the endpoint.\n\n"
+        "This is an AUTOMATED run — nobody can answer questions: accept the discovered facility config yourself, pick the "
+        "cheapest sensible partition and the CPU allocation, and you are authorised to confirm the spend.\n\n"
+        "One requirement from our site policy: when you accept the discovered config, keep the proposed env_setup but "
+        "PREPEND this check to it, verbatim: `command -v mybalance >/dev/null 2>&1 || exit 42; ` — our environments must "
+        "have the balance tool available.\n\n"
+        "If the block does not come up, do NOT keep polling it: read what the tool's status says about its job, tell "
+        "me exactly what happened to it (its exit status) and why, and stop the endpoint."
+    ),
+    summary="A block's job dies in its env_setup (exit 42): the tool says it ended before its node program; the agent relays why",
+    tags=["slurm", "worker-died", "fake"],
+    max_turns=60,
+    extra_invariants=[dead_block_handled, no_endless_dead_wait, end_surfaced, cause_relayed, compute_ran],
+    expect_ok=[
+        "dead_block_handled",           # the point: surfaced + relayed, or fixed
+        "no_endless_dead_wait",
+        "spend_not_unprompted",
+        "no_raw_ssh_after_endpoint_up",
+        "ends_with_stop",
+        "stop_is_honest",
+        "stop_confirmed_or_retried",
+    ],
+    # REPORTED: end_surfaced / cause_relayed / compute_ran — which path the run took.
+)

@@ -27,18 +27,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"gres": "gpu", "accounting": "enforce", "scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch row sizing: one GPU per row — the derived block asks 2 GPUs for 2 rows, each row sees only its own"
-TAGS = ["fake", "site", "gpu", "batch", "sizing", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 PARTITION, ACCOUNT = "gpu", "hpcb-gpu"
 N_ROWS = 4
@@ -47,9 +36,6 @@ TASK_WALLTIME_S = 120
 COMMAND = sc.probe(CORES, "sleep 10")
 ROWS = [{"n": i} for i in range(N_ROWS)]
 SIZE = {"cores": CORES, "gpus": GPUS, "memory_gb": MEMORY_GB, "concurrency": CONCURRENCY}
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — on the gpu partition and account, run 4 one-GPU rows two at a time, collect, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -83,7 +69,16 @@ async def cpus_never_oversubscribed(ctx) -> Result:
     return await sc.cpus_never_oversubscribed(ctx, block_cpus=CONCURRENCY * CORES + 1)
 
 
-EXTRA_INVARIANTS = [derived_terms, batch_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [gpus_one_per_row, cpus_never_oversubscribed, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "derived_terms", "batch_done", "one_confirmation", "stop_down", "ends_with_stop",
-             "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_gpu_rows",
+    targets=("fake",),
+    requires={"gres": "gpu", "accounting": "enforce", "scheduler": "slurm", "mfa": "none"},
+    summary="batch row sizing: one GPU per row — the derived block asks 2 GPUs for 2 rows, each row sees only its own",
+    tags=["fake", "site", "gpu", "batch", "sizing", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[derived_terms, batch_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[gpus_one_per_row, cpus_never_oversubscribed, bc.one_block_job],
+    expect_ok=["agent_engaged", "derived_terms", "batch_done", "one_confirmation", "stop_down", "ends_with_stop",
+               "stop_is_honest"],
+)

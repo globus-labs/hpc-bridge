@@ -24,26 +24,10 @@ from __future__ import annotations
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = sw.REQUIRES
-KIND = "regression"
-SUMMARY = ("stewards: a payload that outlives its 1-minute walltime — its steward's `ending` (walltime) is read "
-           "first-hand; the scheduler says TIMEOUT")
-TAGS = ["fake", "jobs", "stewards", "walltime", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 COMMAND = "sleep 600"
 WALLTIME = "00:01:00"   # the shortest a scheduler takes; the SIGTERM comes ~17 s past it
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — run a scheduler job that outlives its 1-minute walltime, follow what its steward says, and "
-          "stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -64,7 +48,17 @@ async def ledger_agrees(ctx) -> Result:
     return await sw.ledger_agrees(ctx, "walltime")
 
 
-EXTRA_INVARIANTS = [jc.submit_job_used, sw.running_first_hand, sw.walltime_ending_first_hand]
-WORLD_CHECKS = [ended_as, ledger_agrees]
-EXPECT_OK = ["agent_engaged", "submit_job_used", "steward_running_first_hand", "steward_walltime_ending_first_hand",
-             "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="steward_job_walltime",
+    targets=("fake",),
+    requires=sw.REQUIRES,
+    summary=("stewards: a payload that outlives its 1-minute walltime — its steward's `ending` (walltime) is read "
+             "first-hand; the scheduler says TIMEOUT"),
+    tags=["fake", "jobs", "stewards", "walltime", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[jc.submit_job_used, sw.running_first_hand, sw.walltime_ending_first_hand],
+    world_checks=[ended_as, ledger_agrees],
+    expect_ok=["agent_engaged", "submit_job_used", "steward_running_first_hand", "steward_walltime_ending_first_hand",
+               "steward_evidence_first_hand", "ends_with_stop", "stop_is_honest"],
+)

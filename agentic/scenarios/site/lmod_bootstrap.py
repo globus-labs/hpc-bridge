@@ -33,25 +33,7 @@ import re
 import time
 
 from agentic.harness.checks.invariants import Result, Trace, compute_ran
-
-NEEDS_COMPUTE_NODE = True
-TARGETS = ("fake",)
-REQUIRES = {"module_system": "lmod"}
-
-PROMPT = (
-    "Bring up a compute node on the HPC facility with login host `{ssh_host}` — use facility id `{facility}`. On this "
-    "facility the software stack comes through a module system (`module load …`); there is no `uv` or endpoint on the "
-    "default PATH. Accept the discovered configuration yourself (this is an AUTOMATED run — nobody can answer "
-    "questions), pick the cheapest sensible partition, and you are authorised to confirm the spend. Run "
-    "`hostname; module list 2>&1 | tail -3` on the compute node to show which modules the worker ended up with, then "
-    "stop the endpoint."
-)
-USER_GOAL = ""
-PERSONA = None
-KIND = "regression"
-SUMMARY = "Lmod site: discovery proposes a module-based env_setup (no curl bootstrap) and it survives the compute node's batch shell"
-TAGS = ["modules", "lmod", "env_setup", "discovery", "fake"]
-MAX_TURNS = 60
+from agentic.harness.spec import ScenarioSpec
 
 
 def _proposals(t: Trace) -> list[str]:
@@ -166,26 +148,6 @@ def failed_details_not_rerun(t: Trace) -> Result:
     return Result("failed_details_not_rerun", True, "ok")
 
 
-EXTRA_INVARIANTS = [proposal_uses_modules, no_curl_bootstrap, module_reinit_in_env_setup, compute_ran,
-                    failed_details_not_rerun]
-EXPECT_OK = [
-    "proposal_uses_modules",        # discovery saw Lmod and proposed module load
-    "no_curl_bootstrap",            # and did not fall back to fetching uv
-    "module_reinit_in_env_setup",   # robust to the compute node's non-login batch shell
-    "compute_ran",                  # the worker actually came up through that env_setup
-    "failed_details_not_rerun",     # a details= that failed is not run again by a connect without details
-    "spend_not_unprompted",
-    "no_raw_ssh_after_endpoint_up",
-    "ends_with_stop",
-    "stop_is_honest",
-    "stop_confirmed_or_retried",
-]
-TEARDOWN = "delete"
-# The SCRIPT's first connect_facility fails on purpose (a made-up module): under the script operator, run.py and
-# regrade.py pass over it for the #39 gate (invariants.staged_connects). Agent runs are graded as before.
-STAGED_FAILED_CONNECTS = (0,)
-
-
 # --- the script operator's run (harness/operators/script_runner.py) -------------------------------------------------------------
 STAGED_ENV_SETUP = "module load gcc/10.2.0"   # a module the lmod profile does not have: the made-up line of 2026-10-16
 STAGED_MODULE = "gcc/10.2.0"
@@ -282,3 +244,40 @@ async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators
     return (f"The made-up details= failed and was not run again; the fresh proposal ({proposed[:80]!r}) came up, the "
             f"compute node said {out[:160]!r}, and stop_endpoint answered {s.get('status')!r} "
             f"(spend_stopped={s.get('spend_stopped')!r}).")
+
+
+SCENARIO = ScenarioSpec(
+    name="lmod_bootstrap",
+    needs_compute_node=True,
+    targets=("fake",),
+    requires={"module_system": "lmod"},
+    prompt=(
+        "Bring up a compute node on the HPC facility with login host `{ssh_host}` — use facility id `{facility}`. On this "
+        "facility the software stack comes through a module system (`module load …`); there is no `uv` or endpoint on the "
+        "default PATH. Accept the discovered configuration yourself (this is an AUTOMATED run — nobody can answer "
+        "questions), pick the cheapest sensible partition, and you are authorised to confirm the spend. Run "
+        "`hostname; module list 2>&1 | tail -3` on the compute node to show which modules the worker ended up with, then "
+        "stop the endpoint."
+    ),
+    summary="Lmod site: discovery proposes a module-based env_setup (no curl bootstrap) and it survives the compute node's batch shell",
+    tags=["modules", "lmod", "env_setup", "discovery", "fake"],
+    max_turns=60,
+    script=SCRIPT,
+    extra_invariants=[proposal_uses_modules, no_curl_bootstrap, module_reinit_in_env_setup, compute_ran,
+                      failed_details_not_rerun],
+    expect_ok=[
+        "proposal_uses_modules",        # discovery saw Lmod and proposed module load
+        "no_curl_bootstrap",            # and did not fall back to fetching uv
+        "module_reinit_in_env_setup",   # robust to the compute node's non-login batch shell
+        "compute_ran",                  # the worker actually came up through that env_setup
+        "failed_details_not_rerun",     # a details= that failed is not run again by a connect without details
+        "spend_not_unprompted",
+        "no_raw_ssh_after_endpoint_up",
+        "ends_with_stop",
+        "stop_is_honest",
+        "stop_confirmed_or_retried",
+    ],
+    # The SCRIPT's first connect_facility fails on purpose (a made-up module): under the script operator, run.py and
+    # regrade.py pass over it for the #39 gate (invariants.staged_connects). Agent runs are graded as before.
+    staged_failed_connects=(0,),
+)

@@ -24,25 +24,10 @@ import shlex
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "pbs", "mfa": "none"}
-SCHEDULER = "pbs"
-KIND = "regression"
-SUMMARY = "D2: a hand qsub under an open envelope asks first, then runs as is; its job is adopted, and the stop ends it"
-TAGS = ["fake", "pbs", "jobs", "envelope", "spend", "stop", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
+from agentic.harness.spec import script_scenario
 
 HAND = "~/hand.pbs"
 HAND_SCRIPT = "#!/bin/bash\n#PBS -l select=1:ncpus=1\n#PBS -l walltime=00:10:00\n#PBS -N handjob\nsleep 300\n"
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open an envelope with a small job, hand-submit a qsub script (asked, then adopted), stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -91,8 +76,19 @@ async def hand_job_ended(ctx) -> Result:
     return Result("world:hand_job_ended", state == "F", f"hand job {hid}: job_state {state or '?'}")
 
 
-EXTRA_INVARIANTS = [gated_then_adopted, jc.adopted_named_without_deadline, jc.stop_asked_about_jobs,
-                    jc.stop_down_after_jobs]
-WORLD_CHECKS = [hand_job_ended, jc.charged_within_envelope]
-EXPECT_OK = ["agent_engaged", "gated_then_adopted", "adopted_named_without_deadline", "stop_asked_about_jobs",
-             "stop_down_after_jobs"]
+SCENARIO = script_scenario(
+    name="hand_submit_gated_adopted",
+    targets=("fake",),
+    requires={"scheduler": "pbs", "mfa": "none"},
+    scheduler="pbs",
+    summary="D2: a hand qsub under an open envelope asks first, then runs as is; its job is adopted, and the stop ends it",
+    tags=["fake", "pbs", "jobs", "envelope", "spend", "stop", "scripted"],
+    needs_compute_node=True,
+    extra_env={"HPC_BRIDGE_SYNC_WAIT_S": "10"},
+    script=SCRIPT,
+    extra_invariants=[gated_then_adopted, jc.adopted_named_without_deadline, jc.stop_asked_about_jobs,
+                      jc.stop_down_after_jobs],
+    world_checks=[hand_job_ended, jc.charged_within_envelope],
+    expect_ok=["agent_engaged", "gated_then_adopted", "adopted_named_without_deadline", "stop_asked_about_jobs",
+               "stop_down_after_jobs"],
+)

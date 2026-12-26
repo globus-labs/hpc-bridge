@@ -76,7 +76,7 @@ from agentic.harness.operators.cli_runner import (
     label_servers,
 )
 from agentic.harness.operators.result import RunResult
-from agentic.harness.spec import ScenarioSpec, ScriptPhase, as_phase
+from agentic.harness.spec import ScenarioSpec, ScriptPhase
 from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
     HookRunner,
@@ -135,7 +135,7 @@ def script_refusal(scen: ScenarioSpec) -> str | None:
     """Why the script operator cannot drive `scen` (run.py: RESULT: SETUP FAILED), or None when it can."""
     if scen.script is not None:
         return None
-    if scen.phases and all(isinstance(as_phase(p), ScriptPhase) for p in scen.phases):
+    if scen.phases and all(isinstance(p, ScriptPhase) for p in scen.phases):
         return None   # a chain of scripted sessions: every phase brings its own
     return (f"scenario {scen.name!r} defines no SCRIPT — the script operator (HPCB_OPERATOR=script) drives only a scenario "
             "that scripts its own tool calls (`async def SCRIPT(ops)`); run it under an agent operator")

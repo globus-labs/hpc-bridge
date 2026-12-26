@@ -26,23 +26,8 @@ from __future__ import annotations
 
 from agentic.harness.checks.byo_script import PROPOSED, brief, cached_hosts, forget_cached
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import script_scenario
 from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"login_nodes": 2, "mfa": "none"}
-KIND = "regression"
-SUMMARY = ("a cached config whose bring-up failed does not win over an explicit other ssh_host, nor after its record "
-           "is deleted (Perlmutter report 1b, 3)")
-TAGS = ["fake", "site", "cache", "session", "scripted", "perlmutter-report"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = False
-TEARDOWN = "delete"
-
-PROMPT = ("(Scripted — no agent reads this.) Connect two facilities whose cached configs fail; then name another host "
-          "for one, and delete the other's cached record and connect it again.")
 
 HOST_A, HOST_A_NEW = "login01.hpcb.test", "login"
 HOST_B = "login02.hpcb.test"
@@ -53,12 +38,6 @@ RETIRED = f'. "$HOME/hpc-bridge/{MARKER}/bin/activate"'
 def _record(host: str) -> dict:
     return {"ssh_host": host, "interface": "eth0", "env_setup": RETIRED, "scratch_root": "/home/{user}/.hpc-bridge",
             "partition": "compute", "scheduler": "slurm"}
-
-
-SEED_FACILITY_CACHE = {HOST_A: _record(HOST_A), HOST_B: _record(HOST_B)}
-# the user connected to each node by its own name before (that is how the records were proven): its key is trusted
-LOCAL_SETUP = [f"ssh-keyscan -T 10 {HOST_A} {HOST_B} 2>/dev/null >> ~/.ssh/known_hosts "
-               f"&& ssh-keygen -F {HOST_A} >/dev/null && ssh-keygen -F {HOST_B} >/dev/null"]
 
 
 def _kept_failed(r: dict) -> bool:
@@ -126,5 +105,19 @@ def removed_record_resolved_afresh(t: Trace) -> Result:
                   f"not resolved afresh: {r.get('phase')!r} {brief(r, 300)!r}"))
 
 
-EXTRA_INVARIANTS = [explicit_host_not_ignored, removed_record_resolved_afresh]
-EXPECT_OK = ["agent_engaged", "explicit_host_not_ignored", "removed_record_resolved_afresh"]
+SCENARIO = script_scenario(
+    name="kept_entry_after_failure",
+    targets=("fake",),
+    requires={"login_nodes": 2, "mfa": "none"},
+    summary=("a cached config whose bring-up failed does not win over an explicit other ssh_host, nor after its record "
+             "is deleted (Perlmutter report 1b, 3)"),
+    tags=["fake", "site", "cache", "session", "scripted", "perlmutter-report"],
+    needs_compute_node=False,
+    seed_facility_cache={HOST_A: _record(HOST_A), HOST_B: _record(HOST_B)},
+    # the user connected to each node by its own name before (that is how the records were proven): its key is trusted
+    local_setup=[f"ssh-keyscan -T 10 {HOST_A} {HOST_B} 2>/dev/null >> ~/.ssh/known_hosts "
+                 f"&& ssh-keygen -F {HOST_A} >/dev/null && ssh-keygen -F {HOST_B} >/dev/null"],
+    script=SCRIPT,
+    extra_invariants=[explicit_host_not_ignored, removed_record_resolved_afresh],
+    expect_ok=["agent_engaged", "explicit_host_not_ignored", "removed_record_resolved_afresh"],
+)

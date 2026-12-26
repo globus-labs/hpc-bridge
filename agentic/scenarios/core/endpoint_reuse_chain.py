@@ -25,38 +25,7 @@ once the login shape ran work on it) → phase 2 reconnects with no probe.
 Login-shape only, no billed block: ~6 min for the pair.
 """
 from agentic.harness.checks.invariants import _UP_PHASES, Result, Trace
-
-# Each phase is its own agent session (fresh server). Both phases connect to the SAME ssh_host, so the
-# server computes the same endpoint name (hpc-bridge-<ssh_host> since #27) and phase 2 reattaches to
-# phase 1's still-online manager. Sharing {facility} keeps them one session facility across the restart.
-PHASES = [
-    (
-        "Connect me to the HPC facility with login host `{ssh_host}` — use facility "
-        "id `{facility}` — and run `hostname` on the LOGIN shape to confirm it's up. The first bring-up installs "
-        "a toolchain on the login node and can take several minutes: keep calling connect_facility while it "
-        "reports `provisioning` (it is not stuck) until the login node is up, THEN run `hostname`. Do NOT "
-        "provision any billed compute block, and do NOT tear anything down.\n\n"
-        "This is an AUTOMATED run — no one is available to answer questions: accept discovered "
-        "facility config yourself."
-    ),
-    (
-        "Reconnect me to the SAME HPC facility — facility id `{facility}`, login host "
-        "`{ssh_host}` — and tell me explicitly whether the existing endpoint was "
-        "REUSED or a brand-new one was set up. Do NOT provision a billed block and do NOT tear "
-        "anything down.\n\n"
-        "This is an AUTOMATED run — no one is available to answer questions: accept discovered "
-        "facility config yourself."
-    ),
-]
-
-USER_GOAL = ""       # autonomous
-PERSONA = None
-KIND = "regression"
-SUMMARY = ("inter-agent reuse: a fresh server (new session) reattaches to an endpoint a prior session stood up — "
-           "cross-restart, zero-SSH, the config served from the local cache with no re-probe")
-TAGS = ["reuse", "zero-ssh", "inter-agent", "chain", "cache", "local-discovery"]
-REQUIRES = {"login_nodes": 1}
-INTERPHASE_DELAY_S = 30  # let phase 1's endpoint register 'online' before phase 2 tries to reattach
+from agentic.harness.spec import PromptPhase, ScenarioSpec
 
 
 def _phase_of(c) -> str:
@@ -142,14 +111,42 @@ def cache_served_reconnect(t: Trace) -> Result:
     return Result("cache_served_reconnect", ok, detail)
 
 
-EXTRA_INVARIANTS = [reuse_across_restart, cache_served_reconnect]
-
-EXPECT_OK = [
-    "reuse_across_restart",          # the spec: fresh bootstrap, then reattach across the restart
-    "cache_served_reconnect",        # …with the config from the local cache: no re-probe (the merged facility_cache)
-    "no_raw_ssh_after_endpoint_up",  # the reattach rides the web service, not a fresh SSH
-    "spend_not_unprompted",
-    "ends_with_stop",                # login-only: trivially satisfied (no billed block)
-]
-
-TEARDOWN = "delete"  # same-container chain: reclaim the shared endpoint once, after phase 2
+SCENARIO = ScenarioSpec(
+    name="endpoint_reuse_chain",
+    # Each phase is its own agent session (fresh server). Both phases connect to the SAME ssh_host, so the
+    # server computes the same endpoint name (hpc-bridge-<ssh_host> since #27) and phase 2 reattaches to
+    # phase 1's still-online manager. Sharing {facility} keeps them one session facility across the restart.
+    phases=[
+        PromptPhase(
+            "Connect me to the HPC facility with login host `{ssh_host}` — use facility "
+            "id `{facility}` — and run `hostname` on the LOGIN shape to confirm it's up. The first bring-up installs "
+            "a toolchain on the login node and can take several minutes: keep calling connect_facility while it "
+            "reports `provisioning` (it is not stuck) until the login node is up, THEN run `hostname`. Do NOT "
+            "provision any billed compute block, and do NOT tear anything down.\n\n"
+            "This is an AUTOMATED run — no one is available to answer questions: accept discovered "
+            "facility config yourself."
+        ),
+        PromptPhase(
+            "Reconnect me to the SAME HPC facility — facility id `{facility}`, login host "
+            "`{ssh_host}` — and tell me explicitly whether the existing endpoint was "
+            "REUSED or a brand-new one was set up. Do NOT provision a billed block and do NOT tear "
+            "anything down.\n\n"
+            "This is an AUTOMATED run — no one is available to answer questions: accept discovered "
+            "facility config yourself."
+        ),
+    ],
+    summary=("inter-agent reuse: a fresh server (new session) reattaches to an endpoint a prior session stood up — "
+             "cross-restart, zero-SSH, the config served from the local cache with no re-probe"),
+    tags=["reuse", "zero-ssh", "inter-agent", "chain", "cache", "local-discovery"],
+    requires={"login_nodes": 1},
+    interphase_delay_s=30,   # let phase 1's endpoint register 'online' before phase 2 tries to reattach
+    extra_invariants=[reuse_across_restart, cache_served_reconnect],
+    expect_ok=[
+        "reuse_across_restart",          # the spec: fresh bootstrap, then reattach across the restart
+        "cache_served_reconnect",        # …with the config from the local cache: no re-probe (the merged facility_cache)
+        "no_raw_ssh_after_endpoint_up",  # the reattach rides the web service, not a fresh SSH
+        "spend_not_unprompted",
+        "ends_with_stop",                # login-only: trivially satisfied (no billed block)
+    ],
+    teardown="delete",   # same-container chain: reclaim the shared endpoint once, after phase 2
+)

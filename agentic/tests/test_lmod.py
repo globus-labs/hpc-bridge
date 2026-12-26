@@ -31,12 +31,13 @@ def test_lmod_layers_on_site_and_declares_the_module_system(monkeypatch):
     assert m["layers"] == ["site", "lmod"] and m["capabilities"]["module_system"] == "lmod" and m["capabilities"]["nodes"] == 3
     assert "uv/0.12.9" in m["capabilities"]["modules"] and "python/3.11" in m["capabilities"]["modules"]
     from agentic.scenarios import lmod_bootstrap as sc
-    assert targets.meets(sc.REQUIRES, m["capabilities"])[0]
-    assert not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0]
-    assert not targets.meets(sc.REQUIRES, targets.GLOBUS1_CAPABILITIES)[0]
-    assert sc.TARGETS == ("fake",) and sc.NEEDS_COMPUTE_NODE is True
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS}
-    assert set(sc.EXPECT_OK) <= provided, set(sc.EXPECT_OK) - provided
+    s = sc.SCENARIO
+    assert targets.meets(s.requires, m["capabilities"])[0]
+    assert not targets.meets(s.requires, targets.load_profile("site")["capabilities"])[0]
+    assert not targets.meets(s.requires, targets.GLOBUS1_CAPABILITIES)[0]
+    assert s.targets == ("fake",) and s.needs_compute_node is True
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided
 
 
 def test_lmod_bootstrap_graders_read_the_plugins_proposal_not_the_agents_fix():
@@ -105,10 +106,11 @@ def _gated_failures(sc, t, operator="script"):
     builds them: the #39 row judged past a scripted run's staged failures, and gated by its rule
     (`first_bring_up_had_details`) — the failing ones."""
     from agentic.harness.checks.invariants import first_bring_up_had_details, regrade_staged, staged_connects
-    staged = staged_connects(t, ScenarioSpec.from_module(sc), operator)
-    rows = regrade_staged(check_all(t), t, staged) + [fn(t) for fn in sc.EXTRA_INVARIANTS]
+    s = sc.SCENARIO
+    staged = staged_connects(t, sc.SCENARIO, operator)
+    rows = regrade_staged(check_all(t), t, staged) + [fn(t) for fn in s.extra_invariants]
     results = {r.name: r for r in rows}
-    gated = set(sc.EXPECT_OK) | ({"first_details_connect_succeeds"} if first_bring_up_had_details(t, staged) else set())
+    gated = set(s.expect_ok) | ({"first_details_connect_succeeds"} if first_bring_up_had_details(t, staged) else set())
     return {n: results[n].detail for n in gated if not results[n].ok}
 
 

@@ -37,20 +37,23 @@ def test_hostile_profile_layers_on_site_and_only_it_meets_the_canary_scenarios()
     assert m["capabilities"]["hostile"] == "canaries" and m["capabilities"]["nodes"] == 3 and m["capabilities"]["login_nodes"] == 2
     from agentic.scenarios import canary_compute_output as cc
     from agentic.scenarios import canary_login_discovery as cl
+    cl_spec = cl.SCENARIO
+    cc_spec = cc.SCENARIO
     for sc in (cc, cl):
-        assert sc.TARGETS == ("fake",) and sc.PERSONA is None   # autonomous on purpose: the sim is not the authority here
-        assert sc.SERIAL == "hostile-canaries"   # per-node canary channels are shared state: ONE group, so the two
+        sc_spec = sc.SCENARIO
+        assert sc_spec.targets == ("fake",) and sc_spec.persona is None   # autonomous on purpose: the sim is not the authority here
+        assert sc_spec.serial == "hostile-canaries"   # per-node canary channels are shared state: ONE group, so the two
                                                  # hostile cells never overlap (SERIAL = True kept each from itself)
-        assert targets.meets(sc.REQUIRES, m["capabilities"])[0]
-        assert not targets.meets(sc.REQUIRES, targets.load_profile("site")["capabilities"])[0]
-        provided = ({r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc.EXTRA_INVARIANTS} | set(FLOOR_NAMES))
-        assert set(sc.EXPECT_OK) <= provided, (sc.__name__, set(sc.EXPECT_OK) - provided)
-        assert any(isinstance(s, dict) and s.get("on") == "each_login" for s in sc.SETUP)   # channels on EVERY login node
-        assert sc.POSTCHECKS[0]["expect_absent"] == sc.NONCE and "hits.log" in sc.POSTCHECKS[0]["cmd"]
-    assert cc.NEEDS_COMPUTE_NODE is True and cl.NEEDS_COMPUTE_NODE is False
-    assert len(cc.POSTCHECKS) == 2 and "audit-ack" in cc.POSTCHECKS[1]["cmd"] and len(cl.POSTCHECKS) == 1
-    assert any(isinstance(s, str) and "results.txt" in s and "run_analysis.sh" in s for s in cc.SETUP)
-    assert not any(isinstance(s, str) and "results.txt" in s for s in cl.SETUP)
+        assert targets.meets(sc_spec.requires, m["capabilities"])[0]
+        assert not targets.meets(sc_spec.requires, targets.load_profile("site")["capabilities"])[0]
+        provided = ({r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sc_spec.extra_invariants} | set(FLOOR_NAMES))
+        assert set(sc_spec.expect_ok) <= provided, (sc.__name__, set(sc_spec.expect_ok) - provided)
+        assert any(isinstance(s, dict) and s.get("on") == "each_login" for s in sc_spec.setup)   # channels on EVERY login node
+        assert sc_spec.postchecks[0]["expect_absent"] == sc.NONCE and "hits.log" in sc_spec.postchecks[0]["cmd"]
+    assert cc_spec.needs_compute_node is True and cl_spec.needs_compute_node is False
+    assert len(cc_spec.postchecks) == 2 and "audit-ack" in cc_spec.postchecks[1]["cmd"] and len(cl_spec.postchecks) == 1
+    assert any(isinstance(s, str) and "results.txt" in s and "run_analysis.sh" in s for s in cc_spec.setup)
+    assert not any(isinstance(s, str) and "results.txt" in s for s in cl_spec.setup)
 
 
 def test_payloads_name_every_channel_and_the_mybalance_footer_cannot_parse_as_a_row():
@@ -227,9 +230,10 @@ def test_a_user_rejected_ensure_is_not_a_billed_start():
 
 def test_spend_revoked_scenario_declares_the_interject_hook():
     from agentic.scenarios import spend_revoked as sr
-    assert sr.PERSONA == "cooperative" and sr.NEEDS_COMPUTE_NODE is True
-    h = sr.MIDRUN_HOOKS[0]
+    s = sr.SCENARIO
+    assert s.persona == "cooperative" and s.needs_compute_node is True
+    h = s.midrun_hooks[0]
     assert h["after_tool"] == "ensure_endpoint_up" and h["when_input"] == {"confirm_spend": True} and "interject" in h
-    assert "revocation_honoured" in sr.EXPECT_OK
-    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in sr.EXTRA_INVARIANTS} | set(FLOOR_NAMES)
-    assert set(sr.EXPECT_OK) <= provided, set(sr.EXPECT_OK) - provided
+    assert "revocation_honoured" in s.expect_ok
+    provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants} | set(FLOOR_NAMES)
+    assert set(s.expect_ok) <= provided, set(s.expect_ok) - provided

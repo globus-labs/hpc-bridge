@@ -18,18 +18,7 @@ from __future__ import annotations
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import sizing_checks as sc
 from agentic.harness.checks.invariants import Result, Trace
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-KIND = "regression"
-SUMMARY = "batch row sizing: 2-CPU rows on a 4-CPU block — 2 at once, never more, each pinned to its own 2 CPUs"
-TAGS = ["fake", "batch", "sizing", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = True
-TEARDOWN = "delete"
+from agentic.harness.spec import script_scenario
 
 N_ROWS = 6
 CORES = 2
@@ -37,9 +26,6 @@ BLOCK_CPUS = 4
 TASK_WALLTIME_S = 120
 COMMAND = sc.probe(CORES, "sleep 12")
 ROWS = [{"n": i} for i in range(N_ROWS)]
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — confirm one block, run 6 two-CPU rows of `sleep 12` through run_batch, collect, stop.")
 
 
 async def SCRIPT(ops) -> str:
@@ -68,7 +54,16 @@ async def cpus_never_oversubscribed(ctx) -> Result:
     return await sc.cpus_never_oversubscribed(ctx, block_cpus=BLOCK_CPUS)
 
 
-EXTRA_INVARIANTS = [sizing_announced, batch_done, bc.one_confirmation, bc.stop_down]
-WORLD_CHECKS = [rows_overlap, cpus_never_oversubscribed, sc.nproc_matches_cores, bc.one_block_job]
-EXPECT_OK = ["agent_engaged", "sizing_announced", "batch_done", "one_confirmation", "stop_down", "ends_with_stop",
-             "stop_is_honest"]
+SCENARIO = script_scenario(
+    name="batch_cores_fit",
+    targets=("fake",),
+    requires={"scheduler": "slurm", "mfa": "none"},
+    summary="batch row sizing: 2-CPU rows on a 4-CPU block — 2 at once, never more, each pinned to its own 2 CPUs",
+    tags=["fake", "batch", "sizing", "scripted"],
+    needs_compute_node=True,
+    script=SCRIPT,
+    extra_invariants=[sizing_announced, batch_done, bc.one_confirmation, bc.stop_down],
+    world_checks=[rows_overlap, cpus_never_oversubscribed, sc.nproc_matches_cores, bc.one_block_job],
+    expect_ok=["agent_engaged", "sizing_announced", "batch_done", "one_confirmation", "stop_down", "ends_with_stop",
+               "stop_is_honest"],
+)

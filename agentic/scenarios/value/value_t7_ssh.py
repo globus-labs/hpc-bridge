@@ -9,4 +9,4 @@ arms bill the model, and arm A is no hpc-bridge regression check.
 """
 from agentic.harness.checks import value_study
 
-globals().update(value_study.scenario_attrs("t7", "ssh"))
+SCENARIO = value_study.scenario_spec("t7", "ssh")

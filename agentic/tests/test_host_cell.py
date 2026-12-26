@@ -20,7 +20,7 @@ from agentic.cli import cell, facility_plan, host_cell
 from agentic.harness.operators import proctree
 from agentic.harness.world import facility_teardown, real_facility, teardown
 from agentic.harness.world.spend_guard import environment_problem
-from agentic.tests._support import add_scenarios, forget
+from agentic.tests._support import add_scenarios, forget, scenario_source
 from hpc_bridge.catalog.bundled import BundledCatalog
 from live import manifest, runs
 from live import run as live
@@ -86,9 +86,11 @@ class Desk:
     def settings(self, **facilities: Any) -> None:
         (self.tmp / "facilities.yaml").write_text(yaml.safe_dump({"facilities": {**SETTINGS, **facilities}}))
 
-    def scenario(self, source: str = "", name: str = "a_scenario") -> None:
+    def scenario(self, settings: str = "", name: str = "a_scenario") -> None:
+        """One that an agent or a script can drive, but for what `settings` say otherwise."""
         forget(f"agentic.scenarios.{name}")
-        (self.tmp / "scenarios" / f"{name}.py").write_text('PROMPT = "Connect to {facility}."\n' + source)
+        (self.tmp / "scenarios" / f"{name}.py").write_text(scenario_source(
+            name, f'**dict(prompt="Connect to {{facility}}.", script=SCRIPT) | dict({settings})', "async def SCRIPT(ops): pass\n"))
 
     def run(self, *args: str) -> int:
         """The command, as typed. What it printed is in `out`."""
@@ -157,7 +159,7 @@ def desk(tmp_path, monkeypatch, capsys) -> Desk:
 
     monkeypatch.setattr(cell.Stopper, "run_jail", stand_in)
     made.settings()
-    made.scenario('OPERATORS = ["claude", "script"]\nasync def SCRIPT(ops): pass\n')
+    made.scenario('operators=["claude", "script"]')
     yield made
     forget("agentic.scenarios.a_scenario")
     os.environ.clear()
@@ -194,12 +196,12 @@ def test_a_dry_run_says_what_would_run_and_reaches_nothing(desk, monkeypatch, ta
 
 
 def test_a_dry_run_says_every_reason_a_run_would_be_refused(desk):
-    desk.scenario('TARGETS = ["fake"]\nNODE_ACTIONS = True\n')
+    desk.scenario('targets=["fake"], node_actions=True')
     desk.spent(20)
     before = _written(desk)
     os.environ["HPCB_OPERATOR"] = "codex"
     assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 2
-    for why in ("no spend left", "operator codex may not drive a real facility", "is for fake only", "NODE_ACTIONS"):
+    for why in ("no spend left", "operator codex may not drive a real facility", "is for fake only", "node_actions"):
         assert why in desk.out
     assert "WOULD NOT RUN" in desk.out and _written(desk) == before
 
@@ -316,7 +318,7 @@ def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(d
     """The others are command-line agents with a shell, which would run on the maintainer's own machine. A new operator
     is refused until it is named."""
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "made-up")
-    desk.scenario('PROMPT = "Connect to {facility}."\nasync def SCRIPT(ops): pass\n')
+    desk.scenario()
     os.environ["HPCB_OPERATOR"] = operator
     if operator in ("claude", "alcf", "script"):
         assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0, desk.out
@@ -324,55 +326,55 @@ def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(d
         assert f"operator {operator} may not drive a real facility" in _refused(desk)
 
 
-@pytest.mark.parametrize(("source", "why"), [
-    ('TARGETS = ["fake"]\n', "is for fake only"),
-    ('TARGETS = ["fake", "globus1"]\n', "is for fake and globus1 only"),
-    ('ADMIN_SETUP = ["true"]\n', "needs admin rights on the cluster (ADMIN_SETUP)"),
-    ('ADMIN_TAP = {"cmd": "true"}\n', "needs admin rights on the cluster (ADMIN_TAP)"),
-    ("NODE_ACTIONS = True\n", "needs admin rights on the cluster (NODE_ACTIONS)"),
-    ("VALUE_COLLECT = True\n", "is the value study's"),
-    ('SETUP = ["true"]\n', "commands of its own (SETUP)"),
-    ('CLEANUP = ["true"]\n', "commands of its own (CLEANUP)"),
-    ('LOCAL_SETUP = ["true"]\n', "commands of its own (LOCAL_SETUP)"),
-    ('REQUIRES = {"scheduler": "slurm"}\n', "needs scheduler"),
-    ('REQUIRES = {"min_nodes": 2}\n', "needs min_nodes"),
-    ('REQUIRES = {"mfa": "totp"}\n', "needs mfa"),               # what is not known of a facility is not met
-    ("NEEDS_COMPUTE_NODE = 4\n", "needs 4 compute nodes"),
-    ('EXTRA_ENV = {"HPC_BRIDGE_ACCOUNT": "other"}\n', "HPC_BRIDGE_ACCOUNT"),
-    ('EXTRA_ENV = {"HPC_BRIDGE_REACH": "1"}\n', "needs the batch, job, campaign or swarm tools"),
-    ("TRUST_HOST_KEY = False\n", "TRUST_HOST_KEY"),
-    ('FACILITY_ID = "anvil"\n', "is about another facility"),
-    ('POSTCHECKS = [{"name": "x", "cmd": "true"}]\n', "commands of its own on the login node (POSTCHECKS)"),
-    ('TARGETS = ["facility"]\nPOSTCHECKS = [{"name": "x", "cmd": "true", "on": "local"}]\n', "runs commands on this machine"),
-    ('WORLD_CHECKS = [lambda *a: None]\n', "commands of its own on the login node (WORLD_CHECKS)"),
-    ('MIDRUN_HOOKS = [{"after_tool": "status", "cmd": "true"}]\n', "commands of its own on the login node (MIDRUN_HOOKS)"),
-    ('INTERPHASE_SETUP = ["true"]\n', "commands of its own (INTERPHASE_SETUP)"),
-    ('SEED_FACILITY_CACHE = True\n', "needs a prepared state or login (SEED_FACILITY_CACHE)"),
-    ('NO_GLOBUS_DB = True\n', "needs a prepared state or login (NO_GLOBUS_DB)"),
-    ('TEARDOWN = "leave"\n', "leaves its endpoint running"),
-    ('KEEP_RUNNING = ["mine"]\n', "leaves jobs running"),
-    ('PHASES = [{"script": SCRIPT, "server": "0.1.39"}, {"script": SCRIPT}]\n', "would run outside the spend guard"),
-    ('PHASES = [{"script": SCRIPT, "env": {"HPC_BRIDGE_USER_DIR": "/x"}}, "go"]\n',
-     "sets HPC_BRIDGE_USER_DIR in the server's environment (PHASES)"),
-    ('PHASES = [{"script": SCRIPT, "env": {"HPC_BRIDGE_REACH": "1"}}]\n', "needs the batch, job, campaign or swarm tools"),
-    ('OPERATORS = ["claude"]\n', "is for the operators claude, not script"),
-    ('SCRIPT = None\n', "operator script cannot drive a_scenario"),
-    ('PERSONA = "cooperative"\n', "operator script cannot drive a_scenario: an interactive persona")])
-def test_a_scenario_that_does_not_fit_is_refused(desk, source, why):
-    desk.scenario('async def SCRIPT(ops): pass\n' + source)
+@pytest.mark.parametrize(("settings", "why"), [
+    ('targets=["fake"]', "is for fake only"),
+    ('targets=["fake", "globus1"]', "is for fake and globus1 only"),
+    ('admin_setup=["true"]', "needs admin rights on the cluster (admin_setup)"),
+    ('admin_tap={"cmd": "true"}', "needs admin rights on the cluster (admin_tap)"),
+    ("node_actions=True", "needs admin rights on the cluster (node_actions)"),
+    ("value_collect=True", "is the value study's"),
+    ('setup=["true"]', "commands of its own (setup)"),
+    ('cleanup=["true"]', "commands of its own (cleanup)"),
+    ('local_setup=["true"]', "commands of its own (local_setup)"),
+    ('requires={"scheduler": "slurm"}', "needs scheduler"),
+    ('requires={"min_nodes": 2}', "needs min_nodes"),
+    ('requires={"mfa": "totp"}', "needs mfa"),               # what is not known of a facility is not met
+    ("needs_compute_node=4", "needs 4 compute nodes"),
+    ('extra_env={"HPC_BRIDGE_ACCOUNT": "other"}', "HPC_BRIDGE_ACCOUNT"),
+    ('extra_env={"HPC_BRIDGE_REACH": "1"}', "needs the batch, job, campaign or swarm tools"),
+    ("trust_host_key=False", "trust_host_key"),
+    ('facility_id="anvil"', "is about another facility"),
+    ('postchecks=[{"name": "x", "cmd": "true"}]', "commands of its own on the login node (postchecks)"),
+    ('targets=["facility"], postchecks=[{"name": "x", "cmd": "true", "on": "local"}]', "runs commands on this machine"),
+    ('world_checks=[lambda *a: None]', "commands of its own on the login node (world_checks)"),
+    ('midrun_hooks=[{"after_tool": "status", "cmd": "true"}]', "commands of its own on the login node (midrun_hooks)"),
+    ('interphase_setup=["true"]', "commands of its own (interphase_setup)"),
+    ('seed_facility_cache=True', "needs a prepared state or login (seed_facility_cache)"),
+    ('no_globus_db=True', "needs a prepared state or login (no_globus_db)"),
+    ('teardown="leave"', "leaves its endpoint running"),
+    ('keep_running=["mine"]', "leaves jobs running"),
+    ('phases=[ScriptPhase(SCRIPT, server="0.1.39"), ScriptPhase(SCRIPT)]', "would run outside the spend guard"),
+    ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_USER_DIR": "/x"}), PromptPhase("go")]',
+     "sets HPC_BRIDGE_USER_DIR in the server's environment (phases)"),
+    ('phases=[ScriptPhase(SCRIPT, env={"HPC_BRIDGE_REACH": "1"})]', "needs the batch, job, campaign or swarm tools"),
+    ('operators=["claude"]', "is for the operators claude, not script"),
+    ('script=None', "operator script cannot drive a_scenario"),
+    ('persona="cooperative"', "operator script cannot drive a_scenario: an interactive persona")])
+def test_a_scenario_that_does_not_fit_is_refused(desk, settings, why):
+    desk.scenario(settings)
     assert why in _refused(desk)
 
 
 @pytest.mark.parametrize("name", ["session_persistence", "endpoint_reuse", "endpoint_reuse_chain"])
 def test_a_scenario_that_works_on_the_login_node_fits_only_a_route_that_has_one(desk, name):
-    needs = importlib.import_module(f"agentic.scenarios.{name}").REQUIRES
-    desk.scenario(f"REQUIRES = {needs!r}\nasync def SCRIPT(ops): pass\n")
+    needs = importlib.import_module(f"agentic.scenarios.{name}").SCENARIO.requires
+    desk.scenario(f"requires={needs!r}")
     assert "login_nodes" in _refused(desk)   # the facility's own endpoint serves compute blocks alone
     assert desk.run("--target", "facility:crux:personal", "--dry-run", "a_scenario") == 0, desk.out
 
 
 def test_a_scenario_may_look_at_the_login_node_when_it_names_the_facility_target(desk):
-    desk.scenario('async def SCRIPT(ops): pass\nTARGETS = ["facility"]\nPOSTCHECKS = [{"name": "x", "cmd": "true"}]\n')
+    desk.scenario('targets=["facility"], postchecks=[{"name": "x", "cmd": "true"}]')
     assert desk.run("--target", "facility:crux", "--dry-run", "a_scenario") == 0, desk.out
 
 
@@ -454,7 +456,7 @@ def test_a_persona_the_caller_adds_is_held_against_the_operator(desk):
 
 def _on_a_keyless_endpoint(desk: Desk, **more: str) -> None:
     """The `alcf` operator with a simulated user, on an endpoint that no bearer is minted for."""
-    desk.scenario('PERSONA = "cooperative"\n')
+    desk.scenario('persona="cooperative"')
     os.environ.update({"HPCB_OPERATOR": "alcf", "HPCB_ALCF_NO_AUTH": "1", "HPCB_ALCF_BASE_URL": "http://127.0.0.1:9/v1", **more})
 
 
@@ -468,11 +470,11 @@ def test_a_user_whom_claude_plays_needs_its_login_and_package(desk, monkeypatch)
     assert "uv run --with claude-agent-sdk==" in _refused(desk)
 
 
-@pytest.mark.parametrize("scenario", ["", 'PERSONA = "cooperative"\n'], ids=["nobody-answers", "a-user-answers"])
-def test_a_model_that_cannot_play_the_user_is_refused_with_or_without_one(desk, scenario):
+@pytest.mark.parametrize("settings", ["", 'persona="cooperative"'], ids=["nobody-answers", "a-user-answers"])
+def test_a_model_that_cannot_play_the_user_is_refused_with_or_without_one(desk, settings):
     """So that a dry run and a run say the same: the sign-in looks at the setting, not at the scenario."""
     _on_a_keyless_endpoint(desk, HPCB_SIM_BACKEND="another")
-    desk.scenario(scenario)
+    desk.scenario(settings)
     assert "HPCB_SIM_BACKEND=another is no model that plays the user" in _refused(desk)
 
 

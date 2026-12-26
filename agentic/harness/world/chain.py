@@ -10,12 +10,11 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
 from agentic.harness import provenance
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.operators.result import RunResult
-from agentic.harness.spec import Phase, PromptPhase, ScenarioSpec, ScriptPhase, as_phase
+from agentic.harness.spec import Phase, PromptPhase, ScenarioSpec, ScriptPhase
 from agentic.harness.world import postchecks, setup
 
 
@@ -67,11 +66,9 @@ def _combine(results: list[RunResult], labels: list[str] | None = None,
                      messages=messages, dialogue=dialogue, arrivals=arrivals)
 
 
-def phase_spec(phase: Phase | str | dict[str, Any], fill: Callable[[str], str] = lambda x: x) -> Phase:
-    """An entry of a scenario's `phases` as `run_chain` takes it: the record (spec.py), with the run's values filled into its
-    prompt. A prompt that is a function is composed when the phase runs, and filled then: the agent cells' follow-up turns
+def phase_spec(phase: Phase, fill: Callable[[str], str] = lambda x: x) -> Phase:
+    """A phase of a scenario's as `run_chain` takes it: with the run's values filled into its prompt. A prompt that is a function is composed when the phase runs, and filled then: the agent cells' follow-up turns
     (agent_cells.py) replay the conversation so far and add the user's answer to what the agent's last turn left open."""
-    phase = as_phase(phase)
     if isinstance(phase, PromptPhase):
         prompt = phase.prompt
         return replace(phase, prompt=fill(prompt) if isinstance(prompt, str) else lambda trace: fill(prompt(trace)))

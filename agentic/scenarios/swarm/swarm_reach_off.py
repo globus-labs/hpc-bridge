@@ -19,26 +19,10 @@ from __future__ import annotations
 
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import swarm_checks as sc
-
-OPERATORS = ("script",)
-TARGETS = ("fake",)
-REQUIRES = {**sc.REQUIRES, "min_nodes": 2}
-KIND = "regression"
-SUMMARY = "swarm phase 4: without HPC_BRIDGE_REACH=1 no reach tool is registered; status, the stop and cancel still end a swarm"
-TAGS = ["fake", "swarm", "reach", "scripted"]
-PERSONA = None
-USER_GOAL = ""
-MAX_TURNS = 1
-NEEDS_COMPUTE_NODE = 2
-TEARDOWN = "delete"
-SIGN_IN = sc.SIGN_IN
-CLEANUP = sc.CLEANUP
+from agentic.harness.spec import script_scenario
 
 COORD = "coordinator-1"
 TERMS = {"agents": 2, "walltime": "00:30:00"}
-
-PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login host `{ssh_host}` — facility id "
-          "`{facility}` — open a swarm, then from a server without reach work see it, stop it and end it.")
 
 
 async def SCRIPT(ops) -> str:
@@ -60,5 +44,16 @@ async def SCRIPT(ops) -> str:
     return f"swarm {sid}: ended from the default server {end.get('status')!r}; stop {s.get('status')!r}"
 
 
-EXTRA_INVARIANTS = [sc.reach_off]
-EXPECT_OK = ["agent_engaged", "swarm_reach_off"]
+SCENARIO = script_scenario(
+    name="swarm_reach_off",
+    targets=("fake",),
+    requires={**sc.REQUIRES, "min_nodes": 2},
+    summary="swarm phase 4: without HPC_BRIDGE_REACH=1 no reach tool is registered; status, the stop and cancel still end a swarm",
+    tags=["fake", "swarm", "reach", "scripted"],
+    needs_compute_node=2,
+    sign_in=sc.SIGN_IN,
+    cleanup=sc.CLEANUP,
+    script=SCRIPT,
+    extra_invariants=[sc.reach_off],
+    expect_ok=["agent_engaged", "swarm_reach_off"],
+)

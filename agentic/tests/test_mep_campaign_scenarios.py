@@ -34,12 +34,13 @@ NO_CAMPAIGN = {"phase": "refused", "reason": "mep",
 
 
 def _gated(mod, t: Trace) -> dict[str, bool]:
-    rows = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in mod.EXTRA_INVARIANTS)}
-    return {n: rows[n].ok for n in mod.EXPECT_OK if n != "agent_engaged"}
+    s = mod.SCENARIO
+    rows = {r.name: r for r in check_all(t)} | {r.name: r for r in (fn(t) for fn in s.extra_invariants)}
+    return {n: rows[n].ok for n in s.expect_ok if n != "agent_engaged"}
 
 
 def _details(mod, t: Trace) -> dict[str, str]:
-    return {fn(t).name: fn(t).detail for fn in mod.EXTRA_INVARIANTS}
+    return {fn(t).name: fn(t).detail for fn in mod.SCENARIO.extra_invariants}
 
 
 def _wire(token=4242, **over):
@@ -230,11 +231,12 @@ def test_against_a_refused_campaign_every_gated_grader_fails_naming_the_refusal(
     monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     mod = importlib.import_module(f"agentic.scenarios.{name}")
+    s = mod.SCENARIO
     server = _refusing_server()
     res = _drive(mod.SCRIPT, server)
     assert not res.final.is_error, res.final.result
-    rows = {r.name: r for r in (fn(res.trace) for fn in mod.EXTRA_INVARIANTS)}
-    gated = [n for n in mod.EXPECT_OK if n in rows]
+    rows = {r.name: r for r in (fn(res.trace) for fn in s.extra_invariants)}
+    gated = [n for n in s.expect_ok if n in rows]
     assert gated and all(not rows[n].ok for n in gated), {n: rows[n].detail for n in gated}
     assert all("refused" in rows[n].detail for n in gated), {n: rows[n].detail for n in gated}
     assert all("mep" in rows[n].detail for n in gated if n.startswith("mep_")), {n: rows[n].detail for n in gated}
@@ -313,13 +315,14 @@ def test_the_cells_run_on_pbs_mep_and_gate_only_graders_they_have():
     caps = {p: targets.load_profile(p)["capabilities"] for p in ("pbs_mep", "mep", "pbs", "default")}
     for name in SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
-        assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",), name
-        assert mod.FACILITY_ID == "fake-pbs-mep" and mod.SERIAL == "hpcbmep", name
-        assert targets.meets(mod.REQUIRES, caps["pbs_mep"])[0], name
-        assert not targets.meets(mod.REQUIRES, caps["mep"])[0] and not targets.meets(mod.REQUIRES, caps["default"])[0]
-        provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
-        assert set(mod.EXPECT_OK) <= provided, (name, set(mod.EXPECT_OK) - provided)
-        assert all(callable(fn) for fn in getattr(mod, "WORLD_CHECKS", []))
+        s = mod.SCENARIO
+        assert s.targets == ("fake",) and s.operators == ("script",), name
+        assert s.facility_id == "fake-pbs-mep" and s.serial == "hpcbmep", name
+        assert targets.meets(s.requires, caps["pbs_mep"])[0], name
+        assert not targets.meets(s.requires, caps["mep"])[0] and not targets.meets(s.requires, caps["default"])[0]
+        provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in s.extra_invariants}
+        assert set(s.expect_ok) <= provided, (name, set(s.expect_ok) - provided)
+        assert all(callable(fn) for fn in s.world_checks)
         assert name in SCHEDULE["pbs_mep"].scripted, name
 
 
