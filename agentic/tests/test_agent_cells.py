@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import json
 import re
 import subprocess
 import types
@@ -21,7 +22,7 @@ from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.world import chain, targets
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
-from agentic.tests._support import _Run
+from agentic.tests._support import _Run, add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
 
@@ -156,9 +157,13 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
                                 {"text": "b", "at": 0}, {"final": "b"}]).text_phase == [0, 1]
 
 
-def test_the_config_names_a_composed_phase_without_a_function_in_it(monkeypatch):
-    src = Path(run.__file__).read_text()
-    assert '"(composed when it runs' in src and 'isinstance(p.get("prompt"), str)' in src
+def test_the_config_names_a_composed_phase_without_a_function_in_it():
+    plan = run._choose("batch_sized_by_user", "m", None, None, False, "pi")
+    config = run._config(plan)
+    seeded, asked, *follow_ups = config["phases"]
+    assert seeded.startswith("(") and "connect_first" in seeded and asked == config["prompt"] == plan.prompt
+    assert follow_ups and all(p.startswith("(composed when it runs") for p in follow_ups)
+    json.dumps(config)   # the bundle keeps it as it is
 
 
 def test_each_agent_scenario_is_a_seeded_chain_every_agent_operator_drives_and_the_script_operator_skips():
@@ -1050,8 +1055,28 @@ def test_the_chain_marks_its_scripted_phases_live_and_on_regrade(monkeypatch):
     rows = [{"chain_phase": 0, "operator": "script"}, {"harness": "script", "rc": 0}, {"final": ""},
             {"chain_phase": 1, "operator": "codex"}, {"harness": "codex", "rc": 0}, {"final": ""}]
     assert regrade.chain_trace(rows).scripted_phases == [0]
-    src = Path(regrade.__file__).read_text() + Path(run.__file__).read_text()
-    assert src.count('getattr(scen, "PREAPPROVED_BLOCKS", 0)') == 2                     # stamped live and on regrade
+
+
+def test_the_blocks_a_request_approves_are_on_the_graded_trace_live_and_on_regrade(monkeypatch, tmp_path, capsys):
+    from agentic.harness import grading, regrade
+    from agentic.harness.operators.server_stderr import ServerWatch
+    (tmp_path / "scen_approved.py").write_text(
+        "from agentic.harness.checks.invariants import Result\n"
+        "def approved(t):\n    return Result('approved', t.preapproved_blocks == 1, 'x')\n"
+        "EXTRA_INVARIANTS = [approved]\nEXPECT_OK = ['approved']\nPREAPPROVED_BLOCKS = 1\n")
+    add_scenarios(monkeypatch, tmp_path)
+    scen = importlib.import_module("agentic.scenarios.scen_approved")
+    live = grading.grade(scen, _result(Trace([connect(0)])), operator="pi", persona=None, watch=ServerWatch(None),
+                         secrets_at_start={})
+    assert {r.name: r.ok for r in live.rows}["approved"] and "approved" in live.critical
+    bundle = tmp_path / "runs" / "r1"
+    bundle.mkdir(parents=True)
+    (bundle / "messages.jsonl").write_text('{"harness": "pi", "rc": 0}\n{"final": ""}\n')
+    (bundle / "record.json").write_text(json.dumps({"config": {"scenario": "scen_approved"}, "rc": 0,
+                                                    "grading": [{"name": "approved", "ok": False}]}))
+    regrade.regrade(tmp_path / "runs")
+    assert "flip approved: FAIL -> PASS" in capsys.readouterr().out
+    forget("agentic.scenarios.scen_approved")
 
 
 # H5 — a temp venv the agent made to probe the resolver, never used for the user's work, is diagnosis

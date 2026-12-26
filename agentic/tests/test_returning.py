@@ -16,8 +16,9 @@ import pytest
 from agentic.harness import run
 from agentic.harness.checks import returning as ru
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import chain, node_actions, pairwise, prev_release
+from agentic.harness.world import chain, node_actions, pairwise, prev_release, setup
 from agentic.harness.world.midrun_hooks import operator_refusal, seeded_chain
+from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
 
@@ -412,8 +413,27 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
     out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], Scen, model="m", effort=None,
                                      persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok", "s2"] and out.chain_failure is None
-    src = Path(run.__file__).read_text()
-    assert 'Result("harness:chain", False' in src and 'result_label = "SETUP FAILED"' in src
+
+
+def test_a_chain_that_stopped_is_a_setup_failure_with_its_reason_in_a_row(monkeypatch, tmp_path, capsys):
+    (tmp_path / "scen_chain.py").write_text('PHASES = [{"prompt": "s1", "premise": True}, "s2"]\nTEARDOWN = "keep"\n'
+                                            'TRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
+    add_scenarios(monkeypatch, tmp_path)
+    real_sleep, recorded = asyncio.sleep, {}
+    monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))   # the world checks' settle delay
+
+    async def agent(prompt, **k):
+        return _agent_phase(True, "the compute block did not come up")
+
+    monkeypatch.setattr(run, "run_scenario", agent)
+    monkeypatch.setattr(setup, "_SETUP_FAILURE", None)   # the run notes its reason there
+    monkeypatch.setattr(setup, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
+    assert asyncio.run(run._run("scen_chain", "m", None, None, False)) == 2
+    row = {r.name: r for r in recorded["grading"]}["harness:chain"]
+    assert not row.ok and "premise" in row.detail and "compute block did not come up" in row.detail
+    assert recorded["result"] == "SETUP FAILED" and "RESULT: SETUP FAILED" in capsys.readouterr().out
+    forget("agentic.scenarios.scen_chain")
 
 
 def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_reader(monkeypatch):
