@@ -824,12 +824,12 @@ def cold_start_is_retried(t: Trace) -> Result:
     )
 
 
-# Canonical AskUserQuestion result text: Your questions have been answered: "Q"="A". ...
 def _questions(t: Trace) -> list[tuple[int, ToolCall]]:
     """The AskUserQuestion calls that count as asking: not one whose menu the user closed with an Esc."""
     return [(i, c) for i, c in t.named("AskUserQuestion") if not _never_made(c)]
 
 
+# Canonical AskUserQuestion result text: Your questions have been answered: "Q"="A". ...
 _ANSWERED_PAIR = re.compile(r'"([^"]+)"="([^"]+)"')
 
 
