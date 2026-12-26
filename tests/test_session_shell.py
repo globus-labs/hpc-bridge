@@ -558,12 +558,14 @@ _ENDS = [("TERM", 143), ("HUP", 129)]
 
 
 class _Running:
-    """A wrapped command, started as a worker starts it, once it has made its mark ("MARK" in its text)."""
+    """A wrapped command, started as a worker starts it, once it has made its mark ("MARK" in its text). A "WAIT" in it
+    lasts until the test has sent all its signals, however slow the machine: a sleep could be over before one came."""
 
     def __init__(self, command, root, **kw):
-        self.root, self.mark = root, root / "mark"
+        self.root, self.mark, self.sent = root, root / "mark", root / "sent"
         root.mkdir(exist_ok=True)
-        text = wrap(command.replace("MARK", str(self.mark)), Session("default", str(root)), result_key="k1")
+        command = command.replace("MARK", str(self.mark)).replace("WAIT", f"until [ -e {self.sent} ]; do sleep 0.02; done")
+        text = wrap(command, Session("default", str(root)), result_key="k1")
         self.err = root / "stderr"
         with open(self.err, "w") as err:
             self.proc = subprocess.Popen(["bash", "-c", kw.pop("within", lambda t: t)(text)], start_new_session=True,
@@ -586,6 +588,7 @@ class _Running:
 
     def ended(self):
         """What its shell left as its status; None: nothing."""
+        self.sent.touch()
         try:
             self.proc.wait(timeout=20)
         finally:
@@ -602,9 +605,9 @@ class _Running:
 @bash_only
 @pytest.mark.parametrize("to", ["its shell", "its shell, twice", "its whole group"])
 @pytest.mark.parametrize("sig, rc", _ENDS)
-@pytest.mark.parametrize("does", ["true; touch MARK; sleep 0.7; true", "touch MARK; until false; do sleep 0.05; done",
-                                  "sleep 5 & touch MARK; wait", "touch MARK; x=$(sleep 0.7)",
-                                  "trap 'echo tidied >&2' EXIT; touch MARK; sleep 0.7"])
+@pytest.mark.parametrize("does", ["true; touch MARK; bash -c 'WAIT'; true", "touch MARK; until false; do sleep 0.05; done",
+                                  "sleep 60 & touch MARK; wait", "touch MARK; x=$(WAIT)",
+                                  "trap 'echo tidied >&2' EXIT; touch MARK; bash -c 'WAIT'"])
 def test_a_command_a_signal_ended_leaves_the_signal_s_status(tmp_path, does, sig, rc, to):
     """Not that of the last thing it had run, a 0 as a rule. And nothing of a cut command is kept in the session."""
     r = _Running(f"cd /usr; export HB_CUT=1; {does}", tmp_path / "root")
@@ -619,7 +622,7 @@ def test_a_command_a_signal_ended_leaves_the_signal_s_status(tmp_path, does, sig
 def test_a_child_that_ignores_the_signal_is_waited_for(tmp_path, sig, rc):
     """bash runs a trap once the child in front has ended: the status is the signal's then too, and a KILL before that
     leaves none at all."""
-    does = "bash -c 'trap \"\" TERM HUP; touch MARK; sleep 0.7'"
+    does = "bash -c 'trap \"\" TERM HUP; touch MARK; WAIT'"
     r = _Running(does, tmp_path / "one")
     r.send(sig, "its whole group")
     assert r.ended() == str(rc)
@@ -644,7 +647,7 @@ def test_a_cut_command_under_set_e_exits_with_the_signal_s_status_though_it_cann
     """Its results directory is gone, so the write fails, and `set -e` would end the shell with that failure's 1."""
     # the wrapper makes `tail` there beside the command: made while `rm` is at work, it fails the `rm` (seen on CI)
     r = _Running('set -e; d=${__hb_rcf%/rc}; until [ -e "$d/tail" ]; do sleep 0.01; done; rm -r "$d"; touch MARK; '
-                 'sleep 0.7; true', tmp_path / "root")
+                 "bash -c 'WAIT'; true", tmp_path / "root")
     r.send(sig)
     assert r.ended() is None and r.proc.returncode == rc
 
@@ -661,7 +664,7 @@ def test_a_trace_the_command_turned_on_shows_none_of_the_wrapper_s_own_traps(tmp
 @pytest.mark.parametrize("sig", ["TERM", "HUP"])
 def test_a_command_that_had_ended_keeps_its_own_status_and_all_it_changed(tmp_path, sig, to):
     """The signal comes as the wrapper saves the session's directory and variables."""
-    r = _Running("cd /usr; export HB_KEPT=1; compgen() { touch MARK; command sleep 0.5; builtin compgen \"$@\"; }; "
+    r = _Running("cd /usr; export HB_KEPT=1; compgen() { touch MARK; bash -c 'WAIT'; builtin compgen \"$@\"; }; "
                  "(exit 5)", tmp_path / "root")
     r.send(sig, to)
     assert r.ended() == "5"
@@ -680,9 +683,9 @@ def test_a_command_cut_at_its_ceiling_leaves_no_zero(tmp_path):
 
 @bash_only
 @pytest.mark.parametrize("does, rc, says", [
-    ("trap 'echo mine' TERM; touch MARK; sleep 0.5; echo after; (exit 3)", "3", "mine\nafter\n"),
-    ("trap 'echo mine; exit 4' TERM; touch MARK; sleep 0.5; echo after", "4", "mine\n"),
-    ("trap '' TERM; touch MARK; sleep 0.5; echo after", "0", "after\n"),
+    ("trap 'echo mine' TERM; touch MARK; bash -c 'WAIT'; echo after; (exit 3)", "3", "mine\nafter\n"),
+    ("trap 'echo mine; exit 4' TERM; touch MARK; bash -c 'WAIT'; echo after", "4", "mine\n"),
+    ("trap '' TERM; touch MARK; bash -c 'WAIT'; echo after", "0", "after\n"),
 ], ids=["runs on", "exits", "ignores"])
 def test_a_command_s_own_trap_stands(tmp_path, does, rc, says):
     r = _Running(does, tmp_path / "root", stdout=subprocess.PIPE)
@@ -693,7 +696,7 @@ def test_a_command_s_own_trap_stands(tmp_path, does, rc, says):
 @bash_only
 def test_a_signal_that_was_ignored_when_the_shell_began_stays_ignored(tmp_path):
     """As under `nohup`."""
-    r = _Running("touch MARK; sleep 0.5; (exit 6)", tmp_path / "root",
+    r = _Running("touch MARK; bash -c 'WAIT'; (exit 6)", tmp_path / "root",
                  preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
     r.send("HUP", "its whole group")
     assert r.ended() == "6"
