@@ -347,6 +347,19 @@ def test_a_call_the_client_gave_up_on_stays_booked_and_voids_the_terms(client):
     assert "question first" in client.call("ensure_endpoint_up", confirm_spend=True)
 
 
+def test_terms_stated_while_a_call_was_out_are_void_once_it_is_given_up(client):
+    """The server may still act on the call nobody waits for, after it stated these terms."""
+    client.call("connect_facility", facility="crux")
+    given_up = client.last
+    client.ok("ensure_endpoint_up", {"status": "needs_confirmation", "block": _block()})
+    assert "no answer yet" in client.call("ensure_endpoint_up", confirm_spend=True)
+    client.guard.from_client(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                         "params": {"requestId": given_up}}).encode())
+    assert "question first" in client.call("ensure_endpoint_up", confirm_spend=True)
+    client.ok("ensure_endpoint_up", {"status": "needs_confirmation", "block": _block()})
+    assert client.call("ensure_endpoint_up", confirm_spend=True) is None
+
+
 # --- jobs, batches and campaigns -----------------------------------------------------------------------------------
 
 JOB = {"command": "hostname", "account": "MyProject", "partition": "debug", "walltime": "00:10:00"}
