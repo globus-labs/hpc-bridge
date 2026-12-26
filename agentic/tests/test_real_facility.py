@@ -188,13 +188,13 @@ BLOCK = {"facility": "crux-personal", "queue": "debug", "account": "MyProject", 
 
 @pytest.fixture
 def server(site, monkeypatch, tmp_path) -> Path:
-    """A stub where hpc-bridge's server would be, behind the real spend guard. `env.json` beside it is what it was given."""
+    """A stub where hpc-bridge's server would be, behind the real spend guard. `given.json` beside it is the environment it was given."""
     run = site.go(scheduler="pbs")
     program = stub_server(tmp_path / "stub", {"connect_facility": [{"phase": "needs_account", "block": BLOCK}],
                                               "ensure_endpoint_up": [{"phase": "provisioning"}]})
     keep = ("import json, os, sys; json.dump({**os.environ, 'cwd': os.getcwd()}, open(sys.argv[1], 'w')); "
             "os.execv(sys.argv[2], sys.argv[2:])")
-    monkeypatch.setattr(real_facility, "SERVER", [sys.executable, "-c", keep, str(program.with_name("env.json")), str(program)])
+    monkeypatch.setattr(real_facility, "SERVER", [sys.executable, "-c", keep, str(program.with_name("given.json")), str(program)])
     run.scratch.mkdir()
     run.catalog.write_text(f"- compute: {{endpoint_name: {NAME}}}\n")
     run.limits.write_text(Limits(facility="crux-personal", route="personal", endpoint_name=NAME, account="MyProject",
@@ -223,7 +223,7 @@ def test_a_made_up_queue_and_64_nodes_never_reach_the_server(server, monkeypatch
     assert result.final and not result.final.is_error, result.final
     reached = [c for c in stub_calls(server) if c["tool"] == "ensure_endpoint_up"]
     assert len(reached) == 1 and reached[0]["args"]["partition"] == "debug", said
-    env, run = json.loads(server.with_name("env.json").read_text()), real_facility.RUN
+    env, run = json.loads(server.with_name("given.json").read_text()), real_facility.RUN
     assert {k: env[k] for k in real_facility.server_env(run)} == real_facility.server_env(run)
     assert env["HPC_BRIDGE_STATE_DIR"] == str(run.state) and env["HPC_BRIDGE_REACH"] == "1"
     assert "HPC_BRIDGE_ENDPOINT_ID" not in env and "HPC_BRIDGE_SSH_KEY" not in env
@@ -244,7 +244,7 @@ def test_an_open_models_made_up_queue_and_64_nodes_never_reach_the_server(server
     assert result.final and not result.final.is_error, result.final
     reached = [c["args"] for c in stub_calls(server) if c["tool"] == "ensure_endpoint_up"]
     assert reached == [ask], [m for m in alcf.requests[-1]["body"]["messages"] if m["role"] == "tool"]
-    env, run = json.loads(server.with_name("env.json").read_text()), real_facility.RUN
+    env, run = json.loads(server.with_name("given.json").read_text()), real_facility.RUN
     assert {k: env[k] for k in real_facility.server_env(run)} == real_facility.server_env(run)
     assert alcf_inference.TOKEN_ENV not in env                     # the model's bearer is not the server's
     assert list(Path.home().iterdir()) == []
