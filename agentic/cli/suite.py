@@ -585,20 +585,24 @@ def clean_up_cell(ssh: list[str], name: str, started: int, scheduler: str) -> No
     hpc-bridge's own jobs do not say which cell they are of, but the user does (`run` holds the claim on it until this is
     over, so no other cell has it), and so does their time: an earlier cell may have left a job on purpose. The cell's
     start is `started` by this machine's clock; on the login node it is as long ago, by that node's."""
-    asked = subprocess.run([*ssh, f'echo "$(date +%s)"; {endpoint_uuid_cmd(name)}'], capture_output=True, text=True, timeout=60)
-    clock, *eids = asked.stdout.splitlines() or [""]
+    def ask(command: str, timeout_s: int) -> tuple[list[str], str]:
+        """The lines the command printed, without those of the user's login profile before it, and how it ended."""
+        r = subprocess.run([*ssh, f"echo HPCB_SAID; {command}"], capture_output=True, text=True, timeout=timeout_s)
+        return r.stdout.partition("HPCB_SAID\n")[2].splitlines(), f"rc={r.returncode}"
+
+    said, ended = ask(f'echo "$(date +%s)"; {endpoint_uuid_cmd(name)}', 60)
+    clock, *eids = said or [""]
     cancel = scoped_cancel_cmd(scheduler, eids)
     if clock.isdigit():
         began = time.strftime("%Y%m%d%H%M%S", time.gmtime(int(clock) - (int(time.time()) - started)))
         cancel = f"{cancel_own_since_cmd(scheduler, began)}; {cancel}"
     else:
-        say(f"   hpc-bridge's own jobs — NOT KNOWN to be cancelled: the login node did not tell its time (rc={asked.returncode})")
+        say(f"   hpc-bridge's own jobs — NOT KNOWN to be cancelled: the login node did not tell its time ({ended})")
 
     def on_login_node(command: str, timeout_s: int, what: str) -> list[str]:
         """The lines it printed. A step that does not answer is said, and does not stop the next."""
         try:
-            r = subprocess.run([*ssh, command], capture_output=True, text=True, timeout=timeout_s)
-            lines, ended = r.stdout.splitlines(), f"rc={r.returncode}"
+            lines, ended = ask(command, timeout_s)
         except subprocess.TimeoutExpired:
             lines, ended = [], f"no answer in {timeout_s} s"
         if not lines:

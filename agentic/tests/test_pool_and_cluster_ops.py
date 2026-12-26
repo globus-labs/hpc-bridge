@@ -64,9 +64,14 @@ def test_scoped_cancel_never_user_wide():
     assert "qdel $ids" in pbs and "qselect -u" not in pbs and f"uep.{EID}" in pbs
 
 
-def test_no_eid_means_cancel_nothing():
-    cmd = scoped_cancel_cmd("slurm", [])
-    assert "scancel" not in cmd and "qdel" not in cmd and "NOTHING" in cmd
+@pytest.mark.parametrize("eids", [[], [""], [" "], ["da3df250"], [f"{EID}x"], [f"{EID}\n"], ["Last login: today"]])
+def test_no_eid_means_cancel_nothing(eids):
+    # an empty one made the marker `uep.`, and a part of one takes the endpoints that begin with it
+    for scheduler in ("slurm", "pbs"):
+        cmd = scoped_cancel_cmd(scheduler, eids)
+        assert "scancel" not in cmd and "qdel" not in cmd and "NOTHING" in cmd
+        assert scoped_cancel_cmd(scheduler, [*eids, EID]) == scoped_cancel_cmd(scheduler, [EID])
+    assert "rm" not in uep_dirs_cleanup_cmd(eids) and uep_dirs_cleanup_cmd([*eids, EID]) == uep_dirs_cleanup_cmd([EID])
 
 
 def test_delete_targets_only_this_runs_endpoint():
@@ -166,7 +171,14 @@ def test_pbs_cancel_reads_the_marker_through_a_wrapped_line(tmp_path):
     env, log = _stub_cluster(tmp_path, qstat=listing)
     assert _sh(scoped_cancel_cmd("pbs", [EID]), env) == "cancelled: 5.pbsserver"
     assert log.read_text() == "5.pbsserver\n"
-    assert "sed ':a;N;$!ba;s/\\n\\t//g'" in scoped_cancel_cmd("pbs", [EID])
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_a_queue_that_cannot_be_read_has_not_been_found_empty(tmp_path, scheduler):
+    env, log = _stub_cluster(tmp_path)
+    (tmp_path / "bin" / ("squeue" if scheduler == "slurm" else "qstat")).write_text("#!/bin/sh\nexit 3\n")
+    for cmd, whose in ((scoped_cancel_cmd(scheduler, [EID]), ""), (cancel_named_cmd(scheduler, [OURS]), "HPCB_OWN_JOBS ")):
+        assert _sh(cmd, env) == f"{whose}NOT KNOWN: the queue could not be read (rc=3)" and not log.exists()
 
 
 OURS, OURS_TOO, ENDING, THEIRS = (f"hpcb-job-0000000000{n}" for n in ("a1", "a2", "a3", "b1"))
@@ -188,6 +200,9 @@ def test_the_run_s_own_jobs_are_cancelled_by_their_names_and_nobody_else_s(sched
     env, log = _stub_cluster(tmp_path, **_queue(
         scheduler, (41, "R", OURS), (42, waiting, OURS_TOO), (43, ending, ENDING), (44, "R", THEIRS),
         (45, "R", OURS + "f"), (46, "R", "parsl.block-0"), (47, "R", "sat-1")))
+    if scheduler == "pbs":   # a name goes on in the next line
+        listing = tmp_path / "qstat.txt"
+        listing.write_text(listing.read_text().replace("hpcb-job-0000", "hpcb-job-0000\n\t"))
     out = _sh(cancel_named_cmd(scheduler, [OURS, OURS_TOO, ENDING, "hpcb-job-0000000000ee"]), env)
     ids = "41 42" if scheduler == "slurm" else "41.pbsserver 42.pbsserver"
     assert out == f"HPCB_OWN_JOBS cancelled: {ids}" and log.read_text() == ids + "\n"

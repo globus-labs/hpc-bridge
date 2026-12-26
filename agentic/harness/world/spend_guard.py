@@ -13,12 +13,16 @@ How a spend passes (`confirm_spend`, in any form the server reads as a yes):
   connect_facility or by the same call without confirm_spend. So every default the server fills in is known, and is
   held to the limits. One question, one yes: a second block needs its question again. To wait for a block that is
   already approved, call without confirm_spend. No other tool's answer states terms: a command's output is in those.
+- The stated terms must cover every size the yes names. hpc-bridge answers a size it does not take with the terms that
+  stood before, so a size that was asked for is not yet a size that was stated.
+- One at a time. While a call that sets up, approves or stops a block has no answer, no other one that can spend passes:
+  it could change what that yes starts. Stopping and looking always pass.
 - Each yes is booked at its worst case, before the server gets it: nodes x (walltime + the 3 minutes a facility may
   bill past it), in the cap's unit and never below hpc-bridge's own figure. A job's yes opens or raises a budget and is
   booked at that budget's cap: the stated one or the one the call names, whichever is larger. A raised budget is
   booked again in full, on top of what it was booked at before.
 - The sum of the bookings stays within the cap. A booking goes back only when the server answers that nothing was
-  started.
+  started and that no block starts or runs.
 - The bookings are lines of the log, read again for each yes, under a lock. A server started again, or a second one of
   the same run, goes on with the same total. A log that cannot be read stops every further yes.
 
@@ -33,6 +37,8 @@ What this guard cannot stop:
 - What an allowed command does to the user's files on the facility. Only the spend and the target are held.
 - A yes the server takes for more than one block. That one yes starts one block, that a budget admits no job past its
   cap, and that a job ends at its walltime are hpc-bridge's and the scheduler's promises. The guard books by them.
+- A call the client gave up on, which the server goes on with. It may still change the size of the session's next block
+  after a later question was answered. What it spends itself stays booked.
 - A GPU that the terms do not mention: terms with no GPU count are read as terms without a GPU. And a job inside an
   open budget is started without a question: one that names no gpus= takes the route's default GPU count for the
   partition, also in a run that may not use GPUs. The budget's cap is what holds it.
@@ -50,6 +56,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import queue
 import re
@@ -411,11 +418,14 @@ ON_COMPUTE = [(re.compile(pattern, re.IGNORECASE), "it leaves the block's own jo
     _word("srun") + r"[^;&|\n]*--jobid?\b(?!(?:=|\s+)[\"']?\$(?:SLURM_JOB_?ID\b|\{SLURM_JOB_?ID\}))",
 )]
 
-# `which sbatch`, `command -v sbatch >/dev/null 2>&1 && ...`: it says where a command is and starts nothing. Not when
-# its answer goes on, into a pipe, a file or $(...), where it could be run.
+# `which sbatch`, `sbatch --version`, `ls ~/.globus_compute`: it prints where a command is, its version or the names in
+# a folder, and starts nothing. Not when its answer goes on, into a pipe, a file or $(...), where it could be run;
+# `| head -1` only shortens it.
 _LOOK_UP = re.compile(
-    r"((?:^|[;&|{\n]|\b(?:then|do|else|if)\s)[ \t]*)(?:which|type|command[ \t]+-v)(?:[ \t]+-\w+)*(?:[ \t]+[\w./+-]+)+"
-    r"(?=(?:[ \t]*(?:\d?>&\d|(?:&|\d)?>[ \t]*/dev/null))*[ \t]*(?:$|[;\n]|&&|\|\|))", re.IGNORECASE)
+    r"((?:^|[;&|{\n]|\b(?:then|do|else|if)\s)[ \t]*)"
+    r"(?:(?:which|type|command[ \t]+-v|ls)(?:[ \t]+[\w./+~$-]+)+|(?:sbatch|salloc|srun|scancel|qsub|qdel)[ \t]+--version)"
+    r"(?=(?:[ \t]*(?:\d?>&\d|(?:&|\d)?>[ \t]*/dev/null))*(?:[ \t]*\|[ \t]*head(?:[ \t]+-(?:n[ \t]*)?\d+)?)?"
+    r"[ \t]*(?:$|[;\n]|&&|\|\|))", re.IGNORECASE)
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -731,8 +741,9 @@ class Guard:
             raise Refused("confirm_spend is for a compute block: the login node costs nothing, so leave it out")
         spending = tool in SPENDING and not (on_login and not set(args) & set(BLOCK))
         with self._lock:
-            if spending and any(s.tool in SPENDING and (approves or s.booking) for s in self._waiting.values()):
-                raise Refused("another call that sets up or approves a block has no answer yet: wait for it")
+            if spending and any(s.states_terms or s.tool in STOPPING for s in self._waiting.values()):
+                raise Refused("another call that sets up, approves or stops a block has no answer yet, and could change "
+                              "what this one starts: wait for it, then send this one again")
             booking = self.book.approve(tool, self._price(tool, args)) if approves else None
             if spending or tool in STOPPING:
                 self._turn += 1
@@ -751,6 +762,10 @@ class Guard:
         terms = asked.answer.get("terms" if tool == "submit_job" else "block")
         if not isinstance(terms, dict):
             raise Refused("hpc-bridge stated no terms for this, so its cost is not known")
+        sizes = _sizes(terms)
+        if tool == "run_batch":   # it names the size of one row. What the block's terms leave open is no limit on that
+            sizes = {name: value for name, value in sizes.items() if value is not None}
+        _covered(args, asked.args, sizes)
         amount: float | None
         if tool == "submit_job":
             held_to(Stated(terms.get("facility"), terms.get("partition"), terms.get("account"), terms.get("nodes"),
@@ -759,8 +774,6 @@ class Guard:
             stated, named = budget(asked.answer, unit), args.get("envelope", {}).get("cap", 0.0)
             amount = None if stated is None else max(stated, named)
         else:
-            if tool == "ensure_endpoint_up":
-                _same_block(args, asked.args, terms)
             charged = terms.get("account") or args.get("account")   # the yes may be the call that names the account
             held_to(Stated(terms.get("facility"), terms.get("queue"), charged, terms.get("nodes"),
                            terms.get("walltime"), terms.get("gpus_per_node")), self.limits)
@@ -791,11 +804,13 @@ class Guard:
 
     def _settle(self, sent: Sent, booking: str, answer: dict[str, Any], state: Any) -> None:
         """After an approval's answer: give the booking back if nothing was started, or raise it to the receipt's
-        figure. A block's job may exist all the same when the answer names one, or when the call also waited and may
-        have seen its block start and end. A batch and a budget may have started something and still answer with a
-        question. Those stay booked."""
+        figure. A block may exist all the same when the answer names its job, or says that one starts or runs (a
+        facility endpoint replaces a block that ended, and asks about it while it bills), or when the call also waited
+        and may have seen its block start and end. A batch and a budget may have started something and still answer
+        with a question. Those stay booked."""
         block = answer.get("block")
-        nothing = state in NOTHING_STARTED and "wait_s" not in sent.args and not answer.get("block_job_id")
+        nothing = (state in NOTHING_STARTED and answer.get("block_state") in (None, "cold")
+                   and "wait_s" not in sent.args and not answer.get("block_job_id"))
         with contextlib.suppress(Refused):   # the log is lost: the booking stands, and no other yes will pass
             if sent.tool == "ensure_endpoint_up" and nothing:
                 self.book.release(booking)
@@ -806,12 +821,11 @@ class Guard:
                 self.book.raise_to(booking, figure)
 
     def _cancelled(self, params: Any) -> None:
-        """The client waits no longer. The server may still have done it, so a booking stays and old terms are void."""
+        """The client waits no longer. The server may still have done it, so a booking stays."""
         cancelled = params.get("requestId") if isinstance(params, dict) else None
         with self._lock:
-            if isinstance(cancelled, int | str) and self._waiting.pop(cancelled, None) is not None:
-                self._turn += 1
-                self._question = None
+            if isinstance(cancelled, int | str):
+                self._waiting.pop(cancelled, None)
 
     def _id_in(self, line: bytes) -> int | str | None:
         """The id to answer a line with that could not be read: None if it is that of a call that still waits."""
@@ -830,18 +844,26 @@ class Guard:
             _say(str(exc))
 
 
-def _same_block(args: Mapping[str, Any], asked: Mapping[str, Any], block: Mapping[str, Any]) -> None:
-    """Refuse a yes that names something else than the block that was stated: the server would start what the yes
-    names, at a cost nobody stated. The account may be new where the terms had none: it is the run's own."""
-    stated = {"partition": block.get("queue"), "account": block.get("account") or args.get("account"),
-              "nodes": block.get("nodes"), "walltime": seconds(block.get("walltime")),
-              "gpus": block.get("gpus_per_node") or 0, "whole_node": bool(block.get("whole_node")),
-              "memory_gb": block.get("memory_gb"), "cores": block.get("cores_per_node")}
-    changed = [name for name, value in stated.items()
-               if name in args and args[name] != value and (name not in asked or args[name] != asked[name])]
-    if changed:
-        raise Refused(f"{', '.join(changed)} is not what hpc-bridge stated the terms for: make this call without "
-                      "confirm_spend first, and approve the terms it answers")
+def _sizes(terms: Mapping[str, Any]) -> dict[str, Any]:
+    """What the terms of a block or a job say of each argument that sizes it; None where they do not say. A whole node
+    has all its cores and memory, also where their number is not known. (The queue and the account: `held_to`.)"""
+    whole = terms.get("whole_node") is True
+    rest = math.inf if whole else None
+    return {"nodes": terms.get("nodes"), "walltime": seconds(terms.get("walltime")), "whole_node": whole,
+            "cores": terms.get("cores_per_node") or rest, "memory_gb": terms.get("memory_gb") or rest,
+            "gpus": terms.get("gpus_per_node") or 0}
+
+
+def _covered(args: Mapping[str, Any], asked: Mapping[str, Any], sizes: Mapping[str, Any]) -> None:
+    """Refuse a yes that names a size the stated terms do not cover: the server would start what the yes names, at a
+    cost nobody stated. A size passes when it is the stated one. When the question named it too, it also passes below
+    the stated one, which hpc-bridge raised. That the question named it is not enough: a size hpc-bridge does not take
+    is answered with the terms that stood before, and nothing in the answer but its size tells the two apart."""
+    more = [name for name, stated in sizes.items() if name in args and args[name] != stated and not (
+        args[name] == asked.get(name) and isinstance(stated, int | float) and args[name] < stated)]
+    if more:
+        raise Refused(f"{', '.join(more)} is not what hpc-bridge stated the terms for: leave it out, or ask again "
+                      "without confirm_spend and approve no more than the terms it answers")
 
 
 def _payload(message: Mapping[str, Any]) -> dict[str, Any]:
