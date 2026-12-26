@@ -15,7 +15,7 @@ import pytest
 
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.world import admin_tap
-from agentic.tests._support import add_scenarios, forget
+from agentic.tests._support import REPO, add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
 
@@ -109,7 +109,7 @@ def test_the_tap_cli_substitutes_the_pool_user_and_stops_on_sigterm(tmp_path):
     stub.chmod(0o755)
     knob = json.dumps({"cmd": "squeue -u {user}", "every_s": 0.2})
     p = subprocess.Popen([sys.executable, "-m", "agentic.harness.world.admin_tap", "--out", str(out), "--user", "hpcbridge-test-05",
-                          "--knob", knob, "--", str(stub)])
+                          "--knob", knob, "--", str(stub)], cwd=REPO)
     try:
         for _ in range(600):   # up to ~30 s on a loaded host; a fraction of a second normally
             if out.exists() and len(admin_tap.read_samples(out)) >= 2:
@@ -160,7 +160,7 @@ def test_the_tap_cli_exits_when_the_pid_it_watches_dies(tmp_path):
     stub.chmod(0o755)
     p = subprocess.Popen([sys.executable, "-m", "agentic.harness.world.admin_tap", "--out", str(out), "--user", "u",
                           "--knob", json.dumps({"cmd": "squeue", "every_s": 1}), "--parent-pid", str(parent.pid),
-                          "--", str(stub)])
+                          "--", str(stub)], cwd=REPO)
     try:
         parent.wait(timeout=10)          # gone (and reaped: an unreaped zombie still answers kill -0)
         assert p.wait(timeout=30) == 0   # ended by itself, a second or so after it
@@ -198,9 +198,9 @@ def test_a_tap_whose_own_parent_dies_is_re_parented_and_ends(tmp_path):
     stub.write_text('#!/usr/bin/env bash\necho "HPCB_NOW $(date +%s)"\n')
     stub.chmod(0o755)
     knob = json.dumps({"cmd": "squeue", "every_s": 1}).replace("'", "'\\''")
-    shell = (f"{sys.executable} {HERE / 'admin_tap.py'} --out {out} --user u --knob '{knob}' --parent-pid $$ "
+    shell = (f"{sys.executable} -m agentic.harness.world.admin_tap --out {out} --user u --knob '{knob}' --parent-pid $$ "
              f"-- {stub} & echo $!; sleep 2; kill -9 $$")
-    r = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["bash", "-c", shell], cwd=REPO, capture_output=True, text=True, timeout=30)
     tap_pid = int(r.stdout.split()[0])
     for _ in range(300):
         if not admin_tap.alive(tap_pid) or not admin_tap.pid_path(out).exists():

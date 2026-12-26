@@ -8,13 +8,13 @@ on every login node and in the cloud).
     HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh returning_new_laptop
 """
 from agentic.harness.checks.returning import (
-         UV_CUTOFF_CLEAR,
-         agent_cell,
-         expect_ok,
-         graders,
-         interphase,
-         phases,
-         world_check,
+    UV_CUTOFF_CLEAR,
+    agent_cell,
+    expect_ok,
+    graders,
+    interphase,
+    phases,
+    world_check,
 )
 
 CELL = agent_cell("new_laptop")

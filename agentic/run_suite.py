@@ -27,6 +27,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 SMOKE = REPO / "agentic" / "run_smoke.sh"
 sys.path.insert(0, str(REPO))   # run as a script: `agentic` is a package at the checkout's root
+# INFRA_RC: a cell whose model endpoint failed, counted apart, never as a pass or a fail. targets: the cluster a run
+# targets. admin_tap: a cell's tap, stopped with an abandoned cell. pool: pool-user and node claims across processes.
 from agentic.harness.infra import INFRA_RC  # noqa: E402
 from agentic.harness.world import targets  # noqa: E402
 from agentic.harness.world.admin_tap import pid_path, tap_files  # noqa: E402
@@ -92,13 +94,18 @@ def _git_describe() -> str:
 BUILD_RETRY_WAITS_S = (30, 90)
 
 
+def _tool_env() -> dict[str, str]:
+    """For a harness tool run as a module of its own: this checkout's, whatever folder and shell the suite came from."""
+    return {**os.environ, "PYTHONSAFEPATH": "1", "PYTHONPATH": str(REPO)}
+
+
 def _export_previous_release() -> str | None:
     """The older releases' trees, installed in the image beside this code (harness/world/prev_release.py; the returning-user
     cells' first session runs one). A failed export is said LOUDLY, with its reason — it was swallowed (capture_output,
     check=False) before the review of 2026-10-30, so a stale or missing release went unnoticed — and returned; the suite
     still runs (an image without a release refuses only the cells that need it, SETUP FAILED)."""
     try:
-        r = subprocess.run([sys.executable, "-m", "agentic.harness.world.prev_release", "export", str(REPO)], cwd=REPO,
+        r = subprocess.run([sys.executable, "-m", "agentic.harness.world.prev_release", "export", str(REPO)], env=_tool_env(),
                            capture_output=True, text=True, timeout=300, check=False)
         why = None if r.returncode == 0 else f"rc={r.returncode}: {(r.stderr or r.stdout).strip()[-600:]}"
     except (OSError, subprocess.SubprocessError) as exc:
@@ -138,7 +145,7 @@ def _knobs(scenario: str) -> dict[str, str]:
     """The scenario module's host-side knobs (via harness/scenario_knobs.py, importable on the host)."""
     import subprocess
     try:
-        out = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", scenario], cwd=REPO,
+        out = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", scenario], env=_tool_env(),
                              capture_output=True, text=True, timeout=30).stdout
     except Exception:  # noqa: BLE001 - unknown scenario / import error: run.py reports it; no knobs
         return {}

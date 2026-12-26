@@ -2398,7 +2398,7 @@ def test_every_app_the_harness_builds_takes_the_stewards_flag_as_the_server_woul
     from pathlib import Path
 
     missing = []
-    for p in sorted(Path(__file__).resolve().parent.glob("*.py")):
+    for p in sorted(f for d in ("harness", "tests") for f in (Path(__file__).resolve().parents[1] / d).rglob("*.py")):
         src = p.read_text()
         for m in re.finditer(r"\bAppCtx\(", src):
             depth, j = 0, m.end() - 1

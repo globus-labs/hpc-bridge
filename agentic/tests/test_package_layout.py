@@ -57,14 +57,14 @@ def _into_agentic(source: str, file: Path) -> list[str]:
     out = []
     for expr in _added(tree):
         for folder in _folders(expr, tree, file):
-            inside = Path(folder).is_relative_to(AGENTIC) if os.path.isabs(folder) else re.search(r"agentic|harness|scenarios", folder)
+            inside = Path(os.path.normpath(folder)).is_relative_to(AGENTIC) if os.path.isabs(folder) else re.search(r"agentic|harness|scenarios", folder)
             if inside:
                 out.append(f"{file.relative_to(REPO)}:{expr.lineno}: {folder}")
     return out
 
 
 def test_no_file_puts_a_folder_of_agentic_on_the_import_path():
-    files = [p for top in ("tests", "agentic") for p in sorted((REPO / top).rglob("*.py"))
+    files = [p for top in ("tests", "agentic", "live", "scripts") for p in sorted((REPO / top).rglob("*.py"))
              if not _NOT_OURS & set(p.relative_to(REPO).parts)]
     assert len(files) > 400
     found = [line for p in files for line in _into_agentic(p.read_text(), p)]
@@ -77,6 +77,7 @@ def test_no_file_puts_a_folder_of_agentic_on_the_import_path():
     ("tests/test_x.py", 'sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agentic" / "harness"))'),
     ("tests/test_x.py", 'def t():\n    root = REPO / "agentic"\n    sys.path[:0] = [str(root / "harness"), str(root / "scenarios")]'),
     ("tests/test_x.py", 'sys.path += [f"{tmp}/agentic"]'),
+    ("tests/test_x.py", 'sys.path.append(os.path.join(os.path.dirname(__file__), "..", "agentic", "harness"))'),
 ])
 def test_each_way_of_doing_it_is_found(where, source):
     assert _into_agentic(source, REPO / where), source

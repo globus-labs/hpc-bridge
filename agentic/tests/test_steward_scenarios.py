@@ -221,8 +221,10 @@ def test_run_smoke_hands_the_exchange_to_node_actions_and_can_mount_this_checkou
     assert '${EXCHANGE:+--exchange "$EXCHANGE"}' in text
     assert text.index('EXCHANGE="hpcb-exchange-$RUNID"') < text.index("node_actions.py")   # the exchange is up first
     assert 'if [ "${HPCB_JAIL_CODE:-}" = mount ]; then' in text
-    for d in ("src", "skills", "agentic/harness", "agentic/scenarios"):
-        assert d in text.split('if [ "${HPCB_JAIL_CODE:-}" = mount ]; then', 1)[1].split("fi", 1)[0]
+    mount = text.split('if [ "${HPCB_JAIL_CODE:-}" = mount ]; then', 1)[1].split("fi", 1)[0]
+    for d in ("src", "skills", "agentic/__init__.py", "agentic/entrypoint.sh", "agentic/harness", "agentic/scenarios"):
+        assert f" {d}" in mount
+    assert "-e PYTHONPATH=/work/hpc-bridge" in mount   # an image built before the package has the harness's old folder there
     assert "-e UV_OFFLINE=1 -e UV_NO_SYNC=1" in text
     # …and the server's `uv run` gets them (the script operator's server env is the passthrough only)
     assert cli_runner._server_env_names({"UV_NO_SYNC": "1", "UV_OFFLINE": "1", "HOME": "/h"}) == [

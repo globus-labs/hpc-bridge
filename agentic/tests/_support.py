@@ -428,6 +428,7 @@ def _mod(name):
 
 
 def _agent_c(name, inp=None, res=None):
+    """A call; an `agent` key in `inp` is the agent whose request `_meta` it carried (kept as the trace keeps it)."""
     inp = dict(inp or {})
     if "agent" in inp:
         inp["_meta"] = sc.meta_for(inp.pop("agent"))

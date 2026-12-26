@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # run as a script: `agentic` is a package at the checkout's root
+
 ARMS = (("ssh", "A (SSH)"), ("bridge", "B (hpc-bridge)"))
 TASKS = ("t1", "t4", "t7")
 
