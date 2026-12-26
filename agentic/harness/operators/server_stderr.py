@@ -30,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -234,7 +234,7 @@ class ServerWatch:
         self.poll()
 
     @contextlib.asynccontextmanager
-    async def watching(self):
+    async def watching(self) -> AsyncIterator[ServerWatch]:
         """Watch while the body (the operator's run) runs; `finish` when it returns, raises or is cancelled."""
         stop = asyncio.Event()
 
@@ -279,7 +279,7 @@ class ServerWatch:
 
     def orphans(self) -> list[ServerProcess]:
         """The servers that ran on for more than `grace_s` after their client went: nobody speaks to them, and one
-        still running at the end of the run is what `_stop_operator` must stop before the teardown."""
+        still running at the end of the run is what `teardown.stop_operator` must stop before the teardown."""
         return [p for p in self._procs.values() if (s := p.orphaned_s(self.run_ended)) is not None and s > self.grace_s]
 
     def summary(self) -> dict[str, Any]:
@@ -324,7 +324,7 @@ def _mixed(v: str) -> bool:
 
 
 def redact(text: str, secrets: dict[str, list[str]] | None = None) -> str:
-    """Hide secrets before server output enters a bundle: every known VALUE (run.py's `_redaction_material`: the pool
+    """Hide secrets before server output enters a bundle: every known VALUE (provenance.py's `redaction_material`: the pool
     user's private key lines, the Globus tokens of the run's store at its start and end and of the mounted identity,
     the Claude and ALCF credentials) by label, then token SHAPES: private-key blocks, JWTs, Globus-like opaque tokens,
     `Bearer …`, `access_token` / `refresh_token` / `password` / `api_key` = … (a credential-like value only), and

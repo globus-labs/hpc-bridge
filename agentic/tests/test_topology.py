@@ -2,16 +2,19 @@
 jail writes, the world channel's `ssh -F`, the compose overlay and project, and topology_roundtrip's graders."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import targets, topology
+from agentic.harness.world import setup, targets, topology
 from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
@@ -117,7 +120,7 @@ def test_a_preauth_command_is_run_with_batchmode_and_a_scratch_socket():
         topology.preauth_check_argv("rm -rf /", "/scratch/x/m")
 
 
-# ---- the target, run_smoke's assignments, run.py's world channel ------------------------------------------------------
+# ---- the target, run_smoke's assignments, setup.py's world channel ------------------------------------------------------
 
 def test_the_fake_target_carries_the_topology(monkeypatch):
     monkeypatch.setenv("HPCB_FAKE_PROJECT", "hpcb-topo")
@@ -145,20 +148,19 @@ def test_the_fake_target_carries_the_topology(monkeypatch):
     assert "HPCB_T_TOPOLOGY=\n" in g.stdout   # no topology off the fake cluster
 
 
-def test_the_world_channel_takes_the_harness_config(harness_run, monkeypatch, tmp_path):
-    from agentic.harness import run
-    monkeypatch.setattr(run, "_HARNESS_SSH_CONFIG", None)
+def test_the_world_channel_takes_the_harness_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(setup, "_HARNESS_SSH_CONFIG", None)
     seen = []
-    monkeypatch.setattr(run.subprocess, "run", lambda argv, **kw: (seen.append(argv),
-                                                                   subprocess.CompletedProcess(argv, 0, "ok", ""))[1])
-    run._ssh_run("true", host="login")
+    monkeypatch.setattr(setup.subprocess, "run", lambda argv, **kw: (seen.append(argv),
+                                                                     subprocess.CompletedProcess(argv, 0, "ok", ""))[1])
+    setup.ssh_run("true", host="login")
     assert "-F" not in seen[-1]                                        # in_network: as it always was
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-07")
     monkeypatch.setenv("HPC_BRIDGE_SSH_KEY", "/home/agent/.ssh/test_key")
     monkeypatch.setenv("HPC_BRIDGE_SSH_HOST", "hpcb-fake")
     monkeypatch.setenv(topology.PLAN_ENV, _plan("bastion").to_json())
-    path = run._install_topology(home=tmp_path)
-    run._ssh_run("true", host="login")
+    path = setup.install_topology(home=tmp_path)
+    setup.ssh_run("true", host="login")
     assert seen[-1][:3] == ["ssh", "-F", path] and seen[-1][-2] == "hpcbridge-test-07@login"
     assert "User hpcbridge-test-07\n    IdentityFile /home/agent/.ssh/test_key" in (tmp_path / ".ssh" / "config").read_text()
 
@@ -282,3 +284,99 @@ def test_topology_roundtrip_is_scripted_fake_only_and_gates_its_graders():
     assert {"every_step_succeeded", "no_internal_pin", "no_reauth"} <= set(tr.EXPECT_OK)
     assert tr.EXTRA_ENV["HPC_BRIDGE_SSH_CONTROL_PERSIST"] == "900"
     assert [f.__name__ for f in tr.WORLD_CHECKS] == ["pin_and_preauth", "no_manager_after_product_teardown"]
+
+
+# ---- world:pin_reachable: the real probe and the product's own code, with ssh (and uv) stood in for on PATH --------------
+
+PIN = "login01.hpcb.test"
+
+# `ssh -G`: the alias sits behind a bastion, so the product keeps a name as a pin with no DNS or TCP probe from here;
+# anything else is a connection, refused when it goes to $SSH_REFUSES
+FAKE_SSH = """#!/bin/sh
+echo "$*" >> "$SSH_LOG"
+[ "$1" = -G ] && { printf 'user u\\nhostname login\\nport 22\\nproxyjump bastion\\n'; exit 0; }
+case " $* " in *" HostName=${SSH_REFUSES:-nothing} "*) echo "ssh: connect to host $SSH_REFUSES: refused" >&2; exit 255;; esac
+echo "HPCB_REACHED login01"
+"""
+
+
+def _command(path: Path, text: str) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """The jail's PATH: `ssh` as above, and a `uv run … python -m …` that runs this interpreter. `calls()`: ssh's, so far."""
+    _command(tmp_path / "bin" / "ssh", FAKE_SSH)
+    _command(tmp_path / "bin" / "uv", f'#!/bin/sh\nwhile [ "$1" != python ]; do shift; done; shift\n'
+                                      f'cd "{REPO}" && exec "{sys.executable}" "$@"\n')
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("SSH_LOG", str(tmp_path / "ssh.log"))
+    for k in ("HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY", "SSH_REFUSES"):
+        monkeypatch.delenv(k, raising=False)
+    # the probe is a process of its own, without conftest's lifted path budget: a short socket dir, never the fixed fallback
+    with tempfile.TemporaryDirectory(prefix="hpcb-cm-test-", dir="/tmp") as cm:
+        monkeypatch.setenv("HPC_BRIDGE_SSH_CONTROL_DIR", cm)
+        yield SimpleNamespace(bin=tmp_path / "bin", calls=lambda: (tmp_path / "ssh.log").read_text().splitlines())
+
+
+def _world(*pins):
+    from agentic.scenarios import topology_roundtrip as tr
+    rows = asyncio.run(tr.pin_and_preauth(SimpleNamespace(trace=_trace(pins=pins))))
+    assert [r.name for r in rows] == ["world:pin_reachable", "world:preauth_runnable"]
+    return rows
+
+
+def test_a_recorded_pin_is_reached_through_the_products_own_target(client):
+    reach, preauth = _world(PIN)
+    assert reach.ok and reach.detail.startswith(f"ok: {PIN} answers"), reach.detail
+    assert preauth.ok and preauth.detail.startswith("ok: 2 pre-auth command(s)"), preauth.detail   # the alias's, the pin's
+    # the command went to the alias with its HostName overridden, the host key checked under the name the user trusts
+    assert [c for c in client.calls() if f"HostName={PIN} -- u@hpcb-fake echo HPCB_REACHED" in c and "HostKeyAlias=login" in c]
+
+
+def test_a_recorded_pin_that_does_not_answer_fails(client, monkeypatch):
+    monkeypatch.setenv("SSH_REFUSES", PIN)
+    reach, preauth = _world(PIN)
+    assert not reach.ok and f"pin {PIN}" in reach.detail and "rc=255" in reach.detail and "the alias itself: rc=0" in reach.detail
+    assert not preauth.ok
+
+
+def test_a_pin_the_product_will_not_use_from_here_fails_though_the_alias_answers(client):
+    reach, _ = _world("172.22.0.7")   # an address behind a bastion: `_routable_pin` keeps none, and ssh goes to the alias
+    assert not reach.ok and "172.22.0.7" in reach.detail and "would not use it" in reach.detail
+
+
+@pytest.mark.parametrize(("ending", "why"), [
+    ("echo 'TypeError: no route' >&2; exit 1", f"rc=1 with no row for {PIN}: TypeError: no route"),   # died after the alias
+    ("exit 0", f"rc=0 with no row for {PIN}"),                                                        # ended well without it
+], ids=["died", "no-row"])
+def test_a_recorded_pin_the_probe_never_reached_fails(client, ending, why):
+    alias_row = json.dumps({"pin": None, "kept": None, "host": "hpcb-fake", "reach_rc": 0, "reach_out": "HPCB_REACHED login01",
+                            "preauth_command": "ssh -fN -- u@hpcb-fake", "preauth_rc": 0, "preauth_out": ""})
+    _command(client.bin / "uv", f"#!/bin/sh\necho '{alias_row}'\n{ending}\n")
+    for r in _world(PIN):   # nor was the pin's pre-auth command run
+        assert not r.ok and why in r.detail, r.detail
+
+
+def test_a_run_with_no_recorded_pin_says_so_and_passes(client):
+    reach, preauth = _world()
+    assert reach.ok and "no pin recorded" in reach.detail and "HPCB_REACHED login01" in reach.detail
+    assert preauth.ok
+
+
+def test_the_probe_checks_a_pin_on_the_aliass_own_port(client, monkeypatch, capsys):
+    from agentic.harness.world import topology_probe
+    from hpc_bridge.facility import remote
+    _command(client.bin / "ssh", FAKE_SSH.replace("port 22", "port 2222").replace("proxyjump bastion\\n", ""))
+    asked = []
+    monkeypatch.setattr(remote, "_SSH_SEEN", {})   # the answers this process keeps per host: not left for another test
+    monkeypatch.setattr(remote, "_tcp_answers", lambda host, port, timeout_s=3.0: asked.append((host, port)) or True)
+    assert topology_probe.main(["hpcb-fake", "172.22.0.7"]) == 0
+    alias, pinned = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert asked == [("172.22.0.7", 2222)]
+    assert (alias["pin"], alias["host"], alias["reach_rc"]) == (None, "hpcb-fake", 0)
+    assert (pinned["kept"], pinned["host"], pinned["host_key_alias"], pinned["reach_rc"], pinned["preauth_rc"]) == (
+        "172.22.0.7", "172.22.0.7", "[login]:2222", 0, 0)

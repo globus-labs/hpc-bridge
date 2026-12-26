@@ -115,6 +115,18 @@ for _k in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy", "
     del os.environ[_k]
 
 
+# The agent SDK is only in the jail's image, and operators/runner.py imports it as it loads (run.py loads runner.py):
+# one stand-in for the whole test process, put in place before any test file is imported. The harness's modules are then
+# imported once, as in a real run, and a patch on one reaches every module that reads it.
+_sdk = types.ModuleType("claude_agent_sdk")
+for _name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
+              "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
+              "ClaudeSDKClient"):
+    setattr(_sdk, _name, type(_name, (), {}))
+_sdk.query = lambda *a, **k: None
+sys.modules["claude_agent_sdk"] = _sdk
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _never_the_hosted_services():
     yield
@@ -131,18 +143,3 @@ def _never_the_real_globus_compute_store():
 def _never_the_real_control_dir():
     yield
     assert not _CM_TOUCHED, f"harness tests touched the real SSH control dir: {sorted(set(_CM_TOUCHED))[:10]}"
-
-
-@pytest.fixture
-def harness_run(monkeypatch):
-    """run.py imports runner, which imports the agent SDK (jail-only): stub the SDK the way test_runner.py does."""
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher", "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    from agentic.tests._support import forget
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run as mod
-    return mod

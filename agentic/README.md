@@ -24,6 +24,8 @@ agentic/
   harness/               ← a Python package, like `agentic/` itself: run its modules from the checkout's root,
                            `python -m agentic.harness.regrade`
     run.py               ← per-scenario orchestration: SETUP → agent → invariants → WORLD POSTCHECKS → teardown
+    spec.py              ← `ScenarioSpec`: every setting a scenario may make, its type and its default; `load` reads one
+    grading.py           ← the verdicts of one run's trace, and which of them gate the cell
     regrade.py           ← replay stored bundles through the CURRENT invariants (offline re-grading)
     scenario_knobs.py    ← a scenario's host-side settings, printed for run_smoke.sh
     provenance.py        ← per-run provenance bundle writer (see runs/)
@@ -48,6 +50,10 @@ agentic/
       alcf_inference.py  ← the ALCF endpoint: its token, its models
       inference_auth_token.py ← ALCF's own sign-in script (vendored, unmodified)
     world/               ← the cluster round a cell: what it is, what is changed in it, what is cleaned up
+      setup.py           ← before the agent: the harness' ssh channel, SETUP, the server's settings and seeded state
+      chain.py           ← PHASES: a chain of sessions, each on a fresh MCP server, joined into one trace
+      postchecks.py      ← after the agent: POSTCHECKS, WORLD_CHECKS, the leftover blocks; a mid-run hook's action
+      teardown.py        ← CLEANUP, this run's endpoint and jobs removed, and the probe for a manager left running
       targets.py         ← the cluster a run targets, and what it can do: globus1, or a fake-cluster profile
       topology.py        ← the fake cluster's network topologies
       topology_probe.py  ← does hpc-bridge reach a recorded login pin from the jail?
@@ -133,18 +139,18 @@ agentic/
                              endpoint_upgrade_reuse
                            a block an earlier server left running (a scripted two-server chain on `default`; proven live
                            2026-12-25, in batch_cells): restart_cold_stop
-                           batch phase 1 (`default`, one on `mep`; red on main until the batch tools land; all but the
-                           first scripted): batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
+                           batch phase 1 (`default`, one on `mep`; all but the first scripted):
+                             batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
                              batch_two_servers_one_ledger · batch_block_reaped_midrun · batch_big_output · batch_abort_midrun ·
                              mep_batch_fanout
                            batch phase 2a — the envelope, the meter, Jobs mode, D2 (`default`; one on `site`, one on
-                           `pbs`; red on main until it lands; all but the first two scripted): job_promote_track_cancel ·
+                           `pbs`; all but the first two scripted): job_promote_track_cancel ·
                              envelope_exhausted · job_array_terms · hand_submit_gated_adopted · site_backstop_grptresmins ·
                              envelope_new_session_reasks · envelope_ceiling_sums · envelope_bypass_counted ·
                              meter_missing_from_sacct_full_walltime · envelope_leftover_held ·
                              envelope_stop_races_submit · hand_sbatch_adopted
-                           batch phase 3a — campaign pools on a personal route (scripted, `default`; red on
-                           main until open_campaign lands; proven live 2026-12-01, in batch_cells):
+                           batch phase 3a — campaign pools on a personal route (scripted, `default`; proven live
+                           2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission
                            swarms (scripted, all on `aurora`, swept there — "Swarm cells" below): phase 2, the swarm
@@ -535,7 +541,7 @@ Seven scripted cells (`OPERATORS = ("script",)`) cover a job's steward (vault `P
 profiles: `stewards` (`default` + stewards on) and `stewards_pbs` (`pbs` + the same; `steward_rotation` and
 `steward_shared_node` need Slurm). Two more cover the steward of a facility endpoint's block, on `stewards_pbs_mep`.
 These profiles declare `stewards = "on"`, so the cell's server runs with `HPC_BRIDGE_STEWARDS=1`
-(`run._scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven without node samples). Any `default` or
+(`world/setup.py` `scenario_server_env`), and `HPC_BRIDGE_TELEMETRY=0` (the cells were proven without node samples). Any `default` or
 `pbs` cell run on them runs with stewards on too. Every other profile's cells run with `HPC_BRIDGE_STEWARDS=0`, set
 explicitly (the product's default is on), so that a steward's process is never what decides them. A cell's own
 `EXTRA_ENV` wins. They are swept there (script only), after the agent waves.
@@ -692,7 +698,7 @@ login shape up), or, where a cell's premise must not hang on the agent's choices
 there too (`batch_memory_kill_resized`: the analyses already killed at the default memory, the batch paused at a
 proposal); phase 1 is the agent with the user's request; phases 2–6 are follow-up turns that run only when the turn
 before left something open. A follow-up's prompt is COMPOSED when it runs (a callable `prompt` in `PHASES`,
-run.py `_phase_spec`): the conversation replayed — the request, the agent's last words of each turn, the user's
+`world/chain.py` `phase_spec`): the conversation replayed — the request, the agent's last words of each turn, the user's
 answers — and the user's answer now; the bundle's chain marker keeps it (`prompt`). Each turn is a new MCP server, so a
 batch carried over asks for the yes again (the spend acknowledgement lives in the process): the answers that carry
 one over say the approved block still stands. The agent's words are stamped with their phase (`Trace.text_phase`, in
@@ -744,7 +750,7 @@ for a measurement, not for a tool), its detail naming which.
 agent that never measured is still a premise not met, and one that ran the rest unasked still fails.
 
 **The user is there between turns.** Every agent phase says so (`agent_cells.TURNS` at the top of the prompt) and
-carries `user_between_turns`, which `_run_chain` hands the operator: no operator then tells it "there is no human"
+carries `user_between_turns`, which `run_chain` hands the operator: no operator then tells it "there is no human"
 (runner.py's autonomous lead), Claude loses AskUserQuestion (nobody answers it inside a one-shot
 turn), and Hermes loses `clarify` (`-z` mode answers it "no user available — decide yourself"). The returning-user
 cells keep their framing: they pre-authorise everything and their user's part is an act outside the chat.
@@ -783,7 +789,7 @@ Docker Desktop routes between its bridge networks otherwise. The fakecluster REA
 the commands and why. What changes per topology:
 - **targets.py** takes the jail's network and `ssh_host` from the topology's plan. run_smoke.sh starts the holder
   container, mounts nothing new, and passes the plan as `HPCB_TOPOLOGY_PLAN`.
-- **run.py** (`_install_topology`, first thing in the jail) writes two ssh configs. The user's `~/.ssh/config` holds the
+- **run.py** (`world/setup.py` `install_topology`, first thing in the jail) writes two ssh configs. The user's `~/.ssh/config` holds the
   alias `hpcb-fake`: all hpc-bridge is told. The harness' own `~/.ssh/hpcb-harness.conf` adds a way to each login node,
   and the world channel uses it through `ssh -F`. The product never reads it, so a path only the harness has cannot
   rescue the product.
@@ -1068,7 +1074,7 @@ no cluster block, so they are cheap enough to sweep across models. Graders for t
 `assign_node`, and `run_shell`'s `node=` and `confirm_spend=`) are registered only when the server starts with
 `HPC_BRIDGE_REACH=1`; `status`, `cancel` and the stop's answers always are. A scenario whose `TAGS` include
 `batch`, `jobs`, `envelope`, `campaign` or `swarm` gets `HPC_BRIDGE_REACH=1` in its server's env
-(`harness/run.py` `_scenario_server_env`, the one place every run path reads); every other cell runs the default,
+(`harness/world/setup.py` `scenario_server_env`, the one place every run path reads); every other cell runs the default,
 reach off. A hand `sbatch` through `run_shell` is the default REPL path, so those scenarios are tagged `batch-job`.
 `agentic/tests/test_reach_env.py` checks that every scenario naming a starting tool is tagged for it.
 
@@ -1141,7 +1147,9 @@ fails autonomous runs *by design*; it gates only interactive scenarios). `KIND="
 scenarios must pass; `KIND="experiment"` cells (ablations, model/effort sweeps) are measured
 and compared, never gated.
 
-**Building on it — a new scenario** is one file in `scenarios/`:
+**Building on it — a new scenario** is one file in `scenarios/`. Its ALL-CAPS globals are its settings:
+`harness/spec.py` is the full list, each with its type and its default. An ALL-CAPS name that is no
+setting stops the run when it looks like one (a typo), or when nothing in the file uses it. The common ones:
 ```python
 PROMPT = "…{facility}…"          # the user's ask (facility id is templated per run)
 PERSONA = "cooperative"          # or None for autonomous; USER_GOAL = the human-sim's context

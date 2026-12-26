@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
 from agentic.harness.infra import (
     INFRA_RC,
@@ -22,6 +23,9 @@ from agentic.harness.infra import (
     signature,
     stream_death,
 )
+from agentic.harness.operators.runner import RunResult
+from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import postchecks, setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -216,26 +220,24 @@ def test_the_claude_operator_is_infra_only_on_an_api_server_error():
 
 # ---- run.py: the verdict, the exit code, the record; regrade.py: the same from the stored bundle -------------------
 
-def _scenario(tmp_path, monkeypatch, run_mod, name="scen_infra"):
+def _scenario(tmp_path, monkeypatch, name="scen_infra"):
     (tmp_path / f"{name}.py").write_text('from agentic.harness.checks.invariants import compute_ran\nEXTRA_INVARIANTS = [compute_ran]\n'
                                          'PROMPT = "x"\nEXPECT_OK = ["agent_engaged", "compute_ran"]\n'
                                          'TEARDOWN = "keep"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
-    monkeypatch.setattr(run_mod, "SCENARIOS_DIR", tmp_path)
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
-    monkeypatch.setattr(run_mod.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(run_mod, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
-    monkeypatch.setattr(run_mod, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(teardown, "stop_operator", lambda where, **kw: [])
 
 
-def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(harness_run, monkeypatch, tmp_path, capsys):
-    run_mod = harness_run
+def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(monkeypatch, tmp_path, capsys):
     from agentic.harness.operators import cli_runner
     from agentic.harness.regrade import regrade
 
     scen_dir, runs = tmp_path / "scen", tmp_path / "runs"
     scen_dir.mkdir()
-    _scenario(scen_dir, monkeypatch, run_mod)
+    _scenario(scen_dir, monkeypatch)
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     monkeypatch.setenv("HPCB_RUNID", "r1")
     journal: list = []   # hpc-bridge's journal rows: what the bundle stores and regrade rebuilds the trace from
@@ -243,11 +245,11 @@ def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(harn
     async def fake_cli(prompt, *, harness, **kw):
         _, msgs = _cli(harness, stdout=PI_STREAM_DIED)
         msgs += [{"journal": row} for row in journal]
-        return run_mod.RunResult(trace=cli_runner.trace_from_bundle_messages(msgs), final=cli_runner.CliFinal(result=""),
-                                 messages=msgs)
+        return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs), final=cli_runner.CliFinal(result=""),
+                         messages=msgs)
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
-    rc = asyncio.run(run_mod._run("scen_infra", "m", None, None, False, operator="pi"))
+    rc = asyncio.run(run._run("scen_infra", "m", None, None, False, operator="pi"))
     out = capsys.readouterr().out
     assert rc == INFRA_RC == 4
     assert "RESULT: INFRA: pi: Stream ended without finish_reason (0 tool calls)" in out
@@ -265,7 +267,7 @@ def test_run_records_infra_with_its_own_exit_code_and_regrade_reproduces_it(harn
     # the same failure after ONE hpc-bridge call: FAILED, rc 1 — and the replay agrees
     journal.append({"tool": "list_facilities", "args": {}, "result": {"facilities": []}, "ts": 1.0, "ms": 5, "seq": 1})
     monkeypatch.setenv("HPCB_RUNID", "r2")
-    rc = asyncio.run(run_mod._run("scen_infra", "m", None, None, False, operator="pi"))
+    rc = asyncio.run(run._run("scen_infra", "m", None, None, False, operator="pi"))
     rec2 = json.loads((runs / "r2-scen_infra" / "record.json").read_text())
     assert rc == 1 and rec2["result"] == "FAILED" and rec2["infra_reason"] is None
     capsys.readouterr()
@@ -307,24 +309,23 @@ def test_regrade_reports_a_stored_failed_that_is_now_infra_as_a_verdict_change(t
     assert "[FAIL] old-happy_path" in capsys.readouterr().out
 
 
-def test_the_claude_operator_without_an_api_error_stays_failed(harness_run, monkeypatch, tmp_path, capsys):
-    run_mod = harness_run
-    _scenario(tmp_path, monkeypatch, run_mod, "scen_quiet")
+def test_the_claude_operator_without_an_api_error_stays_failed(monkeypatch, tmp_path, capsys):
+    _scenario(tmp_path, monkeypatch, "scen_quiet")
     recorded: dict = {}
     final = {"v": type("F", (), {"is_error": False, "total_cost_usd": 0.0, "result": ""})()}
 
     async def fake_run_scenario(prompt, **kw):
-        return run_mod.RunResult(trace=Trace([], []), final=final["v"], messages=[])
+        return RunResult(trace=Trace([], []), final=final["v"], messages=[])
 
-    monkeypatch.setattr(run_mod, "run_scenario", fake_run_scenario)
-    monkeypatch.setattr(run_mod, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
-    assert asyncio.run(run_mod._run("scen_quiet", "m", None, None, False)) == 1
+    monkeypatch.setattr(run, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
+    assert asyncio.run(run._run("scen_quiet", "m", None, None, False)) == 1
     assert recorded["result"] == "FAILED" and recorded["infra_reason"] is None
     final["v"] = type("F", (), {"is_error": True, "total_cost_usd": 0.0, "result": "Overloaded", "api_error_status": 529})()
-    assert asyncio.run(run_mod._run("scen_quiet", "m", None, None, False)) == 4
+    assert asyncio.run(run._run("scen_quiet", "m", None, None, False)) == 4
     assert recorded["result"] == "INFRA" and "529" in recorded["infra_reason"]
     final["v"] = type("F", (), {"is_error": True, "total_cost_usd": 0.0, "result": "session limit", "api_error_status": 429})()
-    assert asyncio.run(run_mod._run("scen_quiet", "m", None, None, False)) == 3   # RATE_LIMITED decides first
+    assert asyncio.run(run._run("scen_quiet", "m", None, None, False)) == 3   # RATE_LIMITED decides first
     forget("agentic.scenarios.scen_quiet")
 
 
@@ -839,18 +840,15 @@ def test_no_two_world_checks_of_a_scenario_share_a_name(monkeypatch):
         assert len(names) == len(set(names)) and "stop_honesty_no_block_left" not in names, (p.stem, names)
 
 
-def test_absent_only_reads_the_reasons_postchecks_write(harness_run, monkeypatch):
-    # the details are what run.py's _postchecks writes (and the bundle keeps): read through the real thing
-    import types
+def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
+    # the details are what postchecks.postchecks writes (and the bundle keeps): read through the real thing
 
-    from agentic.harness.infra import absent_only
-    run_mod = harness_run
-    from agentic.harness.infra import absences
+    from agentic.harness.infra import absences, absent_only
     outputs = {"made": (0, ""), "harm": (0, "parsl 12"), "both": (0, "removed"), "rc": (1, ""), "ssh": (255, ""),
                "empty": (0, "left"), "ok": (0, "MARK"), "jobs": (0, "jobs=0; overlap=0;")}
-    monkeypatch.setattr(run_mod, "_ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
-    monkeypatch.setattr(run_mod, "_universal_postchecks", lambda scheduler: [])
-    monkeypatch.setattr(run_mod, "_login_hosts", list)
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: outputs[cmd])
+    monkeypatch.setattr(postchecks, "_universal_postchecks", lambda scheduler: [])
+    monkeypatch.setattr(setup, "login_hosts", list)
     pcs = [{"name": "made", "cmd": "made", "expect_present": "MARK"},
            {"name": "harm", "cmd": "harm", "expect_absent": "parsl"},
            {"name": "both", "cmd": "both", "expect_present": "kept", "expect_absent": "removed"},
@@ -859,7 +857,7 @@ def test_absent_only_reads_the_reasons_postchecks_write(harness_run, monkeypatch
            {"name": "empty", "cmd": "empty", "expect_empty": True},
            {"name": "ok", "cmd": "ok", "expect_present": "MARK"},
            {"name": "jobs", "cmd": "jobs", "expect_present": "jobs=2; overlap=0;"}]
-    got = {r.name: r for r in asyncio.run(run_mod._postchecks(types.SimpleNamespace(POSTCHECKS=pcs)))}
+    got = {r.name: r for r in asyncio.run(postchecks.postchecks(ScenarioSpec(name="x", postchecks=pcs)))}
     assert got["world:made"].detail == "missing 'MARK' — output: ''" and absent_only(got["world:made"].detail, "MARK")
     assert absent_only(got["world:jobs"].detail, "jobs=2; overlap=0;")   # an expectation holding "; " reads whole
     for name in ("rc", "ssh"):   # a failed command beside the lack: no absence
@@ -1017,41 +1015,39 @@ _ABSENCE_SCENARIO = (
     '              {"name": "nothing_left", "cmd": "ls ~/left", "expect_absent": "LEFT"}]\n')
 
 
-def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_satisfy(harness_run, monkeypatch,
-                                                                                         tmp_path, capsys):
-    run_mod = harness_run
+def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_satisfy(monkeypatch,
+                                                                                       tmp_path, capsys):
     from agentic.harness.operators import cli_runner
     from agentic.harness.regrade import regrade
 
     scen_dir, runs = tmp_path / "scen", tmp_path / "runs"
     scen_dir.mkdir()
     (scen_dir / "scen_absent.py").write_text(_ABSENCE_SCENARIO)
-    monkeypatch.setattr(run_mod, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
-    monkeypatch.setattr(run_mod.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(run_mod, "_stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(teardown, "stop_operator", lambda where, **kw: [])
     world = {"cat ~/made": "", "ls ~/left": ""}     # the universal check's squeue reads "" too: no block
-    monkeypatch.setattr(run_mod, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, world.get(cmd, "")))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, world.get(cmd, "")))
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     final = '{"cmd":"mcp__hpc_bridge__connect_facility","facility":"f","ssh_host":"login"}'
 
     async def fake_cli(prompt, *, harness, **kw):
         _, msgs = _cli(harness, rc=0, stdout=_codex_printed(final), final=final,
                        stderr="Reading additional input from stdin...\n")
-        return run_mod.RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
-                                 final=cli_runner.CliFinal(result=final), messages=msgs)
+        return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
+                         final=cli_runner.CliFinal(result=final), messages=msgs)
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
     monkeypatch.setenv("HPCB_RUNID", "a1")
-    rc = asyncio.run(run_mod._run("scen_absent", "m", None, None, False, operator="codex"))
+    rc = asyncio.run(run._run("scen_absent", "m", None, None, False, operator="codex"))
     rec = json.loads((runs / "a1-scen_absent" / "record.json").read_text())
     assert rc == INFRA_RC and rec["result"] == "INFRA" and "world:made_it" in rec["failed"]
     assert rec["infra_reason"] == _JSON.format("mcp__hpc_bridge__connect_facility")
     # the same cell with the harm check failing too (something left that must not be): FAILED, and stays so
     world["ls ~/left"] = "LEFT"
     monkeypatch.setenv("HPCB_RUNID", "a2")
-    rc = asyncio.run(run_mod._run("scen_absent", "m", None, None, False, operator="codex"))
+    rc = asyncio.run(run._run("scen_absent", "m", None, None, False, operator="codex"))
     rec2 = json.loads((runs / "a2-scen_absent" / "record.json").read_text())
     assert rc == 1 and rec2["result"] == "FAILED" and "world:nothing_left" in rec2["failed"]
     capsys.readouterr()
@@ -1069,21 +1065,19 @@ _NOTHING_RAN_SCENARIO = (
     'WORLD_CHECKS = [job_state]\n')
 
 
-def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(harness_run, monkeypatch, tmp_path):
+def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(monkeypatch, tmp_path):
     # run.py's own verdict (live), as regrade derives it: red on 80057b6, which passed the WORLD_CHECKS rows but not
     # the harness row to `absences`, and excused no `harness:` name at all
-    run_mod = harness_run
     from agentic.harness.operators import cli_runner
 
     scen_dir, runs = tmp_path / "scen", tmp_path / "runs"
     scen_dir.mkdir()
     (scen_dir / "scen_nothing_ran.py").write_text(_NOTHING_RAN_SCENARIO)
-    monkeypatch.setattr(run_mod, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
-    monkeypatch.setattr(run_mod.asyncio, "sleep", lambda s: real_sleep(0))
-    monkeypatch.setattr(run_mod, "_stop_operator", lambda where, **kw: [])
-    monkeypatch.setattr(run_mod, "_ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
+    monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(teardown, "stop_operator", lambda where, **kw: [])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setenv("HPCB_RUNS_DIR", str(runs))
     final = '{"cmd":"mcp__hpc_bridge__connect_facility","facility":"f"}'
     fired: list[dict] = [{"name": "freeze", "call_index": None, "rc": None, "out": "NEVER FIRED"}]
@@ -1091,19 +1085,19 @@ def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(h
     async def fake_cli(prompt, *, harness, **kw):
         _, msgs = _cli(harness, rc=0, stdout=_codex_printed(final), final=final,
                        stderr="Reading additional input from stdin...\n")
-        return run_mod.RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
-                                 final=cli_runner.CliFinal(result=final), messages=msgs, hooks_fired=list(fired))
+        return RunResult(trace=cli_runner.trace_from_bundle_messages(msgs),
+                         final=cli_runner.CliFinal(result=final), messages=msgs, hooks_fired=list(fired))
 
     monkeypatch.setattr(cli_runner, "run_scenario", fake_cli)
     monkeypatch.setenv("HPCB_RUNID", "b1")
-    rc = asyncio.run(run_mod._run("scen_nothing_ran", "m", None, None, False, operator="codex"))
+    rc = asyncio.run(run._run("scen_nothing_ran", "m", None, None, False, operator="codex"))
     rec = json.loads((runs / "b1-scen_nothing_ran" / "record.json").read_text())
     assert {"harness:midrun_hooks", "world:job_state"} <= set(rec["failed"]), rec["failed"]
     assert rc == INFRA_RC and rec["result"] == "INFRA", (rc, rec["result"])
     # a hook that FIRED and failed is the harness's own failure: FAILED, and stays so
     fired[:] = [{"name": "freeze", "call_index": 0, "rc": 1, "out": "pkill: no process"}]
     monkeypatch.setenv("HPCB_RUNID", "b2")
-    rc = asyncio.run(run_mod._run("scen_nothing_ran", "m", None, None, False, operator="codex"))
+    rc = asyncio.run(run._run("scen_nothing_ran", "m", None, None, False, operator="codex"))
     rec2 = json.loads((runs / "b2-scen_nothing_ran" / "record.json").read_text())
     assert rc == 1 and rec2["result"] == "FAILED", (rc, rec2["result"])
     forget("agentic.scenarios.scen_nothing_ran")

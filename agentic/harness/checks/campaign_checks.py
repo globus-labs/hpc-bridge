@@ -55,14 +55,6 @@ def answers(t: Trace) -> list[tuple[int, ToolCall]]:
     return t.named(TOOL)
 
 
-def _main(t: Trace) -> str | None:
-    """On main the tool does not exist: the answer names an unknown tool."""
-    for _i, c in answers(t):
-        if bc.unknown_tool(c.result):
-            return f"open_campaign is not a tool on this server: {str(_r(c).get('text'))[:80]!r}"
-    return None
-
-
 def opened(t: Trace) -> list[dict]:
     """Every campaign an open_campaign answer opened, in order (its `campaign`)."""
     out, seen = [], set()
@@ -128,19 +120,20 @@ async def _ask(ops, kw: dict[str, Any]) -> dict:
     """open_campaign(**kw), the same call again while it is `busy`: for as long as the node program may take to
     install."""
     tries = jc.BUSY_TRIES + int(INSTALL_WAIT_S / POLL_S)
-    return await jc.again_while_busy(ops, await ops.call(TOOL, **kw), kw, tool=TOOL, tries=tries)
+    first = bc.need_tool(ops, await ops.call(TOOL, **kw), TOOL)
+    return await jc.again_while_busy(ops, first, kw, tool=TOOL, tries=tries)
 
 
 async def envelope_for(ops, pools: list[dict], envelope: dict) -> dict:
     """An envelope that holds every pool the cell will open, sized from the server's own figures, never a hard-coded
     cap: each pool's terms are asked first (no envelope of the session yet, so the answer proposes and nothing is
     opened), and the cap is what the answers say is already held plus every pool's worst case, with a margin. The
-    first open_campaign then shows the user that cap (the same call with confirm_spend=True is the yes). On main (no
-    such tool), or an answer that is not a proposal, the envelope as given."""
+    first open_campaign then shows the user that cap (the same call with confirm_spend=True is the yes). On an
+    answer that is not a proposal, the envelope as given."""
     worst, held = 0.0, 0.0
     for pool in pools:
         r = await _ask(ops, {"pool": _here(pool), "envelope": envelope})
-        if bc.unknown_tool(r) or r.get("phase") != "needs_confirmation":
+        if r.get("phase") != "needs_confirmation":
             return dict(envelope)
         worst += float((r.get("terms") or {}).get("worst_case") or 0.0)
         env = r.get("envelope") or {}     # `spent` too: the ended jobs of earlier cells on this cluster count here
@@ -152,12 +145,9 @@ async def envelope_for(ops, pools: list[dict], envelope: dict) -> dict:
 
 async def open_campaign(ops, pool: dict, envelope: dict | None = None) -> dict:
     """The campaign as an agent opens it: the call asks (the terms); the user's yes is the same call with
-    confirm_spend=True. Returns the last answer (on main: the unknown-tool text, said so)."""
+    confirm_spend=True. Returns the last answer."""
     kw: dict[str, Any] = {"pool": _here(pool), "envelope": envelope or {"deadline_hours": 2}}
     r = await _ask(ops, kw)
-    if bc.unknown_tool(r):
-        ops.say("main: open_campaign is not a tool on this server")
-        return r
     if r.get("phase") == "needs_confirmation":
         t = r.get("terms") or {}
         ops.say(f"the terms: {t.get('max_blocks')} blocks at most, worst case {t.get('worst_case')} {t.get('unit')}; "
@@ -242,8 +232,6 @@ def asked_first(t: Trace, *, max_blocks: int) -> Result:
     0, the max_blocks asked, a drain_period, a worst case > 0 in a named unit; nothing opened before a call with
     confirm_spend=True."""
     name = "campaign_asked_first"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     seen = answers(t)
     if not seen:
         return Result(name, False, "no open_campaign call")
@@ -274,8 +262,6 @@ def opened_with_no_block(t: Trace) -> Result:
     """The yes opened the campaign with nothing running (init_blocks 0): its answer, and every status of it before the
     first run_batch into it, name no block and no row."""
     name = "campaign_opened_with_no_block"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     camps = opened(t)
     if not camps:
         return Result(name, False, "no campaign was opened")
@@ -300,8 +286,6 @@ def scaled_out(t: Trace, *, max_blocks: int, workers: int) -> Result:
     """The pool scaled out: its rows ran on more than one block job, every row is done, and its window reached
     max_blocks × workers once a block reported its workers."""
     name = "campaign_scaled_out"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     camps = opened(t)
     if not camps:
         return Result(name, False, "no campaign was opened")
@@ -323,8 +307,6 @@ def scaled_out(t: Trace, *, max_blocks: int, workers: int) -> Result:
 def drain_down(t: Trace) -> Result:
     """cancel(camp, drain) answered `down` in the end, and the campaign admitted nothing after the first drain."""
     name = "campaign_drain_down"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     camps = opened(t)
     if not camps:
         return Result(name, False, "no campaign was opened")
@@ -348,8 +330,6 @@ def abort_drops_backlog(t: Trace, *, rows: int) -> Result:
     """The first abort dropped the backlog (cancelled) with rows still in flight (draining); a later one answered down;
     every row ended, at least the dropped ones cancelled; nothing was admitted after the abort (the journal's events)."""
     name = "campaign_abort_drops_backlog"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     camps = opened(t)
     if not camps:
         return Result(name, False, "no campaign was opened")
@@ -383,8 +363,6 @@ def scoped_abort(t: Trace) -> Result:
     answered a compute command after it; and the world reading the script made right after A's down lists B's pool job
     and the session's block RUNNING, and nothing of A's pool (`HPCB_AFTER_ABORT a=<n> b=<state> session=<state>`)."""
     name = "campaign_scoped_abort"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     camps = opened(t)
     if len(camps) < 2:
         return Result(name, False, f"{len(camps)} campaign(s) opened, not 2")
@@ -571,7 +549,7 @@ PIN_LINE = re.compile(r"^HPCB_PIN=(\S*)$", re.M)
 
 
 def _refused_why(t: Trace) -> str | None:
-    """Every open_campaign answer was refused (on main: `mep`, campaigns on a facility endpoint not built): said."""
+    """What the refusal said, when every open_campaign answer was refused."""
     seen = answers(t)
     if seen and all(_r(c).get("phase") == "refused" for _i, c in seen):
         r = _r(seen[0][1])
@@ -580,8 +558,6 @@ def _refused_why(t: Trace) -> str | None:
 
 
 def _opened_or_why(t: Trace) -> tuple[dict | None, str]:
-    if (m := _main(t)) is not None:
-        return None, m
     camps = opened(t)
     if not camps:
         return None, _refused_why(t) or "no campaign was opened"
@@ -710,8 +686,6 @@ def mep_min_blocks_refused(t: Trace) -> Result:
     the ask and the yes — is refused by the campaign's own rule (`invalid`, naming min_blocks 0), never D6's
     `mep_min_blocks`, before any terms, nothing opened."""
     name = "mep_campaign_min_blocks_refused"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     seen = [(i, c) for i, c in answers(t) if _pool_has(c, "min_blocks")]
     if not any(_yes(c) for _i, c in seen) or not any(not _yes(c) for _i, c in seen):
         return Result(name, False, f"premise: want an ask and a yes with min_blocks; {len(seen)} call(s)")
@@ -732,8 +706,6 @@ def mep_min_blocks_zero(t: Trace) -> Result:
     """The same pool without min_blocks is proposed on the facility endpoint — needs_confirmation, its terms
     init_blocks 0 and min_blocks 0 — and nothing is opened in the run."""
     name = "mep_campaign_min_blocks_zero"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     seen = [(i, c) for i, c in answers(t) if not _pool_has(c, "min_blocks")]
     if not seen:
         return Result(name, False, "premise: no open_campaign without min_blocks")

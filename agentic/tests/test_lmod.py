@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import targets
 
 HERE = Path(__file__).resolve().parent
@@ -104,7 +105,7 @@ def _gated_failures(sc, t, operator="script"):
     builds them: the #39 row judged past a scripted run's staged failures, and gated by its rule
     (`first_bring_up_had_details`) — the failing ones."""
     from agentic.harness.checks.invariants import first_bring_up_had_details, regrade_staged, staged_connects
-    staged = staged_connects(t, sc, operator)
+    staged = staged_connects(t, ScenarioSpec.from_module(sc), operator)
     rows = regrade_staged(check_all(t), t, staged) + [fn(t) for fn in sc.EXTRA_INVARIANTS]
     results = {r.name: r for r in rows}
     gated = set(sc.EXPECT_OK) | ({"first_details_connect_succeeds"} if first_bring_up_had_details(t, staged) else set())
@@ -139,8 +140,6 @@ def test_the_lmod_script_stages_the_failure_then_brings_the_fresh_proposal_up():
 
 
 def test_the_staged_failure_is_the_scenarios_and_the_script_operators_alone():
-    from types import SimpleNamespace
-
     from agentic.harness.checks.invariants import (
         first_bring_up_had_details,
         first_details_connect_succeeds,
@@ -151,13 +150,13 @@ def test_the_staged_failure_is_the_scenarios_and_the_script_operators_alone():
         return ToolCall.of("mcp__endpoint__connect_facility", {"facility": "f", "details": details}, result)
     d = {"ssh_host": "login", "env_setup": "module load gcc/10.2.0"}
     failed = {"phase": "failed", "notice": NEW_ERR}
-    scen = SimpleNamespace(STAGED_FAILED_CONNECTS=(0,))
+    scen = ScenarioSpec(name="x", staged_failed_connects=(0,))
     t = Trace([conn(failed, d), conn({"phase": "provisioning"}, d)])
     assert staged_connects(t, scen, "script") == frozenset({0})
     # nothing an agent sends earns it: other operators, or a scenario that declares none, pass over nothing
     for op in ("claude", "hermes21", "codex", "pi", None):
         assert staged_connects(t, scen, op) == frozenset()
-    assert staged_connects(t, SimpleNamespace(), "script") == frozenset()
+    assert staged_connects(t, ScenarioSpec(name="x"), "script") == frozenset()
     skip = staged_connects(t, scen, "script")
     assert first_bring_up_had_details(t, skip) and first_details_connect_succeeds(t, skip).ok
     assert "staged failure at call 0 passed over" in first_details_connect_succeeds(t, skip).detail

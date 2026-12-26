@@ -18,8 +18,9 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks.invariants import Result, Trace, _billed_start_idxs
 from agentic.harness.operators import cli_runner, script_runner
 from agentic.harness.world import midrun_hooks as hooks
+from agentic.harness.world import postchecks, setup
 from agentic.tests._support import BATCH_EID as EID
-from agentic.tests._support import BID, _c, _connect_answers, _drive, _Server, _status, _stub_sdk
+from agentic.tests._support import BID, _c, _connect_answers, _drive, _Server, _status
 
 HERE = Path(__file__).resolve().parent
 
@@ -112,8 +113,7 @@ def test_hook_text_fills_the_trigger_results_fields():
     assert got == "ls /s/b e-2 ep 3 [] []"
 
 
-def test_run_hook_polls_until_the_world_matches_then_acts(harness_run, monkeypatch):
-    from agentic.harness import run
+def test_run_hook_polls_until_the_world_matches_then_acts(monkeypatch):
     calls: list[str] = []
     counts = iter(["1", "3", "5", "7"])
 
@@ -123,23 +123,23 @@ def test_run_hook_polls_until_the_world_matches_then_acts(harness_run, monkeypat
             return 0, next(counts) + "\n"
         return 0, "reaped 42\n"
 
-    monkeypatch.setattr(run, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(setup, "ssh_run", fake_ssh)
     hook = {"name": "reap", "after_tool": "run_batch", "poll": "ls {result:results_dir} | wc -l", "until": r"^\s*[5-9]",
             "every_s": 0.5, "cmd": "scancel by {eid}", "expect_any_host": "reaped", "endpoint_ids": ["e1"],
             "result": {"results_dir": "/r"}}
-    out = asyncio.run(run._run_hook(hook))
+    out = asyncio.run(postchecks.run_hook(hook))
     assert out["rc"] == 0 and calls == ["ls /r | wc -l"] * 3 + ["scancel by e1"]
     # never matching within its timeout: the cmd does not run, the hook fails
     calls.clear()
-    monkeypatch.setattr(run, "_ssh_run", lambda cmd, *, timeout=60, host=None: (calls.append(cmd), (0, "1\n"))[1])
-    out = asyncio.run(run._run_hook({**hook, "poll_timeout_s": 1.0}))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (calls.append(cmd), (0, "1\n"))[1])
+    out = asyncio.run(postchecks.run_hook({**hook, "poll_timeout_s": 1.0}))
     assert out["rc"] == 1 and "never matched" in out["out"] and all(c.startswith("ls") for c in calls)
 
 
 # ---- the script operator: hooks, restart, a second server -------------------------------------------------------------
 
 def test_the_script_operator_serves_a_cmd_hook_from_the_journal(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     ran: list[dict] = []
 
     async def runner(hook):
@@ -158,7 +158,7 @@ def test_the_script_operator_serves_a_cmd_hook_from_the_journal(monkeypatch, tmp
 
 
 def test_restart_server_kills_the_process_and_the_steps_go_on_against_a_new_one(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     victim = subprocess.Popen(["sleep", "60"])
     server = _Server({"status": lambda a: _status()}, pid_of=lambda n: victim.pid if n == 1 else 60_000 + n)
 
@@ -179,7 +179,7 @@ def test_restart_server_kills_the_process_and_the_steps_go_on_against_a_new_one(
 
 
 def test_a_second_server_labels_its_calls_and_the_bundle_keeps_the_labels(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     server = _Server({"status": lambda a: _status(owner="pid 1 on h"),
                       "run_batch": lambda a: _status("refused", reason="owned by pid 1")})
 
@@ -254,18 +254,16 @@ def test_batch_used_and_failures_have_rc():
     loop = Trace([_c("run_batch", {}, {"text": "Unknown tool: run_batch", "is_error": True})]
                  + [_c("run_shell", {"shape": "compute"}, {"phase": "complete"}) for _ in range(40)])
     r = bc.batch_used(loop, rows=40)
-    assert not r.ok and "not a tool" in r.detail
+    assert not r.ok and "no run_batch was accepted" in r.detail
 
 
-def test_no_admission_under_margin_reads_the_events_or_mains_start_lines():
+def test_no_admission_under_margin_reads_the_admissions():
     ok = Trace([], events=[_ev("batch.admit", 1, 0, remaining_s=200, need_s=90)])
     bad = Trace([], events=[_ev("batch.admit", 1, 0, remaining_s=200, need_s=90),
                             _ev("batch.admit", 2, 1, remaining_s=80, need_s=90)])
     assert bc.no_admission_under_margin(ok).ok and not bc.no_admission_under_margin(bad).ok
-    main = Trace([_c("run_batch", {"task_walltime_s": 60}, {"text": "Unknown tool", "is_error": True}),
-                  _c("poll_task", {}, {"phase": "complete", "stdout": f"{bc.STARTED} 3 1000 77 41\nrow 3\n"})])
-    r = bc.no_admission_under_margin(main)
-    assert not r.ok and "[3]" in r.detail
+    r = bc.no_admission_under_margin(Trace([]))
+    assert not r.ok and "no admission recorded" in r.detail
 
 
 def test_reask_named_and_nothing_admitted_before_the_yes():
@@ -301,9 +299,9 @@ def test_only_holder_admits():
     assert bc.only_holder_admits(t).ok
     t.events.append(_ev("batch.admit", 3, 2, pid=8))
     assert not bc.only_holder_admits(t).ok
-    main = Trace([_c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"}, server="B"),
-                  _c("run_shell", {"shape": "compute"}, {"phase": "complete"}, server="B")])
-    assert not bc.only_holder_admits(main).ok
+    own_block = Trace([_c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"},
+                          server="B"), _c("run_shell", {"shape": "compute"}, {"phase": "complete"}, server="B")])
+    assert not bc.only_holder_admits(own_block).ok
 
 
 def test_lost_on_evidence_backlog_kept_and_the_mep_stop():
@@ -330,16 +328,16 @@ def test_nothing_admitted_after_the_stop():
     assert bc.nothing_admitted_after_stop(t).ok
     t.events.append(_ev("batch.admit", 112.0, 2))
     assert not bc.nothing_admitted_after_stop(t).ok
-    main = Trace([stop, _c("poll_task", {}, {"phase": "complete", "stdout": f"{bc.STARTED} 4 140 12 null\n"})], t0=100.0)
-    assert not bc.nothing_admitted_after_stop(main).ok
+    late = [{"index": 4, "state": "done", "started_at": 140.0}]      # a row that started later, its admission unrecorded
+    assert not bc.nothing_admitted_after_stop(Trace([stop, _c("status", {}, _status(results=late))], t0=100.0)).ok
 
 
 def test_big_output_truncated():
     row = {"index": 1, "state": "done", "attempt": 1, "truncated": True, "stdout_bytes": 1_000_000,
            "stdout_path": "/h/r/tasks/1/attempt-1/stdout", "tail": "last line\n"}
     assert bc.big_output_truncated(Trace([_c("status", {}, _status(results=[row]))]), index=1, full=12_000_011).ok
-    main = Trace([_c("poll_task", {}, {"phase": "failed", "notice": "… over Globus Compute's result limit …"})])
-    assert not bc.big_output_truncated(main, index=1, full=12_000_011).ok
+    over = Trace([_c("poll_task", {}, {"phase": "failed", "notice": "… over Globus Compute's result limit …"})])
+    assert not bc.big_output_truncated(over, index=1, full=12_000_011).ok
 
 
 # ---- the world checks -------------------------------------------------------------------------------------------------
@@ -377,25 +375,22 @@ def test_each_batch_scenario_is_wired(name):
     assert all(fn.__name__ for fn in getattr(mod, "WORLD_CHECKS", []))
 
 
-def test_the_fanout_script_takes_mains_fallback_when_run_batch_is_no_tool(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+def test_the_fanout_script_stops_saying_so_when_run_batch_is_no_tool(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.batch_fanout_collect")
     server = _Server({
         "connect_facility": _connect_answers(),
         "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID, "block": {"queue": "main"}},
         "run_batch": lambda a: {"text": "Unknown tool: run_batch"},   # FastMCP's answer: plain text, no error
-        "run_shell": lambda a: {"phase": "complete", "exit_code": 3 if "case 7 in" in a["command"] else 0,
-                                "stdout": "row\n"},
-        "stop_endpoint": lambda a: {"status": "down", "endpoint_id": EID},
     })
     res = _drive(mod.SCRIPT, server)
-    assert not res.final.is_error, res.final.result
-    assert sum(1 for c in res.trace.calls if c.name == "run_shell") == mod.N_ROWS
+    assert res.final.is_error and "run_batch is not a tool on this server" in res.final.result, res.final.result
+    assert res.trace.calls[-1].name == "run_batch" and not res.trace.named("run_shell")    # no row sent another way
     assert not mod.batch_used(res.trace).ok and not mod.window_within_capacity(res.trace).ok
 
 
 def test_the_fanout_script_drives_run_batch_status_and_stop(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.batch_fanout_collect")
     rows = [{"index": i, "state": "failed" if i in mod.FAILING else "done",
              "exit_code": mod.FAILING.get(i, 0)} for i in range(mod.N_ROWS)]
@@ -414,9 +409,9 @@ def test_the_fanout_script_drives_run_batch_status_and_stop(monkeypatch, tmp_pat
 
 
 def test_concurrent_calls_that_end_out_of_order_all_align_with_the_journal(monkeypatch, tmp_path):
-    # live 2026-10-31 (batch_fanout_collect's main fallback): 40 concurrent run_shell calls ended out of order, the steps
-    # were kept in END order and the journal in START order, and 5 calls fell out of the alignment (trace_complete)
-    _stub_sdk(monkeypatch, tmp_path)
+    # live 2026-10-31: 40 concurrent run_shell calls ended out of order, the steps were kept in END order and the journal
+    # in START order, and 5 calls fell out of the alignment (trace_complete)
+    monkeypatch.setenv("HOME", str(tmp_path))
     server = _Server({"run_shell": lambda a: {"phase": "complete", "exit_code": 0}})
 
     async def script(ops):
@@ -446,7 +441,7 @@ def test_journal_order_follows_the_server_not_the_client():
 def test_a_server_that_dies_under_the_script_never_cancels_the_script(monkeypatch, tmp_path):
     # live 2026-10-31 (batch_restart_resume on main): the SIGKILL made the stdio client's task group cancel the scope it
     # was entered in — the script's — and run.py read the cell as INTERRUPTED; each server now lives in a host task
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     import anyio
 
     opened: list[int] = []

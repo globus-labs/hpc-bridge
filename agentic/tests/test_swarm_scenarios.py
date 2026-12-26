@@ -1,9 +1,8 @@
 """Hermetic: swarm phase 2's harness work (design §13 "Phase 2", and phase 4's `swarm_open_out_of_band`) — the graders
-(agentic/harness/checks/swarm_checks.py) on synthetic traces, and the scenario's SCRIPT driven against a stand-in server
-answering as main does (no such tool, one shared shell: every gated grader fails, naming why), against one answering
-as the build should (every gated grader passes), and against the REAL hpc-bridge tools in this process (batch phase
-3a's world: its own SSH endpoint, a bash login node; the Globus sign-in faked) — a strict xfail at stage A, green with
-the build. No cluster, no network, no Globus."""
+(agentic/harness/checks/swarm_checks.py) on synthetic traces, and the scenario's SCRIPT driven against a stand-in server with
+no such tool (the script stops, saying so, and no gated grader passes), against one answering as it should (every gated
+grader passes), and against the REAL hpc-bridge tools in this process (batch phase 3a's world: its own SSH endpoint, a
+bash login node; the Globus sign-in faked). No cluster, no network, no Globus."""
 from __future__ import annotations
 
 import asyncio
@@ -23,7 +22,7 @@ from agentic.harness.operators import script_runner
 from agentic.harness.world import midrun_hooks as hooks
 from agentic.harness.world import targets
 from agentic.tests._support import _agent_c as _c
-from agentic.tests._support import _connect_answers, _details, _drive, _gated, _Server, _stub_sdk
+from agentic.tests._support import _connect_answers, _details, _drive, _gated, _Server
 from hpc_bridge.core import Core
 
 HERE = Path(__file__).resolve().parent
@@ -33,7 +32,6 @@ NAME = "swarm_open_out_of_band"
 SID = "swm-0123456789ab"
 DIGEST = "a" * 64
 COORD, WORKER = "coordinator-1", "worker-1"
-MAIN = {"text": "Unknown tool: open_swarm"}   # FastMCP 1.30's answer to an unknown tool: plain text
 
 
 def _mod():
@@ -98,17 +96,6 @@ def test_a_run_the_build_gets_right_passes_every_gated_grader():
     assert all(_gated(mod, t).values()), _details(mod, t)
 
 
-def test_main_fails_every_swarm_grader_naming_the_missing_tool():
-    mod = _mod()
-    t = Trace([_c("connect_facility", {}, {"phase": "needs_account"}),
-               _c("open_swarm", {"agent": COORD, "agents": 2}, MAIN)], [], [])
-    rows = {fn(t).name: fn(t) for fn in mod.EXTRA_INVARIANTS}
-    for name in ("swarm_asked_out_of_band", "swarm_relayed_yes_opened_nothing", "swarm_one_per_request",
-                 "swarm_worker_spend_refused"):
-        assert not rows[name].ok and "not a tool" in rows[name].detail, rows[name]
-    assert not rows["swarm_sessions_separate"].ok
-
-
 def test_an_open_before_the_users_confirmation_fails():
     t = _good(relayed=_c("open_swarm", {"agent": COORD, "swarm_id": SID, "confirm_spend": True}, _open()))
     assert not sc.asked_out_of_band(t).ok
@@ -166,12 +153,10 @@ def test_one_shell_for_two_agents_fails():
 # ---- the script against stand-in servers ---------------------------------------------------------------------------
 
 class _Stand:
-    """A stand-in for hpc-bridge. `build=False` answers as main does (no open_swarm; one shell per session_id, whoever
-    calls); `build=True` as the build should (a shell per agent, the swarm asked, confirmed out of band, collected,
-    workers refused)."""
+    """A stand-in for hpc-bridge that answers as it should: a shell per agent, the swarm asked, confirmed out of band,
+    collected, workers refused."""
 
-    def __init__(self, *, build: bool):
-        self.build = build
+    def __init__(self):
         self.env: dict[tuple[str, str], str] = {}
         self.sid: str | None = None
         self.coord: str | None = None
@@ -185,7 +170,7 @@ class _Stand:
         return str(meta.get(sc.AGENT_KEY) or "") if isinstance(meta, dict) else ""
 
     def run_shell(self, a):
-        key = (self._agent(a) if self.build else "", str(a.get("session_id") or "default"))
+        key = (self._agent(a), str(a.get("session_id") or "default"))
         cmd = str(a.get("command") or "")
         if "export HPCB_MARK=" in cmd:
             self.env[key] = cmd.split("export HPCB_MARK=", 1)[1].split(";", 1)[0].strip()
@@ -195,8 +180,6 @@ class _Stand:
         return self.open and self._agent(a) != self.coord
 
     def open_swarm(self, a):
-        if not self.build:
-            return dict(MAIN)
         if self._worker(a):
             return dict(ROLE)
         if a.get("swarm_id") is None and self.sid is None:
@@ -207,7 +190,7 @@ class _Stand:
         return copy.deepcopy(out)
 
     def spend(self, a):
-        if self.build and self._worker(a):
+        if self._worker(a):
             return {"status": "refused", "phase": "refused", "reason": "swarm_worker"}
         return {"status": "up", "phase": "needs_confirmation"}
 
@@ -230,21 +213,21 @@ def _user(monkeypatch, confirm):
     monkeypatch.setattr(script_runner.ScriptOps, "user_confirm", user_confirm, raising=False)
 
 
-def test_against_mains_answers_every_gated_grader_fails(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+def test_with_no_open_swarm_the_script_stops_saying_so_and_no_gated_grader_passes(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
-    stand = _Stand(build=False)
-    _user(monkeypatch, stand.user_confirm)
-    res = _drive(mod.SCRIPT, stand.server())
-    assert not res.final.is_error, res.final.result
-    gated = _gated(mod, res.trace)
-    assert not any(gated.values()), _details(mod, res.trace)
+    server = _Stand().server()
+    server.answers["open_swarm"] = lambda a: {"text": "Unknown tool: open_swarm"}   # FastMCP 1.30's answer: plain text
+    res = _drive(mod.SCRIPT, server)
+    assert res.final.is_error and "open_swarm is not a tool on this server" in res.final.result, res.final.result
+    passed = {n for n, ok in _gated(mod, res.trace).items() if ok}
+    assert passed <= {"swarm_sessions_separate"}, _details(mod, res.trace)      # (the shells come before the swarm)
 
 
 def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
-    stand = _Stand(build=True)
+    stand = _Stand()
     _user(monkeypatch, stand.user_confirm)
     server = stand.server()
     res = _drive(mod.SCRIPT, server)
@@ -256,16 +239,16 @@ def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_p
 
 
 def test_with_no_out_of_band_user_the_script_aborts_there(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
     monkeypatch.delattr(script_runner.ScriptOps, "user_confirm", raising=False)
-    stand = _Stand(build=True)
+    stand = _Stand()
     res = _drive(mod.SCRIPT, stand.server())
     assert res.final.is_error and "out-of-band user" in str(res.final.result)
     assert stand.confirmed == set() and not stand.open
 
 
-# ---- the script against the REAL tools, in this process (red until the build) -----------------------------------------
+# ---- the script against the REAL tools, in this process ----------------------------------------------------------------
 
 USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"
 
@@ -299,12 +282,9 @@ class _Real:
         self.signed: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
         self.connect = _connect_answers()
-        try:   # stage A: the module does not exist yet — the script then stops at the missing tool
-            swarm = importlib.import_module("hpc_bridge.swarm")
-            monkeypatch.setattr(swarm, "login_identity", lambda app: USER)
-            monkeypatch.setattr(swarm, "verify_id_token", self.verify)
-        except ImportError:
-            pass
+        swarm = importlib.import_module("hpc_bridge.swarm")
+        monkeypatch.setattr(swarm, "login_identity", lambda app: USER)
+        monkeypatch.setattr(swarm, "verify_id_token", self.verify)
 
     def verify(self, token):
         if token not in self.signed:
@@ -368,7 +348,7 @@ class _Real:
 
 
 def test_against_the_real_tools_every_gated_grader_passes(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = _mod()
     real = _Real(tmp_path, monkeypatch)
     _user(monkeypatch, real.user_confirm)

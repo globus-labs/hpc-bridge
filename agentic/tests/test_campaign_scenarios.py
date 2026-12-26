@@ -1,8 +1,8 @@
 """Hermetic: batch phase 3a's harness work (design §10 "Phase 3": `campaign_pool_scale_out`,
 `campaign_abort_with_backlog`, `campaign_scoped_abort`, `campaign_no_block_before_admission`) — the graders
 (agentic/harness/checks/campaign_checks.py) on synthetic traces, and each scenario's SCRIPT driven against a stand-in server
-answering as main does (no such tool: every gated grader fails, naming it) and as the build should (every gated grader
-passes). The world checks, over a ledger and a scheduler's listing: test_counterpart_blocks.py. No server, no
+with no such tool (the script stops, saying so, and no gated grader passes) and one that answers as it should (every
+gated grader passes). The world checks, over a ledger and a scheduler's listing: test_counterpart_blocks.py. No server, no
 cluster."""
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from agentic.tests._support import (
     _open_calls,
     _rows,
     _Server,
-    _stub_sdk,
     _terms,
 )
 
@@ -41,7 +40,6 @@ HERE = Path(__file__).resolve().parent
 
 SCENARIOS = ["campaign_pool_scale_out", "campaign_abort_with_backlog", "campaign_scoped_abort",
              "campaign_no_block_before_admission"]
-MAIN = {"text": "Unknown tool: open_campaign"}   # FastMCP 1.30's answer to an unknown tool: plain text
 
 
 # ---- the graders, on synthetic traces -----------------------------------------------------------------------------
@@ -155,31 +153,24 @@ def test_scoped_abort_fails_what_it_guards():
         assert not cc.scoped_abort(t).ok
 
 
-# ---- the scripts: red on main for the right reason, green against the build's answers ---------------------------------
-
-def _main_server():
-    return _Server({
-        "connect_facility": _connect_answers(),
-        "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID},
-        "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "HPCB_JOB=41\n"},
-        "open_campaign": lambda a: MAIN,
-        "run_batch": lambda a: {"text": "run_batch() got an unexpected keyword argument 'campaign_id'"},
-        "stop_endpoint": lambda a: {"status": "down", "endpoint_id": EID},
-        "status": lambda a: {"kind": "list", "phase": "listed", "entries": []},
-    })
+# ---- the scripts, against a stand-in server --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", SCENARIOS)
-def test_on_main_every_gated_grader_fails_naming_the_missing_tool(name, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+def test_with_no_open_campaign_the_script_stops_saying_so_and_no_gated_grader_passes(name, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     _fast(monkeypatch, mod)
-    res = _drive(mod.SCRIPT, _main_server())
-    assert not res.final.is_error, res.final.result
+    res = _drive(mod.SCRIPT, _Server({
+        "connect_facility": _connect_answers(),
+        "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID},
+        "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "HPCB_JOB=41\n"},
+        "open_campaign": lambda a: {"text": "Unknown tool: open_campaign"},   # FastMCP 1.30's answer: plain text
+    }))
+    assert res.final.is_error and "open_campaign is not a tool on this server" in res.final.result, res.final.result
     rows = {r.name: r for r in (fn(res.trace) for fn in mod.EXTRA_INVARIANTS)}
     gated = [n for n in mod.EXPECT_OK if n in rows]
     assert gated and all(not rows[n].ok for n in gated), {n: rows[n].detail for n in gated}
-    assert all("not a tool" in rows[n].detail for n in gated), {n: rows[n].detail for n in gated}
 
 
 def _world(cmd, timeout=60, host=None):
@@ -195,7 +186,7 @@ def listed(monkeypatch):
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_against_the_builds_answers_every_gated_grader_passes(name, listed, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     _fast(monkeypatch, mod)
     server = _Build().server()
@@ -233,7 +224,7 @@ class _Held(_Build):
 def test_the_scoped_cell_sizes_one_envelope_for_both_pools_from_the_quotes(listed, monkeypatch, tmp_path):
     """Live 2026-12-01: the cell's envelope was A's proposal (what is held + A's worst case), so B no longer fit once the
     worst case counted more. The script asks both pools' terms first and opens the envelope at their sum."""
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.campaign_scoped_abort")
     _fast(monkeypatch, mod)
     build = _Held()
@@ -252,7 +243,7 @@ def test_the_scoped_cell_stops_before_it_gives_up_on_b(monkeypatch, tmp_path):
         def open_campaign(self, a):
             return super().open_campaign({**a, "envelope": {**(a.get("envelope") or {}), "cap": None}})
 
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.campaign_scoped_abort")
     _fast(monkeypatch, mod)
     server = _CapIgnored().server()
@@ -270,7 +261,7 @@ def test_open_campaign_calls_again_after_a_busy_answer_as_an_agent_would(monkeyp
     # again after a pause, a bounded number of times, never a new question
     from agentic.harness.checks import jobs_checks as jc
 
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.01)
     busy = {"phase": "busy", "reason": "login_channel_busy", "notice": "call open_campaign again shortly"}
     yes = iter([busy, busy, {"phase": "open", "campaign": _camp(), "terms": _terms()}])

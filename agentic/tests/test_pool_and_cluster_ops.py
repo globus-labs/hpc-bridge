@@ -6,6 +6,8 @@ import shlex
 
 import pytest
 
+from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import setup
 from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
     capture_logs_cmd,
@@ -224,29 +226,29 @@ def test_token_store_cleanup_removes_only_the_pool_users_seeded_store():
     assert "uep." not in cmd and "rm -rf" not in cmd   # the store only — never a directory sweep
 
 
-def test_every_cell_starts_without_a_token_store(monkeypatch, harness_run):
+def test_every_cell_starts_without_a_token_store(monkeypatch):
     # a cell that died before its teardown leaves the pool user's store; the plugin cannot prove it its own and (since
     # 0.1.18) refuses to replace it — so the harness clears it BEFORE the agent too, not only after (live 2026-10-06)
     from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
     seen = []
-    monkeypatch.setattr(harness_run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, "token store removed"))[1])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, "token store removed"))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-03")
-    harness_run._preclean_token_store(object())
+    setup.preclean_token_store(ScenarioSpec(name="x"))
     assert seen == [token_store_cleanup_cmd()]
 
 
-def test_the_preclean_spares_an_untrusted_host_key_and_a_real_user(monkeypatch, harness_run):
+def test_the_preclean_spares_an_untrusted_host_key_and_a_real_user(monkeypatch):
     # unknown_host_key needs the jail's known_hosts EMPTY in phase 1 (the harness ssh's accept-new would fill it), and
     # a recipe run as a real user (aurora_pbs_bringup) must never lose that user's own Globus login
     seen = []
-    monkeypatch.setattr(harness_run, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, ""))[1])
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, ""))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-00")
-    harness_run._preclean_token_store(type("S", (), {"TRUST_HOST_KEY": False})())
+    setup.preclean_token_store(ScenarioSpec(name="x", trust_host_key=False))
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "jdoe")
-    harness_run._preclean_token_store(object())
+    setup.preclean_token_store(ScenarioSpec(name="x"))
     assert seen == []
-    assert harness_run._is_pool_user("hpcbridge-test") and harness_run._is_pool_user("hpcbridge-test-12")
-    assert not harness_run._is_pool_user("hpcbridge-tester") and not harness_run._is_pool_user("jdoe")
+    assert setup.is_pool_user("hpcbridge-test") and setup.is_pool_user("hpcbridge-test-12")
+    assert not setup.is_pool_user("hpcbridge-tester") and not setup.is_pool_user("jdoe")
 
 
 # ---- after the harness' own teardown: no manager of this run's endpoint may be left (2026-10-11: 14 were) ----------
@@ -496,7 +498,7 @@ def test_a_failing_ps_is_unverifiable_never_clean_and_the_stop_still_runs(tmp_pa
     assert " rc=0 fake gce: stop done" in out              # unknown ⇒ the stop runs, as before the guard existed
 
 
-def test_pool_claims_are_host_wide_and_honour_the_old_per_checkout_dir(tmp_path, monkeypatch):
+def test_pool_claims_are_host_wide(tmp_path, monkeypatch):
     import importlib
 
     from agentic.harness.world import pool
@@ -509,18 +511,6 @@ def test_pool_claims_are_host_wide_and_honour_the_old_per_checkout_dir(tmp_path,
     finally:
         monkeypatch.undo()
         importlib.reload(pool)
-    # an older suite in this checkout claims in the OLD directory: a new claimant must see it, and hold it too
-    new_dir, old_dir = tmp_path / "new", tmp_path / "old"
-    old_dir.mkdir()
-    older = pool.PoolClaims(old_dir)                          # older code: the per-checkout dir is its only dir
-    assert older.try_claim("hpcbridge-test-00")
-    newer = pool.PoolClaims(new_dir, legacy_dir=old_dir)
-    assert newer.claim_any(POOL) == "hpcbridge-test-01"       # -00 is held in the old dir
-    assert "hpcbridge-test-00" in newer.busy(POOL)
-    assert older.try_claim("hpcbridge-test-01") is False      # newer took the old lock as well
-    newer.release_all()
-    assert older.try_claim("hpcbridge-test-01") is True
-    assert pool.PoolClaims(tmp_path / "x").legacy is None     # an explicit dir is a deliberate choice: no legacy
 
 
 # ---- the endpoint's venv: found like the plugin's teardown finds it ---------------------------------------------------

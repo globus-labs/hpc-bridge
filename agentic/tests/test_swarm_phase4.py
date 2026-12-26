@@ -29,8 +29,9 @@ import pytest
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner, script_runner
+from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import setup, targets
 from agentic.harness.world import signin_standin as ss
-from agentic.harness.world import targets
 from agentic.tests._support import (
     COORD,
     HARNESS,
@@ -47,7 +48,6 @@ from agentic.tests._support import (
     _no_sleep,
     _Real,
     _Server,
-    _stub_sdk,
     _Swarmish,
     _sweep,
     _user,
@@ -177,7 +177,7 @@ def _stand_in_user(monkeypatch):
 def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(monkeypatch, tmp_path, capsys):
     from hpc_bridge import swarm
 
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     real = _Real(tmp_path, monkeypatch)
     monkeypatch.setenv(ss.KEY_ENV, "c" * 64)
     monkeypatch.setenv("HPC_BRIDGE_EXCHANGE_URL", EXCHANGE_URL)
@@ -210,16 +210,16 @@ def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(
     assert ss.confirm_main([]) == 2
 
 
-def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm(harness_run):
-    stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
-    assert harness_run._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
-                                                       "HPC_BRIDGE_STEWARDS": "0"}
-    cmds = harness_run._signin_cmds(stand)
+def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm():
+    stand = ScenarioSpec(name="x", tags=["fake", "swarm", "scripted"], sign_in="stand-in")
+    assert setup.scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
+                                                "HPC_BRIDGE_STEWARDS": "0"}
+    cmds = setup.signin_cmds(stand)
     assert cmds["secret_env"] == ss.signin_env()                       # the key: only the server and the confirm
     assert cmds["server_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "serve"]
     assert cmds["confirm_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "confirm"]
     assert "--offline" not in cmds["server_cmd"] and "integration" in cmds["server_cmd"]
-    assert harness_run._signin_cmds(SimpleNamespace()) == {}
+    assert setup.signin_cmds(ScenarioSpec(name="x")) == {}
 
 
 # ---- what the script operator gained ----------------------------------------------------------------------------------
@@ -517,7 +517,7 @@ def test_reach_off_passes_on_a_good_run_and_fails_each_way():
 # ---- the new cells driven ---------------------------------------------------------------------------------------------
 
 def _world(w, log: list[str] | None = None):
-    """run.py's world channel on tests/swarm_world.py's facility: the command under bash with the fake PBS first on
+    """setup.py's world channel on tests/swarm_world.py's facility: the command under bash with the fake PBS first on
     PATH and the facility's HOME (the user's own terminal)."""
     def run(cmd, *, timeout=60, host=None):
         if log is not None:
@@ -528,7 +528,7 @@ def _world(w, log: list[str] | None = None):
 
 
 def _ready(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _no_sleep)
 
 
@@ -618,7 +618,7 @@ class _Restartable(_Swarmish):
     server that kept the "started" messages only in the killed process — after the restart its nodes read lost."""
 
     def __init__(self, *, lose: bool = False):
-        super().__init__(build=True)
+        super().__init__()
         self.lose = lose
         self.looks = 0
         self.hidden = False
@@ -707,7 +707,7 @@ def test_reach_off_against_a_stand_in_lists_no_reach_tool_on_the_default_server_
         monkeypatch, tmp_path):
     _ready(monkeypatch, tmp_path)
     mod = _mod("swarm_reach_off")
-    stand = _Swarmish(build=True)
+    stand = _Swarmish()
     _user(monkeypatch, stand.user_confirm)
     server = _ReachAware(stand.server().answers)
     res = _drive(mod.SCRIPT, server, extra_env={"HPC_BRIDGE_REACH": "1"})
@@ -720,7 +720,7 @@ def test_reach_off_against_a_stand_in_lists_no_reach_tool_on_the_default_server_
         def factory(self, cmd, env, cwd):
             return super().factory(cmd, {**env, "HPC_BRIDGE_REACH": "1"}, cwd)
 
-    again = _Swarmish(build=True)
+    again = _Swarmish()
     _user(monkeypatch, again.user_confirm)
     res = _drive(mod.SCRIPT, _Flat(again.server().answers), extra_env={"HPC_BRIDGE_REACH": "1"})
     assert not res.final.is_error and "registers" in _details(mod, res.trace)["swarm_reach_off"]
@@ -729,16 +729,16 @@ def test_reach_off_against_a_stand_in_lists_no_reach_tool_on_the_default_server_
 # ---- review round 1 (2026-12-06): each was a wrong run that passed, or a right one that failed, on 9d2bc34 ------------
 
 def test_the_sign_in_key_reaches_the_server_and_the_confirm_but_never_the_record_or_its_logs(
-        harness_run, monkeypatch, tmp_path):
+        monkeypatch, tmp_path):
     # the blocker: run.py recorded the key in config["extra_env"], and provenance wrote that config to record.json
     from agentic.harness import provenance
 
     _ready(monkeypatch, tmp_path)
-    stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
+    stand = ScenarioSpec(name="x", tags=["fake", "swarm", "scripted"], sign_in="stand-in")
     key = ss.signin_env()[ss.KEY_ENV]
-    cmds = harness_run._signin_cmds(stand)
+    cmds = setup.signin_cmds(stand)
     assert cmds["secret_env"] == {ss.KEY_ENV: key}
-    recorded = harness_run._scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
+    recorded = setup.scenario_server_env(stand) or {}          # what run.py writes as config["extra_env"]
     assert key not in json.dumps(recorded) and recorded.get("HPC_BRIDGE_REACH") == "1"
     got: list[str | None] = []
     base = _Server({"status": lambda a: {"kind": "list"}})
@@ -845,7 +845,7 @@ class _SlowJob(_Swarmish):
     the login node (swarm_sched: "still being set up … call open_swarm again"): open, no job yet."""
 
     def __init__(self, slow: int):
-        super().__init__(build=True)
+        super().__init__()
         self.slow = slow
         self.collects = 0
 

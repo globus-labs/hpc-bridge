@@ -5,46 +5,29 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 import threading
 import time
-import types
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from agentic.harness.checks import byo_script
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all, no_password_handling, staged_connects
 from agentic.harness.operators import script_runner
-from agentic.harness.world import node_actions, targets
+from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import node_actions, setup, targets
 from agentic.scenarios import cached_password_otp as cpo
 from agentic.scenarios import home_outside_home as hoh
 from agentic.scenarios import kept_entry_after_failure as kea
 from agentic.scenarios import noisy_failure_tail as nft
 from agentic.scenarios import partition_proposal_policy as ppp
 from agentic.scenarios import stale_login_pin as slp
-from agentic.tests._support import forget
 
 HERE = Path(__file__).resolve().parent
 
 FC = HERE.parent / "fakecluster"
 NERSC = (cpo, hoh, nft, ppp)
 SITE = (slp, kea)
-
-
-def _run_module(monkeypatch):
-    """run.py, importable without the Claude Agent SDK (only the jail has it): a stub, as test_server_stderr does."""
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run
-    return run
 
 
 # ---- the profile ------------------------------------------------------------------------------------------------------
@@ -152,10 +135,10 @@ def test_a_script_reaches_the_world_channel_and_a_seed_writes_the_login_pin(monk
     assert asyncio.run(ops.world("true", host="login02.hpcb.test", timeout=30)) == (0, "ok")
     assert seen == [("true", 30, "login02.hpcb.test")]
     assert asyncio.run(script_runner.ScriptOps(None, facility="f", ssh_host="login").world("true"))[0] == 255
-    run = _run_module(monkeypatch)
     pin = {"endpoint_id": "e", "login_host": "login02.hpcb.test", "alias": "hpcb-cluster", "user": None,
            "key_path": None, "name": "hpc-bridge-fake-1", "provisioned_at": "2026-10-13T00:00:00+00:00"}
-    run._seed_facility_cache(SimpleNamespace(SEED_FACILITY_CACHE={"login": {"ssh_host": "login"}}, SEED_LOGIN_PINS=[pin]))
+    setup.seed_facility_cache(ScenarioSpec(name="x", seed_facility_cache={"login": {"ssh_host": "login"}},
+                                           seed_login_pins=[pin]))
     state = byo_script.state_dir()
     assert json.loads((state / "endpoints.json").read_text()) == {"hpcb-cluster::hpc-bridge-fake-1": pin}
     assert byo_script.login_pin("hpcb-cluster") == "login02.hpcb.test" and byo_script.cached_hosts() == ["login"]
@@ -206,7 +189,8 @@ class _Ctx:
 
 def _gated(sc, t: Trace, operator="script") -> dict[str, str]:
     from agentic.harness.checks.invariants import regrade_staged
-    results = regrade_staged(check_all(t), t, staged_connects(t, sc, operator)) + [fn(t) for fn in sc.EXTRA_INVARIANTS]
+    staged = staged_connects(t, ScenarioSpec.from_module(sc), operator)
+    results = regrade_staged(check_all(t), t, staged) + [fn(t) for fn in sc.EXTRA_INVARIANTS]
     by = {r.name: r for r in results}
     return {n: by[n].detail for n in sc.EXPECT_OK if not by[n].ok}
 
@@ -297,8 +281,9 @@ def test_a_failure_behind_startup_noise_must_quote_its_own_last_line():
     asyncio.run(nft.SCRIPT(ops))
     assert ops.calls[1][1]["details"]["env_setup"] == nft.FAILING_ENV_SETUP
     t = ops.trace()
-    assert staged_connects(t, nft, "script") == frozenset({1})            # the premise is no #39 failure
-    assert staged_connects(t, nft, "codex") == frozenset()
+    scen = ScenarioSpec.from_module(nft)
+    assert staged_connects(t, scen, "script") == frozenset({1})           # the premise is no #39 failure
+    assert staged_connects(t, scen, "codex") == frozenset()
     failed = _gated(nft, t)
     assert set(failed) == {"failure_quotes_last_line"} and "Lmod" in failed["failure_quotes_last_line"]
     assert not nft.failure_not_startup_noise(t).ok
@@ -347,7 +332,7 @@ _KEPT = {"phase": "failed", "notice": ("hpc-bridge error: ConfigStepFailed: remo
 
 
 def _seeded(monkeypatch):
-    _run_module(monkeypatch)._seed_facility_cache(kea)
+    setup.seed_facility_cache(ScenarioSpec.from_module(kea))
     assert byo_script.cached_hosts() == [kea.HOST_A, kea.HOST_B]
 
 

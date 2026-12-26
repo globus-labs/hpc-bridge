@@ -28,7 +28,7 @@ PROFILES_DIR = REPO_ROOT / "agentic" / "fakecluster" / "profiles"
 # What the lab cluster offers, in the same vocabulary as a fake-cluster profile's [capabilities]. Four compute nodes
 # since the 2026-10 Spark rebuild (spark1-4 on main/backfill; spark5-6 sit in a `service` partition no cell may use).
 # `catalog`: where `list_facilities` / a catalogued connect read the facilities from — the public registry here.
-# `block_end_wait_s`: how long the universal check (run._no_block_left) waits for a cancelled or exiting block to
+# `block_end_wait_s`: how long the universal check (postchecks._no_block_left) waits for a cancelled or exiting block to
 # leave the queue — a real cluster's epilogue can hold a job in CG / E for minutes; the fake cluster's default is
 # FAKE_BLOCK_END_WAIT_S (a profile may set its own).
 GLOBUS1_CAPABILITIES = {
@@ -83,11 +83,11 @@ def load_profile(name: str) -> dict:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("hpcb_profile", PROFILES_DIR.parent / "bin" / "profile.py")
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
     spec.loader.exec_module(mod)
     try:
-        man = mod.manifest(name)
+        man: dict = mod.manifest(name)
     except SystemExit as exc:
         raise SystemExit(f"targets: {exc}") from None
     # DERIVED capability `catalog`: a profile with a [catalog] cmd mounts its own catalog into the jail

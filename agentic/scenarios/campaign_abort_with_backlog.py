@@ -11,8 +11,6 @@ a later one answers down, every row ended, no admission after the abort). World:
 abort (`world:no_pool_job_after_abort`); every block is over in the scheduler and in the ledger
 (`world:pool_blocks_ended`), and the campaign billed what the scheduler says they ran
 (`world:campaign_billed_as_scheduler`).
-
-ON MAIN `open_campaign` is not a tool: every grader fails, naming it.
 """
 from __future__ import annotations
 

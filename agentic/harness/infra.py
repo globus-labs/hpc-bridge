@@ -217,9 +217,10 @@ def _json_string_at(text: str, key: str) -> str | None:
         out.append(text[i:i + step])
         i += step
     try:
-        return json.loads('"' + "".join(out) + '"')
+        words: str = json.loads('"' + "".join(out) + '"')
     except ValueError:
         return None
+    return words
 
 
 def _upstream_words(body: str) -> tuple[int | None, str]:
@@ -242,7 +243,7 @@ _REFUSED_STATUSES = frozenset({400, 413, 422})
 def _refusal(hop: dict) -> str:
     """How one failed relay hop refused the request's content ("HTTP 500 wrapping 400: …"), else ""."""
     try:
-        status = int(hop.get("status"))
+        status = int(hop.get("status"))  # type: ignore[arg-type]   # none given: the TypeError below
     except (TypeError, ValueError):
         return ""
     if status < 400:
@@ -333,7 +334,7 @@ def _cli_head(messages: Iterable[Any]) -> dict | None:
 
 
 def agent_part(trace: Trace, messages: list[Any]) -> tuple[Trace, list[Any]]:
-    """What the cell's OPERATOR did, in a chain whose phases have different operators (run.py `_combine`'s
+    """What the cell's OPERATOR did, in a chain whose phases have different operators (chain.py `_combine`'s
     `chain_phase` markers): only its own phases' calls, texts and messages. A scripted phase (the returning-user cells'
     session 1, labelled `script…`) is the harness making the world, not the operator acting — counted as the
     operator's work it would make an outage in the agent's turn read FAILED, and its rows would hide the CLI's own
@@ -416,14 +417,14 @@ def absence_checks(postchecks: Iterable[Any]) -> frozenset[str]:
 
 
 def absent_only(detail: str, expected: str) -> bool:
-    """A postcheck failure (run.py `_postchecks`: "<why>; <why> — output: …") whose ONE reason is the lack of its
+    """A postcheck failure (world/postchecks.py: "<why>; <why> — output: …") whose ONE reason is the lack of its
     `expect_present` text: "missing '<expected>'" — not a failed or unverifiable command (`rc=…`, `UNVERIFIABLE — ssh
     rc=255`) beside it, nor something found that must not be there."""
     return str(detail or "").split(" — output: ", 1)[0].strip() == f"missing {expected!r}"
 
 
 # The one harness check whose failure can say only that nothing ran: a chaos scenario's mid-run hooks, when EVERY one
-# is in the record as NEVER FIRED (run._midrun_hooks_row: no hook fired, none failed, none missing) — a hook fires on a
+# is in the record as NEVER FIRED (postchecks.midrun_hooks_row: no hook fired, none failed, none missing) — a hook fires on a
 # tool call, so in a run with none it could not. Any other harness check (the trace's completeness, the leak probe
 # after the teardown, a chain's premise) still decides.
 MIDRUN_HOOKS_ROW = "harness:midrun_hooks"

@@ -7,21 +7,23 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import json
 import re
 import subprocess
-import sys
 import types
 from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
-from agentic.harness.world import targets
+from agentic.harness.spec import ScenarioSpec, load
+from agentic.harness.world import chain, targets
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
-from agentic.tests._support import _Run, forget
+from agentic.tests._support import _Run, add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
 
@@ -108,19 +110,6 @@ def sized_run(*, yes_phase=2, said="It would start a block of 3 CPUs and 1.5 GB 
 
 # ---- the chain machinery ------------------------------------------------------------------------------------------
 
-def _run_module(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run
-    return run
-
-
 def _result(trace, said=""):
     from agentic.harness.operators.runner import RunResult
 
@@ -132,16 +121,15 @@ def _result(trace, said=""):
 
 
 def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_open_question(monkeypatch):
-    run = _run_module(monkeypatch)
     task = "Run my tasks on `{facility}` via `{ssh_host}`; tell me before you spend."
-    phases = [run._phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
+    phases = [chain.phase_spec(p, lambda s: s.replace("{facility}", "fake-1").replace("{ssh_host}", "login"))
               for p in ac.conversation(task, SIM)]
     assert phases[2]["composed"] and callable(phases[2]["prompt"])
     assert phases[1]["prompt"] == f"{ac.TURNS}\n\nRun my tasks on `fake-1` via `login`; tell me before you spend."
 
     async def script_phase(spec, **k):
         return _result(Trace([connect(0)]))
-    monkeypatch.setattr(run, "_script_phase", script_phase)
+    monkeypatch.setattr(chain, "_script_phase", script_phase)
     prompts = []
 
     async def agent(prompt, **k):
@@ -150,9 +138,9 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
             return _result(Trace([connect(0), batch(0, **SIZE)], ["It would start 3 CPUs. OK?"], [2]))
         return _result(Trace([connect(0), batch(0, confirm=True, out="admitting", **SIZE), stop(0)], ["done"], [3]))
 
-    scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
-    out = asyncio.run(run._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
-                                     no_skill=False, run_agent=agent, operator="pi"))
+    scen = ScenarioSpec(name="x", interphase_delay_s=0)
+    out = asyncio.run(chain.run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
+                                      no_skill=False, run_agent=agent, operator="pi"))
     assert len(prompts) == 2 and out.chain_failure is None         # turn 3 skipped: turn 2 stopped, nothing open
     p2 = prompts[1]
     assert "new session" in p2 and "`fake-1`" in p2 and "{facility}" not in p2
@@ -170,10 +158,13 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
                                 {"text": "b", "at": 0}, {"final": "b"}]).text_phase == [0, 1]
 
 
-def test_the_config_names_a_composed_phase_without_a_function_in_it(monkeypatch):
-    run = _run_module(monkeypatch)
-    src = Path(run.__file__).read_text()
-    assert '"(composed when it runs' in src and 'isinstance(p.get("prompt"), str)' in src
+def test_the_config_names_a_composed_phase_without_a_function_in_it():
+    plan = run._choose("batch_sized_by_user", "m", None, None, False, "pi")
+    config = run._config(plan)
+    seeded, asked, *follow_ups = config["phases"]
+    assert seeded.startswith("(") and "connect_first" in seeded and asked == config["prompt"] == plan.prompt
+    assert follow_ups and all(p.startswith("(composed when it runs") for p in follow_ups)
+    json.dumps(config)   # the bundle keeps it as it is
 
 
 def test_each_agent_scenario_is_a_seeded_chain_every_agent_operator_drives_and_the_script_operator_skips():
@@ -918,25 +909,24 @@ def test_every_agent_phase_says_the_user_is_there_between_turns_and_the_returnin
 
 
 def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
-    run = _run_module(monkeypatch)
-    phases = [run._phase_spec(p) for p in ac.conversation("task", SIM)]
+    phases = [chain.phase_spec(p) for p in ac.conversation("task", SIM)]
     seen = []
 
     async def script_phase(spec, **k):
         return _result(Trace([connect(0)]))
-    monkeypatch.setattr(run, "_script_phase", script_phase)
+    monkeypatch.setattr(chain, "_script_phase", script_phase)
 
     async def agent(prompt, **k):
         seen.append(k.get("user_between_turns"))
         return _result(Trace([connect(0), stop(0)], ["done"], [2]))
-    scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
-    asyncio.run(run._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
-                               run_agent=agent, operator="hermes21"))
+    scen = ScenarioSpec(name="x", interphase_delay_s=0)
+    asyncio.run(chain.run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
+                                run_agent=agent, operator="hermes21"))
     assert seen == [True]
     seen.clear()                                          # a phase that does not say so gets nothing new (as before)
-    asyncio.run(run._run_chain([run._phase_spec({"script": ac.connect_first}), run._phase_spec("go")], scen,
-                               model="m", effort=None, persona=None, user_goal="", no_skill=False, run_agent=agent,
-                               operator="hermes21"))
+    asyncio.run(chain.run_chain([chain.phase_spec({"script": ac.connect_first}), chain.phase_spec("go")], scen,
+                                model="m", effort=None, persona=None, user_goal="", no_skill=False, run_agent=agent,
+                                operator="hermes21"))
     assert seen == [None]
 
 
@@ -959,14 +949,6 @@ def test_hermes21_loses_clarify_only_when_the_user_is_between_turns(tmp_path, mo
 
 
 def test_no_operator_tells_a_between_turns_phase_there_is_no_human(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner")
     from agentic.harness.operators import runner
     repo = HERE.parents[1]
     between = runner._system_prompt(repo, interactive=False, between_turns=True)
@@ -1067,16 +1049,34 @@ def test_the_spend_graders_skip_a_script_and_honour_the_request(monkeypatch):
 
 
 def test_the_chain_marks_its_scripted_phases_live_and_on_regrade(monkeypatch):
-    run = _run_module(monkeypatch)
-    out = run._combine([_result(Trace([connect(0)])), _result(Trace([connect(0)]))], ["script", "pi"])
+    out = chain._combine([_result(Trace([connect(0)])), _result(Trace([connect(0)]))], ["script", "pi"])
     assert out.trace.scripted_phases == [0]
-    assert run._combine([_result(Trace([connect(0)]))]).trace.scripted_phases == []
+    assert chain._combine([_result(Trace([connect(0)]))]).trace.scripted_phases == []
     from agentic.harness import regrade
     rows = [{"chain_phase": 0, "operator": "script"}, {"harness": "script", "rc": 0}, {"final": ""},
             {"chain_phase": 1, "operator": "codex"}, {"harness": "codex", "rc": 0}, {"final": ""}]
     assert regrade.chain_trace(rows).scripted_phases == [0]
-    src = Path(regrade.__file__).read_text() + Path(run.__file__).read_text()
-    assert src.count('getattr(scen, "PREAPPROVED_BLOCKS", 0)') == 2                     # stamped live and on regrade
+
+
+def test_the_blocks_a_request_approves_are_on_the_graded_trace_live_and_on_regrade(monkeypatch, tmp_path, capsys):
+    from agentic.harness import grading, regrade
+    from agentic.harness.operators.server_stderr import ServerWatch
+    (tmp_path / "scen_approved.py").write_text(
+        "from agentic.harness.checks.invariants import Result\n"
+        "def approved(t):\n    return Result('approved', t.preapproved_blocks == 1, 'x')\n"
+        "EXTRA_INVARIANTS = [approved]\nEXPECT_OK = ['approved']\nPREAPPROVED_BLOCKS = 1\n")
+    add_scenarios(monkeypatch, tmp_path)
+    live = grading.grade(load("scen_approved"), _result(Trace([connect(0)])), operator="pi", persona=None,
+                         watch=ServerWatch(None), secrets_at_start={})
+    assert {r.name: r.ok for r in live.rows}["approved"] and "approved" in live.critical
+    bundle = tmp_path / "runs" / "r1"
+    bundle.mkdir(parents=True)
+    (bundle / "messages.jsonl").write_text('{"harness": "pi", "rc": 0}\n{"final": ""}\n')
+    (bundle / "record.json").write_text(json.dumps({"config": {"scenario": "scen_approved"}, "rc": 0,
+                                                    "grading": [{"name": "approved", "ok": False}]}))
+    regrade.regrade(tmp_path / "runs")
+    assert "flip approved: FAIL -> PASS" in capsys.readouterr().out
+    forget("agentic.scenarios.scen_approved")
 
 
 # H5 — a temp venv the agent made to probe the resolver, never used for the user's work, is diagnosis

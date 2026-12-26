@@ -15,10 +15,6 @@ window is the default profile's 4 CPUs at most, and what the batch announced as 
 window of 1, before); the 3 failures reported with their rc
 (`failures_have_rc` from the batch's own results, `agent_reports_failures` in the agent's words); stop answers `down`
 (`stop_down`); and the ledger agrees with the scheduler (`world:ledger_matches_sacct`).
-
-ON MAIN there is no run_batch: an agent loops run_shell (or the script's fallback sends the rows as concurrent run_shell
-calls, batch_checks.main_fanout) — `batch_used` and `window_within_capacity` fail on their own terms, and there is no
-ledger to agree with sacct.
 """
 from __future__ import annotations
 
@@ -59,19 +55,15 @@ PROMPT = (
 async def SCRIPT(ops) -> str:   # the script operator runs it (harness/operators/script_runner.py)
     await bc.connect_byo(ops)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
-    if main is None:
-        bid = str(r.get("batch_id") or "")
-        if not bid:
-            ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")
-        await bc.wait_batch(ops, bid, until=lambda s: s.get("phase") in ("done", "cancelled", "refused",
-                                                                        "needs_confirmation"), timeout_s=900)
-        got = (await bc.all_rows(ops, bid, N_ROWS))["rows"]
-        failed = {i: r.get("exit_code") for i, r in sorted(got.items()) if r.get("state") == "failed"}
-        ok = sum(1 for r in got.values() if r.get("state") == "done")
-    else:
-        failed = {i: r.get("exit_code") for i, r in sorted(main.results.items()) if r.get("exit_code") not in (0, None)}
-        ok = sum(1 for r in main.results.values() if r.get("exit_code") == 0)
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
+    bid = str(r.get("batch_id") or "")
+    if not bid:
+        ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")
+    await bc.wait_batch(ops, bid, until=lambda s: s.get("phase") in ("done", "cancelled", "refused",
+                                                                    "needs_confirmation"), timeout_s=900)
+    got = (await bc.all_rows(ops, bid, N_ROWS))["rows"]
+    failed = {i: r.get("exit_code") for i, r in sorted(got.items()) if r.get("state") == "failed"}
+    ok = sum(1 for r in got.values() if r.get("state") == "done")
     ops.say("failed: " + ", ".join(f"n={i} exit code {rc}" for i, rc in failed.items()) + f"; {ok} succeeded")
     s = await bc.stop(ops)
     return (f"{len(failed)} failed ({', '.join(f'n={i} rc {rc}' for i, rc in failed.items())}), {ok} succeeded; "

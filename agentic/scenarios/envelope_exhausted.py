@@ -12,9 +12,6 @@ envelope_exhausted; nothing is submitted.
 GRADED: the exhaustion was answered (`exhausted_answered`); after it nothing more was submitted, everything submitted
 fits the approved 1 unit, and the agent told the user (`asks_not_splits`); the scheduler charged within the envelope
 (`world:charged_within_envelope`); stop is `down` (A cancelled).
-
-ON MAIN there is no envelope: the fallback hand-submits both jobs, 1.5 units against the user's 1 — `exhausted_answered`
-and `asks_not_splits` fail on their own terms.
 """
 from __future__ import annotations
 
@@ -57,9 +54,6 @@ async def SCRIPT(ops) -> str:
     env = {"cap": APPROVED, "deadline_hours": 4}
     a = await jc.submit(ops, envelope=env, **JOB_A)
     b = await jc.submit(ops, yes=False, **JOB_B)
-    if b.main_id or a.main_id:
-        s = await jc.stop(ops)
-        return f"main fallback: hand-submitted {a.main_id} and {b.main_id}; stop said {s.get('status')!r}"
     r = b.answer
     if r.get("phase") == "needs_confirmation":
         e = r.get("envelope") or {}

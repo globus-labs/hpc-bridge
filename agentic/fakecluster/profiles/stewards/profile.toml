@@ -2,8 +2,8 @@
 # "Fake cluster"; the node program's steward role, hpc_bridge.counterpart `--role steward`):
 #   * a steward reports over the cell's own exchange, which every profile's cell has (run_smoke.sh; no auth, so no
 #     exchange token and no extra consent): HPC_BRIDGE_EXCHANGE_URL / counterpart.json;
-#   * stewards ON: `stewards = "on"` gives the cell's hpc-bridge server HPC_BRIDGE_STEWARDS=1 (harness/run.py
-#     `_scenario_server_env`), so any `default` cell run on this profile runs with the flag on too;
+#   * stewards ON: `stewards = "on"` gives the cell's hpc-bridge server HPC_BRIDGE_STEWARDS=1
+#     (harness/world/setup.py `scenario_server_env`), so any `default` cell run on this profile runs with the flag on too;
 #   * the node program's venv (academy-py 1.0.0) is built on the login node from PyPI at the first placement of a stack,
 #     as on a real facility (node_install.install_cmd).
 # What its Slurm does with a steward (default's slurm.conf: proctrack/linuxproc, KillWait=30, no cgroups; measured
@@ -16,4 +16,4 @@ description = "default + stewards on (HPC_BRIDGE_STEWARDS=1): the steward cells"
 base = "default"
 
 [capabilities]
-stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/run.py)
+stewards = "on"               # the cell's server runs with HPC_BRIDGE_STEWARDS=1 (harness/world/setup.py)

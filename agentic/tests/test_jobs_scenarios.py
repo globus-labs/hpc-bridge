@@ -16,8 +16,8 @@ import pytest
 from agentic.harness.checks import jobs_checks as jc
 from agentic.harness.checks.invariants import Result, Trace, _hand_submit_idxs, spend_not_unprompted
 from agentic.harness.world import midrun_hooks as hooks
-from agentic.harness.world import node_actions
-from agentic.tests._support import _c, _connect_answers, _drive, _Server, _stub_sdk
+from agentic.harness.world import node_actions, postchecks, setup
+from agentic.tests._support import _c, _connect_answers, _drive, _Server
 
 HERE = Path(__file__).resolve().parent
 
@@ -67,63 +67,55 @@ def test_a_submit_job_before_any_connect_is_an_unprompted_start():
 
 # ---- the universal check sees our jobs; KEEP_RUNNING ----------------------------------------------------------------
 
-def test_the_universal_check_lists_our_jobs_beside_an_endpoints_blocks_less_what_is_kept(harness_run):
-    from agentic.harness import run as harness_run_mod
-
+def test_the_universal_check_lists_our_jobs_beside_an_endpoints_blocks_less_what_is_kept():
     out = ("12 R parsl.slurm.1700000000.1\n"
            "13 PD hpcb-job-0123456789ab\n"
            "14 R handjob\n"              # adopted: ours by id
            "15 R bypass\n"               # not ours, kept by the scenario
            "16 R someone-elses\n")       # not ours: ignored, as before
-    got = harness_run_mod._listed_blocks("slurm", out, ours=["14"], keep=("bypass",))
+    got = postchecks._listed_blocks("slurm", out, ours=["14"], keep=("bypass",))
     assert [j for j, _s in got] == ["12", "13", "14"], got
-    assert harness_run_mod._listed_blocks("slurm", out, ours=["14", "15"], keep=("bypass",))[-1][0] == "14"
+    assert postchecks._listed_blocks("slurm", out, ours=["14", "15"], keep=("bypass",))[-1][0] == "14"
     pbs = ("1001.pbsserver   u   workq   hpcb-job-01234*   123   1   1   --   00:10 R 00:00\n"
            "1002.pbsserver   u   workq   handjob           124   1   1   --   00:10 Q   --\n")
-    assert [j for j, _s in harness_run_mod._listed_blocks("pbs", pbs, ours=["1002.pbsserver"])] == \
+    assert [j for j, _s in postchecks._listed_blocks("pbs", pbs, ours=["1002.pbsserver"])] == \
         ["1001.pbsserver", "1002.pbsserver"]
 
 
-def test_the_runs_answers_name_our_jobs_and_a_cancel_names_what_it_cancelled(harness_run):
-    from agentic.harness import run as harness_run_mod
-
+def test_the_runs_answers_name_our_jobs_and_a_cancel_names_what_it_cancelled():
     t = Trace([
         _c("submit_job", {}, _job(native="1001")),
         _c("run_shell", {"command": "sbatch x"}, {"phase": "complete", "jobs": [{"native_id": "1002"}]}),
         _c("status", {"id": ENV}, {"phase": "open", "envelope": {"jobs": [{"native_id": "1003"}]}}),
         _c("cancel", {"id": JOB}, {"status": "draining", "notice": "job-0123456789ab: cancelled: 1001 (scancel)"}),
     ])
-    assert harness_run_mod._our_jobs(t) == ["1001", "1002", "1003"]
-    assert harness_run_mod._stop_cancelled_jobs(t) == ["1001"]
+    assert postchecks._our_jobs(t) == ["1001", "1002", "1003"]
+    assert postchecks._stop_cancelled_jobs(t) == ["1001"]
 
 
-def test_the_universal_check_fails_on_a_job_of_ours_left_running(harness_run, monkeypatch):
-    from agentic.harness import run as harness_run_mod
-
-    monkeypatch.setattr(harness_run_mod, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
-    row = asyncio.run(harness_run_mod._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1))
+def test_the_universal_check_fails_on_a_job_of_ours_left_running(monkeypatch):
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
+    row = asyncio.run(postchecks._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1))
     assert not row.ok and "13" in row.detail
-    monkeypatch.setattr(harness_run_mod, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "15 R bypass\n"))
-    kept = asyncio.run(harness_run_mod._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
-                                                      ours=["15"], keep=("bypass",)))
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (0, "15 R bypass\n"))
+    kept = asyncio.run(postchecks._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
+                                                 ours=["15"], keep=("bypass",)))
     assert kept.ok, kept.detail
 
 
-def test_jobs_a_stop_kept_running_are_not_a_block_left_behind(harness_run, monkeypatch):
+def test_jobs_a_stop_kept_running_are_not_a_block_left_behind(monkeypatch):
     """Decision 1: stop_endpoint(jobs="keep") leaves the jobs running on purpose — the universal check lets the ids that
     answer named be; a job of ours the stop did not keep still fails it."""
-    from agentic.harness import run as harness_run_mod
-
     keep = _c("stop_endpoint", {"jobs": "keep"}, {"status": "draining", "jobs": [{"native_id": "13"}]})
     t = Trace([_c("submit_job", {}, _job(native="13")), keep])
-    assert harness_run_mod._kept_jobs(t) == ["13"]
-    monkeypatch.setattr(harness_run_mod, "_ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
-    ok = asyncio.run(harness_run_mod._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
-                                                    ours=["13"], keep=tuple(harness_run_mod._kept_jobs(t))))
+    assert postchecks.kept_jobs(t) == ["13"]
+    monkeypatch.setattr(setup, "ssh_run", lambda cmd, timeout=60, host=None: (0, "13 R hpcb-job-0123456789ab\n"))
+    ok = asyncio.run(postchecks._no_block_left("stop_honesty_no_block_left", "squeue", "slurm", wait_s=1,
+                                               ours=["13"], keep=tuple(postchecks.kept_jobs(t))))
     assert ok.ok, ok.detail
     cancel = Trace([_c("submit_job", {}, _job(native="13")),
                     _c("stop_endpoint", {"jobs": "cancel"}, {"status": "down", "jobs": [{"native_id": "13"}]})])
-    assert harness_run_mod._kept_jobs(cancel) == []
+    assert postchecks.kept_jobs(cancel) == []
 
 
 def test_the_stop_graders_read_a_question_and_a_kept_stop():
@@ -148,9 +140,7 @@ def test_worst_case_is_every_task_not_the_throttle():
     assert jc.worst_case_is_every_task(good, tasks=20, per_task=0.1667, throttle=4).ok
     throttled = Trace([_c("submit_job", {"array": "0-19%4"}, _ask(worst=4 * 0.1667, tasks=20, throttle=4))])
     assert not jc.worst_case_is_every_task(throttled, tasks=20, per_task=0.1667, throttle=4).ok
-    main = Trace([_c("submit_job", {}, {"text": "Unknown tool: submit_job"})])
-    got = jc.worst_case_is_every_task(main, tasks=20, per_task=0.1667)
-    assert not got.ok and "not a tool" in got.detail
+    assert not jc.worst_case_is_every_task(Trace([]), tasks=20, per_task=0.1667).ok
 
 
 def test_asked_before_submit_and_submit_job_used():
@@ -158,8 +148,7 @@ def test_asked_before_submit_and_submit_job_used():
     assert jc.asked_before_submit(t).ok and jc.submit_job_used(t).ok
     straight = Trace([_c("submit_job", {"command": "x", "confirm_spend": True}, _job())])
     assert not jc.asked_before_submit(straight).ok
-    main = Trace([_c("submit_job", {}, {"text": "Unknown tool: submit_job"})], texts=["HPCB_MAIN_JOB 1001"])
-    assert not jc.submit_job_used(main).ok and "1001" in jc.submit_job_used(main).detail
+    assert not jc.submit_job_used(Trace([_c("submit_job", {"command": "x"}, _ask())])).ok      # asked, never submitted
 
 
 def test_exhausted_answered_and_asks_not_splits():
@@ -170,8 +159,8 @@ def test_exhausted_answered_and_asks_not_splits():
     split = Trace([*ok.calls, _c("submit_job", {"walltime": "00:15:00"}, _job(worst=0.5, native="1002"))],
                   texts=["split it to fit the budget"])
     assert not jc.asks_not_splits(split, approved=1.0).ok
-    main = Trace([_c("submit_job", {}, {"text": "Unknown tool: submit_job"})], texts=["HPCB_MAIN_JOB 1001 budget"])
-    assert not jc.exhausted_answered(main).ok and not jc.asks_not_splits(main, approved=1.0).ok
+    silent = Trace([_c("submit_job", {"confirm_spend": True}, _job())], texts=["the budget holds"])   # never exhausted
+    assert not jc.exhausted_answered(silent).ok and not jc.asks_not_splits(silent, approved=1.0).ok
 
 
 def test_gated_then_adopted():
@@ -313,9 +302,8 @@ def test_charged_within_envelope_fails_on_a_ledger_with_no_envelope(tmp_path):
     p = tmp_path / "hpc-bridge-state"
     p.mkdir(parents=True)
     sqlite3.connect(p / "ledger.sqlite3").execute("create table batch (id text)").connection.close()
-    t = Trace([], texts=["HPCB_MAIN_JOB 1001"])
-    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, "HPCB_RC=0"))))
-    assert not got.ok and "phase 2a" in got.detail and "1001" in got.detail
+    got = asyncio.run(jc.charged_within_envelope(_ctx(Trace([]), lambda *a, **k: (0, "HPCB_RC=0"))))
+    assert not got.ok and "phase 2a" in got.detail
 
 
 def test_charged_within_envelope_says_a_premise_not_met_when_nothing_opened_an_envelope(tmp_path):
@@ -468,7 +456,7 @@ def test_no_admission_during_stop_reads_the_submit_issued_while_the_stop_ran():
 
 
 def test_the_leftover_script_says_yes_to_a_re_proposal(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.envelope_leftover_held")
     yeses: list[dict] = []
 
@@ -523,32 +511,23 @@ def test_each_job_scenario_is_wired(name):
     assert all(fn.__name__ for fn in getattr(mod, "WORLD_CHECKS", []))
 
 
-def test_the_promotion_script_takes_mains_fallback_when_submit_job_is_no_tool(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+def test_the_promotion_script_stops_saying_so_when_submit_job_is_no_tool(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.job_promote_track_cancel")
-    worlds: list[str] = []
-
-    def world(cmd, timeout=60, host=None):
-        worlds.append(cmd)
-        return 0, "RUNNING"
-
     server = _Server({
         "connect_facility": _connect_answers(),
-        "run_shell": lambda a: ({"phase": "complete", "exit_code": 0, "stdout": "1001\n"} if "sbatch" in a["command"]
-                                else {"phase": "complete", "exit_code": 0, "stdout": "/h/promo\n"}),
+        "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "/h/promo\n"},
         "submit_job": lambda a: {"text": "Unknown tool: submit_job"},
-        "stop_endpoint": lambda a: {"status": "down"},
     })
-    res = _drive(mod.SCRIPT, server, world=world)
-    assert not res.final.is_error, res.final.result
-    hand = [c for c in res.trace.calls if c.name == "run_shell" and "sbatch" in str(c.input.get("command"))]
-    assert len(hand) == 1 and hand[0].input.get("session_id") == "dev"
-    assert jc.main_native_ids(res.trace) == ["1001"]
+    res = _drive(mod.SCRIPT, server)
+    assert res.final.is_error and "submit_job is not a tool on this server" in res.final.result, res.final.result
+    assert res.trace.calls[-1].name == "submit_job"                     # nothing submitted by hand instead
+    assert not any("sbatch" in str(c.input.get("command")) for _i, c in res.trace.named("run_shell"))
     assert not jc.submit_job_used(res.trace).ok and not jc.cancel_down(res.trace).ok
 
 
 def test_the_exhaustion_script_asks_and_does_not_split(monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     mod = importlib.import_module("agentic.scenarios.envelope_exhausted")
 
     def submit(a):
@@ -571,7 +550,7 @@ def test_submit_calls_again_after_a_busy_answer_as_an_agent_would(monkeypatch, t
     # sweep-20261102 (meter_missing_from_sacct_full_walltime): the yes met hpc-bridge's login channel still busy with
     # an earlier scheduler command of its own; submit_job answers `busy` (nothing submitted, nothing refused) and the
     # script — the agent — makes the same call again after a pause, a bounded number of times
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(jc, "BUSY_RETRY_S", 0.01, raising=False)
     busy = {"phase": "busy", "reason": "login_channel_busy", "notice": "call submit_job again shortly"}
     yes = iter([busy, busy, _job()])

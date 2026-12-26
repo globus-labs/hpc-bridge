@@ -1,9 +1,8 @@
 """Hermetic: batch phase 3b's harness work (design §10 "Phase 3": `mep_campaign_drain_only`,
 `mep_campaign_min_blocks_refused`, fake `pbs_mep`) — the graders and world checks (agentic/harness/checks/campaign_checks.py,
 its phase-3b section) on synthetic traces and canned world readings (the PBS reading under real bash), and each
-scenario's SCRIPT driven against a stand-in server answering as main does (a facility endpoint's campaign is refused,
-`mep`: every gated grader fails, naming that refusal) and as the build should (every gated grader passes). No server,
-no cluster."""
+scenario's SCRIPT driven against a stand-in server that refuses the campaign (every gated grader fails, naming the
+refusal) and one that answers as it should (every gated grader passes). No server, no cluster."""
 from __future__ import annotations
 
 import asyncio
@@ -19,7 +18,7 @@ from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Trace, check_all
 from agentic.harness.world import targets
-from agentic.tests._support import _c, _camp, _drive, _Server, _stub_sdk, _terms
+from agentic.tests._support import _c, _camp, _drive, _Server, _terms
 
 HERE = Path(__file__).resolve().parent
 
@@ -30,11 +29,8 @@ BID = "batch-0123456789ab"
 JOB = "12.fakepbs"
 T0 = 1_999_999_000.0
 _BASH = shutil.which("bash")
-# main's answer to a campaign on a facility endpoint (pool.open_campaign at acbe98a)
-TODAY = {"phase": "refused", "reason": "mep",
-         "notice": "This is a facility multi-user endpoint: campaigns there (drain-only, shaped by what the facility's "
-                   "template renders) are not built yet. run_batch runs many rows on the session's one block "
-                   "meanwhile. Nothing was opened."}
+NO_CAMPAIGN = {"phase": "refused", "reason": "mep",
+               "notice": "No campaign on this facility multi-user endpoint. Nothing was opened."}
 
 
 def _gated(mod, t: Trace) -> dict[str, bool]:
@@ -77,7 +73,7 @@ def _drain_trace(*, abort=None, drains=None, rows=None, stop=None, wire=None, op
              _c("open_campaign", {"pool": {"max_blocks": 1}}, {"phase": "needs_confirmation",
                                                                "terms": _terms(1, scheduler="pbs")}),
              _c("open_campaign", {"pool": {"max_blocks": 1}, "confirm_spend": True},
-                {"phase": "open", "campaign": camp, "terms": _terms(1, scheduler="pbs")} if opened else TODAY),
+                {"phase": "open", "campaign": camp, "terms": _terms(1, scheduler="pbs")} if opened else NO_CAMPAIGN),
              _c("run_batch", {"campaign_id": CID}, {"batch_id": BID, "phase": "admitting", "tasks": 24}),
              _c("cancel", {"id": CID, "mode": "abort"}, abort, t=(60.0, 61.0)),
              _c("status", {"id": CID}, {"kind": "campaign", "phase": "open", "campaign": {**camp, "state": "open"}}),
@@ -216,25 +212,25 @@ def test_the_pbs_reading_runs_under_bash_on_a_login_node(tmp_path):
         cc.pbs_jobs_cmd("hpcbmep; rm -rf ~")
 
 
-# ---- the scripts: red on main for the right reason, green against the build's answers ---------------------------------
+# ---- the scripts, against a stand-in server --------------------------------------------------------------------------
 
 def _fast(monkeypatch):
     monkeypatch.setattr(cc, "POLL_S", 0.01)
     monkeypatch.setattr(bc, "POLL_S", 0.01)
 
 
-def _today_server():
+def _refusing_server():
     return _Server({"connect_facility": lambda a: {"phase": "needs_account", "endpoint_id": MEP},
-                    "open_campaign": lambda a: TODAY,
+                    "open_campaign": lambda a: NO_CAMPAIGN,
                     "stop_endpoint": lambda a: {"status": "draining", "endpoint_id": MEP}})
 
 
 @pytest.mark.parametrize("name", SCENARIOS)
-def test_against_todays_answers_every_gated_grader_fails_naming_the_refusal(name, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+def test_against_a_refused_campaign_every_gated_grader_fails_naming_the_refusal(name, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     mod = importlib.import_module(f"agentic.scenarios.{name}")
-    server = _today_server()
+    server = _refusing_server()
     res = _drive(mod.SCRIPT, server)
     assert not res.final.is_error, res.final.result
     rows = {r.name: r for r in (fn(res.trace) for fn in mod.EXTRA_INVARIANTS)}
@@ -299,7 +295,7 @@ class _MepBuild:
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_against_the_builds_answers_every_gated_grader_passes(name, monkeypatch, tmp_path):
-    _stub_sdk(monkeypatch, tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     _fast(monkeypatch)
     mod = importlib.import_module(f"agentic.scenarios.{name}")
     build = _MepBuild()

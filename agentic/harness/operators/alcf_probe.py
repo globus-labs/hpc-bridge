@@ -36,7 +36,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlparse
 
 from agentic.harness.infra import INFRA_RC, PREFLIGHT_ROW
@@ -202,7 +202,7 @@ def write_infra_bundle(runs_dir: Path, reason: str, config: dict) -> Path | None
 
 
 class _Parser(argparse.ArgumentParser):
-    def error(self, message: str):  # type: ignore[override]
+    def error(self, message: str) -> NoReturn:
         """A bad argument (an HPCB_ALCF_WAIT_S of "inf", say) refuses the cell with a RESULT line a sweep can read."""
         print(f"RESULT: SETUP FAILED — the ALCF probe's arguments: {message} — the cell was not launched")
         super().error(message)

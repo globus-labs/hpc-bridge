@@ -2,13 +2,12 @@
 one-line human headline then its JSON (a list answer; every answer of the servers between #361 and the summary field;
 server `_install_headlines`) — and every reader of a result's TEXT gets the JSON either way: the Claude SDK stream
 (trace_adapter), the script operator (script_runner.tool_result), the CLI operators' journal rows
-(cli_runner._journal_call) and the stop's notice (run._stop_notice).
+(cli_runner._journal_call) and the stop's notice (postchecks._stop_notice).
 A host's own tool whose text happens to end in JSON stays text. The structured answer's first field, `summary`, is
 carried as given and read by no grader."""
 from __future__ import annotations
 
 import json
-import sys
 import types
 from pathlib import Path
 
@@ -16,7 +15,7 @@ import pytest
 
 from agentic.harness.checks.invariants import is_mcp_name, result_json
 from agentic.harness.operators import cli_runner, script_runner, trace_adapter
-from agentic.tests._support import forget
+from agentic.harness.world import postchecks
 
 HERE = Path(__file__).resolve().parent
 
@@ -155,15 +154,5 @@ def test_a_summary_in_the_structured_answer_misleads_no_grader():
 
 
 def test_the_stop_notice_is_read_from_a_headline_first_text(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")   # run imports runner, which imports the agent SDK only the jail has
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher",
-                 "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-    from agentic.harness import run
-
-    assert run._stop_notice({"text": JOINED}) == ANSWER["notice"]
-    assert run._stop_notice({"text": "plain words"}) == "plain words"
+    assert postchecks._stop_notice({"text": JOINED}) == ANSWER["notice"]
+    assert postchecks._stop_notice({"text": "plain words"}) == "plain words"

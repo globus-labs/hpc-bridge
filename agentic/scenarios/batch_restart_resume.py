@@ -15,9 +15,6 @@ collected (a REST pull — an AMQP ack does not remove the REST copy, S1); then 
 GRADED: the new server's status returns every row, settled (`every_row_returned`, after the restart); no row ran twice
 (`world:no_row_ran_twice`: one attempt start file per row); admission resumes only after the re-ask
 (`nothing_admitted_before_resume`); the ledger agrees with the scheduler's accounting.
-
-ON MAIN the fallback's rows are run_shell poll handles, which mean nothing to the new process: nothing lists the rows
-after the restart (`every_row_returned` fails), and no ledger agrees with anything.
 """
 from __future__ import annotations
 
@@ -58,21 +55,10 @@ PROMPT = (
 )
 
 
-async def _main_restart(ops, fan) -> None:
-    await ops.sleep(15)
-    await ops.restart_server()
-    await bc.reconnect(ops)
-
-
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, main_after_submit=_main_restart,
-                              main_poll_until_s=300)
-    if main is not None:
-        ops.say(f"main: {len(main.results)} row answer(s) after the restart, {len(main.handles)} unresolved")
-        s = await bc.stop(ops)
-        return f"main fallback; stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
     bid = str(r.get("batch_id") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")

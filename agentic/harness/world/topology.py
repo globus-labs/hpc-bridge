@@ -26,7 +26,7 @@ Each topology fixes the jail's docker network, the ssh host the server is given,
 jail before the cell:
 - the USER's ~/.ssh/config: the alias as a user would write it (HostName, Port, ProxyJump, User, IdentityFile). The MCP
   server's ssh reads it and nothing else. It is all the product is told.
-- the HARNESS' own config (`ssh -F`, run.py `_ssh_run`): the alias, plus a way to each login node by the name the
+- the HARNESS' own config (`ssh -F`, setup.py `ssh_run`): the alias, plus a way to each login node by the name the
   harness uses for it (the world channel's teardown and per-node checks). The product never sees it, so a path that
   only the harness has can never rescue the product.
 

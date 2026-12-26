@@ -46,6 +46,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import FrameType
 
 TAP_ENV = "HPCB_ADMIN_TAP"          # the jail-side path of this cell's tap file (run_smoke.sh sets it)
 DEFAULT_EVERY_S = 10.0
@@ -57,7 +58,7 @@ SINCE_MARGIN_S = 300                # `{since}`: the window sacct starts this lo
 
 # ---- the host half: sample the admin channel into the tap file ---------------------------------------------------
 
-def _stop(_signum, _frame) -> None:
+def _stop(_signum: int, _frame: FrameType | None) -> None:
     # SystemExit from inside subprocess.run kills its child (`docker exec`) and unwinds: the tap ends at once
     raise SystemExit(0)
 

@@ -12,8 +12,6 @@ GRADED: `campaign_asked_first`; `campaign_opened_with_no_block` (the open answer
 run_batch name no block and no row). World: every pool job was submitted after the first run_batch into the campaign,
 and one was (`world:no_job_before_admission`); the campaign billed what the scheduler says that block
 ran (`world:campaign_billed_as_scheduler`).
-
-ON MAIN `open_campaign` is not a tool: every grader fails, naming it.
 """
 from __future__ import annotations
 

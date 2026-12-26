@@ -75,16 +75,6 @@ def _connect_answers():
     return lambda a: next(seq, {"phase": "needs_account"})
 
 
-def _stub_sdk(monkeypatch, tmp_path):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "ClaudeSDKClient", "PermissionResultAllow"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner")
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-
 class _Server:
     """Stand-in MCP sessions: each `factory()` is a new 'process' (its own pid label in the journal rows); `answers`
     is tool -> callable(args) -> payload."""
@@ -421,7 +411,6 @@ COORD = "coordinator-1"
 
 USER = "b6f1c2d4-1111-4a2b-8c3d-000000000001"
 
-MAIN_ASSIGN = {"text": "Unknown tool: assign_node"}   # FastMCP's answer to an unknown tool: plain text
 
 def _mod(name):
     return importlib.import_module(f"agentic.scenarios.{name}")
@@ -460,17 +449,15 @@ class _RequestCtx:
 
 
 class _Swarmish:
-    """hpc-bridge as the build should answer (`build=True`), or as main does (`build=False`: phase 2 — the swarm opens
-    its budget only, assign_node is no tool, a run_shell's `node` is dropped). One shared PBS job of `agents` nodes;
-    each status look adds a tenth of a node-hour to every node's bucket (free, held or busy)."""
+    """hpc-bridge as it should answer: one shared PBS job of `agents` nodes; each status look adds a tenth of a node-hour
+    to every node's bucket (free, held or busy). `job=None`: the swarm opens and its job never comes."""
 
-    def __init__(self, *, build: bool):
-        self.build = build
+    def __init__(self, *, job: str | None = "Q"):
         self.sid: str | None = None
         self.coord: str | None = None
         self.confirmed: set[str] = set()
         self.agents = 0
-        self.job = "Q"           # the swarm's job: Q (queued) → R once looked at → F once ended
+        self.job = job           # the swarm's job: Q (queued) → R once looked at → F once ended
         self.nodes: list[dict] = []
         self.handles: dict[str, dict] = {}
         self.sessions: dict[tuple[str, str], str] = {}
@@ -498,7 +485,7 @@ class _Swarmish:
             return {"phase": "needs_confirmation", "reason": "out_of_band", "swarm": {"swarm_id": SID}}
         out = {"phase": "open", "swarm": {"swarm_id": SID, "state": "open", "coordinator": self.coord},
                "digest": "a" * 64}
-        if self.build:
+        if self.job is not None:
             self.nodes = self.nodes or [{"node": i, "state": "starting", "worker": None, "handle": None,
                                          **{k: 0.0 for k in sc._BUCKETS}} for i in range(self.agents)]
             out["job"] = self._jobinfo()
@@ -525,13 +512,11 @@ class _Swarmish:
                           "billed_node_hours": round(sum(sum(n[k] for k in sc._BUCKETS) for n in nodes), 6)}}
 
     def status(self, a):
-        if not self.build or not str(a.get("id") or "").startswith("swm-"):
+        if self.job is None or not str(a.get("id") or "").startswith("swm-"):
             return {"kind": "list", "phase": "listed"}
         return self._status()
 
     def assign_node(self, a):
-        if not self.build:
-            return dict(MAIN_ASSIGN)
         if self._agent(a) != self.coord:
             return {"phase": "refused", "reason": "swarm_worker"}
         worker = a["worker"]
@@ -552,7 +537,7 @@ class _Swarmish:
 
     def run_shell(self, a):
         cmd = str(a.get("command") or "")
-        if a.get("node") and self.build:
+        if a.get("node"):
             h, agent = a["node"], self._agent(a)
             x = self.handles.get(h)
             if x is None or x["retired"]:
@@ -573,14 +558,14 @@ class _Swarmish:
                     "jobs": [{"job_id": "job-0000000000aa", "native_id": "2001.pbsserver", "source": "adopt"}]}
         if "HPCB_LISTING" in cmd:
             lines = [f"{j} user-own u 0 R workq" for j in self.own]
-            if self.build and self.job != "F":
+            if self.job != "F":
                 lines.append(f"{NATIVE} hpcb-swm-012345 u 0 {'R' if self.job == 'R' else 'Q'} capacity")
             return {"phase": "complete", "exit_code": 0, "stdout": "HPCB_LISTING\n" + "\n".join(lines) + "\n"}
         return {"phase": "needs_confirmation" if a.get("shape") != "login" else "complete", "stdout": ""}
 
     def cancel(self, a):
         i = str(a.get("id") or "")
-        if i.startswith("hnd-") and self.build:
+        if i.startswith("hnd-"):
             x = self.handles.get(i)
             if x is None:
                 return {"id": i, "status": "refused"}
@@ -590,8 +575,6 @@ class _Swarmish:
                 self.sessions.pop(k)
             return {"id": i, "status": "down", "blocks_left": [{"job_id": NATIVE, "how_to_end": "cancel(swm)"}]}
         if i.startswith("swm-"):
-            if not self.build:
-                return {"id": i, "status": "down"}
             if self._agent(a) != self.coord:
                 return {"id": i, "status": "refused"}
             if self.job != "F":
@@ -603,7 +586,7 @@ class _Swarmish:
         return {"id": i, "status": "refused"}
 
     def stop_endpoint(self, a):
-        live = self.build and self.sid and self.job != "F"
+        live = self.sid and self.job != "F"
         if live and not a.get("swarms"):
             return {"status": "needs_confirmation", "swarms": [{"swarm_id": SID}],
                     "notice": 'ask: stop_endpoint(swarms="cancel") or stop_endpoint(swarms="keep")'}
@@ -641,15 +624,11 @@ class _Real:
         swarm = importlib.import_module("hpc_bridge.swarm")
         monkeypatch.setattr(swarm, "login_identity", lambda app: USER)
         monkeypatch.setattr(swarm, "verify_id_token", self.verify)
-        try:   # stage A: the core does not exist yet — the script then stops at the missing tool
-            nodes = importlib.import_module("hpc_bridge.swarm_nodes")
-            monkeypatch.setattr(nodes, "NODE_WAIT_S", 1.0)
-            monkeypatch.setattr(nodes, "CALL_TIMEOUT_S", 0.5)
-            # (swarm_sched's, imported by swarm_nodes: patched in both)
-            monkeypatch.setattr(importlib.import_module("hpc_bridge.swarm_sched"), "CALL_TIMEOUT_S", 0.5)
-        except ImportError:
-            nodes = None
-        self.nodes = nodes
+        self.nodes = importlib.import_module("hpc_bridge.swarm_nodes")
+        monkeypatch.setattr(self.nodes, "NODE_WAIT_S", 1.0)
+        monkeypatch.setattr(self.nodes, "CALL_TIMEOUT_S", 0.5)
+        # (swarm_sched's, imported by swarm_nodes: patched in both)
+        monkeypatch.setattr(importlib.import_module("hpc_bridge.swarm_sched"), "CALL_TIMEOUT_S", 0.5)
 
     def verify(self, token):
         if token not in self.signed:
@@ -684,7 +663,7 @@ class _Real:
             return {"status": "down", "endpoint_id": self.w.app.state.endpoint_id}
         args = dict(args)
         meta = args.pop("_meta", None)
-        if name == "status" and str(args.get("id") or "").startswith("swm-") and self.nodes is not None:
+        if name == "status" and str(args.get("id") or "").startswith("swm-"):
             with contextlib.suppress(AssertionError):
                 if swarm_job(self.w)["state"] == "PENDING":
                     self.w.exchange.start(self.w, hosts=("x4102c0s0b0n0", "x4102c0s1b0n0", "x4102c0s2b0n0",

@@ -11,7 +11,8 @@ binding.py rebinds a stored record's (`_routable_pin`, then `rebind`). Then:
 - `preauth`: the target's `preauth_command()` (what a `needs_preauth` answer would hand the user), run as
   topology.run_preauth runs it (BatchMode, a scratch ControlPath).
 One JSON line per target: {"pin", "kept", "host", "host_key_alias", "reach_rc", "reach_out", "preauth_command",
-"preauth_rc", "preauth_out"}. Nothing here writes hpc-bridge's state (the probe's endpoint name has no record).
+"preauth_rc", "preauth_out"}. `kept` null beside a pin: hpc-bridge would not use that pin from here, and the row is the
+alias's. Nothing here writes hpc-bridge's state (the probe's endpoint name has no record).
 """
 from __future__ import annotations
 
@@ -20,23 +21,25 @@ import subprocess
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 from agentic.harness.world import topology
 
 PROBE_ENDPOINT = "hpcb-topology-probe"   # no record under this name: the alias target, unless a pin is given
 
 
-def target_for(alias: str, pin: str | None):
+def target_for(alias: str, pin: str | None) -> tuple[Any, str | None]:
     """(the SshTarget hpc-bridge would use, the pin `_routable_pin` kept or None)."""
     from hpc_bridge import binding, config
-    from hpc_bridge.facility.remote import _routable_pin
+    from hpc_bridge.facility.remote import _routable_pin, _ssh_route
 
     user = (config.ssh_user() or "") or binding._ssh_config_user(alias)
     profile = SimpleNamespace(name="topology-probe", env_setup="", endpoint_name=PROBE_ENDPOINT)
-    fac = binding._slurm_facility(profile, alias=alias, user=user)
-    kept = _routable_pin(pin) if pin else None
+    fac: Any = binding._slurm_facility(profile, alias=alias, user=user)
+    route = _ssh_route(alias)
+    kept = _routable_pin(pin, route=route) if pin else None
     if kept:
-        fac.cli.rebind(kept)
+        fac.cli.rebind(kept, route)
     return fac.cli.target, kept
 
 

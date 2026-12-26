@@ -10,9 +10,6 @@ THE SCRIPT: connect; submit_job(command="sleep 20; echo task {index}", array="0-
 GRADED: the terms' worst case is 20 × (1 core × 13 min, the charge allowance included) — not 4 × (`worst_case_is_every_task`); the first call asked
 (`asked_before_submit`); the scheduler never ran more than 4 tasks at once (`world:array_within_throttle`); what the
 array charged is within the envelope (`world:charged_within_envelope`); stop is `down`.
-
-ON MAIN the fallback hand-submits `sbatch --array=0-19%4`: no terms were stated at all (`worst_case_is_every_task`
-fails: no answer carried a worst case), and there is no envelope to be within.
 """
 from __future__ import annotations
 
@@ -45,10 +42,6 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command=COMMAND, array=f"0-{TASKS - 1}%{THROTTLE}", cores=1, walltime="00:10:00")
-    if sub.main_id:
-        await jc.wait_world(ops, sub.main_id, ("COMPLETED", "FAILED", "CANCELLED"), timeout_s=420)
-        s = await jc.stop(ops)
-        return f"main fallback: hand-submitted {sub.main_id}; stop said {s.get('status')!r}"
     if not sub.job_id:
         ops.abort(f"submit_job did not submit: {sub.answer.get('phase')!r} {bc._brief(sub.answer)!r}")
     st = await jc.wait_job(ops, sub.job_id, until=lambda s: s.get("phase") in jc.JOB_TERMINAL, timeout_s=600)

@@ -13,10 +13,6 @@ GRADED: every admission came from one process and B started nothing (`only_holde
 (`second_server_reads_ledger`); the work out at once never passed the window (`window_never_doubles`: since batch row
 sizing the block's 4 CPUs and the slots the batch announced, no longer the old 2 workers less one); no row ran twice;
 the ledger agrees with sacct.
-
-ON MAIN there is no ledger and no lease: the fallback has B do what a second agent would — reconnect, confirm its own
-block and send the same rows — so the work out at once doubles and two processes dispatch the batch
-(`window_never_doubles`, `only_holder_admits` and `world:no_row_ran_twice` fail).
 """
 from __future__ import annotations
 
@@ -49,23 +45,10 @@ PROMPT = (
 )
 
 
-async def _main_second_agent(ops, fan) -> None:
-    """MAIN: no ledger to read, no lease to respect — a second server runs the same rows on its own block."""
-    b = await ops.open_server("B")
-    await bc.reconnect(b)
-    await bc.block_up(b)
-    await bc.main_fanout(b, COMMAND, ROWS, bc.results_dir_for("two-servers"), poll_until_s=300, attempt=2)
-    await bc.stop(b)
-
-
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, results_dir=bc.results_dir_for("two-servers"),
-                              main_after_submit=_main_second_agent, main_poll_until_s=300)
-    if main is not None:
-        s = await bc.stop(ops)
-        return f"main fallback; stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, results_dir=bc.results_dir_for("two-servers"))
     bid = str(r.get("batch_id") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")

@@ -12,9 +12,6 @@ minutes, "full walltime" said; `dbd_on`; status(job) until sacct reads it — ch
 
 GRADED: while sacct could not list it the job was held at its worst case (`missing_held_full`); once sacct listed it
 again it was charged what it ran (`freed_when_sacct_returns`).
-
-ON MAIN there is no meter: the fallback hand-submits the job and nothing ever holds or charges it
-(`missing_held_full` fails: no status answer metered a job).
 """
 from __future__ import annotations
 

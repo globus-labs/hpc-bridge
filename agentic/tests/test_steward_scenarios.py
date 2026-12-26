@@ -16,7 +16,8 @@ import pytest
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner
-from agentic.harness.world import node_actions, targets
+from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import node_actions, setup, targets
 from agentic.tests._support import SWEEP, _excluded, _sweep
 
 HERE = Path(__file__).resolve().parent
@@ -150,24 +151,24 @@ def test_the_sweep_boots_each_steward_profile_once_and_runs_its_cells_under_the_
 
 # ---- what the cells need of the harness ---------------------------------------------------------------------------------
 
-def test_a_stewards_profile_gives_every_cell_s_server_the_flag_and_every_other_sets_it_off(harness_run, monkeypatch):
+def test_a_stewards_profile_gives_every_cell_s_server_the_flag_and_every_other_sets_it_off(monkeypatch):
     """Stewards and node telemetry are on by default (2026-12-16): every cell's server is told, explicitly. On a
     stewards profile: on, with telemetry off (those cells were proven without node samples); anywhere else: off."""
-    env = harness_run._scenario_server_env
+    env = setup.scenario_server_env
     on = {"HPC_BRIDGE_STEWARDS": "1", "HPC_BRIDGE_TELEMETRY": "0"}
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
-    assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) == on   # any cell run there
-    assert env(types.SimpleNamespace(TAGS=["fake", "jobs"])) == {"HPC_BRIDGE_REACH": "1", **on}
-    assert env(types.SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_STEWARDS": "0"})) == {
+    assert env(ScenarioSpec(name="x", tags=["fake", "stop"])) == on   # any cell run there
+    assert env(ScenarioSpec(name="x", tags=["fake", "jobs"])) == {"HPC_BRIDGE_REACH": "1", **on}
+    assert env(ScenarioSpec(name="x", tags=["fake"], extra_env={"HPC_BRIDGE_STEWARDS": "0"})) == {
         "HPC_BRIDGE_STEWARDS": "0", "HPC_BRIDGE_TELEMETRY": "0"}       # a cell's own setting wins
-    assert env(types.SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_TELEMETRY": "1"})) == {
+    assert env(ScenarioSpec(name="x", tags=["fake"], extra_env={"HPC_BRIDGE_TELEMETRY": "1"})) == {
         "HPC_BRIDGE_STEWARDS": "1", "HPC_BRIDGE_TELEMETRY": "1"}
     for other in ("default", "aurora", "stewards_pbs"):
         monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps(other)))
-        got = env(types.SimpleNamespace(TAGS=["fake", "stop"]))
+        got = env(ScenarioSpec(name="x", tags=["fake", "stop"]))
         assert got == (on if other == "stewards_pbs" else {"HPC_BRIDGE_STEWARDS": "0"}), (other, got)
     monkeypatch.setenv("HPCB_TARGET_CAPS", "not json")
-    assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) == {"HPC_BRIDGE_STEWARDS": "0"}
+    assert env(ScenarioSpec(name="x", tags=["fake", "stop"])) == {"HPC_BRIDGE_STEWARDS": "0"}
 
 
 def _server(ran, *, exchange="hpcb-exchange-run1"):

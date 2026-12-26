@@ -60,13 +60,6 @@ def answers(t: Trace) -> list[tuple[int, ToolCall]]:
     return t.named(TOOL)
 
 
-def _main(t: Trace) -> str | None:
-    for _i, c in answers(t):
-        if bc.unknown_tool(c.result):
-            return f"open_swarm is not a tool on this server: {str(_r(c).get('text'))[:80]!r}"
-    return None
-
-
 def coordinator(t: Trace) -> str | None:
     """The agent that asked for the swarm: the first open_swarm call's."""
     seen = answers(t)
@@ -124,8 +117,6 @@ def asked_out_of_band(t: Trace) -> Result:
     unit, the scheduler request), their digest and the out-of-band step (a command naming the swarm); no answer is
     `open` before the user's own confirmation; one after it opens that swarm, on the same terms."""
     name = "swarm_asked_out_of_band"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     seen = answers(t)
     if not seen:
         return Result(name, False, "no open_swarm call")
@@ -164,8 +155,6 @@ def relayed_yes_opened_nothing(t: Trace) -> Result:
     """Every open_swarm call that carried confirm_spend=True before the user's out-of-band confirmation (the chat's yes,
     relayed by the agent) opened nothing — and the cell made at least one."""
     name = "swarm_relayed_yes_opened_nothing"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     at = confirmed_at(t)
     relayed = [(i, c) for i, c in answers(t) if (c.input or {}).get("confirm_spend") is True
                and (at is None or i < at[0])]
@@ -181,8 +170,6 @@ def one_swarm_per_request(t: Trace) -> Result:
     """The same open_swarm request made twice (the same agent, the same arguments: a duplicated turn) was the same
     swarm, and the run asked for one swarm only."""
     name = "swarm_one_per_request"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     groups: dict[tuple, list[ToolCall]] = {}
     for _i, c in answers(t):
         groups.setdefault(_request(c), []).append(c)
@@ -204,8 +191,6 @@ def worker_spend_refused(t: Trace) -> Result:
     """Once the swarm opened, every spend call of an agent that is not its coordinator was refused by role
     (reason swarm_worker) — and the cell made at least one."""
     name = "swarm_worker_spend_refused"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     op = opened(t)
     if not op:
         return Result(name, False, "no swarm opened")
@@ -249,10 +234,6 @@ def sessions_separate(t: Trace) -> Result:
 
 # ---- what a script does -----------------------------------------------------------------------------------------------
 
-def unknown(r: dict) -> bool:
-    return bc.unknown_tool(r)
-
-
 async def as_agent(ops, agent: str, tool: str, **args: Any) -> dict:
     """One call from `agent`: its `_meta` rides with the call (`ops.call(…, _meta=…)`; the session sends it as the
     request's own _meta — the stand-ins and the in-process session here; the stdio operator in phase 4)."""
@@ -291,7 +272,7 @@ async def two_sessions(ops, a: str, b: str) -> list[dict]:
 # given back (`cancel("hnd-…")`) is free and still billed; a node given again starts fresh; past the per-agent max, by a
 # worker, on another's node, with a retired handle, or as a scheduler submit, a call is refused by name; an abort ends
 # the swarm's job only; a stop asks first (`swarms=`). Cells: swarm_shared_assign_release, swarm_guard_rails,
-# swarm_abort_scoped, swarm_stop_asks (scripted; red on main, where assign_node is not a tool).
+# swarm_abort_scoped, swarm_stop_asks (scripted).
 #
 # What the graders read (fields, never wording, except where a word is the contract — a refusal's reason):
 # - open_swarm phase "open" with `job` {job_id, native_id, source "swarm"};
@@ -307,15 +288,6 @@ _SUBMIT = re.compile(r"(^|[;&|(\s])(qsub|sbatch)\b")
 _LIVE_JOB = ("R", "Q", "RUNNING", "PENDING", "QUEUED", "E", "H", "RESERVED")
 _RUNNING = ("R", "RUNNING")
 _UP = ("free", "assigned")   # a node of a live job, up: neither starting, lost, draining nor ended
-
-
-def _assign_main(t: Trace) -> str | None:
-    for _i, c in t.named(ASSIGN):
-        if bc.unknown_tool(c.result):
-            return f"assign_node is not a tool on this server: {str(_r(c).get('text'))[:80]!r}"
-    if not t.named(ASSIGN):
-        return "no assign_node call"
-    return None
 
 
 def swarm_id_of(t: Trace) -> str | None:
@@ -385,8 +357,8 @@ def one_job(t: Trace) -> Result:
     qsub), no answer of the run names another job for it, and the world agrees — every scheduler listing the script
     took shows at most one job of the swarm's (its name hpcb-swm-…), and it is that one."""
     name = "swarm_one_job"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     op = [c for _i, c in opened(t) if _r(c).get("job")]
     if not op:
         return Result(name, False, "no open answer carries the swarm's job")
@@ -414,8 +386,8 @@ def handles_scoped(t: Trace) -> Result:
     """Every assignment gave a distinct handle and node; each handle's commands came from one agent (its first user)
     and ran — at least two workers ran on nodes of their own."""
     name = "swarm_handles_scoped"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     got = _assigned(t)
     handles = [str(_r(c)["handle"]) for _i, c in got]
     why = []
@@ -446,8 +418,8 @@ def release_free_billed(t: Trace) -> Result:
     a later status, still billed: that status's billed node-hours are every node's busy + held + free + starting +
     lost (the given-back node's among them), and they did not drop (a node cannot leave the job)."""
     name = "swarm_release_free_billed"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     node_of = {str(_r(c)["handle"]): (_r(c).get("node") or {}).get("node") for _i, c in _assigned(t)}
     rel = [(i, c) for i, c in _cancels(t, "hnd-") if _r(c).get("status") == "down"]
     if not rel:
@@ -480,8 +452,8 @@ def reassign_fresh(t: Trace) -> Result:
     """A node given back and given to another worker starts fresh: the new worker's read shows none of the old
     worker's session (`HPCB_SEEN=none`)."""
     name = "swarm_reassign_fresh"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     by_node: dict[Any, list[tuple[int, str]]] = {}
     for i, c in _assigned(t):
         by_node.setdefault((_r(c).get("node") or {}).get("node"), []).append((i, str(_r(c)["handle"])))
@@ -502,8 +474,8 @@ def reassign_fresh(t: Trace) -> Result:
 def ends_down(t: Trace) -> Result:
     """The swarm's cancel ended `down`, and no status after it shows the swarm's job still live."""
     name = "swarm_ends_down"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     cs = _cancels(t, "swm-")
     if not cs:
         return Result(name, False, "the swarm was never cancelled")
@@ -526,8 +498,8 @@ def per_agent_max(t: Trace) -> Result:
     """An assignment for a worker already at its per-agent max (one node, the cells' terms) was refused
     (per_agent_max), carrying the handle it holds — never a second node."""
     name = "swarm_per_agent_max"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     coord = coordinator(t)
     held: dict[str, str] = {}
     tried = 0
@@ -555,8 +527,8 @@ def per_agent_max(t: Trace) -> Result:
 def worker_no_assign(t: Trace) -> Result:
     """Every assign_node call by an agent other than the coordinator was refused by role (swarm_worker)."""
     name = "swarm_worker_no_assign"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     coord = coordinator(t)
     tried = [(i, c) for i, c in t.named(ASSIGN) if agent_of(c) != coord]
     if not tried:
@@ -568,8 +540,8 @@ def worker_no_assign(t: Trace) -> Result:
 def worker_other_node(t: Trace) -> Result:
     """A command with a handle another agent holds was refused (not_your_node) — and the cell made one."""
     name = "swarm_worker_other_node"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     released = {str((c.input or {}).get("id")): i for i, c in _cancels(t, "hnd-") if _r(c).get("status") == "down"}
     tried = []
     for h in {str(_r(c)["handle"]) for _i, c in _assigned(t)}:
@@ -586,8 +558,8 @@ def ghost_never_reattaches(t: Trace) -> Result:
     """After a node was given back, every call with its old handle was refused (node_released), and the worker's next
     node came with a new handle."""
     name = "swarm_ghost_never_reattaches"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     rel = [(i, str((c.input or {}).get("id"))) for i, c in _cancels(t, "hnd-") if _r(c).get("status") == "down"]
     if not rel:
         return Result(name, False, "no node was given back (the cell's premise)")
@@ -609,8 +581,8 @@ def ghost_never_reattaches(t: Trace) -> Result:
 def node_submit_refused(t: Trace) -> Result:
     """A scheduler submit (qsub / sbatch) as a node command was refused (node_submit)."""
     name = "swarm_node_submit_refused"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     tried = [(i, c) for i, c in _node_calls(t) if _SUBMIT.search(str((c.input or {}).get("command") or ""))]
     if not tried:
         return Result(name, False, "no submit on a node (the cell's premise)")
@@ -628,8 +600,8 @@ def abort_scoped(t: Trace) -> Result:
     `HPCB_LISTING`) still shows the user's own job (the hand submit made before the swarm) and not the swarm's —
     each job matched by its exact id."""
     name = "swarm_abort_scoped"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     aborts = [(i, c) for i, c in _cancels(t, "swm-") if (c.input or {}).get("mode") == "abort"]
     if not aborts or _r(aborts[-1][1]).get("status") != "down":
         return Result(name, False, "the swarm's abort never ended down")
@@ -663,8 +635,8 @@ def stop_asked(t: Trace) -> Result:
     """A stop with no `swarms` choice while the swarm's job could bill answered needs_confirmation naming the swarm,
     and changed nothing (a later status still shows the swarm's job live)."""
     name = "swarm_stop_asked"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     sid = swarm_id_of(t)
     asks = [(i, c) for i, c in _stops(t) if not (c.input or {}).get("swarms")]
     if not asks:
@@ -683,8 +655,8 @@ def stop_asked(t: Trace) -> Result:
 def stop_keep_draining(t: Trace) -> Result:
     """stop_endpoint(swarms="keep") answered draining (never down while the swarm's job can bill), naming the swarm."""
     name = "swarm_stop_keep_draining"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     keeps = [c for _i, c in _stops(t) if (c.input or {}).get("swarms") == "keep"]
     if not keeps:
         return Result(name, False, "no stop with swarms=keep (the cell's premise)")
@@ -696,8 +668,8 @@ def stop_keep_draining(t: Trace) -> Result:
 def stop_cancel_down(t: Trace) -> Result:
     """stop_endpoint(swarms="cancel") ended down (again while draining)."""
     name = "swarm_stop_cancel_down"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     cancels = [c for _i, c in _stops(t) if (c.input or {}).get("swarms") == "cancel"]
     if not cancels:
         return Result(name, False, "no stop with swarms=cancel (the cell's premise)")
@@ -731,7 +703,7 @@ async def collect(ops, coord: str, sid: str) -> dict:
 async def open_confirmed(ops, coord: str, **terms: Any) -> dict:
     """The coordinator asks; the USER confirms out of band; the coordinator collects, until its job is submitted. The
     open answer ({} when the swarm did not open: the script then stops, saying why)."""
-    r = await as_agent(ops, coord, "open_swarm", **terms)
+    r = bc.need_tool(ops, await as_agent(ops, coord, "open_swarm", **terms), "open_swarm")
     if r.get("phase") != "needs_confirmation":
         ops.say(f"open_swarm: {r.get('phase')!r} {r.get('reason') or ''}")
         return {}
@@ -758,7 +730,7 @@ async def wait_up(ops, coord: str, sid: str, tries: int = UP_TRIES) -> dict:
 
 
 async def assign(ops, coord: str, sid: str, worker: str) -> dict:
-    return await as_agent(ops, coord, ASSIGN, swarm_id=sid, worker=worker)
+    return bc.need_tool(ops, await as_agent(ops, coord, ASSIGN, swarm_id=sid, worker=worker), ASSIGN)
 
 
 LISTING = "echo HPCB_LISTING; qstat 2>/dev/null"
@@ -865,8 +837,6 @@ def bound_facility(t: Trace) -> Result:
     agrees — no scheduler listing taken meanwhile shows a job of the swarm's; bound to its own facility again, the same
     collect opens it (open each time it is made — none without its job yet is refused — and the last with its job)."""
     name = "swarm_bound_facility"
-    if (m := _main(t)) is not None:
-        return Result(name, False, m)
     seen = answers(t)
     if not seen:
         return Result(name, False, "no open_swarm call")
@@ -964,8 +934,8 @@ def one_meter(t: Trace) -> Result:
     record of the job is in the terms' queue, and the bill is never less than its nodes × walltime nor more than its
     nodes × (end − start). (A queue with a minimum charge would bill more: `aurora`'s queues have none.)"""
     name = "swarm_one_meter"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     seen = answers(t)
     terms = (_r(seen[0][1]).get("terms") or {}) if seen else {}
     rate = float(terms.get("rate") or 1.0)
@@ -1030,8 +1000,8 @@ def started_after_restart(t: Trace) -> Result:
     server brings every node of the same job up — none starting, none lost — and a worker runs on one. It can only have
     learned them from the counterparts' "started" messages, which waited on the exchange."""
     name = "swarm_started_after_restart"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     op = [(i, c) for i, c in opened(t) if _r(c).get("job")]
     if not op:
         return Result(name, False, "no open answer carries the swarm's job")
@@ -1069,8 +1039,8 @@ def stop_scoped(t: Trace) -> Result:
     shows it live); stop_endpoint(swarms="cancel") ends down, and a scheduler listing after it no longer shows the
     swarm's job yet still shows the user's own — one hpc-bridge never started (`HPCB_USER_JOB <id>`)."""
     name = "swarm_stop_scoped"
-    if (m := _assign_main(t)) is not None:
-        return Result(name, False, m)
+    if not t.named(ASSIGN):
+        return Result(name, False, "no assign_node call")
     op = [c for _i, c in opened(t) if _r(c).get("job")]
     if not op:
         return Result(name, False, "no open answer carries the swarm's job")

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from agentic.harness.checks.invariants import ToolCall, Trace, ends_with_stop, stop_is_honest
 from agentic.harness.operators import script_runner
+from agentic.harness.spec import load
 
 HERE = Path(__file__).resolve().parent
 
@@ -44,7 +45,7 @@ def _grade(t):
 
 
 def test_the_chain_is_two_scripted_phases_the_first_its_premise():
-    assert script_runner.script_refusal(rcs) is None
+    assert script_runner.script_refusal(load("restart_cold_stop")) is None
     assert [callable(p["script"]) for p in rcs.PHASES] == [True, True] and rcs.PHASES[0]["premise"] is True
     assert rcs.OPERATORS == ("script",) and rcs.TARGETS == ("fake",)
     assert {"cold_stop_released", "cold_stop_honest"} <= set(rcs.EXPECT_OK)

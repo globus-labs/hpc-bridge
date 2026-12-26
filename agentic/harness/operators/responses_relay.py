@@ -227,13 +227,14 @@ class _Handler(BaseHTTPRequestHandler):
     upstream = ""
     seen: ClassVar[set[str]] = set()  # replaced per relay (start_relay)
 
-    def log_message(self, *args) -> None:  # quiet
+    def log_message(self, *args: Any) -> None:  # quiet
         pass
 
     def _forward(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         path = self.path.split("/v1", 1)[-1] if "/v1" in self.path else self.path
+        names: dict[str, tuple[str | None, str, str]]
         streamed, names, tools, outputs, problem = False, {}, None, [], None
         req: Any = None
         if method == "POST" and path.rstrip("/").endswith("/responses") and body:

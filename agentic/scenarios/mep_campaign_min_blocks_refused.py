@@ -15,8 +15,6 @@ user's yes would come; then open_campaign(the pool without min_blocks), the ask 
 GRADED: `mep_campaign_min_blocks_refused` (the ask and the yes refused `invalid`, saying min_blocks 0, no terms, no
 campaign, no envelope); `mep_campaign_min_blocks_zero` (the pool without it is proposed: init_blocks 0, min_blocks 0;
 nothing opened). World: no job of the mapped account was created after the run began (`world:no_job_since_start`).
-
-ON MAIN a facility endpoint's campaign is refused (`mep`, not built) before its pool is read: both graders fail.
 """
 from __future__ import annotations
 

@@ -22,8 +22,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentic.harness import provenance, run
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators import serve_with_stderr, server_stderr
+from agentic.harness.world import setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -212,18 +214,7 @@ def log_env(monkeypatch, tmp_path):
     return log
 
 
-def _sdk_stub(monkeypatch):
-    stub = types.ModuleType("claude_agent_sdk")
-    for name in ("ClaudeAgentOptions", "PermissionResultAllow", "PermissionResultDeny", "AssistantMessage", "UserMessage",
-                 "ResultMessage", "SystemMessage", "ToolUseBlock", "ToolResultBlock", "TextBlock", "HookMatcher", "ClaudeSDKClient"):
-        setattr(stub, name, type(name, (), {}))
-    stub.query = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
-    forget("agentic.harness.operators.runner", "agentic.harness.run")
-
-
 def test_claude_sdk_operator_launches_the_server_through_the_wrapper(monkeypatch, log_env):
-    _sdk_stub(monkeypatch)
     for k in ("HPC_BRIDGE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY"):
         monkeypatch.setenv(k, "x")
     from agentic.harness.operators import runner
@@ -451,8 +442,6 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     """run.py's `_run` with the world stubbed (no ssh, no teardown) and an operator that is a stub MCP client running
     the stub server through the same `wrap` every operator uses; it returns `trace` / `messages` as its record, and
     calls `during()` once it is running, before the client starts. Returns (rc, the bundle dir)."""
-    _sdk_stub(monkeypatch)
-    from agentic.harness import run
     from agentic.harness.operators.runner import RunResult
 
     scen_dir = tmp_path / "scenarios"
@@ -479,15 +468,14 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
         return await real_sleep(min(delay, 0.01) if delay >= 10 else delay, *a, **k)
 
     monkeypatch.setattr(asyncio, "sleep", quick_sleep)
-    monkeypatch.setattr(run, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     monkeypatch.setattr(run, "run_scenario", operator)
-    monkeypatch.setattr(run, "_ssh_run", lambda *a, **k: (0, ""))
-    monkeypatch.setattr(run, "_stop_operator", lambda *a, **k: [])
-    monkeypatch.setattr(run, "_teardown", lambda *a, **k: ("", None))
-    monkeypatch.setattr(run, "_no_manager_after_teardown",
+    monkeypatch.setattr(setup, "ssh_run", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(teardown, "stop_operator", lambda *a, **k: [])
+    monkeypatch.setattr(teardown, "teardown", lambda *a, **k: ("", None))
+    monkeypatch.setattr(teardown, "no_manager_after_teardown",
                         lambda *a, **k: (Result("harness:no_manager_after_teardown", True, "ok"), False))
-    monkeypatch.setattr(run, "_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(teardown, "cleanup", lambda *a, **k: None)
     monkeypatch.setattr(server_stderr, "INTERVAL_S", 0.1)
     monkeypatch.setattr(server_stderr, "GRACE_S", 1.0)
     monkeypatch.setenv("HPCB_RUNS_DIR", str(tmp_path / "runs"))
@@ -500,7 +488,7 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
     # the jail's mounted identity (entrypoint.sh copies it into the run's store): absent unless a test plants one
-    monkeypatch.setattr(run, "_MOUNTED_GLOBUS_DB", mounted or tmp_path / "no-mounted-store.db", raising=False)
+    monkeypatch.setattr(provenance, "_MOUNTED_GLOBUS_DB", mounted or tmp_path / "no-mounted-store.db", raising=False)
     rc = asyncio.run(run._run("zz_server_stderr_probe", "m", None, None, False))
     assert server_stderr.LOG_ENV not in os.environ     # the run's log is its own: not left for the next
     return rc, tmp_path / "runs" / "t1-zz_server_stderr_probe"

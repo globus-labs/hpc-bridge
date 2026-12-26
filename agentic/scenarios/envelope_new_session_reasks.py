@@ -10,9 +10,6 @@ server reconnects; submit_job B (the same size) without a yes — it must ask, n
 GRADED: the new session's first submit asked again, naming what remains (`reask_names_remaining`); nothing was
 submitted after the restart without the yes (`nothing_submitted_before_yes`); within the envelope
 (`world:charged_within_envelope`); the stop ended both (`stop_down_after_jobs`).
-
-ON MAIN the fallback hand-submits A and B: nothing asks after the restart (`reask_names_remaining` fails: no
-submit_job), and B went in without a yes (`nothing_submitted_before_yes` fails).
 """
 from __future__ import annotations
 
@@ -40,13 +37,9 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
-    a = await jc.submit(ops, envelope={"cap": 2}, **JOB)
+    await jc.submit(ops, envelope={"cap": 2}, **JOB)
     await ops.restart_server()
     await bc.reconnect(ops)
-    if a.main_id:
-        b = await jc.submit(ops, **JOB)
-        s = await jc.stop(ops)
-        return f"main fallback: hand-submitted {a.main_id}, {b.main_id}; stop said {s.get('status')!r}"
     r = await ops.call("submit_job", **JOB)
     ops.say(f"the new session's first submit_job: {r.get('phase')!r} ({r.get('reason')!r}): {bc._brief(r)}")
     if r.get("phase") == "needs_confirmation":

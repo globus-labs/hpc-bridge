@@ -11,9 +11,6 @@ line; collect and stop.
 GRADED: row 1 is `done`, truncated, stored at less than its full size, with a pointer and a tail, and no answer anywhere
 met the result limit (`big_output_truncated`); the file at the pointer holds what the result says
 (`world:big_output_on_disk`); every row is settled.
-
-ON MAIN the fallback's row 1 is a run_shell whose result is over the limit: the command ran, and none of its output or
-its exit code came back (`dispatch.failure_outcome`'s MaxResultSizeExceeded notice) — `big_output_truncated` fails.
 """
 from __future__ import annotations
 
@@ -48,12 +45,7 @@ PROMPT = (
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, main_poll_until_s=300)
-    if main is not None:
-        big = main.results.get(BIG_ROW) or {}
-        ops.say(f"main: row {BIG_ROW} answered {big.get('phase')!r}: {str(big.get('notice'))[:200]!r}")
-        s = await bc.stop(ops)
-        return f"main fallback; stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
     bid = str(r.get("batch_id") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")

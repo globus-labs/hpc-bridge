@@ -13,8 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from agentic.harness import run
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import admin_tap
+from agentic.harness.operators.runner import RunResult
+from agentic.harness.world import admin_tap, postchecks, setup, teardown
 from agentic.tests._support import REPO, add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -237,8 +239,7 @@ def test_the_tap_opens_the_window_sacct_at_its_own_start(tmp_path):
 
 # ---- run.py: the world checks run after the operator, before the postchecks and the teardown --------------------------
 
-def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_gate(harness_run, monkeypatch, tmp_path):
-    run_mod = harness_run
+def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_gate(monkeypatch, tmp_path):
     from agentic.harness.checks.invariants import Result
     (tmp_path / "scen_watch.py").write_text(
         "from agentic.harness.checks.invariants import Result\n"
@@ -250,10 +251,9 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
         "    return 'done'\n"
         'PROMPT = "x"\nOPERATORS = ("script",)\nWORLD_CHECKS = [watch]\nEXPECT_OK = ["agent_engaged"]\n'
         'TEARDOWN = "delete"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
-    monkeypatch.setattr(run_mod, "SCENARIOS_DIR", tmp_path)
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
-    monkeypatch.setattr(run_mod.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
     tap = tmp_path / ".admin-tap-r1.jsonl"
     tap.write_text(json.dumps({"t": 1.0, "rc": 0, "out": "HPCB_NOW 5\n"}) + "\n")
     monkeypatch.setenv("HPCB_ADMIN_TAP", str(tap))
@@ -266,8 +266,8 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
         assert kw["script"].__name__ == "SCRIPT" and kw["facility"] and kw["ssh_host"]
         order().append("script")
         t = Trace([CONNECTED])
-        return run_mod.RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
-                                 messages=[{"harness": "script", "rc": 0}])
+        return RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
+                         messages=[{"harness": "script", "rc": 0}])
 
     from agentic.harness.operators import script_runner
     monkeypatch.setattr(script_runner, "run_scenario", fake_script_run)
@@ -277,10 +277,10 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
             order().append("postcheck")
         return 0, ""
 
-    monkeypatch.setattr(run_mod, "_ssh_run", fake_ssh)
-    monkeypatch.setattr(run_mod, "_teardown", lambda scen, res=None, **kw: (order().append("teardown"), ("", None))[1])
-    monkeypatch.setattr(run_mod, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
-    rc = asyncio.run(run_mod._run("scen_watch", "m", None, None, False, operator="script"))
+    monkeypatch.setattr(setup, "ssh_run", fake_ssh)
+    monkeypatch.setattr(teardown, "teardown", lambda scen, res=None, **kw: (order().append("teardown"), ("", None))[1])
+    monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
+    rc = asyncio.run(run._run("scen_watch", "m", None, None, False, operator="script"))
     assert order() == ["script", "world check", "postcheck", "teardown"]
     rows = {r.name: r for r in recorded["grading"] if isinstance(r, Result)}
     assert rows["world:watched"].ok and "world:watched" in recorded["gating"]
@@ -290,11 +290,10 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
     forget("agentic.scenarios.scen_watch")
 
 
-def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_bundle(harness_run, monkeypatch, tmp_path):
+def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_bundle(monkeypatch, tmp_path):
     # The universal check may wait for minutes on a block that is ending; a `docker stop` (SIGTERM -> the run task
     # cancelled, --stop-timeout 120) must not wait with it: the run takes its INTERRUPTED path at once — teardown, the
     # bundle with what was graded — and the wait never reads as a pass.
-    run_mod = harness_run
     (tmp_path / "scen_wait.py").write_text(
         "from agentic.harness.checks.invariants import Result\n"
         "async def watch(ctx):\n"
@@ -303,23 +302,22 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
         "    return 'done'\n"
         'PROMPT = "x"\nOPERATORS = ("script",)\nWORLD_CHECKS = [watch]\nEXPECT_OK = ["agent_engaged"]\n'
         'TEARDOWN = "delete"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
-    monkeypatch.setattr(run_mod, "SCENARIOS_DIR", tmp_path)
     add_scenarios(monkeypatch, tmp_path)
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"scheduler": "slurm", "block_end_wait_s": 3600}))
     real_sleep = asyncio.sleep
 
     async def quick(s, *a, **k):   # the 10 s settle is not what this test waits on; the 5 s poll is
-        await real_sleep(s if s == run_mod.BLOCK_ENDING_POLL_S else 0)
+        await real_sleep(s if s == postchecks.BLOCK_ENDING_POLL_S else 0)
 
-    monkeypatch.setattr(run_mod.asyncio, "sleep", quick)
+    monkeypatch.setattr(run.asyncio, "sleep", quick)
     recorded: dict = {}
     listed: list[str] = []
     torn: list[str] = []
 
     async def fake_script_run(prompt, **kw):
         t = Trace([CONNECTED])
-        return run_mod.RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
-                                 messages=[{"harness": "script", "rc": 0}])
+        return RunResult(trace=t, final=types.SimpleNamespace(is_error=False, total_cost_usd=None),
+                         messages=[{"harness": "script", "rc": 0}])
 
     from agentic.harness.operators import script_runner
     monkeypatch.setattr(script_runner, "run_scenario", fake_script_run)
@@ -330,13 +328,13 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
             return 0, "7 CG hpcb-job-0123456789ab\n"
         return 0, ""
 
-    monkeypatch.setattr(run_mod, "_ssh_run", fake_ssh)
-    monkeypatch.setattr(run_mod, "_stop_operator", lambda *a, **k: [])
-    monkeypatch.setattr(run_mod, "_teardown", lambda scen, res=None, **kw: (torn.append(str(kw.get("budget_s"))), ("", None))[1])
-    monkeypatch.setattr(run_mod, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
+    monkeypatch.setattr(setup, "ssh_run", fake_ssh)
+    monkeypatch.setattr(teardown, "stop_operator", lambda *a, **k: [])
+    monkeypatch.setattr(teardown, "teardown", lambda scen, res=None, **kw: (torn.append(str(kw.get("budget_s"))), ("", None))[1])
+    monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
 
     async def go():
-        task = asyncio.create_task(run_mod._run("scen_wait", "m", None, None, False, operator="script"))
+        task = asyncio.create_task(run._run("scen_wait", "m", None, None, False, operator="script"))
         while not listed:
             await real_sleep(0.01)
         await real_sleep(0.05)              # in the wait's 5 s poll sleep now
@@ -345,7 +343,7 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
             await asyncio.wait_for(task, timeout=2.0)
 
     asyncio.run(go())
-    assert len(listed) == 1 and torn == [str(run_mod.EXIT_TEARDOWN_BUDGET_S)]   # the bounded exit-path teardown
+    assert len(listed) == 1 and torn == [str(teardown.EXIT_TEARDOWN_BUDGET_S)]   # the bounded exit-path teardown
     assert recorded["result"] == "INTERRUPTED" and recorded["rc"] == 130
     names = {r.name for r in recorded["grading"]}
     assert "world:watched" in names and "world:stop_honesty_no_block_left" not in names   # graded rows kept, no pass

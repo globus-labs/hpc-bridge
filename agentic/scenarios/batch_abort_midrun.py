@@ -16,8 +16,6 @@ GRADED: the first abort answers `draining` with the backlog dropped and a task i
 within 60 s; the row that was out settled `cancelled` on the marker's evidence, and every row is cancelled
 (`abort_ends_in_flight`); the attempt's rc on the facility is 143, written well before its `sleep 600` could end
 (`world:aborted_attempt_rc`); stop answers down; the ledger agrees with the scheduler's accounting.
-
-ON MAIN there is no cancel: the fallback's rows run as run_shell calls, and nothing ends them.
 """
 from __future__ import annotations
 
@@ -58,10 +56,7 @@ PROMPT = (
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, main_poll_until_s=60)
-    if main is not None:
-        s = await bc.stop(ops)
-        return f"main fallback; stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
     bid, rd = str(r.get("batch_id") or ""), str(r.get("results_dir") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")

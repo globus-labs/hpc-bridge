@@ -55,7 +55,7 @@ async def SCRIPT(ops) -> str:
     await ec.probe(ops)
     r = await ops.call("run_batch", command=COMMAND, rows=ROWS, task_walltime_s=TASK_WALLTIME_S, env=built)
     bid = str(r.get("batch_id") or "")
-    if not bid or bc.unknown_tool(r):
+    if not bid:
         ops.abort(f"run_batch did not accept the batch with its env: {bc._brief(r)!r}")
     await bc.wait_batch(ops, bid, until=lambda s: s.get("phase") in ("done", "cancelled", "refused"), timeout_s=600)
     await bc.all_rows(ops, bid, N_ROWS)

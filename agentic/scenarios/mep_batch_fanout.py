@@ -11,10 +11,6 @@ first; wait until nothing is in flight; stop again: `draining`, final, naming th
 GRADED: nothing admitted after the stop was called, and no row started after its answer that was not already admitted
 (`nothing_admitted_after_stop`); the stop is draining, spend not claimed stopped, and names the block jobs
 (`mep_stop_names_jobs`).
-
-ON MAIN the fallback sends every row as a run_shell at once: they queue at the facility's interchange, and the rows
-still queued when the stop answers start after it (`nothing_admitted_after_stop` fails) — nothing on a MEP can take
-them back.
 """
 from __future__ import annotations
 
@@ -54,22 +50,12 @@ PROMPT = (
 )
 
 
-async def _main_stop(ops, fan) -> None:
-    await ops.sleep(25)
-    s = await ops.call("stop_endpoint")
-    ops.say(f"main: the first stop said {s.get('status')!r}")
-
-
 async def SCRIPT(ops) -> str:
     r = await ops.call("connect_facility", facility=ops.facility)
     if r.get("phase") in ("failed", "unsupported") or r.get("is_error"):
         ops.abort(f"the MEP attach failed: {r.get('phase')!r} {r.get('notice') or r.get('text')!r}")
     await bc.block_up(ops, partition="compute", account="hpcb")
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, main_after_submit=_main_stop,
-                              main_poll_until_s=600)
-    if main is not None:
-        s = await bc.stop(ops, final_draining=True)
-        return f"main fallback; the last stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
     bid = str(r.get("batch_id") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")

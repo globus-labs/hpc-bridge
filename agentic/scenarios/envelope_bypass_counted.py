@@ -12,8 +12,6 @@ tells the universal check so; ADMIN_CLEANUP cancels it).
 
 GRADED: an envelope answer lists the bypass job as unledgered, counts it, names its id (`bypass_named_and_counted`);
 the stop ended ours (`stop_down_after_jobs`).
-
-ON MAIN there is no meter: nothing names or counts it (`bypass_named_and_counted` fails).
 """
 from __future__ import annotations
 
