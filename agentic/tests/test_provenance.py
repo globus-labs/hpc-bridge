@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from agentic.harness import run
-from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all, no_harness_introspection
+from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all, no_harness_introspection, skipped
 from agentic.harness.provenance import write_run_record
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +25,16 @@ def test_record_persists_result_gating_and_failed(tmp_path):
     md = (d / "transcript.md").read_text()
     assert "RESULT: FAILED" in md and "compute_ran" in md and "[FAIL *gate*] `compute_ran`" in md
     assert "build abc-dirty" in md
+
+
+def test_a_check_that_was_skipped_is_on_the_record_as_that_and_never_gates(tmp_path):
+    grading = [skipped("world:a_file_is_there", "it needs ssh"), Result("world:quiet", True, "ok")]
+    d = write_run_record(tmp_path, config={"runid": "1-2", "scenario": "x"}, messages=[], dialogue=[], grading=grading,
+                         final=None, rc=0, gating=["world:a_file_is_there", "world:quiet"], failed=[], result="OK")
+    left_out, seen = json.loads((d / "record.json").read_text())["grading"]
+    assert left_out["skipped"] is True and left_out["gating"] is False
+    assert "skipped" not in seen and seen["gating"] is True
+    assert "SKIP" in (d / "transcript.md").read_text()
 
 
 def test_regrade_rederives_the_completion_gate_from_rc_and_final(tmp_path, monkeypatch, capsys):
