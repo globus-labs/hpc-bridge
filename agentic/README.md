@@ -223,8 +223,9 @@ is `claude`, or `alcf` when there is an ALCF bearer and no `CLAUDE_CODE_OAUTH_TO
 same backend. A `claude` cell with `HPCB_SIM_BACKEND=alcf` needs both sign-ins: the bearer is minted, and the endpoint is
 asked whether it answers, as for a free operator. A run whose user nobody can play (an unknown backend, no ALCF bearer) is
 refused before the agent starts: `RESULT: SETUP FAILED`, exit 2. A model that stops answering in mid-run ends the run, which
-counts as not completed; no answer is made up for the user, and nothing is approved. The bundle's `human_sim_model` names
-the model.
+counts as not completed; no answer is made up for the user, and nothing is approved. Such a run is INFRA only when every
+failed check says no more than that something had not happened yet (`infra._NOT_YET`): any other keeps it FAILED. The
+bundle's `human_sim_model` names the model.
 
 **Other harnesses.** `HPCB_OPERATOR=codex|pi|hermes21 python -m agentic run <scenario>` runs the scenario under
 Codex, Pi or Hermes at the versions pinned in the Dockerfile, on the ALCF model (`HPCB_ALCF_*` in `.env`; the token is
