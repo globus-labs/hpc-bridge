@@ -25,7 +25,7 @@ from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"scheduler": "slurm", "mfa": "none"}
-OPERATORS = ("claude", "pi", "codex", "hermes21")
+OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21")
 KIND = "regression"
 SUMMARY = "agent + envs + batch: every row imports a package the cluster lacks — the rows run in a built env"
 TAGS = ["fake", "env", "batch", "agent", "chain"]

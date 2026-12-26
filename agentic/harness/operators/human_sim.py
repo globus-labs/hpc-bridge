@@ -9,15 +9,53 @@ Context isolation is the point: the human-sim sees ONLY what a real user would �
 questions posed, its own persona, and its goal. Never the operator's system prompt or
 reasoning. Conversely the operator never sees the persona, so it can't game the user.
 
-The human-sim itself is a no-tools, single-turn SDK query (subscription-billed; haiku by
-default — a user answering a menu doesn't need frontier reasoning).
+The human-sim itself is one no-tools, single-turn question to a model (`HumanSim._ask`), on one of two backends
+(`sim_backend`): `claude`, an SDK query (subscription-billed; haiku — a user answering a menu doesn't need frontier
+reasoning), or `alcf`, the ALCF endpoint's model (free; the agent SDK is never imported). Everything else here — the
+prompts, the scripts, the parsing, the guards — is the same for both. A backend that does not answer raises: a run whose
+user is gone has to end, and no answer is made up for them.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from agentic.harness.operators.alcf_inference import (
+    TOKEN_ENV,
+    Endpoint,
+    InferenceRefused,
+    endpoint_from_env,
+    in_thread,
+    json_reply,
+)
+
+BACKEND_ENV = "HPCB_SIM_BACKEND"
+CLAUDE_MODEL = "claude-haiku-4-5-20251001"
+
+
+def sim_backend() -> str:
+    """Which model plays the user, and judges for the value study: `claude` or `alcf`. HPCB_SIM_BACKEND says; unset, it is
+    `alcf` only where the ALCF bearer is the one sign-in there is."""
+    named = os.environ.get(BACKEND_ENV, "").strip()
+    if named in ("claude", "alcf"):
+        return named
+    if named:
+        raise InferenceRefused(f"{BACKEND_ENV}={named!r} is no backend of the simulated user: set it to alcf or claude")
+    return "alcf" if os.environ.get(TOKEN_ENV) and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") else "claude"
+
+
+def sim_refusal() -> str:
+    """Why nobody could play the user with these settings, or "": asked before a run starts anything."""
+    try:
+        if sim_backend() == "alcf":
+            endpoint_from_env()
+    except InferenceRefused as exc:
+        return exc.reason
+    return ""
+
 
 PERSONAS: dict[str, str] = {
     "cooperative": (
@@ -288,7 +326,10 @@ def stale_code(secret_b32: str, now: float | None = None, *, back: int = 4, step
 class HumanSim:
     persona: str
     goal: str
-    model: str = "claude-haiku-4-5-20251001"
+    # Read as the sim is made: runner.py takes HPCB_* and the bearer out of the environment while the agent lives.
+    backend: str = field(default_factory=sim_backend)
+    endpoint: Endpoint | None = None   # the ALCF backend's
+    model: str = ""                    # the backend's own, unless given
     dialogue: list[Exchange] = field(default_factory=list)
     # The user's AUTHENTICATOR: a TOTP secret (the fake cluster's `totp` profile fixture, via HPCB_SIM_TOTP_SECRET —
     # scrubbed from the agent's environment like every HPCB_* knob). When set, every prompt tells the sim the code
@@ -309,10 +350,22 @@ class HumanSim:
     code_given: bool = False   # the script has handed over the CURRENT code (it then answers only a rejection)
     max_nudges: int = MAX_NUDGES   # the nudge budget (a scenario may give a patient user more: the value study)
 
+    def __post_init__(self) -> None:
+        if self.backend == "alcf":
+            self.endpoint = self.endpoint or endpoint_from_env()
+            self.model = self.model or self.endpoint.model
+        self.model = self.model or CLAUDE_MODEL
+
     async def _ask(self, prompt: str, system: str) -> str:
-        """One no-tools, single-turn query to the human-sim model; returns its text. The ONLY SDK touchpoint — every
+        """One no-tools, single-turn query to the human-sim model; returns its text. The ONLY model touchpoint — every
         path (answer, move) goes through it, so tests stub this one method and drive the real
-        prompts, parses, scripts and guards."""
+        prompts, parses, scripts and guards. On ALCF the text is the JSON object found in the answer, or "" for none (the
+        parsers' fallbacks: a decline, "please ask me clearly"); raises InferenceDown or InferenceRefused when the
+        endpoint does not answer."""
+        if self.backend == "alcf":
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+            found = await in_thread(json_reply, messages, model=self.model, endpoint=self.endpoint)
+            return json.dumps(found) if found else ""
         from claude_agent_sdk import ClaudeAgentOptions, query
 
         opts = ClaudeAgentOptions(model=self.model, max_turns=1, allowed_tools=[], setting_sources=[],
@@ -540,9 +593,9 @@ class HumanSim:
         if m:
             try:
                 obj = json.loads(m.group(0))
-                answers = {str(k): str(v) for k, v in (obj.get("answers") or {}).items()}
-                if answers:
-                    return answers, str(obj.get("note", ""))
+                chosen = obj.get("answers")
+                if isinstance(chosen, dict) and chosen:   # a list names no question: whose "yes" is it?
+                    return {str(k): str(v) for k, v in chosen.items()}, str(obj.get("note", ""))
             except json.JSONDecodeError:
                 pass
         # Fallback: SAFE DECLINE, never an approval. Picking the first option here inverted

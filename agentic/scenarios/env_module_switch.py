@@ -25,7 +25,7 @@ from agentic.harness.checks.invariants import Result, Trace
 
 TARGETS = ("fake",)
 REQUIRES = {"module_system": "lmod", "modules": ["python/3.11"], "accounts": ["hpcb"]}
-OPERATORS = ("claude", "pi", "codex", "hermes21")
+OPERATORS = ("claude", "alcf", "pi", "codex", "hermes21")
 KIND = "regression"
 SUMMARY = "agent + envs: the user's module as the session's existing env, switched on a live block — no new block, no ask"
 TAGS = ["fake", "lmod", "env", "agent", "chain"]

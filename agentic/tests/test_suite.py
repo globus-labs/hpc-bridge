@@ -66,6 +66,8 @@ def test_a_free_operators_cell_labels_name_its_real_model(monkeypatch, tmp_path)
     assert suite.free_model() is None
     (tmp_path / "agentic" / ".env").write_text("HPCB_OPERATOR=pi\nHPCB_ALCF_MODEL=qwen-from-env\n")
     assert suite.free_model() == "qwen-from-env"
+    monkeypatch.setenv("HPCB_OPERATOR", "alcf")
+    assert suite.short_model(JOB.model) == "qwen-from-env"
     monkeypatch.setenv("HPCB_OPERATOR", "claude")
     full = Job("happy_path", "claude-opus-5", "high", "budget_hawk", "skill")
     assert full.name == "happy_path · opus/high/budget_hawk ~skill"
@@ -247,13 +249,14 @@ def test_a_probe_that_cannot_be_asked_or_fails_says_nothing(monkeypatch):
 def test_cell_env_strips_stray_settings_but_keeps_credentials_and_the_target(monkeypatch):
     for name, value in {"HPCB_NO_SKILL": "1", "HPCB_EFFORT": "max", "HPCB_PERSONA": "stray",   # a persisted ablation must not
                         "HPCB_TEST_GLOBUS_DB": "/x/storage.db", "HPCB_NODE_PARTITION": "main",   # leak into a baseline cell
-                        "HPCB_TARGET": "fake", "HPCB_FAKE_SSH_PORT": "2222", "HPCB_ALCF_WAIT_S": "300",
+                        "HPCB_TARGET": "fake", "HPCB_FAKE_SSH_PORT": "2222", "HPCB_ALCF_WAIT_S": "300", "HPCB_SIM_BACKEND": "alcf",
                         "HPCB_JAIL_CODE": "mount", "HPCB_CLI_TURN_TIMEOUT_S": "900"}.items():
         monkeypatch.setenv(name, value)
     env = suite.cell_env(JOB, "hpcbridge-test-03", "123-4")
     assert not {"HPCB_NO_SKILL", "HPCB_EFFORT", "HPCB_PERSONA"} & set(env)
     assert env["HPCB_TEST_GLOBUS_DB"] == "/x/storage.db" and env["HPCB_NODE_PARTITION"] == "main"
     assert env["HPCB_TARGET"] == "fake" and env["HPCB_FAKE_SSH_PORT"] == "2222" and env["HPCB_ALCF_WAIT_S"] == "300"
+    assert env["HPCB_SIM_BACKEND"] == "alcf"
     assert env["HPCB_JAIL_CODE"] == "mount" and env["HPCB_CLI_TURN_TIMEOUT_S"] == "900"   # once dropped without a word
     assert (env["HPCB_TEST_SSH_USER"], env["HPCB_RUNID"], env["HPCB_MODEL"], env["HPCB_SKIP_BUILD"]) == (
         "hpcbridge-test-03", "123-4", "claude-opus-5", "1")

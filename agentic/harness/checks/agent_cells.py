@@ -1,7 +1,7 @@
 """The AGENT cells for batch row sizing and block environments: a model drives the tools, and a SCRIPTED user answers
 what its turns leave open. Pure and SDK-free (scenarios import it on the host, as they import batch_checks).
 
-WHY A CHAIN. The free operators (pi, codex, hermes21) run one-shot turns: no persona, no AskUserQuestion, no user
+WHY A CHAIN. The free agent CLIs (pi, codex, hermes21) run one-shot turns: no persona, no AskUserQuestion, no user
 message mid-turn (midrun_hooks.operator_refusal). What they CAN drive is a seeded chain — a scripted first phase, then
 fresh one-shot sessions of the cell's operator (the returning-user cells' shape). So a cell here is:
 

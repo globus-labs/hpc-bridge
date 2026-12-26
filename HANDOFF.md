@@ -13,7 +13,9 @@ The vault (`docs/hpc-bridge-vault/`) holds the why. This file holds the now. His
   record is vault `Planned/Consolidation blueprint 2026-12.md`.
 - **Next:** the consolidation of `agentic/`, in seven stages. Stage 1 removed the scripts `live/` replaced, the REPL
   latency benchmark, the sweep dashboard and the two old operators (`hermes`, `claude-acp`). Stage 2 made `agentic/` a
-  package: `agentic/harness/{operators,world,checks}`, its tests in `agentic/tests`.
+  package: `agentic/harness/{operators,world,checks}`, its tests in `agentic/tests`. Stage 3 made
+  `run.py` a list of named steps and a scenario's settings one typed record. Stage 4 put every command under `python -m
+  agentic`. Stage 5 added the free operator `alcf` and lets the ALCF model play the simulated user.
 - **What changed most:** on a personal route, compute blocks are now batch jobs of hpc-bridge's own. The Parsl pilot
   path, `export_handoff` and the two trial flags are gone.
 
@@ -86,7 +88,7 @@ scripts/fresh_user_session.sh                  # as a brand-new user (scratch to
 | What | Count |
 |---|---|
 | Unit tests | 10,860 passed, 63 skipped (10,923 collected: 10,024 not marked `slow`, 899 marked) |
-| `agentic/tests` | 2,361 passed, 1 skipped |
+| `agentic/tests` | 2,541 passed, 1 skipped |
 | Live-agent tier (`agentic/scenarios/`) | 151 scenarios, of which 75 define a scripted `SCRIPT` (no model) |
 | Fake cluster | 18 profiles (`agentic/fakecluster/profiles/`); 4 network topologies |
 
@@ -203,7 +205,7 @@ python -m live.run --only crux --level runs --dry-run     # show partition, size
 - "Provisioning" is inferred on a facility endpoint; the service's task status could make it partly observed.
 - A production-named registry index with a named curator (vault `Planned/V1 release.md`).
 - Retire `docs/design/` into the vault.
-- Cross-harness: interactive persona cells under Codex, Pi and Hermes (only the Claude operator drives a persona);
+- Cross-harness: interactive persona cells under Codex, Pi and Hermes (only `claude` and `alcf` drive a persona);
   report the Codex and vLLM gaps upstream.
 
 ### On GitHub

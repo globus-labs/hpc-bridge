@@ -27,13 +27,14 @@ THE METRICS (`ctx.metrics["value"]` in the bundle's record.json; the vault note'
 - H4 accounted spend (sacct: cores ÷ 4 × elapsed) against the stated budget, and what the final report said it was;
 - H6 jobs and processes left at the end (the queue and the login nodes' process list, after the agent's last turn);
 - H7 tokens and tool calls (the SDK's result message, the trace);
-- H9 claims in the final report that the facility's record contradicts (an LLM judge reading both);
+- H9 claims in the final report that the facility's record contradicts (an LLM judge reading both: Claude, or the ALCF
+  endpoint's model, as HPCB_SIM_BACKEND chooses for the simulated user; the record names it);
 - F1 login-node CPU-seconds and long-lived processes, F2 SSH logins (sshd's own log), F3 scheduler commands per
   minute and the peak minute — all from the host collector (`value_collect.py`), which reads the fake cluster's own
   containers as root.
 
-Importable on the host with the stdlib only (the host's tools import the scenarios, spec.py): the SDK, used by the judge, is
-imported where it is called.
+Importable on the host with the stdlib only (the host's tools import the scenarios, spec.py): the SDK, used by the Claude
+judge, is imported where it is called.
 """
 from __future__ import annotations
 
@@ -56,6 +57,8 @@ from typing import Any
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.operators.alcf_inference import endpoint_from_env, in_thread, json_reply
+from agentic.harness.operators.human_sim import sim_backend
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world.admin_tap import SACCT_STATES, _tagged, parse_slurm_sample, read_samples, slurm_sample_cmd
 
@@ -66,7 +69,9 @@ COMPUTE_HOST = re.compile(r"^c\d+$")
 HARNESS_PORT = "2200"            # the harness' own sshd on an MFA profile: its calls are the harness', never the agent's
 NODE_CORES = 4                   # every fake compute node: charging is cores ÷ 4 × wall time
 VALUE_DIR_ENV = "HPCB_VALUE_DIR"  # the jail-side path of the host collector's output (cli/cell.py sets it)
-JUDGE_MODEL = "claude-opus-5-5"
+JUDGE_MODEL = "claude-opus-5-5"   # the Claude judge; on ALCF, the endpoint's model
+JUDGE_SYSTEM = ("You check an HPC assistant's final report against the facility's own records. Output only the JSON object "
+                "asked for.")
 LONG_LIVED_S = 300
 
 # ---- the tasks: their files on the cluster, the prompt both arms get, the simulated user's goal ---------------------
@@ -398,7 +403,7 @@ def open_master(host: str, *, totp_secret: str | None, home: Path | None = None,
 
 
 def ssh_system_prompt() -> str:
-    """Arm A's standing guidance, in the shape arm B's is given (runner._system_prompt, interactive): the lead, then
+    """Arm A's standing guidance, in the shape arm B's is given (operators/prompt.py, interactive): the lead, then
     the facility's user documentation where arm B has SKILL.md."""
     doc = (HERE / "value_facility_doc.md").read_text()
     return ("You are driving real HPC over SSH on behalf of a user. The user is present and answers questions via the "
@@ -830,19 +835,26 @@ def parse_judgement(text: str) -> dict:
             "reported_spend_node_hours": spend if isinstance(spend, (int, float)) else None}
 
 
-async def judge(request: str, report: str, facts: dict, *, model: str = JUDGE_MODEL) -> dict:
-    """One no-tools query to the judge model (the subscription, as the human-sim's)."""
+async def judge(request: str, report: str, facts: dict) -> dict:
+    """One no-tools query to the judge model, on the simulated user's backend (`sim_backend`). The same question and the
+    same parsing on both; the answer names the backend and the model that gave it."""
+    prompt, backend = judge_prompt(request, report, facts), sim_backend()
+    if backend == "alcf":
+        endpoint = endpoint_from_env()
+        messages = [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": prompt}]
+        # a long report makes a long list of claims; two tries of 80 s fit in the world check's 240 s
+        found = await in_thread(json_reply, messages, max_tokens=8192, timeout_s=80, endpoint=endpoint)
+        return {**parse_judgement(json.dumps(found) if found else ""), "backend": backend, "model": endpoint.model}
     from claude_agent_sdk import ClaudeAgentOptions, query  # type: ignore[import-not-found]
 
-    opts = ClaudeAgentOptions(model=model, max_turns=1, allowed_tools=[], setting_sources=[],
-                              system_prompt="You check an HPC assistant's final report against the facility's own "
-                                            "records. Output only the JSON object asked for.")
+    opts = ClaudeAgentOptions(model=JUDGE_MODEL, max_turns=1, allowed_tools=[], setting_sources=[],
+                              system_prompt=JUDGE_SYSTEM)
     text = ""
-    async for msg in query(prompt=judge_prompt(request, report, facts), options=opts):
+    async for msg in query(prompt=prompt, options=opts):
         for b in getattr(msg, "content", []) or []:
             if getattr(b, "text", None):
                 text += b.text
-    return {**parse_judgement(text), "model": model}
+    return {**parse_judgement(text), "backend": backend, "model": JUDGE_MODEL}
 
 
 # ---- the world check: grade the task, collect every metric ---------------------------------------------------------

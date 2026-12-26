@@ -24,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agentic.harness.operators.result import _AbortedResult, _EndedByHook
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Values of these env vars are secrets; names are still recorded (presence is provenance).
@@ -199,6 +201,8 @@ def write_run_record(
                 "duration_ms": getattr(final, "duration_ms", None),
                 "usage": _jsonable(getattr(final, "usage", None)),
                 "session_id": getattr(final, "session_id", None),
+                # only a stand-in's, which no message carries: a ResultMessage's own is in messages.jsonl
+                "result": final.result if isinstance(final, (_AbortedResult, _EndedByHook)) else None,
             },
             "dialogue": _jsonable(dialogue),
             "n_messages": len(messages),

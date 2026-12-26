@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import http.server
 import importlib
 import json
 import os
@@ -12,11 +13,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import types
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import agentic.scenarios
 from agentic.harness.checks import batch_checks as bc
@@ -49,6 +52,146 @@ def forget(*modules: str) -> None:
 def add_scenarios(monkeypatch, folder: Path) -> None:
     """The scenario files in `folder` are `agentic.scenarios` modules too, for this test."""
     monkeypatch.setattr(agentic.scenarios, "__path__", [*agentic.scenarios.__path__, str(folder)])
+
+
+# ---- a stub hpc-bridge server on stdio, and a run without the agent SDK -----------------------------------------------
+
+_STUB_SERVER = '''#!{python}
+"""A stand-in for the hpc-bridge server, over real MCP stdio: answers.json beside it has each tool's answers, in order (the
+last one repeats). It keeps the journal the real server keeps. Beside it, calls.jsonl is what reached it, and env.json the
+names in its environment (never their values)."""
+import json, os, time
+from pathlib import Path
+
+import anyio
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+
+HERE = Path(__file__).resolve().parent
+ANSWERS = json.loads((HERE / "answers.json").read_text())
+(HERE / "env.json").write_text(json.dumps(sorted(os.environ)))
+server = Server("endpoint", instructions="stub server")
+seen = []
+
+
+def note(row):
+    with (HERE / "calls.jsonl").open("a") as f:
+        f.write(json.dumps(row) + "\\n")
+
+
+@server.list_tools()
+async def tools():
+    return [types.Tool(name=name, description="stub " + name, inputSchema={{"type": "object", "properties": {{}}}})
+            for name in ANSWERS]
+
+
+@server.call_tool(validate_input=False)
+async def call(name, args):
+    seen.append(name)
+    answers = ANSWERS[name]
+    answer = answers[min(seen.count(name), len(answers)) - 1]
+    note({{"tool": name, "args": args}})
+    if answer == "HANG":
+        try:
+            await anyio.sleep_forever()
+        finally:
+            note({{"tool": name, "cancelled": True}})
+    if isinstance(answer, str):
+        raise RuntimeError(answer)
+    if os.environ.get("HPC_BRIDGE_JOURNAL"):
+        with open(os.environ["HPC_BRIDGE_JOURNAL"], "a") as f:
+            f.write(json.dumps({{"ts": time.time(), "ms": 1, "seq": len(seen), "tool": name, "args": args,
+                                "result": answer}}) + "\\n")
+    return answer
+
+
+async def main():
+    async with stdio_server() as (read, write):
+        await server.run(read, write, server.create_initialization_options())
+
+
+anyio.run(main)
+'''
+
+
+def stub_server(folder: Path, answers: dict[str, list]) -> Path:
+    """Write the stub server into `folder`: a program that takes any arguments, so it can stand where `uv run …
+    hpc-bridge` would. An answer is a payload, a string (the tool fails with it) or "HANG" (no answer until cancelled)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "answers.json").write_text(json.dumps(answers))
+    program = folder / "hpc-bridge-stub"
+    program.write_text(_STUB_SERVER.format(python=sys.executable))
+    program.chmod(0o755)
+    return program
+
+
+def stub_calls(program: Path) -> list[dict]:
+    """What reached the stub server, in order."""
+    log = program.with_name("calls.jsonl")
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def stub_env(program: Path) -> set[str]:
+    """The names in the environment that the stub server was started with."""
+    return set(json.loads(program.with_name("env.json").read_text()))
+
+
+_RUN_WITHOUT_SDK = '''
+import sys
+
+
+class NoSdk:
+    """The agent SDK as it is on a host: not there."""
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] == "claude_agent_sdk":
+            raise ModuleNotFoundError("No module named 'claude_agent_sdk'", name=name)
+
+
+sys.meta_path.insert(0, NoSdk())
+_, scenarios, scenario, operator, server = sys.argv
+
+import asyncio
+
+import agentic.scenarios
+from agentic.harness import run
+from agentic.harness.operators import cli_runner
+from agentic.harness.world import setup
+
+agentic.scenarios.__path__.append(scenarios)
+real_sleep = asyncio.sleep
+
+
+async def quick_sleep(delay, result=None):    # the pause before the world checks is 10 s at least
+    return await real_sleep(0 if delay >= 10 else delay, result)
+
+
+asyncio.sleep = quick_sleep
+setup.ssh_run = lambda cmd, **kw: (0, "")     # no cluster
+cli_runner._UV = server                       # the stub server, where `uv run … hpc-bridge` would start the real one
+sys.argv = ["run", scenario, "--operator", operator]
+run.main()
+'''
+
+
+def run_without_the_sdk(tmp_path: Path, scenario: str, operator: str, server: Path,
+                        env: dict[str, str] | None = None) -> tuple[int, str, Path]:
+    """`python -m agentic.harness.run` in a process of its own that cannot import the agent SDK: the scenario's source, the
+    operator, and the stub server it drives. Returns the exit code, what it printed, and the bundle's folder."""
+    scenarios, home, runs = tmp_path / "scenarios", tmp_path / "home", tmp_path / "runs"
+    for folder in (scenarios, home, runs):
+        folder.mkdir(exist_ok=True)
+    (scenarios / "zz_no_sdk.py").write_text(scenario)
+    own = {k: v for k, v in os.environ.items() if not k.startswith(("HPCB_", "HPC_BRIDGE_", "ALCF_", "GLOBUS_"))}
+    done = subprocess.run([sys.executable, "-c", _RUN_WITHOUT_SDK, str(scenarios), "zz_no_sdk", operator, str(server)],
+                          cwd=REPO, capture_output=True, text=True, timeout=120,
+                          env={**own, "PYTHONPATH": f"{REPO}{os.pathsep}{REPO / 'src'}", "HOME": str(home),
+                               "HPCB_RUNS_DIR": str(runs), "HPCB_RUNID": "no-sdk", "HPC_BRIDGE_USER_DIR": str(home / "gc"),
+                               "HPC_BRIDGE_SSH_USER": "hpcbridge-test-00", "HPC_BRIDGE_SSH_KEY": str(home / "key"),
+                               "HPC_BRIDGE_STATE_DIR": str(home / "state"), "HPC_BRIDGE_TEST_GUARD": "1", **(env or {})})
+    bundles = sorted(p.parent for p in runs.glob("*/record.json"))
+    assert len(bundles) == 1, done.stdout + done.stderr
+    return done.returncode, done.stdout + done.stderr, bundles[0]
 
 
 # ---- a call, and a script driven against a stand-in server ----------------------------------------------------------
@@ -775,6 +918,69 @@ def _spawn_operator(tmp_path: Path, delay_s: float = 2.5, go: Path | None = None
     while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() - t0 < 10:
         time.sleep(0.05)
     return op, int(pidfile.read_text()), marker
+
+
+# ---- a stand-in ALCF endpoint ----------------------------------------------------------------------------------------
+
+class FakeAlcf(NamedTuple):
+    base_url: str          # what HPCB_ALCF_BASE_URL names
+    requests: list[dict]   # each request it got, in order: {"path", "headers", "body"}, the body parsed
+
+    def settings(self) -> dict[str, str]:
+        """The environment that names this endpoint, as a jail gets it."""
+        return {"HPCB_ALCF_BASE_URL": self.base_url, "HPCB_ALCF_MODEL": "org/model", "ALCF_INFERENCE_TOKEN": "made-up"}
+
+
+def completion(content=None, *, calls=(), finish=None, **message) -> dict:
+    """A chat completion as vLLM writes it. `calls`: (tool name, arguments as text) pairs; `message`: more of its
+    message's fields (reasoning_content=…)."""
+    tool_calls = [{"id": f"call-{n}", "type": "function", "function": {"name": name, "arguments": args}}
+                  for n, (name, args) in enumerate(calls, start=1)]
+    return {"id": "chatcmpl-1", "object": "chat.completion", "model": "stand-in",
+            "choices": [{"index": 0, "finish_reason": finish or ("tool_calls" if tool_calls else "stop"),
+                         "message": {"role": "assistant", "content": content, "tool_calls": tool_calls, **message}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+
+@contextlib.contextmanager
+def fake_alcf(replies):
+    """An OpenAI-compatible server on this machine: a FakeAlcf. Each request takes the next of `replies` (a list, or any
+    iterable): a dict is a chat completion, answered with 200; an `(int status, body)` pair, or `(status, body,
+    headers)`, is sent as it is (a dict body as JSON, else text or bytes); a callable is given the request, as
+    `requests` keeps it, and returns one of those. A request past the last reply is refused with 400."""
+    queue, turn, got = iter(replies), threading.Lock(), []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            request = {"path": self.path, "headers": dict(self.headers), "body": body}
+            with turn:
+                got.append(request)
+                reply = next(queue, (400, {"error": {"message": "fake_alcf: no reply left for this request"}}))
+            if callable(reply):
+                reply = reply(request)
+            status, answer, *more = reply if isinstance(reply, tuple) else (200, reply)
+            data = answer if isinstance(answer, bytes) else (
+                answer if isinstance(answer, str) else json.dumps(answer)).encode()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):   # the client's own time limit passed
+                self.send_response(status)
+                for name, value in {"Content-Length": str(len(data)), **(more[0] if more else {})}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield FakeAlcf(f"http://127.0.0.1:{server.server_port}/v1", got)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 # ---- a script's own steps -------------------------------------------------------------------------------------------

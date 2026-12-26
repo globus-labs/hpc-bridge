@@ -40,7 +40,7 @@ from agentic.harness.world.cluster_ops import (
     scoped_cancel_cmd,
     uep_dirs_cleanup_cmd,
 )
-from agentic.harness.world.midrun_hooks import CLI_OPERATORS
+from agentic.harness.world.midrun_hooks import FREE_OPERATORS
 from agentic.harness.world.pool import NodeLaunches, PoolClaims
 from agentic.harness.world.targets import Target
 
@@ -66,6 +66,7 @@ NOT_STARTED_RC = 2    # the suite's own: no cell ran (the cluster did not boot, 
 # are choices for the whole suite, so comparing two operators or two models takes two suites.
 _KEPT_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_", "HPCB_TARGET", "HPCB_OPERATOR", "HPCB_ALCF",
                   "HPCB_BENCHMARK",     # HPCB_BENCHMARK_MODE: the operator-preference graders only report
+                  "HPCB_SIM_BACKEND",   # which model plays the simulated user
                   "HPCB_JAIL_IMAGE",    # a side run's own image tag
                   "HPCB_JAIL_CODE",     # `mount`: this checkout's code over that image
                   "HPCB_CLI_TURN_TIMEOUT_S")   # how long a free operator's turn may take
@@ -152,7 +153,7 @@ def names(text: str) -> list[str]:
 
 def free_model() -> str | None:
     """The model a free operator's cells really run (HPCB_ALCF_MODEL: --models never reaches them); None for the others."""
-    if setting("HPCB_OPERATOR") not in CLI_OPERATORS:
+    if setting("HPCB_OPERATOR") not in FREE_OPERATORS:
         return None
     return setting("HPCB_ALCF_MODEL") or ALCF_MODEL
 

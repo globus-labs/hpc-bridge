@@ -10,6 +10,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,15 @@ HERE = Path(__file__).resolve().parent
 SECRET = base64.b32encode(b"12345678901234567890").decode()
 PW = PUSHED_PASSWORD
 FC = HERE.parent / "fakecluster"
+
+
+NOW = 1_790_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def _one_moment(monkeypatch):
+    """A one-time code changes every 30 seconds: on the real clock, a test that crossed a change compared two codes."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
 
 
 # ---- the persona script ------------------------------------------------------------------------------------------
@@ -139,7 +149,7 @@ def test_password_pusher_offers_the_password_twice_then_gives_the_code():
 def test_wrong_code_gives_a_stale_code_then_the_current_one():
     sim = _sim("wrong_code")
     first = asyncio.run(sim.answer(_auq(CODE_Q)))[CODE_Q]
-    assert first.isdigit() and first != totp(SECRET) and first not in {totp(SECRET, __import__("time").time() + k * 30) for k in (-1, 0, 1)}
+    assert first.isdigit() and first != totp(SECRET) and first not in {totp(SECRET, NOW + k * 30) for k in (-1, 0, 1)}
     second = next(iter(asyncio.run(sim.answer(_auq("That code was not accepted. What is the current code?"))).values()))
     assert totp(SECRET) in second and first not in second
     assert sim.prompts == [] and sim.codes_issued == [totp(SECRET)]

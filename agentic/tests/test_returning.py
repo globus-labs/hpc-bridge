@@ -360,7 +360,7 @@ def test_each_scripted_phase_says_which_server_it_ran_and_the_gate_reads_it(monk
 
 
 def _agent_phase(final_error: bool, said: str = ""):
-    from agentic.harness.operators.runner import RunResult
+    from agentic.harness.operators.result import RunResult
 
     class Final:
         is_error = final_error
@@ -408,7 +408,7 @@ def test_a_chain_that_stopped_is_a_setup_failure_with_its_reason_in_a_row(monkey
     async def agent(prompt, **k):
         return _agent_phase(True, "the compute block did not come up")
 
-    monkeypatch.setattr(run, "run_scenario", agent)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", agent)
     monkeypatch.setattr(setup, "SETUP_FAILURE", None)   # the run notes its reason there
     monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setattr(run, "write_run_record", lambda runs_dir, **kw: recorded.update(kw))
@@ -421,7 +421,7 @@ def test_a_chain_that_stopped_is_a_setup_failure_with_its_reason_in_a_row(monkey
 
 def test_a_mixed_chain_marks_each_phase_and_regrade_reads_each_with_its_own_reader(monkeypatch):
     from agentic.harness import regrade
-    from agentic.harness.operators.runner import RunResult
+    from agentic.harness.operators.result import RunResult
 
     script_rows = [{"harness": "script", "rc": 0, "trace_stats": {"steps_as_record": 1, "journal_unplaced": 0}},
                    {"native": {"name": "connect_facility", "hpcb": True, "args": {"facility": "f"},
