@@ -56,6 +56,7 @@ from typing import Any
 
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world.admin_tap import SACCT_STATES, _tagged, parse_slurm_sample, read_samples, slurm_sample_cmd
 
 HERE = Path(__file__).resolve().parent
@@ -405,7 +406,7 @@ def ssh_system_prompt() -> str:
             "user documentation:\n\n" + doc)
 
 
-def prepare(scen, *, repo_root: Path | None = None, home: Path | None = None) -> dict[str, Any]:
+def prepare(scen: ScenarioSpec, *, repo_root: Path | None = None, home: Path | None = None) -> dict[str, Any]:
     """The arm's setup, just before the session; returns what the runner is handed (run_scenario's keywords). Both
     arms start in a neutral working directory. The SSH arm gets its ssh config, its shared connection (the user's one
     sign-in, timed), no MCP server, the facility's documentation as its guidance, and no HPC_BRIDGE_* environment."""
@@ -413,14 +414,14 @@ def prepare(scen, *, repo_root: Path | None = None, home: Path | None = None) ->
     work = home / "work"
     work.mkdir(parents=True, exist_ok=True)
     kw: dict[str, Any] = {"options": {"cwd": str(work)},
-                          "max_budget_usd": float(getattr(scen, "MAX_BUDGET_USD", 2.0) or 2.0),
+                          "max_budget_usd": float(scen.max_budget_usd),
                           # a patient user (both arms): up to MAX_NUDGES "carry on"s, each after NUDGE_DELAY_S — an
                           # agent that waits on a background watcher of its own ends its turns at once, and three
                           # immediate nudges ended the session before its jobs had (T7-A's second run)
-                          "max_nudges": int(getattr(scen, "MAX_NUDGES", 8)),
-                          "nudge_delay_s": float(getattr(scen, "NUDGE_DELAY_S", 45.0))}
+                          "max_nudges": int(scen.max_nudges),
+                          "nudge_delay_s": float(scen.nudge_delay_s)}
     _STATE.clear()
-    if getattr(scen, "ARM", None) == "ssh":
+    if scen.arm == "ssh":
         user = os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test")
         host = os.environ.get("HPC_BRIDGE_SSH_HOST", "login")
         key = os.environ.get("HPC_BRIDGE_SSH_KEY", str(home / ".ssh" / "test_key"))

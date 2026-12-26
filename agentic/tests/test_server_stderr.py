@@ -468,7 +468,6 @@ def _drive_run(monkeypatch, tmp_path, *, server_mode, client_mode, trace=None, m
         return await real_sleep(min(delay, 0.01) if delay >= 10 else delay, *a, **k)
 
     monkeypatch.setattr(asyncio, "sleep", quick_sleep)
-    monkeypatch.setattr(run, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     monkeypatch.setattr(run, "run_scenario", operator)
     monkeypatch.setattr(setup, "_ssh_run", lambda *a, **k: (0, ""))

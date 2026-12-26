@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentic.harness.checks.invariants import Result, Trace, result_json
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import setup
 from agentic.harness.world.admin_tap import TAP_ENV, TapReader
 from agentic.harness.world.cluster_ops import stop_here_cmd, stop_outcome
@@ -322,7 +323,7 @@ def _local_run(cmd: str, *, timeout: int = 60) -> tuple[int, str]:
         return 255, f"{type(exc).__name__}: {exc}"
 
 
-async def _postchecks(scen, res=None) -> list[Result]:
+async def _postchecks(scen: ScenarioSpec, res=None) -> list[Result]:
     """World-state assertions, run AFTER the agent but BEFORE teardown — the ordering is the
     grading integrity: harness cleanup (scancel/delete) must never mask what the agent left
     behind. Declarative: run cmd over SSH, then substring expectations on the output.
@@ -332,7 +333,7 @@ async def _postchecks(scen, res=None) -> list[Result]:
     results = []
     universal = _universal_postchecks(setup._scheduler(scen))
     login_hosts = setup._login_hosts() or [os.environ.get("HPC_BRIDGE_SSH_HOST", "")]
-    for pc in list(getattr(scen, "POSTCHECKS", [])) + universal:
+    for pc in [*scen.postchecks, *universal]:
         if "blocks" in pc:   # the universal check: job states + the stops' cancels; waits out an ending block
             if (why := _blocks_elsewhere(getattr(res, "trace", None))) is not None:
                 results.append(Result(f"world:{pc['name']}", True, f"not applicable: {why}"))
@@ -341,7 +342,7 @@ async def _postchecks(scen, res=None) -> list[Result]:
             results.append(await _no_block_left(pc["name"], pc["cmd"], pc["blocks"], cancelled=cancelled,
                                                 wait_s=_block_end_wait_s(), timeout=pc.get("timeout", 60),
                                                 ours=_our_jobs(getattr(res, "trace", None)),
-                                                keep=tuple(getattr(scen, "KEEP_RUNNING", ()) or ())
+                                                keep=tuple(scen.keep_running)
                                                 + tuple(_kept_jobs(getattr(res, "trace", None)))))
             continue
         # "on": "each_login" runs the check on EVERY login node (a round-robin pool: a manager process left on the
@@ -394,7 +395,7 @@ class WorldContext:
     metrics: dict = field(default_factory=dict)
 
 
-async def _world_checks(scen, res, metrics: dict | None = None) -> list[Result]:
+async def _world_checks(scen: ScenarioSpec, res, metrics: dict | None = None) -> list[Result]:
     """Scenario WORLD_CHECKS: async callables `fn(WorldContext) -> list[Result]` that observe the world for as long as
     they need — a queue watched for minutes after a stop — run AFTER the agent and BEFORE the
     POSTCHECKS and the teardown, for the postchecks' reason: the harness' own teardown (`gce stop`, the scoped scancel)
@@ -407,7 +408,7 @@ async def _world_checks(scen, res, metrics: dict | None = None) -> list[Result]:
                        endpoint_name=os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip(),
                        result=res, metrics=metrics if metrics is not None else {})
     out: list[Result] = []
-    for fn in getattr(scen, "WORLD_CHECKS", None) or []:
+    for fn in scen.world_checks:
         name = getattr(fn, "__name__", "world_check")
         try:
             got = await fn(ctx)

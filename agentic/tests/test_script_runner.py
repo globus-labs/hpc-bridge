@@ -19,6 +19,7 @@ from agentic.harness import run
 from agentic.harness.infra import Outcome, infra_reason
 from agentic.harness.operators import cli_runner, script_runner
 from agentic.harness.operators.cli_runner import trace_from_bundle_messages
+from agentic.harness.spec import load
 from agentic.harness.world.midrun_hooks import operator_refusal
 
 HERE = Path(__file__).resolve().parent
@@ -74,10 +75,15 @@ def _run(script, server: FakeServer, **kw):
 # ---- refusals ---------------------------------------------------------------------------------------------------------
 
 def test_a_scenario_without_a_script_is_refused_and_a_scripted_one_is_not():
-    import importlib
-    why = script_runner.script_refusal(importlib.import_module("agentic.scenarios.happy_path"))
+    why = script_runner.script_refusal(load("happy_path"))
     assert why and "'happy_path' defines no SCRIPT" in why and "HPCB_OPERATOR=script" in why
-    assert script_runner.script_refusal(importlib.import_module("agentic.scenarios.campaign_pool_scale_out")) is None
+    assert script_runner.script_refusal(load("campaign_pool_scale_out")) is None
+
+
+def test_run_says_which_scenarios_there_are_when_it_does_not_know_one(capsys):
+    assert asyncio.run(run._run("no-such-cell", "m", None, None, False)) == 2
+    out = capsys.readouterr().out
+    assert "unknown scenario 'no-such-cell'. Available: " in out and " happy_path, " in out and "__init__" not in out
 
 
 def test_run_refuses_the_script_operator_for_an_unscripted_scenario_with_a_setup_message(capsys):

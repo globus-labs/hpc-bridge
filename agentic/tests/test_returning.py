@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import tomllib
-import types
 from itertools import combinations
 from pathlib import Path
 
@@ -16,6 +15,7 @@ import pytest
 from agentic.harness import run
 from agentic.harness.checks import returning as ru
 from agentic.harness.checks.invariants import ToolCall, Trace
+from agentic.harness.spec import ScenarioSpec, load
 from agentic.harness.world import chain, node_actions, pairwise, prev_release, setup
 from agentic.harness.world.midrun_hooks import operator_refusal, seeded_chain
 from agentic.tests._support import add_scenarios, forget
@@ -394,23 +394,22 @@ def test_a_chain_stops_on_a_failed_premise_and_names_a_failed_world_change(monke
         ran.append(prompt)
         return _agent_phase(prompt == "s1", "script aborted: session 1: the compute block did not come up")
 
-    Scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
+    quiet = ScenarioSpec(name="x", interphase_delay_s=0)
     phases = [chain._phase_spec({"prompt": "s1", "premise": True}), chain._phase_spec("s2")]
-    out = asyncio.run(chain._run_chain(phases, Scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
+    out = asyncio.run(chain._run_chain(phases, quiet, model="m", effort=None, persona=None, user_goal="", no_skill=False,
                                      run_agent=agent))
     assert ran == ["s1"] and "premise" in out.chain_failure and "compute block did not come up" in out.chain_failure
 
     def world(ctx):
         raise RuntimeError("the endpoint's directory was not deleted")
     world.__name__ = "returning_world"
-    Scen.INTERPHASE_SETUP = [world]
+    broken = ScenarioSpec(name="x", interphase_delay_s=0, interphase_setup=[world])
     ran.clear()
-    out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], Scen, model="m", effort=None,
+    out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], broken, model="m", effort=None,
                                      persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok"] and "returning_world: RuntimeError: the endpoint's directory was not deleted" in out.chain_failure
     ran.clear()
-    Scen.INTERPHASE_SETUP = []
-    out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], Scen, model="m", effort=None,
+    out = asyncio.run(chain._run_chain([chain._phase_spec("ok"), chain._phase_spec("s2")], quiet, model="m", effort=None,
                                      persona=None, user_goal="", no_skill=False, run_agent=agent))
     assert ran == ["ok", "s2"] and out.chain_failure is None
 
@@ -482,9 +481,9 @@ def test_the_free_operators_drive_a_chain_that_opens_with_a_script_and_no_other(
     assert operator_refusal("someone-new", persona=None, phases=seeded, hooks=None) == "cross-restart chains (PHASES)"
     assert operator_refusal("claude", persona=None, phases=seeded, hooks=None) is None
     from agentic.harness.operators import script_runner
-    from agentic.scenarios import returning_all_well, returning_user
-    assert script_runner.script_refusal(returning_user) is None              # every phase brings its script
-    assert script_runner.script_refusal(returning_all_well) is not None      # an agent phase: not the script's
+    from agentic.scenarios import returning_all_well
+    assert script_runner.script_refusal(load("returning_user")) is None              # every phase brings its script
+    assert script_runner.script_refusal(load("returning_all_well")) is not None      # an agent phase: not the script's
     assert operator_refusal("pi", persona=None, phases=returning_all_well.PHASES, hooks=None) is None
 
 

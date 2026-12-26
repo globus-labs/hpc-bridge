@@ -16,6 +16,7 @@ import pytest
 from agentic.harness.checks import steward_checks as sw
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import node_actions, setup, targets
 from agentic.tests._support import SWEEP, _excluded, _sweep
 
@@ -156,18 +157,18 @@ def test_a_stewards_profile_gives_every_cell_s_server_the_flag_and_every_other_s
     env = setup._scenario_server_env
     on = {"HPC_BRIDGE_STEWARDS": "1", "HPC_BRIDGE_TELEMETRY": "0"}
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps("stewards")))
-    assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) == on   # any cell run there
-    assert env(types.SimpleNamespace(TAGS=["fake", "jobs"])) == {"HPC_BRIDGE_REACH": "1", **on}
-    assert env(types.SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_STEWARDS": "0"})) == {
+    assert env(ScenarioSpec(name="x", tags=["fake", "stop"])) == on   # any cell run there
+    assert env(ScenarioSpec(name="x", tags=["fake", "jobs"])) == {"HPC_BRIDGE_REACH": "1", **on}
+    assert env(ScenarioSpec(name="x", tags=["fake"], extra_env={"HPC_BRIDGE_STEWARDS": "0"})) == {
         "HPC_BRIDGE_STEWARDS": "0", "HPC_BRIDGE_TELEMETRY": "0"}       # a cell's own setting wins
-    assert env(types.SimpleNamespace(TAGS=["fake"], EXTRA_ENV={"HPC_BRIDGE_TELEMETRY": "1"})) == {
+    assert env(ScenarioSpec(name="x", tags=["fake"], extra_env={"HPC_BRIDGE_TELEMETRY": "1"})) == {
         "HPC_BRIDGE_STEWARDS": "1", "HPC_BRIDGE_TELEMETRY": "1"}
     for other in ("default", "aurora", "stewards_pbs"):
         monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps(_caps(other)))
-        got = env(types.SimpleNamespace(TAGS=["fake", "stop"]))
+        got = env(ScenarioSpec(name="x", tags=["fake", "stop"]))
         assert got == (on if other == "stewards_pbs" else {"HPC_BRIDGE_STEWARDS": "0"}), (other, got)
     monkeypatch.setenv("HPCB_TARGET_CAPS", "not json")
-    assert env(types.SimpleNamespace(TAGS=["fake", "stop"])) == {"HPC_BRIDGE_STEWARDS": "0"}
+    assert env(ScenarioSpec(name="x", tags=["fake", "stop"])) == {"HPC_BRIDGE_STEWARDS": "0"}
 
 
 def _server(ran, *, exchange="hpcb-exchange-run1"):

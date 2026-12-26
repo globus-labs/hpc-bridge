@@ -251,7 +251,6 @@ def test_world_checks_run_before_the_postchecks_and_the_teardown_and_their_rows_
         "    return 'done'\n"
         'PROMPT = "x"\nOPERATORS = ("script",)\nWORLD_CHECKS = [watch]\nEXPECT_OK = ["agent_engaged"]\n'
         'TEARDOWN = "delete"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
-    monkeypatch.setattr(run, "SCENARIOS_DIR", tmp_path)
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
@@ -303,7 +302,6 @@ def test_a_sigterm_during_the_wait_for_a_block_still_tears_down_and_writes_the_b
         "    return 'done'\n"
         'PROMPT = "x"\nOPERATORS = ("script",)\nWORLD_CHECKS = [watch]\nEXPECT_OK = ["agent_engaged"]\n'
         'TEARDOWN = "delete"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
-    monkeypatch.setattr(run, "SCENARIOS_DIR", tmp_path)
     add_scenarios(monkeypatch, tmp_path)
     monkeypatch.setenv("HPCB_TARGET_CAPS", json.dumps({"scheduler": "slurm", "block_end_wait_s": 3600}))
     real_sleep = asyncio.sleep

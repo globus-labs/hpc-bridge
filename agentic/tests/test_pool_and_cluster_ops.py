@@ -6,6 +6,7 @@ import shlex
 
 import pytest
 
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import setup
 from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
@@ -232,7 +233,7 @@ def test_every_cell_starts_without_a_token_store(monkeypatch):
     seen = []
     monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, "token store removed"))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-03")
-    setup._preclean_token_store(object())
+    setup._preclean_token_store(ScenarioSpec(name="x"))
     assert seen == [token_store_cleanup_cmd()]
 
 
@@ -242,9 +243,9 @@ def test_the_preclean_spares_an_untrusted_host_key_and_a_real_user(monkeypatch):
     seen = []
     monkeypatch.setattr(setup, "_ssh_run", lambda cmd, timeout=60, host=None: (seen.append(cmd), (0, ""))[1])
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "hpcbridge-test-00")
-    setup._preclean_token_store(type("S", (), {"TRUST_HOST_KEY": False})())
+    setup._preclean_token_store(ScenarioSpec(name="x", trust_host_key=False))
     monkeypatch.setenv("HPC_BRIDGE_SSH_USER", "jdoe")
-    setup._preclean_token_store(object())
+    setup._preclean_token_store(ScenarioSpec(name="x"))
     assert seen == []
     assert setup._is_pool_user("hpcbridge-test") and setup._is_pool_user("hpcbridge-test-12")
     assert not setup._is_pool_user("hpcbridge-tester") and not setup._is_pool_user("jdoe")

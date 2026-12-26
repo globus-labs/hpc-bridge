@@ -14,6 +14,7 @@ from pathlib import Path
 from agentic.harness import provenance
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators.runner import RunResult, run_scenario
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup
 
 
@@ -189,7 +190,7 @@ def _phase_label(spec: dict, operator: str) -> str:
     return operator
 
 
-async def _run_chain(phases, scen, *, model, effort, persona, user_goal, no_skill, run_agent=None, operator="claude",
+async def _run_chain(phases, scen: ScenarioSpec, *, model, effort, persona, user_goal, no_skill, run_agent=None, operator="claude",
                      facility: str = "", ssh_host: str = ""):
     """A cross-restart reuse CHAIN: each phase is a SEPARATE agent session (a fresh MCP server —
     the "restart"), sharing this run's facility id + pool user with NO teardown between. So a
@@ -209,7 +210,7 @@ async def _run_chain(phases, scen, *, model, effort, persona, user_goal, no_skil
     A failed interphase, or a `premise` phase that did not finish, stops the chain: the combined result's
     `chain_failure` says which and why, and run.py reports the cell SETUP FAILED (the phases after it would be graded
     against a world nobody made)."""
-    delay = max(0, int(getattr(scen, "INTERPHASE_DELAY_S", 25)))
+    delay = max(0, int(scen.interphase_delay_s))
     run_agent = run_agent or run_scenario
     mixed = any(spec.get("script") is not None or spec.get("when") is not None for spec in phases)
     results: list[RunResult] = []
@@ -248,9 +249,9 @@ async def _run_chain(phases, scen, *, model, effort, persona, user_goal, no_skil
             between = {"user_between_turns": True} if spec.get("user_between_turns") else {}
             r = await run_agent(prompt, repo_root=provenance.REPO_ROOT, model=model, effort=effort,
                                 persona=persona, user_goal=user_goal, ablate_skill=no_skill,
-                                max_turns=getattr(scen, "MAX_TURNS", 40),
+                                max_turns=scen.max_turns,
                                 extra_env=setup._scenario_server_env(scen),
-                                midrun_hooks=(getattr(scen, "MIDRUN_HOOKS", None) if not agent_ran else None),
+                                midrun_hooks=scen.midrun_hooks if not agent_ran else None,
                                 hook_runner=postchecks._run_hook, **between)
             agent_ran = True
         results.append(r)
@@ -276,7 +277,7 @@ def _phase_error(r: RunResult) -> str:
     return tail[-1][:400] if tail else "(it errored and said nothing)"
 
 
-async def _interphase_setup(scen, *, next_phase: int = 1, trace: Trace | None = None) -> str | None:
+async def _interphase_setup(scen: ScenarioSpec, *, next_phase: int = 1, trace: Trace | None = None) -> str | None:
     """World changes BETWEEN chain phases (scenario INTERPHASE_SETUP commands, run as the test user
     through the harness' own channel) — e.g. trust the cluster's host key the way a user does from
     their own terminal, so phase 2 can succeed where phase 1 was refused (unknown_host_key).
@@ -289,7 +290,7 @@ async def _interphase_setup(scen, *, next_phase: int = 1, trace: Trace | None = 
     ctx = InterphaseContext(next_phase=next_phase, trace=trace or Trace([]),
                             ssh=lambda cmd, timeout=240, host=None: setup._ssh_run(cmd, timeout=timeout, host=host),
                             login_hosts=setup._login_hosts())
-    for c in getattr(scen, "INTERPHASE_SETUP", []):
+    for c in scen.interphase_setup:
         if callable(c):
             print(f"interphase setup: {getattr(c, '__name__', 'callable')} (before phase {next_phase + 1})",
                   file=sys.stderr, flush=True)

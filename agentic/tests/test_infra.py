@@ -24,6 +24,7 @@ from agentic.harness.infra import (
     stream_death,
 )
 from agentic.harness.operators.runner import RunResult
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
@@ -223,7 +224,6 @@ def _scenario(tmp_path, monkeypatch, name="scen_infra"):
     (tmp_path / f"{name}.py").write_text('from agentic.harness.checks.invariants import compute_ran\nEXTRA_INVARIANTS = [compute_ran]\n'
                                          'PROMPT = "x"\nEXPECT_OK = ["agent_engaged", "compute_ran"]\n'
                                          'TEARDOWN = "keep"\nTRUST_HOST_KEY = False\nPOSTCHECK_DELAY_S = 0\n')
-    monkeypatch.setattr(run, "SCENARIOS_DIR", tmp_path)
     add_scenarios(monkeypatch, tmp_path)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
@@ -842,7 +842,6 @@ def test_no_two_world_checks_of_a_scenario_share_a_name(monkeypatch):
 
 def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
     # the details are what postchecks._postchecks writes (and the bundle keeps): read through the real thing
-    import types
 
     from agentic.harness.infra import absences, absent_only
     outputs = {"made": (0, ""), "harm": (0, "parsl 12"), "both": (0, "removed"), "rc": (1, ""), "ssh": (255, ""),
@@ -858,7 +857,7 @@ def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):
            {"name": "empty", "cmd": "empty", "expect_empty": True},
            {"name": "ok", "cmd": "ok", "expect_present": "MARK"},
            {"name": "jobs", "cmd": "jobs", "expect_present": "jobs=2; overlap=0;"}]
-    got = {r.name: r for r in asyncio.run(postchecks._postchecks(types.SimpleNamespace(POSTCHECKS=pcs)))}
+    got = {r.name: r for r in asyncio.run(postchecks._postchecks(ScenarioSpec(name="x", postchecks=pcs)))}
     assert got["world:made"].detail == "missing 'MARK' — output: ''" and absent_only(got["world:made"].detail, "MARK")
     assert absent_only(got["world:jobs"].detail, "jobs=2; overlap=0;")   # an expectation holding "; " reads whole
     for name in ("rc", "ssh"):   # a failed command beside the lack: no absence
@@ -1024,7 +1023,6 @@ def test_run_and_regrade_label_infra_past_a_world_check_nothing_that_ran_could_s
     scen_dir, runs = tmp_path / "scen", tmp_path / "runs"
     scen_dir.mkdir()
     (scen_dir / "scen_absent.py").write_text(_ABSENCE_SCENARIO)
-    monkeypatch.setattr(run, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))
@@ -1075,7 +1073,6 @@ def test_run_labels_infra_past_a_hook_that_never_fired_and_a_premise_never_met(m
     scen_dir, runs = tmp_path / "scen", tmp_path / "runs"
     scen_dir.mkdir()
     (scen_dir / "scen_nothing_ran.py").write_text(_NOTHING_RAN_SCENARIO)
-    monkeypatch.setattr(run, "SCENARIOS_DIR", scen_dir)
     add_scenarios(monkeypatch, scen_dir)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(run.asyncio, "sleep", lambda s: real_sleep(0))

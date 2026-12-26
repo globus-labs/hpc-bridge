@@ -74,6 +74,7 @@ from agentic.harness.operators.cli_runner import (
     label_servers,
 )
 from agentic.harness.operators.server_stderr import wrap
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world.midrun_hooks import (
     HookRunner,
     HookWatcher,
@@ -129,15 +130,13 @@ Script = Callable[["ScriptOps"], Awaitable[Any]]
 SessionFactory = Callable[[list[str], dict[str, str], str], contextlib.AbstractAsyncContextManager[Any]]
 
 
-def script_refusal(scen: Any) -> str | None:
+def script_refusal(scen: ScenarioSpec) -> str | None:
     """Why the script operator cannot drive `scen` (run.py: RESULT: SETUP FAILED), or None when it can."""
-    if callable(getattr(scen, "SCRIPT", None)):
+    if scen.script is not None:
         return None
-    phases = getattr(scen, "PHASES", None) or []
-    if phases and all(isinstance(p, dict) and callable(p.get("script")) for p in phases):
+    if scen.phases and all(isinstance(p, dict) and callable(p.get("script")) for p in scen.phases):
         return None   # a chain of scripted sessions (run.py `_phase_spec`): every phase brings its own
-    name = getattr(scen, "__name__", "?").rpartition(".")[2]
-    return (f"scenario {name!r} defines no SCRIPT — the script operator (HPCB_OPERATOR=script) drives only a scenario "
+    return (f"scenario {scen.name!r} defines no SCRIPT — the script operator (HPCB_OPERATOR=script) drives only a scenario "
             "that scripts its own tool calls (`async def SCRIPT(ops)`); run it under an agent operator")
 
 

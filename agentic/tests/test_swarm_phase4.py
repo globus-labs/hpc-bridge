@@ -29,6 +29,7 @@ import pytest
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner, script_runner
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import setup, targets
 from agentic.harness.world import signin_standin as ss
 from agentic.tests._support import (
@@ -210,7 +211,7 @@ def test_the_stand_in_confirm_is_the_products_own_and_its_token_opens_the_swarm(
 
 
 def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm():
-    stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
+    stand = ScenarioSpec(name="x", tags=["fake", "swarm", "scripted"], sign_in="stand-in")
     assert setup._scenario_server_env(stand) == {"HPC_BRIDGE_REACH": "1",   # recorded: never the key
                                                        "HPC_BRIDGE_STEWARDS": "0"}
     cmds = setup._signin_cmds(stand)
@@ -218,7 +219,7 @@ def test_run_gives_a_stand_in_cell_the_key_and_the_stand_ins_server_and_confirm(
     assert cmds["server_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "serve"]
     assert cmds["confirm_cmd"][-2:] == [str(HARNESS / "world" / "signin_standin.py"), "confirm"]
     assert "--offline" not in cmds["server_cmd"] and "integration" in cmds["server_cmd"]
-    assert setup._signin_cmds(SimpleNamespace()) == {}
+    assert setup._signin_cmds(ScenarioSpec(name="x")) == {}
 
 
 # ---- what the script operator gained ----------------------------------------------------------------------------------
@@ -733,7 +734,7 @@ def test_the_sign_in_key_reaches_the_server_and_the_confirm_but_never_the_record
     from agentic.harness import provenance
 
     _ready(monkeypatch, tmp_path)
-    stand = SimpleNamespace(TAGS=["fake", "swarm", "scripted"], SIGN_IN="stand-in")
+    stand = ScenarioSpec(name="x", tags=["fake", "swarm", "scripted"], sign_in="stand-in")
     key = ss.signin_env()[ss.KEY_ENV]
     cmds = setup._signin_cmds(stand)
     assert cmds["secret_env"] == {ss.KEY_ENV: key}

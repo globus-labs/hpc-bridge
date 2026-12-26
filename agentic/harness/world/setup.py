@@ -14,21 +14,21 @@ from pathlib import Path
 from typing import Any
 
 from agentic.harness import provenance
-from agentic.harness.spec import REACH_TAGS
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import topology
 from agentic.harness.world.cluster_ops import token_store_cleanup_cmd
 
 
-def _scenario_server_env(scen) -> dict[str, str]:
+def _scenario_server_env(scen: ScenarioSpec) -> dict[str, str]:
     """The env the scenario's hpc-bridge server gets beyond the harness's own: its EXTRA_ENV, plus HPC_BRIDGE_REACH=1
-    when it is about reach work (REACH_TAGS), plus the stewards' flags, always set (stewards and node telemetry are on
+    when it is about reach work (`ScenarioSpec.reach`), plus the stewards' flags, always set (stewards and node telemetry are on
     by default since 2026-12-16): HPC_BRIDGE_STEWARDS=1 on a cluster whose profile says `stewards = "on"`
     (fakecluster/profiles/stewards: every cell run there runs with stewards on), with HPC_BRIDGE_TELEMETRY=0 (those
     cells were proven without node samples), and HPC_BRIDGE_STEWARDS=0 everywhere else. A cell's own EXTRA_ENV wins.
     The one place every run path (an agent, a chain phase, a script) reads. The run's record keeps it
     (config["extra_env"]), so nothing secret goes here: the sign-in stand-in's key is `_signin_cmds`'s `secret_env`."""
-    env = dict(getattr(scen, "EXTRA_ENV", None) or {})
-    if REACH_TAGS & set(getattr(scen, "TAGS", None) or ()):
+    env = dict(scen.extra_env)
+    if scen.reach:
         env.setdefault("HPC_BRIDGE_REACH", "1")
     if str(_capabilities().get("stewards") or "") == "on":
         env.setdefault("HPC_BRIDGE_STEWARDS", "1")
@@ -43,10 +43,10 @@ def _scenario_server_env(scen) -> dict[str, str]:
 SIGN_IN_STAND_IN = "stand-in"
 
 
-def _signin_cmds(scen) -> dict[str, Any]:
+def _signin_cmds(scen: ScenarioSpec) -> dict[str, Any]:
     """The script operator's server_cmd and confirm_cmd for a `SIGN_IN = "stand-in"` scenario, and `secret_env`: the
     stand-in's key, which only those two processes get (never the record, a log or the harness's own env); else {}."""
-    if getattr(scen, "SIGN_IN", None) != SIGN_IN_STAND_IN:
+    if scen.sign_in != SIGN_IN_STAND_IN:
         return {}
     from agentic.harness.operators.cli_runner import _UV
     from agentic.harness.world.signin_standin import signin_env
@@ -64,10 +64,10 @@ def _capabilities() -> dict:
         return {}
 
 
-def _scheduler(scen) -> str:
+def _scheduler(scen: ScenarioSpec) -> str:
     """The cluster's scheduler for the world channel (squeue/scancel vs qstat/qdel): the TARGET's capability when the
     harness knows it (fake profiles carry it), else the scenario's `SCHEDULER` (aurora_pbs_bringup), else slurm."""
-    return str(_capabilities().get("scheduler") or getattr(scen, "SCHEDULER", "slurm"))
+    return str(_capabilities().get("scheduler") or scen.scheduler)
 
 
 # Captured at IMPORT: the mid-run chaos hooks fire while runner._scrubbed_agent_env has removed every HPCB_* variable
@@ -143,7 +143,7 @@ def _ssh_run(remote: str, *, timeout: int = 60, host: str | None = None) -> tupl
         return 255, f"{type(exc).__name__}: {exc}"
 
 
-def _seed_facility_cache(scen) -> None:
+def _seed_facility_cache(scen: ScenarioSpec) -> None:
     """Leftover LOCAL STATE, written into the jail's ~/.hpc-bridge BEFORE the agent starts — what a user who connected
     before comes back with:
     - SEED_FACILITY_CACHE = {ssh_host (or facility id): FacilityDetails-shaped dict} -> facilities.json, the BYO cache
@@ -153,8 +153,8 @@ def _seed_facility_cache(scen) -> None:
       as the plugin's LoginNodeStore keys them): an endpoint pinned to a login node by an earlier session."""
     import json
     state = Path(os.environ.get("HPC_BRIDGE_STATE_DIR") or (Path.home() / ".hpc-bridge"))
-    seeds = {"facilities.json": dict(getattr(scen, "SEED_FACILITY_CACHE", None) or {}),
-             "endpoints.json": {f"{r['alias']}::{r['name']}": dict(r) for r in getattr(scen, "SEED_LOGIN_PINS", None) or []}}
+    seeds = {"facilities.json": dict(scen.seed_facility_cache),
+             "endpoints.json": {f"{r['alias']}::{r['name']}": dict(r) for r in scen.seed_login_pins}}
     for fname, seed in seeds.items():
         if not seed:
             continue
@@ -165,14 +165,14 @@ def _seed_facility_cache(scen) -> None:
         print(f"seeded {fname}: {sorted(seed)} -> {p}", file=sys.stderr, flush=True)
 
 
-def _trust_host_key(scen) -> bool:
+def _trust_host_key(scen: ScenarioSpec) -> bool:
     """Seed the jail's known_hosts with the cluster's key BEFORE the agent starts — the harness' own channel connects
     once with `accept-new`, exactly what a user's first `ssh host` did on their own machine. Since the host-key
     boundary (#75) the plugin trusts only what the user's ssh already trusts, so a fresh jail (empty known_hosts)
     refuses first contact as UNKNOWN HOST KEY — every SSH scenario without a SETUP step failed that way on the
     first block-tier run after #75 (2026-09-05). `TRUST_HOST_KEY = False` keeps the jail cold: `unknown_host_key`
     tests that refusal. Returns whether the key is trusted (False also when the ssh failed)."""
-    if not getattr(scen, "TRUST_HOST_KEY", True):
+    if not scen.trust_host_key:
         print("host key: NOT pre-trusted (scenario tests the unknown-key refusal)", file=sys.stderr, flush=True)
         return False
     rc, out = _ssh_run("true", timeout=45)
@@ -240,7 +240,7 @@ def _is_pool_user(user: str | None = None) -> bool:
     return user == "hpcbridge-test" or user.startswith("hpcbridge-test-")
 
 
-def _preclean_token_store(scen) -> None:
+def _preclean_token_store(scen: ScenarioSpec) -> None:
     """Remove the pool user's login-node token store BEFORE the agent starts, as the teardown does after. Every cell
     starts from a fresh jail with no endpoint record, so the plugin can never prove a store already on the node is its
     own — since 0.1.18 it then refuses to replace it (review 2026-09-05 #5). A cell that died before its teardown
@@ -248,7 +248,7 @@ def _preclean_token_store(scen) -> None:
     `whoami` "Please log in again" on a stale store). Runs before SETUP, so a scenario can still place a store on
     purpose. Skipped for a scenario that keeps the host key UNTRUSTED (the harness ssh would trust it first — its
     accept-new writes the known_hosts the plugin reads) and for a non-pool user. Best-effort."""
-    if not getattr(scen, "TRUST_HOST_KEY", True) or not _is_pool_user():
+    if not scen.trust_host_key or not _is_pool_user():
         print("pre-run: token store left alone (untrusted-host-key scenario, or not a harness pool user)",
               file=sys.stderr, flush=True)
         return
@@ -256,11 +256,11 @@ def _preclean_token_store(scen) -> None:
     print(f"pre-run: {out.strip()[:120] if rc == 0 else f'token store cleanup rc={rc}'}", file=sys.stderr, flush=True)
 
 
-def _setup(scen) -> bool:
+def _setup(scen: ScenarioSpec) -> bool:
     """Precondition the world (scenario SETUP commands, run as the test user BEFORE the agent
     starts — e.g. saturate the partition). A failed setup aborts the run: grading an agent
     against a world that isn't in the intended state is meaningless."""
-    for c, host in _world_cmds(getattr(scen, "SETUP", [])):
+    for c, host in _world_cmds(scen.setup):
         where = f" [{host}]" if host else ""
         print(f"setup{where}: {c[:100]}…" if len(c) > 100 else f"setup{where}: {c}", file=sys.stderr, flush=True)
         rc, out = _ssh_run(c, timeout=240, host=host)
@@ -289,13 +289,13 @@ def _note_chain_failure(why: str) -> None:
     _SETUP_FAILURE = f"the chain stopped: {why.strip()[-900:]}"
 
 
-def _local_setup(scen, runner=None) -> bool:
+def _local_setup(scen: ScenarioSpec, runner=None) -> bool:
     """LOCAL_SETUP: shell commands run INSIDE THE JAIL before the agent starts — the CLIENT side of the world, which no
     remote command can shape: e.g. spend fail2ban's failed-auth budget from THIS address so the agent meets a login
     node that has banned it. Runs after SETUP (so remote baselines are recorded first). A failure aborts the run."""
     # shell=True on purpose: LOCAL_SETUP is scenario-authored shell (as SETUP is, over ssh), never user input
     run = runner or (lambda c: subprocess.run(c, shell=True, capture_output=True, text=True, timeout=600))  # noqa: S602
-    for c in getattr(scen, "LOCAL_SETUP", []) or []:
+    for c in scen.local_setup:
         print(f"local setup: {c[:100]}…" if len(c) > 100 else f"local setup: {c}", file=sys.stderr, flush=True)
         try:
             r = run(c)

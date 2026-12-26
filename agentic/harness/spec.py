@@ -189,10 +189,11 @@ def load(name: str) -> ScenarioSpec:
 
 def _names_used(mod: ModuleType) -> set[str]:
     """The names the module's own code reads or imports; none for a module with no file."""
-    if not mod.__file__:
+    file = getattr(mod, "__file__", None)
+    if not file:
         return set()
     used: set[str] = set()
-    for node in ast.walk(ast.parse(Path(mod.__file__).read_text())):
+    for node in ast.walk(ast.parse(Path(file).read_text())):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             used.add(node.id)
         elif isinstance(node, ast.Import | ast.ImportFrom):

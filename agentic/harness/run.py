@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
-import importlib
 import json
 import os
 import re
@@ -37,12 +36,11 @@ from agentic.harness.operators import server_stderr
 from agentic.harness.operators.proctree import become_subreaper
 from agentic.harness.operators.runner import RunResult, run_scenario
 from agentic.harness.provenance import write_run_record
+from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 from agentic.harness.world import chain, postchecks, setup, teardown
 from agentic.harness.world.admin_tap import TAP_ENV, read_samples
 from agentic.harness.world.midrun_hooks import operator_refusal
 from agentic.harness.world.targets import fill_prompt
-
-SCENARIOS_DIR = provenance.REPO_ROOT / "agentic" / "scenarios"
 
 
 def _short(d: dict, n: int = 72) -> str:
@@ -78,20 +76,10 @@ def _metrics_tail(metrics: dict[str, float | None]) -> str:
     return f"  (first result {secs:g} s)" if secs is not None else ""
 
 
-def _resolve_scenario(name: str) -> str:
-    """Forgive tab-completion and path forms: 'saturation.', 'saturation.py', and
-    'agentic/scenarios/saturation.py' all resolve to 'saturation'."""
-    n = Path(name.strip()).name
-    if n.endswith(".py"):
-        n = n[:-3]
-    return n.rstrip(".")
-
-
 @dataclass(frozen=True)
 class _Plan:
     """What this cell runs, who drives it and what they are told: settled before anything starts."""
-    scenario: str
-    scen: Any
+    scen: ScenarioSpec
     operator: str
     run_agent: Callable[..., Awaitable[RunResult]]   # the operator's runner
     model: str
@@ -173,46 +161,43 @@ async def _run(scenario: str, model: str, effort: str | None, persona: str | Non
 def _choose(scenario: str, model: str, effort: str | None, persona: str | None, no_skill: bool,
             operator: str) -> _Plan | None:
     """What to run, or None with the reason printed: there is no such scenario, or this operator cannot drive it."""
-    scenario = _resolve_scenario(scenario)
     try:
-        scen = importlib.import_module(f"agentic.scenarios.{scenario}")
-    except ModuleNotFoundError:
-        avail = sorted(p.stem for p in SCENARIOS_DIR.glob("*.py") if not p.stem.startswith("_"))
-        print(f"unknown scenario {scenario!r}. Available: {', '.join(avail)}")
+        scen = load(scenario)
+    except UnknownScenario as exc:
+        files = (provenance.REPO_ROOT / "agentic" / "scenarios").glob("*.py")
+        print(f"{exc}. Available: {', '.join(sorted(p.stem for p in files if not p.stem.startswith('_')))}")
         return None
 
     runid = os.environ.get("HPCB_RUNID", "local")
     target = os.environ.get("HPCB_TARGET", "globus1")
     ssh_host = os.environ.get("HPC_BRIDGE_SSH_HOST", "globus1.cs.uchicago.edu")
     # A scenario may pin a STABLE facility id (reuse chains); else it's per-run unique (named for the target).
-    facility = getattr(scen, "FACILITY_ID", None) or f"{target}-{runid}"
+    facility = scen.facility_id or f"{target}-{runid}"
     # PHASES => a cross-restart CHAIN: each phase is a separate agent session (fresh MCP server),
     # sharing this run's facility id so a later phase reattaches to an earlier phase's endpoint. A
     # single PROMPT is just the one-phase case.
     # Literal {facility} substitution, NOT str.format: a prompt may embed a code block with other
     # braces (e.g. a #21 probe's `f'{x}'`), which str.format would choke on with a KeyError.
     fill = lambda s: fill_prompt(s, facility=facility, ssh_host=ssh_host)  # noqa: E731 - two tokens, one place
-    phases = [chain._phase_spec(p, fill) for p in (getattr(scen, "PHASES", []) or [])]
+    phases = [chain._phase_spec(p, fill) for p in scen.phases]
     agent_prompts = [p["prompt"] for p in phases if p.get("script") is None and isinstance(p.get("prompt"), str)
                      and p.get("prompt")]
-    prompt = agent_prompts[0] if agent_prompts else fill(getattr(scen, "PROMPT", "") or "")
+    prompt = agent_prompts[0] if agent_prompts else fill(scen.prompt)
     # Interactive mode: persona from the CLI override, else the scenario's default.
-    persona = persona or getattr(scen, "PERSONA", None)
-    user_goal = fill(getattr(scen, "USER_GOAL", ""))
+    persona = persona or scen.persona
+    user_goal = fill(scen.user_goal)
 
     # Operator dispatch: every operator drives the SAME scenario + graders.
     # What an operator cannot drive yet is SKIPPED, never graded vacuously (midrun_hooks.operator_refusal): the CLI
     # operators are autonomous-only and serve `cmd` hooks through the server's journal.
-    reason = operator_refusal(operator, persona=persona, phases=getattr(scen, "PHASES", None),
-                              hooks=getattr(scen, "MIDRUN_HOOKS", None))
+    reason = operator_refusal(operator, persona=persona, phases=scen.phases, hooks=scen.midrun_hooks)
     if reason:
         print(f"RESULT: SKIPPED — the {operator} operator does not support {reason} yet")
         return None
     # A scenario may name the operators it is for (OPERATORS): a scripted proof has no prompt an agent could follow.
-    only = tuple(getattr(scen, "OPERATORS", ()) or ())
-    if only and operator not in only:
-        print(f"RESULT: SKIPPED — scenario {scenario!r} runs only under the {', '.join(only)} operator "
-              f"(HPCB_OPERATOR={only[0]}), not {operator}")
+    if scen.operators and operator not in scen.operators:
+        print(f"RESULT: SKIPPED — scenario {scen.name!r} runs only under the {', '.join(scen.operators)} operator "
+              f"(HPCB_OPERATOR={scen.operators[0]}), not {operator}")
         return None
     run_agent: Callable[..., Awaitable[RunResult]]
     if operator == "script":
@@ -224,7 +209,7 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         if why:
             print(f"RESULT: SETUP FAILED — {why}")
             return None
-        run_agent = functools.partial(_script_run, script=getattr(scen, "SCRIPT", None), facility=facility,
+        run_agent = functools.partial(_script_run, script=scen.script, facility=facility,
                                       ssh_host=ssh_host, world=setup._ssh_run, **setup._signin_cmds(scen))
         model = "script"
     elif operator in ("codex", "pi", "hermes21"):
@@ -236,9 +221,9 @@ def _choose(scenario: str, model: str, effort: str | None, persona: str | None, 
         model = os.environ.get("HPCB_ALCF_MODEL", "openai/gpt-oss-120b")
     else:
         run_agent = run_scenario
-    return _Plan(scenario=scenario, scen=scen, operator=operator, run_agent=run_agent, model=model, effort=effort,
-                 persona=persona, no_skill=no_skill, runid=runid, target=target, ssh_host=ssh_host, facility=facility,
-                 phases=phases, prompt=prompt, user_goal=user_goal)
+    return _Plan(scen=scen, operator=operator, run_agent=run_agent, model=model, effort=effort, persona=persona,
+                 no_skill=no_skill, runid=runid, target=target, ssh_host=ssh_host, facility=facility, phases=phases,
+                 prompt=prompt, user_goal=user_goal)
 
 
 def _config(plan: _Plan) -> dict[str, Any]:
@@ -248,10 +233,10 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "runid": plan.runid,
         "operator": plan.operator,
         "benchmark_mode": bool(os.environ.get("HPCB_BENCHMARK_MODE")),   # operator-preference graders report-only
-        "scenario": plan.scenario,
-        "kind": getattr(scen, "KIND", "regression"),
-        "tags": list(getattr(scen, "TAGS", [])),
-        "summary": getattr(scen, "SUMMARY", ""),
+        "scenario": scen.name,
+        "kind": scen.kind,
+        "tags": list(scen.tags),
+        "summary": scen.summary,
         "facility": plan.facility,
         "target": plan.target,
         "ssh_host": plan.ssh_host,
@@ -266,28 +251,28 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "model": plan.model,
         "effort": plan.effort,
         "ablate_skill": plan.no_skill,
-        "expect_ok": list(getattr(scen, "EXPECT_OK", [])),
-        "teardown": getattr(scen, "TEARDOWN", "delete"),
-        "setup": list(getattr(scen, "SETUP", [])),
-        "trust_host_key": bool(getattr(scen, "TRUST_HOST_KEY", True)),
-        "extra_env": setup._scenario_server_env(scen) or {},
-        "seed_facility_cache": sorted(getattr(scen, "SEED_FACILITY_CACHE", {}) or {}),
+        "expect_ok": list(scen.expect_ok or []),
+        "teardown": scen.teardown,
+        "setup": list(scen.setup),
+        "trust_host_key": scen.trust_host_key,
+        "extra_env": setup._scenario_server_env(scen),
+        "seed_facility_cache": sorted(scen.seed_facility_cache),
         "seed_login_pins": [f"{r.get('alias')}::{r.get('name')} -> {r.get('login_host')}"
-                            for r in getattr(scen, "SEED_LOGIN_PINS", None) or []],
-        "node_actions": bool(getattr(scen, "NODE_ACTIONS", False)),
-        "no_globus_db": bool(getattr(scen, "NO_GLOBUS_DB", False)),
-        "globus_db_secret": getattr(scen, "GLOBUS_DB_SECRET", None),
-        "postcheck_delay_s": getattr(scen, "POSTCHECK_DELAY_S", 10),
-        "cleanup": list(getattr(scen, "CLEANUP", [])),
-        "local_setup": list(getattr(scen, "LOCAL_SETUP", []) or []),   # run inside the jail before the agent
+                            for r in scen.seed_login_pins],
+        "node_actions": scen.node_actions,
+        "no_globus_db": scen.no_globus_db,
+        "globus_db_secret": scen.globus_db_secret,
+        "postcheck_delay_s": scen.postcheck_delay_s,
+        "cleanup": list(scen.cleanup),
+        "local_setup": list(scen.local_setup),   # run inside the jail before the agent
         "midrun_hooks": [{k: v for k, v in h.items() if k != "cmd"} | {"cmd": str(h.get("cmd", ""))[:200]}
-                         for h in (getattr(scen, "MIDRUN_HOOKS", None) or [])],
-        "targets": list(getattr(scen, "TARGETS", []) or []),
-        "requires": dict(getattr(scen, "REQUIRES", None) or {}),
-        "admin_setup": list(getattr(scen, "ADMIN_SETUP", []) or []),      # applied by run_smoke.sh via the admin channel
-        "admin_cleanup": list(getattr(scen, "ADMIN_CLEANUP", []) or []),
-        "admin_tap": dict(getattr(scen, "ADMIN_TAP", None) or {}) or None,   # sampled by run_smoke.sh (admin_tap.py)
-        "world_checks": [getattr(fn, "__name__", "?") for fn in getattr(scen, "WORLD_CHECKS", None) or []],
+                         for h in scen.midrun_hooks],
+        "targets": list(scen.targets),
+        "requires": dict(scen.requires),
+        "admin_setup": list(scen.admin_setup),      # applied by run_smoke.sh via the admin channel
+        "admin_cleanup": list(scen.admin_cleanup),
+        "admin_tap": dict(scen.admin_tap) if scen.admin_tap else None,   # sampled by run_smoke.sh (admin_tap.py)
+        "world_checks": [getattr(fn, "__name__", "?") for fn in scen.world_checks],
         "catalog_file": bool(os.environ.get("HPC_BRIDGE_CATALOG_FILE")),   # a per-cluster local catalog stood in for the registry
         "harness_ssh_port": os.environ.get("HPCB_HARNESS_SSH_PORT") or None,  # the world channel's sshd (MFA profiles)
         "scheduler": setup._scheduler(scen),                  # squeue/scancel vs qstat/qdel for the world channel
@@ -306,7 +291,7 @@ def _config(plan: _Plan) -> dict[str, Any]:
     }
 
 
-def _prepare(scen: Any, cell: _Cell) -> dict[str, Any] | None:
+def _prepare(scen: ScenarioSpec, cell: _Cell) -> dict[str, Any] | None:
     """The jail and the cluster as the scenario wants them. Returns what the value study hands the runner (nothing for any
     other scenario), or None: SETUP FAILED."""
     setup._install_topology()   # the ssh configs a topology's jail starts with: before anything connects
@@ -322,7 +307,7 @@ def _prepare(scen: Any, cell: _Cell) -> dict[str, Any] | None:
     # The value study (harness/checks/value_study.py): the arm's own setup (the SSH arm's shared connection, opened as the
     # user would before the session) and what the runner is handed (its options, the environment it hides).
     try:
-        return value_study.prepare(scen, repo_root=provenance.REPO_ROOT) if getattr(scen, "ARM", None) else {}
+        return value_study.prepare(scen, repo_root=provenance.REPO_ROOT) if scen.arm else {}
     except value_study.SetupError as exc:
         setup._note_setup_failure("value_study.prepare", "", 1, str(exc))
         print(f"RESULT: SETUP FAILED — scenario not run (the arm's setup failed): {str(exc)[:240]}")
@@ -333,18 +318,14 @@ def _prepare(scen: Any, cell: _Cell) -> dict[str, Any] | None:
 
 async def _drive(plan: _Plan, run_kw: dict[str, Any]) -> RunResult:
     """The operator at work: one session, or a chain of them."""
-    scen = plan.scen
     if plan.phases:
-        return await chain._run_chain(plan.phases, scen, model=plan.model, effort=plan.effort, persona=plan.persona,
+        return await chain._run_chain(plan.phases, plan.scen, model=plan.model, effort=plan.effort, persona=plan.persona,
                                       user_goal=plan.user_goal, no_skill=plan.no_skill, run_agent=plan.run_agent,
                                       operator=plan.operator, facility=plan.facility, ssh_host=plan.ssh_host)
     return await plan.run_agent(plan.prompt, repo_root=provenance.REPO_ROOT, model=plan.model, effort=plan.effort,
                                 persona=plan.persona, user_goal=plan.user_goal, ablate_skill=plan.no_skill,
-                                max_turns=getattr(scen, "MAX_TURNS", 40),
-                                extra_env=setup._scenario_server_env(scen),
-                                midrun_hooks=getattr(scen, "MIDRUN_HOOKS", None),
-                                hook_runner=postchecks._run_hook,
-                                **run_kw)
+                                max_turns=plan.scen.max_turns, extra_env=setup._scenario_server_env(plan.scen),
+                                midrun_hooks=plan.scen.midrun_hooks, hook_runner=postchecks._run_hook, **run_kw)
 
 
 def _show(res: RunResult, persona: str | None) -> None:
@@ -386,11 +367,11 @@ def _grade(plan: _Plan, cell: _Cell, res: RunResult) -> grading.Graded:
     return graded
 
 
-async def _check_world(scen: Any, cell: _Cell, res: RunResult, graded: grading.Graded) -> list[Result]:
+async def _check_world(scen: ScenarioSpec, cell: _Cell, res: RunResult, graded: grading.Graded) -> list[Result]:
     """World postchecks — AFTER the agent, BEFORE teardown (cleanup must not mask failures). Returns every row so far.
     The settle delay lets async releases land; long_job stretches it past the 600s idle-release window so "survived" is
     actually proven."""
-    delay = max(10, int(getattr(scen, "POSTCHECK_DELAY_S", 10)))
+    delay = max(10, int(scen.postcheck_delay_s))
     print(f"\n=== WORLD CHECKS (settling {delay}s first) ===")
     await asyncio.sleep(delay)
     # The scenario's own WORLD_CHECKS first (they may watch for minutes), then the declarative postchecks — both
@@ -414,7 +395,7 @@ async def _check_world(scen: Any, cell: _Cell, res: RunResult, graded: grading.G
     return list(cell.all_results)
 
 
-def _tear_down(scen: Any, cell: _Cell, res: RunResult) -> None:
+def _tear_down(scen: ScenarioSpec, cell: _Cell, res: RunResult) -> None:
     """Teardown HERE on the graded path (`_finish` covers the others), so the world it leaves behind can still decide the
     verdict: the after-teardown check gates a delete cell."""
     # The operator has returned; anything it left running (its MCP server above all) goes before the teardown, so a
@@ -461,7 +442,7 @@ def _verdict(plan: _Plan, cell: _Cell, res: RunResult, before_teardown: list[Res
     elif cell.failed and (infra := infra_reason(
             outcome_of(plan.operator, *agent_part(res.trace, res.messages), res.final), cell.failed,
             absences([(r.name, r.detail) for r in before_teardown if not r.ok],
-                     getattr(plan.scen, "POSTCHECKS", [])))):
+                     plan.scen.postchecks))):
         # The operator did nothing (no tool call of any kind) and its MODEL ENDPOINT's outage is on record (infra.py):
         # not a verdict on hpc-bridge. Its own rc, so a sweep counts it apart.
         cell.infra = infra
@@ -477,7 +458,7 @@ def _verdict(plan: _Plan, cell: _Cell, res: RunResult, before_teardown: list[Res
         cell.rc = 0
 
 
-def _finish(scen: Any, cell: _Cell, config: dict[str, Any], runs_dir: Path, server_log: Path | None) -> None:
+def _finish(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_dir: Path, server_log: Path | None) -> None:
     """However the run ended: the teardown it still owes, the scenario's cleanup, then the bundle. It awaits nothing, so a
     second signal cannot cut it short."""
     exit_path = not cell.torn_down   # setup failed, crashed, interrupted: bounded, so the bundle still gets written
@@ -492,7 +473,7 @@ def _finish(scen: Any, cell: _Cell, config: dict[str, Any], runs_dir: Path, serv
     _write_bundle(scen, cell, config, runs_dir, server_log)
 
 
-def _check_leftovers(scen: Any, cell: _Cell, exit_path: bool) -> None:
+def _check_leftovers(scen: ScenarioSpec, cell: _Cell, exit_path: bool) -> None:
     """The after-teardown check, still recorded (an interrupted cell is a likely leaker) — the verdict label stays what the
     path set. On an exit path the check probes AGAIN, last, now that the operator is gone (a late start would show here)."""
     try:
@@ -513,7 +494,7 @@ def _check_leftovers(scen: Any, cell: _Cell, exit_path: bool) -> None:
         print(f"after teardown: check failed to run ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
 
 
-def _write_bundle(scen: Any, cell: _Cell, config: dict[str, Any], runs_dir: Path, server_log: Path | None) -> None:
+def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_dir: Path, server_log: Path | None) -> None:
     """Provenance is written LAST and unconditionally — a crashed run still leaves its evidence (partial messages, whatever
     grading completed, the resolved config)."""
     res = cell.res
@@ -545,7 +526,7 @@ def _write_bundle(scen: Any, cell: _Cell, config: dict[str, Any], runs_dir: Path
         print(f"server stderr: not copied into the bundle ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
     finally:
         server_stderr.discard(server_log)
-    if rec is not None and getattr(scen, "VALUE_COLLECT", False):
+    if rec is not None and scen.value_collect:
         value_study.bundle_raw(rec)   # the host collector's raw samples and logs, beside the bundle's metrics
     if rec is not None and cell.endpoint_logs:
         # The evidence a post-mortem needs (manager + UEP logs, what the blocks wrote) — deleted on

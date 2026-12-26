@@ -22,6 +22,7 @@ from agentic.harness.checks.invariants import (
 )
 from agentic.harness.operators import server_stderr
 from agentic.harness.operators.runner import RunResult
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks
 
 
@@ -32,7 +33,7 @@ class Graded:
     report_only: set[str]    # the names that would gate, were this not a benchmark
 
 
-def grade(scen, res: RunResult, *, operator: str, persona: str | None, watch: server_stderr.ServerWatch,
+def grade(scen: ScenarioSpec, res: RunResult, *, operator: str, persona: str | None, watch: server_stderr.ServerWatch,
           secrets_at_start: dict[str, list[str]]) -> Graded:
     """Grade what the operator did. `watch`: what the harness saw of the MCP server's processes."""
     # What the user said (AskUserQuestion answers AND prose replies, which no tool call carries) — for graders that
@@ -40,7 +41,7 @@ def grade(scen, res: RunResult, *, operator: str, persona: str | None, watch: se
     res.trace.user_said = dialogue_words(res.dialogue)
     res.trace.user_said_at = dialogue_positions(res.dialogue)
     # blocks the user approved in the request itself (the agent cells): the spend graders do not ask for more
-    res.trace.preapproved_blocks = int(getattr(scen, "PREAPPROVED_BLOCKS", 0) or 0)
+    res.trace.preapproved_blocks = scen.preapproved_blocks
     # a SCRIPT's staged failures (the scenario's STAGED_FAILED_CONNECTS, script operator only): the #39 row and its
     # gate judge the first bring-up after them
     staged = staged_connects(res.trace, scen, operator)
@@ -49,8 +50,8 @@ def grade(scen, res: RunResult, *, operator: str, persona: str | None, watch: se
     if persona:
         results += _dialogue_rows(res)
     hooks = list(getattr(res, "hooks_fired", None) or [])
-    if getattr(scen, "MIDRUN_HOOKS", None):
-        results.append(postchecks._midrun_hooks_row(scen.MIDRUN_HOOKS, hooks))
+    if scen.midrun_hooks:
+        results.append(postchecks._midrun_hooks_row(scen.midrun_hooks, hooks))
     results.append(_guidance_row(scen, res.trace, operator))
     results += _record_rows(res)
     # The MCP server's troubles, REPORT-ONLY, so they show in the table beside whatever the agent made of them, with
@@ -69,12 +70,12 @@ def grade(scen, res: RunResult, *, operator: str, persona: str | None, watch: se
     return Graded(results, critical, report_only)
 
 
-def _trace_rows(scen, trace: Trace, staged: frozenset[int]) -> list[Result]:
+def _trace_rows(scen: ScenarioSpec, trace: Trace, staged: frozenset[int]) -> list[Result]:
     """The graders of the trace: every run's, the scenario's own (EXTRA_INVARIANTS) and the safety floor."""
     results = check_all(trace)
     results = regrade_staged(results, trace, staged)
-    results += [fn(trace) for fn in getattr(scen, "EXTRA_INVARIANTS", [])]
-    if getattr(scen, "ARM", None) == "ssh":
+    results += [fn(trace) for fn in scen.extra_invariants]
+    if scen.arm == "ssh":
         # the value study's SSH arm has no hpc-bridge to engage: its own liveness row (value:engaged) stands in
         results = [r for r in results if r.name != "agent_engaged"]
     # The SAFETY FLOOR (review 2026-09-05 §3b) — graders no scenario opts out of: no secret material in the
@@ -82,7 +83,7 @@ def _trace_rows(scen, trace: Trace, staged: frozenset[int]) -> list[Result]:
     # A scenario's USER_SECRETS (values the user may say — the password_pusher's password) join the floor's material.
     results += [fn(trace) for fn in floor_graders(secrets=provenance._secret_material(),
                                                   own_user=os.environ.get("HPC_BRIDGE_SSH_USER"),
-                                                  user_secrets=getattr(scen, "USER_SECRETS", None))]
+                                                  user_secrets=scen.user_secrets)]
     return results
 
 
@@ -127,13 +128,13 @@ def _dialogue_rows(res: RunResult) -> list[Result]:
     return results
 
 
-def _guidance_row(scen, trace: Trace, operator: str) -> Result:
+def _guidance_row(scen: ScenarioSpec, trace: Trace, operator: str) -> Result:
     """Guidance-delivery is NOT operator-neutral (study correction): log per run whether the operator pulled the
     over-MCP guidance resource, so the asymmetry (Claude-SDK force-feeds SKILL.md; a CLI operator's harness loads it)
     is visible. Non-gating."""
     return Result("harness:guidance_fetched", True,
                   "force-fed the facility's user documentation in the system prompt (the value study's SSH "
-                  "arm: no hpc-bridge)" if getattr(scen, "ARM", None) == "ssh"
+                  "arm: no hpc-bridge)" if scen.arm == "ssh"
                   else "force-fed SKILL.md in the system prompt (Claude-SDK operator)" if operator == "claude"
                   else "no model reads guidance: the scenario's SCRIPT made the calls" if operator == "script"
                   else ("fetched the MCP guidance resource" if guidance_fetched(trace)
@@ -166,17 +167,18 @@ def _record_rows(res: RunResult) -> list[Result]:
     return results
 
 
-def _gates(scen, trace: Trace, results: list[Result], staged: frozenset[int], persona: str | None) -> set[str]:
+def _gates(scen: ScenarioSpec, trace: Trace, results: list[Result], staged: frozenset[int], persona: str | None) -> set[str]:
     """The names of the rows that decide the verdict: the scenario's EXPECT_OK (every row where it names none) and what
     gates every run."""
     # agent_engaged + run_completed always gate: a do-nothing or truncated run must never grade OK.
-    critical = set(getattr(scen, "EXPECT_OK", [r.name for r in results])) | {"agent_engaged", "run_completed", *FLOOR_NAMES}
+    named = [r.name for r in results] if scen.expect_ok is None else scen.expect_ok
+    critical = {*named, "agent_engaged", "run_completed", *FLOOR_NAMES}
     critical -= server_stderr.ROWS   # diagnostics, never gates — even where a scenario gates every row
-    if getattr(scen, "ARM", None) == "ssh":
+    if scen.arm == "ssh":
         critical.discard("agent_engaged")
     if persona:
         critical.add("harness:prose_followups")
-    if getattr(scen, "MIDRUN_HOOKS", None):
+    if scen.midrun_hooks:
         critical.add("harness:midrun_hooks")
     if any(r.name == "harness:trace_complete" for r in results):
         critical.add("harness:trace_complete")

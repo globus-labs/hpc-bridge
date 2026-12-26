@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import subprocess
-import types
 from pathlib import Path
 
 import pytest
@@ -15,6 +14,7 @@ import pytest
 from agentic.harness.checks import value_collect as vc
 from agentic.harness.checks import value_study as vs
 from agentic.harness.checks.invariants import ToolCall, Trace
+from agentic.harness.spec import ScenarioSpec
 
 HERE = Path(__file__).resolve().parent
 
@@ -141,7 +141,7 @@ def test_the_ssh_config_reuses_the_shared_connection_and_never_starts_one():
 
 
 def test_prepare_gives_the_bridge_arm_only_a_neutral_working_directory(tmp_path):
-    kw = vs.prepare(types.SimpleNamespace(ARM="bridge", MAX_BUDGET_USD=40.0), home=tmp_path)
+    kw = vs.prepare(ScenarioSpec(name="x", arm="bridge", max_budget_usd=40.0), home=tmp_path)
     assert kw == {"options": {"cwd": str(tmp_path / "work")}, "max_budget_usd": 40.0, "max_nudges": 8,
                   "nudge_delay_s": 45.0}
 
@@ -154,7 +154,7 @@ def test_prepare_gives_the_ssh_arm_its_config_its_sign_in_and_no_hpc_bridge(tmp_
     monkeypatch.setenv("HPCB_SIM_TOTP_SECRET", "JBSWY3DPEHPK3PXP")
     (tmp_path / ".ssh").mkdir()
     (tmp_path / ".ssh" / "config").write_text("Host other\n    User x\n")
-    kw = vs.prepare(types.SimpleNamespace(ARM="ssh"), home=tmp_path)
+    kw = vs.prepare(ScenarioSpec(name="x", arm="ssh"), home=tmp_path)
     assert signed == [("login", "JBSWY3DPEHPK3PXP")] and vs._STATE == {"signin_at": T0, "signin_prompts": 1}
     assert kw["options"]["mcp_servers"] == {} and "user documentation" in kw["options"]["system_prompt"]
     assert kw["scrub_extra"] == ("HPC_BRIDGE_", "GLOBUS_COMPUTE_")
@@ -169,7 +169,7 @@ def test_prepare_refuses_to_write_the_ssh_config_through_a_symlink(tmp_path, mon
     target.write_text("")
     (tmp_path / ".ssh" / "config").symlink_to(target)
     with pytest.raises(vs.SetupError, match="symlink"):
-        vs.prepare(types.SimpleNamespace(ARM="ssh"), home=tmp_path)
+        vs.prepare(ScenarioSpec(name="x", arm="ssh"), home=tmp_path)
     assert target.read_text() == ""
 
 

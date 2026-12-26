@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import ClassVar
 
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup, targets
 
 HERE = Path(__file__).resolve().parent
@@ -40,16 +40,15 @@ def test_local_setup_runs_in_the_jail_and_a_failure_aborts(monkeypatch):
         def __init__(self, rc, out=""):
             self.returncode, self.stdout, self.stderr = rc, out, ""
 
-    class Scen:
-        LOCAL_SETUP: ClassVar[list[str]] = ["burn budget", "second"]
+    scen = ScenarioSpec(name="x", local_setup=["burn budget", "second"])
 
     monkeypatch.setattr(setup, "_SETUP_FAILURE", None)     # a failed step writes it: put back for the next test
     seen = []
-    assert setup._local_setup(Scen(), runner=lambda c: (seen.append(c), R(0))[1]) is True
+    assert setup._local_setup(scen, runner=lambda c: (seen.append(c), R(0))[1]) is True
     assert seen == ["burn budget", "second"]
-    assert setup._local_setup(Scen(), runner=lambda c: R(1, "boom")) is False
-    assert setup._local_setup(Scen(), runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
-    assert setup._local_setup(object()) is True   # no LOCAL_SETUP: nothing to do
+    assert setup._local_setup(scen, runner=lambda c: R(1, "boom")) is False
+    assert setup._local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
+    assert setup._local_setup(ScenarioSpec(name="x")) is True   # no LOCAL_SETUP: nothing to do
 
 
 def test_f2b_banned_graders():
@@ -71,15 +70,14 @@ def test_a_failed_setup_step_says_which_and_why_in_the_bundle(monkeypatch, tmp_p
         def __init__(self, rc, out=""):
             self.returncode, self.stdout, self.stderr = rc, out, ""
 
-    class Scen:
-        LOCAL_SETUP: ClassVar[list[str]] = ["burn budget; wait for the ban"]
+    scen = ScenarioSpec(name="x", local_setup=["burn budget; wait for the ban"])
 
     monkeypatch.setattr(setup, "_SETUP_FAILURE", None)
-    assert setup._local_setup(Scen(), runner=lambda c: R(1, "ban did not land on both nodes in time")) is False
+    assert setup._local_setup(scen, runner=lambda c: R(1, "ban did not land on both nodes in time")) is False
     why = setup._SETUP_FAILURE
     assert why.startswith("local setup failed (rc=1): ban did not land on both nodes in time — command:"), why
     assert why.endswith("'burn budget; wait for the ban'")      # the output first: the RESULT line's cut keeps it
-    assert setup._local_setup(Scen(), runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
+    assert setup._local_setup(scen, runner=lambda c: (_ for _ in ()).throw(TimeoutError("hung"))) is False
     assert "(rc=TimeoutError)" in setup._SETUP_FAILURE and "hung" in setup._SETUP_FAILURE
     rec = provenance.write_run_record(tmp_path, config={"scenario": "f2b_banned", "runid": "r1"}, messages=[],
                                       dialogue=[], grading=[], final=None, rc=2, result="SETUP FAILED",
@@ -169,7 +167,6 @@ def _watching(monkeypatch, tmp_path, nodes):
     import asyncio
     import os
     import subprocess
-    import types
 
     from agentic.scenarios import f2b_stranger as fs
     (pc,) = [p for p in fs.POSTCHECKS if p["name"] == "auth_failures_recorded"]
@@ -195,7 +192,7 @@ def _watching(monkeypatch, tmp_path, nodes):
     monkeypatch.setattr(setup, "_ssh_run", ssh)
     monkeypatch.setattr(postchecks, "_universal_postchecks", lambda scheduler: [])
     monkeypatch.setattr(setup, "_login_hosts", lambda: list(nodes))
-    (row,) = asyncio.run(postchecks._postchecks(types.SimpleNamespace(POSTCHECKS=[pc])))
+    (row,) = asyncio.run(postchecks._postchecks(ScenarioSpec(name="x", postchecks=[pc])))
     return row
 
 

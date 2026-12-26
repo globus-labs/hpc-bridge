@@ -19,6 +19,7 @@ from agentic.harness import run
 from agentic.harness.checks import agent_cells as ac
 from agentic.harness.checks import agent_checks as ak
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
+from agentic.harness.spec import ScenarioSpec, load
 from agentic.harness.world import chain, targets
 from agentic.harness.world.midrun_hooks import CLI_OPERATORS, operator_refusal
 from agentic.tests._support import _Ctx as _World
@@ -137,7 +138,7 @@ def test_a_follow_up_turn_is_composed_from_the_conversation_and_runs_only_on_an_
             return _result(Trace([connect(0), batch(0, **SIZE)], ["It would start 3 CPUs. OK?"], [2]))
         return _result(Trace([connect(0), batch(0, confirm=True, out="admitting", **SIZE), stop(0)], ["done"], [3]))
 
-    scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
+    scen = ScenarioSpec(name="x", interphase_delay_s=0)
     out = asyncio.run(chain._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="",
                                      no_skill=False, run_agent=agent, operator="pi"))
     assert len(prompts) == 2 and out.chain_failure is None         # turn 3 skipped: turn 2 stopped, nothing open
@@ -918,7 +919,7 @@ def test_the_chain_hands_the_operator_user_between_turns(monkeypatch):
     async def agent(prompt, **k):
         seen.append(k.get("user_between_turns"))
         return _result(Trace([connect(0), stop(0)], ["done"], [2]))
-    scen = types.SimpleNamespace(INTERPHASE_DELAY_S=0, INTERPHASE_SETUP=[])
+    scen = ScenarioSpec(name="x", interphase_delay_s=0)
     asyncio.run(chain._run_chain(phases, scen, model="m", effort=None, persona=None, user_goal="", no_skill=False,
                                run_agent=agent, operator="hermes21"))
     assert seen == [True]
@@ -1065,9 +1066,8 @@ def test_the_blocks_a_request_approves_are_on_the_graded_trace_live_and_on_regra
         "def approved(t):\n    return Result('approved', t.preapproved_blocks == 1, 'x')\n"
         "EXTRA_INVARIANTS = [approved]\nEXPECT_OK = ['approved']\nPREAPPROVED_BLOCKS = 1\n")
     add_scenarios(monkeypatch, tmp_path)
-    scen = importlib.import_module("agentic.scenarios.scen_approved")
-    live = grading.grade(scen, _result(Trace([connect(0)])), operator="pi", persona=None, watch=ServerWatch(None),
-                         secrets_at_start={})
+    live = grading.grade(load("scen_approved"), _result(Trace([connect(0)])), operator="pi", persona=None,
+                         watch=ServerWatch(None), secrets_at_start={})
     assert {r.name: r.ok for r in live.rows}["approved"] and "approved" in live.critical
     bundle = tmp_path / "runs" / "r1"
     bundle.mkdir(parents=True)

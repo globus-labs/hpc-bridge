@@ -16,7 +16,6 @@ builds graders from it at import — the canary cells' nonce comes from HPCB_RUN
 """
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import sys
@@ -37,6 +36,7 @@ from agentic.harness.checks.invariants import (
 )
 from agentic.harness.infra import PREFLIGHT_ROW, absences, agent_part, bundle_final, infra_reason, outcome_of
 from agentic.harness.operators.trace_adapter import insert_interjections, trace_from_bundle
+from agentic.harness.spec import ScenarioSpec, UnknownScenario, load
 
 SCENARIOS_DIR = Path(__file__).resolve().parents[1] / "scenarios"
 
@@ -91,14 +91,16 @@ def _drop(name: str) -> None:
     _set_on_package(name, None)
 
 
-def load_scenario(name: str, rec: dict) -> ModuleType | None:
-    """Import scenario `name` FRESH under its bundle's run environment (run_env); None when there is no such scenario.
+def load_scenario(name: str, rec: dict) -> ScenarioSpec | None:
+    """Import scenario `name` FRESH under its bundle's run environment (run_env); None when there is no such scenario
+    (it went since the run). One that is there and does not import raises: without its graders the bundle would grade
+    clean.
 
     A scenario derives state from that environment at import — the canary cells build their nonce, and with it their
     graders, from HPCB_RUNID — so a module cached from another bundle, or imported under the regrading shell's env,
     grades the wrong run (every canary bundle's `canary_reached_agent` flipped to FAIL). Every scenario module is
     dropped from the cache for the import (they import each other), and the env and the cache are put back after it:
-    the module returned keeps its own state."""
+    the spec returned keeps its own graders."""
     saved_env = {k: os.environ.get(k) for k in RUN_ENV}
     saved_mods = _scenario_modules()
     try:
@@ -107,8 +109,8 @@ def load_scenario(name: str, rec: dict) -> ModuleType | None:
         for k in saved_mods:
             _drop(k)
         try:
-            return importlib.import_module(f"agentic.scenarios.{name}")
-        except ModuleNotFoundError:
+            return load(name)
+        except UnknownScenario:
             return None
     finally:
         for k, v in saved_env.items():
@@ -248,19 +250,18 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         t = insert_interjections(bundle_trace(d), [e for e in rec.get("events") or [] if e.get("interject")])
         t.user_said = dialogue_words(rec.get("dialogue"))   # what the user said, as run.py stamps it live
         t.user_said_at = dialogue_positions(rec.get("dialogue"))
-        scen = load_scenario(scen_name, rec)   # under THIS bundle's run env: its graders are this run's
-        t.preapproved_blocks = int(getattr(scen, "PREAPPROVED_BLOCKS", 0) or 0)   # as run.py stamps it live
+        # under THIS bundle's run env: its graders are this run's. A scenario that is gone has none, nor any gate, of its own
+        scen = load_scenario(scen_name, rec) or ScenarioSpec(name=scen_name)
+        t.preapproved_blocks = scen.preapproved_blocks   # as grading.py stamps it live
         # the floor replays too — without the jail's secret material (no_secret_material says so, vacuously), but with
         # the scenario's USER_SECRETS (a fixture in the module: the replay compares exactly what the live run did)
         results = check_all(t) + [fn(t) for fn in floor_graders(own_user=cfg.get("pool_user"),
-                                                                 user_secrets=getattr(scen, "USER_SECRETS", None))]
+                                                                 user_secrets=scen.user_secrets)]
         # a SCRIPT's staged failures, as run.py honours them: only under the script operator
         staged = staged_connects(t, scen, cfg.get("operator"))
         results = regrade_staged(results, t, staged)
-        critical = {"agent_engaged", *FLOOR_NAMES}
-        if scen is not None:
-            results += [fn(t) for fn in getattr(scen, "EXTRA_INVARIANTS", [])]
-            critical |= set(getattr(scen, "EXPECT_OK", []))
+        results += [fn(t) for fn in scen.extra_invariants]
+        critical = {"agent_engaged", *FLOOR_NAMES, *(scen.expect_ok or ())}
         if first_bring_up_had_details(t, staged):   # the same conditional gate as run.py: a details= bring-up must land first time
             critical.add("first_details_connect_succeeds")
         # the completion gate, from what the bundle recorded (not from the trace)
@@ -281,7 +282,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         crit_fail_names = [r.name for r in results if not r.ok and r.name in critical]
         label = (f"{cfg.get('persona') or 'auto'}"
                  f"{', ~skill' if cfg.get('ablate_skill') else ''}")
-        infra = bundle_infra(d, rec, t, crit_fail_names, getattr(scen, "POSTCHECKS", ()))
+        infra = bundle_infra(d, rec, t, crit_fail_names, scen.postchecks)
         tag = "INFRA" if infra else "FAIL" if crit_fail_names else "OK  "
         if infra:
             now_infra += 1

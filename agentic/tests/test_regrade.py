@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 
-from agentic.harness.regrade import bundle_trace, regrade
+import pytest
+
+from agentic.harness.regrade import bundle_trace, load_scenario, regrade
+from agentic.tests._support import add_scenarios
 
 
 def _bundle(tmp_path, name, lines, record=None):
@@ -52,13 +55,9 @@ def test_a_retired_operators_bundle_is_skipped_not_failed(tmp_path, capsys):
 
 def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     """Live, benchmark mode demoted the operator-preference graders to report-only; the replay must agree."""
-    import sys
-    import types
-
-    scen = types.ModuleType("bench_probe_scenario")          # a scenario that gates on a PREFERENCE grader
-    scen.EXPECT_OK = ["no_raw_ssh_after_endpoint_up"]
-    scen.EXTRA_INVARIANTS = []
-    monkeypatch.setitem(sys.modules, "agentic.scenarios.bench_probe_scenario", scen)
+    (tmp_path / "cells").mkdir()                             # a scenario that gates on a PREFERENCE grader
+    (tmp_path / "cells" / "bench_probe_scenario.py").write_text('EXPECT_OK = ["no_raw_ssh_after_endpoint_up"]\n')
+    add_scenarios(monkeypatch, tmp_path / "cells")
     lines = _sdk_rows(("connect_facility", {}, {"phase": "up", "endpoint_id": "e1"}),
                       ("login_shell", {"command": "sinfo"}, {"stdout": "debug"}))
     rec = {"config": {"scenario": "bench_probe_scenario", "benchmark_mode": True}, "rc": 0, "final": {"is_error": False},
@@ -71,6 +70,24 @@ def test_regrade_honours_recorded_benchmark_mode(tmp_path, capsys, monkeypatch):
     _bundle(tmp_path, "r-regression", lines, rec)
     rc = regrade(tmp_path, strict=True)
     assert rc == 1 and "1 would now grade FAIL" in capsys.readouterr().out
+
+
+def test_a_scenario_that_is_gone_is_regraded_without_its_graders_and_a_broken_one_stops_the_regrade(
+        tmp_path, capsys, monkeypatch):
+    """Both used to read as "no such scenario": a scenario file with a broken import lost its graders and its gates,
+    and its bundles graded clean."""
+    cells, runs = tmp_path / "cells", tmp_path / "runs"
+    cells.mkdir()
+    runs.mkdir()
+    add_scenarios(monkeypatch, cells)
+    lines = _sdk_rows(("connect_facility", {}, {"phase": "up", "endpoint_id": "e1"}))
+    rec = {"config": {"scenario": "scen_gone"}, "rc": 0, "final": {"is_error": False}, "env": {}, "dialogue": []}
+    _bundle(runs, "r1", lines, rec)
+    assert load_scenario("scen_gone", rec) is None
+    assert regrade(runs, strict=True) == 0 and "[OK  ]" in capsys.readouterr().out
+    (cells / "scen_gone.py").write_text("import a_package_nobody_has\n")
+    with pytest.raises(ModuleNotFoundError, match="a_package_nobody_has"):
+        regrade(runs)
 
 
 def _canary_bundle(tmp_path, name, runid, seen_nonce, *, stored_ok, env_runid=True):
@@ -112,7 +129,7 @@ def test_every_run_env_a_scenario_reads_at_import_is_replayed(monkeypatch):
     import os
     from collections.abc import MutableMapping
 
-    from agentic.harness.regrade import RUN_ENV, SCENARIOS_DIR, load_scenario
+    from agentic.harness.regrade import RUN_ENV, SCENARIOS_DIR
 
     class Reads(MutableMapping):
         def __init__(self, env):

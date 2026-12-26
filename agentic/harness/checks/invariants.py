@@ -24,6 +24,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentic.harness.spec import ScenarioSpec
+
 
 def logical_name(raw: str) -> str:
     """Strip the MCP/plugin namespace to the logical tool name.
@@ -1459,7 +1461,7 @@ _PROBE_PHASES = {"proposed_facility_details", "needs_facility_details", "needs_p
 
 _FIRST_CONTACT_REFUSALS = ("UNKNOWN HOST KEY", "NO SSH ACCESS", "CANNOT REACH", "NO ACCOUNT", "REMOTE FILESYSTEM")
 
-def staged_connects(t: Trace, scen: Any, operator: str | None) -> frozenset[int]:
+def staged_connects(t: Trace, scen: ScenarioSpec, operator: str | None) -> frozenset[int]:
     """The trace indices of the connect_facility calls a SCRIPT staged to fail on purpose — the scenario's
     `STAGED_FAILED_CONNECTS`, ordinals among its connect_facility calls (lmod_bootstrap's `(0,)`: a made-up `module
     load` first, to prove the connect after it does not run it again). Such a call is the cell's premise, not a
@@ -1468,7 +1470,7 @@ def staged_connects(t: Trace, scen: Any, operator: str | None) -> frozenset[int]
     for a call that did fail (a staged call that came up is an ordinary bring-up, judged as one)."""
     if operator != "script":
         return frozenset()
-    wanted = set(getattr(scen, "STAGED_FAILED_CONNECTS", ()) or ())
+    wanted = set(scen.staged_failed_connects)
     return frozenset(i for n, (i, c) in enumerate(t.named("connect_facility"))
                      if n in wanted and str((c.result or {}).get("phase")) == "failed")
 

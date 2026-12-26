@@ -15,6 +15,7 @@ from agentic.harness import provenance
 from agentic.harness.checks import own_jobs
 from agentic.harness.checks.invariants import Result, Trace
 from agentic.harness.operators.proctree import stop_tree
+from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import postchecks, setup
 from agentic.harness.world.cluster_ops import (
     cancel_named_cmd,
@@ -30,13 +31,13 @@ from agentic.harness.world.cluster_ops import (
 )
 
 
-def _cleanup(scen, budget_s: float | None = None) -> None:
+def _cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
     """Scenario-declared CLEANUP commands (the mirror of SETUP), run as the test user AFTER postchecks and
     the run-scoped teardown, whatever the outcome — for the world state a scenario itself created (saturation's
     sleepers), which the run-scoped teardown deliberately never touches. Best-effort; `budget_s` bounds it on an exit
     path (see EXIT_TEARDOWN_BUDGET_S)."""
     budget = _Budget(budget_s)
-    for c, host in setup._world_cmds(getattr(scen, "CLEANUP", [])):
+    for c, host in setup._world_cmds(scen.cleanup):
         t = budget.timeout(120)
         if t is None:
             print(f"cleanup: SKIPPED (the exit budget is spent) — {c[:100]}", file=sys.stderr, flush=True)
@@ -102,14 +103,14 @@ def _on_hosts(cmd: str, hosts: list[str | None], timeout: int) -> list[tuple[int
 RUN_STARTED = time.time()   # a job in the ledger from before is no job of this run's
 
 
-def _own_job_names(scen, trace: Trace | None, scheduler: str) -> tuple[list[str], str]:
+def _own_job_names(scen: ScenarioSpec, trace: Trace | None, scheduler: str) -> tuple[list[str], str]:
     """(the scheduler's names for the jobs this run's servers submitted themselves, "") by their ledger's rows — whatever
     state a row is in: the job that was left behind may be one the ledger has wrong — less those the run means to keep
     (KEEP_RUNNING, stop_endpoint(jobs="keep")). No ledger: none. One that cannot be read: ([], why)."""
     if not own_jobs.ledger_path().exists():
         return [], ""
     tables, why = own_jobs.tables()
-    keep = (*(getattr(scen, "KEEP_RUNNING", ()) or ()), *postchecks._kept_jobs(trace))
+    keep = (*scen.keep_running, *postchecks._kept_jobs(trace))
     rows = [(f"hpcb-{r['id']}", str(r["native_id"] or "")) for r in tables.get("job", [])
             if r["created_at"] >= RUN_STARTED]
     return [name for name, native in rows
@@ -126,7 +127,8 @@ def _own_block_scripts(last: int = 20) -> list[str]:
     return [str(r["script_path"]) for r in rows if r["script_path"]][-last:]
 
 
-def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
+def _teardown(scen: ScenarioSpec, res=None, *,
+              budget_s: float | None = None) -> tuple[str, tuple[list[str], list[str]] | None]:
     """Tear down THIS RUN's endpoint and blocks — and nothing else the pool user owns — unless the
     scenario keeps state for a reuse chain (TEARDOWN != 'delete'). Runs AFTER postchecks so cleanup
     can't mask agent failures. Best-effort: never fails the run by itself. Returns (the captured endpoint logs —
@@ -142,7 +144,7 @@ def _teardown(scen, res=None, *, budget_s: float | None = None) -> tuple[str, tu
     printed, a probe verifies, and the last line says whether the registration was removed. `budget_s` bounds
     the whole teardown on an exit path; steps that do not fit are skipped and named.
     Stranded leftovers from a crashed run are swept by hand: agentic/sweep_pool_user.sh."""
-    if getattr(scen, "TEARDOWN", "delete") != "delete":
+    if scen.teardown != "delete":
         print("teardown: KEEP — leaving endpoint(s) + jobs for the chain", file=sys.stderr, flush=True)
         return "", None
     budget = _Budget(budget_s)
@@ -286,7 +288,7 @@ def _probe_leftovers(name: str, eids: list[str] | None = None, *, tries: int = 1
     return left, unverifiable
 
 
-def _no_manager_after_teardown(scen, probe: tuple[list[str], list[str]] | None = None,
+def _no_manager_after_teardown(scen: ScenarioSpec, probe: tuple[list[str], list[str]] | None = None,
                                eids: list[str] | None = None, *, quick: bool = False) -> tuple[Result, bool]:
     """The world AFTER the harness' own teardown: no process of this run's endpoint (its manager — `globus-compute-
     endpoint start <name>` — or a user endpoint it forked) may remain on ANY login node for this run's pool user.
@@ -295,7 +297,7 @@ def _no_manager_after_teardown(scen, probe: tuple[list[str], list[str]] | None =
     as a postcheck's would be). `probe`: the teardown's own verification, reused rather than probed twice; without
     one it probes for the name and the run's `eids` (a user endpoint is named `uep.<eid>.…`) — once (`quick`) on an
     exit path."""
-    keep = getattr(scen, "TEARDOWN", "delete") != "delete"
+    keep = scen.teardown != "delete"
     name = os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
     if not name:
         return Result(NO_MANAGER_AFTER_TEARDOWN, True, "no endpoint name for this run — nothing to look for"), not keep

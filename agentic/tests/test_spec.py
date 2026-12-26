@@ -48,15 +48,18 @@ def test_the_unused_constants_are_still_there_and_still_unused():
 
 
 def test_every_setting_the_harness_reads_is_a_field():
-    """`getattr(scen, "X", …)` in the harness or the host's tools: X is a setting, so a scenario may set it."""
+    """`scen.x` in the harness, and `getattr(mod, "X", …)` in the host's tools: x is a setting, so a scenario may set it."""
     read = set()
+    known = {f.name for f in dataclasses.fields(ScenarioSpec)} | {n for n, v in vars(ScenarioSpec).items() if isinstance(v, property)}
     for path in [*HARNESS.rglob("*.py"), *AGENTIC.glob("*.py")]:
         for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "scen":
+                read.add(node.attr)
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
                     and isinstance(node.args[0], ast.Name) and node.args[0].id in ("scen", "mod")
                     and isinstance(node.args[1], ast.Constant) and str(node.args[1].value).isupper()):
-                read.add(node.args[1].value)
-    assert read and read <= spec.SETTINGS, read - spec.SETTINGS
+                read.add(str(node.args[1].value).lower())
+    assert {"prompt", "expect_ok", "requires"} <= read <= known, read - known
 
 
 # ---- the rule -----------------------------------------------------------------------------------------------------
