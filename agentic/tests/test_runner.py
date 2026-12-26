@@ -1118,7 +1118,7 @@ def test_a_run_interrupted_before_its_world_checks_keeps_the_rows_it_graded(runn
         raise asyncio.CancelledError()
 
     recorded = {}
-    monkeypatch.setattr(run, "run_scenario", no_calls)
+    monkeypatch.setattr("agentic.harness.operators.runner.run_scenario", no_calls)
     monkeypatch.setattr(run.asyncio, "sleep", interrupted)
     monkeypatch.setattr(setup, "ssh_run", lambda cmd, *, timeout=60, host=None: (0, ""))
     monkeypatch.setattr(teardown, "teardown", lambda scen, res=None, *, budget_s=None: ("", None))
