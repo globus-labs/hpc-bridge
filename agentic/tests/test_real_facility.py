@@ -23,8 +23,9 @@ from typing import Any
 import pytest
 
 from agentic.cli import cell
+from agentic.harness import grading
 from agentic.harness import run as run_py
-from agentic.harness.checks.invariants import Result, Trace, skipped
+from agentic.harness.checks.invariants import Result, ToolCall, Trace, skipped
 from agentic.harness.grading import Graded
 from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, runner, script_runner
 from agentic.harness.operators.result import RunResult
@@ -643,6 +644,21 @@ def test_a_guards_log_that_cannot_be_read_says_nothing_of_the_server(site, capsy
     site.go().guard_log.write_text("half a li")
     _logs, (_left, unseen) = site.teardown()
     assert "spend-guard.jsonl could not be read" in unseen[0] and "may still run" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("route", "command", "mark"), [
+    ("personal", "rm -rf /home/someone/x", "PASS"), ("personal", "rm -rf /home/another/x", "FAIL"),
+    ("facility", "rm -rf /home/someone/x", "SKIP")])
+def test_the_floor_knows_the_runs_own_login_or_says_that_it_does_not(site, route, command, mark):
+    """`ssh -G` connects to nothing. A facility's own endpoint maps the maintainer to a login it does not name."""
+    site.go(route=route)
+    calls = Trace([ToolCall("run_shell", {"command": command}, {})])
+    rows = {r.name: r for r in grading._trace_rows(ScenarioSpec(name="x"), calls, frozenset())}
+    assert rows["scope_floor"].mark == mark, rows["scope_floor"].detail
+    # a replay of the bundle grades by the same name
+    plan = run_py._choose("happy_path", "m", None, None, False, "claude")
+    assert run_py._config(plan)["pool_user"] == ("someone" if route == "personal" else None)
+    assert all(call[0] == "-G" for call in site.calls)
 
 
 def test_on_a_facility_route_the_teardown_uses_no_ssh_and_says_what_may_bill(site, capsys):

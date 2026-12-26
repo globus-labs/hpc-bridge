@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -158,6 +159,19 @@ def recorded_jobs(run: FacilityRun) -> tuple[list[dict[str, Any]], str]:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [], f"hpc-bridge kept no record of its jobs, and the spend guard's log could not be read ({type(exc).__name__})"
     return [], f"hpc-bridge kept no record of its jobs, though {len(spent)} spend(s) were approved" if spent else ""
+
+
+def login_name(run: FacilityRun) -> str | None:
+    """Who the run is on the login node, as ssh would sign in there (`ssh -G` reads its settings and connects to nothing).
+    None when it cannot say, and on a facility route: that endpoint maps the maintainer to a login it does not name."""
+    if run.ssh_host is None:
+        return None
+    try:
+        out = subprocess.run(["ssh", "-G", run.ssh_host], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return next((line.split()[1] for line in out.splitlines() if line.startswith("user ")), None)
 
 
 def ssh_argv(run: FacilityRun, remote: str, *, node: str | None = None) -> list[str]:

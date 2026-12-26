@@ -316,7 +316,8 @@ def _config(plan: _Plan) -> dict[str, Any]:
         "host_head": os.environ.get("HPCB_GIT_SHA", "unknown"),
         "sdk_version": provenance.sdk_version(),
         "human_sim_model": None,  # filled once the run has a HumanSim (interactive runs)
-        "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test") if real_facility.RUN is None else None,
+        "pool_user": os.environ.get("HPC_BRIDGE_SSH_USER", "hpcbridge-test") if real_facility.RUN is None
+                     else real_facility.login_name(real_facility.RUN),
     }
 
 
