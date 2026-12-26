@@ -466,6 +466,7 @@ def test_the_teardown_removes_what_the_run_made_and_nothing_else(site, capsys, s
     site.queued(f"777 R hpcb-{THEIR_ROW}", "778 R my-simulation", f"{mine} R hpcb-{ROW}")
     site.endpoint()
     _, probe = site.teardown()
+    assert real_facility.RUN.torn_down.exists()     # or host_cell.py would do it again
     assert site.did == [f"{cancel} {mine}", f"gce stop {NAME}", f"gce delete {NAME} --yes"]
     assert probe == ([], []) and site.deregistered == [[NAME, MINE]]
     assert not (site.home / ".globus_compute" / f"uep.{MINE}.abc").exists()
@@ -647,6 +648,7 @@ def test_a_guards_log_that_cannot_be_read_says_nothing_of_the_server(site, capsy
 def test_on_a_facility_route_the_teardown_uses_no_ssh_and_says_what_may_bill(site, capsys):
     site.go(route="facility")
     assert site.teardown() == ("", None) and site.calls == [] and site.deregistered == []
+    assert real_facility.RUN.torn_down.exists()
     assert "ends at its idle release, and bills until then" in capsys.readouterr().err
     row, counts = teardown.no_manager_after_teardown(ScenarioSpec(name="x"), None)
     assert row.skipped and not counts

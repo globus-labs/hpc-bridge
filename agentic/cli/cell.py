@@ -23,6 +23,7 @@ This runs on the host with the standard library alone. What needs the project's 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -31,8 +32,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +42,7 @@ from types import FrameType, TracebackType
 from typing import Any, NoReturn
 
 from agentic.cli import ALCF_MODEL, BUILD_RETRY_WAITS_S, OWN_CODE, REPO, RUNS, say
+from agentic.harness.operators.proctree import kill_group
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.spec import load as load_spec
 from agentic.harness.world import admin_tap, node_actions, targets, topology
@@ -815,6 +818,22 @@ class Stopper:
         """From here on nothing interrupts the undo, nor the commands it runs."""
         for signum in self._before:
             signal.signal(signum, signal.SIG_IGN)
+
+    @contextlib.contextmanager
+    def waiting(self) -> Iterator[threading.Event]:
+        """For a wait after the jail that nothing depends on: a signal only sets the event. Afterwards they are ignored."""
+        ended = threading.Event()
+        for signum in self._before:
+            signal.signal(signum, lambda _signum, _frame: ended.set())
+        try:
+            yield ended
+        finally:
+            self.ignore()
+
+    def end_group(self) -> None:
+        """End what a killed jail left in its process group: on a real facility, the operator's own CLI."""
+        if self._jail is not None:
+            kill_group(self._jail.pid)
 
     def run_jail(self, argv: Sequence[str], **options: Any) -> int:
         """Run the jail (on a real facility, run.py itself) to its end; its exit code. `docker run` passes a SIGTERM on into

@@ -40,6 +40,7 @@ Probe = tuple[list[str], list[str]]   # what is still there, and what could not 
 
 ENDING_WAIT_S = 60.0   # a cancelled job gets this long to leave the queue
 ENDING_POLL_S = 5.0
+_MAY_BILL = "A compute block that it still has ends at its idle release, and bills until then"
 SERVER_END_S = 15.0    # a spend guard ends its server within about 2 s of the signal, and later under load
 LOOK_S = 15            # what a stopped run gives a look at the endpoint, so that its stop and delete have their turn
 
@@ -54,9 +55,17 @@ def tear_down(run: real_facility.FacilityRun, budget_s: float | None) -> tuple[s
     after two minutes, as `docker stop` does, and a job that will not go must not cost the endpoint its turn."""
     server = _end_server(run)
     if run.ssh_host is None:
-        _say(f"nothing to remove: this run used {run.facility}'s own endpoint, over no ssh. A compute block that it still "
-             "has ends at its idle release, and bills until then")
-        return "", None
+        _say(f"nothing to remove: this run used {run.facility}'s own endpoint, over no ssh. {_MAY_BILL}")
+        result: tuple[str, Probe | None] = "", None
+    else:
+        result = _remove(run, budget_s, server)
+    with contextlib.suppress(OSError):   # without the mark it is only done twice
+        run.torn_down.touch()
+    return result
+
+
+def _remove(run: real_facility.FacilityRun, budget_s: float | None, server: str) -> tuple[str, Probe]:
+    """The jobs, the endpoint, and the jobs again when `server` says why hpc-bridge's server may still run."""
     left, unverifiable = _cancel_jobs(run, teardown._Budget(budget_s))   # before the endpoint: they are what costs money
     logs, (processes, unseen) = _remove_endpoint(run, teardown._Budget(budget_s))
     if server:
@@ -64,6 +73,17 @@ def tear_down(run: real_facility.FacilityRun, budget_s: float | None) -> tuple[s
         left, unverifiable = _cancel_jobs(run, teardown._Budget(budget_s))
         unverifiable = [server, *unverifiable]
     return logs, (left + processes, unverifiable + unseen)
+
+
+def by_hand(run: real_facility.FacilityRun) -> list[str]:
+    """What the run may have left when no teardown went through, and the commands to look with."""
+    if run.ssh_host is None:
+        return [f"this run used {run.facility}'s own endpoint, over no ssh. {_MAY_BILL}"]
+    jobs, unread = real_facility.recorded_jobs(run)
+    named = ", ".join(f"{j['native_id'] or 'number not known'} (hpcb-{j['id']})" for j in jobs)
+    return [f"its jobs, which may wait or run, and bill: {unread or named or 'none on its record'}. Look with: {_look(run)}",
+            f"its endpoint {run.endpoint_name}. Look with: "
+            f"ssh {run.ssh_host} 'ps -u \"$(whoami)\" -o pid,args | grep \"[{run.endpoint_name[0]}]{run.endpoint_name[1:]}\"'"]
 
 
 def nothing_left(run: real_facility.FacilityRun, probe: Probe | None) -> tuple[Result, bool]:
@@ -138,8 +158,12 @@ def _is_guard(pid: int, run: real_facility.FacilityRun) -> bool:
 
 # ------------------------------------------------------------------------------------------------------ the run's jobs
 
+def _look(run: real_facility.FacilityRun) -> str:
+    return f"ssh {run.ssh_host} '{postchecks.queue_cmd(run.scheduler)}'"
+
+
 def _cancel_jobs(run: real_facility.FacilityRun, budget: teardown._Budget) -> Probe:
-    look = f"ssh {run.ssh_host} '{postchecks.queue_cmd(run.scheduler)}'"
+    look = _look(run)
     jobs, unread = real_facility.recorded_jobs(run)
     if unread:
         _say(f"own jobs: NOTHING CANCELLED, {unread}. A job of this run may still wait or run, and bill. Look with: {look}")

@@ -16,7 +16,8 @@ import pytest
 import yaml
 
 from agentic.cli import cell, host_cell
-from agentic.harness.world import real_facility
+from agentic.harness.operators import proctree
+from agentic.harness.world import facility_teardown, real_facility, teardown
 from agentic.harness.world.spend_guard import environment_problem
 from agentic.tests._support import add_scenarios, forget
 from hpc_bridge.catalog.bundled import BundledCatalog
@@ -39,7 +40,7 @@ printf '%s\x1f' "$@" >> "$STUB_DIR/ssh.calls"; printf '\n' >> "$STUB_DIR/ssh.cal
 cat "$STUB_DIR/ssh.answer" 2>/dev/null
 exit "$(cat "$STUB_DIR/ssh.rc" 2>/dev/null || echo 0)"
 '''
-# In place of run.py: it writes down what it was given, does what the test's lines say, and ends.
+# In place of run.py: it writes down what it was given, says that it tore down, does what the test's lines say, and ends.
 _CHILD = r'''
 import json, os, sys
 from pathlib import Path
@@ -59,6 +60,7 @@ Path(os.environ["STUB_DIR"], "child.json").write_text(json.dumps(
      "open": [[s.st_dev, s.st_ino] for s in map(os.fstat, _open_files())],
      "limits": json.loads((folder / "limits.json").read_text()), "catalog": (folder / "catalog.yaml").read_text(),
      "ledger": json.loads((folder.parent.parent / "spend.json").read_text())}))
+(folder / "torn-down").touch()
 '''
 
 
@@ -108,7 +110,7 @@ class Desk:
     @property
     def ssh(self) -> list[list[str]]:
         file = self.tmp / "ssh.calls"
-        return [line.split("\x1f")[:-1] for line in file.read_text().splitlines()] if file.exists() else []
+        return [call.split("\x1f") for call in file.read_text().split("\x1f\n")[:-1]] if file.exists() else []
 
     @property
     def entries(self) -> list[dict[str, Any]]:
@@ -141,6 +143,8 @@ def desk(tmp_path, monkeypatch, capsys) -> Desk:
     monkeypatch.setattr(host_cell, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(live, "globus_state", lambda **kw: made.globus)
     monkeypatch.setattr(manifest, "LOCAL", tmp_path / "no-settings.yaml")
+    monkeypatch.setattr(real_facility, "RUN", None)   # put back afterwards: a teardown from here sets it
+    monkeypatch.setattr(teardown, "_deregister_in_project_env", lambda eids, **kw: pytest.fail("asked Globus"))
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "dont_write_bytecode", True)   # a scenario may be written twice in one second
     run_jail = cell.Stopper.run_jail
@@ -544,7 +548,8 @@ def test_the_operator_is_told_what_the_guard_would_refuse_it(desk):
 
 # ---- the month's ledger ------------------------------------------------------------------------------------------------
 
-_JOB = "create table job (id text, native_id text, source text, partition text, created_at real)"
+_JOB = ("create table job (id text, native_id text, state text, source text, partition text, script_path text,"
+        " created_at real)")
 _OTHER = "create table campaign (created_at real); create table envelope (created_at real)"
 _APPROVED = 'print(json.dumps({"event": "approved", "booking": "b1", "amount": 0.2}), file=open(folder / "spend-guard.jsonl", "a"))\n'
 _RELEASED = 'print(json.dumps({"event": "released", "booking": "b1"}), file=open(folder / "spend-guard.jsonl", "a"))\n'
@@ -553,14 +558,16 @@ _NO_JOBS = (f"import sqlite3\ncon = sqlite3.connect(folder / 'state' / 'ledger.s
             f"con.executescript({_JOB + ';' + _OTHER!r})\n")
 
 
-def _job(native: str | None) -> str:
-    return (_NO_JOBS +
-            f"con.execute('insert into job values (?, ?, ?, ?, ?)', ('job-0123456789ab', {native!r}, 'pool_block', 'debug', 1.0))\n"
-            "con.commit()\n")
+_KILLED = "(folder / 'torn-down').unlink()\nimport signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+
+
+def _job(*natives: str | None) -> str:
+    rows = [(f"job-0123456789a{n}", native, "running", "pool_block", "debug", "", n) for n, native in enumerate(natives)]
+    return _NO_JOBS + f"con.executemany('insert into job values (?, ?, ?, ?, ?, ?, ?)', {rows!r})\ncon.commit()\n"
 
 
 def _qstat(walltime: str, state: str = "F") -> str:
-    job = {"Job_Name": "hpcb-job-0123456789ab", "job_state": state, "queue": "debug", "Resource_List": {"nodect": 1},
+    job = {"Job_Name": "hpcb-job-0123456789a0", "job_state": state, "queue": "debug", "Resource_List": {"nodect": 1},
            "resources_used": {"walltime": walltime, "ncpus": 1}, "stime": "Fri Dec 25 10:00:00 2026"}
     from hpc_bridge import meter
     return f"{meter.QSTAT_MARK}\n{json.dumps({'Jobs': {'4242.made-up': job}})}\nHPCB_QSTAT_RC=0\n{meter.END_MARK}\n"
@@ -609,21 +616,80 @@ def test_a_job_the_scheduler_still_shows_is_waited_for_and_then_charged_in_full(
     assert desk.entries[0]["spend"] is None
 
 
-def test_an_interrupt_while_the_cost_is_read_does_not_lose_it(desk, monkeypatch):
-    """A Ctrl-C at the terminal reaches the ssh that reads it too."""
+def test_the_wait_for_the_records_is_one_for_all_the_jobs(desk, monkeypatch):
     monkeypatch.setattr(host_cell, "RECORD_WAIT_S", 0.0)
-    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00", state="R"))
+    desk.child_does = _APPROVED + _job("4242.made-up", "4243.made-up")
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 0, desk.out
+    assert "record of 2 job(s), for at most 0 s in all" in desk.out
+    assert not [call for call in desk.ssh if "4243.made-up" in call[-1]]    # the first one used the time up
+    assert desk.entries[0]["spend"] is None
+
+
+def test_an_interrupt_ends_the_wait_for_the_record_and_the_whole_cap_stays(desk, monkeypatch):
+    """A Ctrl-C at the terminal reaches the ssh that reads it too. The ledger is written all the same."""
+    monkeypatch.setattr(host_cell, "RECORD_WAIT_S", 20.0)
+    monkeypatch.setattr(host_cell, "RECORD_POLL_S", 0.01)
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00", state="R"))
     ssh = desk.tmp / "bin" / "ssh"
     ssh.write_text(ssh.read_text().replace("cat ", 'case "$*" in *-O*) ;; *) kill -INT "$PPID" $$;; esac\ncat ', 1))
     desk.child_does = _APPROVED + _job("4242.made-up")
     assert desk.run("--target", "facility:crux:personal", "a_scenario") == 0, desk.out
+    assert "a Ctrl-C ends the wait" in desk.out and "the wait was ended by a signal" in desk.out
+    assert len([call for call in desk.ssh if "-O" not in call]) == 1
+    assert desk.entries[0]["spend"] is None and "NOT KNOWN" in desk.out
+
+
+# ---- a run that was killed ---------------------------------------------------------------------------------------------
+
+def test_what_a_killed_run_left_is_torn_down_from_here(desk):
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
+    (desk.tmp / "ssh.queue").write_text("4242.made-up me debug hpcb-job-0123456789a0 1 1 1 -- 00:05 R 00:01\n")
+    ssh = desk.tmp / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace("cat ", """case "$*" in
+*"qdel 4242"*) : > "$STUB_DIR/ssh.queue"; exit 0;;
+*"qstat -u"*) cat "$STUB_DIR/ssh.queue"; exit 0;;
+esac
+cat """, 1))
+    desk.child_does = (_APPROVED + _job("4242.made-up") + "import subprocess\n"
+                       "left = subprocess.Popen(['sleep', '60'])\n(folder / 'left').write_text(str(left.pid))\n" + _KILLED)
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 128 + 9, desk.out
+    folder = Path(desk.child["run"]["folder"])
+    assert proctree._gone(int((folder / "left").read_text()))                 # the operator's CLI, which could go on
+    said = [call[-1] for call in desk.ssh if "-O" not in call]
+    name = desk.child["run"]["endpoint_name"]
+    cancel, delete, cost = (next(n for n, command in enumerate(said) if what in command)
+                            for what in ("qdel 4242.made-up", f"delete {name} --yes", "qstat -x"))
+    assert cancel < delete < cost and (folder / "torn-down").exists()
+    assert "without its teardown" in desk.out and "own jobs: none left in the queue" in desk.out
     assert desk.entries[0]["spend"] == pytest.approx(0.1)
 
 
-def test_a_run_that_is_killed_stays_booked(desk):
-    desk.child_does = _APPROVED + "import signal; os.kill(os.getpid(), signal.SIGKILL)\n"
+def test_a_killed_run_on_a_facilitys_own_endpoint_stays_booked(desk):
+    desk.child_does = _APPROVED + _KILLED
     assert desk.run("--target", "facility:crux", "a_scenario") == 128 + 9
+    assert "without its teardown" in desk.out and "ends at its idle release" in desk.out and not desk.ssh
     assert desk.entries[0]["spend"] is None
+
+
+def test_a_teardown_that_cannot_run_from_here_names_what_may_be_left(desk, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("made up")
+
+    monkeypatch.setattr(facility_teardown, "tear_down", broken)
+    (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
+    desk.child_does = _APPROVED + _job("4242.made-up") + _KILLED
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 128 + 9
+    for said in ("RuntimeError: made up", "4242.made-up (hpcb-job-0123456789a0)", desk.child["run"]["endpoint_name"],
+                 "ssh my-crux-alias 'qstat -u", "ssh my-crux-alias 'ps "):
+        assert said in desk.out
+    assert desk.entries[0]["spend"] == pytest.approx(0.1)
+
+
+def test_a_run_that_ended_before_its_server_started_needs_no_teardown(desk):
+    desk.child_does = "sys.stdout.flush()\n" + _KILLED
+    assert desk.run("--target", "facility:crux:personal", "a_scenario") == 128 + 9
+    assert "without its teardown" not in desk.out and desk.entries[0]["spend"] == 0.0
 
 
 @pytest.mark.parametrize("ends", ["", "import signal; os.kill(os.getppid(), signal.SIGTERM); import time; time.sleep(30)\n"])

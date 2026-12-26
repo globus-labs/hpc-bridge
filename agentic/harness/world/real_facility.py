@@ -72,6 +72,11 @@ class FacilityRun:
     def guard_log(self) -> Path:
         return Path(self.folder) / "spend-guard.jsonl"
 
+    @property
+    def torn_down(self) -> Path:
+        """Made once the run's teardown has gone through, whatever it found. Without it host_cell.py does the teardown."""
+        return Path(self.folder) / "torn-down"
+
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
 

@@ -18,8 +18,9 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
-from collections.abc import Callable, MutableMapping
+from collections.abc import MutableMapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,7 +47,7 @@ KEPT = ("HPC_BRIDGE_USER_DIR", "HPCB_ALCF_", "HPCB_CLI_TURN_TIMEOUT_S", "HPCB_SI
 # The model logins a shell or agentic/.env may hold. The run gets those its operator and its simulated user need.
 MODEL_LOGINS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ALCF_INFERENCE_TOKEN", "GEMINI_API_KEY",
                 "GOOGLE_APPLICATION_CREDENTIALS")
-# How long the scheduler's record of a job that has ended is waited for, before the run is charged in full.
+# How long the scheduler's records of the run's jobs are waited for, all together, before it is charged in full.
 RECORD_WAIT_S, RECORD_POLL_S = 300.0, 20.0
 
 
@@ -246,12 +247,33 @@ def _run_booked(plan: Plan, asked: Asked, booking: str, lock: int, stopper: Stop
         live.keep_awake()
         rc = stopper.run_jail(_command(plan, asked), env=_child_env(plan, run), cwd=run.scratch, pass_fds=(lock,))
     finally:
-        stopper.ignore()   # the ledger is written whatever ends the run
-        spend = _spent(plan, run)
+        stopper.ignore()   # the teardown is done and the ledger is written, whatever ends the run
+        if run.guard_log.exists() and not run.torn_down.exists():
+            _tear_down_for(run, stopper)
+        with stopper.waiting() as ended:
+            spend = _spent(plan, run, ended)
         ledger.settle(booking, spend)
         say(f"spend: {spend:.3g} {plan.limits.unit}" if spend is not None else
             f"spend: NOT KNOWN — {plan.limits.cap:g} {plan.limits.unit} (the run's whole cap) stays booked in {plan.ledger}")
     return rc
+
+
+def _tear_down_for(run: FacilityRun, stopper: Stopper) -> None:
+    """run.py was killed, or its teardown failed: do it from here, by the run's own record. It never raises."""
+    from agentic.harness.world import facility_teardown, teardown  # here: they take their settings as they are imported
+
+    say("run.py ended without its teardown, so it is done from here. That takes a few minutes at most, and a signal does "
+        "not stop it")
+    try:
+        stopper.end_group()
+        real_facility.RUN = run   # from here on this process's commands on the login node are the run's
+        _logs, probe = facility_teardown.tear_down(run, teardown.EXIT_TEARDOWN_BUDGET_S)
+        row, _counts = facility_teardown.nothing_left(run, probe)
+        say(f"after the teardown: [{row.mark}] {row.detail}")
+    except Exception as exc:  # noqa: BLE001 - whatever it was, the ledger is still to be written
+        say(f"the teardown FAILED from here too ({type(exc).__name__}: {exc}). What the run may have left:")
+        for line in facility_teardown.by_hand(run):
+            say(f"  {line}")
 
 
 def _write_run(plan: Plan, run: FacilityRun) -> None:
@@ -275,10 +297,11 @@ def _child_env(plan: Plan, run: FacilityRun) -> dict[str, str]:
 
 # ---- what it cost ------------------------------------------------------------------------------------------------------
 
-def _spent(plan: Plan, run: FacilityRun) -> float | None:
+def _spent(plan: Plan, run: FacilityRun, ended: threading.Event) -> float | None:
     """What the run cost, in the cap's unit, or None when that cannot be shown: the whole cap then stays booked.
     Nothing approved and no job on hpc-bridge's record is 0. On a personal route each job on that record is read from the
-    scheduler's own accounting. A facility route gives its jobs' ids to nobody outside, so an approved one counts in full."""
+    scheduler's own accounting. A facility route gives its jobs' ids to nobody outside, so an approved one counts in full.
+    `ended` is set when a signal ends the wait for that accounting."""
     try:
         approved = real_facility.approvals(run)
     except (OSError, ValueError, KeyError, TypeError):
@@ -290,20 +313,27 @@ def _spent(plan: Plan, run: FacilityRun) -> float | None:
         return 0.0
     if run.route != "personal" or not jobs:
         return None
-    costs = [_job_cost(plan, run, job) for job in jobs]
-    return None if None in costs else sum(c for c in costs if c is not None)
+    say(f"waiting for the scheduler's record of {len(jobs)} job(s), for at most {RECORD_WAIT_S:g} s in all: a Ctrl-C ends "
+        "the wait, and the run's whole cap then stays booked")
+    until, spend = time.monotonic() + RECORD_WAIT_S, 0.0
+    for job in jobs:
+        cost = _job_cost(plan, run, job, until, ended)
+        if cost is None:
+            if ended.is_set():
+                say("the wait was ended by a signal")
+            return None
+        spend += cost
+    return spend
 
 
-def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], *, sleep: Callable[[float], None] = time.sleep,
-              clock: Callable[[], float] = time.monotonic) -> float | None:
-    """One job's cost by the scheduler's record of it, once that is final. None: no record, or it does not say."""
+def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], until: float, ended: threading.Event) -> float | None:
+    """One job's cost by the scheduler's record of it, once that is final. None: no record by `until`, or it does not say."""
     native = str(job.get("native_id") or "")
     try:
         read = runs.accounting_cmd(run.scheduler, native)
     except ValueError:   # it has no job number: never submitted, or its submission's answer was lost
         return None
-    until = clock() + RECORD_WAIT_S
-    while True:
+    while not ended.is_set():
         try:
             out = subprocess.run(real_facility.ssh_argv(run, read), stdin=subprocess.DEVNULL, capture_output=True,
                                  text=True, errors="replace", timeout=60).stdout
@@ -312,9 +342,10 @@ def _job_cost(plan: Plan, run: FacilityRun, job: dict[str, Any], *, sleep: Calla
         record = runs.parse_accounting(run.scheduler, native, out)
         if record.read and record.left:
             return runs.charge(record, plan.limits.unit, *_price(plan, job.get("partition") or plan.partition))
-        if clock() >= until:
+        if time.monotonic() >= until:
             return None
-        sleep(RECORD_POLL_S)
+        ended.wait(RECORD_POLL_S)
+    return None
 
 
 def _price(plan: Plan, partition: str | None) -> tuple[float | None, float | None]:
