@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""The cluster a run targets — `globus1` (the lab cluster) or `fake` (agentic/fakecluster, a compose Slurm cluster).
+"""The cluster a run targets — `globus1` (the lab cluster) or `fake` (agentic/fakecluster, a compose Slurm cluster) —
+and how a real facility is named, `facility:<id>[:personal|:facility]`. That one has no preset here: it runs on this
+machine and not in the jail (cli/host_cell.py), and what a run of it needs is written for that run
+(world/real_facility.py).
 
 One preset carries every target-specific fact together (ssh host as the JAIL reaches it, node count, the endpoint
 name prefix, the pool key, the docker network the jail must join, how the HOST reaches the cluster for probes and
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from dataclasses import dataclass, field
@@ -140,8 +144,31 @@ def _admin_container(caps: dict) -> str:
     return os.environ.get("HPCB_FAKE_CTLD") or f"{fake_project()}-slurmctld-1"
 
 
+FACILITY = "facility"   # `facility:<id>`: a real facility, by its id in live/facilities.yaml
+ROUTES = ("facility", "personal")   # its own endpoint (no ssh), or one of the run's own over ssh
+
+
+def is_facility(name: str | None) -> bool:
+    """Whether `name` asks for a real facility, well formed or not (`facility`, `facility:`, `facility:x:y`)."""
+    return (name or "").strip().lower().split(":", 1)[0] == FACILITY
+
+
+def parse_facility(name: str) -> tuple[str, str | None]:
+    """`facility:<id>[:personal|:facility]` -> (id, the route or None). ValueError says what is wrong with it."""
+    parts = name.strip().lower().split(":")
+    how = "facility:<id>, facility:<id>:personal or facility:<id>:facility"
+    if len(parts) not in (2, 3) or parts[0] != FACILITY or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[1]):
+        raise ValueError(f"{name!r} does not name a facility: write {how}")
+    if len(parts) == 3 and parts[2] not in ROUTES:
+        raise ValueError(f"{name!r} names no route: write {how}")
+    return parts[1], (parts[2] if len(parts) == 3 else None)
+
+
 def get(name: str | None = None) -> Target:
     name = (name or os.environ.get("HPCB_TARGET") or DEFAULT_TARGET).strip().lower()
+    if is_facility(name):
+        raise SystemExit(f"targets: {name!r} is a real facility, which has no preset: one scenario at a time runs there, "
+                         f"with `python -m agentic run --target {name} <scenario>`")
     home = str(Path.home())
     if name == "globus1":
         return Target(
