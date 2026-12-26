@@ -50,7 +50,7 @@ def test_a_real_facility_is_named_by_id_and_route():
 def test_a_real_facility_has_no_preset(monkeypatch):
     """Whatever asks for a preset (the suite, a sweep, the jail) cannot take a facility for the lab cluster."""
     monkeypatch.setenv("HPCB_TARGET", "facility:crux:personal")
-    with pytest.raises(SystemExit, match="python -m agentic run --target facility:crux:personal"):
+    with pytest.raises(SystemExit, match="python -m agentic run --target facility:<id>"):
         targets.get()
 
 

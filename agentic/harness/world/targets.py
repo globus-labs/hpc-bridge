@@ -145,6 +145,8 @@ def _admin_container(caps: dict) -> str:
 
 
 FACILITY = "facility"   # `facility:<id>`: a real facility, by its id in live/facilities.yaml
+ONE_RUN_AT_A_TIME = ("one scenario at a time runs on a real facility, and only when its command names it: "
+                     "python -m agentic run --target facility:<id> <scenario>")
 ROUTES = ("facility", "personal")   # its own endpoint (no ssh), or one of the run's own over ssh
 
 
@@ -167,8 +169,7 @@ def parse_facility(name: str) -> tuple[str, str | None]:
 def get(name: str | None = None) -> Target:
     name = (name or os.environ.get("HPCB_TARGET") or DEFAULT_TARGET).strip().lower()
     if is_facility(name):
-        raise SystemExit(f"targets: {name!r} is a real facility, which has no preset: one scenario at a time runs there, "
-                         f"with `python -m agentic run --target {name} <scenario>`")
+        raise SystemExit(f"targets: {name!r} has no preset: {ONE_RUN_AT_A_TIME}")
     home = str(Path.home())
     if name == "globus1":
         return Target(

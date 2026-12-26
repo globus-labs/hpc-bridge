@@ -318,6 +318,21 @@ def test_a_suite_with_no_cell_to_run_starts_nothing(monkeypatch, capsys):
     assert not ran and "nothing to run on this target" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("args, setting", [(("--target", "facility:crux"), "fake"), ((), "facility:crux:personal")])
+def test_a_real_facility_is_refused_before_anything_starts(monkeypatch, capsys, args, setting):
+    """Its cells run side by side; the lock would let one through and fail the others, one by one."""
+    monkeypatch.setenv("HPCB_TARGET", setting)
+    ran = _outputs(monkeypatch)
+    with pytest.raises(SystemExit) as stop:
+        suite.main([*args, "--scenarios", "happy_path", "--no-build"])
+    assert stop.value.code == 2 and not ran and "python -m agentic run --target facility:<id>" in capsys.readouterr().err
+
+
+def test_an_empty_target_setting_means_the_default(monkeypatch):
+    monkeypatch.setenv("HPCB_TARGET", "")
+    assert suite.parser().parse_args([]).target == targets.DEFAULT_TARGET
+
+
 def test_the_rate_limit_stops_the_cells_that_have_not_started(monkeypatch, tmp_path, capsys):
     results = asyncio.run(_suite(monkeypatch, tmp_path, *(Job(n, "m") for n in ("ok", "limited", "failed")), concurrency=1).run())
     assert [r.outcome for r in results] == [OK, RATE_LIMITED, SKIPPED]

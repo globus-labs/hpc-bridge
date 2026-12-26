@@ -209,6 +209,13 @@ def test_a_command_line_it_cannot_run_is_refused_before_anything_starts(tmp_path
     assert r.returncode == 2 and why in r.stderr and not calls and not summary
 
 
+@pytest.mark.parametrize("where", ["shell", "env file"])
+def test_a_real_facility_is_refused_before_anything_starts(tmp_path, where):
+    given = {"HPCB_TARGET": "facility:crux"} if where == "shell" else {"env_file": "HPCB_TARGET=facility:crux\n"}
+    r, calls, summary, _ = _sweep(tmp_path, "--profiles", "default", **given)
+    assert r.returncode == 2 and "python -m agentic run --target facility:<id>" in r.stderr and not calls and not summary
+
+
 def test_a_list_of_profiles_that_names_none_is_refused(tmp_path):
     r, calls, summary, _ = _sweep(tmp_path, "--profiles", ",")
     assert r.returncode == 2 and "--profiles ',' names nothing" in r.stderr and not calls and not summary

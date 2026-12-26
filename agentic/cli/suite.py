@@ -699,6 +699,15 @@ def _stop_on_signals() -> None:
             asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
 
 
+def _cluster(name: str) -> str:
+    """The target, from the option or HPCB_TARGET: a cluster that several cells may share, so never a real facility."""
+    if targets.is_facility(name):
+        raise argparse.ArgumentTypeError(targets.ONE_RUN_AT_A_TIME)
+    if name not in ("globus1", "fake"):
+        raise argparse.ArgumentTypeError(f"{name!r} is not globus1 or fake")
+    return name
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m agentic suite", allow_abbrev=False,
                                  description="Run a scenario × model × effort matrix, staggered and capped.")
@@ -718,7 +727,7 @@ def parser() -> argparse.ArgumentParser:
     # office network or a CI runner shares the budget, so launches stay a little apart.
     ap.add_argument("--stagger", type=float, default=2.0, help="seconds between launches (rate-limit guard)")
     ap.add_argument("--no-build", action="store_true", help="skip the one-time image build")
-    ap.add_argument("--target", default=os.environ.get("HPCB_TARGET", targets.DEFAULT_TARGET), choices=["globus1", "fake"],
+    ap.add_argument("--target", default=os.environ.get("HPCB_TARGET") or targets.DEFAULT_TARGET, type=_cluster,
                     help="the cluster to run against: globus1 (the lab cluster) or fake (agentic/fakecluster, on local Docker)")
     ap.add_argument("--profile", default=os.environ.get("HPCB_FAKE_PROFILE", "default"),
                     help="fake: the cluster profile (agentic/fakecluster/profiles/<name>) — default | site | …")

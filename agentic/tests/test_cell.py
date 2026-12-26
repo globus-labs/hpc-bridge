@@ -199,6 +199,13 @@ def test_a_cell_reads_the_checkouts_env_file(checkout):
     assert f"CLAUDE_CODE_OAUTH_TOKEN={LOGIN}" in ran.jail_env
 
 
+def test_a_real_facility_is_never_the_env_files_choice(checkout):
+    """What a command may spend on a real machine is on that command, not left over in a file."""
+    (checkout.agentic / ".env").write_text("HPCB_TARGET=facility:crux\n")
+    ran = checkout.run(HPCB_TARGET=None)
+    assert ran.rc == 2 and "python -m agentic run --target facility:<id>" in ran.out and not ran.calls and not ran.left, ran.out
+
+
 # ---- the model's login -------------------------------------------------------------------------------------------------
 
 def test_the_subscription_goes_in_by_name_with_the_api_key_empty_beside_it(checkout):

@@ -173,7 +173,7 @@ def settle(scenario: str) -> CellConfig:
     try:
         target = targets.get(target_name)
     except SystemExit as exc:
-        refuse(f"ERROR: {exc}")
+        refuse(f"ERROR: {exc}", 2 if targets.is_facility(target_name) else 1)   # agentic/.env names one: main() did not see it
     try:
         spec = load_spec(scenario)
     except Exception as exc:  # noqa: BLE001 - whatever stops the import, nothing is known about this scenario
