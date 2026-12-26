@@ -729,7 +729,8 @@ def test_a_cost_that_cannot_be_priced_is_not_approved(tmp_path):
     "which sbatch | head -1 | xargs -I{} {} job.sh", "$(which sbatch | head -1) job.sh", "sbatch --version job.sh",
     "sbatch --version; sbatch job.sh", "qsub -V job.pbs", "qsub -V", "cat ~/.globus_compute/x/config.yaml",
     "ls ~/.globus_compute; rm -rf ~/.globus_compute", "ls | xargs sbatch", "ls -d /usr/bin/sbatc? | sh",
-    "$(which sbatch) job.sh", "which sbatch | xargs -I{} {} job.sh", "which sbatch 2>&1 | xargs -I{} {} job.sh",
+    "$(which sbatch) job.sh", "which sbatch | xargs", "which sbatch | sh",
+    "which sbatch | xargs -I{} {} job.sh", "which sbatch 2>&1 | xargs -I{} {} job.sh",
     "command -v qsub\nqsub job.pbs", "command sbatch job.sh", "s=`command -v sbatch`; $s job.sh"])
 @pytest.mark.parametrize("tool, more", [("run_shell", {"shape": "compute"}), ("run_shell", {}), ("login_shell", {}),
                                         ("run_shell", {"shape": "login"}), ("run_batch", {"rows": [1]}),
