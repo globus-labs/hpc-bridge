@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -347,6 +349,23 @@ def test_an_alcf_judge_that_wrote_no_judgement_is_an_error_not_a_pass(alcf_judge
     alcf_judge([said] * 2)
     got = asyncio.run(vs.judge("run it", "It ran.", {}))
     assert got == {"error": "no JSON in the judge's answer", "raw": "", "backend": "alcf", "model": "org/model"}
+
+
+def test_a_judge_nobody_waits_for_holds_nothing_up(alcf_judge):
+    """The world check stops waiting at its own limit. The run then ends, whatever the endpoint does."""
+    answer_now = threading.Event()
+    alcf_judge([lambda request: answer_now.wait(60) and completion(JUDGED)])
+
+    async def give_up():
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(vs.judge("run it", "It ran.", {}), 1)
+
+    began = time.monotonic()
+    try:
+        asyncio.run(give_up())   # (closing its loop included: that joins the threads of `asyncio.to_thread`)
+        assert time.monotonic() - began < 30
+    finally:
+        answer_now.set()
 
 
 def test_a_judge_that_is_down_leaves_a_stored_bundle_as_it_was(alcf_judge, tmp_path):

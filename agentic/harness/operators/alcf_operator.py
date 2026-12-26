@@ -233,7 +233,10 @@ class _Conversation:
             self._step_task.cancel()
 
     async def _step(self, work: Coroutine[Any, Any, T]) -> T:
-        """`work`, unless the user presses Esc before it is done."""
+        """`work`, unless the user presses Esc before it is done, or did so before it began."""
+        if self._esc:
+            work.close()
+            raise _Interrupted
         task = asyncio.create_task(work)
         self._step_task = task
         try:
@@ -253,6 +256,9 @@ class _Conversation:
     async def turn(self, words: str) -> ResultMessage:
         """What the user says, and all that the model does about it."""
         self._new_turn()
+        if self.history[-1]["role"] == "user":
+            # an Esc came before the model answered. Some chat templates refuse two messages of the user in a row
+            words = f"{self.history.pop()['content']}\n\n{words}"
         self.history.append({"role": "user", "content": words})
         try:
             while self._replies < self.max_turns:
@@ -354,16 +360,17 @@ class _Conversation:
                                answers=answers)
 
     async def _call_server(self, use: ToolUseBlock, tool: str) -> ToolResultBlock:
-        request_id = self._server._request_id   # the one that `call_tool` is about to use
+        request_id = getattr(self._server, "_request_id", None)   # the one that `call_tool` is about to use
         try:
             result = await self._server.call_tool(tool, use.input, read_timeout_seconds=_read_timeout(self._server))
         except asyncio.CancelledError:
             # the `mcp` client only stops waiting; the server learns of it as from Claude Code, by a notification
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._server.send_notification(ClientNotification(CancelledNotification(
-                    method="notifications/cancelled",
-                    params=CancelledNotificationParams(requestId=request_id, reason="the user interrupted")))),
-                    CANCEL_TIMEOUT_S)
+            if request_id is not None:   # (a client that does not say it: the server goes on with the call)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._server.send_notification(ClientNotification(CancelledNotification(
+                        method="notifications/cancelled",
+                        params=CancelledNotificationParams(requestId=request_id, reason="the user interrupted")))),
+                        CANCEL_TIMEOUT_S)
             raise
         except Exception as exc:  # noqa: BLE001 - a timeout, a server that died: the model's to deal with, and graded
             return ToolResultBlock(use.id, f"{type(exc).__name__}: {exc}", is_error=True)

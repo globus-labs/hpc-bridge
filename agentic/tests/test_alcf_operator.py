@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -327,6 +328,61 @@ def test_an_interjection_between_calls_stops_the_turn_before_the_model_is_asked_
     assert [c["tool"] for c in got.served] == ["connect_facility"] and len(got.sent) == 2
     assert got.res.trace.calls[0].result == CONNECTED   # the call that was over keeps its answer
     assert got.sent[1]["messages"][-1] == {"role": "user", "content": "Do not start anything."}
+
+
+def test_an_esc_while_a_call_goes_on_the_record_stops_that_call(play, user_says, monkeypatch):
+    """The model asked for the call, and the server does not have it yet. (No hook acts at that moment today.)"""
+    user_says(OVER)
+    observe = alcf_operator.UserSide.observe
+
+    async def esc_at_the_call(self, msg):
+        await observe(self, msg)
+        if any(getattr(b, "name", "").endswith("ensure_endpoint_up") for b in getattr(msg, "content", [])):
+            await self.interrupt()
+    monkeypatch.setattr(alcf_operator.UserSide, "observe", esc_at_the_call)
+    got = play([completion(calls=[SPEND, RUN])], {"ensure_endpoint_up": [CONNECTED], "run_shell": [DONE]},
+               persona="cooperative")
+    assert got.served == [] and [_never_made(c) for c in got.res.trace.calls] == [True, True]
+    assert len(got.sent) == 1 and got.res.final.subtype == "error_interrupted"
+
+
+def test_an_interjection_before_the_model_answers_is_one_message_with_what_was_asked(play, user_says):
+    """The model servers' chat templates want the user and the model in turns: two user messages in a row are refused."""
+    user_says(_reply("Go on."), OVER)
+    asked_again, answer_now = threading.Event(), threading.Event()
+
+    async def runner(h):   # the user presses Esc while the model writes its answer to "Go on."
+        await asyncio.to_thread(asked_again.wait, 30)
+        return {"rc": 0, "out": ""}
+
+    def slow(request):
+        asked_again.set()
+        answer_now.wait(30)
+        return completion("Too late.")
+    hook = {"name": "esc", "after_tool": "connect_facility", "background": True, "cmd": "wait", "interject": "No, stop."}
+
+    def last(request):
+        answer_now.set()
+        return completion("Understood.")
+    got = play([completion(calls=[("connect_facility", "{}")]), completion("Shall I go on?"), slow, last],
+               persona="cooperative", midrun_hooks=[hook], hook_runner=runner)
+    said = got.sent[-1]["messages"]
+    assert [m["role"] for m in said] == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert said[-1]["content"] == "Go on.\n\nNo, stop." and "Too late." not in json.dumps(said)
+
+
+def test_a_client_that_does_not_say_its_request_ids_still_makes_its_calls(play, monkeypatch):
+    """`_request_id` is the `mcp` client's own: another release may keep it elsewhere."""
+    from mcp import ClientSession
+    before = ClientSession.__getattribute__
+
+    def without(self, name):
+        if name == "_request_id" and sys._getframe(1).f_code.co_filename == alcf_operator.__file__:
+            raise AttributeError(name)
+        return before(self, name)
+    monkeypatch.setattr(ClientSession, "__getattribute__", without)
+    got = play([completion(calls=[RUN]), completion("It ran.")])
+    assert [c["tool"] for c in got.served] == ["run_shell"] and not got.res.final.is_error
 
 
 def test_words_that_come_once_the_run_is_over_were_not_said(play, user_says):

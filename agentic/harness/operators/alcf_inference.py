@@ -221,7 +221,8 @@ def _ask_once(endpoint: Endpoint, request: dict[str, Any], timeout_s: float) -> 
     except TimeoutError:
         failure = late
     except urllib.error.URLError as exc:
-        failure = late if isinstance(exc.reason, TimeoutError) else InferenceDown(f"unreachable: {exc.reason}")
+        failure = late if isinstance(exc.reason, TimeoutError) else InferenceDown(
+            f"unreachable: {alcf_probe._redact(str(exc.reason), endpoint.token)}")
     except (ValueError, http.client.InvalidURL) as exc:
         failure = InferenceRefused(f"the request could not be sent ({type(exc).__name__}): check {BASE_URL_ENV} and "
                                    f"{TOKEN_ENV}")
@@ -234,7 +235,8 @@ def _ask_once(endpoint: Endpoint, request: dict[str, Any], timeout_s: float) -> 
 
 def _ask(endpoint: Endpoint, request: dict[str, Any], timeout_s: float, sleep: Callable[[float], None]) -> Reply:
     """`_ask_once`, and again while the endpoint is down: at most one try after each of `RETRY_WAITS_S`, and no new one
-    once `GIVE_UP_AFTER_S` is spent. A longer Retry-After is waited out, inside that limit."""
+    once `GIVE_UP_AFTER_S` is spent. A longer Retry-After is waited out where it fits in that limit; one that does not
+    ends it at once, as an earlier try would only be refused again."""
     spent, tries = 0.0, 0
     while True:
         began = time.monotonic()
@@ -245,8 +247,9 @@ def _ask(endpoint: Endpoint, request: dict[str, Any], timeout_s: float, sleep: C
             down = exc
         spent += time.monotonic() - began
         left = GIVE_UP_AFTER_S - spent
-        if tries > len(RETRY_WAITS_S) or left <= 0:
-            raise InferenceDown(down.reason + (f" (asked {tries} times over {spent:.0f} s)" if tries > 1 else ""))
+        if tries > len(RETRY_WAITS_S) or left <= 0 or down.retry_after_s > left:
+            again = f", to be asked again in {down.retry_after_s:.0f} s" if down.retry_after_s > max(left, 0) else ""
+            raise InferenceDown(down.reason + again + (f" (asked {tries} times over {spent:.0f} s)" if tries > 1 else ""))
         wait = min(max(RETRY_WAITS_S[tries - 1], down.retry_after_s), left)
         sleep(wait)
         spent += wait
