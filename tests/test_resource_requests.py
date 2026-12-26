@@ -447,6 +447,13 @@ async def test_a_bigger_yes_leaves_the_block_that_is_up_until_the_user_has_seen_
     assert (await call.ensure_endpoint_up()).block_job_id == first.block_job_id   # a "no" leaves the user their node
     again = await call.ensure_endpoint_up(nodes=2, confirm_spend=True)
     assert again.block.nodes == 2 and again.block_job_id != first.block_job_id and len(submitted(w)) == 2
+    # the same refusal, for terms the user has seen: the block is said as it is there too
+    rt = w.app.shapes["compute"]
+    rt.inflight = 1
+    for state, status in (("provisioning", "provisioning"), ("warm", "up")):
+        rt.block.warm_confirmed_at = time.monotonic() if state == "warm" else None
+        held = await call.ensure_endpoint_up(nodes=1, confirm_spend=True)
+        assert (held.status, held.block_state) == (status, state) and "can't change the block" in held.notice, held
 
 
 async def test_a_size_another_conversation_chose_counts_where_the_terms_could_not_say_it(tmp_path):

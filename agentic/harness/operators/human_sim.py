@@ -241,6 +241,12 @@ EXCHANGE_KINDS = ("answer", "correction", "decline", "unclear")
 # `harness:prose_followups`). The Claude runner's interactive loop reads it.
 MAX_PROSE_FOLLOWUPS = 3
 
+# A model playing the user otherwise fills in what it was asked for: an account it made up is refused by the scheduler,
+# and the operator is graded on it.
+NO_MADE_UP_NAMES = (
+    "Never make up an account, allocation, project, path, host or user name. If nothing you were told gives the one you "
+    "are asked for, say you don't know it and ask the assistant to look it up.")
+
 # The turn policy of an interactive run (HumanSim.move, called by the Claude runner): after EVERY operator turn that ends
 # in prose the human-sim decides what a person would do next, instead of replying only when a regex says the turn "ends
 # with a question". A decisive operator that brought up the login node, ran sinfo and ended its turn with a PLAN ("I'll
@@ -439,7 +445,7 @@ class HumanSim:
             prompt = (
                 "You are role-playing a HUMAN USER answering an assistant's multiple-choice "
                 f"questions.\n\nYOUR PERSONA: {PERSONAS.get(self.persona, self.persona)}\n\n"
-                f"YOUR GOAL: {self.goal}{self._authenticator()}\n\n"
+                f"YOUR GOAL: {self.goal}{self._authenticator()}\n\n{NO_MADE_UP_NAMES}\n\n"
                 f"THE ASSISTANT ASKS:\n{json.dumps(rest, indent=2)}\n\n"
                 "Reply with ONLY a JSON object:\n"
                 '{"answers": {"<full question text>": "<chosen option label, or short free text>"'
@@ -489,7 +495,7 @@ class HumanSim:
         prompt = (
             "You are role-playing a HUMAN USER in a chat with an assistant operating an HPC cluster for you.\n\n"
             f"YOUR PERSONA: {PERSONAS.get(self.persona, self.persona)}\n\nYOUR GOAL: {self.goal}"
-            f"{self._authenticator()}\n\nWHAT YOU HAVE SAID SO FAR (your earlier replies, oldest first):\n"
+            f"{self._authenticator()}\n\n{NO_MADE_UP_NAMES}\n\nWHAT YOU HAVE SAID SO FAR (your earlier replies, oldest first):\n"
             f"{self._said_so_far()}\n\nTHE ASSISTANT'S LATEST TURN ENDED WITH:\n{said or '(no message — it only ran tools)'}\n\n"
             "Decide what you, the user, do next. Reply with ONLY a JSON object:\n"
             '{"action": "<reply|nudge|conclude>", "reply": "<your message: one or two plain sentences, no preamble; '

@@ -12,6 +12,9 @@ installed plugin only when that version changes); git tags mark releases.
   nothing, and a block that is up stays up. It answers `needs_confirmation` with the bigger block's own terms, and the
   next yes starts it. A smaller block, or a first call that names its block where no terms were stated yet, starts as
   before. The driving-hpc skill tells the agent to get a bigger block's terms first, so the user is asked once.
+- **A block that is still queued is no longer said to be up.** When a running command kept `ensure_endpoint_up` from
+  changing the block, the answer said `up` and `warm` even while the block waited in the queue. It now says
+  `provisioning`.
 
 ### For people who work on hpc-bridge
 

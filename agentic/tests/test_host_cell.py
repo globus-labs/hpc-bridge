@@ -3,6 +3,7 @@ to the ledger. No facility, no Globus and no model is reached: the settings are 
 are the test's own, `ssh` is a stub that writes down how it was called, and the sign-in checks are answered here."""
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -360,6 +361,14 @@ def test_only_an_operator_known_to_act_through_hpc_bridge_alone_is_let_through(d
 def test_a_scenario_that_does_not_fit_is_refused(desk, source, why):
     desk.scenario('async def SCRIPT(ops): pass\n' + source)
     assert why in _refused(desk)
+
+
+@pytest.mark.parametrize("name", ["session_persistence", "endpoint_reuse", "endpoint_reuse_chain"])
+def test_a_scenario_that_works_on_the_login_node_fits_only_a_route_that_has_one(desk, name):
+    needs = importlib.import_module(f"agentic.scenarios.{name}").REQUIRES
+    desk.scenario(f"REQUIRES = {needs!r}\nasync def SCRIPT(ops): pass\n")
+    assert "login_nodes" in _refused(desk)   # the facility's own endpoint serves compute blocks alone
+    assert desk.run("--target", "facility:crux:personal", "--dry-run", "a_scenario") == 0, desk.out
 
 
 def test_a_scenario_may_look_at_the_login_node_when_it_names_the_facility_target(desk):

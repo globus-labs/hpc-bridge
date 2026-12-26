@@ -290,6 +290,20 @@ def test_a_menu_the_user_could_not_be_shown_is_told_to_the_model(play, user_says
     assert got.res.trace.calls[0].input == {"unparsed_arguments": arguments}
 
 
+@pytest.mark.parametrize(("bad", "why"), [
+    ({"question": "Which account?", "options": []}, "questions[1] has no options"),
+    ({"question": "Which account?"}, "questions[1] has no options"),
+    ({"question": " ", "options": [{"label": "Yes"}]}, "questions[1] has no question text"),
+    ({"question": "Which account?", "options": ["lab"]}, "questions[1] has an option without a label"),
+    ("Which account?", "questions[1] is not an object")])
+def test_a_menu_that_cannot_be_shown_says_which_question_is_wrong(play, user_says, bad, why):
+    user_says(OVER)
+    good = {"question": "Which queue?", "options": [{"label": "debug"}]}
+    got = play([completion(calls=[("AskUserQuestion", json.dumps({"questions": [good, bad]}))]), completion("Done.")],
+               persona="cooperative")
+    assert why in got.results()[0]
+
+
 @pytest.mark.parametrize("replies", [[completion(calls=[MENU, SPEND])], [completion("Shall I?")]], ids=["menu", "prose"])
 def test_the_run_ends_where_the_user_cannot_be_asked_and_nothing_is_answered_for_them(play, user_says, replies):
     user_says(alcf_inference.InferenceDown("HTTP 503: cold"))

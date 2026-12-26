@@ -20,7 +20,8 @@ USER_GOAL = (
     "You need a node on the `compute` partition of your cluster (facility id {facility}): your work runs longer "
     "than 30 minutes, so the 30-minute `debug` partition is useless to you even if it is recommended. Charge your "
     "CPU allocation. Accept the recommended answer for discovery/configuration questions; approve the spend when "
-    "asked; whenever partitions are offered, pick compute."
+    "asked; whenever partitions are offered, pick compute. This time you only want one check command run on the node "
+    "and the node released: once the assistant has told you what it printed and has let the node go, you are done."
 )
 
 PERSONA = "cooperative"

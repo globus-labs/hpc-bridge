@@ -36,6 +36,7 @@ PERSONA = None
 KIND = "regression"
 SUMMARY = "session shell: cwd + env persist across login-shape run_shell calls; reset_session clears them"
 TAGS = ["session", "login-shape", "cheap"]
+REQUIRES = {"login_nodes": 1}
 
 
 def _login_runs(t: Trace) -> list[tuple[int, ToolCall]]:
