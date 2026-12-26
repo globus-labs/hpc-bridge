@@ -949,11 +949,11 @@ def test_hermes21_loses_clarify_only_when_the_user_is_between_turns(tmp_path, mo
 
 
 def test_no_operator_tells_a_between_turns_phase_there_is_no_human(monkeypatch):
-    from agentic.harness.operators import runner
+    from agentic.harness.operators import prompt, runner
     repo = HERE.parents[1]
-    between = runner._system_prompt(repo, interactive=False, between_turns=True)
+    between = prompt.system_prompt(repo, interactive=False, between_turns=True)
     assert "no human" not in between.lower() and "BETWEEN your turns" in between
-    assert "no human" in runner._system_prompt(repo, interactive=False).lower()   # an autonomous cell: as before
+    assert "no human" in prompt.system_prompt(repo, interactive=False).lower()   # an autonomous cell: as before
     assert runner._turn_options(False, True) == {"disallowed_tools": ["AskUserQuestion"]}   # ask in prose, end the turn
     assert runner._turn_options(False, False) == {} and runner._turn_options(True, True) == {}
     assert "user_between_turns" in inspect.signature(runner.run_scenario).parameters

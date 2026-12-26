@@ -30,6 +30,7 @@ from agentic.harness.operators.human_sim import (
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import chain, postchecks, setup, teardown
+from agentic.harness.world.midrun_hooks import HookWatcher
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
@@ -342,7 +343,7 @@ class UserMessage:
 def test_hook_watcher_fires_after_the_nth_matching_result_once(runner):
     hooks = [{"name": "kill_manager", "after_tool": "poll_task", "nth": 1, "cmd": "stop {endpoint_name}"},
              {"name": "kill_login", "after_tool": "run_shell", "when_input": {"shape": "compute"}, "nth": 2, "cmd": "pkill"}]
-    w = runner.HookWatcher(hooks)
+    w = HookWatcher(hooks)
     eid = "da3df250-4013-4d69-942c-eef1568f860c"
     seq = [
         (ToolUseBlock("u1", "mcp__endpoint__run_shell", {"shape": "login", "command": "sinfo"}), f'{{"phase":"complete","endpoint_id":"{eid}"}}'),
@@ -359,12 +360,12 @@ def test_hook_watcher_fires_after_the_nth_matching_result_once(runner):
     assert names == [("kill_login", 2), ("kill_manager", 3)]  # login-shape run_shell did not count; poll #2 did not re-fire
     assert fired[1]["endpoint_ids"] == [eid] and fired[1]["result"]["phase"] == "running"
     assert w.unfired == []
-    w2 = runner.HookWatcher([{"after_tool": "poll_task", "nth": 1, "when_phase": "failed"}])
+    w2 = HookWatcher([{"after_tool": "poll_task", "nth": 1, "when_phase": "failed"}])
     w2.observe(AssistantMessage([seq[3][0]]))
     assert w2.observe(UserMessage([ToolResultBlock("u4", seq[3][1])])) == []
     w2.observe(AssistantMessage([seq[4][0]]))
     assert len(w2.observe(UserMessage([ToolResultBlock("u5", seq[4][1])]))) == 1
-    assert runner.HookWatcher([{"after_tool": "teardown_endpoint"}]).unfired  # never reached -> reported unfired
+    assert HookWatcher([{"after_tool": "teardown_endpoint"}]).unfired  # never reached -> reported unfired
 
 
 def test_the_sdk_feed_skips_a_blind_opening_batch_for_the_hooks_that_say_so(runner, monkeypatch):
@@ -373,7 +374,7 @@ def test_the_sdk_feed_skips_a_blind_opening_batch_for_the_hooks_that_say_so(runn
     # and a when_endpoint stop hook for the stop that reached an endpoint — on the SDK stream as on the journal.
     from agentic.scenarios import orphaned_task
     no_facility = "No facility connected yet: connect_facility('f') only PROPOSED a config"
-    w = runner.HookWatcher([*orphaned_task.MIDRUN_HOOKS,
+    w = HookWatcher([*orphaned_task.MIDRUN_HOOKS,
                             {"name": "at_stop", "after_tool": "stop_endpoint", "when_endpoint": True, "cmd": "squeue"}])
     batch = [(ToolUseBlock("b1", "mcp__hpc-bridge__ensure_endpoint_up", {"confirm_spend": True}),
               json.dumps({"status": "down", "endpoint_id": None, "notice": no_facility})),

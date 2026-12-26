@@ -398,7 +398,7 @@ def open_master(host: str, *, totp_secret: str | None, home: Path | None = None,
 
 
 def ssh_system_prompt() -> str:
-    """Arm A's standing guidance, in the shape arm B's is given (runner._system_prompt, interactive): the lead, then
+    """Arm A's standing guidance, in the shape arm B's is given (operators/prompt.py, interactive): the lead, then
     the facility's user documentation where arm B has SKILL.md."""
     doc = (HERE / "value_facility_doc.md").read_text()
     return ("You are driving real HPC over SSH on behalf of a user. The user is present and answers questions via the "
