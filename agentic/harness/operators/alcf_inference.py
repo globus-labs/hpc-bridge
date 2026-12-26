@@ -192,10 +192,10 @@ def _completion(body: str, token: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise InferenceDown(f"the answer is not a JSON object: {alcf_probe._redact(body, token)[:160]!r}")
     if alcf_probe._is_error(obj):
-        reason = f"HTTP 200 with an error: {alcf_probe._redact(alcf_probe._error_text(obj), token)[:200]}"
+        words = alcf_probe._redact(alcf_probe._error_text(obj), token)[:200]
         if alcf_probe._error_state(obj) == alcf_probe.CONFIG:
-            raise InferenceRefused(reason)
-        raise InferenceDown(reason)
+            raise InferenceRefused(f"HTTP 200 refusing the request: {words}")
+        raise InferenceDown(f"HTTP 200 with an error: {words}")
     if not alcf_probe._finish(obj):
         raise InferenceDown("the answer has no finish_reason")
     return obj

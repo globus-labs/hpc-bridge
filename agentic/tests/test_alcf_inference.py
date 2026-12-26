@@ -166,6 +166,7 @@ def test_an_endpoint_that_stays_down_is_given_up_within_a_bound(ask, reply, reas
         a.chat(ASK, sleep=waits.append)
     assert waits == list(a.RETRY_WAITS_S) and len(fake.requests) == 7
     assert sum(waits) <= a.GIVE_UP_AFTER_S and down.value.reason == str(down.value)
+    assert infra.signature(down.value.reason)   # an outage, wherever a run ends on it
 
 
 def test_retry_after_is_honoured_inside_the_bound(ask):
@@ -198,16 +199,9 @@ def test_an_endpoint_that_does_not_answer_in_time_or_is_not_there_is_down(ask, m
     assert infra.signature(late.value.reason)
     with fake_alcf([]) as gone:
         pass
-    with pytest.raises(a.InferenceDown, match=r"unreachable: .*refused"):
+    with pytest.raises(a.InferenceDown, match=r"unreachable: .*refused") as unreachable:
         a.chat(ASK, endpoint=a.Endpoint(gone.base_url, "org/model", BEARER))
-
-
-def test_the_reasons_of_an_outage_are_ones_infra_knows(ask):
-    for reply in (COLD, (429, ""), (200, {"error": {"code": 504, "type": "StreamingTimeoutError"}})):
-        ask([reply] * 20)
-        with pytest.raises(a.InferenceDown) as down:
-            a.chat(ASK, sleep=lambda s: None)
-        assert infra.signature(down.value.reason), down.value.reason
+    assert infra.signature(unreachable.value.reason + " (asked 7 times over 417 s)")   # 417 s is no HTTP status
 
 
 @pytest.mark.parametrize("reply,reason", [
@@ -216,13 +210,14 @@ def test_the_reasons_of_an_outage_are_ones_infra_knows(ask):
     ((400, {"error": {"message": "bad schema"}}), "HTTP 400: bad schema"),
     ((500, {"error": {"message": "API request failed with status code: 400. Response text: bad tool message"}}),
      "HTTP 500 wrapping 400: bad tool message"),
-    ((200, {"error": {"code": 400, "message": "bad schema"}}), "HTTP 200 with an error: 400 bad schema"),
+    ((200, {"error": {"code": 400, "message": "bad schema"}}), "HTTP 200 refusing the request: 400 bad schema"),
 ])
 def test_a_request_that_is_wrong_is_refused_at_once(ask, reply, reason):
     fake = ask([reply, completion("never asked for")])
     with pytest.raises(a.InferenceRefused, match=reason) as refused:
         a.chat(ASK, sleep=lambda s: pytest.fail("waited"))
     assert len(fake.requests) == 1 and refused.value.reason == str(refused.value)
+    assert infra.signature(refused.value.reason) is None   # the setup's fault: never an outage
 
 
 @pytest.mark.parametrize("name", [a.TOKEN_ENV, a.BASE_URL_ENV])

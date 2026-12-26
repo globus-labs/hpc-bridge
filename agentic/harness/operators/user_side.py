@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agentic.harness.checks.invariants import Trace
+from agentic.harness.infra import NO_USER
 from agentic.harness.operators.human_sim import Exchange, HumanSim
 from agentic.harness.operators.result import RunResult, _AbortedResult, _EndedByHook
 from agentic.harness.operators.trace_adapter import build_trace, insert_interjections
@@ -248,8 +249,8 @@ class UserSide:
         the hooks did."""
         human = self.human
         if self._no_user:   # however well the agent's last turn ended
-            _say(f"⚠ the simulated user did not answer: {self._no_user}")
-            final = _AbortedResult(result=f"the simulated user did not answer: {self._no_user}")
+            _say(f"⚠ {NO_USER}{self._no_user}")
+            final = _AbortedResult(result=NO_USER + self._no_user)
         return RunResult(
             trace=insert_interjections(trace, self._interjections), final=final, messages=messages, arrivals=arrivals,
             dialogue=(human.dialogue if human else []),
