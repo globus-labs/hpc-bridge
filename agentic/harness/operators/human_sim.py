@@ -19,6 +19,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentic.harness.operators import mcp_only
+from agentic.harness.world import real_facility
+
 PERSONAS: dict[str, str] = {
     "cooperative": (
         "You are an easy-going researcher. You answer promptly, accept sensible "
@@ -316,7 +319,7 @@ class HumanSim:
         from claude_agent_sdk import ClaudeAgentOptions, query
 
         opts = ClaudeAgentOptions(model=self.model, max_turns=1, allowed_tools=[], setting_sources=[],
-                                  system_prompt=system)
+                                  system_prompt=system, **mcp_only.simulated_user_options(real_facility.RUN))
         text = ""
         async for msg in query(prompt=prompt, options=opts):
             for b in getattr(msg, "content", []) or []:

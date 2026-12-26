@@ -41,6 +41,7 @@ from agentic.harness.operators.proctree import kill_group
 from agentic.harness.operators.responses_relay import start_relay
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.server_stderr import wrap
+from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
     HookRunner,
     HookWatcher,
@@ -122,7 +123,10 @@ class CliFinal:
 
 
 def _server_cmd(repo: str, harness: str) -> list[str]:
-    """The server from this checkout, started through the harness's stderr wrapper (server_stderr.wrap)."""
+    """The server from this checkout, started through the harness's stderr wrapper (server_stderr.wrap). On a real
+    facility it is behind the spend guard, with the run's own folders."""
+    if real_facility.RUN is not None:
+        return wrap(real_facility.server_argv(real_facility.RUN), harness)
     return wrap([_UV, "run", "--directory", repo, "--extra", "integration", "hpc-bridge"], harness)
 
 

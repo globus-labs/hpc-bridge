@@ -30,14 +30,17 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     PermissionResultAllow,
+    PermissionResultDeny,
     query,
 )
 
 from agentic.harness.checks.invariants import logical_name
+from agentic.harness.operators import mcp_only
 from agentic.harness.operators.human_sim import Exchange, HumanSim
 from agentic.harness.operators.result import RunResult, _AbortedResult, _EndedByHook
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.operators.trace_adapter import build_trace, insert_interjections
+from agentic.harness.world import real_facility
 
 # HookWatcher lives in midrun_hooks.py (SDK-free, shared with cli_runner); `runner.HookWatcher` still names it
 from agentic.harness.world.midrun_hooks import (
@@ -89,6 +92,8 @@ _SCRUB_KEYS = ("PYTHONPATH",)
 
 
 def _server_env() -> dict[str, str]:
+    if real_facility.RUN is not None:   # no test user and no key there: `server_argv` says what the server gets
+        return {}
     missing = [k for k in _REQUIRED_ENV if k not in os.environ]
     if missing:
         raise RuntimeError(
@@ -119,7 +124,9 @@ def _mcp_servers(repo_root: Path, extra_env: dict[str, str] | None = None) -> di
     # Direct registration (not as a plugin) — matches the .mcp.json launch command
     # (the trailing "hpc-bridge" is the console script, unchanged by the server rename), started through the harness's
     # stderr wrapper so the server's own stderr lands in the bundle (server_stderr.wrap).
-    cmd = wrap(["uv", "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge"], "claude")
+    run = real_facility.RUN
+    cmd = wrap(["uv", "run", "--directory", str(repo_root), "--extra", "integration", "hpc-bridge"]
+               if run is None else real_facility.server_argv(run), "claude")
     return {
         "endpoint": {
             "type": "stdio",
@@ -247,6 +254,8 @@ async def run_scenario(
         **_turn_options(interactive, user_between_turns),
     )
     opts.update(options or {})
+    if real_facility.RUN is not None:   # the agent is on the maintainer's own machine: hpc-bridge's tools only
+        mcp_only.restrict(opts, real_facility.RUN)
     if effort:
         # Reasoning level (low..max): effort guides adaptive thinking DEPTH, so pair it with
         # adaptive thinking to make the level bite. Unset ⇒ the model's default effort.
@@ -260,7 +269,7 @@ async def run_scenario(
         if max_nudges is not None:
             human.max_nudges = max_nudges
 
-        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow:
+        async def _gatekeeper(tool_name: str, tool_input: dict, ctx: Any) -> PermissionResultAllow | PermissionResultDeny:
             if tool_name == "AskUserQuestion":
                 print(f"  ? gate: {[q.get('question') for q in tool_input.get('questions', [])]}",
                       file=sys.stderr, flush=True)
@@ -272,13 +281,16 @@ async def run_scenario(
                 if tid:
                     injected_answers[tid] = answers
                 return PermissionResultAllow(updated_input={**tool_input, "answers": answers})
+            if real_facility.RUN is not None and not mcp_only.permitted(tool_name):
+                return PermissionResultDeny(message=mcp_only.REFUSED)
             # Anything else that falls through (not in allowed_tools) is fine in the jail.
             return PermissionResultAllow()
 
         opts["permission_mode"] = "default"   # bypass would skip can_use_tool entirely
         opts["can_use_tool"] = _gatekeeper
     else:
-        opts["permission_mode"] = "bypassPermissions"  # the disposable container is the sandbox
+        # the disposable container is the sandbox; without one, what was not approved beforehand is refused
+        opts["permission_mode"] = "bypassPermissions" if real_facility.RUN is None else "dontAsk"
 
     options = ClaudeAgentOptions(**opts)
     messages: list[Any] = []
@@ -289,6 +301,8 @@ async def run_scenario(
     def _keep(msg: Any) -> None:
         messages.append(msg)
         arrivals.append(round(time.monotonic() - t0, 3))
+        if real_facility.RUN is not None:
+            mcp_only.check(msg)
     final: Any = None
     turn_final: Any = None   # the CURRENT turn's ResultMessage — never a previous turn's (review 2026-09-05, 2.4)
     watcher = HookWatcher(midrun_hooks)

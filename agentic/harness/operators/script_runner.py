@@ -76,6 +76,7 @@ from agentic.harness.operators.cli_runner import (
 from agentic.harness.operators.result import RunResult
 from agentic.harness.operators.server_stderr import wrap
 from agentic.harness.spec import ScenarioSpec
+from agentic.harness.world import real_facility
 from agentic.harness.world.midrun_hooks import (
     HookRunner,
     HookWatcher,
@@ -481,10 +482,11 @@ async def run_scenario(prompt: str, *, repo_root: Path, model: str = OPERATOR, e
     if persona:   # run.py reports such a cell SKIPPED first; this keeps a direct caller honest too
         raise NotImplementedError("the script operator takes no persona")
 
-    runs = Path.home() / ".hpcb-cli-runs"
+    home = Path.home() if real_facility.RUN is None else real_facility.RUN.scratch   # no jail: not the maintainer's home
+    runs = home / ".hpcb-cli-runs"
     runs.mkdir(parents=True, exist_ok=True)
     rec = Path(tempfile.mkdtemp(prefix=f"{OPERATOR}-", dir=runs))
-    ws = Path(tempfile.mkdtemp(prefix="project-", dir=Path.home()))
+    ws = Path(tempfile.mkdtemp(prefix="project-", dir=home))
     journal = rec / "journal.jsonl"
     env = dict(os.environ)
     env.update({k: v for k, v in (extra_env or {}).items() if v is not None})

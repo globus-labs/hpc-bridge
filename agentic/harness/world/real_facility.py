@@ -26,6 +26,7 @@ REPO = Path(__file__).resolve().parents[3]
 
 # The interpreter and its import path: this checkout's code, and nothing from the folder a process is started in.
 OWN_CODE = {"PYTHONPATH": f"{REPO / 'src'}{os.pathsep}{REPO}", "PYTHONSAFEPATH": "1"}
+SERVER = [sys.executable, "-c", "from hpc_bridge.server import main; main()"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -88,13 +89,20 @@ def _from_environment() -> FacilityRun | None:
 
 RUN = _from_environment()
 
+# Variables that would point the server at another endpoint, catalog, host or key than the run's
+NOT_THE_RUNS = ("HPC_BRIDGE_ENDPOINT_ID", "HPC_BRIDGE_ENDPOINT_NAME", "HPC_BRIDGE_SEARCH_INDEX", "HPC_BRIDGE_MACHINE",
+                "HPC_BRIDGE_SSH_HOST", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY")
+
 
 def server_argv(run: FacilityRun) -> list[str]:
     """hpc-bridge's server, behind the spend guard. The guard's log is one file for the whole run, so that a server which
-    is started again goes on from what was already approved."""
-    return [sys.executable, "-m", "agentic.harness.world.spend_guard",
-            "--limits", str(run.limits), "--log", str(run.guard_log), "--",
-            sys.executable, "-c", "from hpc_bridge.server import main; main()"]
+    is started again goes on from what was already approved.
+
+    The environment is on the command line because each operator hands a server its own choice of variables, and a
+    scenario may add to it: here nothing comes after it. It holds paths and names, no secret."""
+    return ["/usr/bin/env", *(f"-u{name}" for name in NOT_THE_RUNS), *(f"{k}={v}" for k, v in server_env(run).items()),
+            sys.executable, "-m", "agentic.harness.world.spend_guard",
+            "--limits", str(run.limits), "--log", str(run.guard_log), "--", *SERVER]
 
 
 def server_env(run: FacilityRun) -> dict[str, str]:
@@ -109,6 +117,8 @@ def server_env(run: FacilityRun) -> dict[str, str]:
            "HPC_BRIDGE_STEWARDS": "0"}
     if run.route == "personal":
         env["HPC_BRIDGE_ENDPOINT_NAME"] = run.endpoint_name
+    if agent := os.environ.get("SSH_AUTH_SOCK"):   # an ssh key the maintainer's agent holds; some operators drop it
+        env["SSH_AUTH_SOCK"] = agent
     return env
 
 

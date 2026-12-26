@@ -29,10 +29,11 @@ from agentic.harness.operators.human_sim import (
 )
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
-from agentic.harness.world import chain, postchecks, setup, teardown
+from agentic.harness.world import chain, postchecks, real_facility, setup, teardown
 from agentic.tests._support import add_scenarios, forget
 
 HERE = Path(__file__).resolve().parent
+_ASK = runner_module.HumanSim._ask   # the real one: the fixture below replaces it
 
 
 @dataclass
@@ -118,9 +119,11 @@ def runner(monkeypatch):
         monkeypatch.setenv(k, "x")
     # both the names the module took from the SDK as it loaded, and the SDK's own (human_sim reads those as it asks)
     for name, fake in (("ClaudeAgentOptions", lambda **kw: kw), ("ClaudeSDKClient", _Client),
-                       ("PermissionResultAllow", lambda **kw: kw), ("query", _query)):
+                       ("PermissionResultAllow", lambda **kw: kw), ("PermissionResultDeny", lambda **kw: {"deny": kw}),
+                       ("query", _query)):
         monkeypatch.setattr(sys.modules["claude_agent_sdk"], name, fake)
         monkeypatch.setattr(runner_module, name, fake)
+    monkeypatch.setattr(sys.modules["claude_agent_sdk"], "HookMatcher", lambda **kw: types.SimpleNamespace(**kw))
 
     # the human-sim's model would call the real SDK: a test queues its outputs (_SIM_SCRIPT); else the toy user answers
     async def fake_ask(self, prompt, system):
@@ -536,6 +539,120 @@ def test_options_replace_the_runners_own_and_scrub_extra_hides_more_of_the_envir
     assert seen == {"mcp": {}, "cwd": "/work/x", "host": None}
     assert os.environ["HPC_BRIDGE_SSH_HOST"] == "login"   # restored after the run
     assert r.started_at is not None and r.ended_at >= r.started_at
+
+
+# ---- a real facility: the agent is on the maintainer's own machine ------------------------------------------------
+
+BUILT_IN = ("Bash", "Read", "Write", "Edit", "WebFetch", "Task", "SomeToolOfNextYear", "mcp__another__tool")
+
+
+@pytest.fixture
+def facility(runner, monkeypatch, tmp_path):
+    run_ = real_facility.FacilityRun(
+        facility="crux", route="personal", entry="crux-personal", scheduler="pbs", endpoint_name="hpc-bridge-eval-crux-r1",
+        ssh_host="made-up-crux", control_dir=str(tmp_path / "cm"), folder=str(tmp_path / "run"), note="")
+    monkeypatch.setattr(real_facility, "RUN", run_)
+    for k in ("HPC_BRIDGE_USER_DIR", "HPC_BRIDGE_SSH_USER", "HPC_BRIDGE_SSH_KEY"):   # no test user there
+        monkeypatch.delenv(k)
+    return run_
+
+
+def _options(runner, monkeypatch, *, persona, **more) -> dict:
+    """The SDK options run_scenario starts the agent with."""
+    seen: dict = {}
+
+    class Client(_Client):
+        def __init__(self, options=None):
+            super().__init__(options)
+            seen.update(options)
+
+    async def spy_query(prompt, options=None):
+        seen.update(options)
+        yield ResultMessage()
+
+    _Client.turns = [[AssistantMessage([TextBlock("done.")]), ResultMessage()]]
+    monkeypatch.setattr(runner, "query", spy_query)
+    monkeypatch.setattr(runner, "ClaudeSDKClient", Client)
+    asyncio.run(runner.run_scenario("go", repo_root=HERE.parents[1], persona=persona, **more))
+    return seen
+
+
+@pytest.mark.parametrize("persona", [None, "cooperative"])
+def test_on_a_facility_claude_has_no_tool_that_reaches_this_machine(runner, facility, monkeypatch, persona):
+    """`allowed_tools` only approves beforehand: the built-in tools are taken away, and each call of one is refused."""
+    opts = _options(runner, monkeypatch, persona=persona)
+    assert opts["tools"] == ["AskUserQuestion"] and opts["allowed_tools"] == ["mcp__endpoint__*"]
+    assert {"Bash", "Read", "Write", "Edit", "WebFetch", "Task"} <= set(opts["disallowed_tools"])
+    assert "AskUserQuestion" not in opts["disallowed_tools"]
+    assert opts["strict_mcp_config"] is True and opts["setting_sources"] == [] and list(opts["mcp_servers"]) == ["endpoint"]
+    assert opts["cwd"] == str(facility.scratch)
+    assert opts["permission_mode"] == ("dontAsk" if persona is None else "default")
+    server = opts["mcp_servers"]["endpoint"]
+    assert "agentic.harness.world.spend_guard" in server["args"] and not server["env"]
+
+    [matcher] = opts["hooks"]["PreToolUse"]
+    [hook] = matcher.hooks
+    assert getattr(matcher, "matcher", None) is None        # for every tool
+
+    def answer(tool):
+        return asyncio.run(hook({"tool_name": tool}, "t1", None))
+
+    for tool in ("mcp__endpoint__run_shell", "AskUserQuestion", "ToolSearch"):
+        assert answer(tool) == {}
+    for tool in BUILT_IN:
+        assert answer(tool)["hookSpecificOutput"]["permissionDecision"] == "deny", tool
+    if persona:
+        context = types.SimpleNamespace(tool_use_id="t1")
+        assert "deny" in asyncio.run(opts["can_use_tool"]("Bash", {"command": "ls"}, context))
+        assert "deny" not in asyncio.run(opts["can_use_tool"]("mcp__endpoint__status", {}, context))
+
+
+def test_on_a_facility_a_phase_whose_user_answers_later_still_has_no_menu(runner, facility, monkeypatch):
+    opts = _options(runner, monkeypatch, persona=None, user_between_turns=True)
+    assert {"AskUserQuestion", "Bash"} <= set(opts["disallowed_tools"])
+
+
+@pytest.mark.parametrize("persona", [None, "cooperative"])
+def test_off_a_facility_claude_keeps_its_shell(runner, monkeypatch, persona):
+    opts = _options(runner, monkeypatch, persona=persona)
+    assert opts["permission_mode"] == ("bypassPermissions" if persona is None else "default")
+    assert {"Bash", "Read", "Write"} <= set(opts["allowed_tools"])
+    assert not {"tools", "disallowed_tools", "strict_mcp_config", "hooks"} & set(opts)
+    assert "spend_guard" not in str(opts["mcp_servers"]) and opts["cwd"] == str(HERE.parents[1])
+
+
+@dataclass
+class SystemMessage:
+    data: dict
+    subtype: str = "init"
+
+
+@pytest.mark.parametrize("data, named", [
+    ({"tools": ["mcp__endpoint__status", "Bash"], "mcp_servers": [{"name": "endpoint"}]}, "Bash"),
+    ({"tools": ["mcp__endpoint__status"], "mcp_servers": [{"name": "endpoint"}, {"name": "mail"}]}, "MCP server mail"),
+    ({"tools": ["mcp__endpoint__status", "AskUserQuestion", "ToolSearch"], "mcp_servers": [{"name": "endpoint"}]}, None)])
+def test_on_a_facility_a_session_with_another_tool_is_ended_before_its_first_call(runner, facility, data, named):
+    call = AssistantMessage([ToolUseBlock("t1", "Bash", {"command": "ls"})])
+    _Client.turns = [[SystemMessage(data), call, ResultMessage()]]
+    r = _run(runner, persona=None)
+    assert (call in r.messages) is (named is None)
+    if named:
+        assert r.final.is_error and named in r.final.result
+
+
+def test_on_a_facility_the_simulated_user_has_no_tools_either(monkeypatch, facility, runner):
+    seen: list[dict] = []
+
+    async def spy_query(prompt, options=None):
+        seen.append(options)
+        yield AssistantMessage([TextBlock("{}")])
+
+    monkeypatch.setattr(sys.modules["claude_agent_sdk"], "query", spy_query)
+    asyncio.run(_ASK(runner.HumanSim(persona="cooperative", goal="x"), "p", "s"))
+    monkeypatch.setattr(real_facility, "RUN", None)
+    asyncio.run(_ASK(runner.HumanSim(persona="cooperative", goal="x"), "p", "s"))
+    assert seen[0]["tools"] == [] and seen[0]["strict_mcp_config"] and seen[0]["cwd"] == str(facility.scratch)
+    assert "tools" not in seen[1] and "cwd" not in seen[1]
 
 
 def test_a_timer_still_waiting_when_the_run_ends_is_cancelled_and_reported_unfired(runner):
