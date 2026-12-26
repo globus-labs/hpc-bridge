@@ -359,6 +359,21 @@ def test_agy_gets_the_gemini_key_by_name_and_nothing_of_alcfs(checkout):
     assert f"GEMINI_API_KEY={LOGIN}" in ran.jail_env and LOGIN not in ran.out + "".join(ran.calls)
 
 
+def test_agys_key_is_passed_without_the_space_around_it(checkout):
+    """A key pasted with a line end is refused by the API, after the cell has started."""
+    ran = checkout.run(HPCB_OPERATOR="agy", GEMINI_API_KEY=f" {LOGIN}\n")
+    assert ran.rc == 0 and f"GEMINI_API_KEY={LOGIN}" in ran.jail_env, ran.out
+
+
+def test_a_google_credentials_file_behind_a_link_is_mounted_as_the_file_itself(checkout):
+    """What was checked is what is mounted: a link that changes in between would mount another file."""
+    file = checkout.tmp / "google.json"
+    file.write_text("{}")
+    (checkout.tmp / "link.json").symlink_to(file)
+    ran = checkout.run(HPCB_OPERATOR="agy", AGY_ADC_AUTH="true", GOOGLE_APPLICATION_CREDENTIALS=str(checkout.tmp / "link.json"))
+    assert ran.rc == 0 and f"{file.resolve()}:/run/secrets/google_credentials.json:ro" in ran.option("-v"), ran.out
+
+
 @pytest.mark.parametrize("folder", ["", "{tmp}/"], ids=["relative", "absolute"])
 def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checkout, monkeypatch, folder):
     """The file is asked for by name, never the key as well: with `AGY_ADC_AUTH=true` the CLI is told to use the file.
@@ -370,7 +385,7 @@ def test_agy_can_sign_in_with_a_google_credentials_file_mounted_read_only(checko
                        GOOGLE_APPLICATION_CREDENTIALS=folder.format(tmp=checkout.tmp) + "google.json",
                        GOOGLE_CLOUD_QUOTA_PROJECT="a-project", GOOGLE_CLOUD_LOCATION="a-region")
     assert ran.rc == 0 and not ran.uv, ran.out
-    assert f"{file}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
+    assert f"{file.resolve()}:/run/secrets/google_credentials.json:ro" in ran.option("-v")
     given = ran.option("-e")
     assert {"AGY_ADC_AUTH=true", "GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/google_credentials.json",
             "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"} <= set(given)
@@ -393,7 +408,7 @@ def test_a_google_credentials_file_inside_the_checkout_is_refused(checkout):
 
 
 @pytest.mark.parametrize("env", [
-    {}, {"GEMINI_API_KEY": ""}, {"AGY_ADC_AUTH": "true"},
+    {}, {"GEMINI_API_KEY": ""}, {"GEMINI_API_KEY": " \n"}, {"AGY_ADC_AUTH": "true"},
     {"AGY_ADC_AUTH": "true", "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/file.json", "GEMINI_API_KEY": LOGIN},
     {"AGY_ADC_AUTH": "false", "GOOGLE_APPLICATION_CREDENTIALS": __file__},
     {"ALCF_INFERENCE_TOKEN": LOGIN, "CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "ANTHROPIC_API_KEY": LOGIN},   # another operator's

@@ -2547,10 +2547,11 @@ _GUIDANCE_URI = "hpcbridge://guidance/operations"
 
 def guidance_fetched(t: Trace) -> bool:
     """Did the operator actually pull the over-MCP guidance resource? hermes reads it with its `read_resource`
-    tool; Claude Code with `ReadMcpResourceTool` (input {server, uri}). Claude-SDK force-feeds SKILL.md into the
+    tool, and agy with its own of that name (input {ServerName, Uri}); Claude Code with `ReadMcpResourceTool` (input
+    {server, uri}). Claude-SDK force-feeds SKILL.md into the
     system prompt instead, so this is False for it — the DELIVERY differs (the guidance-asymmetry confound, study
     correction 2026-09-06). Logged per run so the asymmetry is visible."""
-    return any(_GUIDANCE_URI in str((c.input or {}).get("uri") or "")
+    return any(_GUIDANCE_URI in str((c.input or {}).get("uri") or (c.input or {}).get("Uri") or "")
                for _, c in t.named("read_resource", "ReadMcpResourceTool"))
 
 

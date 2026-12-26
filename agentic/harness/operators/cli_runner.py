@@ -838,23 +838,26 @@ def agy_events(stdout: str) -> tuple[list[Native], list[str], list[int], list[di
         step = ev["step_update"] if isinstance(ev.get("step_update"), dict) else {}
         conv = step.get("conversation_id") or ev.get("conversation_id")
         main = main or conv
-        key = (conv, step.get("step_index", f"line {i}"))   # a step with no number is one of its own
+        number, piece = step.get("step_index"), step.get("text_delta")
+        key = (conv, f"line {i}" if number is None else number)   # a step with no number is one of its own
         info, started = step.get("tool_info"), step.get("subagent_info")
         a_call = bool(info or started or step.get("tool_name") or step.get("step_type") == "tool")
         if a_call:
-            now = {"name": step.get("tool_name"), "subagent_info": started, **(info if isinstance(info, dict) else {})}
+            now = dict(info) if isinstance(info, dict) else {}
+            # what its `tool_info` leaves empty, the step may say: a shell call without its name is none to the graders
+            now.update(name=now.get("name") or step.get("tool_name"), subagent_info=now.get("subagent_info") or started)
             now = {**{k: v for k, v in now.items() if v is not None}, "parameters": _as_args(now.get("parameters"))}
             if key not in latest or not _agy_update(latest[key], now):
                 latest[key] = now
                 calls.append(now)
-        if conv == main and "text_delta" in step and (a_call or step.get("step_type") == "agent_response"):
+        if conv == main and piece is not None and (a_call or step.get("step_type") == "agent_response"):
             text_at.setdefault(key, len(calls))
-            said.setdefault(key, []).append(str(step["text_delta"]))
-        elif key in others_said and "text_delta" in step:
-            others_said[key].update(step, text_delta=f"{others_said[key]['text_delta']}{step['text_delta']}")
-        elif "text_delta" in step or not info or not isinstance(info, dict):   # also a call its `tool_info` does not tell
+            said.setdefault(key, []).append(str(piece))
+        elif key in others_said and piece is not None:
+            others_said[key].update(step, text_delta=f"{others_said[key]['text_delta']}{piece}")
+        elif piece is not None or not info or not isinstance(info, dict):   # also a call its `tool_info` does not tell
             other.append(ev)
-            if "text_delta" in step:
+            if piece is not None:
                 others_said[key] = step
     texts = {key: text for key, pieces in said.items() if (text := "".join(pieces).strip())}
     return [_agy_call(c) for c in calls], list(texts.values()), [text_at[k] for k in texts], other
@@ -876,7 +879,7 @@ def agy_gaps(stdout: str, events: list[Native]) -> dict[str, int]:
         elif n.name == "invoke_subagent" and not (n.result or {}).get("is_error"):
             started.append(None)
     return {"unread_lines": sum(1 for line in stdout.split("\n") if line.strip()) - len(stream),
-            "shell_calls_without_arguments": sum(_NATIVE.get(n.name) == "Bash" and not _filled(n.args) for n in events),
+            "shell_calls_without_arguments": sum(_NATIVE.get(n.name) == "Bash" and not strings_in(n.args) for n in events),
             "subagents_unseen": sum(conv is None or conv not in seen for conv in started)}
 
 

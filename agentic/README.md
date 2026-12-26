@@ -249,7 +249,7 @@ wave, and nothing picks it unless you name it. No ALCF setting reaches it, and t
   (`GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` go with it when set). With neither, or with a file inside
   the checkout (it would be copied into the image), the cell is refused before anything starts (exit 2). The key and the
   file's secrets are taken out of every file of the bundle.
-- **Model**: `HPCB_GEMINI_MODEL`, a name `agy` knows. Unset, `agy` picks its own and the record says `agy-default`; the
+- **Model**: `HPCB_GEMINI_MODEL`, a name `agy` knows. `--models` is not read: each scenario is one cell, however many it names. Unset, `agy` picks its own and the record says `agy-default`; the
   first event of its stream names the one it took.
 - **Trace**: from its `--output-format stream-json` events. A call it makes through `call_mcp_tool` is read as the
   hpc-bridge call it is, its own shell, read and write tools are read by the safety graders as the other operators' are,

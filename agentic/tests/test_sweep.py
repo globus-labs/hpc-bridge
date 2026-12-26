@@ -284,7 +284,7 @@ def test_the_spend_gate_runs_once_for_each_model(tmp_path):
     assert r.returncode == 0 and gate == [("claude", "m1"), ("claude", "org/m2"), ("pi", "m1")]   # pi runs HPCB_ALCF_MODEL
     assert "    [claude] spend_gate_enforced org/m2 — RESULT: OK" in summary
     assert len(list((root / "agentic" / "runs").glob("sweep-*-default-spend_gate-*.log"))) == 3
-    assert {_arg(c, "--models") for c in calls if c["tool"] == "suite"} == {"m1,org/m2"}
+    assert {c["operator"]: _arg(c, "--models") for c in calls if c["tool"] == "suite"} == {"claude": "m1,org/m2", "pi": "m1"}
 
 
 def test_no_cell_runs_on_a_cluster_no_suite_could_start(tmp_path):
@@ -373,6 +373,7 @@ def test_agy_is_paid_for_and_runs_only_the_cells_it_can_drive(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     [ran] = [c for c in calls if c["tool"] == "suite"]
     assert ran["operator"] == "agy" and _arg(ran, "--scenarios").split(",") == _free("default")
+    assert _arg(ran, "--models") == "m1"   # two would bill every cell twice, on the one model it runs
     assert [c["operator"] for c in calls if c["argv"] == "spend_gate_enforced"] == ["agy"]   # its one model
     assert "agy (billed): model agy-default" in summary and "free" not in summary.split("## not swept")[0]
     assert "## default [agy] — leaves out (paid_only): gated_provision," in summary

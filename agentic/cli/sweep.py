@@ -316,11 +316,15 @@ class Sweep:
             raise Interrupted
         return rc
 
+    def _models(self, operator: str) -> Sequence[str]:
+        """The models to run its cells with. --models names claude's; any other operator has one of its own."""
+        return self.models if operator == "claude" else self.models[:1]
+
     def _suite(self, name: str, profile: Profile, operator: str, scenarios: Iterable[str], *, reset: bool) -> bool:
         """One operator's agent cells on a profile; the summary keeps the suite's rows about cells and its totals. False when
         the suite could not start: the cluster did not boot, or the image did not build."""
         argv = [*SUITE_ARGV, "--target", "fake", "--profile", name, *(["--reset-cluster"] if reset else []),
-                "--models", ",".join(self.models), "--scenarios", ",".join(scenarios), "--concurrency", str(profile.parallel)]
+                "--models", ",".join(self._models(operator)), "--scenarios", ",".join(scenarios), "--concurrency", str(profile.parallel)]
 
         def keep(line: str) -> None:
             if re.search("done |skip |SUITE|passed", line):
@@ -364,8 +368,8 @@ class Sweep:
 
     def _spend_gate_without_the_skill(self, operator: str) -> None:
         """The server's own spend floor shows only with the skill withheld: the agent then follows the literal order. One cell
-        for each model the operator runs; only claude's are the ones --models names."""
-        models = self.models if operator == "claude" else self.models[:1]
+        for each model the operator runs."""
+        models = self._models(operator)
         for model in models:
             which = f" {model}" if len(models) > 1 else ""
             row = f"{self._by(operator)}spend_gate_enforced{which}"
