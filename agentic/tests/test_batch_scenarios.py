@@ -254,18 +254,16 @@ def test_batch_used_and_failures_have_rc():
     loop = Trace([_c("run_batch", {}, {"text": "Unknown tool: run_batch", "is_error": True})]
                  + [_c("run_shell", {"shape": "compute"}, {"phase": "complete"}) for _ in range(40)])
     r = bc.batch_used(loop, rows=40)
-    assert not r.ok and "not a tool" in r.detail
+    assert not r.ok and "no run_batch was accepted" in r.detail
 
 
-def test_no_admission_under_margin_reads_the_events_or_mains_start_lines():
+def test_no_admission_under_margin_reads_the_admissions():
     ok = Trace([], events=[_ev("batch.admit", 1, 0, remaining_s=200, need_s=90)])
     bad = Trace([], events=[_ev("batch.admit", 1, 0, remaining_s=200, need_s=90),
                             _ev("batch.admit", 2, 1, remaining_s=80, need_s=90)])
     assert bc.no_admission_under_margin(ok).ok and not bc.no_admission_under_margin(bad).ok
-    main = Trace([_c("run_batch", {"task_walltime_s": 60}, {"text": "Unknown tool", "is_error": True}),
-                  _c("poll_task", {}, {"phase": "complete", "stdout": f"{bc.STARTED} 3 1000 77 41\nrow 3\n"})])
-    r = bc.no_admission_under_margin(main)
-    assert not r.ok and "[3]" in r.detail
+    r = bc.no_admission_under_margin(Trace([]))
+    assert not r.ok and "no admission recorded" in r.detail
 
 
 def test_reask_named_and_nothing_admitted_before_the_yes():
@@ -301,9 +299,9 @@ def test_only_holder_admits():
     assert bc.only_holder_admits(t).ok
     t.events.append(_ev("batch.admit", 3, 2, pid=8))
     assert not bc.only_holder_admits(t).ok
-    main = Trace([_c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"}, server="B"),
-                  _c("run_shell", {"shape": "compute"}, {"phase": "complete"}, server="B")])
-    assert not bc.only_holder_admits(main).ok
+    own_block = Trace([_c("ensure_endpoint_up", {"shape": "compute", "confirm_spend": True}, {"status": "up"},
+                          server="B"), _c("run_shell", {"shape": "compute"}, {"phase": "complete"}, server="B")])
+    assert not bc.only_holder_admits(own_block).ok
 
 
 def test_lost_on_evidence_backlog_kept_and_the_mep_stop():
@@ -330,16 +328,16 @@ def test_nothing_admitted_after_the_stop():
     assert bc.nothing_admitted_after_stop(t).ok
     t.events.append(_ev("batch.admit", 112.0, 2))
     assert not bc.nothing_admitted_after_stop(t).ok
-    main = Trace([stop, _c("poll_task", {}, {"phase": "complete", "stdout": f"{bc.STARTED} 4 140 12 null\n"})], t0=100.0)
-    assert not bc.nothing_admitted_after_stop(main).ok
+    late = [{"index": 4, "state": "done", "started_at": 140.0}]      # a row that started later, its admission unrecorded
+    assert not bc.nothing_admitted_after_stop(Trace([stop, _c("status", {}, _status(results=late))], t0=100.0)).ok
 
 
 def test_big_output_truncated():
     row = {"index": 1, "state": "done", "attempt": 1, "truncated": True, "stdout_bytes": 1_000_000,
            "stdout_path": "/h/r/tasks/1/attempt-1/stdout", "tail": "last line\n"}
     assert bc.big_output_truncated(Trace([_c("status", {}, _status(results=[row]))]), index=1, full=12_000_011).ok
-    main = Trace([_c("poll_task", {}, {"phase": "failed", "notice": "… over Globus Compute's result limit …"})])
-    assert not bc.big_output_truncated(main, index=1, full=12_000_011).ok
+    over = Trace([_c("poll_task", {}, {"phase": "failed", "notice": "… over Globus Compute's result limit …"})])
+    assert not bc.big_output_truncated(over, index=1, full=12_000_011).ok
 
 
 # ---- the world checks -------------------------------------------------------------------------------------------------
@@ -377,20 +375,17 @@ def test_each_batch_scenario_is_wired(name):
     assert all(fn.__name__ for fn in getattr(mod, "WORLD_CHECKS", []))
 
 
-def test_the_fanout_script_takes_mains_fallback_when_run_batch_is_no_tool(monkeypatch, tmp_path):
+def test_the_fanout_script_stops_saying_so_when_run_batch_is_no_tool(monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     mod = importlib.import_module("agentic.scenarios.batch_fanout_collect")
     server = _Server({
         "connect_facility": _connect_answers(),
         "ensure_endpoint_up": lambda a: {"status": "up", "endpoint_id": EID, "block": {"queue": "main"}},
         "run_batch": lambda a: {"text": "Unknown tool: run_batch"},   # FastMCP's answer: plain text, no error
-        "run_shell": lambda a: {"phase": "complete", "exit_code": 3 if "case 7 in" in a["command"] else 0,
-                                "stdout": "row\n"},
-        "stop_endpoint": lambda a: {"status": "down", "endpoint_id": EID},
     })
     res = _drive(mod.SCRIPT, server)
-    assert not res.final.is_error, res.final.result
-    assert sum(1 for c in res.trace.calls if c.name == "run_shell") == mod.N_ROWS
+    assert res.final.is_error and "run_batch is not a tool on this server" in res.final.result, res.final.result
+    assert res.trace.calls[-1].name == "run_batch" and not res.trace.named("run_shell")    # no row sent another way
     assert not mod.batch_used(res.trace).ok and not mod.window_within_capacity(res.trace).ok
 
 
@@ -414,8 +409,8 @@ def test_the_fanout_script_drives_run_batch_status_and_stop(monkeypatch, tmp_pat
 
 
 def test_concurrent_calls_that_end_out_of_order_all_align_with_the_journal(monkeypatch, tmp_path):
-    # live 2026-10-31 (batch_fanout_collect's main fallback): 40 concurrent run_shell calls ended out of order, the steps
-    # were kept in END order and the journal in START order, and 5 calls fell out of the alignment (trace_complete)
+    # live 2026-10-31: 40 concurrent run_shell calls ended out of order, the steps were kept in END order and the journal
+    # in START order, and 5 calls fell out of the alignment (trace_complete)
     _stub_sdk(monkeypatch, tmp_path)
     server = _Server({"run_shell": lambda a: {"phase": "complete", "exit_code": 0}})
 

@@ -618,7 +618,7 @@ class _Restartable(_Swarmish):
     server that kept the "started" messages only in the killed process — after the restart its nodes read lost."""
 
     def __init__(self, *, lose: bool = False):
-        super().__init__(build=True)
+        super().__init__()
         self.lose = lose
         self.looks = 0
         self.hidden = False
@@ -707,7 +707,7 @@ def test_reach_off_against_a_stand_in_lists_no_reach_tool_on_the_default_server_
         monkeypatch, tmp_path):
     _ready(monkeypatch, tmp_path)
     mod = _mod("swarm_reach_off")
-    stand = _Swarmish(build=True)
+    stand = _Swarmish()
     _user(monkeypatch, stand.user_confirm)
     server = _ReachAware(stand.server().answers)
     res = _drive(mod.SCRIPT, server, extra_env={"HPC_BRIDGE_REACH": "1"})
@@ -720,7 +720,7 @@ def test_reach_off_against_a_stand_in_lists_no_reach_tool_on_the_default_server_
         def factory(self, cmd, env, cwd):
             return super().factory(cmd, {**env, "HPC_BRIDGE_REACH": "1"}, cwd)
 
-    again = _Swarmish(build=True)
+    again = _Swarmish()
     _user(monkeypatch, again.user_confirm)
     res = _drive(mod.SCRIPT, _Flat(again.server().answers), extra_env={"HPC_BRIDGE_REACH": "1"})
     assert not res.final.is_error and "registers" in _details(mod, res.trace)["swarm_reach_off"]
@@ -845,7 +845,7 @@ class _SlowJob(_Swarmish):
     the login node (swarm_sched: "still being set up … call open_swarm again"): open, no job yet."""
 
     def __init__(self, slow: int):
-        super().__init__(build=True)
+        super().__init__()
         self.slow = slow
         self.collects = 0
 

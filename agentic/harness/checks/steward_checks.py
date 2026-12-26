@@ -267,8 +267,6 @@ def _premise(t: Trace) -> str | None:
     job_id, _ = graded_job(t)
     if job_id:
         return None
-    if any(bc.unknown_tool(c.result) for _i, c in jc.submits(t)):
-        return "premise not met: submit_job is not a tool on this server"
     return f"premise not met: no job with a steward placed (no `{MARK}` line)"
 
 

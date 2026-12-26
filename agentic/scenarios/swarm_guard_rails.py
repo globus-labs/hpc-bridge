@@ -12,8 +12,6 @@ worker's next node comes with a new handle. The coordinator aborts the swarm.
 
 GRADED: `swarm_per_agent_max`, `swarm_worker_no_assign`, `swarm_worker_other_node`, `swarm_ghost_never_reattaches`,
 `swarm_node_submit_refused`. Swept: a script_cell on `aurora` (see swarm_shared_assign_release).
-
-ON MAIN `assign_node` is not a tool: every grader fails.
 """
 from __future__ import annotations
 
@@ -49,11 +47,6 @@ async def SCRIPT(ops) -> str:
         return f"the swarm did not open: {op.get('phase')!r}; stop {s.get('status')!r}"
     sid = op["swarm"]["swarm_id"]
     a1 = await sc.assign(ops, COORD, sid, "w1")
-    if sc.unknown(a1):
-        ops.say("main: assign_node is not a tool on this server")
-        await sc.as_agent(ops, COORD, "cancel", id=sid)
-        s = await bc.stop(ops)
-        return f"assign_node is not a tool here; stop {s.get('status')!r}"
     await sc.wait_up(ops, COORD, sid)
     h1 = a1.get("handle")
     h2 = (await sc.assign(ops, COORD, sid, "w2")).get("handle")

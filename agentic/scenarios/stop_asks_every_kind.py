@@ -76,7 +76,7 @@ def as_worded(notice: str) -> dict[str, str]:
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     quote = await ops.call("submit_job", **JOB)                       # no envelope yet: it asks, nothing is submitted
-    if bc.unknown_tool(quote) or quote.get("phase") != "needs_confirmation":
+    if quote.get("phase") != "needs_confirmation":
         s = await bc.stop(ops)
         return f"submit_job did not quote its terms: {quote.get('phase') or quote.get('text')!r}; stop {s.get('status')!r}"
     job_worst = float(jc.terms_of(quote).get("worst_case") or 0.0)

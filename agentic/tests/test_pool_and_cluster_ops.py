@@ -496,7 +496,7 @@ def test_a_failing_ps_is_unverifiable_never_clean_and_the_stop_still_runs(tmp_pa
     assert " rc=0 fake gce: stop done" in out              # unknown ⇒ the stop runs, as before the guard existed
 
 
-def test_pool_claims_are_host_wide_and_honour_the_old_per_checkout_dir(tmp_path, monkeypatch):
+def test_pool_claims_are_host_wide(tmp_path, monkeypatch):
     import importlib
 
     from agentic.harness.world import pool
@@ -509,18 +509,6 @@ def test_pool_claims_are_host_wide_and_honour_the_old_per_checkout_dir(tmp_path,
     finally:
         monkeypatch.undo()
         importlib.reload(pool)
-    # an older suite in this checkout claims in the OLD directory: a new claimant must see it, and hold it too
-    new_dir, old_dir = tmp_path / "new", tmp_path / "old"
-    old_dir.mkdir()
-    older = pool.PoolClaims(old_dir)                          # older code: the per-checkout dir is its only dir
-    assert older.try_claim("hpcbridge-test-00")
-    newer = pool.PoolClaims(new_dir, legacy_dir=old_dir)
-    assert newer.claim_any(POOL) == "hpcbridge-test-01"       # -00 is held in the old dir
-    assert "hpcbridge-test-00" in newer.busy(POOL)
-    assert older.try_claim("hpcbridge-test-01") is False      # newer took the old lock as well
-    newer.release_all()
-    assert older.try_claim("hpcbridge-test-01") is True
-    assert pool.PoolClaims(tmp_path / "x").legacy is None     # an explicit dir is a deliberate choice: no legacy
 
 
 # ---- the endpoint's venv: found like the plugin's teardown finds it ---------------------------------------------------

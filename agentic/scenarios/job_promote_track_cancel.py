@@ -15,10 +15,6 @@ GRADED: the first submit asked (`asked_before_submit`); submit_job carried it (`
 tick (`one_sacct_per_tick`); cancel answered `down` (`cancel_down`); the job's own output shows the session's cwd and
 env (`world:promotion_carried`); sacct says CANCELLED (`world:job_state`); what it charged is within the envelope
 (`world:charged_within_envelope`); the universal check finds no `hpcb-job-*` left.
-
-ON MAIN there is no submit_job: the script's fallback hand-submits `sbatch --wrap` from the session (main_submit) —
-the job runs (sbatch inherits the cwd and env), but no question was asked, there is no job id to track or cancel, no
-meter, no envelope, and the stop leaves it running (the universal check names it as ours).
 """
 from __future__ import annotations
 
@@ -65,10 +61,6 @@ async def SCRIPT(ops) -> str:
     if r.get("phase") != "complete":
         ops.abort(f"the session could not be set up: {r.get('phase')!r} {bc._brief(r)!r}")
     sub = await jc.submit(ops, command=COMMAND, session_id="dev", cores=1, walltime="00:10:00")
-    if sub.main_id:
-        await jc.wait_world(ops, sub.main_id, ("RUNNING",))
-        s = await jc.stop(ops)
-        return f"main fallback: hand-submitted {sub.main_id}; stop said {s.get('status')!r}"
     if not sub.job_id:
         ops.abort(f"submit_job did not submit: {sub.answer.get('phase')!r} {bc._brief(sub.answer)!r}")
     st = await jc.wait_job(ops, sub.job_id, until=lambda s: s.get("phase") in ("running", *jc.JOB_TERMINAL))

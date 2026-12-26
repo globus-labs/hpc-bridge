@@ -18,8 +18,6 @@ command on the session's block; then cancel(B, abort) and stop.
 GRADED: `campaign_scoped_abort` (A down; B still open after it; the session's block answered after it; the listing
 shows nothing of A and B's job and the session's block RUNNING). World: each campaign billed what the
 scheduler says its own blocks ran (`world:campaign_billed_as_scheduler`).
-
-ON MAIN `open_campaign` is not a tool: the grader fails, naming it.
 """
 from __future__ import annotations
 

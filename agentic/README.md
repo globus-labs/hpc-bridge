@@ -133,18 +133,18 @@ agentic/
                              endpoint_upgrade_reuse
                            a block an earlier server left running (a scripted two-server chain on `default`; proven live
                            2026-12-25, in batch_cells): restart_cold_stop
-                           batch phase 1 (`default`, one on `mep`; red on main until the batch tools land; all but the
-                           first scripted): batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
+                           batch phase 1 (`default`, one on `mep`; all but the first scripted):
+                             batch_fanout_collect · batch_crosses_walltime · batch_restart_resume ·
                              batch_two_servers_one_ledger · batch_block_reaped_midrun · batch_big_output · batch_abort_midrun ·
                              mep_batch_fanout
                            batch phase 2a — the envelope, the meter, Jobs mode, D2 (`default`; one on `site`, one on
-                           `pbs`; red on main until it lands; all but the first two scripted): job_promote_track_cancel ·
+                           `pbs`; all but the first two scripted): job_promote_track_cancel ·
                              envelope_exhausted · job_array_terms · hand_submit_gated_adopted · site_backstop_grptresmins ·
                              envelope_new_session_reasks · envelope_ceiling_sums · envelope_bypass_counted ·
                              meter_missing_from_sacct_full_walltime · envelope_leftover_held ·
                              envelope_stop_races_submit · hand_sbatch_adopted
-                           batch phase 3a — campaign pools on a personal route (scripted, `default`; red on
-                           main until open_campaign lands; proven live 2026-12-01, in batch_cells):
+                           batch phase 3a — campaign pools on a personal route (scripted, `default`; proven live
+                           2026-12-01, in batch_cells):
                              campaign_pool_scale_out · campaign_abort_with_backlog · campaign_scoped_abort ·
                              campaign_no_block_before_admission
                            swarms (scripted, all on `aurora`, swept there — "Swarm cells" below): phase 2, the swarm

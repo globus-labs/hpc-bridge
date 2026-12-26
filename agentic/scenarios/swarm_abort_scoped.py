@@ -9,8 +9,6 @@ still runs.
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_abort_scoped
 
 GRADED: `swarm_one_job`, `swarm_abort_scoped`, `swarm_ends_down`. Swept: a script_cell on `aurora`.
-
-ON MAIN `assign_node` is not a tool and the swarm submits nothing: every grader fails.
 """
 from __future__ import annotations
 
@@ -48,11 +46,6 @@ async def SCRIPT(ops) -> str:
         return f"the swarm did not open: {op.get('phase')!r}; stop {s.get('status')!r}"
     sid = op["swarm"]["swarm_id"]
     a1 = await sc.assign(ops, COORD, sid, "w1")
-    if sc.unknown(a1):
-        ops.say("main: assign_node is not a tool on this server")
-        await sc.as_agent(ops, COORD, "cancel", id=sid)
-        s = await bc.stop(ops)
-        return f"assign_node is not a tool here; stop {s.get('status')!r}"
     await sc.wait_up(ops, COORD, sid)
     await sc.listing(ops, COORD)
     await sc.on_node(ops, W1, a1.get("handle"), "hostname")

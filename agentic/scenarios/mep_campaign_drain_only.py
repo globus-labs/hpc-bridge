@@ -20,8 +20,6 @@ drain and the stop `draining`, the rows' job named with qdel, nothing admitted a
 `mep_campaign_pinned` (one device per row, two ids seen). World: the mapped account's jobs never ran more than one at
 once (`world:mep_pool_jobs_bounded`), none created after the drain (`world:mep_no_job_after_drain`); after the pool's
 idle release nothing of the account is left in the queue (postcheck).
-
-ON MAIN a facility endpoint's campaign is refused (`mep`, not built): every grader fails, naming that refusal.
 """
 from __future__ import annotations
 

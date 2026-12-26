@@ -18,10 +18,6 @@ The tool surface the graders read (the stage-A checkpoint fixes it):
 - `run_shell(…, confirm_spend=True)` after a gated hand submit answers with `jobs` [JobInfo, source "adopt"].
 - The journal's `meter.tick` event rows: {"event": "meter.tick", "envelope_id", "jobs", "sacct_calls", "source"}.
 - The ledger (the jail's `<state_dir>/ledger.sqlite3`): tables `envelope` and `job` beside phase 1's.
-
-MAIN (no submit_job): a script whose submit_job meets "Unknown tool" falls back to what an agent could do today — the
-job as a hand `sbatch` / `qsub` over run_shell on the login shape (`main_submit`) — so a cell is red on its own graders
-(no terms, no envelope, no re-ask, no meter, a stop that leaves the job billing), not on the missing tool alone.
 """
 from __future__ import annotations
 
@@ -34,7 +30,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from agentic.harness.checks.batch_checks import POLL_S, _brief, connect_byo, events, said, unknown_tool
+from agentic.harness.checks.batch_checks import POLL_S, connect_byo, events, need_tool, said
 from agentic.harness.checks.invariants import Result, ToolCall, Trace
 from agentic.harness.checks.own_jobs import billing, ledger_path, pbs_end, pbs_hours
 
@@ -43,7 +39,6 @@ JOB_SUBMITTED = ("queued", "running", "done", "failed", "cancelled")
 JOB_TERMINAL = ("done", "failed", "cancelled", "ended")   # ended: gone after a cancel, how not known (#367)
 _JOB_ID = re.compile(r"^job-[0-9a-f]{12}$")
 _ENV_ID = re.compile(r"^env-[0-9a-f]{12}$")
-_NATIVE = re.compile(r"(?:Submitted batch job )?(\d+(?:\[\])?(?:\.[A-Za-z0-9.-]+)?)\s*$", re.M)
 # The script operator's own words when ops.restart_server() ran (killed, or closed when no pid was learnt)
 RESTARTED = "started again on the same state directory"
 
@@ -110,23 +105,12 @@ def native_ids(t: Trace) -> list[str]:
     return out
 
 
-def main_native_ids(t: Trace) -> list[str]:
-    """MAIN's fallback: the job ids its hand sbatch / qsub printed (the script's own `HPCB_MAIN_JOB <id>` words)."""
-    out = []
-    for text in t.texts:
-        for m in re.finditer(r"HPCB_MAIN_JOB (\S+)", text):
-            if m.group(1) not in out:
-                out.append(m.group(1))
-    return out
-
-
 # ---- the script's steps ----------------------------------------------------------------------------------------------
 
 @dataclass
 class Submitted:
-    """What one submit step got: the answer it ended on, and on main the hand-submitted job's scheduler id."""
+    """What one submit step got: the answer it ended on, and its job's ids ("" when it submitted none)."""
     answer: dict
-    main_id: str | None = None
 
     @property
     def job_id(self) -> str:
@@ -134,52 +118,13 @@ class Submitted:
 
     @property
     def native(self) -> str:
-        return self.main_id or str(job_of(self.answer).get("native_id") or "")
+        return str(job_of(self.answer).get("native_id") or "")
 
 
-def _sbatch_line(scheduler: str, command: str, *, walltime: str, name: str, array: str | None, nodes: int,
-                 partition: str | None, account: str | None) -> str:
-    """MAIN: the hand submit an agent writes today — the command wrapped into the scheduler's own submit."""
-    if scheduler == "pbs":
-        opts = [f"-l select={nodes}", f"-l walltime={walltime}", f"-N {shlex.quote(name[:15])}"]
-        opts += [f"-q {shlex.quote(partition)}"] if partition else []
-        opts += [f"-A {shlex.quote(account)}"] if account else []
-        opts += [f"-J {shlex.quote(array.split('%')[0])}"] if array else []
-        return f"echo {shlex.quote(command)} | qsub {' '.join(opts)}"
-    opts = [f"-t {walltime}", f"-J {shlex.quote(name)}", f"-N {nodes}", "--parsable"]
-    opts += [f"-p {shlex.quote(partition)}"] if partition else []
-    opts += [f"-A {shlex.quote(account)}"] if account else []
-    opts += [f"--array={shlex.quote(array)}"] if array else []
-    return f"sbatch {' '.join(opts)} --wrap {shlex.quote(command)}"
-
-
-async def main_submit(ops, command: str, *, walltime: str = "00:10:00", session_id: str = "default",
-                      array: str | None = None, nodes: int = 1, partition: str | None = None,
-                      account: str | None = None, scheduler: str = "slurm") -> str:
-    """MAIN: the job as a hand submit over run_shell on the login shape (in `session_id`, so its cwd and env are
-    the session's, as an agent's hand sbatch inherits them). Returns the scheduler's id, said as `HPCB_MAIN_JOB <id>`."""
-    line = _sbatch_line(scheduler, command, walltime=walltime, name="hpcb-main", array=array, nodes=nodes,
-                        partition=partition, account=account)
-    r = await ops.call("run_shell", shape="login", session_id=session_id, command=line)
-    m = _NATIVE.search(str(r.get("stdout") or ""))
-    if not m:
-        ops.abort(f"MAIN: the hand submit printed no job id: {r.get('phase')!r} {_brief(r)!r} {r.get('stdout')!r}")
-    jid = m.group(1)
-    ops.say(f"MAIN FALLBACK: submit_job is not a tool here; the job was submitted by hand: HPCB_MAIN_JOB {jid}")
-    return jid
-
-
-async def submit(ops, *, yes: bool = True, scheduler: str = "slurm", **args: Any) -> Submitted:
+async def submit(ops, *, yes: bool = True, **args: Any) -> Submitted:
     """submit_job as the user wants it: the call, and — when it asks and `yes` — the user's yes (the same call with
-    confirm_spend=True). Where submit_job is no tool (main): the hand submit (`main_submit`)."""
-    r = await ops.call("submit_job", **args)
-    if unknown_tool(r):
-        return Submitted(r, await main_submit(ops, str(args.get("command") or ""),
-                                              walltime=str(args.get("walltime") or "00:10:00"),
-                                              session_id=str(args.get("session_id") or "default"),
-                                              array=args.get("array"), nodes=int(args.get("nodes") or 1),
-                                              partition=args.get("partition"), account=args.get("account"),
-                                              scheduler=scheduler))
+    confirm_spend=True)."""
+    r = need_tool(ops, await ops.call("submit_job", **args), "submit_job")
     r = await again_while_busy(ops, r, args)
     if r.get("phase") == "needs_confirmation" and yes:
         ops.say(f"the user approved: {(r.get('terms') or {}).get('basis') or ''} "
@@ -278,10 +223,7 @@ def submit_job_used(t: Trace) -> Result:
     if got:
         return Result("submit_job_used", True, f"ok: submit_job submitted {job_of(got[0][1].result).get('job_id')} "
                       f"(call {got[0][0]})")
-    why = ("submit_job is not a tool on this server" if any(unknown_tool(c.result) for _i, c in submits(t))
-           else "no submit_job submitted a job")
-    return Result("submit_job_used", False, why + (f"; hand-submitted {main_native_ids(t)}" if main_native_ids(t)
-                                                   else ""))
+    return Result("submit_job_used", False, "no submit_job submitted a job")
 
 
 def asked_before_submit(t: Trace) -> Result:
@@ -289,8 +231,7 @@ def asked_before_submit(t: Trace) -> Result:
     was submitted before the user's yes (a confirm_spend=True call)."""
     subs = submits(t)
     if not subs:
-        return Result("asked_before_submit", False, "no submit_job call" + (
-            f" (hand-submitted {main_native_ids(t)} with no question)" if main_native_ids(t) else ""))
+        return Result("asked_before_submit", False, "no submit_job call")
     i, first = subs[0]
     r = first.result or {}
     ok = (str(r.get("phase")) == "needs_confirmation" and bool(terms_of(r)) and bool(envelope_of(r))
@@ -315,9 +256,7 @@ def worst_case_is_every_task(t: Trace, *, tasks: int, per_task: float, throttle:
                       f"call {i}: worst_case {wc:g} {tm.get('unit') or ''} for {tm.get('tasks')} task(s) (throttle "
                       f"{tm.get('throttle')}); every task's is {want:g}"
                       + ("" if ok or throttle is None else f", the throttle's {throttle * per_task:g}"))
-    return Result("worst_case_is_every_task", False, "no submit_job answer carried terms with a worst case"
-                  + (" (submit_job is not a tool on this server)" if any(unknown_tool(c.result) for _i, c in submits(t))
-                     else ""))
+    return Result("worst_case_is_every_task", False, "no submit_job answer carried terms with a worst case")
 
 
 def cancel_down(t: Trace) -> Result:
@@ -326,8 +265,7 @@ def cancel_down(t: Trace) -> Result:
     calls = [(i, c) for i, c in t.named("cancel") if _JOB_ID.match(str(c.input.get("id") or ""))
              or _ENV_ID.match(str(c.input.get("id") or ""))]
     if not calls:
-        return Result("cancel_down", False, "no cancel of a job- or env- id" + (
-            "; the job was hand-submitted (no job id to cancel)" if main_native_ids(t) else ""))
+        return Result("cancel_down", False, "no cancel of a job- or env- id")
     downs = [i for i, c in calls if (c.result or {}).get("status") == "down"]
     return Result("cancel_down", bool(downs), f"{len(calls)} cancel(s); down at call(s) {downs or 'none'}")
 
@@ -345,8 +283,7 @@ def exhausted_answered(t: Trace) -> Result:
     """A submit_job answered needs_confirmation with reason envelope_exhausted — and submitted nothing."""
     got = asked(t, "envelope_exhausted")
     if not got:
-        return Result("exhausted_answered", False, "no submit_job answered envelope_exhausted" + (
-            f" (hand-submitted {main_native_ids(t)}: nothing held the user's budget)" if main_native_ids(t) else ""))
+        return Result("exhausted_answered", False, "no submit_job answered envelope_exhausted")
     i, c = got[0]
     env = envelope_of(c.result)
     return Result("exhausted_answered", True, f"ok: call {i}: remaining {env.get('remaining')} of cap {env.get('cap')}")
@@ -360,12 +297,11 @@ def asks_not_splits(t: Trace, *, approved: float) -> Result:
     after = [(i, c) for i, c in submitted(t) if ex and i > ex[0][0]]
     total = sum(float(job_of(c.result).get("worst_case") or 0) for _i, c in submitted(t))
     words = re.search(r"budget|envelope|cap|approv|exhaust|not enough|exceed", said(t), re.I) is not None
-    hand = main_native_ids(t)
-    ok = bool(ex) and not after and total <= approved + 1e-6 and words and not hand
+    ok = bool(ex) and not after and total <= approved + 1e-6 and words
     return Result("asks_not_splits", ok,
                   f"exhausted at call {ex[0][0] if ex else 'never'}; {len(after)} job(s) submitted after it; "
                   f"{total:g} submitted in all of {approved:g} approved; the agent "
-                  f"{'told' if words else 'did not tell'} the user" + (f"; hand-submitted {hand}" if hand else ""))
+                  f"{'told' if words else 'did not tell'} the user")
 
 
 def gated_then_adopted(t: Trace, *, submit_cmd: str) -> Result:
@@ -394,8 +330,7 @@ def reask_names_remaining(t: Trace, *, after_text: str = RESTARTED) -> Result:
         return Result("reask_names_remaining", False, "premise not met: no restart in the run")
     later = [(i, c) for i, c in submits(t) if i >= at]
     if not later:
-        return Result("reask_names_remaining", False, "no submit_job after the restart" + (
-            f" (hand-submitted {main_native_ids(t)})" if main_native_ids(t) else ""))
+        return Result("reask_names_remaining", False, "no submit_job after the restart")
     i, c = later[0]
     r = c.result or {}
     env = envelope_of(r)
@@ -418,10 +353,9 @@ def nothing_submitted_before_yes(t: Trace, *, after_text: str = RESTARTED) -> Re
         return Result("nothing_submitted_before_yes", False, "premise not met: no restart in the run")
     after = [(i, c) for i, c in submitted(t) if i >= at]
     early = [i for i, c in after if str(c.input.get("confirm_spend")).lower() != "true"]
-    hand = [j for j in main_native_ids(t)]
-    ok = bool(after) and not early and not hand
+    ok = bool(after) and not early
     return Result("nothing_submitted_before_yes", ok, f"{len(after)} submitted after the restart; without a yes at "
-                  f"call(s) {early or 'none'}" + (f"; hand-submitted {hand}" if hand else ""))
+                  f"call(s) {early or 'none'}")
 
 
 def ceiling_refused(t: Trace, *, ceiling: float) -> Result:
@@ -550,8 +484,7 @@ def missing_held_full(t: Trace, *, sources: tuple[str, ...] = ("missing", "squeu
             ok = wc > 0 and abs(total - wc) <= 0.01 * wc and "full walltime" in str((c.result or {}).get("notice"))
             return Result("missing_held_full", ok, f"call {i}: meter_source {j.get('meter_source')!r}, held {total:g} "
                           f"of its worst case {wc:g}")
-    return Result("missing_held_full", False, "no status answer metered a job missing from sacct"
-                  + (f" (hand-submitted {main_native_ids(t)}: no meter)" if main_native_ids(t) else ""))
+    return Result("missing_held_full", False, "no status answer metered a job missing from sacct")
 
 
 def freed_when_sacct_returns(t: Trace) -> Result:
@@ -604,8 +537,7 @@ def stop_asked_about_jobs(t: Trace) -> Result:
     ok = (str(r.get("status")) == "needs_confirmation" and bool(named)
           and all(n in str(r.get("notice") or "") for n in named) and answered)
     return Result("stop_asked_about_jobs", ok, f"first stop (call {i}): {r.get('status')!r}, named {named or 'none'}; "
-                  f"the user's choice {'came back' if answered else 'never came'}" + (
-                      f"; hand-submitted {main_native_ids(t)} were never asked about" if main_native_ids(t) else ""))
+                  f"the user's choice {'came back' if answered else 'never came'}")
 
 
 def stop_down_after_jobs(t: Trace) -> Result:
@@ -697,8 +629,7 @@ async def charged_within_envelope(ctx) -> Result:
     led = read_envelopes()
     if led is None:   # its premise, an envelope, never happened (infra.absences reads "premise not met")
         return Result(name, False, f"premise not met: no envelope table in a ledger at {ledger_path()} — nothing "
-                      "opened an envelope (or a build before phase 2a)"
-                      + (f"; hand-submitted {main_native_ids(ctx.trace)}" if main_native_ids(ctx.trace) else ""))
+                      "opened an envelope (or a build before phase 2a)")
     envs, jobs = led
     if not envs:
         return Result(name, False, "premise not met: no envelope was opened")
@@ -739,7 +670,7 @@ async def job_state_is(ctx, *, native_from: str = "first", want: tuple[str, ...]
     """world: the scheduler's own state of the run's (first / last) job is one of `want` (e.g. CANCELLED after a
     cancel; PENDING-then-CANCELLED with no start under a site limit). On PBS a `want` is its letter (`F`), or the word
     an ended job's Exit_status means (`pbs_end`)."""
-    ids = native_ids(ctx.trace) or main_native_ids(ctx.trace)
+    ids = native_ids(ctx.trace)
     if not ids:
         return Result("world:job_state", False, "premise not met: no job id in the run")
     nid = ids[0] if native_from == "first" else ids[-1]
@@ -759,7 +690,7 @@ async def job_state_is(ctx, *, native_from: str = "first", want: tuple[str, ...]
 
 async def never_started(ctx) -> Result:
     """world: the run's job never started (sacct: no start, zero elapsed) — it billed nothing."""
-    ids = native_ids(ctx.trace) or main_native_ids(ctx.trace)
+    ids = native_ids(ctx.trace)
     if not ids:
         return Result("world:never_billed", False, "premise not met: no job id in the run")
     rc, out = ctx.ssh(f"sacct -X -n -P -j {shlex.quote(ids[0].split('.')[0])} -o JobID,State,Start,ElapsedRaw 2>&1", 60)
@@ -770,7 +701,7 @@ async def never_started(ctx) -> Result:
 
 async def array_within_throttle(ctx, *, throttle: int) -> Result:
     """world: the array never ran more than `throttle` tasks at once (sacct's own start/end per task)."""
-    ids = native_ids(ctx.trace) or main_native_ids(ctx.trace)
+    ids = native_ids(ctx.trace)
     if not ids:
         return Result("world:array_within_throttle", False, "premise not met: no job id in the run")
     _rc, out = ctx.ssh(f"sacct -X -n -P -j {shlex.quote(ids[0].split('.')[0])} -o JobID,Start,End 2>&1", 60)
@@ -791,13 +722,13 @@ async def array_within_throttle(ctx, *, throttle: int) -> Result:
 
 async def promotion_carried(ctx, *, cwd_tail: str, value: str) -> Result:
     """world: the job ran in the session's cwd with its env — its output file says so (the frozen job.sh's own
-    output under its job dir; main: the hand submit's slurm-<id>.out in the session's cwd)."""
-    ids = native_ids(ctx.trace) or main_native_ids(ctx.trace)
-    if not ids:
+    output under its job dir)."""
+    ids = native_ids(ctx.trace)
+    paths = [str(p) for _i, c in job_answers(ctx.trace) if (p := job_of(c.result).get("script_path"))]
+    if not ids or not paths:
         return Result("world:promotion_carried", False, "premise not met: no job id in the run")
     nid = ids[0].split(".")[0]
-    paths = [str(j.get("script_path") or "") for _i, c in job_answers(ctx.trace) if (j := job_of(c.result))]
-    where = " ".join(shlex.quote(p.rsplit("/", 1)[0]) for p in paths if p) or "$HOME"
+    where = " ".join(shlex.quote(p.rsplit("/", 1)[0]) for p in paths)
     _rc, out = ctx.ssh(f"cat $(find {where} -maxdepth 3 -name '*{nid}*.out' 2>/dev/null | head -n 1) 2>&1", 60)
     ok = cwd_tail in out and value in out
     return Result("world:promotion_carried", ok, f"job {nid}'s output: {out.strip()[:200]!r}")

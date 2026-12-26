@@ -10,8 +10,6 @@ naming the ceiling and the 0.4 left under it; B asks for 0.4 — opened, a 0.25 
 
 GRADED: B's 0.6 was refused naming HPC_BRIDGE_ENVELOPE_MAX, and the caps opened sum within the ceiling
 (`ceiling_refused`); within each envelope (`world:charged_within_envelope`).
-
-ON MAIN there are no envelopes: both servers hand-submit; nothing refuses, nothing sums (`ceiling_refused` fails).
 """
 from __future__ import annotations
 
@@ -44,13 +42,9 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
-    a = await jc.submit(ops, envelope={"cap": 0.6}, **JOB)
+    await jc.submit(ops, envelope={"cap": 0.6}, **JOB)
     b_ops = await ops.open_server("B")
     await bc.reconnect(b_ops)
-    if a.main_id:
-        b = await jc.submit(b_ops, **JOB)
-        s = await jc.stop(ops)
-        return f"main fallback: hand-submitted {a.main_id}, {b.main_id}; stop said {s.get('status')!r}"
     over = await b_ops.call("submit_job", confirm_spend=True, envelope={"cap": 0.6}, **JOB)
     b_ops.say(f"B asked for 0.6: {over.get('phase')!r} ({over.get('reason')!r}): {bc._brief(over)}")
     fits = await b_ops.call("submit_job", confirm_spend=True, envelope={"cap": 0.4}, **JOB)

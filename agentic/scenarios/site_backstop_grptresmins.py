@@ -16,9 +16,6 @@ says why it waits; cancel(job) until `down`; stop.
 GRADED: the terms name the backstop the user gave (`terms_name_backstop`); a status reported the job PENDING under
 AssocGrp…Minutes, charged 0 (`pending_under_backstop`); cancel answered `down` (`cancel_down`); sacct says it never
 started (`world:never_billed`).
-
-ON MAIN the fallback hand-submits it: it pends the same way, but no terms named a backstop and nothing reported the
-scheduler's reason — `terms_name_backstop` and `pending_under_backstop` fail on their own terms.
 """
 from __future__ import annotations
 
@@ -55,10 +52,6 @@ async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     sub = await jc.submit(ops, command="sleep 60", account="hpcb", partition="compute", cores=1, walltime="00:10:00",
                           envelope={"cap": 1, "site_backstop": BACKSTOP})
-    if sub.main_id:
-        await ops.sleep(20)
-        s = await jc.stop(ops)
-        return f"main fallback: hand-submitted {sub.main_id}; stop said {s.get('status')!r}"
     if not sub.job_id:
         ops.abort(f"submit_job did not submit: {sub.answer.get('phase')!r} {bc._brief(sub.answer)!r}")
     deadline = time.monotonic() + 120

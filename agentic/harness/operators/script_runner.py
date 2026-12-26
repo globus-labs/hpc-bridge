@@ -433,7 +433,7 @@ def steps_trace(steps: list[Step], texts: list[str], text_at: list[int]) -> tupl
 def journal_order(steps: list[Step], rows: list[dict]) -> list[Step]:
     """The steps in the order the server STARTED them, as the journal orders its rows (`ts`, then `seq`): each step
     takes the first unused row of its tool with its own arguments (a script's arguments are exact), and a step with no
-    row keeps its own start. Concurrent calls (main's fallback fan-out, batch phase 1) end out of order and reach the
+    row keeps its own start. Concurrent calls end out of order and reach the
     server in an order of its own; kept in end order, or even in the client's start order, an order-preserving
     alignment with the journal lost some of them (live 2026-10-31: 5, then 2 of batch_fanout_collect's 40)."""
     calls = sorted((r for r in rows if "tool" in r),

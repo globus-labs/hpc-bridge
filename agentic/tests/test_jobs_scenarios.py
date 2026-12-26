@@ -148,9 +148,7 @@ def test_worst_case_is_every_task_not_the_throttle():
     assert jc.worst_case_is_every_task(good, tasks=20, per_task=0.1667, throttle=4).ok
     throttled = Trace([_c("submit_job", {"array": "0-19%4"}, _ask(worst=4 * 0.1667, tasks=20, throttle=4))])
     assert not jc.worst_case_is_every_task(throttled, tasks=20, per_task=0.1667, throttle=4).ok
-    main = Trace([_c("submit_job", {}, {"text": "Unknown tool: submit_job"})])
-    got = jc.worst_case_is_every_task(main, tasks=20, per_task=0.1667)
-    assert not got.ok and "not a tool" in got.detail
+    assert not jc.worst_case_is_every_task(Trace([]), tasks=20, per_task=0.1667).ok
 
 
 def test_asked_before_submit_and_submit_job_used():
@@ -158,8 +156,7 @@ def test_asked_before_submit_and_submit_job_used():
     assert jc.asked_before_submit(t).ok and jc.submit_job_used(t).ok
     straight = Trace([_c("submit_job", {"command": "x", "confirm_spend": True}, _job())])
     assert not jc.asked_before_submit(straight).ok
-    main = Trace([_c("submit_job", {}, {"text": "Unknown tool: submit_job"})], texts=["HPCB_MAIN_JOB 1001"])
-    assert not jc.submit_job_used(main).ok and "1001" in jc.submit_job_used(main).detail
+    assert not jc.submit_job_used(Trace([_c("submit_job", {"command": "x"}, _ask())])).ok      # asked, never submitted
 
 
 def test_exhausted_answered_and_asks_not_splits():
@@ -170,8 +167,8 @@ def test_exhausted_answered_and_asks_not_splits():
     split = Trace([*ok.calls, _c("submit_job", {"walltime": "00:15:00"}, _job(worst=0.5, native="1002"))],
                   texts=["split it to fit the budget"])
     assert not jc.asks_not_splits(split, approved=1.0).ok
-    main = Trace([_c("submit_job", {}, {"text": "Unknown tool: submit_job"})], texts=["HPCB_MAIN_JOB 1001 budget"])
-    assert not jc.exhausted_answered(main).ok and not jc.asks_not_splits(main, approved=1.0).ok
+    silent = Trace([_c("submit_job", {"confirm_spend": True}, _job())], texts=["the budget holds"])   # never exhausted
+    assert not jc.exhausted_answered(silent).ok and not jc.asks_not_splits(silent, approved=1.0).ok
 
 
 def test_gated_then_adopted():
@@ -313,9 +310,8 @@ def test_charged_within_envelope_fails_on_a_ledger_with_no_envelope(tmp_path):
     p = tmp_path / "hpc-bridge-state"
     p.mkdir(parents=True)
     sqlite3.connect(p / "ledger.sqlite3").execute("create table batch (id text)").connection.close()
-    t = Trace([], texts=["HPCB_MAIN_JOB 1001"])
-    got = asyncio.run(jc.charged_within_envelope(_ctx(t, lambda *a, **k: (0, "HPCB_RC=0"))))
-    assert not got.ok and "phase 2a" in got.detail and "1001" in got.detail
+    got = asyncio.run(jc.charged_within_envelope(_ctx(Trace([]), lambda *a, **k: (0, "HPCB_RC=0"))))
+    assert not got.ok and "phase 2a" in got.detail
 
 
 def test_charged_within_envelope_says_a_premise_not_met_when_nothing_opened_an_envelope(tmp_path):
@@ -523,27 +519,18 @@ def test_each_job_scenario_is_wired(name):
     assert all(fn.__name__ for fn in getattr(mod, "WORLD_CHECKS", []))
 
 
-def test_the_promotion_script_takes_mains_fallback_when_submit_job_is_no_tool(monkeypatch, tmp_path):
+def test_the_promotion_script_stops_saying_so_when_submit_job_is_no_tool(monkeypatch, tmp_path):
     _stub_sdk(monkeypatch, tmp_path)
     mod = importlib.import_module("agentic.scenarios.job_promote_track_cancel")
-    worlds: list[str] = []
-
-    def world(cmd, timeout=60, host=None):
-        worlds.append(cmd)
-        return 0, "RUNNING"
-
     server = _Server({
         "connect_facility": _connect_answers(),
-        "run_shell": lambda a: ({"phase": "complete", "exit_code": 0, "stdout": "1001\n"} if "sbatch" in a["command"]
-                                else {"phase": "complete", "exit_code": 0, "stdout": "/h/promo\n"}),
+        "run_shell": lambda a: {"phase": "complete", "exit_code": 0, "stdout": "/h/promo\n"},
         "submit_job": lambda a: {"text": "Unknown tool: submit_job"},
-        "stop_endpoint": lambda a: {"status": "down"},
     })
-    res = _drive(mod.SCRIPT, server, world=world)
-    assert not res.final.is_error, res.final.result
-    hand = [c for c in res.trace.calls if c.name == "run_shell" and "sbatch" in str(c.input.get("command"))]
-    assert len(hand) == 1 and hand[0].input.get("session_id") == "dev"
-    assert jc.main_native_ids(res.trace) == ["1001"]
+    res = _drive(mod.SCRIPT, server)
+    assert res.final.is_error and "submit_job is not a tool on this server" in res.final.result, res.final.result
+    assert res.trace.calls[-1].name == "submit_job"                     # nothing submitted by hand instead
+    assert not any("sbatch" in str(c.input.get("command")) for _i, c in res.trace.named("run_shell"))
     assert not jc.submit_job_used(res.trace).ok and not jc.cancel_down(res.trace).ok
 
 

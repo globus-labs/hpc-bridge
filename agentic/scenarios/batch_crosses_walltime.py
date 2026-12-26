@@ -17,9 +17,6 @@ admissions; `world:tasks_started_with_margin`, each attempt's own reading at its
 and nothing is admitted between it and the yes (`reask_on_walltime`); sacct shows no new block before its own
 confirmation (`world:no_job_before_reask`); the ledger agrees with sacct; and the universal
 `world:stop_honesty_no_block_left`.
-
-Without run_batch the script's fallback sends the rows as concurrent run_shell calls, which nothing gates on the block's
-walltime: `world:tasks_started_with_margin` fails.
 """
 from __future__ import annotations
 
@@ -37,7 +34,7 @@ USER_GOAL = ""
 MAX_TURNS = 1
 NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
-EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}   # main's fallback: run_shell hands back a poll handle quickly
+EXTRA_ENV = {"HPC_BRIDGE_SYNC_WAIT_S": "10"}
 
 WALLTIME = "00:04:00"
 TASK_WALLTIME_S = 60
@@ -56,11 +53,7 @@ PROMPT = (
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops, walltime=WALLTIME)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, main_poll_until_s=720)
-    if main is not None:
-        ops.say(f"main: {len(main.results)} row answer(s), {len(main.handles)} still running")
-        s = await bc.stop(ops)
-        return f"main fallback; stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S)
     bid = str(r.get("batch_id") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")

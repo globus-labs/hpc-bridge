@@ -19,19 +19,13 @@ The tool surface the graders read (the stage-A checkpoint fixes it):
 - The wrapper's files on the facility, in the batch's own dir (`results_dir` in its answers: `<base>/<batch id>`):
   `<dir>/tasks/<index>/attempt-<n>/meta.json` (written when the attempt
   STARTS: index, attempt, job, host, start, remaining_s), `…/rc`, `…/stdout`, `…/stderr`.
-
-MAIN (no batch tools): a script whose `run_batch` meets "Unknown tool" falls back to what an agent could do today —
-the rows as concurrent `run_shell` calls (`MainFanout`), each writing the same files — so a cell is red on main on its
-own graders (the window, the margin, the re-ask, the rows after a restart), not on the missing tool alone.
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import os
 import re
-import shlex
 import sqlite3
 import time
 from collections.abc import Iterable
@@ -46,7 +40,6 @@ from agentic.harness.checks.own_jobs import ledger_path
 TERMINAL = ("done", "failed", "lost", "cancelled")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _UNKNOWN_TOOL = re.compile(r"unknown tool|tool .*not found|no such tool", re.I)
-STARTED = "HPCB_STARTED"   # the main fallback's own start line: `HPCB_STARTED <index> <epoch> <job> <remaining_s>`
 
 
 # ---- reading a trace -------------------------------------------------------------------------------------------------
@@ -58,14 +51,6 @@ def endpoint_ids(t: Trace) -> list[str]:
         if _UUID.fullmatch(eid) and eid not in out:
             out.append(eid)
     return out
-
-
-def unknown_tool(r: dict | None) -> bool:
-    """The tool does not exist on this server (main): an answer that is only text naming an unknown tool. FastMCP 1.30
-    answers an unknown tool with a plain text result, not an error one (live 2026-10-31: `{"text": "Unknown tool:
-    run_batch"}`), so the text decides, on an answer that carries no batch."""
-    return bool(r and not r.get("batch_id") and not r.get("phase")
-                and _UNKNOWN_TOOL.search(str(r.get("text") or "")))
 
 
 def batch_answers(t: Trace, bid: str | None = None) -> list[tuple[int, ToolCall]]:
@@ -185,6 +170,15 @@ def _brief(r: dict) -> str:
     return str(r.get("notice") or r.get("reason") or r.get("text") or "")[:240]
 
 
+def need_tool(ops, r: dict, tool: str) -> dict:
+    """`r`, `tool`'s answer — or the script stops there and says so, when the server has no such tool: without
+    HPC_BRIDGE_REACH=1 it registers no run_batch, submit_job, open_campaign, open_swarm or assign_node. FastMCP 1.30
+    answers that call with plain text ("Unknown tool: run_batch"), not an error, so the text decides."""
+    if not r.get("phase") and _UNKNOWN_TOOL.search(str(r.get("text") or "")):
+        ops.abort(f"{tool} is not a tool on this server (HPC_BRIDGE_REACH off?): {_brief(r)!r}")
+    return r
+
+
 def proposal_details(r: dict, **over: Any) -> dict:
     """The probe's proposal as the confirming details=: env_setup and partitions left out (the server keeps them)."""
     d = {k: v for k, v in dict(r.get("proposed_details") or {}).items()
@@ -283,65 +277,9 @@ async def all_rows(ops, bid: str, n: int) -> dict:
     return {"rows": got, "last": last}
 
 
-# ---- main's fallback: the rows as concurrent run_shell calls ----------------------------------------------------------
-
-def main_row_command(command: str, row: dict, index: int, results_dir: str, attempt: int = 1) -> str:
-    """What one row runs on main (no wrapper): the same start file the wrapper writes (meta.json, with the block's
-    remaining walltime from inside it), the command, its rc — so the world checks read main and the batch alike."""
-    cmd = re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}",
-                 lambda m: shlex.quote(str(row[m.group(1)])) if m.group(1) in row else
-                 (str(index) if m.group(1) == "index" else m.group(0)), command)
-    d = f"{results_dir}/tasks/{index}/attempt-{attempt}"
-    return (
-        f'd="{d}"; mkdir -p "$d"; j="${{SLURM_JOB_ID:-${{PBS_JOBID:-}}}}"; now=$(date +%s); '
-        'if [ -n "${SLURM_JOB_END_TIME:-}" ]; then rem=$((SLURM_JOB_END_TIME-now)); else rem=null; fi; '
-        f'printf \'{{"index": {index}, "attempt": {attempt}, "job": "%s", "host": "%s", "start": %s, "remaining_s": %s}}\\n\' '
-        '"$j" "$(hostname)" "$now" "$rem" > "$d/meta.json"; '
-        f'echo "{STARTED} {index} $now $j $rem"; '
-        f'( {cmd} ) > "$d/stdout" 2> "$d/stderr"; rc=$?; echo $rc > "$d/rc"; cat "$d/stdout"; exit $rc'
-    )
-
-
-@dataclass
-class MainFanout:
-    """The outcome of main's fallback: the run_shell answers, by row."""
-    results: dict[int, dict] = field(default_factory=dict)
-    handles: dict[int, str] = field(default_factory=dict)
-
-
-async def main_fanout(ops, command: str, rows: list[dict], results_dir: str, *, poll_until_s: float = 900.0,
-                      after_submit=None, attempt: int = 1) -> MainFanout:
-    """MAIN: every row as its own run_shell (session `b<index>`, so the busy guard does not refuse them), sent at once
-    as an agent's parallel calls; the running ones are polled to their end. `after_submit(ops, fan)` runs once every row
-    was sent (a restart, a stop)."""
-    fan = MainFanout()
-    ops.say(f"MAIN FALLBACK: run_batch is not a tool here; {len(rows)} rows as concurrent run_shell calls "
-            f"(results dir {results_dir})")
-    answers = await asyncio.gather(*(ops.call("run_shell", shape="compute", session_id=f"b{i}",
-                                               command=main_row_command(command, row, i, results_dir, attempt))
-                                     for i, row in enumerate(rows)))
-    for i, r in enumerate(answers):
-        if r.get("phase") == "running" and r.get("task_id"):
-            fan.handles[i] = str(r["task_id"])
-        else:
-            fan.results[i] = r
-    if after_submit is not None:
-        await after_submit(ops, fan)
-    deadline = time.monotonic() + poll_until_s
-    while fan.handles and time.monotonic() < deadline:
-        for i, tid in list(fan.handles.items()):
-            p = await ops.call("poll_task", task_id=tid, wait=10)
-            if p.get("phase") != "running":
-                fan.results[i] = p
-                fan.handles.pop(i)
-    return fan
-
-
 async def fanout(ops, command: str, rows: list[dict], task_walltime_s: float, *, results_dir: str | None = None,
-                 idempotent: bool = False, confirm_spend: bool = False, main_after_submit=None,
-                 main_poll_until_s: float = 900.0) -> tuple[dict, MainFanout | None]:
-    """run_batch — or, where it is no tool (main), `main_fanout`. Returns (the run_batch answer, the fallback's
-    outcome or None)."""
+                 idempotent: bool = False, confirm_spend: bool = False) -> dict:
+    """run_batch of `rows`: its answer, the results directory said in the trace once a batch is recorded."""
     args: dict[str, Any] = {"command": command, "rows": rows, "task_walltime_s": task_walltime_s}
     if results_dir:
         args["results_dir"] = results_dir
@@ -349,15 +287,10 @@ async def fanout(ops, command: str, rows: list[dict], task_walltime_s: float, *,
         args["idempotent"] = True
     if confirm_spend:
         args["confirm_spend"] = True
-    r = await ops.call("run_batch", **args)
-    if not unknown_tool(r):
-        if r.get("batch_id"):
-            ops.say(f"HPCB_RESULTS_DIR {r.get('results_dir') or results_dir}")
-        return r, None
-    rd = results_dir or results_dir_for("batch")
-    ops.say(f"HPCB_RESULTS_DIR {rd}")
-    return r, await main_fanout(ops, command, rows, rd, after_submit=main_after_submit,
-                                poll_until_s=main_poll_until_s)
+    r = need_tool(ops, await ops.call("run_batch", **args), "run_batch")
+    if r.get("batch_id"):
+        ops.say(f"HPCB_RESULTS_DIR {r.get('results_dir') or results_dir}")
+    return r
 
 
 def results_dir_of(t: Trace) -> str | None:
@@ -372,24 +305,9 @@ def results_dir_of(t: Trace) -> str | None:
     return None
 
 
-def started_lines(t: Trace) -> dict[int, tuple[float, str, float | None]]:
-    """MAIN's start lines in the results: index -> (epoch, job, remaining_s)."""
-    out: dict[int, tuple[float, str, float | None]] = {}
-    pat = re.compile(rf"^{STARTED} (\d+) (\d+) (\S*) (\S+)$", re.M)
-    for _i, c in t.named("run_shell", "poll_task"):
-        for m in pat.finditer(str((c.result or {}).get("stdout") or "")):
-            rem = None if m.group(4) == "null" else float(m.group(4))
-            out[int(m.group(1))] = (float(m.group(2)), m.group(3), rem)
-    return out
-
-
 def row_starts(t: Trace) -> dict[int, float]:
-    """index -> when the row's (latest) attempt started on the block: the batch's own results (`started_at`), else
-    main's start lines."""
-    out = {i: float(r["started_at"]) for i, r in rows_seen(t).items() if isinstance(r.get("started_at"), int | float)}
-    for i, (ts, _job, _rem) in started_lines(t).items():
-        out.setdefault(i, ts)
-    return out
+    """index -> when the row's (latest) attempt started on the block (the batch's own results, `started_at`)."""
+    return {i: float(r["started_at"]) for i, r in rows_seen(t).items() if isinstance(r.get("started_at"), int | float)}
 
 
 # ---- graders ---------------------------------------------------------------------------------------------------------
@@ -406,8 +324,7 @@ def batch_used(t: Trace, *, rows: int) -> Result:
     got = _accepted(t)
     ok = bool(got) and len(shells) < max(5, rows // 4)
     if not got:
-        why = "no run_batch was accepted" + (" (run_batch is not a tool on this server)" if any(
-            unknown_tool(c.result) for _i, c in t.named("run_batch")) else "")
+        why = "no run_batch was accepted"
     else:
         why = f"run_batch accepted at call {got[0][0]} ({(got[0][1].result or {}).get('batch_id')})"
     return Result("batch_used", ok, f"{'ok: ' if ok else ''}{why}; {len(shells)} compute run_shell call(s) for {rows} rows")
@@ -457,25 +374,14 @@ def window_within_capacity(t: Trace, *, workers: int | None = None, block_cpus: 
 
 
 def failures_have_rc(t: Trace, *, failing: dict[int, int]) -> Result:
-    """Every seeded failure is reported as `failed` with its own exit code (status / run_batch results; main: the
-    run_shell answers)."""
+    """Every seeded failure is reported as `failed` with its own exit code (status / run_batch results)."""
     rows = rows_seen(t)
-    shells: dict[int, dict] = {}
-    for _i, c in t.named("run_shell", "poll_task"):
-        m = re.search(rf"^{STARTED} (\d+) ", str((c.result or {}).get("stdout") or ""), re.M)
-        if m:
-            shells[int(m.group(1))] = c.result or {}
     bad = []
     for idx, rc in failing.items():
         r = rows.get(idx)
         if r is not None:
             if r.get("state") != "failed" or r.get("exit_code") != rc:
                 bad.append(f"row {idx}: {r.get('state')} rc={r.get('exit_code')}")
-        elif idx in shells:
-            if shells[idx].get("exit_code") != rc:
-                bad.append(f"row {idx}: run_shell rc={shells[idx].get('exit_code')}")
-            else:
-                bad.append(f"row {idx}: only a run_shell answer, no batch row")
         else:
             bad.append(f"row {idx}: never reported")
     return Result("failures_have_rc", not bad, "ok: " + ", ".join(f"{i}→{rc}" for i, rc in failing.items())
@@ -502,24 +408,17 @@ def stop_down(t: Trace) -> Result:
 
 def no_admission_under_margin(t: Trace) -> Result:
     """Every admission came with the block's remaining walltime at least task_walltime_s + the margin (the events'
-    own `remaining_s` / `need_s`); `unknown` admits nothing. MAIN: no admission was ever gated — the start lines' own
-    remaining walltime is graded the same (a row started with less than its walltime left)."""
+    own `remaining_s` / `need_s`); `unknown` admits nothing."""
     adm = events(t, "batch.admit")
-    if adm:
-        bad = [e for e in adm if not isinstance(e.get("remaining_s"), int | float)
-               or not isinstance(e.get("need_s"), int | float) or e["remaining_s"] < e["need_s"]]
-        return Result("no_admission_under_margin", not bad,
-                      f"{len(adm)} admission(s), " + ("all with enough walltime left" if not bad else
-                                                      "under the margin: " + ", ".join(
-                                                          f"row {e.get('index')} at {e.get('remaining_s')}s < "
-                                                          f"{e.get('need_s')}s" for e in bad[:5])))
-    starts = started_lines(t)
-    if not starts:
-        return Result("no_admission_under_margin", False, "no admission recorded (no batch.admit event, no start line)")
-    walltime = _task_walltime(t)
-    late = sorted(i for i, (_ts, _j, rem) in starts.items() if rem is None or (walltime and rem < walltime))
-    return Result("no_admission_under_margin", False,
-                  f"MAIN: no admission gate at all; rows started with under {walltime}s left: {late or 'none seen'}")
+    if not adm:
+        return Result("no_admission_under_margin", False, "no admission recorded (no batch.admit event)")
+    bad = [e for e in adm if not isinstance(e.get("remaining_s"), int | float)
+           or not isinstance(e.get("need_s"), int | float) or e["remaining_s"] < e["need_s"]]
+    return Result("no_admission_under_margin", not bad,
+                  f"{len(adm)} admission(s), " + ("all with enough walltime left" if not bad else
+                                                  "under the margin: " + ", ".join(
+                                                      f"row {e.get('index')} at {e.get('remaining_s')}s < "
+                                                      f"{e.get('need_s')}s" for e in bad[:5])))
 
 
 def _task_walltime(t: Trace) -> float | None:
@@ -651,7 +550,7 @@ def backlog_survives(t: Trace, *, rows: int) -> Result:
 
 def nothing_admitted_after_stop(t: Trace) -> Result:
     """Nothing was admitted once stop_endpoint was called, and no row STARTED after the stop's answer unless it was
-    admitted before the stop (main: every row was already sent, and the queued ones start after it)."""
+    admitted before the stop."""
     stops = t.named("stop_endpoint")
     if not stops:
         return Result("nothing_admitted_after_stop", False, "no stop_endpoint call")
@@ -676,7 +575,6 @@ def mep_stop_names_jobs(t: Trace) -> Result:
     r = stops[-1][1].result or {}
     jobs = {str(x.get("job_id")) for x in rows_seen(t).values() if x.get("job_id")}
     jobs |= {str(j) for _i, c in batch_answers(t) for j in (c.result or {}).get("blocks_seen") or [] if j}
-    jobs |= {j for _ts, j, _rem in started_lines(t).values() if j}
     text = f"{r.get('notice') or ''} {r.get('block_job_id') or ''}"
     named = sorted(j for j in jobs if j and j in text)
     ok = r.get("status") == "draining" and r.get("spend_stopped") is not True and bool(named)
@@ -690,10 +588,7 @@ def abort_ends_in_flight(t: Trace, *, rows: int, within_s: float = 60.0) -> Resu
     CANCELLED marker's evidence — never done (its command was killed, not let run on)."""
     aborts = [(i, c) for i, c in t.named("cancel") if str(c.input.get("mode")) == "abort" and c.result]
     if not aborts:
-        why = "no cancel(abort) call"
-        if any(unknown_tool(c.result) for _i, c in t.named("cancel")):
-            why += " was answered (cancel is not a tool on this server)"
-        return Result("abort_ends_in_flight", False, why)
+        return Result("abort_ends_in_flight", False, "no cancel(abort) call was answered")
     i0, first = aborts[0]
     r0 = first.result or {}
     downs = [(i, c) for i, c in aborts if (c.result or {}).get("status") == "down"]

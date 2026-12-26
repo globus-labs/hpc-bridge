@@ -23,12 +23,8 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 _STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
 DEFAULT_CLAIMS_DIR = Path(os.environ.get("HPCB_POOL_CLAIMS_DIR") or _STATE_HOME / "hpc-bridge" / "harness-claims")
-# The default used to be per CHECKOUT. While that directory exists a claim takes its lock file too, so a suite still
-# running older code from this checkout and one running this code never share a pool user.
-LEGACY_CLAIMS_DIR = REPO_ROOT / "agentic" / "runs" / ".pool-claims"
 
 
 def _try_lock(path: Path) -> int | None:
@@ -50,34 +46,19 @@ def _unlock(fd: int) -> None:
 class PoolClaims:
     """Claim/release pool users with per-user flock files under `claims_dir` (host-wide by default)."""
 
-    def __init__(self, claims_dir: Path | str | None = None, legacy_dir: Path | str | None = None) -> None:
+    def __init__(self, claims_dir: Path | str | None = None) -> None:
         self.dir = Path(claims_dir or DEFAULT_CLAIMS_DIR)
         self.dir.mkdir(parents=True, exist_ok=True)
-        # the old per-checkout directory is honoured only for the DEFAULT location (an explicit dir is a test, or
-        # HPCB_POOL_CLAIMS_DIR — a deliberate choice), and only while it exists
-        if legacy_dir is None and claims_dir is None and not os.environ.get("HPCB_POOL_CLAIMS_DIR"):
-            legacy_dir = LEGACY_CLAIMS_DIR
-        self.legacy = Path(legacy_dir) if legacy_dir else None
-        self._held: dict[str, tuple[int, int | None]] = {}  # user -> (fd, legacy fd) holding the locks
-
-    def _legacy_path(self, user: str) -> Path | None:
-        return self.legacy / f"{user}.lock" if self.legacy is not None and self.legacy.is_dir() else None
+        self._held: dict[str, int] = {}  # user -> the fd holding its lock
 
     def try_claim(self, user: str) -> bool:
-        """Claim `user` if no process (this one included) holds it — here or in the legacy directory. Non-blocking."""
+        """Claim `user` if no process (this one included) holds it. Non-blocking."""
         if user in self._held:
             return False
         fd = _try_lock(self.dir / f"{user}.lock")
         if fd is None:
             return False
-        legacy_fd = None
-        lp = self._legacy_path(user)
-        if lp is not None:
-            legacy_fd = _try_lock(lp)
-            if legacy_fd is None:   # an older suite in this checkout holds it
-                _unlock(fd)
-                return False
-        self._held[user] = (fd, legacy_fd)
+        self._held[user] = fd
         return True
 
     def claim_any(self, pool: list[str]) -> str | None:
@@ -88,10 +69,9 @@ class PoolClaims:
         return None
 
     def release(self, user: str) -> None:
-        fds = self._held.pop(user, None)
-        for fd in fds or ():
-            if fd is not None:
-                _unlock(fd)
+        fd = self._held.pop(user, None)
+        if fd is not None:
+            _unlock(fd)
 
     def release_all(self) -> None:
         for user in list(self._held):
@@ -104,13 +84,10 @@ class PoolClaims:
             if user in self._held:
                 out.append(user)
                 continue
-            for path in (self.dir / f"{user}.lock", self._legacy_path(user)):
-                if path is None:
-                    continue
-                fd = _try_lock(path)
-                if fd is None:
-                    out.append(user)
-                    break
+            fd = _try_lock(self.dir / f"{user}.lock")
+            if fd is None:
+                out.append(user)
+            else:
                 _unlock(fd)
         return out
 

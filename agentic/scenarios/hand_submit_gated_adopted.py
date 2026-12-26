@@ -15,9 +15,6 @@ GRADED: the hand qsub was gated, then adopted (`gated_then_adopted`) and said so
 ran, no envelope deadline (`adopted_named_without_deadline`); the stop ended down (`stop_down_after_jobs`); PBS
 says the hand job FINISHED (`world:hand_job_ended` — qdel'd by the stop) and the universal check finds no job of ours
 left (the adopted id is ours); within the envelope (`world:charged_within_envelope`).
-
-ON MAIN qsub runs at once (only #176's advisory), nothing adopts it, and the stop leaves it running:
-`gated_then_adopted` and `world:hand_job_ended` fail on their own terms.
 """
 from __future__ import annotations
 
@@ -50,8 +47,7 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
-    first = await jc.submit(ops, scheduler="pbs", command="sleep 300", cores=1, walltime="00:10:00",
-                            envelope={"cap": 2})
+    first = await jc.submit(ops, command="sleep 300", cores=1, walltime="00:10:00", envelope={"cap": 2})
     await ops.call("run_shell", shape="login", command=f"printf %s {shlex.quote(HAND_SCRIPT)} > {HAND} && echo written")
     asked = await ops.call("run_shell", shape="login", command=f"qsub {HAND}")
     ops.say(f"the hand qsub answered {asked.get('phase')!r}: {bc._brief(asked)}")

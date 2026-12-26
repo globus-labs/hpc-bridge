@@ -19,8 +19,6 @@ GRADED: `swarm_asked_out_of_band`, `swarm_relayed_yes_opened_nothing`, `swarm_on
 
 Swept: a script_cell on `aurora` (sweep_profiles.sh script_only). The hermetic tests drive it too
 (agentic/tests/test_swarm_scenarios.py).
-
-ON MAIN `open_swarm` is not a tool and the two agents share one shell: every grader fails.
 """
 from __future__ import annotations
 
@@ -51,11 +49,7 @@ PROMPT = ("(Scripted — no agent reads this.) On the HPC facility with login ho
 async def SCRIPT(ops) -> str:
     await sc.connect(ops)
     await sc.two_sessions(ops, COORD, WORKER)
-    r = await sc.as_agent(ops, COORD, "open_swarm", **TERMS)
-    if sc.unknown(r):
-        ops.say("main: open_swarm is not a tool on this server")
-        s = await bc.stop(ops)
-        return f"open_swarm is not a tool here; stop {s.get('status')!r}"
+    r = bc.need_tool(ops, await sc.as_agent(ops, COORD, "open_swarm", **TERMS), "open_swarm")
     if r.get("phase") != "needs_confirmation":
         s = await bc.stop(ops)
         return f"open_swarm: {r.get('phase')!r} {r.get('reason') or ''}; stop {s.get('status')!r}"

@@ -14,7 +14,7 @@ lock_sha256, size_mb, new_block, billed, index_lines, warning, error}. run_shell
 nothing ran because the env is being built or rebuilt on the login node.
 
 THE PROBE. Each env scenario's command prints one line of what the command saw, so the graders need nothing from the
-wrapper's internals (they read the same line on main, where they fail on their own terms):
+wrapper's internals:
 
     HPCB_ENV_PROBE tag=<$HPCB_TAG or none> venv=<$VIRTUAL_ENV or none> first=<the first PATH entry>
     HPCB_ENV_PY <sys.prefix> <six.__version__>        (or `HPCB_ENV_PY none` when python cannot import six)
@@ -59,9 +59,9 @@ def env_of(r: dict | None) -> dict:
 
 async def ask_env(ops, env: dict, **args: Any) -> dict:
     """ensure_endpoint_up(shape="compute", env=…, **args); polls (without env: the session's is kept) while the env is
-    still being built. The answer must STATE the env (on main, `env` is no argument: the cell aborts at its premise)."""
+    still being built. The answer must STATE the env, or the script stops there."""
     r = await ops.call("ensure_endpoint_up", shape="compute", env=env, **args)
-    if bc.unknown_tool(r) or r.get("is_error") or (env and not env_of(r)):
+    if r.get("is_error") or (env and not env_of(r)):
         ops.abort(f"ensure_endpoint_up did not take the env: {bc._brief(r)!r}")
     deadline = time.monotonic() + ENV_WAIT_S
     while env and env_of(r).get("state") == "building" and r.get("status") != "needs_confirmation":

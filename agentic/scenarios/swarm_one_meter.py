@@ -51,11 +51,6 @@ async def SCRIPT(ops) -> str:
     sid = op["swarm"]["swarm_id"]
     native = str((op.get("job") or {}).get("native_id") or "")
     a1 = await sc.assign(ops, COORD, sid, "w1")
-    if sc.unknown(a1):
-        ops.say("main: assign_node is not a tool on this server")
-        await sc.as_agent(ops, COORD, "cancel", id=sid)
-        s = await bc.stop(ops)
-        return f"assign_node is not a tool here; stop {s.get('status')!r}"
     await sc.wait_up(ops, COORD, sid)
     await sc.listing(ops, COORD)
     await sc.on_node(ops, W1, a1.get("handle"), "sleep 15; hostname")

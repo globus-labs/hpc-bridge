@@ -18,8 +18,6 @@ campaign billed what the scheduler says its blocks ran (`world:campaign_billed_a
 
 NOT HERE: the design's "distinct CUDA_VISIBLE_DEVICES per worker" — the fake `default` cluster has no GPUs, and the live
 proof of per-GPU pinning (available_accelerators) is phase 3b's, on Polaris.
-
-ON MAIN `open_campaign` is not a tool: every grader fails, naming it.
 """
 from __future__ import annotations
 

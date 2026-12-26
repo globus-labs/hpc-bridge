@@ -12,7 +12,7 @@ memory_gb, gpus_per_node, whole_node, derived_from), and `results` rows with why
 cpus, gpu_ids, over_size.
 
 THE ROW PROBE. Each sized scenario's command starts and ends with its own lines, so the world checks need nothing from
-the wrapper's internals (they hold on main's fallback too, where they fail on their own terms):
+the wrapper's internals:
 
     HPCB_ROW <n> k=<cores> start=<epoch.ns> nproc=<nproc as the row sees it> aff=<Cpus_allowed_list> \
         cpus=<HPCB_SLOT_CPUS> gpu=<CUDA_VISIBLE_DEVICES or unset>
@@ -52,9 +52,9 @@ ENDED = ("done", "cancelled", "refused", "needs_confirmation", "needs_sizing")
 
 
 async def accept(ops, **args: Any) -> dict:
-    """run_batch(**args), which must RECORD the batch (on main, or with a sizing argument the server does not take, the
-    cell aborts here: its premise is the sized batch)."""
-    r = await ops.call("run_batch", **args)
+    """run_batch(**args), which must RECORD the batch, or the script stops there: the cell's premise is the sized
+    batch."""
+    r = bc.need_tool(ops, await ops.call("run_batch", **args), "run_batch")
     if not r.get("batch_id") or str(r.get("phase")) in ("refused", "needs_sizing", "needs_confirmation"):
         ops.abort(f"run_batch did not accept the sized batch: phase={r.get('phase')!r} {bc._brief(r)!r}")
     ops.say(f"HPCB_RESULTS_DIR {r.get('results_dir')}")

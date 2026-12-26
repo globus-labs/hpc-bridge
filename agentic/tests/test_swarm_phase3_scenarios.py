@@ -1,11 +1,9 @@
 """Hermetic: swarm phase 3's harness work (design §13 "Phase 3", phase 4's cells) — the graders
 (agentic/harness/checks/swarm_checks.py, "Swarm phase 3") on synthetic traces, and the four scripted cells
-(swarm_shared_assign_release, swarm_guard_rails, swarm_abort_scoped, swarm_stop_asks) driven against a stand-in
-answering as main did before phase 3 (assign_node is no tool, the open swarm submits nothing: the script stops, the
-swarm never got its job, and every gated grader fails),
-against one answering as the build should (every gated grader passes), and against the REAL hpc-bridge tools in this
-process (tests/swarm_world.py: a fake PBS under bash, a fake exchange hosting real counterparts): every gated grader
-passes (strict xfails at stage A; green with the build). No cluster, no network, no Globus."""
+(swarm_shared_assign_release, swarm_guard_rails, swarm_abort_scoped, swarm_stop_asks) driven against a stand-in whose
+swarm never gets its job (the script stops there and every gated grader fails), against one answering as it should
+(every gated grader passes), and against the REAL hpc-bridge tools in this process (tests/swarm_world.py: a fake PBS
+under bash, a fake exchange hosting real counterparts; every gated grader passes). No cluster, no network, no Globus."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,13 +39,12 @@ REPO = HERE.parents[1]
 # ---- the stand-ins ----------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("cell", CELLS)
-def test_against_mains_answers_every_gated_grader_fails(monkeypatch, tmp_path, cell):
-    # main before phase 3 opened a swarm's budget only, never its job: the collect (swarm_checks.collect) waits for the
-    # job, and the script stops, saying the swarm never got one (phase 4's review, round 1)
+def test_a_swarm_that_never_gets_its_job_stops_the_script_and_fails_every_gated_grader(monkeypatch, tmp_path, cell):
+    # the collect (swarm_checks.collect) waits for the job, and the script stops, saying the swarm never got one
     _stub_sdk(monkeypatch, tmp_path)
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
     mod = _mod(cell)
-    stand = _Swarmish(build=False)
+    stand = _Swarmish(job=None)
     _user(monkeypatch, stand.user_confirm)
     res = _drive(mod.SCRIPT, stand.server())
     assert res.final.is_error and "never got its job" in res.final.result, res.final.result
@@ -60,7 +57,7 @@ def test_against_the_builds_answers_every_gated_grader_passes(monkeypatch, tmp_p
     _stub_sdk(monkeypatch, tmp_path)
     monkeypatch.setattr(script_runner.ScriptOps, "sleep", _fast)
     mod = _mod(cell)
-    stand = _Swarmish(build=True)
+    stand = _Swarmish()
     _user(monkeypatch, stand.user_confirm)
     res = _drive(mod.SCRIPT, stand.server())
     assert not res.final.is_error, res.final.result
@@ -190,7 +187,7 @@ def test_the_stop_graders_fail_when_a_stop_does_not_ask_or_says_down_too_early()
     assert not sc.stop_cancel_down(never).ok
 
 
-# ---- every cell against the REAL tools, in this process (red until the build) -----------------------------------------
+# ---- every cell against the REAL tools, in this process ----------------------------------------------------------------
 
 @pytest.mark.parametrize("cell", CELLS)
 def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch, tmp_path, cell):

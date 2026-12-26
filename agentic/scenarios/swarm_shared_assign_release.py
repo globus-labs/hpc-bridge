@@ -16,8 +16,6 @@ GRADED: `swarm_one_job`, `swarm_handles_scoped`, `swarm_release_free_billed`, `s
 It runs on the `aurora` profile (three PBS nodes, Academy's exchange server for the cell), the user's confirmation
 through the sign-in stand-in (SIGN_IN), each agent's `_meta` sent as its request's own — a script_cell of the sweep's
 script-only pass (sweep_profiles.sh). The hermetic tests drive it too (agentic/tests/test_swarm_phase3_scenarios.py).
-
-ON MAIN `assign_node` is not a tool and the open swarm submits nothing: every grader fails.
 """
 from __future__ import annotations
 
@@ -54,11 +52,6 @@ async def SCRIPT(ops) -> str:
         return f"the swarm did not open: {op.get('phase')!r}; stop {s.get('status')!r}"
     sid = op["swarm"]["swarm_id"]
     first = await sc.assign(ops, COORD, sid, "w1")
-    if sc.unknown(first):
-        ops.say("main: assign_node is not a tool on this server")
-        await sc.as_agent(ops, COORD, "cancel", id=sid)
-        s = await bc.stop(ops)
-        return f"assign_node is not a tool here; stop {s.get('status')!r}"
     await sc.wait_up(ops, COORD, sid)
     await sc.listing(ops, COORD)                                       # the world's count of the swarm's jobs
     hs = {W1: first.get("handle")}

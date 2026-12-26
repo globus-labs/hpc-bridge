@@ -19,9 +19,6 @@ backlog is still there and every row is counted (`backlog_survives`); the re-ask
 before the yes (`reask_names_reap`); every row is settled at the end; the ledger agrees with the scheduler, with one job
 per block the user confirmed and none submitted in the reaped one's place; the spend the stop reports is what the
 scheduler says ran; no block is left after the stop said `down`.
-
-ON MAIN the fallback's rows are concurrent run_shell calls: no batch answers at all — nothing settles a row lost, no
-backlog is kept, no batch asks again.
 """
 from __future__ import annotations
 
@@ -76,10 +73,7 @@ def _results_dir() -> str:
 async def SCRIPT(ops) -> str:
     await bc.connect_byo(ops)
     await bc.block_up(ops)
-    r, main = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, results_dir=_results_dir(), main_poll_until_s=600)
-    if main is not None:
-        s = await bc.stop(ops)
-        return f"main fallback; stop said {s.get('status')!r}"
+    r = await bc.fanout(ops, COMMAND, ROWS, TASK_WALLTIME_S, results_dir=_results_dir())
     bid = str(r.get("batch_id") or "")
     if not bid:
         ops.abort(f"run_batch refused: {r.get('phase')!r} {r.get('reason') or r.get('notice')!r}")
