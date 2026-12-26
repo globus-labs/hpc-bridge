@@ -57,6 +57,8 @@ agentic/
       postchecks.py      ← after the agent: POSTCHECKS, WORLD_CHECKS, the leftover blocks; a mid-run hook's action
       teardown.py        ← CLEANUP, this run's endpoint and jobs removed, and the probe for a manager left running
       targets.py         ← the cluster a run targets, and what it can do: globus1, or a fake-cluster profile
+      spend_guard.py     ← between an operator and hpc-bridge's server on a real facility: what is outside the run's
+                           limits never reaches the server (see "The spend and scope guard" below)
       topology.py        ← the fake cluster's network topologies
       topology_probe.py  ← does hpc-bridge reach a recorded login pin from the jail?
       midrun_hooks.py    ← MIDRUN_HOOKS: when a hook is due (after a result, or DURING a call), what it does, and
@@ -896,6 +898,11 @@ fake cluster, from runs whose teardown had said "deleted".
 > like the endpoint thrashing its own blocks and cost days to diagnose. `first_details_connect_succeeds`
 > and the pool-claim tests (`agentic/tests/test_pool_and_cluster_ops.py`) pin the fix.
 
+The suite cleans up after a cell that did not end when it was stopped: the cell's endpoint, that endpoint's blocks, and
+the jobs hpc-bridge submitted itself (`hpcb-job-…`, `hpcb-swm-…`). Those jobs do not name their cell. They are found by the
+pool user, which stays claimed until the clean-up is over, and by their submit time, which is after the cell's start. It
+says what it cancelled. It does not end the cell itself, which could still submit a job afterwards.
+
 A run that dies before teardown (SIGKILL, Docker gone) can leave its endpoint/blocks behind. Sweep
 that user **by hand, only when no run is using it**: `./agentic/sweep_pool_user.sh hpcbridge-test-03`
 (the one deliberately user-wide operation; it refuses if the user's claim is held). Single
@@ -964,6 +971,35 @@ first `connect_facility` call to the first completed compute `run_shell` in the 
 time (37–45 s on fake with the 5 s scaling pass). It is timed from the SDK's arrival stamps, and for the CLI operators from the journal's
 own (`ts` when a call started, `ts + ms` when it returned). `run.py` records it in the bundle (`record.json` →
 `metrics.first_result_s`) and on the RESULT line, e.g. `RESULT: OK  (first result 41 s)`.
+
+## The spend and scope guard (`harness/world/spend_guard.py`)
+
+On a real facility a mistaken yes costs real money, so a prompt is not what holds a model there. `spend_guard` is a program
+between the operator and hpc-bridge's server. It reads every tool call first, and passes it or refuses it:
+
+```bash
+python -m agentic.harness.world.spend_guard --limits limits.json --log guard.jsonl -- hpc-bridge
+```
+
+- **The limits** are one JSON file (`Limits`): the facility, the route, the run's own endpoint, the account, the partition, the
+  nodes and walltime of one block, GPUs or none, and the most that everything approved in the run may cost together. All
+  of them must be in it.
+- **A refused call never reaches the server.** The model gets a tool error that names the limit and what is allowed, and the
+  log gets a line. The log holds the names of a call's arguments, not their values.
+- **Ask first.** A yes (`confirm_spend`) passes only for exactly the block, job or campaign that hpc-bridge has just stated the
+  terms of. So a script calls once without `confirm_spend`, then again with it. A wait for an approved block is a call
+  without it.
+- **Yeses add up.** Each is booked at the most it can cost, 3 minutes past the walltime included. The bookings are in the
+  log, so a restarted server goes on with the same total.
+- **Closed altogether:** sign-ins, swarms, `report_issue`, a facility set up from `details`, job arrays, other people's jobs,
+  and a command that submits or cancels jobs by hand or reaches another machine.
+- **`RULES` is the table** of every tool and argument. One that is not in it is refused, and
+  `agentic/tests/test_spend_guard.py` fails when the server's tools and the table differ.
+- **It does not start** (exit code 2) when the server's environment is not the run's own: a state directory, the
+  endpoint's name and, on the personal route, a catalog that names that endpoint and no other.
+
+It reads the text of a command, not what the command does. A script that is already on the facility can still submit a
+job: the module's first page lists what the guard cannot stop. So keep the cap low, and give the model no shell of its own.
 
 ## The MCP server's own stderr (`server-stderr.log`)
 

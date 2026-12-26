@@ -30,6 +30,11 @@ installed plugin only when that version changes); git tags mark releases.
   `agentic/cli/`. It needs Python 3.11 or newer.
 - An interrupted suite waits for every running cell to tear itself down, and `kill` works as Ctrl-C does. A cell undoes
   everything it started on every way out, even when one step of that fails.
+- The suite's clean-up after a cell that did not end also cancels the jobs hpc-bridge submitted itself. They were left to
+  run, and to bill, since 0.2.0.
+- **A spend guard for runs on a real facility** (`agentic/harness/world/spend_guard.py`): a program between the model and
+  hpc-bridge's server that refuses every call outside the run's account, partition, nodes, walltime and total cost before
+  the server sees it.
 
 ## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
 
