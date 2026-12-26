@@ -269,13 +269,23 @@ def _tear_down_for(run: FacilityRun, stopper: Stopper) -> None:
     try:
         stopper.end_group()
         real_facility.RUN = run   # from here on this process's commands on the login node are the run's
-        _logs, probe = facility_teardown.tear_down(run, teardown.EXIT_TEARDOWN_BUDGET_S)
+        logs, probe = facility_teardown.tear_down(run, teardown.EXIT_TEARDOWN_BUDGET_S)
+        if logs:   # deleted with the endpoint, so this is the only copy
+            _keep_logs(Path(run.folder) / "endpoint-logs.txt", logs)
         row, _counts = facility_teardown.nothing_left(run, probe)
         say(f"after the teardown: [{row.mark}] {row.detail}")
     except Exception as exc:  # noqa: BLE001 - whatever it was, the ledger is still to be written
         say(f"the teardown FAILED from here too ({type(exc).__name__}: {exc}). What the run may have left:")
         for line in facility_teardown.by_hand(run):
             say(f"  {line}")
+
+
+def _keep_logs(file: Path, logs: str) -> None:
+    try:
+        file.write_text(logs, encoding="utf-8")
+        say(f"the endpoint's logs: {file}")
+    except OSError as exc:
+        say(f"the endpoint's logs could not be kept ({exc})")
 
 
 def _write_run(plan: Plan, run: FacilityRun) -> None:

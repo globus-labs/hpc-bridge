@@ -642,26 +642,36 @@ def test_an_interrupt_ends_the_wait_for_the_record_and_the_whole_cap_stays(desk,
 
 # ---- a run that was killed ---------------------------------------------------------------------------------------------
 
-def test_what_a_killed_run_left_is_torn_down_from_here(desk):
+@pytest.mark.parametrize("logs_can_be_kept", [True, False])
+def test_what_a_killed_run_left_is_torn_down_from_here(desk, logs_can_be_kept):
     (desk.tmp / "ssh.answer").write_text(_qstat("00:06:00"))
     (desk.tmp / "ssh.queue").write_text("4242.made-up me debug hpcb-job-0123456789a0 1 1 1 -- 00:05 R 00:01\n")
     ssh = desk.tmp / "bin" / "ssh"
     ssh.write_text(ssh.read_text().replace("cat ", """case "$*" in
 *"qdel 4242"*) : > "$STUB_DIR/ssh.queue"; exit 0;;
 *"qstat -u"*) cat "$STUB_DIR/ssh.queue"; exit 0;;
+*"tail -n"*) echo "what the endpoint wrote"; exit 0;;
 esac
 cat """, 1))
     desk.child_does = (_APPROVED + _job("4242.made-up") + "import subprocess\n"
+                       + ("" if logs_can_be_kept else "(folder / 'endpoint-logs.txt').mkdir()\n") +
                        "left = subprocess.Popen(['sleep', '60'])\n(folder / 'left').write_text(str(left.pid))\n" + _KILLED)
     assert desk.run("--target", "facility:crux:personal", "a_scenario") == 128 + 9, desk.out
     folder = Path(desk.child["run"]["folder"])
     assert proctree._gone(int((folder / "left").read_text()))                 # the operator's CLI, which could go on
+    assert {call[-2] for call in desk.ssh if "-O" not in call} == {"my-crux-alias"}   # never the harness's own cluster
     said = [call[-1] for call in desk.ssh if "-O" not in call]
     name = desk.child["run"]["endpoint_name"]
     cancel, delete, cost = (next(n for n, command in enumerate(said) if what in command)
                             for what in ("qdel 4242.made-up", f"delete {name} --yes", "qstat -x"))
     assert cancel < delete < cost and (folder / "torn-down").exists()
     assert "without its teardown" in desk.out and "own jobs: none left in the queue" in desk.out
+    logs = folder / "endpoint-logs.txt"   # `delete` removes them there, so this is the only copy
+    if logs_can_be_kept:
+        assert logs.read_text() == "what the endpoint wrote\n" and f"the endpoint's logs: {logs}" in desk.out
+    else:
+        assert "the endpoint's logs could not be kept (" in desk.out
+    assert "after the teardown: [" in desk.out and "FAILED from here" not in desk.out
     assert desk.entries[0]["spend"] == pytest.approx(0.1)
 
 
