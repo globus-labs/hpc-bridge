@@ -971,7 +971,8 @@ The suite cleans up after a cell that did not end when it was stopped: the jobs 
 delete cannot keep them running, and are looked for once more after it. hpc-bridge's own jobs do not name their cell. They are
 found by the pool user, which stays claimed until the clean-up is over, and by their submit time, which is after the cell's
 start by the login node's clock. It says which it cancelled and which it left: an older one, or one whose submit time cannot be
-read. It does not end the cell itself, which could still submit a job afterwards.
+read. A queue that cannot be read is said to be NOT KNOWN, not empty. It does not end the cell itself, which could still submit
+a job afterwards.
 
 A run that dies before teardown (SIGKILL, Docker gone) can leave its endpoint/blocks behind. Sweep
 that user **by hand, only when no run is using it**: `./agentic/sweep_pool_user.sh hpcbridge-test-03`
@@ -1119,9 +1120,13 @@ python -m agentic.harness.world.spend_guard --limits limits.json --log guard.jso
 - **Ask first.** A yes (`confirm_spend`) passes only for exactly the block or job that hpc-bridge has just stated the terms
   of, in the answer to `connect_facility` or to the same call without `confirm_spend`. Terms in a command's answer do not
   count. So a script calls once without `confirm_spend`, then again with it. A wait for an approved block is a call without it.
+- **The terms must cover what the yes names.** hpc-bridge answers a size it does not take with the terms that stood before.
+  A yes that repeats that size is refused; one that leaves it out approves the terms as stated.
+- **One at a time.** While a call that sets up, approves or stops a block has no answer, no other call that can spend passes.
 - **Yeses add up.** Each is booked at the most it can cost, 3 minutes past the walltime included. A job's yes is booked at its
-  budget's cap, and a raised budget again in full at the new cap. The bookings are in the log, so a restarted server goes on
-  with the same total.
+  budget's cap, and a raised budget again in full at the new cap. A booking goes back only when hpc-bridge answers that
+  nothing was started and no block starts or runs. The bookings are in the log, so a restarted server goes on with the same
+  total.
 - **A job inside an open budget is not asked about.** It takes the route's default GPU count where it names none, also in a
   run without GPUs. The budget's cap is what holds it.
 - **Closed altogether:** campaigns, swarms, sign-ins, `report_issue`, a facility set up from `details`, job arrays, other
