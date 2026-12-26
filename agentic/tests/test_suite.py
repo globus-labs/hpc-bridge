@@ -578,10 +578,10 @@ def test_a_second_interrupt_goes_straight_to_the_clean_up_of_the_cells_own_endpo
                 os.kill(pid, signal.SIGKILL)
     assert p.returncode == 130 and out.count("🧹 cleanup") == 2 and "Traceback" not in out, out
     asked = _logged(tmp_path, "ssh")
-    assert len(asked) == 4   # per cell: its endpoint's id, then the clean-up
-    for user in ("hpcbridge-test-00@", "hpcbridge-test-01@"):
-        assert sum(user in line for line in asked) == 2
-    assert all("hpc-bridge-fake-" in line and "scancel -u" not in line for line in asked)   # its own endpoint, never the user's
+    for user in ("hpcbridge-test-00@", "hpcbridge-test-01@"):   # its endpoint's id, its jobs, the delete, its jobs again
+        look_up, _, delete, _ = [line for line in asked if user in line]
+        assert "hpc-bridge-fake-" in look_up and "hpc-bridge-fake-" in delete   # its own endpoint
+    assert len(asked) == 8 and not any("scancel -u" in line for line in asked)   # never all of the user's jobs
 
 
 def test_what_is_said_when_nobody_reads_it_goes_nowhere_and_leaves_no_file_open():
@@ -601,14 +601,14 @@ def test_the_clean_up_goes_on_to_the_next_cell_when_one_fails(monkeypatch, capsy
         ran.append(argv)
         if len(ran) == 1:
             raise subprocess.TimeoutExpired(argv, 60)
-        return subprocess.CompletedProcess(argv, 0, "11111111-2222-3333-4444-555555555555\n", "")
+        return subprocess.CompletedProcess(argv, 0, f"{BEGAN + 60}\n11111111-2222-3333-4444-555555555555\n", "")
 
     monkeypatch.setattr(suite.subprocess, "run", run)
     monkeypatch.setattr(suite, "stop_admin_tap", lambda runid: "no tap")
     suite.emergency_cleanup({f"{BEGAN}-1-1": "hpcbridge-test-00", f"{BEGAN}-1-2": "hpcbridge-test-01"}, _fake(monkeypatch))
     assert "cleanup failed: TimeoutExpired" in capsys.readouterr().out
-    assert len(ran) == 3 and "uep.11111111-2222-3333-4444-555555555555" in ran[-1][-1]
-    assert f"hpc-bridge-fake-{BEGAN}-1-2" in ran[-1][-1]
+    assert all("hpcbridge-test-01@" in " ".join(argv) for argv in ran[1:]) and len(ran) > 2
+    assert f"hpc-bridge-fake-{BEGAN}-1-2" in ran[1][-1] and "uep.11111111-2222-3333-4444-555555555555" in ran[-1][-1]
 
 
 def test_the_clean_up_signs_in_with_the_key_the_cells_used(monkeypatch, tmp_path):
@@ -632,30 +632,44 @@ BEGAN = 1798279200   # 2026-12-26 10:00:00 UTC: when the abandoned cell of these
 
 # A login node's `squeue` and `qstat -f`, which print a time as the real ones do: in the zone and, on Slurm, the format the
 # environment asks for (`old`: a Slurm that knows no format). `squeue` lists the user it is asked for, `qstat -f` everybody.
-_SQUEUE = """#!{python}
+# A job that was cancelled is still there, ending.
+_JOBS = """#!{python}
 import json, os, sys, time
+def jobs():
+    log = {log!r}
+    cancelled = open(log).read().replace(".pbsserver", "").split() if {obeys} and os.path.exists(log) else []
+    for jid, state, name, user, at in json.load(open({jobs!r})):
+        yield jid, {ending!r} if jid.split("_")[0] in cancelled else state, name, user, at
+"""
+_SQUEUE = _JOBS + """
 asked = dict(zip(sys.argv, sys.argv[1:]))
 fmt = "%Y-%m-%dT%H:%M:%S" if {old} else os.environ.get("SLURM_TIME_FORMAT", "%Y-%m-%dT%H:%M:%S")
-for jid, state, name, user, at in json.load(open({jobs!r})):
+for jid, state, name, user, at in jobs():
     if user == asked["-u"] and "-o" in asked:
-        when = time.strftime(fmt, time.localtime(at))
-        print(asked["-o"].replace("%i", jid).replace("%t", state).replace("%j", name).replace("%V", when))
+        when = time.strftime(fmt, time.localtime(at)) if at else "N/A"
+        print(asked["-o"].replace("%i", jid).replace("%F", jid.split("_")[0]).replace("%t", state).replace("%j", name)
+              .replace("%V", when))
 """
-_QSTAT = """#!{python}
-import json, time
-for jid, state, name, user, at in json.load(open({jobs!r})):
+_QSTAT = _JOBS + """
+for jid, state, name, user, at in jobs():
     print(f"Job Id: {{jid}}.pbsserver\\n    Job_Name = {{name}}\\n    Job_Owner = {{user}}@login\\n    job_state = {{state}}\\n"
-          f"    queue = workq\\n    ctime = {{time.ctime(at)}}\\n    mtime = {{time.ctime(at + 5)}}")
+          f"    queue = workq" + (f"\\n    ctime = {{time.ctime(at)}}\\n    mtime = {{time.ctime(at + 5)}}" if at else ""))
 """
 
 
-def _login_node(monkeypatch, tmp_path, *jobs, old: bool = False, **stubs):
+def _login_node(monkeypatch, tmp_path, *jobs, old: bool = False, ahead_s: int = 0, **stubs):
     """The suite's ssh runs its command in a shell of this machine's, as the user it signs in as, on a login node in Tokyo
-    with `jobs` in the queue: (id, state, name, user, when it was submitted) each. Returns the log of the cancels."""
+    with `jobs` in the queue: (id, state, name, user, when it was submitted) each. It is 21 hours after `BEGAN` here, and
+    there too, but for the `ahead_s` seconds its clock is ahead. Returns the log of the cancels."""
     env, log = _stub_cluster(tmp_path, **stubs)
     (tmp_path / "jobs.json").write_text(json.dumps(jobs))
-    for name, body in (("squeue", _SQUEUE), ("qstat", _QSTAT)):
-        (tmp_path / "bin" / name).write_text(body.format(python=sys.executable, jobs=str(tmp_path / "jobs.json"), old=old))
+    for name, body, ending in (("squeue", _SQUEUE, "CG"), ("qstat", _QSTAT, "E")):
+        (tmp_path / "bin" / name).write_text(body.format(
+            python=sys.executable, jobs=str(tmp_path / "jobs.json"), old=old, log=str(log), ending=ending,
+            obeys=not stubs.get("cancel_rc")))
+    monkeypatch.setattr(suite.time, "time", lambda: BEGAN + 21 * 3600 + 0.5)
+    (tmp_path / "bin" / "date").write_text(f'#!/bin/sh\n[ "$*" = +%s ] && echo {BEGAN + 21 * 3600 + ahead_s}\n')
+    (tmp_path / "bin" / "date").chmod(0o755)
     (tmp_path / "bin" / "whoami").write_text('#!/bin/sh\necho "$SIGNED_IN_AS"\n')
     (tmp_path / "home").mkdir()
     shell = subprocess.run
@@ -694,7 +708,101 @@ def test_the_clean_up_cancels_the_jobs_hpc_bridge_submitted_in_the_abandoned_cel
     suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
     ids = "41 42 43" if scheduler == "slurm" else "41.pbsserver 42.pbsserver 43.pbsserver"
     assert log.read_text() == ids + "\n"
-    assert f"   hpc-bridge's own jobs — cancelled: {ids}\n" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert f"   hpc-bridge's own jobs — cancelled: {ids}\n" in said
+    left = "45" if scheduler == "slurm" else "45.pbsserver"   # a person decides about it
+    assert f"   hpc-bridge's own jobs — left: {left} (submitted 20261226095900 UTC)\n" in said
+    assert said.count("own jobs — ") == 2 and "NOT KNOWN" not in said   # nothing more was found once the endpoint was deleted
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+@pytest.mark.parametrize("ahead_s", [-3600, 3600], ids=["behind", "ahead"])
+def test_the_cells_start_is_read_off_the_login_nodes_clock(monkeypatch, tmp_path, capsys, scheduler, ahead_s):
+    # by this machine's, one an hour behind would leave the cell's jobs to run, and one an hour ahead take an earlier cell's
+    me, started = "hpcbridge-test-00", BEGAN + ahead_s
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, started + 60), ("45", "R", _own(2), me, started - 60),
+                      ahead_s=ahead_s)
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
+    assert log.read_text().replace(".pbsserver", "") == "41\n"
+    assert "own jobs — left: 45" in capsys.readouterr().out.replace(".pbsserver", "")
+
+
+def test_a_login_node_that_does_not_tell_its_time_loses_no_job_and_it_is_said(monkeypatch, tmp_path, capsys):
+    me = "hpcbridge-test-00"
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, BEGAN + 60))
+    (tmp_path / "bin" / "date").write_text("#!/bin/sh\nexit 1\n")
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch))
+    assert not log.exists() and "own jobs — NOT KNOWN to be cancelled: the login node did not tell its time" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_an_own_job_whose_time_cannot_be_read_is_left_and_named(monkeypatch, tmp_path, capsys, scheduler):
+    me = "hpcbridge-test-00"
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, None))
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
+    assert not log.exists()
+    assert "own jobs — left: 41 (submitted at a time that could not be read)\n" in capsys.readouterr().out.replace(".pbsserver", "")
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_a_queue_that_cannot_be_read_is_not_an_empty_one(monkeypatch, tmp_path, capsys, scheduler):
+    me = "hpcbridge-test-00"
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, BEGAN + 60))
+    (tmp_path / "bin" / ("squeue" if scheduler == "slurm" else "qstat")).write_text("#!/bin/sh\nexit 3\n")
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch, scheduler=scheduler))
+    said = capsys.readouterr().out
+    assert not log.exists() and "own jobs — NOT KNOWN: the queue could not be read (rc=3)\n" in said
+    assert "own jobs — cancelled: none" not in said
+
+
+def test_a_job_array_is_cancelled_whole_by_its_own_id(monkeypatch, tmp_path):
+    # `%i` prints the tasks that wait as `50_[2-9,...`, cut short where the list is long
+    me = "hpcbridge-test-00"
+    log = _login_node(monkeypatch, tmp_path, ("50_1", "R", _own(1), me, BEGAN + 60), ("50_[2-9,...", "PD", _own(1), me, BEGAN + 60),
+                      ("51", "R", _own(2), me, BEGAN + 60))
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch))
+    assert log.read_text() == "50 51\n"
+
+
+def test_the_jobs_go_before_the_endpoint_is_deleted_and_one_submitted_meanwhile_after_it(monkeypatch, tmp_path, capsys):
+    me = "hpcbridge-test-00"
+    jobs = [("41", "R", _own(1), me, BEGAN + 60)]
+    log = _login_node(monkeypatch, tmp_path, *jobs)
+    on_login_node, cancelled_by_then = suite.subprocess.run, []
+
+    def run(argv, **kw):
+        if "HPCB_DELETE" not in argv[-1]:
+            return on_login_node(argv, **kw)
+        cancelled_by_then.append(log.read_text() if log.exists() else "")   # the bill has stopped
+        (tmp_path / "jobs.json").write_text(json.dumps([*jobs, ("42", "PD", _own(2), me, BEGAN + 21 * 3600)]))
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(suite.subprocess, "run", run)
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch))
+    said = capsys.readouterr().out
+    assert cancelled_by_then == ["41\n"] and log.read_text() == "41\n42\n"
+    assert "own jobs — cancelled: 41\n" in said and "own jobs — cancelled: 42\n" in said
+    assert "its endpoint — NOT KNOWN to be stopped and deleted (no answer in 120 s)" in said
+
+
+def test_a_cancel_that_does_not_answer_is_said_and_the_endpoint_still_goes(monkeypatch, tmp_path, capsys):
+    me = "hpcbridge-test-00"
+    log = _login_node(monkeypatch, tmp_path, ("41", "R", _own(1), me, BEGAN + 60))
+    on_login_node, steps = suite.subprocess.run, []
+
+    def run(argv, **kw):
+        done = on_login_node(argv, **kw)
+        steps.append(next((step for step in ("scancel", "HPCB_DELETE") if step in argv[-1]), "look-up"))
+        if steps.count("scancel") == 1 and steps[-1] == "scancel":
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])   # it got there all the same
+        return done
+
+    monkeypatch.setattr(suite.subprocess, "run", run)
+    suite.emergency_cleanup({f"{BEGAN}-77-1": me}, _fake(monkeypatch))
+    said = capsys.readouterr().out
+    assert steps == ["look-up", "scancel", "HPCB_DELETE", "scancel"] and log.read_text() == "41\n"
+    assert "   its jobs — NOT KNOWN to be cancelled (no answer in 60 s)\n" in said
+    assert "   hpc-bridge's own jobs — cancelled: none\n" in said   # after it, there is nothing left to cancel
 
 
 @pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
@@ -713,12 +821,12 @@ def test_a_cancel_the_scheduler_refuses_is_said_and_so_is_a_clean_up_that_did_no
     cells = {f"{BEGAN}-77-1": "hpcbridge-test-00", f"{BEGAN}-77-2": "hpcbridge-test-01"}
     suite.emergency_cleanup(cells, _fake(monkeypatch))
     said = capsys.readouterr().out
-    assert log.read_text() == "41\n42\n"   # the first refusal does not stop the second cell's
+    assert log.read_text() == "41\n41\n42\n42\n"   # tried again after the delete; and the refusal does not stop the second cell's
     for job in ("41", "42"):
-        assert f"hpc-bridge's own jobs — cancel FAILED (rc=1) for {job}: not now" in said
+        assert said.count(f"hpc-bridge's own jobs — cancel FAILED (rc=1) for {job}: not now") == 1
     monkeypatch.setattr(suite.subprocess, "run", lambda argv, **_kw: subprocess.CompletedProcess(argv, 255, "", "no route"))
     suite.emergency_cleanup(cells, _fake(monkeypatch))
-    assert capsys.readouterr().out.count("hpc-bridge's own jobs — NOT KNOWN to be cancelled (rc=255)") == 2
+    assert capsys.readouterr().out.count("own jobs — NOT KNOWN to be cancelled: the login node did not tell its time (rc=255)") == 2
 
 
 @pytest.mark.slow   # one cell does not end when told to, and the suite waits for it
