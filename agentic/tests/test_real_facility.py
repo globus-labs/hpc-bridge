@@ -22,7 +22,7 @@ from agentic.cli import cell
 from agentic.harness import run as run_py
 from agentic.harness.checks.invariants import Result, Trace, skipped
 from agentic.harness.grading import Graded
-from agentic.harness.operators import alcf_inference, alcf_operator, runner, script_runner
+from agentic.harness.operators import alcf_inference, alcf_operator, cli_runner, runner, script_runner
 from agentic.harness.operators.result import RunResult
 from agentic.harness.spec import ScenarioSpec
 from agentic.harness.world import facility_teardown, postchecks, real_facility, setup, teardown
@@ -146,6 +146,9 @@ def site(tmp_path, monkeypatch) -> Site:
     programs[made.home / "hpc-bridge/gce-venv/bin/globus-compute-endpoint"] = _GCE
     programs[here / "ssh"] = _SSH.format(python=sys.executable, calls=str(made.calls_file), home=str(made.home),
                                          path=f"{there}:/usr/bin:/bin")
+    # an operator that forgot the guard would start this checkout's real server, which opens a login page: not from here
+    programs[here / "uv"] = "#!/bin/sh\nexit 1\n"
+    monkeypatch.setattr(cli_runner, "_UV", str(here / "uv"))
     for path, text in programs.items():
         path.write_text(text)
         path.chmod(0o755)

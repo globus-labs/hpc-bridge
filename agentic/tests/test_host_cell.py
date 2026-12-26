@@ -401,7 +401,13 @@ def test_a_user_whom_claude_plays_needs_its_login_and_package(desk, monkeypatch)
     os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "made-up"
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
     assert "uv run --with claude-agent-sdk==" in _refused(desk)
-    os.environ["HPCB_SIM_BACKEND"] = "another"
+
+
+@pytest.mark.parametrize("scenario", ["", 'PERSONA = "cooperative"\n'], ids=["nobody-answers", "a-user-answers"])
+def test_a_model_that_cannot_play_the_user_is_refused_with_or_without_one(desk, scenario):
+    """So that a dry run and a run say the same: the sign-in looks at the setting, not at the scenario."""
+    _on_a_keyless_endpoint(desk, HPCB_SIM_BACKEND="another")
+    desk.scenario(scenario)
     assert "HPCB_SIM_BACKEND=another is no model that plays the user" in _refused(desk)
 
 

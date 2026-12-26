@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 NOT_RUN = 2
 ENV_FILE = REPO / "agentic" / ".env"
+SIM_BACKEND = "HPCB_SIM_BACKEND"   # which model plays the simulated user
 # Of the harness's and hpc-bridge's settings in the maintainer's shell, these alone reach the run: where the Globus login
 # is, the operator's model and its time limit, and the simulated user's model. Any other (another endpoint, host, account
 # or catalog) goes.
@@ -115,9 +116,10 @@ def _not_ready(plan: Plan, env: MutableMapping[str, str]) -> list[str]:
     why = []
     if plan.folder.exists():
         why.append(f"{plan.folder} is there already: give another HPCB_RUNID")
+    asked = env.get(SIM_BACKEND, "").strip()
+    if asked not in ("", "claude", "alcf"):
+        why.append(f"{SIM_BACKEND}={asked} is no model that plays the user: set it to alcf or claude")
     user = _user_model(plan, env)
-    if user not in ("", "claude", "alcf"):
-        why.append(f"HPCB_SIM_BACKEND={user} is no model that plays the user: set it to alcf or claude")
     if "claude" in (plan.operator, user):
         # beside another operator only the subscription's login is handed on (cell.sign_in)
         if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or (plan.operator == "claude" and env.get("ANTHROPIC_API_KEY"))):
@@ -135,10 +137,10 @@ def _not_ready(plan: Plan, env: MutableMapping[str, str]) -> list[str]:
 
 def _user_model(plan: Plan, env: MutableMapping[str, str]) -> str:
     """Which model plays the scenario's user, by cell.sign_in's rule: beside `alcf` it is the ALCF model too, unless
-    HPCB_SIM_BACKEND says otherwise. "" when nobody answers."""
+    SIM_BACKEND says otherwise. "" when nobody answers."""
     if plan.spec.persona is None:
         return ""
-    return env.get("HPCB_SIM_BACKEND", "").strip() or ("alcf" if plan.operator == "alcf" else "claude")
+    return env.get(SIM_BACKEND, "").strip() or ("alcf" if plan.operator == "alcf" else "claude")
 
 
 def _show(plan: Plan, asked: Asked, refusals: list[str]) -> None:
