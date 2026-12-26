@@ -3,7 +3,22 @@
 All notable changes to hpc-bridge. The plugin version lives in `.claude-plugin/plugin.json` (Claude Code updates an
 installed plugin only when that version changes); git tags mark releases.
 
-## Unreleased
+## 0.2.0 — 2026-12-25 — compute over SSH runs as hpc-bridge's own batch jobs; several facilities in one session; one queue and one spend record
+
+### In short
+
+- **Your compute blocks on a facility you reach over SSH are ordinary batch jobs.** hpc-bridge submits them itself, so
+  you see their job id, state and reason from the submit on, and a stop is a `scancel` or `qdel`. Facility-run endpoints
+  work as before.
+- **A session holds several facilities at once.** Connecting to a second one leaves the first as it is; `facility=`
+  picks one.
+- **Batches and campaigns run on one work queue**, with the same rules for retries, lost answers and why a row ended.
+- **One spend record.** Every compute block counts against the session's budget, and `session_spend` is read from the
+  same ledger.
+- **`export_handoff` is gone.**
+
+Read "Before you upgrade" first: stop your blocks and campaigns, upgrade every computer that shares an endpoint, and
+expect to be asked once for the Academy exchange's consent.
 
 ### Before you upgrade
 
@@ -415,6 +430,8 @@ it, unchanged), and so are `stop_endpoint`'s and `teardown_endpoint`'s `handoffs
   ssh does when it cannot connect, and hpc-bridge read it as that: it answered TEARDOWN FAILED, "the login-node manager
   is STILL RUNNING", and removed nothing (live on Crux). It now reads the endpoint's state again after such a stop, and
   finishes, or says that it is still shutting down.
+- **The live runner's tiny job may ask for 5 minutes** (`live/`, `--stewards`): ALCF's queues refuse less, so it could
+  never run there. Its default stays 3.
 - **`run_batch` no longer answers `refused` once its rows are recorded.** Where another hpc-bridge process held the
   ledger for more than 10 s just after the batch was recorded, the answer said that nothing was recorded and gave no
   `batch_id`, though the rows were there to run: a caller that called again ran each row twice. The answer now always
