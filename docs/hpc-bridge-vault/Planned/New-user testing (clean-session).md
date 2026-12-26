@@ -1,7 +1,7 @@
 # New-user testing (clean-session)
 
 > [!abstract] In one line
-> `agentic/clean-session.sh` launches a **pristine** Claude Code session — no `~/.claude` priors and an isolated hpc-bridge state sandbox, loading ONLY the hpc-bridge plugin — so interactive testing reflects what a **brand-new user** gets, not the maintainer's accumulated memory/cache.
+> `scripts/clean-session.sh` launches a **pristine** Claude Code session — no `~/.claude` priors and an isolated hpc-bridge state sandbox, loading ONLY the hpc-bridge plugin — so interactive testing reflects what a **brand-new user** gets, not the maintainer's accumulated memory/cache.
 
 ## Why
 
@@ -25,7 +25,7 @@ The wrapper opens **no SSH connection itself** — the agent connects only when 
 
 `clean-session.sh` isolates Claude's priors and hpc-bridge's cache but keeps your `~/.globus_compute` login. The stranger's walk ([[V1 release]] Tier 2) needed the other half: **no Globus tokens at all.** `scripts/fresh_user_session.sh` launches Claude Code with the plugin loaded (`--plugin-dir`) *from outside the repo* (so the project `.mcp.json` / `.claude/settings.local.json` don't apply — the plugin is the only hpc-bridge, exactly as installed), with the Compute SDK pointed at a scratch `GLOBUS_COMPUTE_USER_DIR` and hpc-bridge at a scratch `HPC_BRIDGE_STATE_DIR` under `$FRESH` (default `~/hpcb-fresh`), and every `HPC_BRIDGE_*` override from your shell **stripped** — including `HPC_BRIDGE_SEARCH_INDEX`, so the built-in registry is what gets exercised (`REGISTRY=<uuid>` opts back in). First run ⇒ `needs_login` (the browser flow, [[login]]); a second run with the same dirs ⇒ no login (refresh tokens); `--reset` wipes the dirs for a brand-new user again. Say "connect me to globus1" and you are walking the [[Happy path]] as a stranger.
 
-The same idea without an agent: **`agentic/mep_no_account_check.py`** logs in (in a scratch dir, `~/hpcb-noaccount`) as an identity the facility does *not* map, refuses to continue if the *effective* identity is one of `--not <username>` (the MEP mapper tries the whole linked-identity set, so a linked mapped identity would silently succeed), attaches, fires the first submit twice, and prints the raw error + hpc-bridge's verdict — PASS = a stable, terminal `down` saying NO ACCOUNT and naming the identity ([[facility-mep]]). The record of what it found is in [[Endpoint reuse and MEP integration]].
+The same idea without an agent was `agentic/mep_no_account_check.py` (removed 2026-12-25; the `mep_no_account` scenario covers it). It logged in (in a scratch dir, `~/hpcb-noaccount`) as an identity the facility does *not* map, refused to continue if the *effective* identity is one of `--not <username>` (the MEP mapper tries the whole linked-identity set, so a linked mapped identity would silently succeed), attached, fired the first submit twice, and printed the raw error + hpc-bridge's verdict — PASS = a stable, terminal `down` saying NO ACCOUNT and naming the identity ([[facility-mep]]). The record of what it found is in [[Endpoint reuse and MEP integration]].
 
 ## See also
 [[Aurora (PBS + bastion) bring-up]] · [[MFA and interactive SSH auth]] · [[Configuration]] · [[Agentic testing - Plan B (runtime sandbox)]] · [[login]] · [[Plugin packaging]] · [[Home]]

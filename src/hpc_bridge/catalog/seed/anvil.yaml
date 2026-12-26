@@ -130,7 +130,7 @@
     quick_partition: {shared: debug, wholenode: debug, wide: debug, standard: debug, gpu: gpu-debug}
   provenance: curated
   last_validated: 2026-12-25
-  verification:                    # written by agentic/registry_reprove.py — what the live run met
+  verification:                    # written by python -m live.run --only <id> --level runs
     verified_on: 2026-12-25
     endpoint_version: "4.16.0"
     python_version: "3.13.15"

@@ -221,7 +221,7 @@ def _sdk_stub(monkeypatch):
     stub.query = lambda *a, **k: None
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", stub)
     monkeypatch.syspath_prepend(str(HERE))
-    for m in ("runner", "hermes_runner", "acp_runner", "run"):
+    for m in ("runner", "run"):
         sys.modules.pop(m, None)
 
 
@@ -234,96 +234,6 @@ def test_claude_sdk_operator_launches_the_server_through_the_wrapper(monkeypatch
     srv = runner._mcp_servers(Path(REPO))["endpoint"]
     _expect_wrapped([srv["command"], *srv["args"]], "claude", log_env, ["uv", *UV_CMD])
     assert srv["env"]["HPC_BRIDGE_SSH_USER"] == "x"   # the server's env is untouched by the wrapping
-
-
-class _Stdio:
-    def __init__(self, **kw):
-        self.__dict__.update(kw)
-
-
-def _acp_client(monkeypatch):
-    acp = types.ModuleType("acp")
-    acp.PROTOCOL_VERSION = 1
-    acp.Client = type("Client", (), {})
-    acp.RequestError = type("RequestError", (Exception,), {})
-    schema = types.ModuleType("acp.schema")
-    for n in ("ClientCapabilities", "FileSystemCapabilities", "Implementation", "RequestPermissionResponse",
-              "SelectedPermissionOutcome"):
-        setattr(schema, n, type(n, (), {}))
-    schema.McpServerStdio = _Stdio
-    schema.EnvVariable = _Stdio
-    acp.schema = schema
-    monkeypatch.setitem(sys.modules, "acp", acp)
-    monkeypatch.setitem(sys.modules, "acp.schema", schema)
-    sys.modules.pop("acp_client", None)
-    import acp_client
-    return acp_client
-
-
-def test_acp_registration_launches_the_server_through_the_wrapper(monkeypatch, log_env):
-    acp_client = _acp_client(monkeypatch)
-    srv = acp_client.hpc_bridge_mcp(REPO, {"HOME": "/home/agent", "UNRELATED": "x"}, operator="claude-acp")
-    _expect_wrapped([srv.command, *srv.args], "claude-acp", log_env, ["/usr/local/bin/uv", *UV_CMD])
-    assert [e.name for e in srv.env] == ["HOME"]
-
-
-def test_the_manual_acp_probe_still_registers_the_server(monkeypatch, log_env, capsys):
-    acp_client = _acp_client(monkeypatch)
-    seen = []
-
-    async def run_once(command, args, task, *, cwd, env, mcp_servers):
-        seen.extend(mcp_servers)
-        return types.SimpleNamespace(stop_reason="end_turn"), acp_client.AcpCapture()
-
-    monkeypatch.setattr(acp_client, "run_once", run_once)
-    assert asyncio.run(acp_client._probe()) == 0
-    (srv,) = seen
-    _expect_wrapped([srv.command, *srv.args], "hermes", log_env, ["/usr/local/bin/uv", *UV_CMD])
-
-
-def _capture_acp_registration(monkeypatch):
-    """A stand-in `acp_client` for the ACP operators: records how each registers hpc-bridge, then fails the session
-    (the operator grades that as an aborted run)."""
-    seen: list[str] = []
-    fake = types.ModuleType("acp_client")
-
-    def hpc_bridge_mcp(repo, env, *, operator):
-        seen.append(operator)
-        return object()
-
-    async def run_session(*a, **k):
-        raise RuntimeError("no agent here")
-
-    fake.hpc_bridge_mcp = hpc_bridge_mcp
-    fake.run_session = run_session
-    monkeypatch.setitem(sys.modules, "acp_client", fake)
-    return seen
-
-
-def test_claude_acp_and_hermes_acp_name_themselves_in_the_log(monkeypatch, tmp_path, log_env):
-    _sdk_stub(monkeypatch)
-    seen = _capture_acp_registration(monkeypatch)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    import acp_runner
-
-    asyncio.run(acp_runner.run_scenario("p", repo_root=Path(REPO)))
-    monkeypatch.setenv("ALCF_INFERENCE_TOKEN", "t" * 20)
-    monkeypatch.setenv("HPCB_ALCF_BASE_URL", "https://inference.example/v1")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    monkeypatch.setenv("HPCB_HERMES_ACP", "1")
-    import hermes_runner
-
-    asyncio.run(hermes_runner.run_scenario("p", repo_root=Path(REPO)))
-    assert seen == ["claude-acp", "hermes"]
-
-
-def test_hermes_config_launches_the_server_through_the_wrapper(monkeypatch, log_env):
-    import hermes_setup
-
-    monkeypatch.setenv("HPCB_ALCF_BASE_URL", "https://inference.example/v1")
-    srv = hermes_setup.build_config()["mcp_servers"]["hpc-bridge"]
-    _expect_wrapped([srv["command"], *srv["args"]], "hermes", log_env, ["/usr/local/bin/uv", *UV_CMD])
-    assert srv["command"].startswith("/")   # absolute: hermes' env filter must not hide the interpreter on PATH
 
 
 def test_codex_pi_hermes21_configs_launch_the_server_through_the_wrapper(monkeypatch, tmp_path, log_env):
@@ -481,7 +391,7 @@ def test_a_client_still_running_when_the_run_ends_counts_from_the_run_end(tmp_pa
 
 
 def test_a_session_per_turn_is_not_an_early_exit(tmp_path):
-    """hermes' interactive loop and a PHASES chain start one client + server per turn: each pair ends together (the
+    """A PHASES chain starts one client + server per phase: each pair ends together (the
     client a moment after it closed its server), however long the run goes on after them."""
     world = _World()
     w = _watch(tmp_path, world, (500, 400))
@@ -493,7 +403,7 @@ def test_a_session_per_turn_is_not_an_early_exit(tmp_path):
     del world.alive[400]
     log = tmp_path / "log"
     with log.open("a") as fh:
-        fh.write(serve_with_stderr.header(502, 402, "hermes"))
+        fh.write(serve_with_stderr.header(502, 402, "hermes21"))
     world.alive.update({502: 402, 402: 1})
     w.poll()
     world.t += 30

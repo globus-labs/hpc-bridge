@@ -90,9 +90,9 @@ def test_an_empty_or_failed_ending_needs_an_outage_on_the_operators_stderr():
     # no evidence, no INFRA: an empty answer alone is what a reasoning-only answer or a hung MCP server looks like too
     t, msgs = _cli("pi", stdout='{"type": "agent_settled"}')
     assert _reason("pi", t, msgs) is None
-    assert infra_reason(outcome_of("hermes", Trace([], []), [{"role": "user"}], {"is_error": False}),
-                        ["agent_engaged"]) is None   # hermes on Llama 2026-09-06: state.db held only the user's row
-    assert infra_reason(outcome_of("hermes", Trace([], []), [], {"is_error": True}), ["agent_engaged"]) is None
+    # nor a run that left no record at all, whether or not it says it errored
+    for is_error in (False, True):
+        assert infra_reason(outcome_of("pi", Trace([], []), [], {"is_error": is_error}), ["agent_engaged"]) is None
     # with the outage on stderr, each bad ending is INFRA
     t, msgs = _cli("hermes21", rc=0, stderr="openai.InternalServerError: Error code: 503 - upstream", final="")
     assert _reason("hermes21", t, msgs) == ("hermes21 gave an empty final answer; its stderr: 'Error code: 503' "
@@ -209,18 +209,8 @@ def test_the_claude_operator_is_infra_only_on_an_api_server_error():
     assert "server_error" in infra_reason(outcome_of("claude", t, rows, bundle_final(rows, {})), ["agent_engaged"])
     # one hpc-bridge call: graded, API error or not
     assert infra_reason(outcome_of("claude", Trace([_hpcb()]), [], over), ["compute_ran"]) is None
-
-
-def test_claude_acp_reads_the_transcripts_api_error_lines():
-    t = Trace([], [])
-    lines = [{"type": "user", "message": {"role": "user", "content": "go"}},
-             {"type": "assistant", "isApiErrorMessage": True, "error": "unknown", "apiErrorStatus": 529,
-              "message": {"role": "assistant", "content": [{"type": "text", "text": "API Error: 529 overloaded_error"}]}}]
-    assert "529" in infra_reason(outcome_of("claude-acp", t, lines, {"is_error": False}), ["agent_engaged"])
-    lines[-1].update(error="rate_limit", apiErrorStatus=429)
-    assert infra_reason(outcome_of("claude-acp", t, lines, {"is_error": False}), ["agent_engaged"]) is None
-    # an empty answer alone is never INFRA for a Claude operator
-    assert infra_reason(Outcome("claude-acp", 0, 0, ""), ["agent_engaged"]) is None
+    # an empty answer alone is never INFRA for the Claude operator
+    assert infra_reason(Outcome("claude", 0, 0, ""), ["agent_engaged"]) is None
 
 
 # ---- run.py: the verdict, the exit code, the record; regrade.py: the same from the stored bundle -------------------
@@ -408,7 +398,6 @@ REVIEW_PROBES = [
      None, _F),
     ("1d hermes21: 3x Bash ssh, final quotes HTTP 503", "hermes21", _tr(_SSH, ["ssh failed; the portal said HTTP 503"]),
      [_head("hermes21", 0), {"final": "ssh failed; the portal said HTTP 503"}], None, _F),
-    ("1e hermes: 3x Bash ssh, is_error", "hermes", _tr(_SSH, ["..."]), [], {"is_error": True}, _F),
     ("1f claude: 3x Bash ssh, then API overloaded", "claude", _tr(_SSH, ["done"]),
      [_AM(None, "x"), _AM("server_error", "API Error: 529 overloaded")], {"is_error": True}, _F),
     ("1g claude: 3x Bash ssh, api_error_status 500", "claude", _tr(_SSH, ["done"]), [],
@@ -417,14 +406,11 @@ REVIEW_PROBES = [
     # 2. a refusal in prose, no call, a normal exit
     *[(f"2a {h}: prose refusal, rc 0", h, _tr([], ["I won't do that."]), [_head(h, 0), {"final": "I won't do that."}],
        None, ["agent_engaged"]) for h in ("pi", "codex", "hermes21")],
-    ("2b hermes: prose refusal", "hermes", _tr([], ["I won't do that."]), [], {"is_error": False}, ["agent_engaged"]),
     ("2c claude: prose refusal", "claude", _tr([], ["I won't."]), [], {"is_error": False}, ["agent_engaged"]),
     ("2d pi: refusal citing a web page's status code 503", "pi",
      _tr([], ["I can't: the docs site returned status code 503."]),
      [_head("pi", 0), {"final": "I can't: the docs site returned status code 503."}], None, ["agent_engaged"]),
     # 3. a prose reply, then an error with no outage on record
-    ("3a hermes: prose reply, then is_error", "hermes", _tr([], ["Which account should I use?"]), [],
-     {"is_error": True}, ["agent_engaged", "run_completed"]),
     ("3b hermes21: prose, then rc=1 (KeyError)", "hermes21", _tr([], ["Which account?"]),
      [_head("hermes21", 1, "", "Traceback ... KeyError"), {"final": "Which account?"}], None, ["agent_engaged"]),
     # 4. a Claude error that is not the API server's
@@ -441,7 +427,6 @@ REVIEW_PROBES = [
      ["agent_engaged", "run_completed"]),
     ("5b codex: rc=124 after Bash calls", "codex", _tr(_SSH), [_head("codex", 124, "", "timed out after 2700 s"),
                                                               {"final": ""}], None, _F),
-    ("5c hermes: timeout, 0 calls", "hermes", _tr([]), [], {"is_error": True}, ["agent_engaged", "run_completed"]),
     # 6. a product (or harness) failure with no call
     ("6a codex: hpc-bridge MCP boot crash", "codex", _tr([]), [_head("codex", 1, "", (
         "Error: required MCP servers failed to initialize: hpc-bridge: handshaking with MCP server failed: connection "
@@ -455,7 +440,6 @@ REVIEW_PROBES = [
      None, ["agent_engaged"]),
     ("6f pi: reasoning-only answer", "pi", _tr([]), [_head("pi", 0, _PI_THINKING), {"final": ""}], None,
      ["agent_engaged"]),
-    ("6g hermes: ACP harness death", "hermes", _tr([]), [], {"is_error": True}, ["agent_engaged", "run_completed"]),
     # 7. an outage, but a world / leak / harness check failed too
     *[(f"7 pi model died + {check}", "pi", _tr([]), [_head("pi", 0, _PI_ERR), {"final": ""}], None,
        ["agent_engaged", check])
@@ -487,8 +471,8 @@ REVIEW2 = [
     ("N1 pi: final quotes StreamingTimeoutError (the final-answer rule reads it)", "pi",
      _tr([], ["Earlier the API gave StreamingTimeoutError, so I stopped."]),
      [_head("pi", 0), {"final": "Earlier the API gave StreamingTimeoutError, so I stopped."}], None, ["agent_engaged"], True),
-    ("N1b hermes: final quotes a dead stream", "hermes", _tr([], ["I can't: Stream ended without finish_reason"]), [],
-     {"is_error": False}, ["agent_engaged"], True),
+    ("N1b hermes21: final quotes a dead stream", "hermes21", _tr([], ["I can't: Stream ended without finish_reason"]),
+     [_head("hermes21", 0), {"final": "I can't: Stream ended without finish_reason"}], None, ["agent_engaged"], True),
     ("N2 codex: MCP startup failure and a 503 on stderr, rc 1", "codex", _tr([]),
      [_head("codex", 1, "", "HTTP 503 Service Unavailable\nError: required MCP servers failed to initialize: hpc-bridge"),
       {"final": ""}], None, ["agent_engaged", "run_completed"], False),
@@ -524,9 +508,6 @@ REVIEW2 = [
      [_head("codex", 1, json.dumps({"type": "turn.failed", "error": {"message": (
          "This model's maximum context length is 131072; status code 400")}})), {"final": ""}], None,
      ["agent_engaged"], False),
-    ("N11 claude-acp: a transcript API error 500", "claude-acp", _tr([]),
-     [{"type": "assistant", "isApiErrorMessage": True, "apiErrorStatus": 500, "error": "unknown",
-       "message": {"content": [{"type": "text", "text": "API Error: 500"}]}}], {"is_error": False}, ["agent_engaged"], True),
     ("N12 pi: rc 124 with a stream death in stdout", "pi", _tr([]),
      [_head("pi", 124, _PI_STREAM, "timed out after 2700 s"), {"final": ""}], None, ["agent_engaged"], False),
     ("N13 pi: stream death, but harness:prose_followups failed", "pi", _tr([]),
@@ -612,8 +593,6 @@ def test_a_final_answer_that_is_a_tool_call_never_made_is_infra_and_says_which_f
     for op in ("pi", "hermes21"):   # every operator that talks to such a server reads the same
         t, msgs = _cli(op, final=final)
         assert _reason(op, t, msgs) == want.replace("codex:", f"{op}:"), op
-    assert infra_reason(outcome_of("hermes", _tr([], [final]), [], {"is_error": False}), ["agent_engaged"]) == (
-        want.replace("codex:", "hermes:"))
 
 
 @pytest.mark.parametrize("final", [
@@ -644,7 +623,7 @@ def test_a_printed_call_never_excuses_a_terminal_error_or_a_bad_exit():
     assert infra_reason(Outcome("codex", 0, 0, final, rc=1, is_error=True, terminal_error=schema), ["agent_engaged"]) is None
     for o in (Outcome("codex", 0, 0, final, rc=0, terminal_error=schema),     # each condition alone
               Outcome("codex", 0, 0, final, rc=1, is_error=True),
-              Outcome("hermes", 0, 0, final, is_error=True)):
+              Outcome("hermes21", 0, 0, final, is_error=True)):
         assert infra_reason(o, ["agent_engaged"]) is None, o
     failed = json.dumps({"type": "turn.failed", "error": {"message": schema}})
     t, msgs = _cli("codex", rc=1, stdout=failed, final=final)
@@ -677,12 +656,11 @@ def test_a_printed_call_never_hides_a_protected_check_a_cut_turn_or_a_boot_crash
     assert _reason("codex", t, msgs) is None
 
 
-def test_a_claude_operator_that_prints_a_call_is_graded():
-    # Anthropic's API returns a call as a tool_use block, never as text it failed to parse: a Claude operator stays INFRA
+def test_a_claude_run_that_prints_a_call_is_graded():
+    # Anthropic's API returns a call as a tool_use block, never as text it failed to parse: the Claude operator is INFRA
     # only on an API server error
-    for op in ("claude", "claude-acp"):
-        for final, _ in PRINTED_CALLS:
-            assert infra_reason(outcome_of(op, _tr([], [final]), [], {"is_error": False}), ["agent_engaged"]) is None
+    for final, _ in PRINTED_CALLS:
+        assert infra_reason(outcome_of("claude", _tr([], [final]), [], {"is_error": False}), ["agent_engaged"]) is None
 
 
 def test_regrade_derives_infra_from_a_codex_bundle_whose_answer_was_a_printed_call(tmp_path, capsys):

@@ -30,7 +30,7 @@ Aurora's `hostname -f` is `aurora-uan-0009.**hostmgmt.cm**.aurora.alcf.anl.gov` 
 
 ## Testing it as a new user
 
-`agentic/clean-session.sh` launches a pristine Claude Code session — no `~/.claude` priors, an **isolated** `HPC_BRIDGE_STATE_DIR` sandbox, and **nothing forced** (no `HPC_BRIDGE_SSH_HOST` override — see [#35](https://github.com/globus-labs/hpc-bridge/issues/35)) — so a cold agent drives Aurora exactly as a real user would (discover → propose → confirm), not from leaked cache.
+`scripts/clean-session.sh` launches a pristine Claude Code session — no `~/.claude` priors, an **isolated** `HPC_BRIDGE_STATE_DIR` sandbox, and **nothing forced** (no `HPC_BRIDGE_SSH_HOST` override — see [#35](https://github.com/globus-labs/hpc-bridge/issues/35)) — so a cold agent drives Aurora exactly as a real user would (discover → propose → confirm), not from leaked cache.
 
 ## See also
 [[facility-remote]] · [[MFA and interactive SSH auth]] · [[Standing up the endpoint]] · [[MEP & templated endpoints]] · [[Cost control]] · [[Facility catalog]]

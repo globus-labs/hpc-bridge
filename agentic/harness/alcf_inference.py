@@ -1,6 +1,6 @@
 """ALCF inference service as a model backend for the agentic tier — Globus-authed, OpenAI-compatible.
 
-Lets an open-source operator harness (hermes-agent, Pi, …) drive hpc-bridge using ALCF-hosted models
+Lets an open-source operator harness (Codex, Pi, Hermes) drive hpc-bridge using ALCF-hosted models
 (Llama-3.3-70B, QwQ-32B, …) instead of a Claude subscription — which Anthropic's April-2026 policy forbids in
 third-party tools. Auth rides Globus (the vendored `inference_auth_token.py`): a ONE-TIME interactive
 `authenticate` caches a refresh token under ~/.globus/app/ (never in this repo); the 24-hour access token is minted

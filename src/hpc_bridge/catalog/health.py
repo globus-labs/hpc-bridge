@@ -1,8 +1,8 @@
 # src/hpc_bridge/catalog/health.py
 """Registry health: is the live index what the seeds say, and is each facility still what its entry was proven
 against? Zero-cost checks — reads only, no compute block, no SSH login — meant to run on a schedule (hourly during
-an event) so drift is caught before a user meets it. The live re-prove (`agentic/registry_reprove.py`) is the paid
-tier that catches what no published field shows (a facility's parsl, a partition's QOS).
+an event) so drift is caught before a user meets it. The live re-prove (`python -m live.run --only <id> --level runs`)
+is the paid tier that catches what no published field shows (a facility's parsl, a partition's QOS).
 
     hpc-bridge-registry-health [--seeds DIR] [--index ID] [--json] [--state FILE] [--notify] [--skip CHECK,...]
 

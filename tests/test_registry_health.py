@@ -1,5 +1,6 @@
 """The registry health check: index ↔ seeds, facility drift, SSH reachability, releases, fresh-install resolution.
 Hermetic — every network seam is injected."""
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,12 @@ import yaml
 from hpc_bridge.catalog import health
 from hpc_bridge.catalog.bundled import BundledCatalog
 from hpc_bridge.catalog.entry import CatalogEntry, facility_fingerprint
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:   # `live` is a top-level folder of the checkout, beside src/
+    sys.path.insert(0, str(REPO))
+
+from live.verification import record_verification  # noqa: E402
 
 SEEDS = Path(health.__file__).parent / "seed"
 
@@ -187,27 +194,16 @@ def test_exit_codes_follow_the_worst_finding(monkeypatch, level, code):
     assert health.main(["--skip", "index,facility"]) == code
 
 
-def _reprove_module():
-    import importlib.util
-
-    path = Path(health.__file__).resolve().parents[3] / "agentic" / "registry_reprove.py"
-    spec = importlib.util.spec_from_file_location("registry_reprove", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.mark.parametrize("seed,eid", [("ncsa-delta.yaml", "delta"), ("anvil.yaml", "anvil"),
                                       ("globus-cluster.yaml", "globus-labs")])
 def test_recording_a_verification_edits_only_that_entry_and_keeps_comments(seed, eid, tmp_path):
     import datetime
 
-    rp = _reprove_module()
     text = (SEEDS / seed).read_text()
     block = {**facility_fingerprint(dict(_MD, endpoint_version="4.18.0")), "worker": "py3.13.12 dill0.3.9 parsl2026.8.10 on a000"}
     on = datetime.date(2026, 10, 9)
-    once = rp.record_verification(text, eid, block, on)
-    twice = rp.record_verification(once, eid, dict(block, worker="py3.13.12 dill0.3.9 parsl2026.8.10 on a001"), on)
+    once = record_verification(text, eid, block, on)
+    twice = record_verification(once, eid, dict(block, worker="py3.13.12 dill0.3.9 parsl2026.8.10 on a001"), on)
     for out in (once, twice):
         entry = next(e for e in BundledCatalog(_write(tmp_path, out, seed)).entries() if e.id == eid)
         assert entry.last_validated == on and entry.verification.verified_on == on
@@ -324,15 +320,14 @@ def test_the_notification_text_travels_as_an_argument(monkeypatch):
 def test_record_verification_replaces_a_block_with_blank_lines_and_comments(tmp_path):
     import datetime
 
-    rp = _reprove_module()
     text = (SEEDS / "anvil.yaml").read_text()
-    noisy = rp.record_verification(text, "anvil", {"endpoint_version": "4.16.0", "worker": "OLD"}, datetime.date(2026, 10, 1))
+    noisy = record_verification(text, "anvil", {"endpoint_version": "4.16.0", "worker": "OLD"}, datetime.date(2026, 10, 1))
     noisy = noisy.replace('    worker: "OLD"\n', '\n  # a stray comment\n    worker: "OLD"\n')
-    out = rp.record_verification(noisy, "anvil", {"endpoint_version": "4.16.0", "worker": "NEW"}, datetime.date(2026, 10, 9))
+    out = record_verification(noisy, "anvil", {"endpoint_version": "4.16.0", "worker": "NEW"}, datetime.date(2026, 10, 9))
     entry = next(e for e in BundledCatalog(_write(tmp_path, out, "anvil.yaml")).entries() if e.id == "anvil")
     assert entry.verification.worker == "NEW" and "OLD" not in out
     quoted = text.replace("- id: anvil", '- id: "anvil"', 1)
-    assert "verified_on: 2026-10-09" in rp.record_verification(quoted, "anvil", {"worker": "x"}, datetime.date(2026, 10, 9))
+    assert "verified_on: 2026-10-09" in record_verification(quoted, "anvil", {"worker": "x"}, datetime.date(2026, 10, 9))
 
 
 def test_ingest_requires_a_complete_verification_block_for_a_facility_endpoint():
@@ -348,54 +343,12 @@ def test_ingest_requires_a_complete_verification_block_for_a_facility_endpoint()
 def test_the_seed_edit_keeps_what_follows_the_block():
     import datetime
 
-    rp = _reprove_module()
     text = (SEEDS / "anvil.yaml").read_text().rstrip("\n") + "\n"
-    once = rp.record_verification(text, "anvil", {"endpoint_version": "4.16.0", "worker": "A"}, datetime.date(2026, 10, 1))
+    once = record_verification(text, "anvil", {"endpoint_version": "4.16.0", "worker": "A"}, datetime.date(2026, 10, 1))
     two = once + "\n# --- a separator comment ---\n- id: anvil-next\n  facility_key: purdue\n"
-    out = rp.record_verification(two, "anvil", {"endpoint_version": "4.16.0", "worker": "B"}, datetime.date(2026, 10, 9))
+    out = record_verification(two, "anvil", {"endpoint_version": "4.16.0", "worker": "B"}, datetime.date(2026, 10, 9))
     assert "# --- a separator comment ---" in out and "- id: anvil-next" in out and 'worker: "B"' in out
     assert 'worker: "A"' not in out
-
-
-def test_the_reprove_stops_even_when_the_wait_loop_fails(monkeypatch):
-    import globus_compute_sdk
-
-    from hpc_bridge import login, server
-
-    rp = _reprove_module()
-    calls = []
-
-    class _Client:
-        def get_endpoint_metadata(self, eid):
-            return _MD
-
-    async def connect(app, eid, **kw):
-        calls.append("connect")
-        return server.ConnectFacilityResult(phase="needs_account", facility=eid)
-
-    async def ensure(app, **kw):
-        calls.append("ensure")
-        if calls.count("ensure") == 2:
-            raise RuntimeError("the Compute web service went away")
-        return server.EndpointStatus(status="provisioning", block_state="provisioning")
-
-    async def stop(app):
-        calls.append("stop")
-        return server.EndpointStatus(status="draining", block_state="cold")
-
-    async def no_sleep(s):
-        return None
-
-    monkeypatch.setattr(login.LoginFlow, "login_required", lambda self: False)
-    monkeypatch.setattr(login, "globus_identity_label", lambda *a, **k: "tester")
-    monkeypatch.setattr(globus_compute_sdk, "Client", _Client)
-    monkeypatch.setattr("hpc_bridge.core._connect_facility", connect)
-    monkeypatch.setattr("hpc_bridge.bring_up._ensure_endpoint_up", ensure)
-    monkeypatch.setattr("hpc_bridge.stopping._stop_endpoint", stop)
-    monkeypatch.setattr(rp.asyncio, "sleep", no_sleep)
-    with pytest.raises(RuntimeError, match="went away"):
-        rp.main(["delta", "--account", "x"])
-    assert calls == ["connect", "ensure", "ensure", "stop"]
 
 
 def test_an_install_check_error_is_the_same_text_every_run(monkeypatch):

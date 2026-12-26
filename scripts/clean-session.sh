@@ -13,8 +13,8 @@
 #                                      ~/.hpc-bridge/cm, so any SSH ControlMaster you open (via the
 #                                      agent's needs_preauth command, or a normal `ssh <host>`) is shared.
 #
-#   ./agentic/clean-session.sh                     # launch a clean session
-#   HPCB_CLEAN_FRESH=1 ./agentic/clean-session.sh  # also wipe the sandbox facility cache -> first-connect
+#   ./scripts/clean-session.sh                     # launch a clean session
+#   HPCB_CLEAN_FRESH=1 ./scripts/clean-session.sh  # also wipe the sandbox facility cache -> first-connect
 #
 # Auth: your Claude SUBSCRIPTION token (CLAUDE_CODE_OAUTH_TOKEN — env or agentic/.env).
 set -euo pipefail

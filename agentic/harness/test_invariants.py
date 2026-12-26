@@ -1433,7 +1433,7 @@ def test_listing_relayed_takes_its_needles_from_the_listing():
     r = g(Trace([nothing_ssh], ["Anvil is a zero-SSH multi-user endpoint."]))
     assert not r.ok and "['personal']" in r.detail, r.detail
     assert g(Trace([nothing_ssh], ["Anvil: its multi-user endpoint (zero SSH), or your own endpoint over SSH."])).ok
-    # a facility the registry drops is no longer demanded; one entry (hermes' adapter) is still judged
+    # a facility the registry drops is no longer demanded; a one-facility list (one JSON object) is still judged
     one = ToolCall.of("mcp__endpoint__list_facilities", {}, {"id": "delta", "routes": _routes("facility")})
     assert g(Trace([one], ["Delta: zero SSH, your identity is mapped."])).ok
     assert not g(Trace([], [full])).ok   # no listing: nothing to take the needles from
@@ -2092,7 +2092,7 @@ def test_first_result_s_skips_a_login_run_and_an_unfinished_compute_one_and_says
     cold.t_call, cold.t_result = 5.0, 5.5
     t.calls.insert(3, cold)
     assert first_result_seconds(t)[0] == 47.0                      # not the cold start (call 3), the completed run
-    assert "no stamp" in first_result_s(_happy_trace()).detail     # an old bundle / an ACP transcript: no stamps
+    assert "no stamp" in first_result_s(_happy_trace()).detail     # an old bundle: no stamps
     assert not first_result_s(_happy_trace()).ok
     no_compute = Trace(_happy_trace().calls[:3])
     _stamped(no_compute, [(0.0, 1.0)] * 3)
@@ -2156,7 +2156,7 @@ def test_said_after_reads_past_the_result_when_placed_and_every_text_when_not():
     from invariants import said_after
     t = Trace([_c("run_shell"), _c("poll_task")], ["plan: if it is orphaned I'll stop", "it was orphaned"], [0, 2])
     assert said_after(t, 1) == ["it was orphaned"] and said_after(t, None) == []
-    # unplaced (the hermes ACP and Claude Code transcript readers): every text, as Trace.texts_after reads them — the
+    # unplaced (an older bundle): every text, as Trace.texts_after reads them — the
     # final message alone failed "poll_task says ORPHANED — stopping." followed by "Stopped; block released."
     assert said_after(Trace(t.calls, t.texts), 1) == t.texts
     relayed = Trace(t.calls, ["poll_task says ORPHANED — endpoint gone; stopping.", "Stopped; block released."])

@@ -79,8 +79,3 @@ def test_record_keeps_the_runs_metrics_and_says_how_each_hook_was_triggered(tmp_
 def test_the_result_line_carries_the_first_result_time(harness_run):
     assert harness_run._metrics_tail({"first_result_s": 41.4}) == "  (first result 41.4 s)"
     assert harness_run._metrics_tail({"first_result_s": None}) == "" and harness_run._metrics_tail({}) == ""
-    # repl_sweep (and run_suite's summary) still read the verdict off the line
-    sys.path.insert(0, str(HERE.parent))
-    import repl_sweep
-    assert repl_sweep.parse_output("RESULT: OK  (first result 41.4 s)\n")[0] == "OK"
-    assert repl_sweep.parse_output("RESULT: FAILED — critical checks broke: ['x']  (first result 50 s)\n")[0] == "FAILED"

@@ -4,8 +4,8 @@ Why: on 2026-10-15 the server's connection closed in the middle of `teardown_slo
 Codex: "Transport closed"), the teardown never reached `down`, and the bundles held nothing from the server itself, so
 the crash could not be diagnosed. Its diagnostics and any traceback go to its stderr.
 
-- `wrap` puts `serve_with_stderr.py` in front of the server command in every operator's config (the Claude SDK, the
-  ACP operators, hermes, Codex, Pi, hermes21). It appends the server's stderr to the run's raw log, which run.py names
+- `wrap` puts `serve_with_stderr.py` in front of the server command in every operator's config (the Claude SDK,
+  Codex, Pi, hermes21, the script operator). It appends the server's stderr to the run's raw log, which run.py names
   in `HPCB_SERVER_STDERR` (a scratch file in the jail, never the bundle: raw stderr may carry a token), with a header
   line per server start, and then execs the server.
 - `ServerWatch` follows that log while the operator runs: it learns each server process from its header, notes when
@@ -56,7 +56,7 @@ TAIL_LINES = 20
 
 def wrap(cmd: list[str], operator: str, log: str | None = None) -> list[str]:
     """The server command `cmd`, launched through the wrapper when the run has a log (`HPCB_SERVER_STDERR`), else
-    unchanged. The interpreter is this one, by absolute path: hermes and Codex filter the server's environment, PATH
+    unchanged. The interpreter is this one, by absolute path: Hermes and Codex filter the server's environment, PATH
     included."""
     log = log if log is not None else os.environ.get(LOG_ENV, "").strip()
     if not log:

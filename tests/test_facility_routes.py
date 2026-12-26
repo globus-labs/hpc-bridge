@@ -481,7 +481,7 @@ async def test_a_facility_route_is_refused_for_a_cluster_of_your_own(monkeypatch
 
 
 async def test_a_configuration_the_session_holds_is_settled_as_it_stands(monkeypatch):
-    # agentic/registry_reprove.py and mep_live_check.py put a seed's FACILITY route in the session to prove it: it
+    # a live check puts a seed's FACILITY route in the session to prove it: it
     # connects with no question and no registry read; a two-route entry held there is asked about like the registry's
     reads = []
     monkeypatch.setattr(binding, "make_catalog", lambda: reads.append(1) or FakeCatalog([]))

@@ -1,5 +1,11 @@
 # ACP interactive benchmark driver (planned)
 
+> [!note] Retired 2026-12-25
+> The two operators this note describes, `hermes` (the pinned older Hermes, over `-z` or ACP) and `claude-acp`, are gone
+> from `agentic/`, with their runners, readers and tests: git history before that date has them. Codex, Pi and the latest
+> Hermes (`hermes21`) are driven by `harness/cli_runner.py`; personas run under the Claude operator only. A stored bundle
+> of a retired operator is reported by `regrade.py` as skipped.
+
 Goal: replace the fragile prose **transcript-replay** interactive path (`hermes_runner`) with an **ACP-based
 driver**, so cross-harness *interactive* benchmarks are trustworthy. Decision (2026-09-06): benchmark axis =
 **harness compatibility** — keep a real third-party harness (hermes) in the loop, driven over its ACP

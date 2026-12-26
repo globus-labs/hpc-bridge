@@ -254,41 +254,6 @@ async def test_with_the_default_on_a_test_built_app_places_no_steward_and_reache
     assert app.exchange is None
 
 
-_ONE_OFF_CHECKS = ("agentic/byo_live_check.py", "agentic/mep_live_check.py", "agentic/mep_no_account_check.py",
-                   "agentic/registry_reprove.py")
-
-
-@pytest.mark.parametrize("script", _ONE_OFF_CHECKS)
-def test_each_one_off_live_check_runs_with_stewards_off_even_when_the_environment_says_1(monkeypatch, script):
-    """The review of #390, 1: these checks were proven with stewards off (billed MEP checks, the registry's re-prove),
-    and the maintainer's own environment says HPC_BRIDGE_STEWARDS=1. Each pins it to 0 — an assignment, never a
-    setdefault — in its main, before it imports the server or builds its app, so its app (stewards=config.stewards())
-    and its login (no exchange scope) are off."""
-    import ast
-
-    tree = ast.parse((Path(server.__file__).resolve().parents[2] / script).read_text())
-    main = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef | ast.FunctionDef) and n.name == "main")
-    pins = [n for n in ast.walk(main) if isinstance(n, ast.Assign) and ast.unparse(n) == "os.environ['HPC_BRIDGE_STEWARDS'] = '0'"]
-    assert len(pins) == 1, script
-    assert "setdefault('HPC_BRIDGE_STEWARDS'" not in ast.unparse(tree)
-    later = [n.lineno for n in ast.walk(main)
-             if (isinstance(n, ast.Call) and ast.unparse(n.func).endswith("AppCtx"))
-             or (isinstance(n, ast.ImportFrom) and (n.module or "").startswith("hpc_bridge"))]
-    assert later and pins[0].lineno < min(later), script   # before the server is imported or an app is built
-    monkeypatch.setenv("HPC_BRIDGE_STEWARDS", "1")
-    target = pins[0].targets[0]
-    assert isinstance(target, ast.Subscript) and isinstance(pins[0].value, ast.Constant)
-    monkeypatch.setenv(ast.literal_eval(target.slice), pins[0].value.value)   # what the pin does, over the user's 1
-    assert config.stewards() is False and AppCtx(facility=FakeFacility(), profile=Profile()).stewards is False
-    assert exchange_scope_rs() not in login.required_scopes()
-
-
-def exchange_scope_rs() -> str:
-    from hpc_bridge.exchange import exchange_scope
-
-    return exchange_scope()[0]
-
-
 async def test_with_stewards_off_a_record_an_earlier_stewards_on_server_left_is_neither_read_nor_asked(tmp_path,
                                                                                                          no_login):
     """The review of #390, 4: a server started with stewards off reaches no steward — not even one an earlier,

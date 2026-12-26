@@ -68,7 +68,6 @@ Which operator can do what (`OPERATOR_HOOK_ACTIONS`; run.py reports a cell SKIPP
   journal (HPC_BRIDGE_JOURNAL), which the server writes when a call ENDS, so the hook fires after a matching result;
   nothing can see a call in flight (no DURING hook), and a one-shot CLI turn cannot take a user message mid-turn (no
   `interject`, no `interrupt`).
-- `hermes`, `claude-acp` (ACP) — none yet.
 - `script` (no model: the scenario's own SCRIPT makes the calls, script_runner) — `cmd` after a tool result (polling
   ones too), fed from hpc-bridge's journal as for the CLI operators, so one scenario's hook serves a scripted and an
   agent cell alike; no persona, no DURING hook, no interject.
@@ -292,8 +291,6 @@ OPERATOR_HOOK_ACTIONS: dict[str, frozenset[str]] = {
     "codex": frozenset({"cmd"}),
     "pi": frozenset({"cmd"}),
     "hermes21": frozenset({"cmd"}),
-    "hermes": frozenset(),
-    "claude-acp": frozenset(),
     "script": frozenset({"cmd"}),
 }
 CLI_OPERATORS = ("codex", "pi", "hermes21")

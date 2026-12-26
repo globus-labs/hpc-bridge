@@ -10,7 +10,7 @@ fresh one-shot sessions of the cell's operator (the returning-user cells' shape)
     phase 1  the agent, with the user's request (the scenario's TASK);
     phase 2… the agent again, once per open question — the user's answer (`UserSim`), composed when the phase runs.
 
-A follow-up turn is a NEW session (a fresh MCP server), as each `hermes -z` turn of the hermes runner is: its prompt
+A follow-up turn is a NEW session (a fresh MCP server), as each turn of a one-shot CLI is: its prompt
 replays the conversation so far — the request, the agent's last words of each turn, the user's answers — and the
 user's answer to what the last turn left open. The server restart has consequences the user would not see in a
 long-lived session: the spend acknowledgement, the session's block size and its env live in the server process, so a

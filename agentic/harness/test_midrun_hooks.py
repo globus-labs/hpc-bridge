@@ -288,10 +288,6 @@ def test_which_operator_can_drive_what():
         assert "interject" in ref(op, persona=None, phases=False, hooks=talk)
         assert ref(op, persona="cooperative", phases=False, hooks=None) == "an interactive persona"
         assert ref(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
-    for op in ("hermes", "claude-acp"):
-        assert ref(op, persona="cooperative", phases=False, hooks=None) is None
-        assert ref(op, persona=None, phases=False, hooks=cmd) == "mid-run hooks that need cmd"
-        assert ref(op, persona=None, phases=True, hooks=None) == "cross-restart chains (PHASES)"
     assert all(ref("claude", persona="p", phases=True, hooks=h) is None for h in (cmd, esc, talk))
     assert ref("someone-new", persona=None, phases=False, hooks=cmd) == "mid-run hooks that need cmd"
 

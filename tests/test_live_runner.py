@@ -2856,10 +2856,9 @@ def test_the_status_page_says_what_a_runs_level_proved_and_when_the_cost_did_not
     assert _pills(status.render_tile([doc], TODAY))[0]["lit"] == 2
 
 
-def test_the_seed_edit_lives_in_live_and_registry_reprove_still_uses_it():
+def test_the_seed_a_verification_goes_into_and_how_its_worker_is_named():
     from live import verification
 
-    assert _reprove_module().record_verification is verification.record_verification
     seed = verification.seed_file_for("anvil", REPO / "src" / "hpc_bridge" / "catalog" / "seed")
     assert seed.name == "anvil.yaml"
     from hpc_bridge.runner import CanaryResult
@@ -2869,15 +2868,6 @@ def test_the_seed_edit_lives_in_live_and_registry_reprove_still_uses_it():
                                                    worker_host="a014"))
     assert label == "py3.13.12 dill0.3.9 parsl2026.11.30 gce4.18.0 on a014"
     assert verification.worker_label(None) is None
-
-
-def _reprove_module():
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("registry_reprove", REPO / "agentic" / "registry_reprove.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # -------------------------------------------------------------------- run_runs on one route, with hpc-bridge faked

@@ -3,7 +3,7 @@
 ALCF's Sophia endpoint was intermittently slow on 2026-10-14/15: its STREAMING path answered HTTP 200 carrying
 `StreamingTimeoutError` (code 504, "No data received from compute endpoint after 30 seconds") while plain requests
 worked. Pi streams, so its cells ended with nothing and graded FAILED. This probe asks the endpoint the way the operator
-will — streamed for Pi and Hermes-latest, plain for Codex and the hermes operator (streaming off) — and, if it is
+will — streamed for Pi and Hermes-latest, plain for Codex — and, if it is
 unhealthy, waits and asks again for up to `--wait-s` seconds (at most 4 h). Still unhealthy, the cell is not launched:
 an INFRA bundle is written (agentic/runs/<runid>-<scenario>/, result INFRA, grading row `harness:alcf_stream`) and the
 exit code is INFRA_RC, so a sweep records the cell without spending its wall time. Codex's relay calls `/responses`

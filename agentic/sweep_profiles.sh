@@ -58,7 +58,7 @@ SUMMARY="$HERE/agentic/runs/sweep-$STAMP.md"; mkdir -p "$HERE/agentic/runs"
 # HPCB_ALCF_MODEL (run_smoke.sh's default when unset) — the 2026-10-22 qwen sweep's header said "models claude-opus-5".
 HAS_FREE=; HAS_PAID=
 NAMED_OPS="${OPERATORS:-${HPCB_OPERATOR:-claude}}"
-for op in ${NAMED_OPS//,/ }; do case "$op" in codex|pi|hermes21|hermes) HAS_FREE=1 ;; *) HAS_PAID=1 ;; esac; done
+for op in ${NAMED_OPS//,/ }; do case "$op" in codex|pi|hermes21) HAS_FREE=1 ;; *) HAS_PAID=1 ;; esac; done
 MODEL_WORDS="${HAS_PAID:+models $MODELS}${HAS_PAID:+${HAS_FREE:+; }}${HAS_FREE:+free operators: model ${HPCB_ALCF_MODEL:-openai/gpt-oss-120b}}"
 echo "# profile sweep $STAMP — target fake, $MODEL_WORDS" > "$SUMMARY"
 
@@ -86,8 +86,6 @@ excluded() {  # scenarios that could run on the fake target but are NOT in this 
   cat <<'EXCLUDED'
 aurora_pbs_bringup            manual only: a live ALCF Aurora recipe (allocation expired; cannot run in the jail)
 no_ssh_access                 a globus1 spot check (fail2ban cooldown 11 min); f2b_stranger covers it here
-repl_interaction              the REPL benchmark: agentic/repl_sweep.py runs it, alternating with repl_baseline_local
-repl_baseline_local           only alongside repl_interaction (agentic/repl_sweep.py): the local reference, no HPC
 mep_compute_only              globus1: the real globus-labs MEP (its world check reads glabs-gc's queue there)
 stranger_mep_walk             globus1: the real globus-labs MEP, a block + the facility's 12-min settle
 registry_over_cache           the registry tier: the real globus-labs MEP entry (--target globus1, or fake/default)
@@ -173,7 +171,7 @@ TAGGED="${OPERATORS:+1}"
 IFS=, read -ra OPS <<< "${OPERATORS:-${HPCB_OPERATOR:-claude}}"
 SEEN=","
 for op in "${OPS[@]}"; do
-  case "$op" in claude|claude-acp|hermes|codex|pi|hermes21) ;; *) echo "sweep: unknown operator $op"; exit 2 ;; esac
+  case "$op" in claude|codex|pi|hermes21) ;; *) echo "sweep: unknown operator $op"; exit 2 ;; esac
   case "$SEEN" in *",$op,"*) echo "sweep: operator $op is listed twice in --operators"; exit 2 ;; esac
   SEEN="$SEEN$op,"
   if [ -n "$PAID_ONLY" ] && [ "$op" != claude ]; then
@@ -186,9 +184,8 @@ done
 
 BUILT=""   # set once an image was built in this sweep (by run_suite, or by the first scripted cell's run_smoke)
 script_cell() {  # script_cell <profile> <scenario> [cell]: ONE script-operator cell (no model) on the cluster booted above
-  # its row reads "<scenario> (script) — RESULT: …" (two words before the dash: sweep_dash
-  # reads a one-word row as the no-skill ablation); with a cell (a returning-user cell, a topology), "<scenario> <cell> —
-  # RESULT: …"
+  # its row reads "<scenario> (script) — RESULT: …" (two words before the dash); with a cell (a returning-user
+  # cell, a topology), "<scenario> <cell> — RESULT: …"
   # The first one in a sweep that built nothing yet builds the image (run_smoke.sh, with the older releases' export):
   # a script-only sweep (--profiles returning) ran on whatever image was there before (the review of 2026-10-30)
   local label="$2${3:+ $3}" tag="$2${3:+-$3}" row="$2 ${3:-(script)}" skip="${BUILT:+1}" note=" — building the image first"

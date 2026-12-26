@@ -57,7 +57,7 @@
       - {name: capacity, kind: whole_node, cores: 32, memory_gb: 512, gpus: 4, why: "ALCF Polaris: whole nodes"}
   provenance: curated
   last_validated: 2026-12-12
-  verification:                    # written by agentic/registry_reprove.py — what the live run met
+  verification:                    # written by python -m live.run --only <id> --level runs
     verified_on: 2026-12-12
     endpoint_version: "4.9.0"
     python_version: "3.13.11"

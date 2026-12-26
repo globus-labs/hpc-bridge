@@ -44,15 +44,13 @@ NODE_CLAIM_S = 300.0
 CELL_STOP_GRACE_S = 150.0
 # Knobs that must NOT leak from the operator's shell into every cell (a persisted HPCB_NO_SKILL ablated a
 # baseline cell; HPCB_EFFORT relabelled a whole matrix — review 2026-09-05). These prefixes are the exceptions.
-# HPCB_OPERATOR is one: a whole-suite choice (which harness drives — claude|hermes), set once for the invocation
+# HPCB_OPERATOR is one: a whole-suite choice (which harness drives — claude|codex|pi|hermes21|script), set once for the invocation
 # and meant to reach every cell, so run a cross-operator comparison as two invocations that differ only in it.
-# HPCB_ALCF_* (the hermes operator's model + base URL) are the same kind of whole-suite choice — kept so a
+# HPCB_ALCF_* (the free operators' model + base URL) are the same kind of whole-suite choice — kept so a
 # smart-model comparison is another invocation differing only in HPCB_ALCF_MODEL (else run_smoke falls back to .env).
 _CELL_ENV_KEEP_PREFIXES = ("HPCB_TEST_", "HPCB_POOL_", "HPCB_NODE_", "HPCB_FAKE_", "HPCB_TARGET", "HPCB_OPERATOR",
-                           "HPCB_ALCF", "HPCB_HERMES_EAGER",   # HPCB_HERMES_EAGER_TOOLS: expose MCP tools directly
-                           "HPCB_HERMES_ACP",   # drive hermes over one persistent ACP session (not -z replay)
+                           "HPCB_ALCF",
                            "HPCB_BENCHMARK",    # HPCB_BENCHMARK_MODE: operator-preference graders → report-only
-                           "HPCB_CLAUDE_ACP",   # the claude-acp operator's model pin (a whole-suite choice, like HPCB_ALCF_*)
                            "HPCB_JAIL_IMAGE")   # a side run's own jail image tag (run_smoke.sh): built once, run by every cell
 
 
@@ -326,7 +324,7 @@ class NodeGate:
         return None
 
 
-_FREE_OPERATORS = ("codex", "pi", "hermes21", "hermes")   # the ALCF-hosted (OpenAI-compatible) model's operators
+_FREE_OPERATORS = ("codex", "pi", "hermes21")   # the ALCF-hosted (OpenAI-compatible) model's operators
 
 
 def _free_model() -> str | None:

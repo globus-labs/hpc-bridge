@@ -65,7 +65,7 @@ block request, so it depends on the user endpoint the config lands on:
   failure (it stops right after bad state), the service lists the check as queued; hpc-bridge waits on it, but only
   for `_CANARY_MAX_WAIT_S` (300 s, [[runner]] `canary`), then sends a new check, and the stopped user endpoint starts
   again: about one more block per 300 s while calls continue. Worst case for a refusing facility under
-  `agentic/registry_reprove.py` (a call every ~38 s — the 8 s check and a 30 s pause — for its 900 s): about 11 short
+  a caller that keeps asking for 900 s (a call every ~38 s — the 8 s check and a 30 s pause): about 11 short
   blocks, one per failure cycle (parsl's status poll, ≤ 60 s, then the next pass), each billing only the seconds the
   refusal takes; about 4 where the failures are lost (checks at about 0, 300 and 600 s, plus the call that crosses
   900 s).
@@ -77,15 +77,17 @@ block request, so it depends on the user endpoint the config lands on:
   between blocks — most likely a transient install failure, which a later relaunch can clear. What stops it otherwise:
   the user's `scancel` of each pilot until that user endpoint's hard limit, or the facility.
 
-## The paid tier — `agentic/registry_reprove.py ENTRY [--account A] --record`
-One real block through hpc-bridge's real functions (connect → confirm spend → worker answers → `hostname` → stop).
-On a pass, `--record` writes the entry's `verification` block (date, versions, digests, and what the worker reported:
-Python, dill, **parsl**, node) and bumps `last_validated` and `worker_env.verified_with`, editing the seed text in
-place (comments kept; the edit is dry-run before the paid block). Then commit, PR, ingest. It refuses to record if
-the facility's metadata changed during the run, stops the endpoint whatever happens from the first submit on (an
-error, a timeout, Ctrl-C), and on a run that did not pass warns that a check task may still be queued at the facility,
-starting billed blocks — check its queue. Ingest refuses a facility-endpoint block without its date and endpoint
-version; a field the facility does not publish is left out and reported by the health check as `incomplete`. Facility endpoints only; Expanse (one-time code) is re-proven by hand with the user present.
+## The paid tier — `python -m live.run --only ENTRY --level runs`
+One real block through hpc-bridge's real functions (connect → confirm spend → worker answers → `hostname` → stop), run
+by the live facility runner ([[Live facility testing]]; `live/README.md`) within the cap its private config sets for that
+route. On a pass of a facility route it writes the entry's `verification` block (date, versions, digests, and what the
+worker reported: Python, dill, **parsl**, node) and bumps `last_validated` and `worker_env.verified_with`, editing the
+seed text in place (comments kept; `live/verification.py`). Then commit, PR, ingest. It writes nothing if the facility's
+metadata changed during the run, and it stops the block whatever happens from the first submit on. A facility endpoint
+cannot cancel a block: its stop drains, and the runner prints the job id and the command that ends it now. Ingest refuses
+a facility-endpoint block without its date and endpoint version; a field the facility does not publish is left out and
+reported by the health check as `incomplete`. (Until 2026-12-25 a script of its own, `agentic/registry_reprove.py`, did
+this for one entry.)
 
 Cost per run: one block for a few minutes (≈0.05 GPU-h on Delta, ≈0.05 SU on Anvil, free on the lab cluster).
 
@@ -98,7 +100,7 @@ Cost per run: one block for a few minutes (≈0.05 GPU-h on Delta, ≈0.05 SU on
   fresh install cannot drift to an untested one; moving the pin means a re-prove first.
 
 ## Event runbook (a hackathon, a demo)
-1. **T−1 day:** re-prove every facility (`--record`), commit, ingest; `hpc-bridge-registry-health` all ok.
+1. **T−1 day:** re-prove every facility (`--level runs`), commit, ingest; `hpc-bridge-registry-health` all ok.
 2. **During:** run the drift check at the start of each session block and whenever a participant hits something
    odd. A `match` facility (Delta, Anvil) follows its endpoint's parsl by itself; a `float` one (none today) needs a
    re-prove after Monday's parsl release (~22:45 UTC).

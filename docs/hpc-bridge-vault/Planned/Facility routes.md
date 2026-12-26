@@ -87,7 +87,7 @@ One helper, in [[notices]], gives the pointer on a facility endpoint. When the b
 | Polaris | the probe; the PBS fixtures in `tests/` are test doubles, not known-good | MobilePASS+, in the user's terminal; needs a `polaris` SSH alias like Aurora's | bootstrap; `qstat -Q`; teardown |
 
 - **Nothing is billed:** no block starts.
-- **The check is run by hand.** `agentic/registry_reprove.py` refuses SSH entries, since it needs the user's credentials. The check's date goes in `personal.verified_on`.
+- **The check is run by hand.** It needs the user's credentials. The check's date goes in `personal.verified_on`.
 - **Allocation listings stay where a parser exists:** Anvil's `mybalance`. Polaris's `sbank` and Delta's listing are follow-ups.
 - **Publishing the index is outward-facing.** The seeds are ingested after merge, with the maintainer's OK.
 - **Follow-up for the billed check (review round 1):** Anvil's personal `defaults` set no `exclusive`, so a block on its per-core `debug` partition is parsl's default whole node unless a request sizes it; whether the block should carry `exclusive: false` is data for the billed check, not the free one.
@@ -130,7 +130,7 @@ The design above is built as written; `tests/test_facility_routes.py` proves it 
 - **A facility campaign's abort refusal** says it stays drain-only wherever the session connects next (a campaign stays on the endpoint it started on — following the pointer would leave its block billing, still drain-only) and that a campaign opened on your own endpoint can be aborted; the pointer is for that one, and only while a facility endpoint is bound.
 - **The ingest** refuses a key `Defaults` or `Compute` lack inside the personal block (`partiton`, `scratch_rot`): read leniently, the route would silently take the facility's value.
 - **Per route, spend too:** the session's spend, its unit and `HPC_BRIDGE_CHARGE_FACTOR` are keyed by the route's id, so a session billing on both routes of one facility counts two facilities, though both bill the same allocation.
-- `agentic/registry_reprove.py` and `mep_live_check.py` prove a seed's facility route (`entry.route("facility")`); `catalog/health.py` checks each route on its own.
+- The live runner proves a seed's facility route (`entry.route("facility")`); `catalog/health.py` checks each route on its own.
 
 ## Out of scope
 

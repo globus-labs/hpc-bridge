@@ -10,7 +10,7 @@
 # GitHub main (REF) — so the seeds it holds the live index to are main's, whatever branch this checkout is on — with
 # the Globus login in the SDK's default store (~/.globus_compute: facility metadata needs an identity; the index is
 # read anonymously). It submits nothing and costs nothing. The paid tier — a real block per facility — is
-# agentic/registry_reprove.py, run by hand or on a slower cadence.
+# `python -m live.run --only <id> --level runs`, run by hand or on a slower cadence.
 set -euo pipefail
 
 LABEL="org.globus-labs.hpc-bridge.registry-health"

@@ -1,6 +1,6 @@
 """The operator's process tree: find it, stop it, and make sure it is gone BEFORE the harness tears down.
 
-An operator (the Claude Code CLI under the Agent SDK, Codex / Pi / Hermes, an ACP agent) runs as a child of run.py and
+An operator (the Claude Code CLI under the Agent SDK, Codex / Pi / Hermes) runs as a child of run.py and
 spawns hpc-bridge's MCP server under it. If that tree outlives a cancelled run, a tool call it makes after the teardown
 re-provisions the endpoint the teardown just removed (Pi on the fake cluster: a new manager under the same name, a
 minute after an interrupted cell's teardown said it was clean). So the exit path stops the whole tree first, and waits.
