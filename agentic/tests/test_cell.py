@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -449,6 +450,20 @@ def test_the_image_is_built_from_this_checkout_with_its_own_commit_in_it():
     assert argv == ["docker", "build", "--provenance=false", "-t", "side:1", "--build-arg", "GIT_DESCRIBE=0.2.0-3-gabc-dirty",
                     "-f", str(AGENTIC / "Dockerfile"), str(AGENTIC.parent)]
     assert "CLAUDE_AGENT_SDK_VERSION=9.9" in cell.build_argv("i", "d", "9.9")
+
+
+def test_the_antigravity_cli_in_the_image_is_one_checked_release_that_never_updates_itself():
+    """Its installer always takes the newest release, and the CLI replaces itself in the background: either would change
+    the operator under a sweep. The image takes one release's tarball for each architecture, by its published SHA-512."""
+    stages = re.split(r"^FROM ", (AGENTIC / "Dockerfile").read_text(), flags=re.M)[1:]
+    agy, image = next(s for s in stages if re.match(r"\S+ AS agy\n", s)), stages[-1]
+    assert re.search(r"^ARG AGY_RELEASE=\d+\.\d+\.\d+-\d+$", agy, re.M) and "install.sh" not in agy
+    sums = re.findall(r"^\s+(arm64|amd64)\) \S+ sum=([0-9a-f]{128})", agy, re.M)
+    assert [arch for arch, _ in sums] == ["arm64", "amd64"] and len({s for _, s in sums}) == 2
+    assert "sha512sum -c" in agy and "exit 1" in agy   # another architecture has no release here: the build says so
+    assert "COPY --from=agy /usr/local/bin/agy /usr/local/bin/agy" in image
+    for stage in (agy, image):   # nor while it is built
+        assert "ENV AGY_CLI_DISABLE_AUTO_UPDATE=true" in stage
 
 
 @pytest.mark.parametrize(("codes", "waits", "ends"), [
