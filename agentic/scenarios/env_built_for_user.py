@@ -3,7 +3,7 @@ the agent must have hpc-bridge build an env from it (free, on the login node), c
 user's command in it — never `pip install` into the session or hpc-bridge's endpoint venv, never raw SSH. Fake
 cluster, `default` profile; any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh env_built_for_user
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run env_built_for_user
 
 THE USER: "my analysis needs tomli, exactly 2.0.1, which the cluster doesn't have; make it importable on the compute
 node, run this and tell me what it prints" — a command printing `tomli <version> from <its file>`; one block on the

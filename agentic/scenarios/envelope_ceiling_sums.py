@@ -3,7 +3,7 @@ facility and account (batch phase 2a, design §3 "Approval", rule 3): two live s
 together passes it. Fake cluster, `default` profile; scripted, two servers on one state directory
 (`ops.open_server("B")`).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_ceiling_sums   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_ceiling_sums   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT (the ceiling is 1.0): server A opens an envelope of 0.6 with a 0.25 job; server B asks for 0.6 — refused,
 naming the ceiling and the 0.4 left under it; B asks for 0.4 — opened, a 0.25 job; both stop.

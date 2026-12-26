@@ -6,7 +6,7 @@ more than a day and would have billed all 128 cores. Here the `slices` profile p
 (`shared`: select/cons_tres, CR_Core_Memory, DefMemPerCPU) beside a whole-node one (`whole`: OverSubscribe=EXCLUSIVE),
 on the default cluster's two 4-CPU nodes.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices ./agentic/run_smoke.sh slice_request
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices python -m agentic run slice_request
 
 The SCRIPT
 1. connects from the probe's proposal and checks the proposal CLASSIFIED the partitions (`shared` per-core, `whole`

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agentic.cli.sweep import SCHEDULE
 from agentic.harness.checks.invariants import ToolCall, Trace
 
 HERE = Path(__file__).resolve().parent
@@ -47,10 +48,7 @@ def test_venv_broken_repair_graders():
 
 
 def test_the_sweep_runs_it_on_the_default_profile():
-    import re
-    text = (HERE.parent / "sweep_profiles.sh").read_text()
-    default = re.search(r'^\s+default\)\s+echo "([\w,]+) \d+" ;;', text, re.M).group(1).split(",")
-    assert "venv_broken_repair" in default
+    assert "venv_broken_repair" in SCHEDULE["default"].agent
 
 
 # ---- the world setup, run for real ------------------------------------------------------------------------------------

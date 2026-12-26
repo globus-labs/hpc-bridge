@@ -3,7 +3,7 @@ both in ONE question and changes nothing until every answer is in; the one call 
 and the stop is `down` once nothing of ours bills (the stop-path redesign of 2026-12-06: "one read-only ask first", the
 modelling review's M4 as its skeptic corrected it; finding D7). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh stop_asks_every_kind   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run stop_asks_every_kind   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect; the job's terms asked first (no envelope yet: nothing is submitted) and the pool's (cc.envelope_for);
 ONE envelope for both, sized from those quotes; open the campaign in it (the user's yes) with one row of `sleep 300`

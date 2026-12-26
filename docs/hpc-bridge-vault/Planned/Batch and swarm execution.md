@@ -359,7 +359,7 @@ Modules [[work_queue|batch]] and [[ledger]]; tools in [[The MCP tools]]. Built t
 - **A result's tail is the stream's real end**, kept beside the capped head (1 MB per stream).
 - **The scenarios' sizes**: `batch_crosses_walltime` takes 9 rows, not 30 (window 1); `batch_restart_resume` is one scripted session with a SIGKILL, not a PHASES chain; `batch_block_reaped_midrun` is scripted (its polling hook would serve an agent operator too).
 - **A server without the tools** (`HPC_BRIDGE_REACH` off) stops a scenario's script at the first one it needs, saying so, and the cell fails (`batch_checks.need_tool`).
-- **The sweep** runs `batch_fanout_collect` in the `default` agent wave and the scripted cells once per sweep (`sweep_profiles.sh` `batch_cells`).
+- **The sweep** runs `batch_fanout_collect` in the `default` agent wave and the scripted cells once per sweep (`SCHEDULE` in `agentic/cli/sweep.py`).
 - **Review round 1 (two reviewers, 16 defects at 651c5bc; fixed test-first).** Spend: any pause, drain or stop withdraws the next-block yes (S1); a MEP abort's marker task goes only to the batch's confirmed, live block with a worker to spare, once (S2), and the answer says when it was not written (S6); a submit of unknown fate makes a stop `draining`, named (S3), and settles in time (`lost` once the task groups show the service never received it, or presumed); the reaped user endpoint's release spares the block the user confirmed on the same user endpoint (S4) and runs from the background loop (S5); `run_batch(batch_id=…)` takes a batch over with the restart's pause (S7); `blocks_left` names every block of ours that can still bill (S8). Ledger and wrapper: a batch's own directory under `results_dir` and a claim that fails with its cause (L1); a client-side SDK failure keeps the row's slot and is recovered by REST (L2); **row values are passed as environment variables, never spliced into the command; a placeholder in quotes or a here-document is refused** (L3, security); a dead server's rows always have a path to settle or be presumed (L4); every task group is on the record and read (L5); the command's leftover group is ended and the stderr tail is the stream's end (L6); the lease carries the process start time and ignores the hostname (L7); `status(wait_s)` waits for a change (L8).
 - **Review round 2 (6 defects at ff57dcf; fixed test-first).** (1, security) the template reader now follows bash's comment rule and quoting frames exactly where it can and refuses wherever it cannot (also arithmetic, `[[ ]]`, `${…}`, subscripts, backticks, shells' `-c`, interpreters' code flags, awk/sed programs, ssh/watch, eval-like commands), allows `"$(… {x} …)"`, and its advice became a quoted-delimiter here-document reading the environment; the docs say the limit — a value is one word, never code for an inner program. (2) Round 1's `lost`-on-absence rule was unsound (a failed POST mints a group nobody learnt) and is gone: an unknown submit holds the stop until its result, or on SSH until its config is retired and its user endpoint gone with nothing queued (from the failure time); a MEP's `draining` names it for good; presumption never takes it. (3) The lease's start time is read in C/UTC, and an uncomparable one never takes a live pid's lease. (4) A tool call waits for the loop's pass at most `LOCK_WAIT_S`, answers from the ledger saying so, and never starts a switch. (5) The wrapper kills the leftover group, then gives each stream's tee a grace before cutting it, so the tails survive a TERM-ignoring or setsid'd child. (6) `blocks_left` de-duplicates known job ids only.
 - **Review round 3 (the coordinator's probes at afd3981).** A value piped, here-stringed or process-substituted into a program that reads code from stdin (`echo {x} | sh`, `| python3`, `| xargs -0 sh -c`, `. /dev/stdin <<<`) ran: refused now. `env {x}` with `-S …` ran the command: a placeholder in a wrapper's option-or-command slot is refused, and run_batch warns of rows whose value starts with `-` (put `--` before the placeholder).
@@ -654,7 +654,7 @@ other test change is the tool count, 17 → 18, in `test_handoff_phase2b`.
   its reservation (today it holds the worst case to the end, and the envelope's sweep may count the pool's blocks as
   unledgered too — an overstatement); whether a drained, idle campaign should still make a stop ask.
 - **Live cells** (scripted, fake `default`, kept out of the sweep until their live proof):
-  `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh <cell>` for
+  `HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run <cell>` for
   `campaign_pool_scale_out`, `campaign_abort_with_backlog`, `campaign_scoped_abort`,
   `campaign_no_block_before_admission`, `campaign_stale_template_refused`.
 
@@ -713,7 +713,7 @@ The five scripted cells ran on a fake `default` cluster of its own (compose proj
 | `campaign_scoped_abort` | A `down`; B and the session's block still RUNNING |
 | `campaign_stale_template_refused` | refused by name, nothing recorded, no block submitted |
 
-The first run (at 79cf29d) failed two cells on the harness, not the product: the scoped cell's envelope was sized for the worst case before fix round 1 raised it, so B was rightly refused `envelope_exhausted`; the stale cell's setup helper gave no `env_setup`. Fixed in the harness (8371505: the envelope sized from both pools' quotes; the helper's `env_setup`, and its failure's cause printed last); both passed on the rerun. The cells now run in the sweep's `batch_cells` (default).
+The first run (at 79cf29d) failed two cells on the harness, not the product: the scoped cell's envelope was sized for the worst case before fix round 1 raised it, so B was rightly refused `envelope_exhausted`; the stale cell's setup helper gave no `env_setup`. Fixed in the harness (8371505: the envelope sized from both pools' quotes; the helper's `env_setup`, and its failure's cause printed last); both passed on the rerun. The cells now run in the sweep's scripted cells (`default`).
 
 #### Phase 3b as built (2026-12-02, branch `feat/batch-phase3b`): campaigns on facility endpoints
 
@@ -818,7 +818,7 @@ The two scripted cells ran on a fake `pbs_mep` cluster of its own (compose proje
 | `mep_campaign_drain_only` | asked first, opened on the yes; the config sent carried the 12 expected template keys (`available_accelerators`, `drain_period`, the pool token in `worker_init`, …); an abort refused while the campaign went on; the drain answered `draining` twice, naming block `0.pbsserver`; 9 rows over GPU pins `0` and `1`; one pool job at most, none after the drain, idle-released |
 | `mep_campaign_min_blocks_refused` | the ask and the yes refused; the same pool proposed with `min_blocks` 0; nothing opened, no job |
 
-The cells now run in the sweep's `batch_cells` (`pbs_mep`).
+The cells now run in the sweep's scripted cells (`pbs_mep`).
 
 ### Phase 4: shared service, restricted profile, Python API
 

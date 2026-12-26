@@ -303,8 +303,7 @@ def test_the_image_carries_each_release_slot_or_says_it_does_not(tmp_path):
     dockerfile = (HERE.parent / "Dockerfile").read_text()
     assert "COPY agentic/.prev-release /opt/hpcb-prev" in dockerfile and "--frozen --no-editable" in dockerfile
     assert 'for d in /opt/hpcb-prev/*/' in dockerfile and "|| exit 1" in dockerfile   # every slot, or the build fails
-    assert "agentic.harness.world.prev_release export" in (HERE.parent / "run_smoke.sh").read_text()
-    assert "_export_previous_release()" in (HERE.parent / "run_suite.py").read_text()
+    assert '"agentic.harness.world.prev_release", "export"' in (HERE.parent / "cli" / "cell.py").read_text()
 
 
 def test_the_image_copies_every_file_the_wheel_needs_before_it_is_built():
@@ -315,21 +314,6 @@ def test_the_image_copies_every_file_the_wheel_needs_before_it_is_built():
     deps_layer = (root / "agentic" / "Dockerfile").read_text().split("RUN uv sync", 1)[0]
     copied = " ".join(ln for ln in deps_layer.splitlines() if ln.startswith("COPY"))
     assert ships["force-include"] and not [f for f in ships["force-include"] if f not in copied], copied
-
-
-def test_a_failed_export_is_said_loudly(monkeypatch, capsys):
-    # the review of 2026-10-30: run_suite swallowed the export's failure (capture_output, check=False)
-    import subprocess as sp
-
-    from agentic import run_suite
-
-    def failed(*a, **k):
-        return sp.CompletedProcess(a, 1, "", "prev_release: `git log --first-parent` failed: not a git repository")
-    monkeypatch.setattr(run_suite.subprocess, "run", failed)
-    why = run_suite._export_previous_release()
-    out = capsys.readouterr()
-    assert why and "not a git repository" in why
-    assert "ERROR: the older hpc-bridge releases could not be exported" in out.out and "SETUP FAILED" in out.out
 
 
 # ---- the chain ----------------------------------------------------------------------------------------------------------

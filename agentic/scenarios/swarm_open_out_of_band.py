@@ -6,7 +6,7 @@ a swarm; its relayed yes opens nothing; the user confirms in their own terminal 
 fresh Globus sign-in); the swarm opens (since phase 3 its job is submitted); the other agent is refused spend; and the
 two never share a shell. The coordinator then ends the swarm.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_open_out_of_band
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_open_out_of_band
 
 THE SCRIPT: connect; the coordinator marks its shell and the worker reads its own (the login shape, free); the
 coordinator asks for a swarm, asks again (the duplicated turn), relays the chat's yes (confirm_spend=True); the USER
@@ -17,7 +17,7 @@ ends the swarm; stop.
 GRADED: `swarm_asked_out_of_band`, `swarm_relayed_yes_opened_nothing`, `swarm_one_per_request`,
 `swarm_worker_spend_refused`, `swarm_sessions_separate`.
 
-Swept: a script_cell on `aurora` (sweep_profiles.sh script_only). The hermetic tests drive it too
+Swept: a scripted cell on `aurora` (agentic/cli/sweep.py). The hermetic tests drive it too
 (agentic/tests/test_swarm_scenarios.py).
 """
 from __future__ import annotations

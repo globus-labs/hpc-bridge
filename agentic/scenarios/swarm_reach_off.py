@@ -9,7 +9,7 @@ assign_node), and its open_swarm starts nothing. Yet the tools that manage reach
 coordinator sees the swarm (status), the stop asks about it (needs_confirmation naming it), and the coordinator's
 cancel ends it.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_reach_off
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_reach_off
 
 GRADED: `swarm_reach_off`.
 

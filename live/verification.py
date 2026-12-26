@@ -2,8 +2,7 @@
 it and answered (registry health compares the facility's live metadata against it). Written into the checkout's seed
 by a targeted text edit (comments and key order kept), never committed here: the maintainer commits and ingests it.
 
-Two writers share it: the runs level of the live runner (live/runs.py: a facility route's pass) and
-agentic/registry_reprove.py (the paid re-prove of one entry), which imports it from here. Stdlib + PyYAML.
+Its writer is the runs level of the live runner (live/runs.py: a facility route's pass). Stdlib + PyYAML.
 """
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ SEED_DIR = Path(__file__).resolve().parents[1] / "src" / "hpc_bridge" / "catalog
 
 
 def seed_file_for(entry_id: str, seed_dir: Path = SEED_DIR) -> Path:
-    """The seed file that defines `entry_id` (SystemExit when none does: registry_reprove's contract)."""
+    """The seed file that defines `entry_id` (SystemExit when none does)."""
     import yaml
 
     for f in sorted(seed_dir.glob("*.yaml")):

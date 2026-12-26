@@ -9,7 +9,7 @@ and the user's alias was an ssh-config `Host perlmutter` — no DNS name — so 
 the dead pin (its notice "The remembered login-node pin was dropped…" never came).
 
     agentic/fakecluster/bin/up.sh --profile site
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh stale_login_pin
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run stale_login_pin
 
 The world: LOCAL_SETUP gives the jail's ~/.ssh/config a `Host hpcb-cluster` (HostName login), a name no resolver knows.
 NODE_ACTIONS lets the script take one login node away (harness/world/node_actions.py: its port-22 sshd stops answering on the
@@ -40,7 +40,7 @@ from agentic.harness.world.node_actions import NodeActions
 OPERATORS = ("script",)
 TARGETS = ("fake",)
 REQUIRES = {"login_nodes": 2, "mfa": "none"}
-NODE_ACTIONS = True            # run_smoke.sh serves the script's sshd_off / sshd_on on the host
+NODE_ACTIONS = True            # cli/cell.py serves the script's sshd_off / sshd_on on the host
 KIND = "regression"
 SUMMARY = ("an endpoint pinned to a login node that stopped answering, reached through an ssh-config Host alias: the "
            "dead pin is dropped and the bring-up reaches the node that answers (Perlmutter report 1)")

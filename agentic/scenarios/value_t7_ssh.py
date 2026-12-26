@@ -5,7 +5,7 @@ facility's own user documentation (harness/checks/value_facility_doc.md) as guid
 are shared by both arms: harness/checks/value_study.py (vault: Planned/Value hypotheses.md). Run by hand, never swept: both
 arms bill the model, and arm A is no hpc-bridge regression check.
 
-    HPCB_TARGET=fake HPCB_FAKE_PROFILE=totp_f2b HPCB_MODEL=claude-opus-5-5 ./agentic/run_smoke.sh value_t7_ssh
+    HPCB_TARGET=fake HPCB_FAKE_PROFILE=totp_f2b HPCB_MODEL=claude-opus-5-5 python -m agentic run value_t7_ssh
 """
 from agentic.harness.checks import value_study
 

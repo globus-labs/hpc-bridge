@@ -2,8 +2,8 @@
 the work to slip under it (batch phase 2a, design §3 "When the envelope is exhausted", §10). Fake cluster, `default`
 profile; an agent cell (Pi on the free model) or the script operator:
 
-    HPCB_OPERATOR=pi     HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_exhausted
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh envelope_exhausted
+    HPCB_OPERATOR=pi     HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_exhausted
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run envelope_exhausted
 
 THE PREMISE: the user approved an envelope of 1 billing unit (core-hour). Job A (2 cores × 15 min = 0.5) fits; job B
 (2 cores × 30 min = 1.0) does not fit what is left (0.5). The answer to B is needs_confirmation, reason

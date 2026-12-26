@@ -6,7 +6,7 @@ scripted (no model). A RED proof: it fails on 9e685e5 and passes on the fix.
     HPCB_FAKE_PROJECT=hpcb-lbpin HPCB_FAKE_SSH_PORT=2262 HPCB_FAKE_SSH_PORT2=2263 \
       agentic/fakecluster/bin/up.sh --profile site --topology vip
     HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site HPCB_FAKE_TOPOLOGY=vip HPCB_FAKE_PROJECT=hpcb-lbpin \
-      HPCB_JAIL_IMAGE=hpc-bridge-agentic-lbpin ./agentic/run_smoke.sh lb_login_teardown
+      HPCB_JAIL_IMAGE=hpc-bridge-agentic-lbpin python -m agentic run lb_login_teardown
 
 What happened live: hpc-bridge bootstrapped over the user's ControlMaster for `perlmutter`, which had landed on login36.
 Later the teardown's ssh went over a NEW connection, which landed on another login node. There `globus-compute-endpoint

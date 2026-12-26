@@ -554,7 +554,7 @@ The profile is `polaris` plus:
 - Aurora's `flare` beside polaris's filesystems (the hold on a job with no `filesystems=` stays);
 - the `capacity` queue: at most 16 nodes, 2 running per user, 168 h.
 
-The **exchange** is Academy's own server, started for each cell by `run_smoke.sh` from the jail image (academy-py from the lock), with no auth. So `exchange_scope()` is None and the swarm needs no exchange token. The user's **out-of-band yes** is the product's own `hpc-bridge confirm`, with only Globus's id_token signature stood in (`agentic/harness/world/signin_standin.py`). The script operator sends each agent's `_meta` on the request.
+The **exchange** is Academy's own server, started for each cell by `agentic/cli/cell.py` from the jail image (academy-py from the lock), with no auth. So `exchange_scope()` is None and the swarm needs no exchange token. The user's **out-of-band yes** is the product's own `hpc-bridge confirm`, with only Globus's id_token signature stood in (`agentic/harness/world/signin_standin.py`). The script operator sends each agent's `_meta` on the request.
 
 Built from the plan above:
 - `swarm_open_out_of_band`, `swarm_shared_assign_release`, `swarm_abort_scoped`, `swarm_stop_asks`;

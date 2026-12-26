@@ -2,7 +2,7 @@
 stop is final `draining` and names the block's jobs, and nothing is sent after it (batch phase 1, design §5 "MEP:
 drain only"). Fake cluster, `mep` profile (the strict-schema manager, our identity mapped to `hpcbmep`); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep ./agentic/run_smoke.sh mep_batch_fanout
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=mep python -m agentic run mep_batch_fanout
 
 THE SCRIPT: attach to the catalogued MEP (zero SSH), confirm one block on `compute` charged to `hpcb`, run_batch 8 rows
 of `sleep 10`; once 3 are done, stop_endpoint — it refuses while the batch's tasks hold the block, and pauses the batch

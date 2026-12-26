@@ -120,7 +120,7 @@ def test_a_preauth_command_is_run_with_batchmode_and_a_scratch_socket():
         topology.preauth_check_argv("rm -rf /", "/scratch/x/m")
 
 
-# ---- the target, run_smoke's assignments, setup.py's world channel ------------------------------------------------------
+# ---- the target, setup.py's world channel ----------------------------------------------------------------------------
 
 def test_the_fake_target_carries_the_topology(monkeypatch):
     monkeypatch.setenv("HPCB_FAKE_PROJECT", "hpcb-topo")
@@ -132,20 +132,16 @@ def test_the_fake_target_carries_the_topology(monkeypatch):
     assert t.admin_argv[2] == "hpcb-topo-slurmctld-1"                       # the admin channel follows the project
     monkeypatch.setenv("HPCB_FAKE_TOPOLOGY", "in_network")
     assert targets.get("fake").docker_network == "hpcb-topo_default"
-    env = {**os.environ, "HPCB_FAKE_TOPOLOGY": "host_forward", "HPCB_FAKE_PROFILE": "default", "HPCB_FAKE_SSH_PORT": "2242"}
-    r = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, env=env,
-                       timeout=30)
-    kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-    assert r.returncode == 0 and kv["HPCB_T_TOPOLOGY"] == "host_forward" and kv["HPCB_T_NETWORK"] == ""
-    assert kv["HPCB_T_SSH_HOST"] == "hpcb-fake" and kv["HPCB_T_TOPOLOGY_SERVICE"] == ""
-    assert kv["HPCB_T_TOPOLOGY_ISOLATE"] == "1"
-    out = subprocess.run(["bash", "-c", r.stdout + '\neval "A=($HPCB_T_DOCKER_ARGS)"; printf "%s\\n" "${A[@]}"; '
-                          'printf "%s" "$HPCB_T_TOPOLOGY_PLAN"'], capture_output=True, text=True, timeout=30).stdout
-    args, plan = out.split("\n", 1)
-    assert args == "--add-host=host.docker.internal:host-gateway"
-    assert json.loads(plan)["user_hosts"]["hpcb-fake"]["Port"] == "2242"
-    g = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "globus1"], cwd=REPO, capture_output=True, text=True, timeout=30)
-    assert "HPCB_T_TOPOLOGY=\n" in g.stdout   # no topology off the fake cluster
+    monkeypatch.setenv("HPCB_FAKE_TOPOLOGY", "host_forward")
+    monkeypatch.setenv("HPCB_FAKE_PROFILE", "default")
+    monkeypatch.setenv("HPCB_FAKE_SSH_PORT", "2242")
+    t = targets.get("fake")
+    assert (t.ssh_host, t.docker_network, t.topology) == ("hpcb-fake", None, "host_forward")
+    plan = t.topology_plan
+    assert plan["docker_args"] == ["--add-host=host.docker.internal:host-gateway"] and plan["isolate"] and not plan["service"]
+    assert plan["user_hosts"]["hpcb-fake"]["Port"] == "2242"
+    g = targets.get("globus1")
+    assert g.topology is None and g.topology_plan is None   # no topology off the fake cluster
 
 
 def test_the_world_channel_takes_the_harness_config(monkeypatch, tmp_path):
@@ -163,17 +159,6 @@ def test_the_world_channel_takes_the_harness_config(monkeypatch, tmp_path):
     setup.ssh_run("true", host="login")
     assert seen[-1][:3] == ["ssh", "-F", path] and seen[-1][-2] == "hpcbridge-test-07@login"
     assert "User hpcbridge-test-07\n    IdentityFile /home/agent/.ssh/test_key" in (tmp_path / ".ssh" / "config").read_text()
-
-
-def test_run_smoke_removes_the_client_netns_on_every_exit_path():
-    # the isolated jail's holder container (hpcb-netns-<runid>) must go with the cell, whichever EXIT trap is last set
-    import re
-    text = (HERE.parent / "run_smoke.sh").read_text()
-    traps = [ln for ln in text.splitlines() if re.match(r"\s*trap '.*' EXIT\b", ln)]
-    assert len(traps) >= 5 and all("stop_netns" in ln for ln in traps), traps
-    # `unreachable`: "No route to host", which hpc-bridge reads as a network failure (a blackhole's EINVAL it does not)
-    assert '--network "container:$NETNS"' in text and "ip route add unreachable" in text and "blackhole" not in text
-    assert "--add-host=*) NET_ARGS+=" in text   # an --add-host moves to the holder: docker refuses it beside container:
 
 
 def test_compose_files_add_the_topology_overlay_and_the_project(tmp_path):

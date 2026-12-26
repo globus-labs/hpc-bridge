@@ -9,7 +9,7 @@ over the login shape — are hidden (the world channel: `chmod 000` once every c
 server can learn the nodes only from the mailbox. It brings every node of the same job up, none lost, and a worker runs
 on one. The records are given back, and the coordinator ends the swarm.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_started_after_restart
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_started_after_restart
 
 GRADED: `swarm_started_after_restart`, `swarm_one_job` (the new server submitted nothing more), `swarm_ends_down`.
 

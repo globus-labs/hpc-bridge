@@ -95,7 +95,7 @@ def test_the_tap_replaces_its_file_at_every_sample_and_never_brings_a_removed_on
             files.append(out.stat().st_ino)
             seen.append(len(admin_tap.read_samples(out)))
         if len(seen) == 4:
-            out.unlink(missing_ok=True)   # run_smoke.sh stopped the tap while this sample was being taken
+            out.unlink(missing_ok=True)   # the cell stopped the tap while this sample was being taken
         return 0, "HPCB_NOW 1\n"
 
     admin_tap.tap(out, ["x"], "squeue", every_s=10, max_s=55, run=run, sleep=lambda s: None,
@@ -151,7 +151,7 @@ def test_the_tap_ends_itself_and_removes_its_files_when_its_parent_is_gone(tmp_p
     clock = iter(range(0, 100, 10))
     admin_tap.tap(out2, ["x"], "squeue", every_s=10, max_s=15, run=lambda argv: (0, "HPCB_NOW 1\n"),
                   sleep=lambda s: None, clock=lambda: float(next(clock)))
-    assert out2.exists() and not admin_tap.pid_path(out2).exists()   # a normal end: run_smoke.sh's trap removes the rest
+    assert out2.exists() and not admin_tap.pid_path(out2).exists()   # a normal end: the cell removes the rest
 
 
 def test_the_tap_cli_exits_when_the_pid_it_watches_dies(tmp_path):
@@ -171,29 +171,26 @@ def test_the_tap_cli_exits_when_the_pid_it_watches_dies(tmp_path):
     assert not [f for f in admin_tap.tap_files(out) if f.exists()]
 
 
-def test_run_suite_stops_an_abandoned_cells_tap_by_its_pid_file_and_only_that(tmp_path):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("run_suite", HERE.parent / "run_suite.py")
-    suite = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(suite)
+def test_the_suite_stops_an_abandoned_cells_tap_by_its_pid_file_and_only_that(tmp_path):
+    from agentic.cli import suite
     out = tmp_path / ".admin-tap-r9.jsonl"
     fake = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "admin_tap.py", "--out", str(out)])
     try:
         for f in admin_tap.tap_files(out):
             f.write_text("x\n")
         admin_tap.pid_path(out).write_text(f"{fake.pid}\n")
-        assert suite._stop_admin_tap("r9", runs=tmp_path) == f"stopped tap pid {fake.pid}"
+        assert suite.stop_admin_tap("r9", runs=tmp_path) == f"stopped tap pid {fake.pid}"
         assert fake.wait(timeout=10) != 0 and not [f for f in admin_tap.tap_files(out) if f.exists()]
     finally:
         fake.kill()
     # a pid that is no longer this cell's tap (reused) is left alone; the files still go
     admin_tap.pid_path(out).write_text(f"{os.getpid()}\n")
-    assert "is not this cell's tap" in suite._stop_admin_tap("r9", runs=tmp_path, kill=lambda *a: pytest.fail("killed"))
-    assert suite._stop_admin_tap("r10", runs=tmp_path) == "no tap"
+    assert "is not this cell's tap" in suite.stop_admin_tap("r9", runs=tmp_path, kill=lambda *a: pytest.fail("killed"))
+    assert suite.stop_admin_tap("r10", runs=tmp_path) == "no tap"
 
 
 def test_a_tap_whose_own_parent_dies_is_re_parented_and_ends(tmp_path):
-    # run_smoke.sh passes its own pid, the tap's parent: killed outright it may linger as a zombie its own parent has not
+    # the cell passes its own pid, the tap's parent: killed outright it may linger as a zombie its own parent has not
     # reaped yet — the tap is re-parented all the same, and that is enough
     out = tmp_path / ".admin-tap-r4.jsonl"
     stub = tmp_path / "admin.sh"

@@ -5,7 +5,7 @@ shaped by what the facility's template renders: init_blocks 0, min_blocks 0, max
 per accelerator (available_accelerators 2), its own user endpoint by a token in worker_init (the fake's schema is
 strict, Anvil's contract). Fake cluster, `pbs_mep` profile (our identity mapped to `hpcbmep`); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs_mep ./agentic/run_smoke.sh mep_campaign_drain_only
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs_mep python -m agentic run mep_campaign_drain_only
 
 The fake's template renders `drain_period` since this phase: set the cluster up again (`up.sh --reset-cluster`, or
 `down.sh --wipe`) before the first run.

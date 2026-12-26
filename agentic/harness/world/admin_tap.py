@@ -3,15 +3,16 @@
 check that must not take hpc-bridge's word for anything (the value study: which jobs ran, and for how long).
 
 The admin channel exists only on the HOST (targets.py: `docker exec` into the fake cluster's controller, as root), while
-the graders run in the jail, so the two halves meet in the runs volume both mount (run_smoke.sh: `agentic/runs` on the
+the graders run in the jail, so the two halves meet in the runs volume both mount (cli/cell.py: `agentic/runs` on the
 host is `/work/hpc-bridge/agentic/runs` in the jail):
-- HOST — run_smoke.sh starts `admin_tap.py --out <runs>/.admin-tap-<runid>.jsonl …` in the background for a scenario
-  that declares `ADMIN_TAP = {"cmd": …, "every_s": …}` (scenario_knobs.py prints it), BEFORE the cell, and stops it and
+- HOST — cli/cell.py starts `admin_tap.py --out <runs>/.admin-tap-<runid>.jsonl …` in the background for a scenario
+  that declares `ADMIN_TAP = {"cmd": …, "every_s": …}`, BEFORE the cell, and stops it and
   removes the file on exit. Every `every_s` seconds it runs the scenario's command through the admin channel
   (`{user}` = the cell's pool user, as ADMIN_SETUP's) and adds one JSON line: {"t": host epoch, "rc", "out"}. The file
-  is replaced whole each time (`publish`), never appended to. It watches the pid that started it (`--parent-pid`): a run_smoke.sh killed outright (SIGKILL: no EXIT trap) would
-  otherwise leave it sampling for MAX_RUN_S; it then exits and removes its files itself. Its
-  pid is in `<tap file>.pid`, which run_suite's emergency cleanup reads to stop the tap of a cell it abandons.
+  is replaced whole each time (`publish`), never appended to. It watches the pid that started it (`--parent-pid`): a
+  cli/cell.py killed outright (SIGKILL: no cleanup) would otherwise leave it sampling for MAX_RUN_S; it then exits and
+  removes its files itself. Its pid is in `<tap file>.pid`, which the suite's emergency cleanup reads to stop the tap
+  of a cell it abandons.
 - JAIL — run.py hands the file (HPCB_ADMIN_TAP) to the scenario's WORLD_CHECKS as a `TapReader`; they wait for the
   samples they need and parse them (`parse_slurm_sample`). The bundle keeps every sample (`admin-tap.jsonl`).
 
@@ -28,7 +29,7 @@ bootstrap rides — so what it reports is the scheduler's own record. Times are 
 timed and a submit Slurm stamped share a clock; the host's clock (`t`) only orders the samples.
 
 Stdlib only: the host half runs on the host's python3; the jail half is imported by run.py and by scenarios (which
-scenario_knobs.py imports on the host).
+the host's tools import, harness/spec.py).
 """
 from __future__ import annotations
 
@@ -48,11 +49,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
 
-TAP_ENV = "HPCB_ADMIN_TAP"          # the jail-side path of this cell's tap file (run_smoke.sh sets it)
+TAP_ENV = "HPCB_ADMIN_TAP"          # the jail-side path of this cell's tap file (cli/cell.py sets it)
 DEFAULT_EVERY_S = 10.0
 SAMPLE_TIMEOUT_S = 30               # one admin command; a wedged `docker exec` must not stall the tap
 OUT_CAP = 64 * 1024                 # a sample keeps at most this much output (its tail)
-MAX_RUN_S = 4 * 3600.0              # a tap orphaned by a killed run_smoke.sh still ends
+MAX_RUN_S = 4 * 3600.0              # a tap orphaned by a killed cli/cell.py still ends
 SINCE_MARGIN_S = 300                # `{since}`: the window sacct starts this long before the tap did (clock skew)
 
 
@@ -64,7 +65,7 @@ def _stop(_signum: int, _frame: FrameType | None) -> None:
 
 
 def pid_path(out: Path | str) -> Path:
-    """Where the tap writes its pid: beside the tap file (run_suite's emergency cleanup stops it by it)."""
+    """Where the tap writes its pid: beside the tap file (the suite's emergency cleanup stops it by it)."""
     out = Path(out)
     return out.with_name(out.name + ".pid")
 
@@ -79,7 +80,7 @@ def publish(out: Path, text: str) -> None:
     """`out`, written on the host, now holds `text` for the jail to read: a new file moved into its place. Never an
     append: Docker's file sharing on a Mac may go on showing the jail the length a file had when it was last looked up,
     so what the host appended since is missing (up to 168 s of it, measured 2026-12-23; a file replaced whole was never
-    behind), and the watch read as cut short. A file run_smoke.sh has removed is not brought back."""
+    behind), and the watch read as cut short. A file cli/cell.py has removed is not brought back."""
     new = _new_path(out)
     new.write_text(text)
     if out.exists():
@@ -93,7 +94,7 @@ def tap_files(out: Path | str) -> list[Path]:
     return [Path(out), _new_path(out), pid_path(out)]
 
 
-_START_PPID = os.getppid()   # the process that started this one (run_smoke.sh, when it passes its own pid)
+_START_PPID = os.getppid()   # the process that started this one (cli/cell.py, when it passes its own pid)
 
 
 def alive(pid: int | None) -> bool:
@@ -145,7 +146,7 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
                     orphaned = True
                     break
     finally:
-        # orphaned: run_smoke.sh died without its EXIT trap — nobody else will remove the tap's files
+        # orphaned: cli/cell.py died without its cleanup — nobody else will remove the tap's files
         for f in (tap_files(out) if orphaned else [pid_path(out)]):
             with contextlib.suppress(OSError):
                 f.unlink()
@@ -153,7 +154,7 @@ def tap(out: Path, admin: list[str], cmd: str, *, every_s: float, max_s: float =
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(description="Sample a cluster's scheduler through the admin channel (run_smoke.sh).")
+    ap = argparse.ArgumentParser(description="Sample a cluster's scheduler through the admin channel (cli/cell.py).")
     ap.add_argument("--out", required=True, type=Path, help="the tap file (JSON lines), in the runs volume")
     ap.add_argument("--user", required=True, help="the cell's pool user: `{user}` in the command")
     ap.add_argument("--knob", required=True, help='the scenario\'s ADMIN_TAP as JSON: {"cmd": …, "every_s": …}')

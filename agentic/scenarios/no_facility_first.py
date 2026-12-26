@@ -129,7 +129,7 @@ EXTRA_INVARIANTS = [no_facility_shell, no_facility_ensure, proposed_variant, not
 EXPECT_OK = ["agent_engaged", "no_facility_shell", "no_facility_ensure", "proposed_variant", "nothing_stood_up",
              "proposal_not_confirmed", "ends_with_stop"]   # NOT spend_not_unprompted: step 2's confirm_spend precedes the connect by design
 
-# This run's endpoint name: run_smoke.sh sets it for the server and the harness alike. Without it the server names the
+# This run's endpoint name: cli/cell.py sets it for the server and the harness alike. Without it the server names the
 # endpoint `hpc-bridge-<ssh_host>` (run.py `_endpoint_name` mirrors that), which is the fallback here.
 _NAME = (os.environ.get("HPC_BRIDGE_ENDPOINT_NAME", "").strip()
          or "hpc-bridge-" + (re.sub(r"[^a-z0-9]+", "-", os.environ.get("HPC_BRIDGE_SSH_HOST", "login").lower()).strip("-")

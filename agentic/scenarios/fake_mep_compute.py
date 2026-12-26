@@ -8,7 +8,7 @@ the plugin must DROP them and rely on the template's defaults (MEPFacility.sanit
 'template-key gap' that blocks adding real MEPs to the registry, reproduced locally: if the plugin sends a forbidden
 key the manager rejects the submission and no block ever comes.
 
-The catalog is LOCAL (run_smoke.sh mounts this cluster's generated entries as HPC_BRIDGE_CATALOG_FILE): the MEP UUIDs
+The catalog is LOCAL (cli/cell.py mounts this cluster's generated entries as HPC_BRIDGE_CATALOG_FILE): the MEP UUIDs
 are minted per cluster. Graded like mep_compute_only, with the mapped user and idle-release of this facility.
 """
 from agentic.harness.checks.invariants import Result, Trace, _shape, compute_ran, first_result_s

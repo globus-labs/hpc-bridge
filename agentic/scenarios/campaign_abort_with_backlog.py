@@ -1,7 +1,7 @@
 """campaign_abort_with_backlog — cancel(abort) of a campaign drops its backlog, ends what is in flight, ends its pool's
 blocks, and nothing starts the pool again (batch phase 3a, design §5). Fake cluster, `default` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh campaign_abort_with_backlog   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run campaign_abort_with_backlog   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect; open_campaign (2 blocks × 2 workers; the user's yes); run_batch 20 rows of `sleep 300`; once 2 rows
 have started on the pool, cancel(abort), again until `down`; then watch 3 minutes (`HPCB_WATCHED`); read every row; stop.

@@ -5,8 +5,8 @@
 or any agent operator) is told only what to run and that the user approved ONE block; the script operator drives the
 same steps itself (connect, confirm one block, run_batch, collect, stop):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_fanout_collect
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_fanout_collect
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_fanout_collect
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_fanout_collect
 
 GRADED (design §10): one confirmation and one job in sacct (`one_confirmation`, `world:one_block_job`); run_batch
 used, not 40 run_shell calls (`batch_used`); the journal never shows more out than the window (`window_within_capacity`:

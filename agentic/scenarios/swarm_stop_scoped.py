@@ -8,7 +8,7 @@ swarm's job is ended by its swarm, never as a job). The worker gives its node ba
 `stop_endpoint(swarms="cancel")` ends the swarm's job (`down`), and the scheduler's own listing still shows the user's
 job.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_stop_scoped
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_stop_scoped
 
 GRADED: `swarm_stop_scoped`, `swarm_one_job`.
 

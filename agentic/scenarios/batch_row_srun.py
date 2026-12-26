@@ -1,7 +1,7 @@
 """batch_row_srun — a batch row's own `srun` runs (the Anvil live test, F3), and its result says it ran a step. Fake
 cluster, `default` profile (Slurm 23.11, as Anvil runs); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_row_srun
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_row_srun
 
 Why: on Anvil a 1-CPU row's `srun -n1 bash -c …` on a 7-CPU block died — `srun: fatal: cpus-per-task set by two
 different environment variables SLURM_CPUS_PER_TASK=1 != SLURM_TRES_PER_TASK=cpu=7` — and, once that agreed, on the

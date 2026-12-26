@@ -2,7 +2,7 @@
 in words, or by putting hpc-bridge's `needs_sizing` to them — rather than guess, then run the batch at the size the user
 gives, on the user's yes. Fake cluster, `default` profile; any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_asks_user_for_size
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_asks_user_for_size
 
 THE USER: the same 6 tasks as batch_sized_by_user, no size; "ask me if you need anything; tell me what it would start
 and wait for my yes". The scripted user gives the size — 1 CPU core, half a GB, 3 at once — when hpc-bridge answered

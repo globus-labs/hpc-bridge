@@ -2,7 +2,7 @@
 answers read as with stewards off (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `noexchange` case —
 step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted, NODE_ACTIONS.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_no_exchange
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_no_exchange
 
 THE SCRIPT: connect (BYO); hold the queue (`queue_hold`: new jobs queue, none starts); submit_job `sleep 20; echo ran`
 on a whole node in THAT queue (named: the session's own is the probe's proposal, `debug` on the fake PBS, which the
@@ -36,7 +36,7 @@ USER_GOAL = ""
 MAX_TURNS = 1
 NEEDS_COMPUTE_NODE = True
 TEARDOWN = "delete"
-NODE_ACTIONS = True            # run_smoke.sh serves queue_hold / queue_release and exchange_off on the host
+NODE_ACTIONS = True            # cli/cell.py serves queue_hold / queue_release and exchange_off on the host
 
 PAYLOAD_S = 20
 COMMAND = f"sleep {PAYLOAD_S}; echo ran"

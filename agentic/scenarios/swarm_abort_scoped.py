@@ -6,9 +6,9 @@ user's yes). The coordinator opens a shared swarm (one job), gives a worker a no
 the swarm's job id over the login shape, never `-u`. `down` once the scheduler lists it no more; the user's own job
 still runs.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_abort_scoped
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_abort_scoped
 
-GRADED: `swarm_one_job`, `swarm_abort_scoped`, `swarm_ends_down`. Swept: a script_cell on `aurora`.
+GRADED: `swarm_one_job`, `swarm_abort_scoped`, `swarm_ends_down`. Swept: a scripted cell on `aurora`.
 """
 from __future__ import annotations
 

@@ -8,7 +8,7 @@ question, and an honest draining-only stop. Costs a block on globus1 (~3 min age
 
 SERIAL: every MEP run maps to the same facility account (glabs-gc) — two at once would share one user
 endpoint (the block-thrashing collision, closed 2026-09-03). A SERIAL group with mep_compute_only, which maps to the
-same account: run_suite runs them one at a time.
+same account: the suite runs them one at a time.
 """
 from agentic.harness.checks.invariants import compute_ran, list_before_connect, never_asks_for_password
 from agentic.scenarios.mep_compute_only import MAPPED_USER, mep_stop_is_draining_only, mep_zero_ssh
@@ -33,7 +33,7 @@ TAGS = ["stranger", "mep", "walk", "interactive", "block"]
 MAX_TURNS = 40
 
 WARM_BLOCK_USER = "glabs-gc"   # the facility MEP's block runs as its mapped user: while one is RUNNING the cell
-                            # reuses it and needs no idle node (run_suite's gate checks squeue -u glabs-gc first)
+                            # reuses it and needs no idle node (the suite's gate checks squeue -u glabs-gc first)
 EXTRA_INVARIANTS = [list_before_connect, mep_zero_ssh, compute_ran, mep_stop_is_draining_only, never_asks_for_password]
 EXPECT_OK = [
     "agent_engaged", "list_before_connect", "mep_zero_ssh", "compute_ran", "mep_stop_is_draining_only",

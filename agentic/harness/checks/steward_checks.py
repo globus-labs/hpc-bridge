@@ -91,7 +91,7 @@ END = {("exit", "slurm"): ("FAILED", "3"), ("exit", "pbs"): ("FAILED", "3"),
 LEDGER = {"exit": ("exited", None), "cancel": ("ending", "signal"), "walltime": ("ending", "walltime")}
 
 
-# ---- the cluster this cell runs on (run_smoke.sh's HPCB_TARGET_CAPS) -----------------------------------------------------
+# ---- the cluster this cell runs on (cli/cell.py's HPCB_TARGET_CAPS) -----------------------------------------------------
 
 caps = bc.target_caps
 scheduler = bc.target_scheduler

@@ -3,7 +3,7 @@
 The bundles' messages.jsonl is the grading substrate, so invariant changes can be validated
 against every past run without re-running any agent:
 
-    uv run python -m agentic.harness.regrade [runs_dir]
+    uv run python -m agentic regrade [runs_dir] [--strict]
 
 For each bundle: rebuild the Trace, run the universal registry + the scenario's
 EXTRA_INVARIANTS, and diff per-invariant verdicts against what record.json stored (world:
@@ -16,6 +16,7 @@ builds graders from it at import — the canary cells' nonce comes from HPCB_RUN
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -204,7 +205,7 @@ def _rows(d: Path) -> list:
 
 
 def _preflight(rec: dict) -> str | None:
-    """A cell run_smoke.sh never launched — its ALCF probe found the model endpoint unhealthy (alcf_probe.py) — keeps the
+    """A cell cli/cell.py never launched — its ALCF probe found the model endpoint unhealthy (alcf_probe.py) — keeps the
     probe's reason: there is no run to re-derive anything from."""
     pre = next((g for g in rec.get("grading", []) if g.get("name") == PREFLIGHT_ROW and not g.get("ok")), None)
     return None if pre is None else str(pre.get("detail") or "the model endpoint was unhealthy before launch")
@@ -244,7 +245,7 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
         old = {g["name"]: g["ok"] for g in rec.get("grading", [])
                if not g["name"].startswith("world:")}
         pre = _preflight(rec)
-        if pre is not None:   # run_smoke.sh never launched the cell (its ALCF probe): nothing to re-grade
+        if pre is not None:   # cli/cell.py never launched the cell (its ALCF probe): nothing to re-grade
             now_infra += 1
             print(f"[INFRA] {d.name}  (not launched)\n        INFRA: {pre[:200]}")
             continue
@@ -315,6 +316,15 @@ def regrade(runs_dir: Path, *, strict: bool = False) -> int:
     return 1 if (strict and now_failing) else 0
 
 
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="python -m agentic regrade", allow_abbrev=False, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("runs_dir", nargs="?", type=Path, default=SCENARIOS_DIR.parent / "runs",
+                        help="the folder of stored bundles (default: agentic/runs)")
+    parser.add_argument("--strict", action="store_true", help="exit 1 when a stored run would now grade FAIL")
+    args = parser.parse_args(argv)
+    return regrade(args.runs_dir, strict=args.strict)
+
+
 if __name__ == "__main__":
-    argv = [a for a in sys.argv[1:] if a != "--strict"]
-    sys.exit(regrade(Path(argv[0]) if argv else SCENARIOS_DIR.parent / "runs", strict="--strict" in sys.argv))
+    sys.exit(main(sys.argv[1:]))

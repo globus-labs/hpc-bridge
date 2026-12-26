@@ -3,7 +3,7 @@ container last went down — and nothing else.
 
 Why (free sweep 2026-10-16): every fake-MEP cell maps to `hpcbmep` with the same user-endpoint config, so they share ONE
 user endpoint dir on the persistent `/home` (`~hpcbmep/.globus_compute/uep.<manager uuid>.<config hash>/`). The next
-operator's run_suite ran bin/up.sh, whose `docker compose up -d --build` recreated the stack; that killed the previous
+operator's suite ran bin/up.sh, whose `docker compose up -d --build` recreated the stack; that killed the previous
 cell's user endpoint and left its `daemon.pid` behind. When the next cell's first task came, the manager forked the user
 endpoint and globus-compute-endpoint refused to start it ("Another instance of this endpoint is running", rc 73), since
 the file was younger than 3 heartbeats. codex got its endpoint 45 s late; hermes21 never got one; both cells failed.

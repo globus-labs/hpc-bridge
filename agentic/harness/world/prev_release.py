@@ -17,7 +17,7 @@ Versions order numerically, pre-releases included (`version_key`: 0.1.20-beta.10
 after its pre-releases).
 
 Two halves:
-- HOST — run_smoke.sh and run_suite.py run `prev_release.py export <repo>` before `docker build`: each slot's
+- HOST — cli/cell.py and cli/suite.py run `prev_release.py export <repo>` before `docker build`: each slot's
   installable tree (`git archive` at its release commit: pyproject.toml, uv.lock, src/, skills/, README.md, LICENSE)
   goes to `agentic/.prev-release/<slot>/src/`, with its VERSION, COMMIT and DATE (the commit's date, UTC) beside it
   (gitignored; a slot already at its commit is left as it is). The Dockerfile copies the dir to /opt/hpcb-prev and

@@ -3,11 +3,11 @@
 
 One preset carries every target-specific fact together (ssh host as the JAIL reaches it, node count, the endpoint
 name prefix, the pool key, the docker network the jail must join, how the HOST reaches the cluster for probes and
-cleanup), so the two targets can never be half-mixed. Selected by HPCB_TARGET (default globus1); run_suite's
-`--target` sets it for every cell. Importable on the host (no SDK) and in the jail; also a CLI that prints shell
-assignments for run_smoke.sh:
+cleanup), so the two targets can never be half-mixed. Selected by HPCB_TARGET (default globus1); the suite's
+`--target` sets it for every cell. Importable on the host (no SDK) and in the jail. As a command it prints the pool key's
+default for a shell (agentic/sweep_pool_user.sh):
 
-    eval "$(python3 -m agentic.harness.world.targets fake)"   # HPCB_T_SSH_HOST=login HPCB_T_NETWORK=hpcb-fake_default …
+    eval "$(python -m agentic.harness.world.targets fake)"   # HPCB_T_KEY_DEFAULT=…
 
 Prompts name the login host as `{ssh_host}`; `fill_prompt` substitutes it (and `{facility}`) literally — never
 str.format, a prompt may embed braces of its own.
@@ -55,13 +55,13 @@ class Target:
     profile: str | None = None                        # fake: the active cluster profile (profiles/<name>/)
     capabilities: dict = field(default_factory=dict)  # what this cluster offers (a scenario's REQUIRES is matched against it)
     # Host-side ADMIN channel: argv prefix that runs one shell command AS THE CLUSTER ADMIN (root on the controller).
-    # A scenario's ADMIN_SETUP/ADMIN_CLEANUP run through it (run_smoke.sh, `{user}` = the cell's pool user) — the
+    # A scenario's ADMIN_SETUP/ADMIN_CLEANUP run through it (cli/cell.py, `{user}` = the cell's pool user) — the
     # cluster-side world changes a pool user cannot make (an association submit limit, a drained node). Only the
     # fake cluster has one (docker exec into the scheduler's controller: slurmctld, or pbsserver on a PBS profile); on a
-    # real facility we are not the admin → None, and run_suite skips the cell.
+    # real facility we are not the admin → None, and the suite skips the cell.
     admin_argv: tuple[str, ...] | None = None
     # Host-side command printing this cluster's LOCAL CATALOG (seed-format YAML) — a profile with facility MEPs minted
-    # per cluster declares it ([catalog] cmd); run_smoke.sh mounts the output into the jail as HPC_BRIDGE_CATALOG_FILE.
+    # per cluster declares it ([catalog] cmd); cli/cell.py mounts the output into the jail as HPC_BRIDGE_CATALOG_FILE.
     catalog_cmd: str | None = None
     # MFA profiles: the fixture TOTP secret every pool user is enrolled with ([totp] secret) — handed to the human-sim.
     totp_secret: str | None = None
@@ -96,7 +96,7 @@ def load_profile(name: str) -> dict:
     caps = man.setdefault("capabilities", {})
     caps.setdefault("catalog", "local" if (man.get("catalog") or {}).get("cmd") else "registry")
     # DERIVED capability `exchange`: compute on a personal route is a job of hpc-bridge's own, reached over an Academy
-    # exchange, so run_smoke.sh starts Academy's own exchange server beside every cell on the fake cluster. (globus1 has
+    # exchange, so cli/cell.py starts Academy's own exchange server beside every cell on the fake cluster. (globus1 has
     # none: personal compute there takes the hosted exchange and its Globus consent.)
     caps.setdefault("exchange", "academy")
     return man
@@ -187,23 +187,7 @@ def fill_prompt(text: str, *, facility: str, ssh_host: str) -> str:
 
 
 def main(argv: list[str]) -> int:
-    t = get(argv[0] if argv else None)
-    for k, v in (("NAME", t.name), ("SSH_HOST", t.ssh_host), ("NODES", t.nodes), ("EP_PREFIX", t.endpoint_prefix),
-                 ("KEY_DEFAULT", t.default_key), ("NETWORK", t.docker_network or ""), ("PROFILE", t.profile or "")):
-        print(f"HPCB_T_{k}={v}")
-    print(f"HPCB_T_CAPS_JSON={json.dumps(t.capabilities, separators=(',', ':'))!r}")
-    print(f"HPCB_T_ADMIN_ARGV={shlex.quote(shlex.join(t.admin_argv)) if t.admin_argv else ''}")  # '' = no admin channel
-    print(f"HPCB_T_CATALOG_CMD={shlex.quote(t.catalog_cmd) if t.catalog_cmd else ''}")  # empty = the registry is the catalog
-    print(f"HPCB_T_HARNESS_SSH_PORT={t.capabilities.get('harness_ssh_port', 22)}")  # the world channel's sshd port
-    print(f"HPCB_T_TOTP_SECRET={shlex.quote(t.totp_secret) if t.totp_secret else ''}")  # empty = no MFA fixture
-    # the network topology (fake only; empty on globus1): its name, the plan the jail installs (topology.install), the
-    # extra `docker run` args (a shell-quoted word list), and the container the running stack must have for it
-    plan = t.topology_plan or {}
-    print(f"HPCB_T_TOPOLOGY={t.topology or ''}")
-    print(f"HPCB_T_TOPOLOGY_PLAN={shlex.quote(json.dumps(plan, separators=(',', ':'))) if plan else ''}")
-    print(f"HPCB_T_DOCKER_ARGS={shlex.quote(shlex.join(plan.get('docker_args') or []))}")
-    print(f"HPCB_T_TOPOLOGY_SERVICE={plan.get('service') or ''}")
-    print(f"HPCB_T_TOPOLOGY_ISOLATE={'1' if plan.get('isolate') else ''}")   # the jail joins an isolating netns
+    print(f"HPCB_T_KEY_DEFAULT={shlex.quote(get(argv[0] if argv else None).default_key)}")
     return 0
 
 

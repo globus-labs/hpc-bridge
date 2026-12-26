@@ -10,7 +10,7 @@ partition names (debug, regular, …), misses the suffixed ones, and falls back 
 name. The `nersc` profile carries that partition list and that submit filter (job_submit.lua).
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh partition_proposal_policy
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run partition_proposal_policy
 
 The SCRIPT connects once (the probe's proposal; nothing is confirmed, nothing started). The world check
 `world:proposed_terms_accepted` writes the proposal's block terms as a batch script — `#SBATCH --partition=<proposed>`,

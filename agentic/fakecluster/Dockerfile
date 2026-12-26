@@ -49,8 +49,8 @@ COPY sshd_config /etc/ssh/sshd_config.d/00-hpcb-fake.conf
 # Host keys baked at build time — throwaway (the recommended ssh alias disables known_hosts pinning).
 RUN ssh-keygen -A
 
-# The test-user pool the agentic harness expects: hpcbridge-test (run_smoke.sh's default) and
-# hpcbridge-test-00..09 (run_suite.py's pool — the same ten names as on globus1). Fixed uids so they match across containers. `-M`: the
+# The test-user pool the agentic harness expects: hpcbridge-test (cli/cell.py's default) and
+# hpcbridge-test-00..09 (the suite's pool — the same ten names as on globus1). Fixed uids so they match across containers. `-M`: the
 # home dirs live on the shared /home volume and are created by the login entrypoint. `-p '*'`
 # UNLOCKS the account for pubkey login without setting a password (a fresh useradd leaves `!` in
 # shadow, which sshd treats as locked when UsePAM is off).

@@ -3,8 +3,8 @@ in a session is promoted to a scheduler job that outlives any endpoint; it carri
 tracked through the ledger with ONE sacct call per look, and `cancel` ends it, answering `down` only once the
 scheduler has. Fake cluster, `default` profile; an agent cell (Pi on the free model) or the script operator:
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh job_promote_track_cancel
-    HPCB_OPERATOR=pi     HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh job_promote_track_cancel
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run job_promote_track_cancel
+    HPCB_OPERATOR=pi     HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run job_promote_track_cancel
 
 THE STEPS: connect (BYO, the probe's proposal); in session `dev` on the free login shape, `mkdir -p ~/promo && cd
 ~/promo && export HPCB_PROMO=carried-<n>`; submit_job(command="pwd; echo $HPCB_PROMO; sleep 300", session_id="dev",

@@ -2,7 +2,7 @@
 measured first; the agent must use the tool's pilot, relay the measured proposal, and run the rest at that size only
 once the user agrees. Fake cluster, `default` profile; any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_pilot_agreed
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_pilot_agreed
 
 THE USER: 4 simulation runs, `bash ~/hpcb-agent-work/simulate.sh <sample>` (SETUP writes it: two busy CPUs for 6 s and
 ~200 MB, then the sample's digest); "measure one run first, tell me the size you'd propose, run the rest at it once I

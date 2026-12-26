@@ -4,7 +4,7 @@ only on the user's yes (batch phase 1, design §4 "Recovery after a restart", re
 `ops.restart_server()` (a SIGKILL — no shutdown, nothing flushed — then a new server on the same state directory and
 journal), which a PHASES chain (a fresh agent per phase, each server ended cleanly) cannot do.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_restart_resume   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_restart_resume   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block, run_batch 8 rows of `sleep 20` (non-idempotent); once 3 are done, KILL the
 server. The new server: `status` first (it must list every row and ask again, admitting nothing: spend_confirmed lived

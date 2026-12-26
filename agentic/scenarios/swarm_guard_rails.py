@@ -8,10 +8,10 @@ it holds); a worker tries to assign; a worker runs on the other's node; a worker
 after a worker gives its node back, a call with its old handle (a ghost: the harness resumed the conversation). The
 worker's next node comes with a new handle. The coordinator aborts the swarm.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_guard_rails
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_guard_rails
 
 GRADED: `swarm_per_agent_max`, `swarm_worker_no_assign`, `swarm_worker_other_node`, `swarm_ghost_never_reattaches`,
-`swarm_node_submit_refused`. Swept: a script_cell on `aurora` (see swarm_shared_assign_release).
+`swarm_node_submit_refused`. Swept: a scripted cell on `aurora` (see swarm_shared_assign_release).
 """
 from __future__ import annotations
 

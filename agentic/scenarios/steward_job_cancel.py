@@ -2,7 +2,7 @@
 what the fake scheduler's cancel gives it (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `scancel` case
 — step 3). Fake cluster, the `stewards` profile (or `stewards_pbs`); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_job_cancel
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_job_cancel
 
 WHAT THE FAKE CLUSTER DOES (harness/checks/steward_checks.py, measured 2026-12-14): its Slurm (proctrack/linuxproc,
 KillWait=30) and its PBS both send SIGTERM to every process of the job on a cancel and SIGKILL only after their grace,

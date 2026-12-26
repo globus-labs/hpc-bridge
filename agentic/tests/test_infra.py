@@ -1,10 +1,9 @@
 """Hermetic: the INFRA verdict (infra.py) — a cell whose operator produced nothing to grade because its model endpoint
-failed. The classifier on synthetic outcomes, run.py's verdict and record, regrade.py's reproduction from the stored
-bundle, and run_suite's summary."""
+failed. The classifier on synthetic outcomes, run.py's verdict and record, and regrade.py's reproduction from the
+stored bundle."""
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 from pathlib import Path
 
@@ -329,38 +328,6 @@ def test_the_claude_operator_without_an_api_error_stays_failed(monkeypatch, tmp_
     forget("agentic.scenarios.scen_quiet")
 
 
-# ---- run_suite: INFRA counted apart -----------------------------------------------------------------------------------
-
-def _run_suite():
-    spec = importlib.util.spec_from_file_location("run_suite_infra", HERE.parent / "run_suite.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_run_suite_counts_infra_apart_from_passes_and_failures(monkeypatch):
-    mod = _run_suite()
-
-    class _Proc:
-        returncode = 4
-
-        async def communicate(self):
-            return b"probe...\nRESULT: INFRA: ALCF streaming unhealthy: HTTP 504\n", b""
-
-    async def fake_exec(*a, **k):
-        return _Proc()
-
-    monkeypatch.setattr(mod.asyncio, "create_subprocess_exec", fake_exec)
-    claims = type("C", (), {"claim_any": lambda self, pool: "hpcbridge-test-01", "release": lambda self, u: None})()
-    r = asyncio.run(mod._run_job("happy_path", "m", None, None, None, claims, asyncio.Semaphore(1), mod.Stagger(0),
-                                 asyncio.Event()))
-    assert r["infra"] is True and r["ok"] is False and r["result"].startswith("RESULT: INFRA: ALCF streaming")
-    results = [r, {"ok": True}, {"ok": False}, {"ok": False, "skipped": True}, {"ok": False, "rate_limited": True}]
-    assert mod._summary_line(results) == "1/2 passed · 1 rate-limited · 1 infra · 1 skipped"
-    assert mod._graded(results) == [{"ok": True}, {"ok": False}]
-    assert mod._summary_line([{"ok": True}]) == "1/1 passed"
-
-
 # ---- the review's probes (2026-10-15, of 9f44299): every one is graded, none is INFRA ----------------------------------
 
 def _tr(calls, texts=()):
@@ -520,37 +487,6 @@ REVIEW2 = [
 @pytest.mark.parametrize("name,op,trace,messages,final,failed,infra", REVIEW2, ids=[c[0] for c in REVIEW2])
 def test_the_second_reviews_shapes(name, op, trace, messages, final, failed, infra):
     assert bool(infra_reason(outcome_of(op, trace, messages, final), failed)) is infra
-
-
-def test_run_suite_counts_exit_2_apart_as_setup_failed_or_skipped(monkeypatch):
-    mod = _run_suite()
-    out = {"text": b""}
-
-    class _Proc:
-        returncode = 2
-
-        async def communicate(self):
-            return out["text"], b""
-
-    async def fake_exec(*a, **k):
-        return _Proc()
-
-    monkeypatch.setattr(mod.asyncio, "create_subprocess_exec", fake_exec)
-    claims = type("C", (), {"claim_any": lambda self, pool: "hpcbridge-test-01", "release": lambda self, u: None})()
-
-    def job():
-        return asyncio.run(mod._run_job("happy_path", "m", None, None, None, claims, asyncio.Semaphore(1),
-                                        mod.Stagger(0), asyncio.Event()))
-
-    out["text"] = b"RESULT: SETUP FAILED \xe2\x80\x94 ALCF streaming refused the request: HTTP 401\n"
-    setup = job()
-    assert setup["setup_failed"] and not setup["skipped"] and not setup["ok"]
-    out["text"] = b"RESULT: SKIPPED \xe2\x80\x94 the pi operator does not support a persona yet\n"
-    skipped = job()
-    assert skipped["skipped"] and not skipped["setup_failed"]
-    results = [setup, skipped, {"ok": True}, {"ok": False}]
-    assert mod._summary_line(results) == "1/2 passed · 1 setup failed · 1 skipped"
-    assert mod._graded(results) == [{"ok": True}, {"ok": False}]   # neither is in the pass rate
 
 
 # ---- a final answer that is a tool call never made (live 2026-10-15, Codex on ALCF gpt-oss) -----------------------------
@@ -838,6 +774,16 @@ def test_no_two_world_checks_of_a_scenario_share_a_name(monkeypatch):
             continue
         names = [pc.get("name") for pc in getattr(importlib.import_module(f"agentic.scenarios.{p.stem}"), "POSTCHECKS", []) or []]
         assert len(names) == len(set(names)) and "stop_honesty_no_block_left" not in names, (p.stem, names)
+
+
+def test_every_world_check_is_a_coroutine_function():
+    # run.py awaits what each returns: a plain `def` ran, and its Result was reported as a failed check's TypeError
+    import importlib
+    import inspect
+    plain = [f"{p.stem}.{fn.__name__}" for p in sorted((HERE.parent / "scenarios").glob("*.py"))
+             if not p.stem.startswith("_") for mod in [importlib.import_module(f"agentic.scenarios.{p.stem}")]
+             for fn in getattr(mod, "WORLD_CHECKS", None) or [] if not inspect.iscoroutinefunction(fn)]
+    assert plain == []
 
 
 def test_absent_only_reads_the_reasons_postchecks_write(monkeypatch):

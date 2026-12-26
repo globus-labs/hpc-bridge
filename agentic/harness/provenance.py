@@ -167,7 +167,7 @@ def write_run_record(
                 if isinstance(row, dict) and t_at is not None:
                     row = {**row, "__t__": t_at}   # arrival stamp: offline turn latency (trace_adapter.trace_from_bundle)
                 fh.write(json.dumps(row, default=str) + "\n")
-        # Operator-specific side streams (e.g. the ACP client's event log, `acp-updates.jsonl`): one file each,
+        # Operator-specific side streams (e.g. the admin tap's samples, `admin-tap.jsonl`): one file each,
         # one JSON object per line, next to messages.jsonl.
         for name, rows in (extra_jsonl or {}).items():
             if rows is None:
@@ -298,7 +298,7 @@ def secret_material() -> dict[str, list[str]]:
     return out
 
 
-# The identity run_smoke.sh mounts read-only; entrypoint.sh copies it into the run's store, whose tokens the SDK then
+# The identity cli/cell.py mounts read-only; entrypoint.sh copies it into the run's store, whose tokens the SDK then
 # refreshes in place — so this file still holds the ORIGINAL tokens the run started from.
 _MOUNTED_GLOBUS_DB = Path("/run/secrets/storage.db")
 

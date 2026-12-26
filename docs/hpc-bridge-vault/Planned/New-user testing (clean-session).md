@@ -19,7 +19,7 @@ A normal `claude --plugin-dir .` inherits the maintainer's [[Home|auto-memory]],
 The wrapper opens **no SSH connection itself** — the agent connects only when you ask it to, and on an MFA facility it returns a `needs_preauth` `ssh -fN …` command for *you* to run once (the authentic flow). Any ControlMaster you open — that `needs_preauth` command, or a normal `ssh <host>` — is **shared** with the sandbox: its `cm/` is symlinked to `~/.hpc-bridge/cm`, since an SSH master is auth transport, not a hpc-bridge prior. Only the facility *cache* is isolated. `HPCB_CLEAN_FRESH=1` wipes the sandbox cache for a genuine first-connect (discovery) test. Auth uses the Claude **subscription** token (`CLAUDE_CODE_OAUTH_TOKEN`), which authenticates a fresh config dir without touching `~/.claude`.
 
 > [!note] Distinct from the Docker jail
-> This is the **interactive, MFA-capable** counterpart to the [[Agentic testing - Plan B (runtime sandbox)|Docker harness]] (`run_smoke.sh`): the jail has no `~/.ssh/config` (so it can't do a bastion/MFA two-hop) and runs the agent headless; clean-session runs on the host so the ControlMaster + `~/.ssh/config` work — the only way to drive a facility like [[Aurora (PBS + bastion) bring-up|Aurora]] by hand.
+> This is the **interactive, MFA-capable** counterpart to the [[Agentic testing - Plan B (runtime sandbox)|Docker harness]] (`python -m agentic run`): the jail has no `~/.ssh/config` (so it can't do a bastion/MFA two-hop) and runs the agent headless; clean-session runs on the host so the ControlMaster + `~/.ssh/config` work — the only way to drive a facility like [[Aurora (PBS + bastion) bring-up|Aurora]] by hand.
 
 ## The fresh *Globus* user — `scripts/fresh_user_session.sh` (2026-09-03)
 

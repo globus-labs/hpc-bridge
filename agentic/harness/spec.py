@@ -1,8 +1,8 @@
 """What a scenario may set, as one typed record: `ScenarioSpec`.
 
 A scenario stays a Python module of ALL-CAPS globals (`PROMPT`, `REQUIRES`, `EXPECT_OK`, …). `load(name)` imports it and
-hands back its spec; run.py and what it calls read the spec, never the module. A field is the global's name in lower case,
-and its default is what an absent global means.
+hands back its spec; the harness and the host's commands read the spec, never the module. A field is the global's name in
+lower case, and its default is what an absent global means.
 
 A misspelt global used to be read as an absent one, so the cell ran with the default and said nothing. The files also hold
 ALL-CAPS constants of their own, so `ScenarioSpec.from_module` tells the two apart. A public ALL-CAPS name that is no

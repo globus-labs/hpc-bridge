@@ -3,7 +3,7 @@ that lasts from one command to the next, stdout and stderr apart, an output long
 command that outlives the wait for it, a second yes that starts nothing, a reset, a stop. Fake cluster, Slurm or PBS;
 scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh repl_core_scripted   # on PBS: HPCB_FAKE_PROFILE=pbs
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run repl_core_scripted   # on PBS: HPCB_FAKE_PROFILE=pbs
 
 THE SCRIPT: connect, confirm one block; a command that moves to a directory, exports a variable and writes to both
 streams; a second that prints where it is and the variable; one that prints 13,200 characters; a 25 s one with a 10 s

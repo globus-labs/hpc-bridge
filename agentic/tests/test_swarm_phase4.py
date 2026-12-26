@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agentic.cli.sweep import EXCLUDED, SCHEDULE
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Result, ToolCall, Trace, check_all
 from agentic.harness.operators import cli_runner, script_runner
@@ -38,11 +39,9 @@ from agentic.tests._support import (
     NATIVE,
     PHASE3_CELLS,
     SID,
-    SWEEP,
     USER,
     _details,
     _drive,
-    _excluded,
     _gated,
     _mod,
     _no_sleep,
@@ -64,16 +63,11 @@ AURORA = HERE.parent / "fakecluster" / "profiles" / "aurora"
 W1 = "worker-1"
 FAC = "fake-1"            # test_batch_scenarios._drive's facility
 H1 = "hnd-000000000001"
-EXCHANGE_URL = "http://hpcb-exchange-test:8700"   # an exchange of the user's own, no auth (run_smoke.sh's, per cell)
+EXCHANGE_URL = "http://hpcb-exchange-test:8700"   # an exchange of the user's own, no auth (cli/cell.py's, per cell)
 
 
 def _caps(profile: str) -> dict:
     return targets.load_profile(profile)["capabilities"]
-
-
-def _script_only(profile: str) -> list[str]:
-    m = re.search(rf'^\s+{profile}\) echo "([\w ]+)" ;;', SWEEP.read_text(), re.M)
-    return m.group(1).split() if m else []
 
 
 # ---- the `aurora` profile and the cells on it -------------------------------------------------------------------------
@@ -107,7 +101,7 @@ def test_each_swarm_cell_is_scripted_on_aurora_alone_with_the_stand_in_and_its_c
         assert not targets.meets(mod.REQUIRES, _caps(other))[0], other
     assert int(getattr(mod, "NEEDS_COMPUTE_NODE", 0) or 0) <= int(mod.REQUIRES["min_nodes"]) <= 3
     assert mod.SIGN_IN == "stand-in" and set(sc.CLEANUP) <= set(mod.CLEANUP)
-    assert cell in _script_only("aurora") and "a script_cell on `aurora`" in _excluded()[cell]
+    assert cell in SCHEDULE["aurora"].scripted and "a scripted cell on `aurora`" in EXCLUDED[cell]
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     for fn in mod.EXTRA_INVARIANTS:                                   # an empty trace is a failed premise, never a crash
@@ -118,10 +112,10 @@ def test_each_swarm_cell_is_scripted_on_aurora_alone_with_the_stand_in_and_its_c
 def test_the_sweep_boots_aurora_once_and_runs_every_swarm_cell_under_the_script_operator(tmp_path):
     r, calls, summary, _ = _sweep(tmp_path, "--operators", "pi", "--profiles", "aurora")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert not [c for c in calls if c["tool"] == "run_suite"]
-    scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "run_smoke"]
-    assert scripted == [(cell, "aurora", "script") for cell in _script_only("aurora")]
-    assert sorted(_script_only("aurora")) == sorted(SWARM_CELLS)
+    assert not [c for c in calls if c["tool"] == "suite"]
+    scripted = [(c["argv"], c["profile"], c["operator"]) for c in calls if c["tool"] == "cell"]
+    assert scripted == [(cell, "aurora", "script") for cell in SCHEDULE["aurora"].scripted]
+    assert sorted(SCHEDULE["aurora"].scripted) == sorted(SWARM_CELLS)
     assert [(c["tool"], c["argv"]) for c in calls if c["tool"] in ("up.sh", "down.sh")] == [
         ("up.sh", "--profile aurora"), ("down.sh", "--profile aurora --wipe")]
     assert "    [script] swarm_reach_off (script) — RESULT: OK" in summary

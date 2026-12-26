@@ -1,15 +1,12 @@
 """Hermetic: the scripted operator (HPCB_OPERATOR=script, script_runner.py) — it refuses a scenario without a SCRIPT,
 records each step with its timestamps, builds the graded trace from hpc-bridge's journal (as the CLI operators do), and
-its wiring through run.py and run_smoke.sh. No server, no cluster: the MCP session is a stand-in that writes the journal
-row the real server would."""
+its wiring through run.py. No server, no cluster: the MCP session is a stand-in that writes the journal row the real
+server would."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
-import os
-import shutil
-import subprocess
 import types
 from pathlib import Path
 
@@ -239,111 +236,6 @@ def test_a_persona_is_refused_by_a_direct_caller_too(tmp_path, monkeypatch):
         asyncio.run(script_runner.run_scenario("p", repo_root=HERE, script=lambda ops: None, persona="cooperative"))
     with pytest.raises(ValueError, match="SCRIPT"):
         asyncio.run(script_runner.run_scenario("p", repo_root=HERE))
-
-
-# ---- run_smoke.sh: the script operator needs no credential and no ALCF probe; the exchange and the admin tap run beside
-# the cell -------------------------------------------------------------------------------------------------------------
-
-def _smoke(tmp_path, scenario, source="", **extra):
-    """run_smoke.sh against stub `docker` / `uv` (no image, no cell): the docker calls. `source`: a scenario of the
-    test's own, in a copy of the harness."""
-    root = tmp_path / "repo"
-    (root / "agentic" / "runs").mkdir(parents=True)
-    shutil.copy(HERE.parent / "run_smoke.sh", root / "agentic" / "run_smoke.sh")
-    (root / "agentic" / "__init__.py").touch()
-    for d in ("harness", "scenarios"):
-        if source:
-            shutil.copytree(HERE.parent / d, root / "agentic" / d, ignore=shutil.ignore_patterns("__pycache__", "test_*"))
-        else:
-            (root / "agentic" / d).symlink_to(HERE.parent / d)
-    if source:
-        (root / "agentic" / "fakecluster").symlink_to(HERE.parent / "fakecluster")
-        (root / "agentic" / "scenarios" / f"{scenario}.py").write_text(source)
-    stub = tmp_path / "bin"
-    stub.mkdir()
-    # `docker run` without -d is the jail; `docker exec` is the exchange's probe, or the admin channel
-    (stub / "docker").write_text(
-        '#!/usr/bin/env bash\necho "$*" >> "$STUB_DIR/docker.calls"\n'
-        'case "$1 $2" in "image inspect") echo sha256:stub ;; "inspect -f") echo 172.30.0.9 ;; esac\n'
-        'case "$1 $2" in "run -d") ;; "run "*) sleep "${STUB_CELL_S:-0}" ;; "exec "*) echo "HPCB_NOW 1792105000" ;; esac\n'
-        'exit 0\n')
-    (stub / "uv").write_text('#!/usr/bin/env bash\necho "$*" >> "$STUB_DIR/uv.calls"\nexit 0\n')
-    for f in ("docker", "uv"):
-        (stub / f).chmod(0o755)
-    key = tmp_path / "key"
-    key.write_text("not a key\n")
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("HPCB_", "HPC_BRIDGE_", "ALCF_", "CLAUDE_CODE", "ANTHROPIC"))}
-    env.update(PATH=f"{stub}:{env['PATH']}", STUB_DIR=str(tmp_path), HPCB_TEST_SSH_KEY=str(key), HPCB_SKIP_BUILD="1",
-               HPCB_RUNID="r1", HPCB_OPERATOR="script", **{"HPCB_TARGET": "fake", **extra})
-    r = subprocess.run(["bash", str(root / "agentic" / "run_smoke.sh"), scenario], env=env, capture_output=True,
-                       text=True, timeout=120)
-    calls = (tmp_path / "docker.calls").read_text() if (tmp_path / "docker.calls").exists() else ""
-    return r, calls, root
-
-
-def _jail(calls: str) -> str:
-    """The cell's own `docker run`."""
-    [line] = [ln for ln in calls.splitlines() if ln.startswith("run ") and ln.rstrip().endswith("--operator script")]
-    return line
-
-
-def test_run_smoke_runs_the_script_operator_without_any_credential_or_probe(tmp_path):
-    r, calls, _root = _smoke(tmp_path, "campaign_pool_scale_out", HPCB_FAKE_PROFILE="default")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "no model, no auth needed" in r.stdout and not (tmp_path / "uv.calls").exists()   # no ALCF probe
-    run = _jail(calls)
-    assert "-e HPCB_OPERATOR=script" in run and run.rstrip().endswith("campaign_pool_scale_out --operator script")
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in run and "ALCF_INFERENCE_TOKEN" not in run
-    assert "HPCB_ADMIN_TAP" not in run                                          # this scenario declares none
-
-
-@pytest.mark.parametrize("profile", ["default", "pbs", "stewards", "mep"])
-def test_run_smoke_gives_every_cell_of_the_fake_cluster_an_exchange_and_takes_it_away(tmp_path, profile):
-    r, calls, _root = _smoke(tmp_path, "happy_path_cell", source='PROMPT = "x"\n', HPCB_FAKE_PROFILE=profile)
-    assert r.returncode == 0, r.stdout + r.stderr
-    lines = calls.splitlines()
-    [started] = [ln for ln in lines if ln.startswith("run -d ")]
-    assert "--name hpcb-exchange-r1 --network hpcb-fake_default --label hpcb.exchange-for=r1" in started
-    assert "-e HPC_BRIDGE_EXCHANGE_URL=http://hpcb-exchange-r1:8700" in _jail(calls)
-    assert lines.index(started) < lines.index(_jail(calls)) < lines.index("rm -f hpcb-exchange-r1")
-
-
-def test_an_isolated_jail_finds_the_exchange_on_its_own_network(tmp_path):
-    r, calls, _root = _smoke(tmp_path, "topology_roundtrip", HPCB_FAKE_PROFILE="default", HPCB_FAKE_TOPOLOGY="host_forward")
-    assert r.returncode == 0, r.stdout + r.stderr
-    lines = calls.splitlines()
-    assert "network connect bridge hpcb-exchange-r1" in lines          # no network named: Docker's default bridge
-    [holder] = [ln for ln in lines if ln.startswith("run -d ") and "--name hpcb-netns-r1" in ln]
-    assert "--add-host=hpcb-exchange-r1:172.30.0.9" in holder          # docker refuses it on the jail (container: network)
-    run = _jail(calls)
-    assert "--network container:hpcb-netns-r1" in run and " --add-host" not in run
-    assert {"rm -f hpcb-exchange-r1", "rm -f hpcb-netns-r1"} <= set(lines[lines.index(run):])
-
-
-_TAPPED = """
-PROMPT = "x"
-TARGETS = ("fake",)
-ADMIN_TAP = {"cmd": "squeue -u {user}", "every_s": 1}
-"""
-
-
-def test_run_smoke_samples_the_scheduler_as_its_admin_beside_the_cell(tmp_path):
-    r, calls, root = _smoke(tmp_path, "tapped_cell", source=_TAPPED, HPCB_FAKE_PROFILE="default", STUB_CELL_S="3")
-    assert r.returncode == 0, r.stdout + r.stderr
-    # started through the admin channel before the cell, handed to the jail, stopped and removed after
-    assert "-e HPCB_ADMIN_TAP=/work/hpc-bridge/agentic/runs/.admin-tap-r1.jsonl" in _jail(calls)
-    execs = [ln for ln in calls.splitlines() if ln.startswith("exec hpcb-fake-slurmctld-1 bash -lc")]
-    assert execs and "squeue -u hpcbridge-test" in execs[0]
-    assert "admin tap: the scheduler as its admin" in r.stdout
-    assert not [p.name for p in (root / "agentic" / "runs").iterdir() if p.name.startswith(".admin-tap-r1")]
-
-
-def test_run_smoke_refuses_the_cell_off_the_fake_cluster_before_any_tap_or_launch(tmp_path):
-    # globus1 has no admin channel (we are not its admin): the scenario's TARGETS refuse it first, nothing is started
-    r, calls, root = _smoke(tmp_path, "tapped_cell", source=_TAPPED, HPCB_TARGET="globus1")
-    assert r.returncode == 1 and "runs only on target(s) fake" in r.stdout
-    assert "run " not in calls and "exec " not in calls and not list((root / "agentic" / "runs").iterdir())
 
 
 def test_the_call_timeout_takes_the_form_the_clients_annotation_names():

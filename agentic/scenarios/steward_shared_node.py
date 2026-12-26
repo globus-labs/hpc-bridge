@@ -3,7 +3,7 @@ process per node: each job and each task its own steward (its own agent, its own
 cancels that task alone (vault `Planned/Stewards.md` §15, step 6: one shared steward process per node; A5's `--count`
 in product form). Fake cluster, the `stewards` profile; scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_shared_node
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_shared_node
 
 THE WORLD: the fake nodes hold 4000 MB over 4 cores, so a one-core slice may fall under the 1000 MB a node a job needs
 to CARRY its node's steward process (stewards.STEWARD_MIN_MEM_MB, the user's 1 GB of 2026-12-14); the TEST-ONLY knob

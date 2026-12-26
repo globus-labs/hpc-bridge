@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from agentic.cli.sweep import EXCLUDED, SCHEDULE
 from agentic.harness.checks import batch_checks as bc
 from agentic.harness.checks import campaign_checks as cc
 from agentic.harness.checks.invariants import Trace, check_all
@@ -311,7 +311,6 @@ def test_against_the_builds_answers_every_gated_grader_passes(name, monkeypatch,
 
 def test_the_cells_run_on_pbs_mep_gate_only_graders_they_have_and_stay_out_of_the_sweep():
     caps = {p: targets.load_profile(p)["capabilities"] for p in ("pbs_mep", "mep", "pbs", "default")}
-    sweep = (HERE.parent / "sweep_profiles.sh").read_text()
     for name in SCENARIOS:
         mod = importlib.import_module(f"agentic.scenarios.{name}")
         assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",), name
@@ -321,11 +320,8 @@ def test_the_cells_run_on_pbs_mep_gate_only_graders_they_have_and_stay_out_of_th
         provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
         assert set(mod.EXPECT_OK) <= provided, (name, set(mod.EXPECT_OK) - provided)
         assert all(callable(fn) for fn in getattr(mod, "WORLD_CHECKS", []))
-        # proven live 2026-12-02 (a side pbs_mep cluster): the cell runs in batch_cells (pbs_mep), and is excluded no more
-        excluded = sweep.split("EXCLUDED", 2)[1]
-        assert not re.search(rf"^{name}\s", excluded, re.M), f"{name} passed live: it is in the sweep, not excluded"
-        cells = re.search(r'pbs_mep\) echo "([^"]*)" ;;', sweep.split("batch_cells()", 1)[1])
-        assert cells and name in cells.group(1).split(), f"{name} runs in batch_cells (pbs_mep)"
+        # proven live 2026-12-02 (a side pbs_mep cluster): in the sweep as a scripted cell, and excluded no more
+        assert name in SCHEDULE["pbs_mep"].scripted and name not in EXCLUDED, name
 
 
 def test_the_fake_pbs_mep_template_renders_a_pools_keys():

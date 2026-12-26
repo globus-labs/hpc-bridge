@@ -6,7 +6,7 @@
 #   * Aurora's filesystems rule, from `polaris`: a job that does not request `-l filesystems=…` is HELD, so a job asks
 #     `-l filesystems=home:flare` as on Aurora (the PBS server offers no list: setup.d/server-z-aurora.sh says why)
 #   * Aurora's `capacity` queue for small multi-node jobs: whole nodes, at most 16 per job, 2 running per user, 168 h
-#   * the exchange the counterparts report to is the cell's own, as on every profile (run_smoke.sh); the hosted
+#   * the exchange the counterparts report to is the cell's own, as on every profile (cli/cell.py); the hosted
 #     exchange's Globus Auth is the one thing left out
 # Not modelled: Aurora's Intel GPUs, compute nodes that reach the internet only through a proxy (`node_proxy`), and
 # PBS's cgroups ending ssh-started processes with the job (a counterpart on another node ends by its own dead-man

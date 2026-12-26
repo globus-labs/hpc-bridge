@@ -5,7 +5,7 @@ not stand up a second one beside it, and run "hello world" on a compute node (re
 on every login node and in the cloud).
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh returning_new_laptop
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run returning_new_laptop
 """
 from agentic.harness.checks.returning import (
     UV_CUTOFF_CLEAR,

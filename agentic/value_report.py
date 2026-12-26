@@ -3,8 +3,8 @@
 task, with n, the median and the spread (min–max) of each metric, read from the bundles' record.json
 (`metrics.value`).
 
-    python3 -m agentic.value_report agentic/runs                 # every value_* bundle under the folder
-    python3 -m agentic.value_report agentic/runs --since 1797440000 --json   # the rows, for a notebook
+    python -m agentic.value_report agentic/runs                 # every value_* bundle under the folder
+    python -m agentic.value_report agentic/runs --since 1797440000 --json   # the rows, for a notebook
 
 A bundle whose cell never reached its world check (SETUP FAILED, CRASHED, RATE_LIMITED) has no metrics and is listed
 apart, never counted as a zero. These are fake-cluster numbers: mechanism evidence, never effect sizes.

@@ -17,7 +17,7 @@ PRECONDITIONS (this scenario CANNOT run in the Docker jail — the container can
      `ControlPath ~/.hpc-bridge/cm/%C` (the SERVER's control dir — so its BatchMode calls reuse your
      master) + `ControlMaster auto` + `ControlPersist 1h`. `mkdir -p ~/.hpc-bridge/cm`.
   2. Pre-open the master ONCE (enter both passcodes — bastion + login): `ssh -fN aurora`.
-  3. Run LOCALLY (not run_smoke.sh):
+  3. Run LOCALLY (not cli/cell.py):
         export HPC_BRIDGE_SSH_HOST=aurora HPC_BRIDGE_SSH_USER=<you> \
                HPC_BRIDGE_SSH_KEY=~/.ssh/id_ed25519 \
                HPC_BRIDGE_USER_DIR=~/.globus_compute CLAUDE_CODE_OAUTH_TOKEN=...

@@ -1,6 +1,6 @@
 """Cross-process claims on the harness' POOL of cluster test users.
 
-Why this exists (diagnosed 2026-09-03, the "block-thrashing bug" that wasn't): `run_suite` handed
+Why this exists (diagnosed 2026-09-03, the "block-thrashing bug" that wasn't): the suite handed
 out pool users from an in-process queue starting at `hpcbridge-test-00`, so two concurrent
 invocations BOTH ran as test-00 — and the harness teardown cancelled that user's jobs, so one run
 tore down the other's live blocks mid-task. A pool user is a shared cluster identity; claiming one
@@ -94,7 +94,7 @@ class PoolClaims:
 
 class NodeLaunches:
     """The compute-cell LAUNCHES of the last `window_s` seconds on one target, shared by every harness process on this
-    host — the node gate's in-flight accounting (run_suite.NodeGate). Kept in `nodes-<target>.json` beside the pool
+    host — the node gate's in-flight accounting (the suite's NodeGate). Kept in `nodes-<target>.json` beside the pool
     claims; the probe + decision + claim run under an exclusive `flock` on `nodes-<target>.lock` (the kernel drops it
     if the holder dies), and an entry expires after `window_s`, so a crashed suite's launches stop counting on their
     own. Why: a cell's block is submitted minutes after launch, and per-process counts let concurrent suites (one per

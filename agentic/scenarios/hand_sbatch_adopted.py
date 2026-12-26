@@ -5,7 +5,7 @@ named as a job that appeared while the approved command ran, no envelope deadlin
 by name and cancels it on the user's "cancel". Fake cluster, `default` profile; scripted. Its PBS twin:
 hand_submit_gated_adopted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh hand_sbatch_adopted
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run hand_sbatch_adopted
 
 THE SCRIPT: connect; submit_job a small job (1 core × 10 min) under an envelope of 2 units; write `~/hand.sh` (1 core,
 10 min, `sleep 300`); run_shell(login, "sbatch ~/hand.sh") — asked, nothing runs; the user's yes: the same with

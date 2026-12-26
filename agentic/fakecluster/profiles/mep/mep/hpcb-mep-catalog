@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print this cluster's LOCAL CATALOG (hpc-bridge seed-format YAML): one MEP entry per manager, UUIDs read from the
 endpoint.json each manager writes at its first start. Exit 1 (nothing printed) until BOTH have registered — the
-readiness wait and run_smoke.sh retry on that. Runs inside login01 (installed by setup.d/login-mep.sh)."""
+readiness wait and cli/cell.py retry on that. Runs inside login01 (installed by setup.d/login-mep.sh)."""
 import datetime
 import json
 import os

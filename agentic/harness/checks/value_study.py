@@ -32,7 +32,7 @@ THE METRICS (`ctx.metrics["value"]` in the bundle's record.json; the vault note'
   minute and the peak minute — all from the host collector (`value_collect.py`), which reads the fake cluster's own
   containers as root.
 
-Importable on the host with the stdlib only (scenario_knobs.py imports the scenarios): the SDK, used by the judge, is
+Importable on the host with the stdlib only (the host's tools import the scenarios, spec.py): the SDK, used by the judge, is
 imported where it is called.
 """
 from __future__ import annotations
@@ -65,7 +65,7 @@ ARMS = ("ssh", "bridge")
 COMPUTE_HOST = re.compile(r"^c\d+$")
 HARNESS_PORT = "2200"            # the harness' own sshd on an MFA profile: its calls are the harness', never the agent's
 NODE_CORES = 4                   # every fake compute node: charging is cores ÷ 4 × wall time
-VALUE_DIR_ENV = "HPCB_VALUE_DIR"  # the jail-side path of the host collector's output (run_smoke.sh sets it)
+VALUE_DIR_ENV = "HPCB_VALUE_DIR"  # the jail-side path of the host collector's output (cli/cell.py sets it)
 JUDGE_MODEL = "claude-opus-5-5"
 LONG_LIVED_S = 300
 

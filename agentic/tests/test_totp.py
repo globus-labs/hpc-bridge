@@ -2,14 +2,11 @@
 from __future__ import annotations
 
 import base64
-import subprocess
-import sys
 from pathlib import Path
 
 from agentic.harness.checks.invariants import ToolCall, Trace, check_all
 from agentic.harness.operators.human_sim import HumanSim, totp
 from agentic.harness.world import targets
-from agentic.tests._support import REPO
 
 HERE = Path(__file__).resolve().parent
 
@@ -47,14 +44,10 @@ def test_totp_profile_layers_on_site_with_the_mfa_and_the_harness_port(monkeypat
     monkeypatch.setenv("HPCB_FAKE_PROFILE", "totp")
     t = targets.get("fake")
     assert t.totp_secret == secret
-    out = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, timeout=60,
-                         env={**__import__("os").environ, "HPCB_FAKE_PROFILE": "totp"}).stdout
-    assert "HPCB_T_HARNESS_SSH_PORT=2200" in out and f"HPCB_T_TOTP_SECRET={secret}" in out
+    assert t.capabilities["harness_ssh_port"] == 2200   # the world channel's sshd port
     monkeypatch.setenv("HPCB_FAKE_PROFILE", "site")
-    assert targets.get("fake").totp_secret is None
-    out = subprocess.run([sys.executable, "-m", "agentic.harness.world.targets", "fake"], cwd=REPO, capture_output=True, text=True, timeout=60,
-                         env={**__import__("os").environ, "HPCB_FAKE_PROFILE": "site"}).stdout
-    assert "HPCB_T_HARNESS_SSH_PORT=22" in out and "HPCB_T_TOTP_SECRET=\n" in out
+    site = targets.get("fake")
+    assert site.totp_secret is None and "harness_ssh_port" not in site.capabilities
 
 
 def _connect(phase, **extra):

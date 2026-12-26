@@ -2,7 +2,7 @@
 (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `normal` case, in product form — step 3). Fake cluster,
 the `stewards` profile (or `stewards_pbs`); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_job_exit
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_job_exit
 
 THE SCRIPT: connect (BYO); submit_job `sleep 45; exit 3` on a whole node (the footprint rule), 5 minutes, with the
 user's yes; status until its steward answers running; status until the job ended, and once more; stop.

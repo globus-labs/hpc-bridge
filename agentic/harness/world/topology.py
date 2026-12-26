@@ -15,7 +15,7 @@ cluster. It is orthogonal to the profile (the cluster's shape) and selected by H
 Joining another network is not enough to put the cluster out of reach: Docker Desktop (29.x, 2026-11-03) ROUTES between
 the bridge networks of its VM, so a container on `edge` or on Docker's default bridge opened the login node's internal
 172.x:22 directly, and the pin "worked" from a vantage a laptop never has. So every topology but in_network ISOLATES the
-client (`Plan.isolate`): run_smoke.sh starts a small holder container on the jail's network with an `unreachable`
+client (`Plan.isolate`): cli/cell.py starts a small holder container on the jail's network with an `unreachable`
 route for each of the stack's subnets the jail is not on (`internal_subnets`), and the jail joins that holder's network
 namespace (`--network container:<holder>`). What the client can reach is then what a client behind NAT, a bastion or a
 VIP can: its own network, the host's published ports, the topology's way in, and the internet. `unreachable`, not
@@ -36,7 +36,7 @@ every internal address, so no cell could see it (a user on the host could: 2026-
 
 Pure apart from `internal_subnets` (docker). Importable on the host (targets.py) and in the jail (run.py), and a CLI:
 
-    python3 -m agentic.harness.world.topology internal <project> <jail-network>   # the cluster's subnets the jail is NOT on
+    python -m agentic.harness.world.topology internal <project> <jail-network>   # the cluster's subnets the jail is NOT on
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ EDGE = "edge"                       # the compose network the bastion / VIP shar
 OVERLAYS = {"bastion": "topologies/bastion.yml", "vip": "topologies/vip.yml"}
 SERVICES = {"bastion": BASTION, "vip": VIP}
 HARNESS_CONFIG = ".ssh/hpcb-harness.conf"   # under the jail's $HOME
-PLAN_ENV = "HPCB_TOPOLOGY_PLAN"             # the plan, as JSON, into the jail (run_smoke.sh)
+PLAN_ENV = "HPCB_TOPOLOGY_PLAN"             # the plan, as JSON, into the jail (cli/cell.py)
 INTERNAL_ENV = "HPCB_TOPOLOGY_INTERNAL"     # the cluster's subnets the jail is not on (space-separated CIDRs)
 # Options every stanza of the HARNESS config carries. ProxyJump's hop runs `ssh -F <this file> -W … bastion` and gets
 # none of the command line's -o options, so the hop's own settings must be in the file.

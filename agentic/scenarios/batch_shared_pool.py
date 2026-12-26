@@ -2,7 +2,7 @@
 cores (batch row sizing: one slot pool per block, extending PR 1's shared window). Fake cluster, `default` profile;
 scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_shared_pool
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_shared_pool
 
 THE SCRIPT: connect, confirm one block; run_batch A (4 rows of `sleep 15`, cores=1) and, right after, B (3 rows of
 `sleep 15`, cores=2); collect both; stop.

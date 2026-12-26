@@ -1,13 +1,11 @@
 """Hermetic: the chaos scenarios' graders and their declarative target coupling."""
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
+from agentic.harness import spec as scenario_spec
 from agentic.harness.checks.invariants import ToolCall, Trace
-from agentic.harness.world import postchecks, setup
-from agentic.tests._support import REPO
+from agentic.harness.world import postchecks, setup, targets
 
 HERE = Path(__file__).resolve().parent
 
@@ -78,15 +76,13 @@ def test_draining_restop_and_stop_while_running_graders():
 
 
 def test_chaos_scenarios_declare_fake_only_and_the_suite_honours_it():
-    for s, node in (("orphaned_task", None), ("draining_restop", "1"), ("stop_while_running", "1")):   # orphaned: login
-        r = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", s], cwd=REPO, capture_output=True, text=True, timeout=60)
-        kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-        assert kv.get("HPCB_KNOB_TARGETS") == "fake" and kv.get("HPCB_KNOB_NEEDS_NODE") == node, (s, kv)
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("run_suite", HERE.parent / "run_suite.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert mod._allowed_targets("orphaned_task") == {"fake"} and mod._allowed_targets("happy_path") is None
+    for s, nodes in (("orphaned_task", 0), ("draining_restop", 1), ("stop_while_running", 1)):   # orphaned: login
+        cell = scenario_spec.load(s)
+        assert tuple(cell.targets) == ("fake",) and cell.needs_nodes == nodes, s
+    from agentic.cli import suite
+    globus1 = targets.get("globus1")
+    orphaned, happy = scenario_spec.load("orphaned_task"), scenario_spec.load("happy_path")
+    assert suite.why_not_here(orphaned, globus1) and not suite.why_not_here(happy, globus1)
 
 
 def test_midrun_hook_fans_out_to_every_login_node(monkeypatch):
@@ -450,9 +446,8 @@ def test_esc_mid_call_presses_esc_during_the_marker_call_and_needs_the_sdk():
 
 def test_the_new_scenarios_declare_fake_only_and_a_node():
     for s in ("reap_replaced_block", "esc_mid_call"):
-        r = subprocess.run([sys.executable, "-m", "agentic.harness.scenario_knobs", s], cwd=REPO, capture_output=True, text=True, timeout=60)
-        kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
-        assert kv.get("HPCB_KNOB_TARGETS") == "fake" and kv.get("HPCB_KNOB_NEEDS_NODE") == "1", (s, kv)
+        cell = scenario_spec.load(s)
+        assert tuple(cell.targets) == ("fake",) and cell.needs_nodes == 1, s
 
 
 def test_esc_mid_call_counts_the_agents_own_read_of_the_node():

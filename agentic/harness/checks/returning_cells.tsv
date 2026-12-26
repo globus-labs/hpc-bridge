@@ -1,5 +1,5 @@
 # The returning-user cells (agentic/harness/checks/returning.py): pairwise over its FACTORS, its CONSTRAINTS
-# excluded. Generated — `python3 -m agentic.harness.checks.returning --write-cells`; test_returning.py fails
+# excluded. Generated — `python -m agentic.harness.checks.returning --write-cells`; test_returning.py fails
 # while this file differs from what the generator makes. A cell is run by its id: HPCB_RETURNING_CELL=c07.
 id	origin	ended	pin	auth	local	remote	site	tokens	host_key	gce
 c01	current	running	alive	key	untouched	untouched	unchanged	valid	same	same

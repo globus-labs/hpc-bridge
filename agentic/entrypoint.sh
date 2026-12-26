@@ -21,8 +21,8 @@ fi
 
 # Run the scenario, then harvest the CLI's NATIVE session transcripts (the operator's AND the
 # human-sim's — both actors) into the run's provenance bundle before the container dies.
-# `docker stop` sends SIGTERM to PID 1 (this script). Forward it to run.py, whose handler turns it into a
-# KeyboardInterrupt so its `finally` still tears the endpoint down and writes the bundle (run_smoke.sh gives
+# `docker stop` sends SIGTERM to PID 1 (this script). Forward it to run.py, whose handler
+# cancels the run, so its `finally` still tears the endpoint down and writes the bundle (cli/cell.py gives
 # it --stop-timeout 120). Without this the jail died silently and stranded the endpoint (review 2026-09-05).
 python -m agentic.harness.run "$@" &
 child=$!

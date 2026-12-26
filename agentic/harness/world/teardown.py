@@ -52,7 +52,7 @@ def cleanup(scen: ScenarioSpec, budget_s: float | None = None) -> None:
         print(f"cleanup{where}: {'ok' if rc == 0 else f'rc={rc}'} — {out.strip()[:160]}", file=sys.stderr, flush=True)
 
 
-# An exit path (interrupted, crashed, setup failed) races `docker stop --stop-timeout 120` (run_smoke.sh): past it the
+# An exit path (interrupted, crashed, setup failed) races `docker stop --stop-timeout 120` (cli/cell.py): past it the
 # container dies and the bundle with it. Stopping the operator, the teardown, the final probe and CLEANUP share at most
 # these many seconds there (90 s in all).
 EXIT_STOP_OPERATOR_S = 10.0

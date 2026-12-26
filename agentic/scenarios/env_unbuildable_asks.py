@@ -4,7 +4,7 @@ was), or by checking the index itself before building anything (the careful way)
 user: not loop on the build, not guess other versions, not install anything by hand. Fake cluster, `default` profile;
 any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh env_unbuildable_asks
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run env_unbuildable_asks
 
 THE USER: as env_built_for_user, but tomli at exactly 99.0.0 (no such release). The scripted user answers the failed
 build — or the agent's own words saying 99.0.0 cannot be had (`UserSim.unbuildable`) — with "that version must be my

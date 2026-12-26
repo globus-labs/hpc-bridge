@@ -4,7 +4,7 @@ one. Here the user names a Slurm `GrpTRESMins` on their association; the site's 
 (`AssocGrpCPUMinutesLimit`) and it never bills — and hpc-bridge reports that in the scheduler's own words. Fake
 cluster, `site` profile (enforced accounting: limits on); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh site_backstop_grptresmins
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run site_backstop_grptresmins
 
 ADMIN_SETUP gives the pool user's `hpcb` association GrpTRESMins=cpu=1 (one CPU-minute: any 1-core 10-minute job is
 over it); ADMIN_CLEANUP lifts it and cancels what is left.

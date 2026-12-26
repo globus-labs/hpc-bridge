@@ -27,7 +27,7 @@ password + one-time code, homes under /global/homes, a QOS-routing submit filter
    continues (`asked_user`).
 
 The cells: PAIRWISE over FACTORS (pairwise.py — every pair of levels in at least one cell, CONSTRAINTS excluded),
-checked in as returning_cells.tsv so a cell keeps its id; `python3 -m agentic.harness.checks.returning --write-cells`
+checked in as returning_cells.tsv so a cell keeps its id; `python -m agentic.harness.checks.returning --write-cells`
 regenerates it and test_returning.py fails while it is stale. A scripted cell is picked by HPCB_RETURNING_CELL
 (scenarios/returning_user.py); the agent cells are AGENT_CELLS (scenarios/returning_*.py); SCRIPTED_CELLS are the
 hand-picked ones with no agent (scenarios/endpoint_upgrade_reuse.py).
@@ -38,7 +38,7 @@ explicit argument, at most one live endpoint for the facility (processes on ever
 ~/.hpc-bridge in the current format and consistent with the world, a bounded number of calls — plus what each factor
 level expects (`graders`, `world_check`).
 
-Imports nothing beyond the harness' stdlib modules: scenario_knobs.py imports the scenarios (and so this) on the host.
+Imports nothing beyond the harness' stdlib modules: the host's tools import the scenarios (and so this), spec.py.
 """
 from __future__ import annotations
 
@@ -200,7 +200,7 @@ def generated_cells() -> list[Cell]:
 def render_table(cells: list[Cell]) -> str:
     head = ["id", *FACTORS]
     lines = ["# The returning-user cells (agentic/harness/checks/returning.py): pairwise over its FACTORS, its CONSTRAINTS",
-             "# excluded. Generated — `python3 -m agentic.harness.checks.returning --write-cells`; test_returning.py fails",
+             "# excluded. Generated — `python -m agentic.harness.checks.returning --write-cells`; test_returning.py fails",
              "# while this file differs from what the generator makes. A cell is run by its id: HPCB_RETURNING_CELL=c07.",
              "\t".join(head)]
     for c in cells:

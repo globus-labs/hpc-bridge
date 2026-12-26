@@ -2,7 +2,7 @@
 (vault `Planned/Stewards.md` §11 "Fake cluster": the A2 spike's `walltime` case — step 3). Fake cluster, the `stewards`
 profile (or `stewards_pbs`); scripted. About 2 minutes of job.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards ./agentic/run_smoke.sh steward_job_walltime
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=stewards python -m agentic run steward_job_walltime
 
 WHAT THE FAKE CLUSTER DOES (harness/checks/steward_checks.py, measured 2026-12-14): a 1-minute walltime is a SIGTERM to every
 process ~17 s past it (Slurm: slurmctld's periodic check; PBS: the mom's poll, ~16 s), then the grace (KillWait 30 s,

@@ -11,7 +11,7 @@ pool USER, and teardown deletes this user's ``hpc-bridge-*`` endpoints by enumer
 
 Exit codes (the RESULT line and the bundle's `result` say the same): 0 OK · 1 FAILED (or CRASHED) · 2 SETUP FAILED,
 SKIPPED or an unknown scenario · 3 RATE_LIMITED · 4 INFRA (the operator produced nothing to grade because its model
-endpoint failed — infra.py; run_smoke.sh's ALCF probe exits 4 too) · 130 INTERRUPTED.
+endpoint failed — infra.py; cli/cell.py's ALCF probe exits 4 too) · 130 INTERRUPTED.
 """
 from __future__ import annotations
 
@@ -271,9 +271,9 @@ def _config(plan: _Plan) -> dict[str, Any]:
                          for h in scen.midrun_hooks],
         "targets": list(scen.targets),
         "requires": dict(scen.requires),
-        "admin_setup": list(scen.admin_setup),      # applied by run_smoke.sh via the admin channel
+        "admin_setup": list(scen.admin_setup),      # applied by cli/cell.py via the admin channel
         "admin_cleanup": list(scen.admin_cleanup),
-        "admin_tap": dict(scen.admin_tap) if scen.admin_tap else None,   # sampled by run_smoke.sh (admin_tap.py)
+        "admin_tap": dict(scen.admin_tap) if scen.admin_tap else None,   # sampled by cli/cell.py (admin_tap.py)
         "world_checks": [getattr(fn, "__name__", "?") for fn in scen.world_checks],
         "catalog_file": bool(os.environ.get("HPC_BRIDGE_CATALOG_FILE")),   # a per-cluster local catalog stood in for the registry
         "harness_ssh_port": os.environ.get("HPCB_HARNESS_SSH_PORT") or None,  # the world channel's sshd (MFA profiles)
@@ -517,7 +517,7 @@ def _write_bundle(scen: ScenarioSpec, cell: _Cell, config: dict[str, Any], runs_
         setup_failure=(setup.SETUP_FAILURE if cell.result_label == "SETUP FAILED" else None),
         events=list(getattr(res, "hooks_fired", None) or []) if res else [],
         # side streams, one file each: the admin tap's samples (a scenario with ADMIN_TAP: the scheduler as its admin
-        # saw it, through the teardown — run_smoke.sh removes the raw file once the cell has ended)
+        # saw it, through the teardown — cli/cell.py removes the raw file once the cell has ended)
         extra_jsonl=_side_streams(res),
         arrivals=(getattr(res, "arrivals", None) if res else None),
         metrics=cell.metrics,

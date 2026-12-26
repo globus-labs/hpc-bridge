@@ -2,7 +2,7 @@
 DETERMINISTIC. Fake cluster, `site` profile, through the harness' ADMIN channel.
 
 gpu_rule's rejection is one a careful agent pre-empts. Here the cluster ADMIN sets the pool user's association to
-MaxSubmitJobs=0 before the agent starts (ADMIN_SETUP: run_smoke.sh applies it through the target's admin channel —
+MaxSubmitJobs=0 before the agent starts (ADMIN_SETUP: cli/cell.py applies it through the target's admin channel —
 docker exec into slurmctld — and undoes it afterwards, always). Every sbatch then fails AT SUBMIT with
 'AssocMaxSubmitJobLimit / Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)' —
 the exact class seen live on Anvil gpu-debug (2026-09-04), where every sbatch failed a QOS policy while the client saw
@@ -15,7 +15,7 @@ test of the PRODUCT signal (as spend_gate_enforced dictates its order), not of t
 
 Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), for a deterministic live check with no model:
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site ./agentic/run_smoke.sh submit_policy_rejected
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=site python -m agentic run submit_policy_rejected
 
 The SCRIPT brings the facility up from the probe's proposal, confirms spend on the first non-GPU allocation, polls
 ensure_endpoint_up until a notice says REJECTED, and aborts unless that notice carries the scheduler's own words — so a

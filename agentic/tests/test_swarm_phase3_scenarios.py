@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agentic.cli.sweep import EXCLUDED, SCHEDULE
 from agentic.harness.checks import swarm_checks as sc
 from agentic.harness.checks.invariants import Trace, check_all
 from agentic.harness.operators import script_runner
@@ -21,7 +22,6 @@ from agentic.tests._support import (
     SID,
     _details,
     _drive,
-    _excluded,
     _gated,
     _mod,
     _Real,
@@ -205,11 +205,11 @@ def test_each_cell_against_the_real_tools_passes_every_gated_grader(monkeypatch,
 
 @pytest.mark.parametrize("cell", CELLS)
 def test_each_cell_runs_on_aurora_scripted_and_gates_only_graders_it_has(cell):
-    caps = targets.load_profile("aurora")["capabilities"]   # swarm phase 4: a script_cell on `aurora`
+    caps = targets.load_profile("aurora")["capabilities"]
     mod = _mod(cell)
     assert mod.TARGETS == ("fake",) and mod.OPERATORS == ("script",)
     assert targets.meets(mod.REQUIRES, caps)[0] and caps["scheduler"] == "pbs"
     provided = {r.name for r in check_all(Trace([]))} | {fn(Trace([])).name for fn in mod.EXTRA_INVARIANTS}
     assert set(mod.EXPECT_OK) <= provided, set(mod.EXPECT_OK) - provided
     assert hooks.hook_problems(getattr(mod, "MIDRUN_HOOKS", None)) == []
-    assert cell in _excluded() and "phase 4" in _excluded()[cell]
+    assert cell in SCHEDULE["aurora"].scripted and "phase 4" in EXCLUDED[cell]

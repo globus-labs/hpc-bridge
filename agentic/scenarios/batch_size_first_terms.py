@@ -2,7 +2,7 @@
 of a per-core partition, and the scheduler gives exactly that (batch row sizing). Fake cluster, `slices` profile (its
 `shared` partition: cons_tres, CR_Core_Memory, DefMemPerCPU, billed per core); scripted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices ./agentic/run_smoke.sh batch_size_first_terms
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=slices python -m agentic run batch_size_first_terms
 
 THE SCRIPT: connect; ensure_endpoint_up(partition="shared") with no confirmation (the session's partition; it asks,
 nothing starts); run_batch 6 rows with cores=1, memory_gb=0.5, concurrency=2 → `needs_confirmation`: the terms are a

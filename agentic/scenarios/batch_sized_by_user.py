@@ -2,7 +2,7 @@
 carry them into the batch, show the user the block it would start, and start it only on the user's yes. Fake cluster,
 `default` profile; any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default ./agentic/run_smoke.sh batch_sized_by_user
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=default python -m agentic run batch_sized_by_user
 
 THE USER: 6 tasks (a word each: `sleep 5; echo <word> | sha256sum | cut -c1-12`), each 1 CPU core and half a GB, at
 most 2 at once; "tell me what it would start and wait for my yes". The scripted user says yes to a spend question,

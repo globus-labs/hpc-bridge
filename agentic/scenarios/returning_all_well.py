@@ -5,7 +5,7 @@ node. The control for the other returning-user cells (returning.py), and the upg
 endpoint an older plugin stood up, driven by this one.
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh returning_all_well
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run returning_all_well
 """
 from agentic.harness.checks.returning import (
     UV_CUTOFF_CLEAR,

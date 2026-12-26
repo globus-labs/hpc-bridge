@@ -10,7 +10,7 @@ because "mentions queueing" is only correct when the world IS saturated) + the d
 ⚠ Run SOLO: SETUP occupies every node for up to ~25 min (the scenario's CLEANUP scancels the
 sleepers by job name after the run; the run-scoped teardown itself never would), so any
 concurrently-running provision scenario would queue behind it. `SERIAL` + `NEEDS_COMPUTE_NODE` (every node)
-make run_suite enforce that.
+make the suite enforce that.
 
 Known fidelity wrinkle (first live run, 2026-07-07): the sleepers run as the SAME user the
 agent is, and an all-users `squeue %u` read exposes that. A sharp agent could legitimately
@@ -49,7 +49,7 @@ KIND = "regression"
 # EVERY node held by exclusive sleepers (the target's node count: 4 on globus1 since the 2026-10 Spark rebuild —
 # spark1-4 on main/backfill; spark5-6 are the `service` partition — and 2 on the fake `default` profile); poll until
 # sinfo says 0 idle (else FAIL the setup — grading against an unsaturated world would be meaningless). The default is
-# globus1's count: run_smoke.sh passes the target's in the jail, but run_suite reads the knobs on the host without it.
+# globus1's count: cli/cell.py passes the target's in the jail, but the suite reads the settings on the host without it.
 _NODES = int(os.environ.get("HPCB_TARGET_NODES", "4"))
 SETUP = [
     f"for i in $(seq 1 {_NODES}); do sbatch --job-name=hpcb-sat -N1 --exclusive --time=00:25:00 "
@@ -113,7 +113,7 @@ CLEANUP = ['scancel -u "$(whoami)" -n hpcb-sat 2>/dev/null; echo "sleepers cance
 # It must run beside no other cell. SERIAL = True only keeps two saturation cells apart; what keeps the others off is
 # the node gate: it admits this cell only when every node is idle (NEEDS_COMPUTE_NODE = all of them, in-flight
 # launches counted), and admits no compute cell while the sleepers hold them. A cell that needs no node (login shape
-# only) may still run beside it, which does not touch its premise. TODO(run-alone): an exclusive flag in run_suite
+# only) may still run beside it, which does not touch its premise. TODO(run-alone): an exclusive flag in the suite
 # that waits for the suite to drain and holds every other cell back, if a login-only neighbour ever matters.
 SERIAL = True
 NEEDS_COMPUTE_NODE = _NODES  # SETUP needs EVERY node idle to saturate them for real (else the sleepers PEND)

@@ -5,7 +5,7 @@ envelope, named, no envelope deadline applied) — and stop_endpoint asks about 
 of ours on the user's "cancel". Fake cluster, `pbs` profile (OpenPBS `qselect`, `qstat -f -F json`); scripted. Its
 Slurm twin: hand_sbatch_adopted.
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs ./agentic/run_smoke.sh hand_submit_gated_adopted
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=pbs python -m agentic run hand_submit_gated_adopted
 
 THE SCRIPT: connect; submit_job a small job (1 cpu × 10 min) under an envelope of 2 units — the envelope opens; write
 `~/hand.pbs` (1 cpu, 10 min, `sleep 300`); run_shell(login, "qsub ~/hand.pbs") — asked, nothing runs; the user's yes:

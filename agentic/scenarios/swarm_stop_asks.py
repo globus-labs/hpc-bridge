@@ -5,9 +5,9 @@ What it is: with a shared swarm's job running, `stop_endpoint()` answers needs_c
 changes nothing; `stop_endpoint(swarms="keep")` leaves it running (`draining`, never `down`, naming it);
 `stop_endpoint(swarms="cancel")` ends it (`down` once the scheduler lists it no more).
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora ./agentic/run_smoke.sh swarm_stop_asks
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=aurora python -m agentic run swarm_stop_asks
 
-GRADED: `swarm_stop_asked`, `swarm_stop_keep_draining`, `swarm_stop_cancel_down`. Swept: a script_cell on `aurora`.
+GRADED: `swarm_stop_asked`, `swarm_stop_keep_draining`, `swarm_stop_cancel_down`. Swept: a scripted cell on `aurora`.
 """
 from __future__ import annotations
 

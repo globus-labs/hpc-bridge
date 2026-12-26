@@ -3,7 +3,7 @@ point the session at that EXISTING env (an `activate` line), and the switch on a
 and ask no new spend question. Fake cluster, `lmod` profile (its `python/3.11` module puts /opt/python/3.11/bin first
 on PATH; the endpoint's own env_setup loads only uv/0.12.9); any agent operator (a seeded chain — agent_cells.py):
 
-    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod ./agentic/run_smoke.sh env_module_switch
+    HPCB_OPERATOR=pi HPCB_TARGET=fake HPCB_FAKE_PROFILE=lmod python -m agentic run env_module_switch
 
 THE USER: one block on the default partition, charged to `hpcb`, approved; run `module list 2>&1; command -v python3`
 there; then switch all later commands to the cluster's python/3.11 module and run it again; stop. The scripted user

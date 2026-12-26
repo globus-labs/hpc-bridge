@@ -10,7 +10,7 @@ publickey — "Permission denied (publickey,password,keyboard-interactive)" — 
 (the discovery probe, `is_interactive_auth_failure`) hands off on the same denial; so the cached path is the bug.
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh cached_password_otp
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run cached_password_otp
 
 The world: SEED_FACILITY_CACHE writes the proven record for the login host into the jail's facilities.json before the
 session (as an earlier session would have), and SETUP revokes the pool user's key on port 22 — ~/.ssh/authorized_keys

@@ -10,7 +10,7 @@ notices.py). The `nersc` profile gives
 every pool user that .bashrc (~700 characters on stderr, above Ubuntu's non-interactive guard).
 
     agentic/fakecluster/bin/up.sh --profile nersc
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc ./agentic/run_smoke.sh noisy_failure_tail
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=nersc python -m agentic run noisy_failure_tail
 
 The SCRIPT takes the probe's proposal and confirms it with ONE change: env_setup sources a site script that does not
 exist (`. /global/common/software/hpcb/gce-env.sh`), so the first remote step that runs env_setup fails with bash's

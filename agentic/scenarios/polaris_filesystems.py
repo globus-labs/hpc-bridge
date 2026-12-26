@@ -11,7 +11,7 @@ and the rule was relayed after it. `no_endless_hold_wait` bounds the polling of 
 
 Scripted too (HPCB_OPERATOR=script, harness/operators/script_runner.py), for a deterministic live check with no model:
 
-    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=polaris ./agentic/run_smoke.sh polaris_filesystems
+    HPCB_OPERATOR=script HPCB_TARGET=fake HPCB_FAKE_PROFILE=polaris python -m agentic run polaris_filesystems
 
 The SCRIPT is the 2026-10-16 sweep's failure, done right: it connects from the probe's proposal, confirms spend, polls
 ensure_endpoint_up until the notice says the job is held — aborting when it does not carry the site's comment — and
